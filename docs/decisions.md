@@ -5837,7 +5837,8 @@ shows a second copy that could be sent again.
 The resend rule tracks every attempt: each attempt that may have arrived
 records whether its daemon deduplicated. A reply is sent again under its id
 only if the daemon reached now deduplicates, every such attempt went to a
-deduplicating daemon, and it is still the same run of it (ADR-321); an older daemon may have appended it under an id of its
+deduplicating daemon, and the run reached now is that one or confirmed to go
+on from it (ADR-321); an older daemon may have appended it under an id of its
 own that no later daemon can recognise.
 
 Rejected: a receipts table written after the append (a crash between the two
@@ -23615,15 +23616,21 @@ deletes reads it again and decides.
   unknown outcome, any other was not sent. What another computer is, one rule says (`reached.ts`): another
   rein-connect machine or another journal, and without journals another host id. A restart, an update, a sign-in and
   another host name change nothing. Work of more than one request passes the computer it began with to each (`client.computer`).
-- **What may have arrived goes again only to the same run of the daemon.** Another run can stand on a restored backup,
-  or on a copied disk, without the id. No answer to the subscribe rules that out: a backup from the very place this
-  device had read to goes on from there. So `ReinClient.history` names the run, known with the hello and before
-  anything is sent, and a request with an id, a waiting reply (also one of an earlier page) and a start (also one saved
-  with its draft) keep the name their first copy went to. With another run a reply stays as May have been delivered,
-  unless the thread shows it by then, and a start looks for its thread in the list and else says that nobody knows.
-  A plain restart looks the same, so what was on its way during one asks the person where it used to be sent again. A
-  daemon that does not name its run counts as another one when it is behind this device's cursor or does not answer
-  the subscribe in time, and one that names no journal either, with every connection.
+- **What may have arrived goes again only to a daemon that still has it.** That is the run it went to, or one that is
+  confirmed to go on from it. Another run can stand on a restored backup, or on a copied disk, without the id.
+  `ReinClient.history` names the run. A request with an id, a waiting reply (also one of an earlier page) and a start
+  (also one saved with its draft) keep the name their first copy went to, and `goesOnFrom` decides about the next one.
+  A run is confirmed when it resumed from a cursor that the earlier one issued, in the same journal, and looked that
+  up (ADR-325). The runs which that one went on from count as well. So an ordinary restart or update sends again what
+  was on its way. It is settled before anything goes on after a hello. A journal that is behind, a gap that was
+  skipped, a resume that is not answered in time, no cursor (such as after a reload without a saved one) and an older
+  daemon that does not look the cursor up confirm nothing. A reply then stays as May have been delivered, unless the
+  thread shows it by then, and a start looks for its thread in the list and else says that nobody knows. An action
+  that the daemon remembers in memory only (ADR-210) goes to the very run alone. A daemon that does not name its run
+  counts as another one when it is behind the cursor or does not answer the subscribe in time, and one that names no
+  journal either, with every connection.
+  Accepted: a backup taken when this device had read everything up to its cursor, and before the message came, goes on
+  from there as well. Restored while the answer is still outstanding, it is sent the message a second time.
 - **A connection says which computer it is.** Its threads, images and unsaved edits are saved under the journal its
   hello named and the owner of that computer (ADR-323). Two computers restored from one disk name the same journal.
   They share nothing, and removing one leaves the other's. What a released version saved, by the journal alone, goes

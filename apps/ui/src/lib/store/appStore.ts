@@ -8793,13 +8793,14 @@ type UnsentEntry = OutboxEntry & { reason: UnsentReason; why?: string | undefine
 /**
  * The one rule for sending a message again under its id (ADR-093): fine if
  * no attempt may have arrived; otherwise only to a daemon that deduplicates
- * now, and only if every attempt that may have arrived went to one too. That is
- * the run it went to: another one may stand on a backup without the id (ADR-321).
+ * now, and only if every attempt that may have arrived went to one too. It also
+ * has to have what the run it went to had: another one may stand on a backup
+ * without the id (ADR-321).
  */
 function mayResend(entry: OutboxEntry, deduplicates: boolean): boolean {
   if (!entry.maybeSent) return true;
   if (!deduplicates || entry.maybeSentUnkeyed) return false;
-  return outboxClient(entry.machine)?.history === entry.sentTo;
+  return outboxClient(entry.machine)?.goesOnFrom(entry.sentTo) === true;
 }
 
 /** Another window noted on the stored copy that the reply may have arrived. */
@@ -10442,7 +10443,7 @@ export type CreateThreadInput = {
   fixedWorkspace?: boolean;
   /**
    * It was sent before, to this run of the daemon (`ReinClient.history`): a start
-   * saved with its draft. Another run is not sent it again.
+   * saved with its draft. Only one that goes on from there is sent it again.
    */
   sentTo?: string;
   /**
@@ -10880,12 +10881,12 @@ async function runStart(
     return { ok: true };
   };
 
-  // The run of the daemon the first copy may have gone to. Another one may have forgotten
-  // the id with the rest, and would start it a second time (ADR-321).
+  // The run of the daemon the first copy may have gone to. One that does not go on from it
+  // may have forgotten the id with the rest, and would start it a second time (ADR-321).
   let sentTo = input.sentTo ?? null;
   let going = app.history;
-  const isForgotten = () => sentTo !== null && app.history !== sentTo;
-  /** The thread may be there all the same: most often the daemon was only started again. */
+  const isForgotten = () => sentTo !== null && !app.goesOnFrom(sentTo);
+  /** The thread may be there all the same: a gap that was only too long looks alike. */
   const lookForIt = async (why: ProtoError): Promise<StartThreadResult> => {
     await untilOnline(key, START_LOOK_MS);
     await untilListIsLive(key, START_LOOK_MS);

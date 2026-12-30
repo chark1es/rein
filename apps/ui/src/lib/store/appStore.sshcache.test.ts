@@ -95,6 +95,7 @@ const fake = vi.hoisted(() => {
       },
       isBackground: () => client.background,
       clientMessageIds: true,
+      goesOnFrom: () => true,
       threadWatch: true,
       follow: null as (() => readonly string[]) | null,
       followThreads(provider: () => readonly string[]) {

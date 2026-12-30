@@ -25,6 +25,7 @@ const fake = vi.hoisted(() => {
     setBackground() {},
     isBackground: () => false,
     clientMessageIds: true,
+    goesOnFrom: () => true,
     threadWatch: true,
     followThreads() {},
   };

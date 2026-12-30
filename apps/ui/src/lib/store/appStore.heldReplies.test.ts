@@ -51,6 +51,7 @@ const fake = vi.hoisted(() => {
       seedCursor: () => undefined,
       followThreads: () => undefined,
       cursor: () => ({ journalId: null, seq: 0 }),
+      goesOnFrom: () => true,
       get clientMessageIds() {
         return daemon.deduplicates;
       },

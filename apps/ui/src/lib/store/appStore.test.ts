@@ -31,8 +31,12 @@ const fake = vi.hoisted(() => {
     queueRevisions: false,
     // Which computer the connection reached, as the real client numbers them.
     computer: 1,
-    // Which run of its daemon answers (ADR-321).
+    // Which run of its daemon answers, and the runs it goes on from (ADR-321).
     history: "run_1",
+    goesOn: [] as string[],
+    goesOnFrom(run?: string): boolean {
+      return run === this.history || this.goesOn.includes(run ?? "");
+    },
     // Whether the daemon reads a thread's newest turns first (ADR-229).
     threadTail: false,
   };
@@ -1098,7 +1102,7 @@ describe("idempotent starts (ADR-062)", () => {
     expect(getState().pendingCreates).toEqual([]);
   });
 
-  describe("once another run of the daemon answers (ADR-321)", () => {
+  describe("once a run of the daemon that may have lost the id answers (ADR-321)", () => {
     const loseAnswer = () => {
       fake.request.mockImplementationOnce(async () => {
         setConnection("offline");
@@ -1112,7 +1116,21 @@ describe("idempotent starts (ADR-062)", () => {
 
     beforeEach(() => {
       fake.client.history = "run_1";
+      fake.client.goesOn = [];
       store.setState({ ...getState(), savedData: null, lastSyncAt: 1, loadingThreads: false });
+    });
+
+    it("asks it again under the same id where it goes on from the one before", async () => {
+      loseAnswer();
+      const started = startThread({ ...input, startId: "start-restart" });
+      await vi.waitFor(() => expect(creates()).toHaveLength(1));
+      fake.client.history = "run_2";
+      fake.client.goesOn = ["run_1"];
+      fake.request.mockImplementationOnce(async () => created("th_restart", "start-restart"));
+      setConnection("online");
+      expect(await started).toEqual({ ok: true });
+      const ids = creates().map(([body]) => (body as { start_id: string }).start_id);
+      expect(ids).toEqual(["start-restart", "start-restart"]);
     });
 
     it("does not ask again, and says that nobody knows", async () => {
@@ -3249,6 +3267,7 @@ describe("the send outbox (ADR-093)", () => {
       localHostId: "outbox_host",
     });
     fake.client.history = "run_1";
+    fake.client.goesOn = [];
     setConnection("online");
   });
 
@@ -3291,7 +3310,7 @@ describe("the send outbox (ADR-093)", () => {
     expect(pending()[0]).toMatchObject({ id: `item_client_${id}`, sending: false, waiting: false });
   });
 
-  describe("once another run of the daemon answers (ADR-321)", () => {
+  describe("once a run of the daemon that may have lost the id answers (ADR-321)", () => {
     /** The answer is lost, and `run` is there as the connection comes back. */
     const loseAnswer = async (text: string, run: string) => {
       fake.request.mockImplementationOnce(async () => {
@@ -3317,8 +3336,12 @@ describe("the send outbox (ADR-093)", () => {
       expect(second?.client_message_id).not.toBe(first?.client_message_id);
     });
 
-    it("sends the same run the same message under its id", async () => {
-      await loseAnswer("after a short drop", "run_1");
+    it.each([
+      ["the same run", "run_1", []],
+      ["one that goes on from it, as after an ordinary restart", "run_2", ["run_1"]],
+    ])("sends %s the same message under its id", async (_, run, goesOn) => {
+      fake.client.goesOn = goesOn;
+      await loseAnswer("after a short drop", run);
       const [first, second] = sends();
       expect(second?.client_message_id).toBe(first?.client_message_id);
       expect(pending()).toMatchObject([{ sending: false }]);
@@ -3335,9 +3358,11 @@ describe("the send outbox (ADR-093)", () => {
     });
 
     it.each([
-      ["run_1", 2],
-      ["run_2", 1],
-    ])("goes by it also after the app was opened again (%s)", async (run, copies) => {
+      ["run_1", [], 2],
+      ["run_2", ["run_1"], 2],
+      ["run_2", [], 1],
+    ])("goes by it also after the app was opened again (%s, %j)", async (run, goesOn, copies) => {
+      fake.client.goesOn = goesOn;
       setHeldReplyStorageForTests(memoryStorage());
       fake.request.mockImplementationOnce(async () => {
         setConnection("offline");
