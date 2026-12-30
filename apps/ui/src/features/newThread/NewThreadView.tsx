@@ -1354,8 +1354,8 @@ export function NewThreadView() {
   const resendSaved = useCallback(
     async (pending: PendingDraftStart) => {
       setSavedStart(null);
-      const { sentTo } = pending;
-      const again = { ...pending.input, ...(sentTo === undefined ? {} : { sentTo }) };
+      // An older build did not note who got it: then it is only looked for.
+      const again = { ...pending.input, sentTo: pending.sentTo ?? "" };
       const result = await runStart(pending, again, pending.startId);
       if (result.ok) settleStarted(pending);
       else if (result.error.code === "origin_unavailable") setOriginError(result.error);
@@ -1381,6 +1381,8 @@ export function NewThreadView() {
 
   const submit = async (options: { fromOrigin?: boolean; background?: boolean } = {}) => {
     if (starting) return;
+    // Before the computer's first answer the button is off, and so are the keys.
+    if (clientFor(preset?.machine ?? getState().focus)?.history === "") return;
     if (savedStart) {
       // Sent again exactly as saved: the draft's current chips do not gate it.
       await resendSaved(savedStart);

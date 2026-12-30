@@ -9,6 +9,12 @@ const READ_LIMIT_MS = 10_000;
 // gesture in the webview. Never suppress an unmarked event indefinitely.
 const LATE_PASTE_MS = 1500;
 
+/** Says that a paste was cancelled, and that what was typed behind it went with it. */
+export const pasteCancelled = () => ({
+  title: i18n.t("thread:terminal.pasteCancelled"),
+  description: i18n.t("thread:terminal.pasteCancelledHint"),
+});
+
 /** A clipboard read belongs to one gesture in one terminal, including its phone key row. */
 export class TerminalClipboard {
   private finish: ((cancelled: boolean, text?: string) => void) | null = null;
@@ -98,7 +104,7 @@ export class TerminalClipboard {
       area.removeEventListener("blur", blur, true);
       if (cancelled && input) this.ignoreLate(area);
       resolve(text ?? null);
-      if (cancelled) pushToast({ title: i18n.t("thread:terminal.pasteCancelled") });
+      if (cancelled) pushToast(pasteCancelled());
     };
     const cancel = () => finish(true);
     const visibility = () => {
@@ -118,8 +124,6 @@ export class TerminalClipboard {
       } catch {
         if (this.finish !== finish) return;
         finish(!!input);
-        // Only the browser can bring it now.
-        this.late?.();
         if (!input) {
           pushToast({
             title: i18n.t("thread:terminal.pasteFailed"),

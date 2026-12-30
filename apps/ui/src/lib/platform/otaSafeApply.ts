@@ -108,7 +108,7 @@ type Focused = {
   textContent?: string | null;
 };
 
-/** Whether the focused element is a text field with something typed in it. */
+/** Whether the focused element is a field for text or a number with something in it. */
 export function composing(active: Element | null): boolean {
   if (!active) return false;
   const element = active as unknown as Focused;
@@ -116,7 +116,9 @@ export function composing(active: Element | null): boolean {
   if (tag === "TEXTAREA") return (element.value ?? "").trim() !== "";
   if (tag === "INPUT") {
     const type = (element.type ?? "text").toLowerCase();
-    const textual = ["text", "search", "url", "email", "tel", "password", ""].includes(type);
+    const textual = ["text", "search", "url", "email", "tel", "password", "number", ""].includes(
+      type,
+    );
     return textual && (element.value ?? "").trim() !== "";
   }
   if (element.isContentEditable) return (element.textContent ?? "").trim() !== "";

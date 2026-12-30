@@ -509,6 +509,7 @@
     "pasteUnconfirmed": "No se confirmó el pegado. Se descartó lo escrito después.",
     "pasteCleaned": "Se quitaron los caracteres de control del texto pegado",
     "pasteCancelled": "Se canceló el pegado",
+    "pasteCancelledHint": "Lo que se hubiera escrito después se descartó.",
     "pasteFailed": "No se puede leer el portapapeles",
     "pasteFailedHint": "Permite que rein lo use o pega desde el portapapeles de tu teclado."
   },

@@ -41,7 +41,9 @@ input until the program catches up. Everything you send meanwhile, Ctrl+C too, w
 stuck paste until the program reads it; closing the terminal always works (ADR-206).
 
 A paste belongs to the terminal where you asked for it. If you leave, hide the panel or interrupt
-the program while rein is reading the clipboard, a notice says the paste was cancelled, and a paste event the browser sends late is ignored. rein removes
+the program while rein is reading the clipboard, a notice says that the paste was cancelled and that what you typed after it was discarded. The same
+goes for a paste whose clipboard the browser does not let rein read. A paste event the browser sends
+late is ignored then. rein removes
 control characters from pasted or dropped text and lets you know when it does. Tabs and line breaks
 stay in the text. In a shell without bracketed paste, a line break can run a command.
 

@@ -467,6 +467,7 @@
     "pasteUnconfirmed": "粘贴未确认，已丢弃之后的输入。",
     "pasteCleaned": "已移除粘贴内容中的控制字符",
     "pasteCancelled": "已取消粘贴",
+    "pasteCancelledHint": "之后输入的内容（如果有）也已丢弃。",
     "pasteFailed": "无法读取剪贴板",
     "pasteFailedHint": "请允许 rein 使用剪贴板，或用键盘自带的剪贴板粘贴。"
   },

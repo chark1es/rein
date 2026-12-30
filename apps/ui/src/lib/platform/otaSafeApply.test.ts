@@ -149,6 +149,8 @@ describe("applying a downloaded interface at a safe return", () => {
     expect(composing({ tagName: "INPUT", type: "text", value: "x" } as unknown as Element)).toBe(
       true,
     );
+    const interval = { tagName: "INPUT", type: "number", value: "15" };
+    expect(composing(interval as unknown as Element)).toBe(true);
     expect(
       composing({ tagName: "INPUT", type: "checkbox", value: "on" } as unknown as Element),
     ).toBe(false);

@@ -2319,6 +2319,28 @@ describe("NewThreadView drafts", () => {
     expect(readPendingDraftStart("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBeNull();
   });
 
+  it("takes no Start by key before the computer's first answer, as the button is off then", async () => {
+    mock.createThread.mockResolvedValue(true);
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    const client = mock.client as { history?: string };
+    client.history = "";
+    try {
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      fireEvent.change(textarea(), { target: { value: "too early" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", ctrlKey: true });
+      await act(async () => undefined);
+      expect(mock.createThread).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("too early");
+      client.history = "run_1:";
+      fireEvent.keyDown(textarea(), { key: "Enter", ctrlKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    } finally {
+      delete client.history;
+    }
+  });
+
   it("shows a start saved before a reload, and sends it again only on Start", async () => {
     mock.createThread.mockResolvedValue(true);
     writeNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE, "saved prompt");

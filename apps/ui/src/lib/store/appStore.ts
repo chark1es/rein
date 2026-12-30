@@ -5438,13 +5438,16 @@ function noteRefusedBy(key: MachineKey): void {
 function followRefusals(): void {
   for (const key of connectedMachines()) {
     if (!refuses(key)) continue;
-    const slice = sliceFor(key);
+    const connection = sliceFor(key)?.connection;
     const app = clientFor(key);
-    if (slice?.connection.status === "online") noteAccepted(key);
-    else if (app && slice && slice.lastSyncAt !== null) {
+    if (connection?.status === "online") noteAccepted(key);
+    // One that refused this tab itself is hidden already.
+    else if (app && !deviceRefused(connection)) {
       dropQueuedOf(app);
       if (app === client) hideRefusedHost(app);
       else hideRefusedBackground(key, app);
+      // A path can come back to the same session, and nothing would be read again.
+      app.renewSession();
     }
   }
 }
@@ -10093,8 +10096,9 @@ async function runQueueAction(
   let expected = app?.queueRevisions ? revision : undefined;
   const rowNow = () =>
     sliceFor(key)?.queues[own]?.queued.find((row) => row.message_id === messageId);
-  const wordsOf = ({ text, attachments }: QueuedMessage) =>
-    JSON.stringify([text, attachments.map(({ id }) => id)]);
+  // Send means Send again on one that may have arrived meanwhile.
+  const wordsOf = ({ text, attachments, delivery_unknown }: QueuedMessage) =>
+    JSON.stringify([text, attachments.map(({ id }) => id), delivery_unknown === true]);
   const refuse = (now: QueuedMessage): QueuedMessage => {
     // One's own words, whose first Save was not answered, are no news.
     if (action.type !== "edit" || trimMessage(action.text) !== trimMessage(now.text)) {
@@ -10448,7 +10452,8 @@ export type CreateThreadInput = {
   fixedWorkspace?: boolean;
   /**
    * It was sent before, to this run of the daemon (`ReinClient.history`): a start
-   * saved with its draft. Only one that goes on from there is sent it again.
+   * saved with its draft. Only one that goes on from there is sent it again. Empty
+   * where nobody noted the run: it is only looked for.
    */
   sentTo?: string;
   /**
@@ -10909,6 +10914,10 @@ async function runStart(
       waitsForItsComputer();
       if (await untilStartCanResend(key, tempId, false, isItsComputer)) return done();
       continue;
+    }
+    // Nobody has answered yet, so nobody can say which run it is: the first hello does.
+    if (sentTo !== null && app.history === "") {
+      if (await untilStartCanResend(key, tempId, true)) return done();
     }
     if (isForgotten()) return lookForIt(lastError);
     try {
