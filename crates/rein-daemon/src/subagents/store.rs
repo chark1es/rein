@@ -198,6 +198,7 @@ impl SubagentStore {
     }
 
     /// Loads every record, newest first.
+    #[cfg(test)]
     pub async fn load(&self) -> Result<Vec<StoredRecord>, sqlx::Error> {
         self.restore(&mut Vec::new()).await
     }
