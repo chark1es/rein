@@ -1,16 +1,18 @@
 /**
- * A thread row out of sight is not laid out: it stands at the height
- * `--q-row-h` gives it (`.q-inbox .q-row` in quiet.css). A wrong height would
- * move the list by the difference each time a row comes into sight, and the
- * sidebar has scroll anchoring off, so nothing would hide it. This renders
- * the real app in Chromium and compares the two.
+ * The contents of a thread row out of sight are not laid out: they stand at the
+ * height `--q-row-h` gives them, inside the row's own padding (`.q-inbox
+ * .q-row` in quiet.css). A wrong height would move the list by the difference
+ * each time a row comes into sight, and the sidebar has scroll anchoring off,
+ * so nothing would hide it. This renders the real app in Chromium with a list
+ * much longer than the window, and compares rows that were never drawn with
+ * the same rows drawn.
  *
  * It needs a Chromium (see chromiumSweep.ts); with none it fails in CI and is
  * skipped elsewhere.
  */
 import { afterAll, beforeAll, expect, it } from "vitest";
 
-import { type SweepApp, settle, startSweepApp, sweepOrSkip } from "@/test/chromiumSweep";
+import { inApp, type SweepApp, settle, startSweepApp, sweepOrSkip } from "@/test/chromiumSweep";
 
 sweepOrSkip("the height of a thread row out of sight", () => {
   let app: SweepApp;
@@ -24,7 +26,7 @@ sweepOrSkip("the height of a thread row out of sight", () => {
   });
 
   for (const c of [
-    { name: "the sidebar", viewport: { width: 1440, height: 900 }, phone: false },
+    { name: "the sidebar", viewport: { width: 1440, height: 600 }, phone: false },
     { name: "the phone's inbox", viewport: { width: 390, height: 844 }, phone: true },
   ]) {
     it(`is the row's own in ${c.name}`, async () => {
@@ -36,19 +38,41 @@ sweepOrSkip("the height of a thread row out of sight", () => {
       const page = await context.newPage();
       await page.goto(`${app.base}/?mock=1`);
       await settle(page, ".q-inbox .q-row");
-      const rows = await page.evaluate(() =>
-        [...document.querySelectorAll<HTMLElement>(".q-inbox .q-row")].map((row) => {
-          const style = getComputedStyle(row);
-          const given = style.getPropertyValue("--q-row-h").trim();
-          const skips = style.contentVisibility;
-          // Laid out for real, whether or not it is in sight.
-          row.style.contentVisibility = "visible";
-          return { given, skips, own: `${row.getBoundingClientRect().height}px` };
-        }),
+      await inApp(
+        page,
+        `const state = store.getState();
+         const model = Object.values(state.threads).find((thread) => thread.side_chat_of == null);
+         const threads = { ...state.threads };
+         for (let index = 0; index < 150; index += 1) {
+           const { snoozed_until, settled_override, group, ...rest } = model;
+           threads["long_" + index] = {
+             ...rest, thread_id: "long_" + index, title: "Long list " + index, pinned: false,
+             snoozed_until: null, archived_at: undefined, working: false, active_turn_id: null,
+             agent_state: "idle", parent_thread_id: null, section: "active",
+             created_at: new Date(Date.UTC(2020, 0, 1, 0, index)).toISOString(),
+           };
+         }
+         store.store.setState({ ...state, threads });`,
       );
+      await page.waitForFunction(
+        () => document.querySelectorAll('[data-thread-id^="long_"]').length === 150,
+      );
+      const rows = await page.evaluate(() => {
+        const all = [...document.querySelectorAll<HTMLElement>(".q-inbox .q-row")];
+        const skipped = all.filter(
+          (row) => !row.firstElementChild?.checkVisibility({ contentVisibilityAuto: true }),
+        );
+        const unseen = skipped.map((row) => row.getBoundingClientRect().height);
+        for (const row of skipped) row.style.contentVisibility = "visible";
+        return skipped.map((row, index) => ({
+          unseen: unseen[index],
+          drawn: row.getBoundingClientRect().height,
+        }));
+      });
       await context.close();
-      expect(rows.length).toBeGreaterThan(0);
-      for (const row of rows) expect(row).toEqual({ given: row.own, skips: "auto", own: row.own });
+      // Rows that were really skipped, or this compares nothing.
+      expect(rows.length).toBeGreaterThan(20);
+      for (const row of rows) expect(row.unseen).toBe(row.drawn);
     }, 120_000);
   }
 });

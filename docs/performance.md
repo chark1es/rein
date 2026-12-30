@@ -92,9 +92,9 @@ otherwise load it lazily (see below).
   holds are memoised. So another thread's news, or opening the palette, draws no page.
 - **A row's age ticks alone.** Rows take no clock. Each age and "wakes in" label reads one shared
   half-minute clock (`useClockText`) and draws again only when its own words change.
-- **Rows out of sight are not laid out.** `.q-inbox .q-row` has `content-visibility: auto` at the
-  height in `--q-row-h`, and `styles/threadRowHeight.sweep.test.ts` compares that with the real
-  height in Chromium. The rule is off while a row is dragged. Sort stamps and folded search fields are
+- **Rows out of sight are not laid out.** `.q-inbox .q-row` has `content-visibility: auto`, its
+  contents at the height in `--q-row-h` inside the row's padding, and
+  `styles/threadRowHeight.sweep.test.ts` compares rows that were never drawn with the same rows drawn. The rule is off while a row is dragged. Sort stamps and folded search fields are
   kept per summary, so one thread's news or one typed letter does not read every thread again.
 - **Sidebar rows are memoised too.** A row takes its thread, host and computer by identity and opens
   or reads ahead by its own thread id, and a list's drag handlers are one stable object, so one
