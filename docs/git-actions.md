@@ -377,7 +377,12 @@ reason and the same chain.
 
 Every listed path has a checkbox, all on. Taking some out commits only the
 rest, and **Generate** describes only those. A path listed as both staged and
-unstaged is one choice.
+unstaged is one choice. The choice belongs to the branch it was made on: once a
+fresh status names another one, every file is ticked again. It goes along to a
+branch rein makes for the same changes.
+
+A commit forgets the message and the choice it was sent with. What you type
+while it runs is kept for the next one.
 
 - Without **Include unstaged changes** only the staged files are on offer.
 - A commit of chosen files takes each file whole (`git commit --only`), so a
@@ -430,12 +435,16 @@ A message that **Generate** is still writing goes into the panel only while noth
 newer took its place: typing, a commit and another **Generate** each drop it. Closing
 the panel does not.
 
-Once git has made the commit, or accepted the push, nothing after it can turn
-it into a failure: when the new status cannot be read, the answer describes
-the write itself and the next refresh corrects the rest.
+When the new status cannot be read after a commit or push, the answer describes
+the write itself and the next refresh corrects the rest. If the remote address
+changes during a push, check both destinations before trying again. The push
+may already have landed.
 
-Hooks run for the real commit and the real push: rein never passes
-`--no-verify` to them. A hook that fails stops the commit, and its last lines are
+Git runs your hooks for the real commit and push. The pre-push hook
+receives the remote name and URL as usual. The first field on each input line
+for the branch is now the full commit ID, in place of the local branch name.
+The second field still carries the same ID. Hooks that need the destination
+branch can read the third field. A hook that fails stops the commit, and its last lines are
 shown in the panel. A slow hook (a test suite, lint-staged) or an LFS clean filter
 is never cut off at a short deadline: one 30-minute guard against a process that
 never ends covers the whole commit request (staging, hooks and any wait for a
@@ -484,15 +493,20 @@ A `feature` cut from `upstream/main` (the `gh repo fork` layout) therefore
 pushes to `origin`. An explicit value that is not a remote of the workspace
 (`.`, a URL) is refused rather than guessed around. It always names one
 non-forced refspec,
-`refs/heads/<branch>:refs/heads/<branch>`, so `push.default=matching` cannot move
+`<checked-commit>:refs/heads/<branch>`, so `push.default=matching` cannot move
 other branches and a `remote.<name>.push` beginning with `+` cannot force-update
 anything. A branch that tracks nothing, or tracks a branch on the push remote
 (cut from `origin/main`), gets `<remote>/<branch>` as its upstream, because
 the panel's button always asks for it; a branch that tracks another remote
 (`feature` tracking `upstream/main` in a fork) keeps its upstream, so a push
-never rewrites a tracking someone chose on another remote. The decision to push is a dry run of that
-same push against the named remote, which resolves its `pushurl` and any
-`insteadOf` rewrite exactly as the real push does; it never reads
+never rewrites a tracking someone chose on another remote. Git pushes the checked
+commit through the named remote. Rein checks for one effective push address
+immediately before and after the push. Every push covers the named parent branch alone, including pushes before
+a pull request. Rein refuses mirror remotes and disables automatic tag publication.
+If Git's on-demand recursion would publish submodule commits too, publish
+those separately first. The dry run before opening a
+pull request asks the named remote, including its `pushurl`, `pushInsteadOf` and
+`insteadOf` rules. It never reads
 `<remote>/<branch>` or whatever upstream a branch happens to track (the panel's
 ahead/behind counts still follow the branch's tracking upstream): a branch that
 tracks `origin/main` is still published as `origin/<branch>`. The check is a dry run without hooks or
@@ -503,8 +517,10 @@ request asked for it (`set_upstream`), and never moved off another remote. A pus
 (only a [stack restack](forges.md#pull-request-stacks) replaces published commits): when the
 remote has commits the branch does not, the panel says so and asks you to pull
 or rebase. A rejected credential is reported as a credential problem, not a
-generic failure, and any credential-shaped text git prints — including the
-userinfo or query of an echoed URL — is redacted. A URL git prints with raw
+generic failure. Rein hides passwords, URL queries and HTTP user names, which
+can contain tokens. SSH user names stay visible, since changing the login can
+send a push to a different home directory. Changing only the SSH login also
+requires a fresh confirmation. A URL git prints with raw
 whitespace inside its quoted field is replaced whole: no real URL contains raw
 whitespace, and splitting at it would leave the rest of the token in the
 message.

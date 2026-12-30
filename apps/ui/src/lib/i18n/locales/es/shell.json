@@ -413,9 +413,13 @@
       "message": "Este ordenador todavía no puede dejar que sus agentes usen este navegador.",
       "hint": "Actualiza rein en ese ordenador para que sus agentes puedan usar el navegador."
     },
+    "dictationDestinationChanged": {
+      "message": "Cambió el servicio de dictado o su dirección. No se envió la grabación.",
+      "hint": "Restaura el servicio y la dirección originales en Ajustes y vuelve a intentarlo."
+    },
     "localSpeechGuardUnsupported": {
       "message": "Este equipo no puede garantizar que las grabaciones se queden en él.",
-      "hint": "Actualiza rein en el equipo antes de usar el dictado local o eliminar un modelo."
+      "hint": "Actualiza rein en el equipo antes de usar el dictado del equipo o eliminar un modelo."
     },
     "localSpeechUnsupported": {
       "message": "Este ordenador todavía no puede ejecutar modelos de voz.",

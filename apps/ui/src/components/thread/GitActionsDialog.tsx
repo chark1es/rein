@@ -62,14 +62,18 @@ import { placeText } from "@/features/git-actions/place";
 import {
   clearCommitDraft,
   dropCommitMessage,
+  dropStrayExclusions,
   editCommitDraft,
   endGitAction,
+  excludedFor,
   gitActionsApi,
   gitThreadKey,
   noteUnreadPush,
   type PullRequestText,
   readAgain,
   requestTo,
+  type SentCommitDraft,
+  sentCommitDraft,
   setGitStep,
   startCommitMessage,
   startGitAction,
@@ -286,8 +290,11 @@ export function GitActionsDialog({
   const { message } = draft;
   // The chain stages everything, so the panel continuing it starts that way.
   const includeUnstaged = draft.includeUnstaged ?? chain !== undefined;
+  const workspace = summary.workspace_path;
+  /** What was taken out on this branch; what was on another one is not left out here. */
+  const excluded = excludedFor(draft, workspace, status?.branch ?? null);
   const selection: CommitSelection | null = status
-    ? commitSelection(status, includeUnstaged, draft.excluded)
+    ? commitSelection(status, includeUnstaged, excluded)
     : null;
   const paths = selection?.paths ?? null;
 
@@ -301,19 +308,27 @@ export function GitActionsDialog({
   const unread = status !== null && pushes > readAfter;
 
   /** Takes what the person is about to see; `again` when they had seen another one. */
-  const show = useCallback((next: GitThreadStatus, again = false) => {
-    const { status: seen } = latest.current;
-    if (again && seen && movedSince(seen, next)) setWas((first) => first ?? seen);
-    setStatus(next);
-    setNewer(null);
-    latest.current.chain?.onSeen?.(next);
-  }, []);
+  const show = useCallback(
+    (next: GitThreadStatus, again = false) => {
+      const { status: seen } = latest.current;
+      if (again && seen && movedSince(seen, next)) setWas((first) => first ?? seen);
+      dropStrayExclusions(threadId, workspace, next.branch);
+      setStatus(next);
+      setNewer(null);
+      latest.current.chain?.onSeen?.(next);
+    },
+    [threadId, workspace],
+  );
   /** Holds a status nobody asked for against what the person is deciding from. */
-  const offer = useCallback((next: GitThreadStatus, seen: GitThreadStatus | null) => {
-    const moved = seen && movedSince(seen, next);
-    setStatus(moved ? seen : next);
-    setNewer(moved ? { status: next, moved } : null);
-  }, []);
+  const offer = useCallback(
+    (next: GitThreadStatus, seen: GitThreadStatus | null) => {
+      const moved = seen && movedSince(seen, next);
+      if (!moved) dropStrayExclusions(threadId, workspace, next.branch);
+      setStatus(moved ? seen : next);
+      setNewer(moved ? { status: next, moved } : null);
+    },
+    [threadId, workspace],
+  );
 
   /**
    * Reads the status: `asked` by the person, who then sees what it is now, or
@@ -378,7 +393,7 @@ export function GitActionsDialog({
   };
   useWorkspaceUpdates(
     machine,
-    summary.workspace_path,
+    workspace,
     open,
     (update) => {
       if (update.kind === "git_status_changed") changed();
@@ -459,11 +474,11 @@ export function GitActionsDialog({
    */
   const seen = newer || unread || !status ? null : status;
 
-  const committed = (result: GitCommitResult, at: GitThreadStatus) => {
+  const committed = (result: GitCommitResult, at: GitThreadStatus, sent: SentCommitDraft) => {
     statusSeq.current += 1;
     // A hook may have added a commit of its own, which nobody has seen.
     offer(result.status, at);
-    clearCommitDraft(threadId);
+    clearCommitDraft(threadId, sent);
     pushToast({
       title: t("git.committed", { commit: result.short_commit, subject: result.subject }),
       variant: "success",
@@ -486,12 +501,13 @@ export function GitActionsDialog({
     const pin = seen && chainTarget(seen, "commit");
     if (!seen || !pin || !startGitAction(thread, "committing")) return;
     dropCommitMessage(threadId);
+    const sent = sentCommitDraft(threadId);
     setBusy("commit");
     setError(null);
     statusSeq.current += 1;
     try {
       const result = await api.commit(threadId, message, includeUnstaged, paths, pin);
-      committed(result, atPin(seen, pinAfterCommit(pin, result)));
+      committed(result, atPin(seen, pinAfterCommit(pin, result)), sent);
     } catch (cause) {
       failed("commit", cause);
     } finally {
@@ -522,6 +538,7 @@ export function GitActionsDialog({
     let pin = seen && chainTarget(seen, "commit_push");
     if (!seen || !pin || !startGitAction(thread, "committing")) return;
     dropCommitMessage(threadId);
+    const sent = sentCommitDraft(threadId);
     setBusy("both");
     setError(null);
     statusSeq.current += 1;
@@ -529,7 +546,7 @@ export function GitActionsDialog({
     try {
       const result = await api.commit(threadId, message, includeUnstaged, paths, pin);
       pin = pinAfterCommit(pin, result);
-      committed(result, atPin(seen, pin));
+      committed(result, atPin(seen, pin), sent);
       step = "push";
       setGitStep(thread, "pushing");
       pushed(await api.push(threadId, true, pin), atPin(seen, pin));
@@ -583,16 +600,21 @@ export function GitActionsDialog({
     status && selection?.selectable
       ? {
           offered,
-          excluded: new Set(draft.excluded),
+          excluded: new Set(excluded),
           partly: new Set(
             status.staged.paths.filter((path) => status.unstaged.paths.includes(path)),
           ),
           disabled: busy !== null,
           toggle: (path: string) =>
             editCommitDraft(threadId, {
-              excluded: draft.excluded.includes(path)
-                ? draft.excluded.filter((out) => out !== path)
-                : [...draft.excluded, path],
+              excluded: excluded.includes(path)
+                ? excluded.filter((out) => out !== path)
+                : [...excluded, path],
+              // In a rebase no branch is checked out: it stays with the one before.
+              excludedOn:
+                status.branch === null
+                  ? (draft.excludedOn ?? { workspace, branch: "" })
+                  : { workspace, branch: status.branch },
             }),
         }
       : null;

@@ -641,9 +641,13 @@ have access.
 If a removal could not be saved in `devices.json`, the daemon records it in
 `devices.revoked`. Keep both files and their matching `.key` files together.
 Older daemons ignore `direct:` lines that remove a direct pairing while the
-same key keeps its account link. Before downgrading, let the current daemon
-finish saving pending removals. Fix any storage error shown in Settings →
-Remote and verify the device list again after restarting the current version.
+same key keeps its account link. **Downgrade only once `devices.revoked` is
+gone and Settings → Remote shows no pending removal.** If both writes failed,
+the removal may be in memory alone. Keep reind running, fix permissions or
+free disk space and let it retry. Reopen Settings → Remote to check again.
+Never delete the sidecar to force a downgrade. A restored sidecar must be
+newer than the last removal. Follow the [recovery instructions](transport.md#pairing-1)
+if you cannot confirm that.
 
 ## 5. Tests
 

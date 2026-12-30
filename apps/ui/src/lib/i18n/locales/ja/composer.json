@@ -290,6 +290,7 @@
     "start": "音声入力",
     "stop": "停止して文字起こし",
     "transcribing": "文字起こし中…",
+    "starting": "準備中",
     "listening": "聞き取り中",
     "escDiscards": "Esc で破棄",
     "failed": "文字起こしできませんでした",

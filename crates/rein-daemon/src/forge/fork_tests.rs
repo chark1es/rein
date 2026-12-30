@@ -326,7 +326,10 @@ async fn open_into_parent(repo: &Fork, head: &str, fork_default: &str) {
             plan.repo.clone(),
             &plan.push_remote,
             plan.head_repo.as_ref(),
-            Some(&pin),
+            Some((
+                &pin,
+                crate::git_actions::RemotePin::read(&repo.work, &plan.push_remote).unwrap(),
+            )),
             "Grow the widget",
             "Grows the widget.",
             "main",
@@ -787,7 +790,10 @@ async fn open_in_fork(repo: &Fork, plan: &PinnedOpen, head: &str) {
             plan.repo.clone(),
             &plan.push_remote,
             plan.head_repo.as_ref(),
-            Some(&pin),
+            Some((
+                &pin,
+                crate::git_actions::RemotePin::read(&repo.work, &plan.push_remote).unwrap(),
+            )),
             "Grow the widget",
             "Grows the widget.",
             "main",

@@ -17,7 +17,9 @@ use tokio::task::JoinHandle;
 
 use crate::local_servers::{ConnectionServers, LocalServerService};
 use crate::remote::{DeviceRegistry, SessionOrigin};
-use crate::server::{Connection, Outbound, ReplySender, error_frame, response_frame};
+#[cfg(test)]
+use crate::server::Outbound;
+use crate::server::{Connection, ReplySender, error_frame, response_frame};
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
@@ -162,16 +164,16 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
             background,
         } => match deferred.servers.begin_watch(&thread_id) {
             Ok(stopped) => {
-                tokio::spawn(follow(id, thread_id, background, stopped, deferred));
+                crate::server::spawn_checked(follow(id, thread_id, background, stopped, deferred));
             }
             Err(error) => {
-                tokio::spawn(async move {
+                crate::server::spawn_checked(async move {
                     let _ = deferred.replies.send(error_frame(id, error)).await;
                 });
             }
         },
         LocalServersRequest::OpenTunnel { thread_id, port } => {
-            tokio::spawn(async move {
+            crate::server::spawn_checked(async move {
                 let result = deferred
                     .servers
                     .tunnels
@@ -195,7 +197,7 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
             });
         }
         LocalServersRequest::Stop { thread_id, port } => {
-            tokio::spawn(async move {
+            crate::server::spawn_checked(async move {
                 let result = deferred.service.stop_listed(&thread_id, port).await;
                 (deferred.audit)(
                     "local_server.stop",
@@ -277,7 +279,7 @@ async fn follow(
         let Ok(text) = serde_json::to_string(&frame) else {
             continue;
         };
-        if replies.tx.send(Outbound::Text(text)).await.is_err() {
+        if crate::server::check_effect().is_err() || replies.send(text).await.is_err() {
             return;
         }
     }
