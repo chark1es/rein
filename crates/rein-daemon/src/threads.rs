@@ -1336,6 +1336,7 @@ struct Inner {
     start_index: std::sync::Mutex<HashMap<String, ThreadId>>,
     /// No live handle, but these identities are still taken (ADR-302).
     unknown_runs: std::sync::OnceLock<Vec<(ThreadId, Option<ThreadId>)>>,
+    supervisor_only: std::sync::OnceLock<HashMap<ThreadId, crate::journal::QuarantinedThread>>,
     quarantined: std::sync::OnceLock<HashMap<ThreadId, crate::journal::QuarantinedThread>>,
     recovered: std::sync::RwLock<HashMap<ThreadId, ThreadHandle>>,
     ticker: std::sync::Mutex<Option<JoinHandle<()>>>,
@@ -8214,6 +8215,7 @@ impl ThreadManager {
             native_tails: native_tails::NativeTails::default(),
             start_index: std::sync::Mutex::new(HashMap::new()),
             unknown_runs: Default::default(),
+            supervisor_only: Default::default(),
             quarantined: Default::default(),
             recovered: Default::default(),
             ticker: std::sync::Mutex::new(None),
@@ -9722,7 +9724,23 @@ impl ThreadManager {
 
     // The supervisor stores these identities independently of the run JSON.
     // A normal workflow releasing its pause cannot release a repair hold.
-    pub(crate) fn hold_unknown_runs(&self, runs: Vec<(ThreadId, Option<ThreadId>)>) {
+    pub(crate) async fn hold_unknown_runs(&self, runs: Vec<(ThreadId, Option<ThreadId>)>) {
+        // The child itself may have decoded normally. Keep its control
+        // handle private and offer the same read-only recovery as a bad row.
+        let mut rows = HashMap::new();
+        for id in runs.iter().filter_map(|(_, id)| id.as_ref()) {
+            if self.quarantined(id) {
+                continue;
+            }
+            let handle = self.inner.threads.lock().await.get(id.as_str()).cloned();
+            if let Some(handle) = handle {
+                rows.insert(
+                    id.clone(),
+                    crate::journal::QuarantinedThread::from(&handle.read().await.meta),
+                );
+            }
+        }
+        let _ = self.inner.supervisor_only.set(rows);
         let _ = self.inner.unknown_runs.set(runs);
     }
 
@@ -19640,6 +19658,14 @@ impl ThreadManager {
         for handle in handles {
             let record = handle.read().await;
             let meta = &record.meta;
+            if self.inner.supervisor_held(&meta.thread_id)
+                && !self
+                    .recovered()
+                    .get(&meta.thread_id)
+                    .is_some_and(|saved| Arc::ptr_eq(saved, &handle))
+            {
+                continue;
+            }
             let now = self.now();
             if (!filter.include_snoozed && is_snoozed(&record.state, now))
                 || (!filter.include_children
@@ -21270,7 +21296,7 @@ impl Inner {
             .get()
             .into_iter()
             .flat_map(|held| held.values())
-            .filter(|row| row.owes_parent())
+            .filter(|row| (row.delegated || row.run.get().is_some()) && row.owes_parent())
             .filter(move |row| {
                 row.run.get().is_some_and(|run| &run.parent == parent)
                     || row
@@ -33915,6 +33941,7 @@ mod tests {
         let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
         assert!(manager.owns_damaged_descendant(&parent));
         assert_eq!(manager.held_child_count(&parent), 0);
+        assert!(!manager.blocked_by_child(&parent));
         manager.hold_recovered_run(
             &meta.thread_id,
             crate::journal::HeldRun {
@@ -33932,6 +33959,39 @@ mod tests {
                 .await,
             Err(ManagerError::Conflict(_))
         ));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_supervisor_only_hold_can_be_found_and_read_without_running_the_child() {
+        let host = HostId::new("host_test");
+        let id = ThreadId::new("child");
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let mut meta =
+            ThreadMeta::for_tests(id.clone(), host.clone(), HarnessKind::Codex, Utc::now());
+        let parent = ThreadId::new("parent");
+        meta.parent_thread_id = Some(parent.clone());
+        journal.upsert_thread(&meta).await.unwrap();
+        let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+        manager
+            .hold_unknown_runs(vec![(parent.clone(), Some(id.clone()))])
+            .await;
+        let all = ThreadFilter {
+            include_children: true,
+            ..Default::default()
+        };
+        assert!(manager.list_threads(&all).await.is_empty());
+        assert_eq!(manager.damaged_count(), 1);
+        assert_eq!(
+            manager.recovery_list(None).await.unwrap()[0].reason,
+            "supervisor"
+        );
+        manager.retry_damaged_thread(&id).await.unwrap();
+        assert_eq!(manager.damaged_count(), 0);
+        assert!(manager.get_thread(&id, 0).await.is_ok());
+        assert_eq!(manager.list_threads(&all).await.len(), 1);
+        assert!(manager.inner.handle(&id).await.is_err());
+        assert!(manager.blocked_by_child(&parent));
         manager.shutdown().await;
     }
 
@@ -34005,8 +34065,23 @@ mod tests {
             .await
             .unwrap();
         assert!(manager.retry_damaged_thread(&id).await.is_err());
+        sqlx::query("UPDATE daemon_wire_events SET event_json=json_set(event_json,'$.thread_id','another') WHERE seq=3")
+            .execute(pool).await.unwrap();
+        let rein_protocol::ResponseBody::DamagedThreadExport { events, note, .. } =
+            manager.export_damaged_thread(&id, 0).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(events.len(), 1);
+        assert!(note.contains("[2, 3]"));
         sqlx::query("UPDATE daemon_wire_events SET event_json=? WHERE seq=2")
             .bind(serde_json::to_string(&delta("middle")).unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(manager.retry_damaged_thread(&id).await.is_err());
+        sqlx::query("UPDATE daemon_wire_events SET event_json=? WHERE seq=3")
+            .bind(serde_json::to_string(&delta("last")).unwrap())
             .execute(pool)
             .await
             .unwrap();

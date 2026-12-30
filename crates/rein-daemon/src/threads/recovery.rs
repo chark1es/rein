@@ -106,6 +106,56 @@ fn failure(error: impl std::fmt::Display) -> ManagerError {
     )
 }
 
+/// The row key alone cannot establish whose message is in the payload.
+fn belongs_to(event: &Event, id: &ThreadId) -> bool {
+    match event {
+        Event::ThreadUpserted(summary) => &summary.thread_id == id,
+        Event::HarnessSwitched { thread_id, .. }
+        | Event::ThreadMoved { thread_id, .. }
+        | Event::TurnStarted { thread_id, .. }
+        | Event::MessageDelta { thread_id, .. }
+        | Event::ItemCompleted { thread_id, .. }
+        | Event::ToolCall { thread_id, .. }
+        | Event::Plan { thread_id, .. }
+        | Event::ApprovalRequested { thread_id, .. }
+        | Event::ApprovalResolved { thread_id, .. }
+        | Event::GuestRequested { thread_id, .. }
+        | Event::GuestRequestResolved { thread_id, .. }
+        | Event::TurnCompleted { thread_id, .. }
+        | Event::ThreadRewound { thread_id, .. }
+        | Event::RewindFellBack { thread_id, .. }
+        | Event::AgentStateChanged { thread_id, .. }
+        | Event::UsageLimitHit { thread_id, .. }
+        | Event::SystemNotice { thread_id, .. }
+        | Event::Error {
+            thread_id: Some(thread_id),
+            ..
+        }
+        | Event::MemoryChanged {
+            thread_id: Some(thread_id),
+            ..
+        }
+        | Event::SubagentSpawned {
+            parent_thread_id: thread_id,
+            ..
+        }
+        | Event::SubagentUpdated {
+            parent_thread_id: thread_id,
+            ..
+        }
+        | Event::SubagentFinished {
+            parent_thread_id: thread_id,
+            ..
+        }
+        | Event::NativeSubagentUpdated { thread_id, .. }
+        | Event::CompactionRecorded { thread_id, .. }
+        | Event::CompactionUpdated { thread_id, .. }
+        | Event::SecretRequested { thread_id, .. }
+        | Event::SecretRequestResolved { thread_id, .. } => thread_id == id,
+        _ => true,
+    }
+}
+
 fn reason(row: &crate::journal::QuarantinedThread) -> (&'static str, &'static str) {
     if row.lifecycle_error {
         (
@@ -142,10 +192,19 @@ impl ThreadManager {
         self.recovered().contains_key(id)
     }
 
+    fn damaged_rows(&self) -> impl Iterator<Item = &crate::journal::QuarantinedThread> {
+        self.inner
+            .quarantined
+            .get()
+            .into_iter()
+            .chain(self.inner.supervisor_only.get())
+            .flat_map(|rows| rows.values())
+    }
+
     pub(crate) fn damaged_count(&self) -> u32 {
-        self.inner.quarantined.get().map_or(0, |rows| {
-            u32::try_from(rows.len().saturating_sub(self.recovered().len())).unwrap_or(u32::MAX)
-        })
+        let count = self.inner.quarantined.get().map_or(0, HashMap::len)
+            + self.inner.supervisor_only.get().map_or(0, HashMap::len);
+        u32::try_from(count.saturating_sub(self.recovered().len())).unwrap_or(u32::MAX)
     }
 
     fn damaged(&self, id: &ThreadId) -> Result<&crate::journal::QuarantinedThread, ManagerError> {
@@ -153,8 +212,28 @@ impl ThreadManager {
             .quarantined
             .get()
             .and_then(|rows| rows.get(id))
+            .or_else(|| self.inner.supervisor_only.get()?.get(id))
             .filter(|_| !self.recovered().contains_key(id))
             .ok_or_else(|| ManagerError::NotFound("This thread is not awaiting recovery.".into()))
+    }
+
+    fn damage_reason(
+        &self,
+        row: &crate::journal::QuarantinedThread,
+    ) -> (&'static str, &'static str) {
+        if self
+            .inner
+            .supervisor_only
+            .get()
+            .is_some_and(|held| held.contains_key(&row.id))
+        {
+            (
+                "supervisor",
+                "The child’s saved supervisor record is unreadable. You can recover its history, but its work stays on hold.",
+            )
+        } else {
+            reason(row)
+        }
     }
 
     fn recovery_pool(&self) -> Result<&sqlx::SqlitePool, ManagerError> {
@@ -226,18 +305,12 @@ impl ThreadManager {
         .await
         .ok()
         .map(|counts| counts.into_iter().collect::<HashMap<_, _>>());
-        for row in self
-            .inner
-            .quarantined
-            .get()
-            .into_iter()
-            .flat_map(|held| held.values())
-        {
+        for row in self.damaged_rows() {
             let id = &row.id;
             if self.recovered().contains_key(id) {
                 continue;
             }
-            let (code, message) = reason(row);
+            let (code, message) = self.damage_reason(row);
             let last_activity = sqlx::query_scalar::<_, String>(
                 "SELECT json_extract(event_json, '$.last_activity')
                    FROM daemon_wire_events WHERE thread_id = ?
@@ -313,14 +386,14 @@ impl ThreadManager {
             next_seq = seq;
             bytes += size;
             match raw.and_then(|raw| serde_json::from_str::<Event>(raw).ok()) {
-                Some(event) => events.push(SeqEvent { seq, event }),
-                None => missing.push(seq),
+                Some(event) if belongs_to(&event, id) => events.push(SeqEvent { seq, event }),
+                _ => missing.push(seq),
             }
         }
-        let mut note = reason(held).1.to_owned();
+        let mut note = self.damage_reason(held).1.to_owned();
         if !missing.is_empty() {
             note.push_str(&format!(
-                " Unreadable event sequences {missing:?} were omitted."
+                " Unreadable or mismatched event sequences {missing:?} were omitted."
             ));
         }
         Ok(ResponseBody::DamagedThreadExport {
@@ -357,6 +430,13 @@ impl ThreadManager {
                 .read_wire_page(id, cursor, 128, 1024 * 1024)
                 .await
                 .map_err(failure)?;
+            if page
+                .events
+                .iter()
+                .any(|wire| &wire.thread_id != id || !belongs_to(&wire.event, id))
+            {
+                return Err(failure("event owner does not match this conversation"));
+            }
             if !page.more {
                 break;
             }

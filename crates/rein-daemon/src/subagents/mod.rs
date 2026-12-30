@@ -506,12 +506,14 @@ impl SubagentManager {
         let stored = store.restore(&mut reserved).await.map_err(|e| {
             SubagentError::Internal(format!("could not read the subagent store: {e}"))
         })?;
-        threads.hold_unknown_runs(
-            reserved
-                .iter()
-                .map(|run| (run.parent.clone(), run.child.clone()))
-                .collect(),
-        );
+        threads
+            .hold_unknown_runs(
+                reserved
+                    .iter()
+                    .map(|run| (run.parent.clone(), run.child.clone()))
+                    .collect(),
+            )
+            .await;
         Ok(SupervisorRecovery {
             store,
             reserved,
