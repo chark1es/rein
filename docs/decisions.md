@@ -23198,12 +23198,17 @@ hold, buttons that did nothing.
   noted as the palette is asked for, by the wrapper that is always there: the palette's own code may still have to
   load, under a frame that covers the thread. A card under the composer's suggestions, a dialog or the find bar
   cannot be seen. Approve and Deny go when that request is settled, and never move to the next.
-- **The chords belong to the thread's card only.** They stand down while the focus is in any other request, and
-  under the composer's suggestions. The rule goes by where a card is, not by a list of kinds: whatever stands
-  over the message box, floats over the page, or is a section or a form with a primary button of its own.
+- **The chords are for the thread's card, and the rule names where they work.** The focus has to be on the page
+  itself, in the card, on a tab, or on something in the transcript that only unfolds (`RESTS` in
+  `approvalShortcut.ts`). Three reviews each found another button that a list of exceptions had missed.
+- **What is asked has to be readable.** The browser is asked what lies at nine points of the command's visible
+  part. It does not matter what covers it. A browser that cannot say gets no chord and no palette command. A
+  plan is shown as it was written until the code that draws it is there.
 - **An answer is decided when its press begins** (`usePress`, ADR-301), also when its card has given way to
   another by the release. The approval's card, a question's choices, a guest's message, a shared tool's card and
-  the phone's sheet use it. A saved copy's buttons are replaced once the thread was read, and neither the focus
+  the phone's sheet use it, and so do the other answers: a waiting device, an outside agent's sign-in, an app's
+  or a secret's request, a queued message and Resume now. The answer's own words, and whether it could be given,
+  are part of what a press is about. A saved copy's buttons are replaced once the thread was read, and neither the focus
   nor a held key goes over to the new ones.
 - **Two guards for a held key, each for what the other leaves.** `keepFocus` drops the repeats of a key that was
   pressed on something else, on every control and field. `usePress` makes one press of a key held on the same
@@ -23215,7 +23220,9 @@ hold, buttons that did nothing.
   OpenCode and ACP agents nobody can say. There, and while a session may still be starting, the looser mode is
   named until the turn is over. That can be too careful, never too reassuring.
 - **Every summary counts, not only the last.** They are noted as they are folded in, before a flush keeps only the
-  newest one: while a window sleeps, a thread can go to Full access and back.
+  newest one: while a window sleeps, a thread can go to Full access and back. A page of a slow read never puts an
+  older summary in place of one that came meanwhile. When a snapshot stands in for what was missed, a turn that
+  ran through the gap may have any mode: the control says "Maybe Full access", which claims neither.
 - **A re-run names its commit.** `ForgeRerunChecks.expected_head` is optional, and `ForgeChecks.rerun.at_head`
   says that the daemon reads it. An older daemon is asked as before, and the page says that the newest commit
   runs.
