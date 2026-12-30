@@ -927,11 +927,12 @@ impl Inner {
         if let Some(told) = self.worktree_restored.get() {
             told(thread_id.clone(), checkout.clone());
         }
+        // Also after a Stop during the checkout: the folder is back, and nothing
+        // would run its setup later.
         if let Some(hook) = self
             .worktree_hook
             .get()
             .filter(|_| person_started && !target.foreign)
-            && self.still_asked_for(handle, start).await
         {
             let (inner, hook) = (Arc::clone(self), Arc::clone(hook));
             let target = target.recorded(&checkout);

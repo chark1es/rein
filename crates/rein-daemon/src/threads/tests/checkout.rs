@@ -176,6 +176,27 @@ impl Fixture {
             .expect("list")
     }
 
+    /// A startup that carries a turn and has not looked at the folder yet.
+    async fn starting(&self) -> (ThreadHandle, u64, Arc<TurnDispatch>) {
+        let handle = self.manager.inner.handle(&self.thread_id).await;
+        let handle = handle.expect("thread");
+        let mut record = handle.lock().await;
+        if let Some(previous) = record.session.generation() {
+            drop(record.detach_session(previous));
+        }
+        let generation = record.next_session_gen();
+        record.session = SessionSlot::Starting(generation);
+        let turn = record.begin_turn(
+            self.manager.now(),
+            UserInput {
+                text: "go on".into(),
+                attachments: Vec::new(),
+            },
+        );
+        drop(record);
+        (handle, generation, turn)
+    }
+
     async fn send(&mut self) -> TurnStatus {
         self.manager
             .send_message(&self.thread_id, "go on".into(), Vec::new())
@@ -190,23 +211,7 @@ async fn stop_while_waiting_for_the_folder_leaves_the_worktree_removed() {
     let fixture = Fixture::new().await;
     fixture.clear();
     let manager = &fixture.manager;
-    let handle = manager.inner.handle(&fixture.thread_id).await.unwrap();
-    let (generation, turn) = {
-        let mut record = handle.lock().await;
-        if let Some(previous) = record.session.generation() {
-            drop(record.detach_session(previous));
-        }
-        let generation = record.next_session_gen();
-        record.session = SessionSlot::Starting(generation);
-        let turn = record.begin_turn(
-            manager.now(),
-            UserInput {
-                text: "go on".into(),
-                attachments: Vec::new(),
-            },
-        );
-        (generation, turn)
-    };
+    let (handle, generation, turn) = fixture.starting().await;
     let folder = fixture.creator.hold_folder(&fixture.path).await;
     let mut ready = std::pin::pin!(manager.inner.worktree_ready(&handle, generation));
     tokio::select! {
@@ -219,6 +224,25 @@ async fn stop_while_waiting_for_the_folder_leaves_the_worktree_removed() {
     drop(folder);
     ready.await;
     assert!(!fixture.path.exists());
+    manager.shutdown().await;
+}
+
+/// The checkout cannot be interrupted, and once it is there no later message
+/// brings the folder back again: its setup runs now or never.
+#[tokio::test]
+async fn stop_during_the_checkout_still_runs_the_setup() {
+    let fixture = Fixture::new().await;
+    let setups = Arc::new(Setups::default());
+    let manager = &fixture.manager;
+    manager.set_worktree_hook(Arc::clone(&setups) as Arc<dyn WorktreeHook>);
+    fixture.clear();
+    let (handle, generation, turn) = fixture.starting().await;
+    manager.set_worktree_restored(Arc::new(move |_, _| {
+        assert!(matches!(turn.stop(), StopOutcome::StoppedBeforeSend));
+    }));
+    manager.inner.worktree_ready(&handle, generation).await;
+    assert!(fixture.path.join("work.txt").is_file());
+    setups.reach(1).await;
     manager.shutdown().await;
 }
 
