@@ -481,10 +481,12 @@ Rules:
   For other refusals of the current state, `revoked` and `unsupported version`
   keep their words and the rest close with `session expired`. An older daemon
   drops the socket after reading the stale `Open`. One close preserves
-  the ticket. Two such closes count as expiry only when each `Open` carried
-  the ticket, while no other path carries the session, and never a relay
-  restart. The browser transport then starts a fresh session in place, without
-  backoff, when it had not opened yet; otherwise it closes with the
+  the ticket. Losing several paths with outstanding `Open` requests still
+  counts only once. Expiry requires a second silent close on a ticketed
+  `Open` sent after the first close. Neither a relay restart nor a close
+  while another path carries the session counts. On expiry the browser
+  transport starts a fresh session in place without backoff if it had
+  not opened yet. Otherwise it closes with the
   `sessionExpired` kind, which the client reconnects on at once (a second
   expiry within 5 s of the last is treated as a loop and backs off).
 - **A restarting relay.** A relay socket closed with 1012 (`relay_restarting`)
@@ -1074,9 +1076,8 @@ on restart. A registry replacement acknowledges the sidecar revision before
 deleting it. Every later save retains that revision, even with no devices
 left. Each new sidecar advances its timestamp by at least one millisecond
 even when the clock moves backwards. A copy of the same file cannot undo
-a later pairing. Older daemons
-can still read all live grants, but a rewrite by one that lacks the revision
-field loses the marker. Without a marker the daemon applies all removals.
+a later pairing. Older daemons can still read all live grants, but a
+rewrite by one that lacks the revision field loses the marker. Without a marker the daemon applies all removals.
 
 If the daemon cannot read the sidecar or its revision predates the one the
 registry already applied, it blocks device access and pairing (ADR-303).
