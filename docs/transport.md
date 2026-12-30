@@ -482,7 +482,9 @@ Rules:
   keep their words and the rest close with `session expired`. An older daemon
   drops the socket after reading the stale `Open`. One close preserves
   the ticket. Losing several paths with outstanding `Open` requests still
-  counts only once. Expiry requires a second silent close on a ticketed
+  counts only once. Before the first Welcome the engine retries one of
+  those paths once, even if a path that never sent its Open fails last.
+  Expiry requires a second silent close on a ticketed
   `Open` sent after the first close. Neither a relay restart nor a close
   while another path carries the session counts. On expiry the browser
   transport starts a fresh session in place without backoff if it had
