@@ -23,13 +23,15 @@ import {
   stepMatch,
 } from "@/lib/threadFind";
 import {
+  beginJump,
   closeThreadFind,
   endJump,
   type FindJump,
-  loseJump,
+  leaveJump,
   refineJump,
   revealToolForFind,
   setThreadFindQuery,
+  settleJump,
   useThreadFind,
 } from "./store";
 
@@ -80,8 +82,15 @@ function holds(element: HTMLElement, match: FindMatch): boolean {
 
 function jumpText(jump: FindJump, failed: boolean) {
   if (jump.state === "gone") return "find.gone";
+  if (jump.state === "there") return "find.none";
   return failed ? "find.unread" : "find.looking";
 }
+
+const SAID = {
+  looking: "find.saidLooking",
+  gone: "find.saidGone",
+  there: "find.none",
+} as const;
 
 function clearHighlights(): void {
   const api = highlights();
@@ -130,6 +139,7 @@ export function ThreadFindBar({
   // The message a search result named (ADR-314). Until Find stands on it, no
   // match is current: another message with the same words is not what was chosen.
   const jump = open ? find.jump : null;
+  const jumping = jump?.state;
   const looking = jump?.state === "looking" ? jump : null;
   const failed = useApp((state) => state.logs[threadId]?.earlierFailed === true);
   /** What is loaded is the thread as the daemon has it, not this device's copy. */
@@ -203,16 +213,18 @@ export function ThreadFindBar({
   // when a rewind took the thread's end away while older pages were read.
   const begun = useRef<{ target: object; end: string | undefined } | null>(null);
   useEffect(() => {
-    if (!looking || !live) return;
+    if (!looking) return;
+    beginJump(looking);
+    if (!live) return;
     const { target } = looking;
     if (begun.current?.target !== target) begun.current = { target, end: turns.at(-1)?.id };
     const { end } = begun.current;
     if (end !== undefined && !turns.some((turn) => turn.id === end)) {
-      loseJump(looking);
+      settleJump(looking, "gone");
       return;
     }
     if (!landing) {
-      if (atStart) loseJump(looking);
+      if (atStart) settleJump(looking, "gone");
       return;
     }
     if (index < 0) {
@@ -225,13 +237,16 @@ export function ThreadFindBar({
       window.dispatchEvent(
         new CustomEvent(FIND_ROW_EVENT, { detail: { threadId, row: landing.row } }),
       );
+      settleJump(looking, "there");
+      return;
     }
-    endJump(looking);
-  }, [looking, live, atStart, landing, index, turns, threadId, find.query]);
+    // Only once the place is held: the search goes on from it, not from its first match.
+    if (place !== null && place.query === find.query && place.id === currentId) endJump(looking);
+  }, [looking, live, atStart, landing, index, turns, threadId, find.query, place, currentId]);
   // Another thread was opened: this jump is not taken up on the way back.
   const elsewhere = find.jump !== null && find.threadId !== threadId ? find.jump : null;
   useEffect(() => {
-    if (elsewhere) endJump(elsewhere);
+    if (elsewhere) leaveJump(elsewhere);
   }, [elsewhere]);
 
   // Each open (and Cmd+F again while open) focuses the field with its text selected.
@@ -257,7 +272,6 @@ export function ThreadFindBar({
   // count beside it goes on by itself while a reply streams, unsaid (ADR-315).
   const [said, setSaid] = useState("");
   const searching = jump === null && !hasMatch && moreToRead;
-  const jumping = jump?.state;
   // biome-ignore lint/correctness/useExhaustiveDependencies: another query, a step and the end of a search are the triggers
   useEffect(() => {
     if (searching) return;
@@ -266,7 +280,7 @@ export function ThreadFindBar({
       !open || !find.query.trim()
         ? ""
         : jumping
-          ? t(jumping === "gone" ? "find.saidGone" : "find.saidLooking")
+          ? t(SAID[jumping])
           : matches.length === 0
             ? t("find.none")
             : t("find.said", {
@@ -327,10 +341,11 @@ export function ThreadFindBar({
   // Move to the current match: reveal its tool call, have the stream render
   // its row, then mark and centre it once the row is on screen. Only when it
   // is another match, or the person asked: a running reply makes new matches
-  // many times a second, and the reader may have scrolled on (ADR-295).
+  // many times a second, and the reader may have scrolled on (ADR-295). A jump
+  // moves nothing before it has ended on its message: it may still be given up.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `currentId` and `steps` are the triggers
   useEffect(() => {
-    if (!open) return;
+    if (!open || jumping) return;
     const { current } = latest.current;
     revealToolForFind(current?.toolCallId ?? null);
     if (!current) {
@@ -348,7 +363,7 @@ export function ThreadFindBar({
       cancelAnimationFrame(first);
       cancelAnimationFrame(second);
     };
-  }, [open, currentId, steps, threadId, paint]);
+  }, [open, currentId, steps, threadId, paint, jumping]);
 
   // What the thread added since is marked too, and nothing moves for it.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `matches` is the trigger

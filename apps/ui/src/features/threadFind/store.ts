@@ -25,12 +25,13 @@ export type ThreadFindState = {
   /**
    * The message a search result named (ADR-314), until Find stands on it.
    * `looking` reads older pages for it. `gone` says it is not in the thread any
-   * more, and no other match is chosen in its place. A new query ends it.
+   * more, and `there` that it is on screen without the words marked: no other
+   * match is chosen in its place. A new query ends it.
    */
   jump: FindJump | null;
 };
 
-export type FindJump = { target: FindTarget; state: "looking" | "gone" };
+export type FindJump = { target: FindTarget; state: "looking" | "gone" | "there" };
 
 const NONE_CLOSED: ReadonlySet<string> = new Set();
 
@@ -85,9 +86,24 @@ export function endJump(jump: FindJump): void {
   if (state.jump === jump) set({ ...state, jump: null });
 }
 
-/** `jump`'s message is not in the thread any more. */
-export function loseJump(jump: FindJump): void {
-  if (state.jump === jump) set({ ...state, jump: { ...jump, state: "gone" } });
+/** Where `jump` ended without a match to stand on. */
+export function settleJump(jump: FindJump, end: "gone" | "there"): void {
+  if (state.jump === jump) set({ ...state, jump: { ...jump, state: end } });
+}
+
+/** Jumps their own thread took up. */
+const begun = new WeakSet<FindTarget>();
+
+export function beginJump(jump: FindJump): void {
+  begun.add(jump.target);
+}
+
+/**
+ * Another thread is on screen: `jump` is not taken up on the way back. One not
+ * begun yet belongs to the thread that is about to open.
+ */
+export function leaveJump(jump: FindJump): void {
+  if (begun.has(jump.target)) endJump(jump);
 }
 
 export function closeThreadFind(): void {

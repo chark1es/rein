@@ -131,6 +131,24 @@ describe("Find opened on a search result (ADR-314)", () => {
     expect(getThreadFind().jump).toBeNull();
   });
 
+  it("is not ended by the thread that is on its way out", () => {
+    mock.log = { earlier: 40, loaded: true };
+    const view = render(bar(newest, "before"));
+    act(() => openThreadFind("th", "deploy", target));
+    expect(getThreadFind().jump).not.toBeNull();
+    mock.log = { loaded: true };
+    view.rerender(bar([...older, ...newest]));
+    expect(rows).toEqual([1]);
+  });
+
+  it("shows the message, and no other one, when the words cannot be found in it", () => {
+    mock.log = { loaded: true };
+    render(bar([reply("u1", "m1", "deploy before"), reply("u4", "m6", "rewritten since")]));
+    act(() => openThreadFind("th", "deploy", target));
+    expect(rows).toEqual([1]);
+    expect(count()).toBe("No matches");
+  });
+
   it("waits for the thread itself where only this device's copy is on screen", () => {
     mock.log = { loaded: true, cached: true };
     const view = render(bar([...older, ...newest]));
