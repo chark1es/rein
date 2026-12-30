@@ -104,7 +104,7 @@ header counts the thread's pending comments, so switching files or modes never h
 are still writing waits on its file and scope while you look at others, and so does an unsaved edit of a
 saved one. All of these are kept on this device until you send or delete them, so a reload or a
 restart brings them back ([what is kept](#what-is-kept-on-this-device)); diff contents are always
-re-read from git. Two windows on one thread show the same comments.
+re-read from git. Two windows on one thread show the same comments, and only one of them can send each.
 
 **Send to agent** appends one plain-text context block per comment to the thread's composer draft:
 
@@ -128,14 +128,22 @@ and workspace (or thread) they belong to. After a reload or a restart, open the 
 are there once the computer answers.
 
 - **An edit never overwrites a newer file by itself.** It comes back as an unsaved tab and its file is
-  read. If the file changed meanwhile, the tab says so, and saving asks which side to keep, as for any
-  other conflict. If the file already holds your text, the tab is simply saved.
-- **They go when you save, send, close without saving or delete them.** Signing out forgets them, and
-  removing a computer forgets that computer's, as with saved threads. So does a month without a change.
-- **Some work cannot be kept:** edits past about a million characters in all, storage that is full or
-  blocked, a file another window has other unsaved text for, a computer you added over SSH, and files
-  made to hold secrets (`.env`, private keys, credential files). It stays in the window, and a browser
-  asks before you close or reload the page. The desktop and phone apps have no such question.
+  read. If the file changed meanwhile, or is no text file any more, the tab says so, and saving asks
+  which side to keep, as for any other conflict. If the file already holds your text, the tab is
+  simply saved.
+- **Another branch is named.** When the folder is on another branch than the one you began an edit on, a
+  line above the editor says both.
+- **They go when you save, send, close without saving or delete them.** Signing out forgets all of them,
+  and removing a computer on this device forgets that computer's, in every window. So does a month
+  without a change, also while the app stays open.
+- **A computer that refuses this device hides them.** The notice after the thread list offers them for
+  copying or discarding. After 7 days the version an edit was based on goes, and the lines a comment
+  quotes; your words stay. If the computer accepts this device again, such an edit is a conflict.
+- **Some work is not kept:** edits past about 20 million characters in all, storage that is full or
+  blocked, a file another window has other unsaved text for, a computer you added over SSH, and
+  anything that may hold a secret, by the file's name or by what the text says. It stays in the
+  window, and a browser asks before you close or reload the page. It also asks when what you typed a
+  moment ago is still being stored. The desktop and phone apps have no such question.
 
 ## Reading the pane
 
