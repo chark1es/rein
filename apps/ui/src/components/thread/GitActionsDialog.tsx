@@ -351,13 +351,14 @@ export function GitActionsDialog({
   // is a real state, not a reason to fall back to the thread's old branch.
   const detached = status !== null && status.branch === null;
   const branch = status ? status.branch : (summary.branch ?? null);
-  const canPush = !running && !loading && !detached && branch !== null;
+  const canPush = !running && !loading && !detached && branch !== null && !status?.index_lock;
   const unchosen = selection?.unchosen ?? null;
   const canCommit =
     message.trim().length > 0 &&
     !running &&
     !loading &&
     !detached &&
+    !status?.index_lock &&
     !selection?.none &&
     unchosen === null;
   const runChain = () => {
@@ -476,6 +477,11 @@ export function GitActionsDialog({
                     </div>
                   ))}
                 </LoadingState>
+              ) : null}
+              {status?.index_lock ? (
+                <p className="q-git-note" role="status">
+                  {t("git.indexLocked", { path: status.index_lock })}
+                </p>
               ) : null}
               {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
               {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}

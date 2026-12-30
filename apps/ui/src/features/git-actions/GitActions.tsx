@@ -451,7 +451,7 @@ function ThreadGitActions({
     ) => {
       const pinned = options.pinned ?? status;
       const pinnedForge = options.pinnedForge ?? forge;
-      if (!pinned || running) return;
+      if (!pinned || running || status?.index_lock || pinned.index_lock) return;
       if (!options.confirmed && pushesToDefaultBranch(pinned, action, pinnedForge)) {
         setConfirming({ action, status: pinned, forge: pinnedForge });
         return;
@@ -555,6 +555,7 @@ function ThreadGitActions({
   };
 
   const reasonText = (reason: MenuReason): string => {
+    if (reason === "indexLocked") return t("git.indexLocked", { path: status?.index_lock });
     if (reason === "noAccount" && forge.kind === "no_account") {
       return t("gitButton.reason.noAccount", { forge: forgeLabel(forge.repo.forge) });
     }
@@ -575,6 +576,7 @@ function ThreadGitActions({
 
   const hintText = (action: QuickAction): string | null => {
     if (action.kind !== "hint") return null;
+    if (action.hint === "indexLocked") return t("git.indexLocked", { path: status?.index_lock });
     if (action.hint === "unavailable" && statusError) {
       return t("gitButton.hint.unavailableBecause", { error: shown(statusError) });
     }

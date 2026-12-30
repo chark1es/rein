@@ -3101,7 +3101,7 @@ fn a_commit_only_pin_ignores_the_remote() {
 }
 
 #[test]
-fn passive_status_waits_for_the_linked_index_before_running_any_filter() {
+fn a_persistent_linked_index_lock_leaves_status_visible_and_read_only() {
     let repo = Repo::new();
     let trees = tempfile::tempdir().unwrap();
     let linked = trees.path().join("linked");
@@ -3112,23 +3112,21 @@ fn passive_status_waits_for_the_linked_index_before_running_any_filter() {
     assert_ne!(index, repo.path().join(".git/index"));
     let lock = index.with_file_name("index.lock");
     std::fs::write(&lock, "held").unwrap();
-    let from = git::spawns_under(&linked);
+    std::fs::write(nested.join("notes"), "still visible").unwrap();
+    let before = std::fs::read(&index).unwrap();
+    let status = passive_status(&nested).unwrap();
+    assert_eq!(status.branch.as_deref(), Some("linked"));
+    assert_eq!(status.untracked.paths, ["notes"]);
+    assert_eq!(status.index_lock.as_deref(), lock.to_str());
+    assert!(!status.can_pull);
+    assert_eq!(std::fs::read(&index).unwrap(), before);
     assert!(matches!(
-        passive_status(&nested),
+        network_guard(&nested, "pushing"),
         Err(GitActionError::Locked { .. })
     ));
-    assert!(
-        !git::invocations(&linked)[from..]
-            .iter()
-            .any(|s| s.contains("update-index") || s.contains("diff-files"))
-    );
     assert_eq!(std::fs::read_to_string(&lock).unwrap(), "held");
     std::fs::remove_file(lock).unwrap();
-    let before = std::fs::read(&index).unwrap();
-    assert_eq!(
-        passive_status(&nested).unwrap().branch.as_deref(),
-        Some("linked")
-    );
+    assert_eq!(passive_status(&nested).unwrap().index_lock, None);
     assert_eq!(std::fs::read(index).unwrap(), before);
 }
 

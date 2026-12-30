@@ -102,6 +102,7 @@ export type QuickHint =
   | "unavailable"
   | "detached"
   | "operation"
+  | "indexLocked"
   | "diverged"
   | "behind"
   | "noRemote"
@@ -364,6 +365,7 @@ export function resolveQuickAction(
     return hint("commit", statusError ? "unavailable" : "loading");
   }
   // A rebase or cherry-pick also detaches HEAD; the operation is the reason.
+  if (status.index_lock) return hint("commit", "indexLocked");
   if (status.operation !== null) return hint("commit", "operation");
   if (status.branch === null) return hint("commit", "detached");
 
@@ -444,6 +446,7 @@ export type MenuReason =
   | "loading"
   | "detached"
   | "operation"
+  | "indexLocked"
   | "clean"
   | "behind"
   | "noRemote"
@@ -468,6 +471,7 @@ export function buildMenuItems(
   const common = (): MenuReason | null => {
     if (busy) return "busy";
     if (!status) return "loading";
+    if (status.index_lock) return "indexLocked";
     if (status.operation !== null) return "operation";
     if (status.branch === null) return "detached";
     return null;

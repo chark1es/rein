@@ -67,6 +67,10 @@ impl GitChangeSet {
 /// The state of a thread workspace as `git` reports it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct GitThreadStatus {
+    /// A persistent checkout lock. Show this status read-only until refreshed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub index_lock: Option<String>,
     /// The full commit at confirmation, empty on an unborn branch. Absent on older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

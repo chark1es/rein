@@ -1397,8 +1397,17 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
 }
 
 fn passive_status(workspace: &Path) -> Result<GitThreadStatus, GitActionError> {
-    reads::wait_for_index(workspace)?;
-    read_status(workspace, true)
+    let lock = match reads::wait_for_index(workspace) {
+        Ok(()) => None,
+        Err(GitActionError::Locked { path, .. }) => Some(path),
+        Err(other) => return Err(other),
+    };
+    let mut status = read_status(workspace, true)?;
+    if lock.is_some() {
+        status.index_lock = lock;
+        status.can_pull = false;
+    }
+    Ok(status)
 }
 
 fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitActionError> {
@@ -1533,6 +1542,7 @@ fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitAc
             .join()
             .map_err(|_| GitActionError::Local("worktree read stopped".into()))??;
         Ok::<_, GitActionError>(GitThreadStatus {
+            index_lock: None,
             head_commit: Some(start.head.clone().unwrap_or_default()),
             branch,
             upstream,
@@ -3201,6 +3211,7 @@ fn push_command_args(branch: &str, remote: &str) -> Vec<String> {
 /// Check the operation markers without a file scan. Unlike a best-effort
 /// status label, an unreadable marker must stop the action.
 fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
+    reads::wait_for_index(workspace)?;
     operation_guard(workspace, action, &CommitBudget::start())
 }
 

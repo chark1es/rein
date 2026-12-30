@@ -10,6 +10,10 @@ import type { MissingWorktree } from "./MissingWorktree";
  */
 export type GitThreadStatus = { 
 /**
+ * A persistent checkout lock. Show this status read-only until refreshed.
+ */
+index_lock?: string, 
+/**
  * The full commit at confirmation, empty on an unborn branch. Absent on older peers.
  */
 head_commit?: string, 
