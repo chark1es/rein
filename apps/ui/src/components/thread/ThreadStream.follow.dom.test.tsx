@@ -9,8 +9,12 @@ import type { PendingMessage, StreamTurn } from "@/lib/store/projection";
 const virtual = vi.hoisted(() => ({
   scrollToIndex: vi.fn(),
   scrollToEnd: vi.fn(),
+  scrollToOffset: vi.fn(),
   cancelScroll: vi.fn(),
 }));
+/** What a suggested prompt adds to the composer's height. */
+const offer = vi.hoisted(() => ({ room: 0 }));
+vi.mock("./offeredRoom", () => ({ offeredRoom: () => offer.room }));
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) =>
@@ -30,7 +34,7 @@ vi.mock("@tanstack/react-virtual", () => ({
     measureElement: () => undefined,
     containerRef: () => undefined,
     scrollToIndex: virtual.scrollToIndex,
-    scrollToOffset: () => undefined,
+    scrollToOffset: virtual.scrollToOffset,
     scrollToEnd: virtual.scrollToEnd,
     cancelScroll: virtual.cancelScroll,
     scrollOffset: 0,
@@ -292,6 +296,47 @@ describe("ThreadStream leaves the end on the reader's intent", () => {
     fireEvent.wheel(scroller, { deltaY: -40 });
     resized(column);
     runFrames();
+    expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ThreadStream and a suggested prompt under it", () => {
+  afterEach(() => {
+    offer.room = 0;
+  });
+
+  it("leaves the words where they are, and goes on following", () => {
+    const { scroller, column } = mount();
+    // The offer came: the scroller is 72 px shorter, and its end that much further.
+    offer.room = 72;
+    layout(scroller, { top: 4_500, client: 428 });
+    resized(scroller);
+    runFrames();
+    expect(virtual.scrollToEnd).not.toHaveBeenCalled();
+    expect(virtual.scrollToOffset).not.toHaveBeenCalled();
+    // A pin still settling would have gone on to the end.
+    expect(virtual.cancelScroll).toHaveBeenCalled();
+    fireEvent.scroll(scroller);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+
+    // An image decoded: as far as before, short of the end by the offer.
+    layout(scroller, { top: 4_500, height: 5_200, client: 428 });
+    resized(column);
+    expect(virtual.scrollToOffset).toHaveBeenCalledWith(4_700);
+
+    // Gone again: the end itself.
+    offer.room = 0;
+    layout(scroller, { top: 4_500, height: 5_200 });
+    resized(scroller);
+    expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("goes to the end itself for Jump to latest", () => {
+    const { scroller } = mount();
+    offer.room = 72;
+    layout(scroller, { top: 3_000, client: 428 });
+    fireEvent.wheel(scroller, { deltaY: -40 });
+    fireEvent.click(screen.getByRole("button", { name: "Jump to latest" }));
     expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
   });
 });

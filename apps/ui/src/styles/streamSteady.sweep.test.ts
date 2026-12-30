@@ -30,7 +30,11 @@ const SHOW = `
     ({ id, startedAt: at, status, items, usage: null, changes: null });
   const reply = Array.from({ length: 60 }, (_, index) => "Paragraph " + index + ".").join("\\n\\n");
   const working = { working: true, agent_state: "thinking" };
-  const done = { working: false, agent_state: "done" };
+  const done = { working: false, agent_state: "done", suggested_prompt: undefined };
+  // It comes by itself, a moment after the reply: one line, and one that wraps.
+  const suggest = (text) => ({ suggested_prompt: { text, turn_id: "sweep_" + text.length } });
+  const offered = suggest("Run the terminal tests on Windows too");
+  const longOffer = suggest("Add a test that replays an old proof after the nonce rotates, and check that both the desktop and the phone refuse it, then run the whole suite again");
   const running = [turn("sweep_1", "running", [said("ask", "user", "Go on"), said("reply", "assistant", reply, true)])];
   const finished = [turn("sweep_1", "completed", [said("ask", "user", "Go on"), said("reply", "assistant", reply, false)])];
 `;
@@ -77,13 +81,26 @@ sweepOrSkip("the thread holds still", () => {
       const words = '[data-find-item="reply"] .stream-prose p';
       await inApp(page, `${SHOW} show(running, [], working);`);
       const before = await topOf(page, words);
-      await inApp(page, `${SHOW} show(finished, [], done);`);
-      const after = await topOf(page, words);
+      // The reply ends with the daemon's prediction of the next prompt under it
+      // at once, with none, and with one that comes later or is a longer one.
+      for (const state of [
+        "{ ...done, ...offered }",
+        "done",
+        "{ ...done, ...offered }",
+        "{ ...done, ...longOffer }",
+        "done",
+      ]) {
+        await inApp(page, `${SHOW} show(finished, [], ${state});`);
+        const after = await topOf(page, words);
+        expect(await page.locator("textarea[data-suggestion]").count(), state).toBe(
+          state === "done" ? 0 : 1,
+        );
+        expect(Math.abs(after - before), state).toBeLessThanOrEqual(0.5);
+      }
       // The end stayed in sight, or this measured nothing.
       expect(await page.locator(".q-stream-jump-btn").count()).toBe(0);
       expect(before).toBeGreaterThan(0);
       expect(before).toBeLessThan(viewport.height);
-      expect(Math.abs(after - before)).toBeLessThanOrEqual(0.5);
       await page.context().close();
     }, 120_000);
 
@@ -91,7 +108,7 @@ sweepOrSkip("the thread holds still", () => {
       const page = await open(viewport, phone);
       await inApp(
         page,
-        `${SHOW} show(finished, [{ id: "sent", text: "Thanks", attachments: [], at, sending: true }], done);`,
+        `${SHOW} show(finished, [{ id: "sent", text: "Thanks", attachments: [], at, sending: true }], { ...done, ...offered });`,
       );
       const before = await topOf(page, ".q-bubble");
       await inApp(

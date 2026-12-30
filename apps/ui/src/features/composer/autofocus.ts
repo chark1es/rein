@@ -21,6 +21,17 @@ if (typeof document !== "undefined") {
   };
   const quiet = { capture: true, passive: true } as const;
   document.addEventListener("pointerdown", note(true), quiet);
+  // A press on what has focus already moves none, and is the pointer's all the same.
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      const active = document.activeElement;
+      if (!nowhere(active) && event.target instanceof Node && active?.contains(event.target)) {
+        person.focusedByPointer = true;
+      }
+    },
+    quiet,
+  );
   // A click is later than its press: a long press, or a drag that ended here.
   document.addEventListener("click", note(true), quiet);
   document.addEventListener("keydown", note(false), quiet);

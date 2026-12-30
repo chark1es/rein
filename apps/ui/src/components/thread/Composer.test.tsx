@@ -347,6 +347,7 @@ import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { pushStash, readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
 import { approvalDrafts, queuedEdits } from "@/lib/sideDrafts";
 import { Composer } from "./Composer";
+import { offeredRoom } from "./offeredRoom";
 import { resetEditSaves } from "./queuedEditSave";
 
 // The thread loader's own production list, not a hand-written superset.
@@ -5611,6 +5612,74 @@ it("writes in the direction of the words in the box", () => {
   expect(textarea().getAttribute("dir")).toBe("auto");
 });
 
+describe("a suggested prompt and the thread above the composer", () => {
+  /** The composer's height as laid out, and the observer that reports it. */
+  let height = 50;
+  let report: () => void = () => undefined;
+  const suggested = { suggested_prompt: { text: "Run the tests", turn_id: "turn_9" } };
+
+  beforeEach(() => {
+    height = 50;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private readonly callback: () => void;
+        constructor(callback: () => void) {
+          this.callback = callback;
+        }
+        observe(target: Element) {
+          if (target.tagName !== "FIELDSET") return;
+          report = this.callback;
+          report();
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(() => height);
+  });
+
+  const box = (over: Partial<ThreadSummary>) => (
+    <WorkspaceFilesContext.Provider value={fileLister}>
+      <Composer summary={{ ...summary, agent_state: "done", ...over }} />
+    </WorkspaceFilesContext.Provider>
+  );
+
+  it("says how much of the composer's height the offer is, while there is one", () => {
+    const view = render(box({}));
+    expect(offeredRoom()).toBe(0);
+    view.rerender(box(suggested));
+    height = 122;
+    report();
+    expect(offeredRoom()).toBe(72);
+    // The person's own words are not the offer's.
+    typeInto(textarea(), "no, something else");
+    expect(offeredRoom()).toBe(0);
+    view.unmount();
+    expect(offeredRoom()).toBe(0);
+  });
+
+  it("takes no room for one that was there when the thread opened", () => {
+    height = 122;
+    render(box(suggested));
+    expect(offeredRoom()).toBe(0);
+  });
+
+  it("offers nothing while a message is on its way, and again if it was not sent", () => {
+    const pending = { id: "p1", text: "go", attachments: [], at: "", sending: true };
+    mock.state.logs[THREAD] = { ...log([]), pending: [pending] };
+    const view = render(box(suggested));
+    expect(textarea().hasAttribute("data-suggestion")).toBe(false);
+    view.unmount();
+    mock.state.logs[THREAD] = {
+      ...log([]),
+      pending: [{ ...pending, sending: false, unsent: true }],
+    };
+    render(box(suggested));
+    expect(textarea().hasAttribute("data-suggestion")).toBe(true);
+  });
+});
+
 describe("a key held down in the composer", () => {
   const stashChord = { key: "s", code: "KeyS", ctrlKey: true };
 
@@ -5688,7 +5757,10 @@ describe("the approve and deny shortcuts from the composer", () => {
     expect(reachesPage(textarea(), approve)).toBe(false);
     // Deleting is still the browser's to do.
     expect(fireEvent.keyDown(textarea(), deny)).toBe(true);
-    // Another thread's box is another box.
+    // Another thread's box is another box, once a click on its row took the
+    // focus out of this one and opening it put the focus back in.
+    const row = document.body.appendChild(document.createElement("button"));
+    row.focus();
     view.rerender(
       <WorkspaceFilesContext.Provider value={fileLister}>
         <Composer
@@ -5696,7 +5768,30 @@ describe("the approve and deny shortcuts from the composer", () => {
         />
       </WorkspaceFilesContext.Provider>,
     );
+    row.remove();
+    textarea().focus();
     expect(reachesPage(textarea(), approve)).toBe(true);
+    expect(reachesPage(textarea(), deny)).toBe(true);
+  });
+
+  it("answer an approval that comes up in a thread a click just opened", () => {
+    // jsdom's main pointer is fine, as a desktop's: opening takes the focus.
+    const row = document.body.appendChild(document.createElement("button"));
+    const thread = (over: Partial<ThreadSummary>) => (
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, ...over }} />
+      </WorkspaceFilesContext.Provider>
+    );
+    const view = render(thread({ agent_state: "idle" }));
+    typeInto(textarea(), "for the first thread");
+    fireEvent.pointerDown(row);
+    row.focus();
+    fireEvent.click(row);
+    view.rerender(thread({ thread_id: "thread_other", agent_state: "thinking" }));
+    expect(document.activeElement).toBe(textarea());
+    view.rerender(thread({ thread_id: "thread_other", agent_state: "awaiting_approval" }));
+    expect(reachesPage(textarea(), approve)).toBe(true);
+    row.remove();
   });
 
   it("never answer in a thread that was moved on to with the focus still in the box", () => {
@@ -5770,7 +5865,8 @@ describe("the box when its thread or its text changes", () => {
       </>
     );
     const root = createRoot(container);
-    act(() => root.render(pane(THREAD)));
+    // Awaited, so its own look is over before the switch.
+    await act(async () => root.render(pane(THREAD)));
     expect(box()).toBe("words of the first");
     // Outside `act`, which would run every effect before anything looks.
     const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
@@ -5808,6 +5904,8 @@ describe("the box when its thread or its text changes", () => {
 
   it("keeps the box's room while it is measured elsewhere, so the thread stays at its end", () => {
     const rooms: string[] = [];
+    // jsdom knows `field-sizing`; this is for a browser that does not.
+    vi.stubGlobal("CSS", { escape: CSS.escape, supports: () => false });
     vi.spyOn(HTMLTextAreaElement.prototype, "offsetHeight", "get").mockReturnValue(63);
     const measured = vi
       .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
