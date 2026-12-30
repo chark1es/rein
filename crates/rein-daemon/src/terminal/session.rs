@@ -1812,6 +1812,10 @@ impl Session {
 
     /// Applies the smallest attached viewport to the PTY and the grid.
     fn apply_smallest_size(&self) {
+        // Serialize the choice with both writes. A concurrent change may
+        // update the viewer list now, but it will recompute the minimum
+        // after this resize. Never hold viewers while taking the screen.
+        let pty = lock(&self.pty);
         let target = {
             let viewers = lock(&self.viewers);
             let cols = viewers.values().map(|entry| entry.cols).min();
@@ -1821,18 +1825,21 @@ impl Session {
         let Some((cols, rows)) = target else {
             return;
         };
-        self.resize(cols, rows);
+        self.resize_locked(pty.as_deref(), cols, rows);
     }
 
     /// Resizes the PTY and the screen model.
     pub fn resize(&self, cols: u16, rows: u16) {
+        self.resize_locked(lock(&self.pty).as_deref(), cols, rows);
+    }
+
+    fn resize_locked(&self, pty: Option<&(dyn MasterPty + Send)>, cols: u16, rows: u16) {
         let (cols, rows) = {
             let mut screen = lock(&self.screen);
             screen.vt.resize(cols, rows);
             (screen.vt.cols(), screen.vt.rows())
         };
-        let pty = lock(&self.pty);
-        let Some(pty) = pty.as_ref() else {
+        let Some(pty) = pty else {
             // The close path already dropped the master.
             return;
         };
@@ -3690,6 +3697,35 @@ mod tests {
             Box::new(ReapedChild),
             writer,
         ))
+    }
+
+    #[test]
+    fn a_concurrent_resize_cannot_apply_an_old_minimum_last() {
+        let session = output_session();
+        session.add_viewer(1, 140, 30, true, viewer().0);
+        session.add_viewer(2, 120, 40, true, viewer().0);
+        // Stop the first resize just before it can change the grid. It
+        // must already own the PTY until both sizes have been applied.
+        let grid = lock(&session.screen);
+        let first = Arc::clone(&session);
+        let one = std::thread::spawn(move || first.resize_viewer(1, 110, 48));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while try_lock(&session.pty).is_some() {
+            assert!(Instant::now() < deadline, "resize did not reserve the PTY");
+            std::thread::yield_now();
+        }
+        let second = Arc::clone(&session);
+        let two = std::thread::spawn(move || second.resize_viewer(2, 90, 55));
+        while lock(&session.viewers)[&2].cols != 90 {
+            assert!(Instant::now() < deadline, "second viewport was blocked");
+            std::thread::yield_now();
+        }
+        drop(grid);
+        assert!(one.join().unwrap() && two.join().unwrap());
+        let info = session.info();
+        assert_eq!((info.cols, info.rows), (90, 48));
+        let size = lock(&session.pty).as_ref().unwrap().get_size().unwrap();
+        assert_eq!((size.cols, size.rows), (90, 48));
     }
 
     #[tokio::test]
