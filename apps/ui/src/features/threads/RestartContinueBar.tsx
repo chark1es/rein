@@ -44,6 +44,9 @@ export function RestartContinueBar({ summary }: { summary: ThreadSummary }) {
     );
   });
   if (!supported || !interrupted || summary.active_turn_id) return null;
+  // The summary can arrive before the interrupted question's transcript.
+  // Generic Continue would consume the question without displaying it.
+  if (interrupted.question_id && !question) return null;
   if (question) {
     return (
       <InterruptedQuestion
