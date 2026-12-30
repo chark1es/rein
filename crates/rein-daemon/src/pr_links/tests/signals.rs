@@ -1056,3 +1056,30 @@ async fn restart_does_not_repeat_an_accepted_approval() {
     restored.poll_once().await;
     assert_eq!(messages(&sink).len(), 2);
 }
+
+#[tokio::test]
+async fn losing_a_jobless_workflow_needs_a_real_report_before_one_completion() {
+    use rein_forge::{WorkflowRun, WorkflowRuns};
+    let failed = check("failed", ForgeCheckStatus::Failure, Some(false), Some(3));
+    let (service, source, sink) = watching(|state| {
+        state.checks = checks("sha-1", vec![failed.clone()]);
+        state.signals.workflows = WorkflowRuns::Unfinished(vec![WorkflowRun {
+            id: "123".into(),
+            name: "queued".into(),
+            url: None,
+        }]);
+    })
+    .await;
+    source.set(|state| {
+        state.checks = checks("sha-1", Vec::new());
+        state.signals.workflows = WorkflowRuns::Unfinished(vec![]);
+    });
+    service.poll_once().await;
+    service.poll_once().await;
+    assert!(messages(&sink).is_empty());
+    source.set(|state| state.checks = checks("sha-1", vec![failed]));
+    service.poll_once().await;
+    service.poll_once().await;
+    assert_eq!(messages(&sink).len(), 1);
+    assert!(messages(&sink)[0].contains("other checks"));
+}

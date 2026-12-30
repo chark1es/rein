@@ -3587,6 +3587,14 @@ impl WatchedPr {
             // baseline would wake "checks finished" now and replay every
             // failure as new on the next full read, so the checks this
             // watcher already knows stay its baseline.
+            // A remembered failure can keep a completion due, but only
+            // an actual job in this read can establish that CI finished.
+            let reported = next
+                .checks
+                .checks
+                .iter()
+                .take(next.checks.checks.len().saturating_sub(next.synthetic))
+                .any(|check| check.expected != Some(true));
             let mut failure_seen = has_open_failure(&next.checks)
                 || (prior_failure
                     && matches!(
@@ -3623,7 +3631,8 @@ impl WatchedPr {
                 next.mergeable = baseline.mergeable;
             }
             let (passed, newly_passed) = passed_checks(watch.seen.passed.as_ref(), &next.checks);
-            let mut events = events_between(baseline, &next, prior_failure, newly_passed);
+            let mut events =
+                events_between(baseline, &next, prior_failure && reported, newly_passed);
             let mut memory = baseline.memory.clone();
             events.extend(memory.advance(&next, &pr_url(&next), new_head, viewer, now));
             next.memory = memory;
