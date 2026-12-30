@@ -677,6 +677,22 @@ describe("review comments kept on this device", () => {
     expect(shown()).toEqual(["Make it const\n\nRename it"]);
   });
 
+  it("keep both texts where one has the other in it, and one where nothing was typed", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    await settled();
+    const other = await otherWindow();
+    const shown = () => other.listReviewComments(thread, HOST).map(({ text }) => text);
+    other.editReviewComment(id, "merge it");
+    updateReviewComment(id, "never merge it");
+    await vi.waitFor(() => expect(shown()).toEqual(["never merge it"]), { timeout: 2_000 });
+    // Saved as it was when it was opened, it leaves the other window's words alone.
+    other.updateReviewComment(id, input.text);
+    expect(shown()).toEqual(["never merge it"]);
+    other.updateReviewComment(id, "merge it");
+    expect(shown()).toEqual(["never merge it\n\nmerge it"]);
+  });
+
   it("show how their edit goes on where another window had read it, untouched", async () => {
     await open();
     const { id } = addReviewComment(input);
