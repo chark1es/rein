@@ -11,6 +11,7 @@
 //! timeout. Repositories go into one rein-managed folder, `~/rein` unless the
 //! person picks another ([`ProjectService::managed_root`]).
 
+mod browse;
 mod clone;
 pub mod repo;
 
@@ -832,38 +833,15 @@ impl ProjectService {
                 "Pick a folder.",
             ));
         }
-        let mut entries = Vec::new();
         let reader = std::fs::read_dir(&path).map_err(|error| {
             invalid(
                 format!("cannot read {}: {error}", path.display()),
                 "rein needs read access to this folder.",
             )
         })?;
-        for entry in reader.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if name.starts_with('.') {
-                continue;
-            }
-            // Follow symlinks so a linked code folder still shows up.
-            let child = entry.path();
-            if !child.is_dir() {
-                continue;
-            }
-            entries.push(DirectoryEntry {
-                git: child.join(".git").exists(),
-                path: child.display().to_string(),
-                name,
-            });
-        }
-        entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
-        entries.truncate(MAX_ENTRIES);
+        let (entries, git) = browse::entries(&path, reader);
         Ok(DirectoryListing {
-            git: path.join(".git").exists(),
+            git,
             parent: path.parent().map(|parent| parent.display().to_string()),
             home: self.home.display().to_string(),
             path: path.display().to_string(),
