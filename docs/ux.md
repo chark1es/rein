@@ -311,7 +311,7 @@ Desktop and browser notifications, and when they stay quiet, are in
 - `⌘/` opens the shortcut sheet. Shortcuts are discoverable in tooltips and the palette; no hidden modes.
 - A command that does not apply right now (approve with nothing pending, settle with no thread) leaves the key alone, so the browser or the focused editor still gets it. Code editors and the terminal handle their own chords first.
 - A shortcut never reaches what lies behind an open dialog, sheet or menu, nor the thread under a new-thread draft. Over them work only the palette, the shortcut sheet, the theme, the appearance reset and Undo. From the palette, a shortcut that goes to another page or thread works too, and closes it.
-- Every shortcut is remappable in Settings → Shortcuts (stored per device). A new binding must include `⌘`/`Ctrl` and may not collide with another command. The registry in `apps/ui/src/lib/keybindings.ts` is the default.
+- Every shortcut is remappable in Settings → Shortcuts (stored per device). A new binding must include `⌘`/`Ctrl` and may not collide with another command. The registry in `apps/ui/src/lib/keybindings.ts` is the default. A saved binding this version cannot read, because another tab runs a newer one, does nothing here and is kept through an edit or a reset of another command. **Reset all** clears it too.
 - On the web build, browser-reserved combinations (`⌘N`, `⌘T`, `⌘W`, `Ctrl⇧N` in some browsers) cannot be intercepted; use the palette there.
 
 ### Shortcut map
