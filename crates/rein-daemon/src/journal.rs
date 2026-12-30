@@ -4395,6 +4395,12 @@ async fn delta_cursor(conn: &mut sqlx::SqliteConnection) -> Result<i64, JournalE
     Ok(after)
 }
 
+struct Completion {
+    seq: i64,
+    // Keep the cursor even for a damaged event, never a deletion key.
+    reply: Option<(ThreadId, TurnId, String)>,
+}
+
 /// A completed message never changes. Only another compactor moving the
 /// cursor can invalidate this discovery before the write.
 async fn completed_messages(
@@ -4402,15 +4408,12 @@ async fn completed_messages(
     after: i64,
     through: i64,
     limit: usize,
-) -> Result<Vec<sqlx::sqlite::SqliteRow>, JournalError> {
+) -> Result<Vec<Completion>, JournalError> {
     // The completed messages walk their own partial index (ADR-110) in
     // sequence order, so a pass reads only finished messages, never the
     // deltas between them.
-    let completed = sqlx::query(
-        "SELECT seq, thread_id,
-                json_extract(event_json, '$.turn_id') AS turn_id,
-                json_extract(event_json, '$.item.item_id') AS item_id,
-                json_extract(event_json, '$.item.text') <> '' AS has_text
+    let mut rows = sqlx::query(
+        "SELECT seq, thread_id, event_json
            FROM daemon_wire_events INDEXED BY idx_daemon_wire_events_messages
           WHERE json_extract(event_json, '$.type') = 'item_completed'
             AND json_extract(event_json, '$.item.kind') = 'message'
@@ -4421,8 +4424,32 @@ async fn completed_messages(
     .bind(after)
     .bind(through)
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-    .fetch_all(&mut *conn)
-    .await?;
+    .fetch(&mut *conn);
+    use futures::TryStreamExt as _;
+    let mut completed = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        let reply = match row
+            .try_get::<&str, _>("event_json")
+            .ok()
+            .and_then(|value| serde_json::from_str::<Event>(value).ok())
+        {
+            Some(Event::ItemCompleted {
+                thread_id,
+                turn_id,
+                item: Item::Message { item_id, text, .. },
+                ..
+            }) if !text.is_empty()
+                && row.try_get::<&str, _>("thread_id")? == thread_id.as_str() =>
+            {
+                Some((thread_id, turn_id, item_id))
+            }
+            _ => None,
+        };
+        completed.push(Completion {
+            seq: row.try_get("seq")?,
+            reply,
+        });
+    }
     Ok(completed)
 }
 
@@ -4430,27 +4457,18 @@ async fn compact_deltas_on(
     held: &HashSet<ThreadId>,
     conn: &mut sqlx::SqliteConnection,
     after: i64,
-    completed: Vec<sqlx::sqlite::SqliteRow>,
+    completed: Vec<Completion>,
     limit: usize,
 ) -> Result<DeltaCompaction, JournalError> {
     let mut done = DeltaCompaction::default();
     let mut last = after;
-    for row in completed {
-        let seq: i64 = row.try_get("seq")?;
+    for Completion { seq, reply } in completed {
         last = seq;
         done.walked += 1;
-        let has_text: Option<i64> = row.try_get("has_text")?;
-        let (Some(turn_id), Some(item_id)) = (
-            row.try_get::<Option<String>, _>("turn_id")?,
-            row.try_get::<Option<String>, _>("item_id")?,
-        ) else {
+        let Some((thread_id, turn_id, item_id)) = reply else {
             continue;
         };
-        if has_text != Some(1) {
-            continue;
-        }
-        let thread_id: String = row.try_get("thread_id")?;
-        if !held.is_empty() && held.contains(&ThreadId::new(&thread_id)) {
+        if held.contains(&thread_id) {
             continue;
         }
         // Every delta of this reply in this turn before its completion, but
@@ -4467,10 +4485,10 @@ async fn compact_deltas_on(
                   ORDER BY seq
                   LIMIT -1 OFFSET 1)",
         )
-        .bind(&thread_id)
+        .bind(thread_id.as_str())
         .bind(&item_id)
         .bind(seq)
-        .bind(&turn_id)
+        .bind(turn_id.as_str())
         .execute(&mut *conn)
         .await?
         .rows_affected();
@@ -8657,6 +8675,22 @@ mod tests {
                 return removed;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_completion_never_replaces_the_streamed_text() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let id = ThreadId::new("damaged");
+        journal
+            .append(&meta("damaged"), &[], &long_turn(&id, 1, 4, "reply"))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE daemon_wire_events SET event_json=json_set(event_json,'$.item.role','invalid') WHERE json_extract(event_json,'$.item.item_id')='reply'").execute(&journal.pool).await.unwrap();
+        assert!(journal.read_wire_since(&id, 0).await.is_err());
+        assert_eq!(
+            compact_all_deltas(&journal, journal.head().await.unwrap(), 1).await,
+            0
+        );
     }
 
     #[tokio::test]
