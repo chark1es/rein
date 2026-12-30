@@ -2523,6 +2523,27 @@ fn a_prepared_push_rechecks_the_address_and_sends_the_confirmed_oid_to_git_and_t
     );
 }
 
+#[tokio::test]
+async fn a_checkout_change_after_publication_does_not_deny_the_push() {
+    let (repo, bare) = repo_with_remote();
+    let head = repo.head();
+    repo.git(&["branch", "other"]);
+    write_hook_in(
+        &repo.path().join(".git/hooks"),
+        "pre-push",
+        "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/other\n",
+    );
+    let error = push_for_pull_request(repo.path(), "origin", "main")
+        .await
+        .unwrap_err();
+    assert_eq!(bare_head(bare.path(), "main"), head);
+    assert!(error.to_string().contains("confirmed the push"), "{error}");
+    assert!(
+        error.to_string().contains("No pull request was opened"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_remote_changed_during_push_warns_that_the_push_may_have_landed() {
     let (repo, bare) = repo_with_remote();

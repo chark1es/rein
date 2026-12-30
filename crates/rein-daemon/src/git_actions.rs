@@ -4441,7 +4441,9 @@ fn push_pr_checked(
     if set_upstream {
         track_after_push(workspace, branch, remote, &destination);
     }
-    unchanged()?;
+    unchanged().map_err(|_| GitActionError::Conflict(
+        "Git confirmed the push, but the checkout or destination could no longer be verified. No pull request was opened. Refresh Git status before trying again.".into(),
+    ))?;
     Ok((true, head, writer))
 }
 
