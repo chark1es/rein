@@ -3,6 +3,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { clientFor, getClient } from "@/lib/store/appStore";
 import { splitThreadId } from "@/lib/store/machines";
+import { dropWithOwner, threadKey } from "@/lib/store/pageOwner";
 
 /**
  * An image an agent showed by path, as the thread's daemon answered for it
@@ -24,6 +25,7 @@ export type ResolvedImage =
  */
 type Answer = { image: Promise<ResolvedImage>; expiresAt: number };
 const answered = new Map<string, Answer>();
+dropWithOwner(answered);
 const MAX_ANSWERED = 300;
 
 /** How long a "missing / too large / not an image" answer is trusted. */
@@ -40,7 +42,7 @@ function nameOf(path: string): string {
 }
 
 export function resolveMessageImage(threadId: string, path: string): Promise<ResolvedImage> {
-  const key = `${threadId}\u0000${path}`;
+  const key = threadKey(threadId, path);
   const known = answered.get(key);
   if (known && known.expiresAt > Date.now()) return known.image;
   if (known) answered.delete(key);

@@ -36,6 +36,7 @@ import {
   loadMemorySettings,
   type MemoryState,
   type MemoryView,
+  patchHere,
   patchMemory,
   remember,
   sendMemoryRequest,
@@ -45,6 +46,7 @@ import {
 
 /** Saves a settings change. Returns the error, if any, for the caller to show. */
 export async function saveMemorySettings(update: MemorySettingsUpdate): Promise<ProtoError | null> {
+  const patchMemory = patchHere();
   setPending("settings", true);
   try {
     const body = expectBody(
@@ -68,6 +70,7 @@ export async function setMemoryEnabled(enabled: boolean): Promise<void> {
 }
 
 export async function setProjectExcluded(key: string, excluded: boolean): Promise<void> {
+  const patchMemory = patchHere();
   setPending(`project:${key}`, true);
   try {
     const body = expectBody(
@@ -89,6 +92,7 @@ export async function setProjectExcluded(key: string, excluded: boolean): Promis
 export async function applyProjectAction(
   action: MemoryProjectAction,
 ): Promise<MemoryProjectOutcome> {
+  const patchMemory = patchHere();
   setPending("project-identity", true);
   try {
     const body = expectBody(await sendMemoryRequest({ type: "project", action }), "memory_project");
@@ -139,6 +143,7 @@ export async function loadProjectNotes(
 }
 
 export async function loadMemoryStats(): Promise<void> {
+  const patchMemory = patchHere();
   try {
     const body = expectBody(await sendMemoryRequest({ type: "stats" }), "memory_stats");
     patchMemory({ stats: body.stats, statsError: null });
@@ -154,6 +159,7 @@ export async function exportMemory(): Promise<MemoryExport> {
 }
 
 export async function deleteAllMemory(scope: MemoryDeleteScope): Promise<number> {
+  const patchMemory = patchHere();
   setPending("delete-all", true);
   try {
     const body = expectBody(
@@ -171,6 +177,7 @@ export async function deleteAllMemory(scope: MemoryDeleteScope): Promise<number>
 }
 
 export async function loadMoreMemories(): Promise<void> {
+  const patchMemory = patchHere();
   const cursor = getMemoryState().nextCursor;
   if (!cursor || getMemoryState().moreLoading) return;
   const token = latestListRead();
@@ -216,6 +223,7 @@ export function setMemoryFilter(filter: Partial<MemoryState["filter"]>): void {
 }
 
 export async function loadRevisions(id: MemoryId): Promise<void> {
+  const patchMemory = patchHere();
   try {
     const body = expectBody(await sendMemoryRequest({ type: "revisions", id }), "memory_revisions");
     patchMemory({ revisions: { ...getMemoryState().revisions, [id]: body.revisions } });
@@ -225,11 +233,12 @@ export async function loadRevisions(id: MemoryId): Promise<void> {
 }
 
 async function change(id: string, kind: string, request: MemoryRequest): Promise<Memory | null> {
+  const patch = patchHere();
   setPending(`${id}:${kind}`, true);
   try {
     const body = await sendMemoryRequest(request);
     if (body.type === "memory_item") {
-      remember(body.memory);
+      remember(body.memory, patch);
       void loadRevisions(body.memory.id);
       return body.memory;
     }
@@ -240,10 +249,11 @@ async function change(id: string, kind: string, request: MemoryRequest): Promise
 }
 
 export async function createMemory(draft: MemoryDraft): Promise<Memory> {
+  const patch = patchHere();
   setPending("create", true);
   try {
     const body = expectBody(await sendMemoryRequest({ type: "create", draft }), "memory_item");
-    remember(body.memory);
+    remember(body.memory, patch);
     void loadMemories();
     return body.memory;
   } finally {
@@ -275,10 +285,11 @@ export async function setMemoryArchived(id: MemoryId, archived: boolean): Promis
 }
 
 export async function deleteMemory(id: MemoryId): Promise<void> {
+  const patch = patchHere();
   setPending(`${id}:delete`, true);
   try {
     await sendMemoryRequest({ type: "delete", id });
-    forget(id);
+    forget(id, patch);
     void loadMemories();
   } finally {
     setPending(`${id}:delete`, false);
@@ -310,14 +321,15 @@ export async function reviewMemory(
   id: MemoryId,
   decision: MemoryReviewDecision,
 ): Promise<Memory | null> {
+  const patch = patchHere();
   setPending(`${id}:review`, true);
   try {
     const body = await sendMemoryRequest({ type: "review", id, decision });
     if (body.type === "memory_item") {
-      remember(body.memory);
-      if (body.memory.id !== id) forget(id);
+      remember(body.memory, patch);
+      if (body.memory.id !== id) forget(id, patch);
     } else {
-      forget(id);
+      forget(id, patch);
     }
     void loadMemories();
     return body.type === "memory_item" ? body.memory : null;
@@ -354,6 +366,7 @@ export async function markNotRelevant(id: MemoryId, threadId: string): Promise<v
 }
 
 export async function setThreadMemoryDisabled(threadId: string, disabled: boolean): Promise<void> {
+  const patchMemory = patchHere();
   setPending(`thread:${threadId}`, true);
   try {
     const body = expectBody(

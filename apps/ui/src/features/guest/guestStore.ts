@@ -12,6 +12,7 @@ import type { GuestLink, GuestSharing, ProtoError, ThreadId } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { getClient, getState, openThread, pushToast } from "@/lib/store/appStore";
+import { createFrontState } from "@/lib/store/frontState";
 import { splitThreadId } from "@/lib/store/machines";
 
 export type GuestState = {
@@ -49,13 +50,7 @@ const initialState: GuestState = {
   error: null,
 };
 
-let state: GuestState = initialState;
-const listeners = new Set<() => void>();
-
-function update(patch: Partial<GuestState>): void {
-  state = { ...state, ...patch };
-  for (const listener of listeners) listener();
-}
+const front = createFrontState(initialState);
 
 /** The words for a toast, fixed when it is raised. */
 function describe(error: unknown): string {
@@ -68,12 +63,11 @@ export function guestErrorText(error: ProtoError): string {
 }
 
 export function getGuestState(): GuestState {
-  return state;
+  return front.read();
 }
 
 export function subscribeGuest(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
+  return front.subscribe(listener);
 }
 
 /** Re-renders the caller when any part of the guest state changes. */
@@ -83,13 +77,13 @@ export function useGuest(): GuestState {
 
 /** Clears the store between tests. */
 export function resetGuestStoreForTests(): void {
-  state = initialState;
-  listeners.clear();
+  front.reset();
 }
 
 /** Reads the machine-wide setting once per mount. */
 export async function loadGuestSettings(): Promise<void> {
-  if (state.settingsLoading) return;
+  const { read, update } = front.here();
+  if (read().settingsLoading) return;
   update({ settingsLoading: true });
   try {
     const response = await getClient().request({ type: "get_guest_settings" });
@@ -105,6 +99,7 @@ export async function loadGuestSettings(): Promise<void> {
 
 /** Turns guest links on or off for this machine. */
 export async function setGuestLinksEnabled(enabled: boolean): Promise<boolean> {
+  const { update } = front.here();
   update({ settingsSaving: true, error: null });
   try {
     const response = await getClient().request({ type: "set_guest_settings", enabled });
@@ -126,14 +121,19 @@ export async function setGuestLinksEnabled(enabled: boolean): Promise<boolean> {
 }
 
 /** An error for the dialog, while it still shows the thread that failed. */
-function errorFor(threadId: ThreadId, error: unknown): { error: ProtoError } | object {
-  return state.dialogThreadId === threadId ? { error: toProtoError(error) } : {};
+function errorFor(
+  { dialogThreadId }: GuestState,
+  threadId: ThreadId,
+  error: unknown,
+): { error: ProtoError } | object {
+  return dialogThreadId === threadId ? { error: toProtoError(error) } : {};
 }
 
 /** Reads whether one thread already has a link. */
 export async function loadGuestSharing(threadId: ThreadId): Promise<void> {
-  if (state.sharingLoading[threadId]) return;
-  update({ sharingLoading: { ...state.sharingLoading, [threadId]: true } });
+  const { read, update } = front.here();
+  if (read().sharingLoading[threadId]) return;
+  update({ sharingLoading: { ...read().sharingLoading, [threadId]: true } });
   try {
     const response = await getClient().request({
       type: "get_guest_sharing",
@@ -141,16 +141,16 @@ export async function loadGuestSharing(threadId: ThreadId): Promise<void> {
     });
     if (response.type === "guest_sharing") {
       update({
-        sharingLoading: { ...state.sharingLoading, [threadId]: false },
-        sharing: { ...state.sharing, [threadId]: response.sharing },
+        sharingLoading: { ...read().sharingLoading, [threadId]: false },
+        sharing: { ...read().sharing, [threadId]: response.sharing },
       });
     } else {
-      update({ sharingLoading: { ...state.sharingLoading, [threadId]: false } });
+      update({ sharingLoading: { ...read().sharingLoading, [threadId]: false } });
     }
   } catch (error) {
     update({
-      sharingLoading: { ...state.sharingLoading, [threadId]: false },
-      ...errorFor(threadId, error),
+      sharingLoading: { ...read().sharingLoading, [threadId]: false },
+      ...errorFor(read(), threadId, error),
     });
   }
 }
@@ -165,40 +165,38 @@ export function openGuestShare(threadId: ThreadId): void {
     if (getState().focus !== machine) return;
   }
   threadId = own;
-  update({ dialogThreadId: threadId, error: null });
+  front.here().update({ dialogThreadId: threadId, error: null });
   void loadGuestSettings();
   void loadGuestSharing(threadId);
 }
 
 export function closeGuestShare(): void {
-  update({ dialogThreadId: null });
-}
-
-function applySharing(sharing: GuestSharing): void {
-  update({
-    sharing: { ...state.sharing, [sharing.thread_id]: sharing },
-    creating: { ...state.creating, [sharing.thread_id]: false },
-  });
+  front.here().update({ dialogThreadId: null });
 }
 
 /** Creates a new link, ending the thread's previous one. */
 export async function shareThreadWithGuest(threadId: ThreadId): Promise<GuestLink | null> {
-  update({ creating: { ...state.creating, [threadId]: true }, error: null });
+  const { read, update } = front.here();
+  update({ creating: { ...read().creating, [threadId]: true }, error: null });
   try {
     const response = await getClient().request({
       type: "share_thread_with_guest",
       thread_id: threadId,
     });
     if (response.type === "guest_sharing") {
-      applySharing(response.sharing);
+      const { sharing } = response;
+      update({
+        sharing: { ...read().sharing, [sharing.thread_id]: sharing },
+        creating: { ...read().creating, [sharing.thread_id]: false },
+      });
       return response.sharing.link;
     }
-    update({ creating: { ...state.creating, [threadId]: false } });
+    update({ creating: { ...read().creating, [threadId]: false } });
     return null;
   } catch (error) {
     update({
-      creating: { ...state.creating, [threadId]: false },
-      ...errorFor(threadId, error),
+      creating: { ...read().creating, [threadId]: false },
+      ...errorFor(read(), threadId, error),
     });
     return null;
   }
@@ -206,16 +204,17 @@ export async function shareThreadWithGuest(threadId: ThreadId): Promise<GuestLin
 
 /** Ends the thread's link and deletes its waiting files. */
 export async function stopGuestSharing(threadId: ThreadId): Promise<boolean> {
-  update({ stopping: { ...state.stopping, [threadId]: true }, error: null });
+  const { read, update } = front.here();
+  update({ stopping: { ...read().stopping, [threadId]: true }, error: null });
   try {
     await getClient().request({ type: "stop_guest_sharing", thread_id: threadId });
     update({
-      stopping: { ...state.stopping, [threadId]: false },
+      stopping: { ...read().stopping, [threadId]: false },
       sharing: {
-        ...state.sharing,
+        ...read().sharing,
         [threadId]: {
           thread_id: threadId,
-          links_enabled: state.settingsEnabled ?? true,
+          links_enabled: read().settingsEnabled ?? true,
           link: null,
         },
       },
@@ -223,8 +222,8 @@ export async function stopGuestSharing(threadId: ThreadId): Promise<boolean> {
     return true;
   } catch (error) {
     update({
-      stopping: { ...state.stopping, [threadId]: false },
-      ...errorFor(threadId, error),
+      stopping: { ...read().stopping, [threadId]: false },
+      ...errorFor(read(), threadId, error),
     });
     return false;
   }
@@ -232,17 +231,18 @@ export async function stopGuestSharing(threadId: ThreadId): Promise<boolean> {
 
 /** Runs one waiting guest message as a normal turn. */
 export async function sendGuestRequest(threadId: ThreadId, requestId: string): Promise<boolean> {
-  update({ answering: { ...state.answering, [requestId]: true } });
+  const { read, update } = front.here();
+  update({ answering: { ...read().answering, [requestId]: true } });
   try {
     await getClient().request({
       type: "send_guest_request",
       thread_id: threadId,
       request_id: requestId,
     });
-    update({ answering: { ...state.answering, [requestId]: false } });
+    update({ answering: { ...read().answering, [requestId]: false } });
     return true;
   } catch (error) {
-    update({ answering: { ...state.answering, [requestId]: false } });
+    update({ answering: { ...read().answering, [requestId]: false } });
     pushToast({
       variant: "error",
       title: i18n.t("shell:guest.sendFailed"),
@@ -254,17 +254,18 @@ export async function sendGuestRequest(threadId: ThreadId, requestId: string): P
 
 /** Discards one waiting guest message and its files. */
 export async function dismissGuestRequest(threadId: ThreadId, requestId: string): Promise<boolean> {
-  update({ answering: { ...state.answering, [requestId]: true } });
+  const { read, update } = front.here();
+  update({ answering: { ...read().answering, [requestId]: true } });
   try {
     await getClient().request({
       type: "dismiss_guest_request",
       thread_id: threadId,
       request_id: requestId,
     });
-    update({ answering: { ...state.answering, [requestId]: false } });
+    update({ answering: { ...read().answering, [requestId]: false } });
     return true;
   } catch (error) {
-    update({ answering: { ...state.answering, [requestId]: false } });
+    update({ answering: { ...read().answering, [requestId]: false } });
     pushToast({
       variant: "error",
       title: i18n.t("shell:guest.dismissFailed"),

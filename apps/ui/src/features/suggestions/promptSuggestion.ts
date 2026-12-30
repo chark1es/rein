@@ -16,6 +16,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 import type { ThreadSummary } from "@/gen";
+import { threadKey } from "@/lib/store/pageOwner";
 
 type Listener = () => void;
 
@@ -33,9 +34,9 @@ function readDismissed(): ReadonlySet<string> {
   return dismissed;
 }
 
-/** The key a dismissal is kept under: host, thread and the turn it followed. */
+/** The key a dismissal is kept under: the thread on its computer, and the turn it followed. */
 export function suggestionKey(host: string, threadId: string, turnId: string): string {
-  return `${host}\u0000${threadId}\u0000${turnId}`;
+  return threadKey(threadId, host, turnId);
 }
 
 /** Hides the suggestion predicted after `turnId` on this device. */

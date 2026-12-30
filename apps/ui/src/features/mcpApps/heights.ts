@@ -1,4 +1,5 @@
 import { setBounded } from "@/lib/boundedMap";
+import { threadKey } from "@/lib/store/pageOwner";
 
 /**
  * How tall each embedded app last said it is, and at which width (ADR-295,
@@ -17,7 +18,7 @@ const WIDTHS_MAX = 4;
 /** The height of an app that has not said one, in px. */
 export const APP_DEFAULT_HEIGHT = 320;
 
-const keyOf = (threadId: string, toolCallId: string) => `${threadId}\u0000${toolCallId}`;
+const keyOf = (threadId: string, toolCallId: string) => threadKey(threadId, toolCallId);
 
 /** The height to lay an app's place out at before its width is known: the last it had. */
 export function appHeight(threadId: string, toolCallId: string): number {

@@ -15,6 +15,7 @@ vi.mock("@/lib/store/appStore", () => ({
   },
 }));
 
+import { type KeptHosts, setKeptHosts } from "@/lib/keptHost";
 import { retainWorkspaceWatch, watchedWorkspaces } from "./fsWatch";
 
 type ReadyListener = (info: { reconnected: boolean }) => void;
@@ -177,6 +178,33 @@ describe("workspace watch refcount", () => {
     ide();
     preview();
     expect(watchedWorkspaces()).toEqual([]);
+  });
+
+  it("are not asked of another computer, which has its own for the same folder", () => {
+    let computer = "paired:a";
+    setKeptHosts({ ofComputer: () => computer, front: () => "local" } as unknown as KeptHosts);
+    const here = retainWorkspaceWatch("host_1", "/work");
+    computer = "paired:b";
+    const other = replaceClient();
+    ready(other, false);
+    expect(other.requests).toEqual([]);
+
+    const there = retainWorkspaceWatch("host_1", "/work");
+    const watched = {
+      type: "fs_watch",
+      host: "host_1",
+      workspace: "/work",
+      paths: [],
+      batch: true,
+    };
+    expect(other.requests).toEqual([watched]);
+    // The first one's view goes: that ends the first one's watch, not this one.
+    here();
+    expect(other.requests).toEqual([watched]);
+    expect(client.requests.at(-1)).toEqual({ type: "fs_unwatch", workspace: "/work" });
+    there();
+    expect(other.requests.at(-1)).toEqual({ type: "fs_unwatch", workspace: "/work" });
+    setKeptHosts(null);
   });
 
   it("subscribes to the ready notice once per client", () => {

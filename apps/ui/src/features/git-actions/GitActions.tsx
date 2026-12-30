@@ -509,7 +509,7 @@ function ThreadGitActions({
           // Nothing ran yet: the panel continues the same chain, from the
           // same status, once the person writes the message. It commits
           // everything, as the click asked.
-          editCommitDraft(threadId, { includeUnstaged: true });
+          editCommitDraft(thread, { includeUnstaged: true });
           ask({ kind: "message", action, status: pinned, forge: pinnedForge });
           return;
         case "needs_pr_details":
@@ -518,7 +518,7 @@ function ThreadGitActions({
           return;
       }
     },
-    [announce, ask, finishedNote, lookAction, refresh, shown, t, threadId],
+    [announce, ask, finishedNote, lookAction, refresh, shown, t, thread],
   );
 
   /**
@@ -546,7 +546,7 @@ function ThreadGitActions({
         setConfirming({ action, status: pinned, forge: pinnedForge });
         return;
       }
-      const sent = sentCommitDraft(threadId);
+      const sent = sentCommitDraft(thread);
       // The button takes every file and writes the message itself. Files left
       // out in the panel are left out of the next commit, whoever starts it, on
       // whatever branch: the panel shows them, and carries on from there.
@@ -578,7 +578,7 @@ function ThreadGitActions({
         if (outcome.done.pr || outcome.done.existingPr) notifyThreadLinks(threadId);
         // The panel's draft is done when it was what the commit was sent with, and
         // only as far as it was. One the button wrote a message for used none of it.
-        if (outcome.done.commit && options.message !== undefined) clearCommitDraft(threadId, sent);
+        if (outcome.done.commit && options.message !== undefined) clearCommitDraft(thread, sent);
         if (outcome.done.push?.status_unavailable) noteUnreadPush(thread);
         const refusal =
           outcome.kind === "failed" && outcome.refused ? await whyRefused(outcome.refused) : null;
@@ -647,7 +647,7 @@ function ThreadGitActions({
     );
     if (!created) return;
     branchName.clear();
-    carryExclusions(threadId, target.branch, created.branch ?? name);
+    carryExclusions(thread, target.branch, created.branch ?? name);
     const to = created.push_target ?? null;
     if ((to?.remote ?? null) !== target.push_remote || (to?.url ?? null) !== target.push_url) {
       const words = (remote: string | null, url: string | null) =>

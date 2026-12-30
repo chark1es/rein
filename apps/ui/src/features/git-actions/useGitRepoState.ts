@@ -5,7 +5,7 @@ import { noteWorktreeStatus } from "@/features/worktrees/missingWorktree";
 import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } from "@/gen";
 import { useWorkspaceUpdates } from "@/lib/client/useWorkspaceUpdates";
 import type { MachineKey } from "@/lib/store/machines";
-
+import { threadKey } from "@/lib/store/pageOwner";
 import { describeError } from "./chain";
 import { type ConfirmedBase, confirmBase, type ForgeContext } from "./logic";
 import { type GitActionsApi, readAgain, unreadPush, useUnreadPush } from "./store";
@@ -202,6 +202,7 @@ export function useGitRepoState({
       const seq = ++statusSeq.current;
       if (withForge) forgeDue.current = true;
       const after = unreadPush(thread);
+      const key = threadKey(threadId);
       try {
         const next = await git.status(threadId);
         if (seq !== statusSeq.current) return next;
@@ -211,7 +212,7 @@ export function useGitRepoState({
         setReads((count) => count + 1);
         readAfterRef.current = after;
         setReadAfter(after);
-        noteWorktreeStatus(threadId, next);
+        noteWorktreeStatus(threadId, next, key);
         if (forgeDue.current || !sameKey(forgeKey.current, next)) {
           forgeDue.current = false;
           void loadForge(next);

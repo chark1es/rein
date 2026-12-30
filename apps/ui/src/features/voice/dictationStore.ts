@@ -4,6 +4,8 @@ import { onAccountTeardown } from "@/features/remote/accountTeardown";
 import type { DictationSettings, ProtoError } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { dismissToast, getClient, useApp } from "@/lib/store/appStore";
+import { createFrontState } from "@/lib/store/frontState";
+import { frontOwner } from "@/lib/store/pageOwner";
 import type { ToastId } from "@/lib/toast";
 
 /**
@@ -28,36 +30,24 @@ const initialState: HostDictationState = {
   saveError: null,
 };
 
-let state = initialState;
-const listeners = new Set<() => void>();
-
-function patch(next: Partial<HostDictationState>): void {
-  state = { ...state, ...next };
-  for (const listener of listeners) listener();
-}
+const front = createFrontState(initialState);
 
 export function useHostDictation<T>(selector: (value: HostDictationState) => T): T {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => selector(state),
-    () => selector(state),
-  );
+  const read = () => selector(front.read());
+  return useSyncExternalStore(front.subscribe, read, read);
 }
 
 export function getHostDictationState(): HostDictationState {
-  return state;
+  return front.read();
 }
 
 /** Exposed for tests; production never calls it. */
 export function resetHostDictationForTests(next: Partial<HostDictationState> = {}): void {
-  state = { ...initialState, ...next };
-  for (const listener of listeners) listener();
+  front.reset(next);
 }
 
 export async function loadHostDictation(): Promise<void> {
+  const { update: patch } = front.here();
   patch({ loading: true, error: null });
   try {
     const response = await getClient().request({ type: "get_dictation_settings" });
@@ -72,6 +62,7 @@ export async function loadHostDictation(): Promise<void> {
 }
 
 export async function saveHostDictation(settings: DictationSettings): Promise<boolean> {
+  const { update: patch } = front.here();
   patch({ saving: true, saveError: null });
   try {
     const response = await getClient().request({ type: "set_dictation_settings", settings });
@@ -89,14 +80,17 @@ export async function saveHostDictation(settings: DictationSettings): Promise<bo
 
 /**
  * Reads the host's settings once the connection is up, and again after it
- * comes back: another device may have changed them meanwhile.
+ * comes back: another device may have changed them meanwhile. So for another
+ * computer in front, which has its own.
  */
 export function useHostDictationData(): void {
   const online = useApp((app) => app.connection.status === "online");
+  const owner = useApp(() => frontOwner());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer in front has its own
   useEffect(() => {
     if (!online) return;
-    if (!state.loading) void loadHostDictation();
-  }, [online]);
+    if (!front.read().loading) void loadHostDictation();
+  }, [online, owner]);
 }
 
 /** Whether the host can transcribe: a generator and a model are picked. */

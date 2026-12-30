@@ -9,6 +9,7 @@
 import { useSyncExternalStore } from "react";
 
 import { setLayout } from "@/lib/store/appStore";
+import { threadKey } from "@/lib/store/pageOwner";
 
 export type TerminalAttach = {
   threadId: string;
@@ -17,7 +18,8 @@ export type TerminalAttach = {
   label: string;
 };
 
-let queue: TerminalAttach[] = [];
+/** By {@link threadKey}: the panel of another computer's thread of that id takes none. */
+let queue: { thread: string; attach: TerminalAttach }[] = [];
 const listeners = new Set<() => void>();
 
 function emit(): void {
@@ -26,11 +28,12 @@ function emit(): void {
 
 /** Shows `terminalId` as a tab in `threadId`'s terminal panel, opening it. */
 export function showTerminal(attach: TerminalAttach): void {
+  const thread = threadKey(attach.threadId);
   queue = [
     ...queue.filter(
-      (queued) => !(queued.threadId === attach.threadId && queued.terminalId === attach.terminalId),
+      (queued) => queued.thread !== thread || queued.attach.terminalId !== attach.terminalId,
     ),
-    attach,
+    { thread, attach },
   ];
   emit();
   setLayout({ terminalOpen: true });
@@ -38,16 +41,18 @@ export function showTerminal(attach: TerminalAttach): void {
 
 /** Whether a terminal is waiting to be shown in `threadId`'s panel. */
 export function hasQueuedTerminal(threadId: string): boolean {
-  return queue.some((queued) => queued.threadId === threadId);
+  const thread = threadKey(threadId);
+  return queue.some((queued) => queued.thread === thread);
 }
 
 /** Removes and returns `threadId`'s queued terminals. */
 export function takeTerminalAttaches(threadId: string): TerminalAttach[] {
-  const taken = queue.filter((queued) => queued.threadId === threadId);
-  if (taken.length === 0) return taken;
-  queue = queue.filter((queued) => queued.threadId !== threadId);
+  const thread = threadKey(threadId);
+  const taken = queue.filter((queued) => queued.thread === thread);
+  if (taken.length === 0) return [];
+  queue = queue.filter((queued) => queued.thread !== thread);
   emit();
-  return taken;
+  return taken.map(({ attach }) => attach);
 }
 
 function subscribe(listener: () => void): () => void {
@@ -59,10 +64,10 @@ function subscribe(listener: () => void): () => void {
 
 /** How many terminals are queued for `threadId`; changes re-render. */
 export function useQueuedTerminalCount(threadId: string): number {
-  return useSyncExternalStore(
-    subscribe,
-    () => queue.filter((queued) => queued.threadId === threadId).length,
-  );
+  return useSyncExternalStore(subscribe, () => {
+    const thread = threadKey(threadId);
+    return queue.filter((queued) => queued.thread === thread).length;
+  });
 }
 
 export function resetTerminalAttachesForTests(): void {

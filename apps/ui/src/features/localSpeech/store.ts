@@ -3,6 +3,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import type { LocalSpeechModel, LocalSpeechRequest, LocalSpeechView, ProtoError } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { getClient, useApp } from "@/lib/store/appStore";
+import { frontOwner } from "@/lib/store/pageOwner";
 
 /**
  * The speech models the computer in front downloads and runs itself
@@ -24,7 +25,7 @@ let latest = 0;
 /** The request that is reading now, so a slow answer is waited for. */
 let reading = 0;
 /** The computer `state` is about; `undefined` before the first read. */
-let subject: string | null | undefined;
+let subject: string | undefined;
 const listeners = new Set<() => void>();
 
 function patch(next: Partial<LocalSpeechState>): void {
@@ -108,7 +109,8 @@ export function pickSpeechModel(modelId: string | null, language: string | null)
 /** Reads the models once the connection is up, and again for another computer. */
 export function useLocalSpeechData(): void {
   const online = useApp((app) => app.connection.status === "online");
-  const focus = useApp((app) => app.focus ?? null);
+  // Another computer can take the place of the one paired directly, under one key.
+  const focus = useApp((app) => `${app.focus ?? ""} ${frontOwner()}`);
   useEffect(() => {
     if (!online) return;
     if (subject !== focus) {

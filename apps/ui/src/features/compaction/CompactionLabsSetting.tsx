@@ -12,6 +12,8 @@ import { useTranslation } from "react-i18next";
 
 import { Switch } from "@/components/ui/switch";
 import { errorWords } from "@/lib/client/errors";
+import { useApp } from "@/lib/store/appStore";
+import { frontOwner } from "@/lib/store/pageOwner";
 import {
   loadCompactionSettings,
   setCompactionCheckpoints,
@@ -22,9 +24,11 @@ export function CompactionLabsSetting() {
   const { t } = useTranslation("settings");
   const { checkpoints, loading, saving, error } = useCompactionSettings();
 
+  const owner = useApp(() => frontOwner());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer in front has its own
   useEffect(() => {
     void loadCompactionSettings();
-  }, []);
+  }, [owner]);
 
   return (
     <div className="q-lab">

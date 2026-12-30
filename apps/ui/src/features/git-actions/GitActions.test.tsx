@@ -42,7 +42,7 @@ import { ReinRequestError } from "@/lib/client/errors";
 import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 
 import { GitActions } from "./GitActions";
-import { clearCommitDraft, editCommitDraft, sentCommitDraft } from "./store";
+import { clearCommitDraft, editCommitDraft, gitThreadKey, sentCommitDraft } from "./store";
 
 await ensureNamespaces(["dialogs", "pullRequests"]);
 
@@ -118,6 +118,9 @@ const THREAD = {
   last_activity: "2026-12-05T10:00:00Z",
   agent_state: "done",
 } as unknown as ThreadSummary;
+
+/** What a thread's next commit is kept under. */
+const draftOf = (id: string) => gitThreadKey({ ...THREAD, thread_id: id });
 
 type Body = { type: string; [key: string]: unknown };
 
@@ -257,7 +260,7 @@ describe("GitActions button", () => {
     request.mockReset();
     pushToast.mockReset();
     openExternalUrl.mockClear();
-    clearCommitDraft("th_1");
+    clearCommitDraft(draftOf("th_1"));
   });
 
   afterEach(cleanup);
@@ -959,7 +962,7 @@ describe("only what the person saw goes out", () => {
   beforeEach(() => {
     request.mockReset();
     pushToast.mockReset();
-    clearCommitDraft("th_1");
+    clearCommitDraft(draftOf("th_1"));
   });
   afterEach(cleanup);
 
@@ -1040,7 +1043,7 @@ describe("only what the person saw goes out", () => {
 
   describe("files left out in the panel", () => {
     const leaveOut = (branch: string) =>
-      editCommitDraft("th_1", {
+      editCommitDraft(draftOf("th_1"), {
         excluded: ["src/new.ts"],
         excludedOn: { workspace: "/work/widget", branch },
       });
@@ -1100,7 +1103,7 @@ describe("only what the person saw goes out", () => {
 
   it("keeps a message from the panel that the button's own commit did not use", async () => {
     pinning({ ...DIRTY, head_commit: SEEN });
-    editCommitDraft("th_1", { message: "Not sent yet" });
+    editCommitDraft(draftOf("th_1"), { message: "Not sent yet" });
     renderButton();
     fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
     await waitFor(() =>
@@ -1110,7 +1113,7 @@ describe("only what the person saw goes out", () => {
     );
     const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
     expect(commit.message).toBe("Add the widget");
-    expect(sentCommitDraft("th_1").draft?.message).toBe("Not sent yet");
+    expect(sentCommitDraft(draftOf("th_1")).draft?.message).toBe("Not sent yet");
   });
 
   it("goes no further on a new branch that pushes to another place than the one asked about", async () => {
@@ -1282,8 +1285,8 @@ describe("a thread left while git works or asks (ADR-260)", () => {
     openThread.mockReset();
     front.focus = null;
     front.asked = [];
-    clearCommitDraft("th_1");
-    clearCommitDraft("th_2");
+    clearCommitDraft(draftOf("th_1"));
+    clearCommitDraft(draftOf("th_2"));
   });
   afterEach(() => {
     cleanup();

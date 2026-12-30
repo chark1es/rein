@@ -293,7 +293,7 @@ export function GitActionsDialog({
   const running = useGitStep(thread) !== undefined;
   const shown = useShown(open);
   // What was typed and chosen survives closing the panel; a commit clears it.
-  const draft = useCommitDraft(threadId);
+  const draft = useCommitDraft(thread);
   const { message } = draft;
   // The chain stages everything, so the panel continuing it starts that way.
   const includeUnstaged = draft.includeUnstaged ?? chain !== undefined;
@@ -314,10 +314,10 @@ export function GitActionsDialog({
   /** Drops what was left out elsewhere, and keeps it to say so. */
   const settleExclusions = useCallback(
     (next: GitThreadStatus) => {
-      const again = stillChanged(next, dropStrayExclusions(threadId, workspace, next.branch));
+      const again = stillChanged(next, dropStrayExclusions(thread, workspace, next.branch));
       if (again.length > 0) setTickedAgain(again);
     },
-    [threadId, workspace],
+    [thread, workspace],
   );
 
   const latest = useLatest({ status, chain });
@@ -460,7 +460,7 @@ export function GitActionsDialog({
     generation.current += 1;
     const mine = generation.current;
     const current = () => generation.current === mine;
-    const write = startCommitMessage(threadId);
+    const write = startCommitMessage(thread);
     setGenerating(true);
     setError(null);
     setGenerationOff(false);
@@ -506,7 +506,7 @@ export function GitActionsDialog({
     statusSeq.current += 1;
     // A hook may have added a commit of its own, which nobody has seen.
     offer(result.status, at);
-    clearCommitDraft(threadId, sent);
+    clearCommitDraft(thread, sent);
     pushToast({
       title: t("git.committed", { commit: result.short_commit, subject: result.subject }),
       variant: "success",
@@ -528,8 +528,8 @@ export function GitActionsDialog({
   const commit = async () => {
     const pin = seen && chainTarget(seen, "commit");
     if (lost.length > 0 || !seen || !pin || !startGitAction(thread, "committing")) return;
-    dropCommitMessage(threadId);
-    const sent = sentCommitDraft(threadId);
+    dropCommitMessage(thread);
+    const sent = sentCommitDraft(thread);
     setBusy("commit");
     setError(null);
     statusSeq.current += 1;
@@ -565,8 +565,8 @@ export function GitActionsDialog({
     // until both the commit and the push are done.
     let pin = seen && chainTarget(seen, "commit_push");
     if (lost.length > 0 || !seen || !pin || !startGitAction(thread, "committing")) return;
-    dropCommitMessage(threadId);
-    const sent = sentCommitDraft(threadId);
+    dropCommitMessage(thread);
+    const sent = sentCommitDraft(thread);
     setBusy("both");
     setError(null);
     statusSeq.current += 1;
@@ -622,7 +622,7 @@ export function GitActionsDialog({
       offer(seen, chain.status);
       return;
     }
-    dropCommitMessage(threadId);
+    dropCommitMessage(thread);
     chain?.run(message.trim(), includeUnstaged, paths);
   };
 
@@ -636,7 +636,7 @@ export function GitActionsDialog({
           ),
           disabled: busy !== null,
           toggle: (path: string) =>
-            editCommitDraft(threadId, {
+            editCommitDraft(thread, {
               excluded: excluded.includes(path)
                 ? excluded.filter((out) => out !== path)
                 : [...excluded, path],
@@ -771,7 +771,7 @@ export function GitActionsDialog({
                         <button
                           type="button"
                           className="q-link"
-                          onClick={() => editCommitDraft(threadId, { includeUnstaged: false })}
+                          onClick={() => editCommitDraft(thread, { includeUnstaged: false })}
                         >
                           {t("git.onlyStaged")}
                         </button>{" "}
@@ -780,7 +780,7 @@ export function GitActionsDialog({
                     <button
                       type="button"
                       className="q-link"
-                      onClick={() => editCommitDraft(threadId, { excluded: [], excludedOn: null })}
+                      onClick={() => editCommitDraft(thread, { excluded: [], excludedOn: null })}
                     >
                       {t("git.takeEverything")}
                     </button>
@@ -857,7 +857,7 @@ export function GitActionsDialog({
                 value={message}
                 placeholder={t("git.messagePlaceholder")}
                 aria-label={t("git.commitMessage")}
-                onChange={(event) => editCommitDraft(threadId, { message: event.target.value })}
+                onChange={(event) => editCommitDraft(thread, { message: event.target.value })}
                 onKeyDown={(event) => {
                   if (
                     event.key === "Enter" &&
@@ -880,7 +880,7 @@ export function GitActionsDialog({
                 className="sr-only"
                 checked={includeUnstaged}
                 onChange={(event) =>
-                  editCommitDraft(threadId, { includeUnstaged: event.target.checked })
+                  editCommitDraft(thread, { includeUnstaged: event.target.checked })
                 }
               />
               <span className={cn("q-check", includeUnstaged && "on")} aria-hidden>
