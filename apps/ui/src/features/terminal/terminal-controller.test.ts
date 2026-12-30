@@ -2390,6 +2390,44 @@ describe("terminal controller query replies", () => {
       controller.dispose();
     });
 
+    it.each(["confirmed", "older daemon"])(
+      "never sends the Enter behind a paste that may not have been written (%s)",
+      async (kind) => {
+        vi.useFakeTimers();
+        toasts.pushed.length = 0;
+        const sent: BinaryFrame[] = [];
+        const { client, link } = linkedClient(sent);
+        client.terminalPaste = kind === "confirmed";
+        client.terminalPasteAck = kind === "confirmed";
+        const { controller, term } = await startController(sent, 0, { client });
+        controller.paste("rm -r build");
+        if (kind === "confirmed") {
+          pushFrame(link.binary, BinaryKind.PtyPasteResult, (sent[0] as BinaryFrame).seq, "\x01");
+        }
+        link.refuse = () => new Error("window is full");
+        term.input("\r");
+        link.drop();
+        link.refuse = null;
+        link.hello();
+        await flush();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(sent.map(payload)).toEqual(["rm -r build"]);
+        expect(toasts.pushed.map((toast) => toast.title)).toEqual([
+          i18n.t("thread:terminal.inputNotSent"),
+        ]);
+        // The new viewer starts afresh: a key that waits there is only a key.
+        link.refuse = () => new Error("window is full");
+        term.input("k");
+        link.drop();
+        link.refuse = null;
+        link.hello();
+        await flush();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(sent.map(payload)).toEqual(["rm -r build", "k"]);
+        controller.dispose();
+      },
+    );
+
     it("drops the tail and Enter when a fresh attach replaces the viewer in place", async () => {
       const { controller, term, link, sent } = await startBlockedPaste();
       link.refuse = null;
