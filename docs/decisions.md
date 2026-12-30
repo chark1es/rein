@@ -24018,8 +24018,9 @@ before sending. The same SQLite transaction that accepts a turn or queue
 row consumes that identifier and advances every participating watch. On
 rollback the previous baseline remains for a retry. A committed receipt
 also takes precedence over any earlier snapshot still being written. Save
-the identifiers of reported approvals across a restart. A queued final
-notice gets a separate receipt until the queue releases it. Older daemons
+the identifiers of reported approvals across a restart. When a watch ends
+naturally, keep a separate receipt until its last queued message leaves,
+even if the final notice starts at once or none is due. Older daemons
 never see these receipts as live watches. Relinking under another account
 retires the previous account's watches and final receipts in the link
 transaction. Restore only rows owned by the linked account.
