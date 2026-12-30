@@ -3,11 +3,15 @@
 //! A completed registration must not undo a later removal from the sidebar.
 
 use std::path::Path;
+use std::time::Duration;
 
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::{ImportService, Journal, add_project, checkout, is_under_downloads};
 use crate::journal::ThreadMeta;
+
+/// How long the start waits for one project's folder.
+const LOOK: Duration = Duration::from_secs(3);
 
 pub(crate) async fn ensure(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -71,13 +75,14 @@ impl ImportService {
             // is down. Never register a different checkout in its place.
             let path = root.clone();
             let home = self.home.clone();
-            let Ok(Some(name)) = tokio::task::spawn_blocking(move || {
+            let found = tokio::task::spawn_blocking(move || {
                 let path = Path::new(&path);
                 let project = checkout(path).ok()?;
                 (project.path == path && !is_under_downloads(path, &home)).then_some(project.name)
-            })
-            .await
-            else {
+            });
+            // A disconnected mount can block for ever, and requests wait for
+            // this. The registration stays for the next start.
+            let Ok(Ok(Some(name))) = tokio::time::timeout(LOOK, found).await else {
                 tracing::warn!(%root, "could not resolve the original project for an interrupted import");
                 continue;
             };
