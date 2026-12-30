@@ -464,7 +464,9 @@
     "reviewWithoutCommentBody": "El texto sigue en el cuadro. Publícalo como comentario.",
     "actFailed": "Nada cambió en #{{number}}.",
     "actUnknown": "No se sabe qué pasó con #{{number}}. La página mostrará su estado en cuanto pueda leerlo.",
-    "openThread": "Abrir hilo"
+    "openThread": "Abrir hilo",
+    "replyUnknown": "No se sabe si la respuesta se publicó.",
+    "commentUnknown": "No se sabe si el comentario se publicó."
   },
   "linked": {
     "items": "Elementos vinculados",

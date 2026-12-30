@@ -22312,6 +22312,9 @@ the loaded pages and the scroll position. Turning a phone started the page again
   clears everything of that repository and account, whichever of the two reads it was, and what was asked for before
   it lands nowhere. A refused comment, check, commit or diff read clears that part only: a token can lack the scope
   for one of them. A refused later page counts as a refused first one, in both pages: what was read before it goes too.
+  A refused part goes from the kept copy at once, also before the pull request was read, whichever read said so, and an
+  answer asked for before that is not shown after it (`refusePart`). On the Issues page a refused listing also takes the
+  remembered issues it had.
 - **Every part has a stamp, and one function decides** (`features/forge/reads.ts`). The header, the account's actions,
   the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
   account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a

@@ -15,7 +15,7 @@ import type {
   ResponseBody,
   ThreadSummary,
 } from "@/gen";
-import { protoError, ReinRequestError } from "@/lib/client/errors";
+import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { formDrafts } from "@/lib/sideDrafts";
 
@@ -934,6 +934,33 @@ describe("two accounts on one host", () => {
     await waitFor(() => expect(requestsOfType("forge_list_checks")).toBe(2));
     expect(screen.queryByText("someone else's")).toBeNull();
     expect(accountsNamed()).toEqual(["acct_1"]);
+  });
+
+  it("shows no checks any more that the account may not read when it is told to look", async () => {
+    await openPr();
+    await screen.findByText("1 of 1 passed");
+    const memory = prMemory(mock.client as unknown as ReinClient);
+    const place = prPlace(null, "acct_1", repo, 7);
+    expect(memory.detail(place)?.checks).not.toBeNull();
+    const serve = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request) => {
+      if (request.type !== "forge_list_checks") return serve(request);
+      throw new ReinRequestError(protoError("forbidden", "no access to the checks"));
+    });
+    await act(async () => {
+      for (const listener of mock.state.listeners) {
+        listener({
+          event: {
+            type: "forge_checks_updated",
+            repo,
+            number: 7,
+            checks: mock.checksPayload(repo),
+          },
+        });
+      }
+    });
+    await waitFor(() => expect(screen.queryByText("1 of 1 passed")).toBeNull());
+    expect(memory.detail(place)?.checks).toBeNull();
   });
 
   it.each(["older", "newer"])(
@@ -2925,6 +2952,76 @@ describe("acting only on what was read", () => {
     expect(button("Approve").disabled).toBe(true);
     await go();
     await usable("Approve");
+  });
+
+  it.each([
+    ["comments", "forge_list_pr_comments"],
+    ["checks", "forge_list_checks"],
+    ["commits", "forge_list_pr_commits"],
+    ["diff", "forge_get_pr_diff"],
+  ] as const)(
+    "takes refused %s out of what the next visit starts with, before the pull request is read",
+    async (part, type) => {
+      await openPr();
+      await usable("Approve");
+      const memory = prMemory(mock.client as unknown as ReinClient);
+      const place = prPlace(null, "acct_1", repo, 7);
+      await waitFor(() => expect(memory.detail(place)?.[part]).toBeTruthy());
+      cleanup();
+
+      // The pull request itself never answers on this visit.
+      hold("forge_get_pr");
+      const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+      mock.client.request.mockImplementation(async (request: ClientRequest) => {
+        if (request.type === type) {
+          throw new ReinRequestError(protoError("forbidden", "no access"));
+        }
+        return served(request);
+      });
+      await openPr();
+      await waitFor(() => expect(memory.detail(place)?.[part]).toBeNull());
+      expect(memory.detail(place)?.pr).toBeTruthy();
+    },
+  );
+
+  it("has the comment box where it stays, before the pull request is read again", async () => {
+    await openPr();
+    await screen.findByLabelText("Comment on #7");
+    cleanup();
+    const go = hold("forge_get_pr");
+    await openPr();
+    const box = await screen.findByLabelText<HTMLTextAreaElement>("Comment on #7");
+    fireEvent.change(box, { target: { value: "Early words" } });
+    await settle();
+    // Nothing goes out to a state nobody has read on this visit.
+    expect(button("Comment").disabled).toBe(true);
+    await go();
+    await usable("Comment");
+    expect(screen.getByLabelText("Comment on #7")).toBe(box);
+    expect(box.value).toBe("Early words");
+  });
+
+  it("does not call a comment refused when its answer was lost", async () => {
+    await openPr();
+    const box = await screen.findByLabelText<HTMLTextAreaElement>("Comment on #7");
+    fireEvent.change(box, { target: { value: "Once" } });
+    await usable("Comment");
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_comment") {
+        throw new ReinRequestError(clientProto("internal", "requestTimeout"));
+      }
+      return served(request);
+    });
+    vi.mocked(pushToast).mockClear();
+    const before = requestsOfType("forge_list_pr_comments");
+    fireEvent.click(button("Comment"));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Whether the comment was posted is not known." }),
+      ),
+    );
+    await waitFor(() => expect(requestsOfType("forge_list_pr_comments")).toBeGreaterThan(before));
   });
 
   it("takes the files away, here and in memory, when more of them are refused", async () => {
