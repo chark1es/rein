@@ -63,7 +63,7 @@ import {
   staleGroupNames,
 } from "@/lib/threadGroups";
 import { moveClosed } from "@/lib/threadMenu";
-import { showUndoNotices, type UndoEntry, undoPress } from "@/lib/threadUndo";
+import { showUndoNotices, type UndoEntry, type UndoPress, undoPress } from "@/lib/threadUndo";
 import { pushToast } from "@/lib/toast";
 import { draftGroupDropped } from "./draftGroupDrop";
 import { openGroupUnpin } from "./groupDialogs";
@@ -674,7 +674,7 @@ type PinWrite = Extract<PendingWrite, { kind: "pin" }>;
  * it; one already sent (or on its way) is followed by a pin, sent once that
  * computer has listed the thread still in the group.
  */
-function pendingUnpinUndo(id: string, write: PinWrite, entry: string, press: number): UndoEntry {
+function pendingUnpinUndo(id: string, write: PinWrite, entry: string, press: UndoPress): UndoEntry {
   return {
     action: "unpinned",
     claim: claimThreadUndo("pin", id, press),

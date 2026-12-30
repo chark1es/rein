@@ -143,6 +143,7 @@ import {
   type UndoClaim,
   type UndoEntry,
   type UndoKind,
+  type UndoPress,
   type UndoThreadState,
   undoLatestThreadAction,
 } from "@/lib/threadUndo";
@@ -7219,8 +7220,8 @@ export function fixedThreadId(id: string, state: AppState = getState()): ThreadI
 }
 
 /** Starts an Undo claim for a thread (any merged-list id), by its computer-scoped identity. */
-export function claimThreadUndo(kind: UndoKind, id: string, pressedAt?: number): UndoClaim {
-  return beginUndoClaim(kind, undoIdentity(id), pressedAt);
+export function claimThreadUndo(kind: UndoKind, id: string, press?: UndoPress): UndoClaim {
+  return beginUndoClaim(kind, undoIdentity(id), press);
 }
 
 /** Drops an Undo claim for a thread (any merged-list id) a later action replaced. */
