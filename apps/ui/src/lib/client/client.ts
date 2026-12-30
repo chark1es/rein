@@ -1595,6 +1595,7 @@ export class ReinClient {
   /** Whether a webhook task keeps its filters (`hello.schedule_filters`, ADR-268). */
   private scheduleFiltersSupported = false;
   private restartQuestionsSupported = false;
+  private queueRevisionsSupported = false;
   private scheduleRevisionSupported = false;
   private projectOverrideFieldsSupported = false;
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
@@ -2128,6 +2129,14 @@ export class ReinClient {
 
   get restartQuestions(): boolean {
     return this.restartQuestionsSupported;
+  }
+
+  /**
+   * Whether the daemon last reached compares the version of a queued message that an
+   * action names, and says which send a row came from (ADR-325).
+   */
+  get queueRevisions(): boolean {
+    return this.queueRevisionsSupported;
   }
 
   get scheduleRevision(): boolean {
@@ -2951,6 +2960,7 @@ export class ReinClient {
       this.journalSpaceSupported = hello.journal_space ?? false;
       this.scheduleFiltersSupported = hello.schedule_filters ?? false;
       this.restartQuestionsSupported = hello.restart_questions ?? false;
+      this.queueRevisionsSupported = hello.queue_message_revisions ?? false;
       this.scheduleRevisionSupported = hello.schedule_revision ?? false;
       this.projectOverrideFieldsSupported = hello.project_override_fields ?? false;
       this.pingSupported = hello.ping ?? false;

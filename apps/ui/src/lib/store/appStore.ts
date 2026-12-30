@@ -8516,6 +8516,11 @@ export type SendOptions = {
    * sent (ADR-315). Without it the caller keeps the words itself.
    */
   inBox?: () => boolean;
+  /**
+   * Told the id the computer's queue will name this message by, where it does
+   * (ADR-325), so its row is recognised without comparing words.
+   */
+  queuedAs?: (clientMessageId: string) => void;
 };
 
 /**
@@ -8818,6 +8823,12 @@ function release(entry: OutboxEntry): void {
   entry.held = false;
 }
 
+/** Whether the thread's queue has the message: its row names the send it came from (ADR-325). */
+function isQueued(entry: OutboxEntry): boolean {
+  const rows = sliceFor(entry.machine)?.queues[entry.threadId]?.queued;
+  return rows?.some((row) => row.client_message_id === entry.clientMessageId) ?? false;
+}
+
 /**
  * Whether the transcript already holds a message whose answer was lost, or is
  * still on its way: its item carries the id it was sent with (`clientItemId`).
@@ -8842,8 +8853,8 @@ function settleDelivered(entry: OutboxEntry): void {
 const searched = new WeakMap<OutboxEntry, ThreadLog>();
 
 /**
- * Settles messages once their transcript shows them, by an event or when the
- * thread is read. One kept as maybe delivered must not come back as "May have
+ * Settles messages once their transcript or their queue shows them, by an event or
+ * when the thread is read. One kept as maybe delivered must not come back as "May have
  * been delivered" (ADR-297), and one whose answer is slower than its row must
  * not hold back the next send (ADR-315).
  */
@@ -8851,6 +8862,10 @@ function settleArrived(): void {
   if (unsent.size === 0 && !outbox.some((entry) => entry.maybeSent || entry.arrived)) return;
   for (const entry of [...outbox, ...unsent.values()]) {
     if (!entry.maybeSent && !entry.arrived) continue;
+    if (isQueued(entry)) {
+      settleDelivered(entry);
+      continue;
+    }
     const log = sliceFor(entry.machine)?.logs[entry.threadId];
     if (!log || searched.get(entry) === log) continue;
     // Its item takes the row away, so while a reply streams nothing is searched.
@@ -9426,6 +9441,7 @@ export async function sendMessage(
   const localId = clientItemId(clientMessageId);
   const at = new Date().toISOString();
   const online = connectionOnline(machine);
+  if (outboxClient(machine)?.queueRevisions) options.queuedAs?.(clientMessageId);
   patchMachine(machine, (current) => {
     const log = current.logs[threadId] ?? createThreadLog();
     return {
@@ -9844,21 +9860,29 @@ export function resetOutboxForTests(): void {
  * a newer summary (or after another client's change): it names the revision it
  * came from, and anything older than what this client already holds is ignored
  * rather than putting back a message whose turn has started.
+ *
+ * `revision` is the version of the message that was on screen. A computer that
+ * compares it (ADR-325) refuses the action on a message somebody changed since. The
+ * queue is read again then, nothing is asked a second time, and the message is
+ * returned as it is now: the person looks at it and presses again.
  */
 async function runQueueAction(
   threadId: ThreadId,
   messageId: string,
   action: QueueAction,
   verb: "edit" | "remove" | "move" | "send" | "steer",
-): Promise<boolean> {
+  revision: number | undefined,
+): Promise<boolean | QueuedMessage> {
   // The thread's own computer (ADR-115): asked there, and its rows kept there.
   const { key, threadId: own, client: app } = threadTarget(threadId);
+  const expected = app?.queueRevisions ? revision : undefined;
   try {
     if (!app) throw new Error(i18n.t("shell:errors.notConnected.message"));
     const response = await app.request({
       type: "queue_message",
       thread_id: own,
       message_id: messageId,
+      ...(expected === undefined ? {} : { expected_revision: expected }),
       action,
     });
     if (response.type === "queue_updated") {
@@ -9886,6 +9910,20 @@ async function runQueueAction(
     return true;
   } catch (error) {
     const proto = toProtoError(error);
+    if (expected !== undefined && proto.code === "conflict") {
+      await loadThreadQueue(idOn(key, own));
+      const now = sliceFor(key)?.queues[own]?.queued.find((row) => row.message_id === messageId);
+      if (now && now.revision !== expected) {
+        pushToast({
+          variant: "info",
+          title: i18n.t("shell:composerToasts.queueChanged.title"),
+          description: i18n.t(
+            `shell:composerToasts.queueChanged.${verb === "edit" ? "edit" : "other"}`,
+          ),
+        });
+        return now;
+      }
+    }
     const unclear = proto.code === "delivery_unclear";
     pushToast(
       unclear
@@ -9923,7 +9961,13 @@ function applyQueue(
     if (revision < (slice.threads[threadId]?.queue_revision ?? 0)) return null;
     const log = slice.logs[threadId];
     const ids = new Set(queued.map((row) => row.message_id));
-    const pending = log?.pending.filter((row) => !row.queuedId || !ids.has(row.queuedId));
+    // A send whose answer said nothing certain is found by the id it was sent with.
+    const sent = new Set(
+      queued.flatMap((row) => (row.client_message_id ? [clientItemId(row.client_message_id)] : [])),
+    );
+    const pending = log?.pending.filter(
+      (row) => !(row.queuedId && ids.has(row.queuedId)) && !sent.has(row.id),
+    );
     return {
       queues: { ...slice.queues, [threadId]: { queued, total, revision } },
       ...(log && pending && pending.length !== log.pending.length
@@ -9953,6 +9997,9 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
   const { key, threadId: own, client: app } = threadTarget(threadId);
   if (!app) return;
   threadId = own;
+  // The queue's revisions start over with a new run of the daemon, so pages of two
+  // runs are never joined; a reconnect reads the queue by itself.
+  const boot = sliceFor(key)?.daemonBootId;
   let offset = 0;
   let rows: QueuedMessage[] = [];
   let revision: number | null = null;
@@ -10034,50 +10081,63 @@ export function syncQueueWithSummary(
   void loadThreadQueue(idOn(key, id));
 }
 
+/**
+ * Saves an edit. True once saved; the message as it is now when somebody else changed
+ * it since `revision`, which the edit was begun from; false for any other refusal.
+ */
 export function editQueuedMessage(
   threadId: ThreadId,
   messageId: string,
   text: string,
   attachments: Attachment[],
-): Promise<boolean> {
+  revision?: number,
+): Promise<boolean | QueuedMessage> {
   return runQueueAction(
     threadId,
     messageId,
     { type: "edit", text, attachments: attachments.map((attachment) => attachment.id) },
     "edit",
+    revision,
   );
 }
 
-export function removeQueuedMessage(threadId: ThreadId, messageId: string): Promise<boolean> {
-  return runQueueAction(threadId, messageId, { type: "remove" }, "remove");
+export async function removeQueuedMessage(
+  threadId: ThreadId,
+  messageId: string,
+  revision?: number,
+): Promise<boolean> {
+  const action = { type: "remove" } as const;
+  return (await runQueueAction(threadId, messageId, action, "remove", revision)) === true;
 }
 
-export function moveQueuedMessage(
+export async function moveQueuedMessage(
   threadId: ThreadId,
   messageId: string,
   direction: "up" | "down",
+  revision?: number,
 ): Promise<boolean> {
-  return runQueueAction(threadId, messageId, { type: "move", direction }, "move");
+  const action = { type: "move", direction } as const;
+  return (await runQueueAction(threadId, messageId, action, "move", revision)) === true;
 }
 
 /** Sends a queued message now: steer it in, or move it to the front. */
-export function sendQueuedNow(threadId: ThreadId, messageId: string): Promise<boolean> {
-  return runQueueAction(
-    threadId,
-    messageId,
-    { type: "send_now", turn_id: observedTurn(threadId) },
-    "send",
-  );
+export async function sendQueuedNow(
+  threadId: ThreadId,
+  messageId: string,
+  revision?: number,
+): Promise<boolean> {
+  const action = { type: "send_now", turn_id: observedTurn(threadId) } as const;
+  return (await runQueueAction(threadId, messageId, action, "send", revision)) === true;
 }
 
 /** Steers one queued message, refusing rather than queuing it again. */
-export function steerQueuedMessage(threadId: ThreadId, messageId: string): Promise<boolean> {
-  return runQueueAction(
-    threadId,
-    messageId,
-    { type: "steer", turn_id: observedTurn(threadId) },
-    "steer",
-  );
+export async function steerQueuedMessage(
+  threadId: ThreadId,
+  messageId: string,
+  revision?: number,
+): Promise<boolean> {
+  const action = { type: "steer", turn_id: observedTurn(threadId) } as const;
+  return (await runQueueAction(threadId, messageId, action, "steer", revision)) === true;
 }
 
 /**
@@ -10111,7 +10171,7 @@ export function steerOldestQueued(threadId: ThreadId): boolean {
     return false;
   const oldest = slice?.queues[own]?.queued[0];
   if (!oldest?.steerable) return false;
-  void steerQueuedMessage(threadId, oldest.message_id);
+  void steerQueuedMessage(threadId, oldest.message_id, oldest.revision);
   return true;
 }
 
