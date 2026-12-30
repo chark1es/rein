@@ -52,6 +52,16 @@
       "reason": "File tree belongs in the lazy RightPanel / WorkspaceFiles chunk"
     },
     {
+      "id": "session-media",
+      "modules": [
+        "src/features/attachments/blobCache.ts",
+        "src/features/attachments/download.ts",
+        "src/features/attachments/frames.ts",
+        "src/features/voice/dictationStore.ts"
+      ],
+      "reason": "Media and dictation register cleanup when loaded. Signing out needs only the teardown list"
+    },
+    {
       "id": "ImageAnnotator",
       "modules": ["src/features/attachments/ImageAnnotator.tsx"],
       "reason": "Image annotation canvas belongs in its own lazy chunk"
