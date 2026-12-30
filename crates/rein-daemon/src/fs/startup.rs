@@ -15,6 +15,7 @@ const WORKERS: usize = 8;
 const MAX_STUCK: usize = 32;
 
 type Facts = (Option<String>, bool);
+type ExtraCheck = Box<dyn FnOnce(Option<&Path>, Instant) + Send + Sync>;
 struct Answer {
     root: PathBuf,
     facts: Option<Facts>,
@@ -26,6 +27,7 @@ pub(crate) struct StartupPaths {
     // opened on its own needs just the thread workspaces.
     pub(crate) folders: Option<Arc<crate::project_folders::ProjectFolderService>>,
     pub(crate) roots: HashSet<String>,
+    extra: HashMap<String, ExtraCheck>,
     workspaces: HashSet<String>,
     ready: HashMap<String, Answer>,
     running: HashMap<String, tokio::sync::oneshot::Receiver<Option<Answer>>>,
@@ -58,6 +60,13 @@ impl StartupPaths {
                 .collect(),
             ..Self::default()
         }
+    }
+
+    /// An interrupted import must check its project under the same
+    /// deadline as the workspace. Only registered paths survive finish.
+    pub(crate) fn also_check(&mut self, path: String, check: ExtraCheck) {
+        self.roots.insert(path.clone());
+        self.extra.insert(path, check);
     }
 
     pub(crate) async fn probe(
@@ -104,7 +113,12 @@ impl StartupPaths {
             }
             let (send, rx) = tokio::sync::oneshot::channel();
             self.running.insert(path.clone(), rx);
-            work.push_back((path.clone(), self.workspaces.contains(path), send));
+            work.push_back((
+                path.clone(),
+                self.workspaces.contains(path),
+                send,
+                self.extra.remove(path),
+            ));
         }
         let workers = slots.min(WORKERS).min(work.len());
         if workers == 0 {
@@ -121,13 +135,19 @@ impl StartupPaths {
                 .name("workspace-startup".into())
                 .spawn(move || {
                     while Instant::now() < deadline {
-                        let Some((path, git, send)) =
+                        let Some((path, git, send, extra)) =
                             work.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
                         else {
                             break;
                         };
                         if !send.is_closed() {
-                            let _ = send.send(inspect(Path::new(&path), git));
+                            let answer = inspect(Path::new(&path), git);
+                            if let Some(check) = extra
+                                && Instant::now() < deadline
+                            {
+                                check(answer.as_ref().map(|a| a.root.as_path()), deadline);
+                            }
+                            let _ = send.send(answer);
                         }
                     }
                     let _ = done.try_send(());
@@ -224,6 +244,28 @@ impl StartupPaths {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn pending_imports_share_the_workspace_deadline() {
+        let mut checks = StartupPaths::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for i in 0..WORKERS * 2 {
+            let tx = tx.clone();
+            checks.also_check(
+                format!("pending-{i}"),
+                Box::new(move |_, deadline| {
+                    let _ = tx.send(deadline);
+                }),
+            );
+        }
+        drop(tx);
+        checks.check(Duration::ZERO, StartupPaths::inspect).await;
+        assert!(checks.extra.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
 
     #[tokio::test]
     async fn eight_blocked_mounts_leave_room_for_a_new_path_and_do_not_run_twice() {

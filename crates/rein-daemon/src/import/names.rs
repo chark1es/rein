@@ -65,7 +65,7 @@ impl CodexNames {
             if !id.is_empty() && !name.is_empty() {
                 entries
                     .entry(id)
-                    .or_insert_with(|| super::truncate_on_char(rein_forge::redact(name), 100));
+                    .or_insert_with(|| super::shorten_title(rein_forge::redact(name)));
             }
         }
         Ok(entries)
@@ -115,6 +115,6 @@ mod tests {
         assert_eq!(names.get(Some("cut")), None);
         let title = names.get(Some("last")).unwrap();
         assert!(title.starts_with("[redacted] "));
-        assert!(title.ends_with('…') && title.len() <= 103);
+        assert!(title.ends_with('…') && title.len() <= 100);
     }
 }

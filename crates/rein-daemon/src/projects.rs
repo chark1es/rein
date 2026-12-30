@@ -304,10 +304,7 @@ impl ProjectService {
     }
 
     async fn register(&self, path: PathBuf, name: Option<String>) -> Result<Project, ProtoError> {
-        picker_path(&path)?;
-        self.refuse_chats_root(&path)?;
-        let path_text = path.display().to_string();
-        let git = path.join(".git").exists();
+        let project = self.prepare_project(&path, name)?;
         let opened = same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?;
         // Do the common case's lookups before taking the registry lock.
         // A wait for a competing edit can outlive the selected folder.
@@ -326,28 +323,15 @@ impl ProjectService {
             }
         };
         check_effect()?;
-        // A project added before paths were simplified on Windows is stored as
-        // `\\?\C:\...`; re-adding the same folder must still find it.
-        if let Some(existing) = projects.iter().find(|project| {
-            project.path == path_text
-                || crate::service::strip_verbatim_prefix(PathBuf::from(&project.path)) == path
+        // Older Windows projects can still carry the verbatim path prefix.
+        if let Some(existing) = projects.iter().find(|existing| {
+            existing.path == project.path
+                || crate::service::strip_verbatim_prefix(PathBuf::from(&existing.path)) == path
         }) {
             let existing = existing.clone();
             drop(projects);
             return Ok(repo::described(existing));
         }
-        let project = Project {
-            id: format!("prj_{}", uuid::Uuid::now_v7().simple()),
-            host: self.host.clone(),
-            name: name
-                .map(|name| name.trim().to_owned())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| folder_name(&path)),
-            path: path_text,
-            created_at: Utc::now(),
-            git,
-            repo: None,
-        };
         let mut next = projects.clone();
         next.push(project.clone());
         self.save(&next)?;
@@ -363,6 +347,51 @@ impl ProjectService {
         // a client groups it with the same repository on other computers
         // without listing again. The stored list keeps none; it is read anew.
         Ok(repo::described(project))
+    }
+
+    /// All lookups on the selected drive happen here for startup recovery.
+    pub(crate) fn prepare_project(
+        &self,
+        path: &Path,
+        name: Option<String>,
+    ) -> Result<Project, ProtoError> {
+        picker_path(path)?;
+        self.refuse_chats_root(path)?;
+        let path_text = path.display().to_string();
+        let git = path.join(".git").exists();
+        Ok(Project {
+            id: format!("prj_{}", uuid::Uuid::now_v7().simple()),
+            host: self.host.clone(),
+            name: name
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| folder_name(path)),
+            path: path_text,
+            created_at: Utc::now(),
+            git,
+            repo: None,
+        })
+    }
+
+    /// StartupPaths handles filesystem access. Commit only the prepared
+    /// rows here so a slow mount cannot hold the registry lock.
+    pub(crate) async fn recover_imports(&self, ready: Vec<Project>) -> Result<(), ProtoError> {
+        let mut projects = self.projects.lock().await;
+        let mut known: std::collections::HashSet<_> = projects
+            .iter()
+            .map(|p| crate::service::strip_verbatim_prefix(PathBuf::from(&p.path)))
+            .collect();
+        let mut next = projects.clone();
+        next.extend(
+            ready
+                .into_iter()
+                .filter(|p| known.insert(PathBuf::from(&p.path))),
+        );
+        if next.len() != projects.len() {
+            self.save(&next)?;
+            *projects = next;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------

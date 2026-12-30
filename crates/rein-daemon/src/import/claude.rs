@@ -248,7 +248,7 @@ pub(super) fn parse_with_budget(
     let fallback = file_time(path);
     let mut records = RecordReader::new(reader);
     let mut budget = RecordBudget::default();
-    let mut cwd: Option<PathBuf> = None;
+    let mut cwd = super::WorkingFolder::default();
     // The transcript's own records name the conversation; the file name is only
     // a fallback for one that records no id.
     let mut session_id: Option<String> = None;
@@ -266,7 +266,7 @@ pub(super) fn parse_with_budget(
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            super::observe_cwd(&mut cwd, value)?;
+            cwd.observe(value)?;
         }
         // The first id names the conversation. A transcript concatenated from
         // two sessions keeps the first, exactly as `peek` and the discovery
@@ -310,7 +310,7 @@ pub(super) fn parse_with_budget(
         history.push_message(KeptMessage { role, text, at }, request);
     }
 
-    let Some(cwd) = cwd else {
+    let Some(folder) = cwd.current else {
         return Err(SkipReason::NoWorkingDirectory);
     };
     // A transcript with no model reply is still a conversation when the person
@@ -336,7 +336,8 @@ pub(super) fn parse_with_budget(
     Ok(ParsedConversation {
         source: ImportSource::ClaudeCode,
         path: path.to_path_buf(),
-        cwd,
+        cwd: folder,
+        skipped_folder: cwd.skipped,
         session_id: session_id.or_else(|| file_session(path)),
         title,
         model,
