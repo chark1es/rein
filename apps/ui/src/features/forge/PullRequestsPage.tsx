@@ -793,6 +793,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     let cancelled = false;
     setLoadingAccounts(true);
     const asked = getClient();
+    const { era } = memory;
     frontApi()
       .accounts()
       .then((result) => {
@@ -803,14 +804,15 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
         setLoadingAccounts(false);
       })
       .catch((cause: unknown) => {
+        if (cancelled) {
+          // Another visit would start with what was read.
+          if (mayNotRead(cause)) memory.forgetLateAccess(era);
+          return;
+        }
         if (mayNotRead(cause)) {
-          // This device may not read them any more, so neither what they read. Also
-          // when the page was left: another visit would start with it.
+          // This device may not read them any more, so neither what they read.
           memory.forgetRead();
           memory.access = null;
-        }
-        if (cancelled) return;
-        if (mayNotRead(cause)) {
           setAccess(null);
         } else if (interrupted()) {
           return;
@@ -907,9 +909,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
   });
   const onRefused = useLatest((late?: LateRefusal) => {
     if (late) {
-      // What is on screen may be of the same repository. It is all read again, and
-      // says for itself whether it may stay.
-      if (late.memory.forgetLate(late.era, late.account, late.repo)) reload();
+      late.memory.forgetLate(late.era, late.account, late.repo);
       return;
     }
     if (repo) store?.forgetRepo(accountId, repo);
@@ -950,7 +950,16 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     [memory],
   );
 
-  const reload = () => setReloadNonce((value) => value + 1);
+  const reload = useCallback(() => setReloadNonce((value) => value + 1), []);
+  // The refused read may be of a visit before this one. What is on screen is all read
+  // again, and says for itself whether it may stay.
+  useEffect(() => {
+    if (!store) return;
+    store.onLateEra.add(reload);
+    return () => {
+      store.onLateEra.delete(reload);
+    };
+  }, [store, reload]);
   useRouteReturn(route.online, () => {
     if (list.error) reload();
   });

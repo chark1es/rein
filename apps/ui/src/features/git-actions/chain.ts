@@ -79,7 +79,7 @@ export type ChainDeps = {
     repo: ForgeRepoRef,
     branch: string,
     headOwner: string | null,
-    base: string,
+    base?: string,
   ): Promise<ForgePrSummary | null>;
   openPr(
     threadId: string,
@@ -325,12 +325,13 @@ export async function runGitChain(
     if (!text.title.trim()) return { kind: "needs_pr_details", done, status };
     if (text.fallback) done.plainText = { ...done.plainText, pr: true };
     // Generating the text takes a while; a request opened meanwhile (in a
-    // browser, by an agent) is viewed, not opened twice. Asked right before
-    // the open, and again if the open fails, since a forge refuses a second
-    // request for the same branch.
+    // browser, by an agent) is viewed, not opened twice, whatever it merges into.
+    // Asked right before the open, and again if the open fails, since a forge
+    // refuses a second request for the same branch; then only one into the same
+    // base can be what was asked for.
     onPhase("checking_pr");
     try {
-      const existing = await deps.findOpenPr(repo, target.branch, headOwner, base);
+      const existing = await deps.findOpenPr(repo, target.branch, headOwner);
       if (existing) {
         done.existingPr = existing;
         return { kind: "done", done };

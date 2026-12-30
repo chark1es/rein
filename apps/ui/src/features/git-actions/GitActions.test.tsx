@@ -561,7 +561,7 @@ describe("GitActions button", () => {
     expect(writes()).toEqual(["git_push", "generate_pull_request_text"]);
   });
 
-  it("opens its own PR beside one that merges the same branch into another", async () => {
+  it("opens no second PR beside one that an agent just opened into another base", async () => {
     let lookups = 0;
     daemon({
       status: COMMITTED_STATUS,
@@ -569,9 +569,30 @@ describe("GitActions button", () => {
     });
     renderButton();
     fireEvent.click(await screen.findByRole("button", { name: "Push & create PR" }));
-    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
-    expect(pushToast).not.toHaveBeenCalledWith(
-      expect.objectContaining({ title: "acme/widget#13 is already open." }),
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "acme/widget#13 is already open." }),
+      ),
+    );
+    expect(writes()).not.toContain("forge_open_pr");
+  });
+
+  it("says why the open failed when what is open merges into another base", async () => {
+    let lookups = 0;
+    daemon({
+      status: COMMITTED_STATUS,
+      prs: () => (++lookups < 3 ? [] : [{ ...OPEN_PR, number: 13, base_branch: "release" }]),
+      fail: { forge_open_pr: "you may not open pull requests here" },
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Push & create PR" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Could not open the pull request",
+          description: expect.stringContaining("you may not open pull requests here"),
+        }),
+      ),
     );
   });
 
@@ -736,6 +757,40 @@ describe("GitActions button", () => {
     renderButton();
     fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
     expect(await screen.findByText(/default branch of your fork, alice\/fork/)).toBeTruthy();
+    expect(writes()).toEqual([]);
+  });
+
+  it("says that a pull request follows the push of a fork's default branch", async () => {
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    daemon({
+      status: retarget(
+        { ...DIRTY, branch: "main" },
+        {
+          branch: "main",
+          repo: FORK as GitPushTarget["repo"],
+          ahead_of_default: null,
+          pr_candidates: [
+            {
+              remote: "upstream",
+              repo: REPO as GitPushTarget["repo"] & object,
+              default_branch: "main",
+              ahead_of_default: 2,
+            },
+          ],
+        },
+      ),
+      repoInfo: {
+        repo: FORK,
+        default_branch: "main",
+        parent: { repo: REPO, default_branch: "main" },
+      },
+    });
+    renderButton();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Commit, push & PR into acme/widget" }),
+    );
+    expect(await screen.findByText(/then opens a pull request into acme\/widget/)).toBeTruthy();
+    expect(screen.queryByText(/without a pull request/)).toBeNull();
     expect(writes()).toEqual([]);
   });
 

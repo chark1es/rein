@@ -881,6 +881,13 @@ function ThreadGitActions({
       ? (confirmTarget.repo ?? null)
       : null;
 
+  /** Where the chain opens a pull request once it has pushed; null when it opens none. */
+  const confirmInto =
+    confirming && confirmTarget && CHAIN_STEPS[confirming.action].includes("pr")
+      ? pullRequestBase(confirmTarget, confirming.forge).repo
+      : null;
+  const into = confirmInto && `${confirmInto.owner}/${confirmInto.repo}`;
+
   // The question can be on screen before the forge has answered; the new
   // branch is offered as soon as it says a pull request can be opened.
   const confirmForge = confirming?.forge.kind === "ready" ? confirming.forge : forge;
@@ -986,14 +993,16 @@ function ThreadGitActions({
         title={t("gitButton.confirm.title", { branch: confirmBranch })}
         description={
           confirmUnknownRepo
-            ? t("gitButton.confirm.bodyUnknown", {
+            ? t(into ? "gitButton.confirm.bodyUnknownPr" : "gitButton.confirm.bodyUnknown", {
                 branch: confirmBranch,
                 repo: `${confirmUnknownRepo.owner}/${confirmUnknownRepo.repo}`,
+                into,
               })
             : confirmRepo
-              ? t("gitButton.confirm.bodyFork", {
+              ? t(into ? "gitButton.confirm.bodyForkPr" : "gitButton.confirm.bodyFork", {
                   branch: confirmBranch,
                   repo: `${confirmRepo.owner}/${confirmRepo.repo}`,
+                  into,
                 })
               : t("gitButton.confirm.body", { branch: confirmBranch })
         }

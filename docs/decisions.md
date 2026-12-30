@@ -22346,7 +22346,8 @@ the loaded pages and the scroll position. Turning a phone started the page again
   remembered issues it had. A refusal counts when nobody waits for it any more, too: it takes what was remembered through
   the client that was asked, since the next visit would start with it. That goes for a read that only a press began, too.
   Where a page is still open, that page then reads again and says for itself what may stay. Refusals are told apart by
-  repository and account. On the Issues page a refused listing closes the issue that is open from it.
+  repository and account. On the Issues page a refused listing closes the issue that is open from it, and so does the
+  choice of another account for its project.
 - **Every part has a stamp, and one function decides** (`features/forge/reads.ts`). The header, the account's actions,
   the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
   account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a

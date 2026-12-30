@@ -2071,6 +2071,30 @@ describe("issue paging", () => {
     await waitFor(() => expect(screen.queryByText("GitHub · alice")).toBeNull());
   });
 
+  it("closes the issue that the account before had open", async () => {
+    resetTracker({
+      accounts: [account(), account({ account_id: "acct_2", username: "bob" })],
+    });
+    await openIssue();
+    const box = await screen.findByLabelText<HTMLTextAreaElement>("New comment");
+    fireEvent.change(box, { target: { value: "As alice" } });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Projects" }), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "bob" }));
+    // At once: a comment from it would go out as alice.
+    expect(screen.queryByLabelText("New comment")).toBeNull();
+    await screen.findByText("GitHub · bob");
+    const row = screen.getByRole("button", { name: /Dark mode flickers/, hidden: true });
+    expect(row.getAttribute("aria-current")).toBeNull();
+    fireEvent.click(row);
+    await waitFor(() =>
+      expect(requestsOfType("forge_get_issue").at(-1)).toMatchObject({ account_id: "acct_2" }),
+    );
+    expect(row.getAttribute("aria-current")).toBe("true");
+  });
+
   it("drops a page that arrives after the Linear team changed", async () => {
     const mapping = (team_id: string, team_key: string, team_name: string) => ({
       project_id: "proj_1",

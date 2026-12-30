@@ -12,7 +12,7 @@ const AHEAD_MAX = 5;
  * the last one asked for waits.
  */
 export class ReadAhead<T> {
-  private readonly kept = new Map<string, { at: number; read: Promise<T> }>();
+  private readonly kept = new Map<string, { at: number; read: Promise<T>; isTaken: boolean }>();
   private running = false;
   private next: Parameters<ReadAhead<T>["start"]> | null = null;
 
@@ -26,7 +26,8 @@ export class ReadAhead<T> {
     this.running = true;
     const read = start();
     this.kept.delete(key);
-    this.kept.set(key, { at: Date.now(), read });
+    const entry = { at: Date.now(), read, isTaken: false };
+    this.kept.set(key, entry);
     for (const oldest of this.kept.keys()) {
       if (this.kept.size <= AHEAD_MAX) break;
       this.kept.delete(oldest);
@@ -39,10 +40,9 @@ export class ReadAhead<T> {
     };
     read.then(done, (cause: unknown) => {
       // Nobody asked for it yet: the page reads for itself and words its own error.
-      if (this.kept.get(key)?.read === read) {
-        this.kept.delete(key);
-        failed?.(cause);
-      }
+      if (this.kept.get(key) === entry) this.kept.delete(key);
+      // Also of one that was dropped meanwhile, as when another repository was refused.
+      if (!entry.isTaken) failed?.(cause);
       done();
     });
   }
@@ -57,7 +57,9 @@ export class ReadAhead<T> {
     if (this.next?.[0] === key) this.next = null;
     const entry = this.fresh(key);
     this.kept.delete(key);
-    return entry?.read ?? null;
+    if (!entry) return null;
+    entry.isTaken = true;
+    return entry.read;
   }
 
   /** Something changed: a read from before says nothing about it now. */

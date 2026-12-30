@@ -3128,6 +3128,28 @@ describe("acting only on what was read", () => {
     expect(await screen.findByRole("button", { name: "Reply" })).toBeTruthy();
   });
 
+  it.each(["forge_list_prs", "forge_list_accounts"] as const)(
+    "does not load for ever when %s is refused to the visit before",
+    async (type) => {
+      const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+      const refuse = refuseLater(type);
+      const first = render(<PullRequestsPage />);
+      await waitFor(() => expect(requestsOfType(type)).toBe(1));
+      first.unmount();
+
+      // This visit's own list is on its way when the refusal of the first one comes.
+      mock.client.request.mockImplementation(served);
+      const go = hold("forge_list_prs");
+      render(<PullRequestsPage />);
+      const lists = type === "forge_list_prs" ? 2 : 1;
+      await waitFor(() => expect(requestsOfType("forge_list_prs")).toBe(lists));
+      await refuse();
+      await waitFor(() => expect(requestsOfType("forge_list_prs")).toBeGreaterThan(lists));
+      await go();
+      expect(await screen.findByRole("button", { name: /Fix the widget/ })).toBeTruthy();
+    },
+  );
+
   it("reads the list again when a pull request that was closed is refused", async () => {
     const refuse = refuseLater("forge_get_pr");
     render(<PullRequestsPage />);

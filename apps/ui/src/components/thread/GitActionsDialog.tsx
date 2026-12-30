@@ -845,8 +845,14 @@ export function GitActionsDialog({
                   type="button"
                   className="q-btn ghost"
                   onClick={() => void generate()}
+                  // It would describe what is checked out by now, and send that to a model.
                   disabled={
-                    generating || loading || busy !== null || unchosen !== null || lost.length > 0
+                    generating ||
+                    loading ||
+                    busy !== null ||
+                    newer !== null ||
+                    unchosen !== null ||
+                    lost.length > 0
                   }
                 >
                   <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -1311,7 +1317,8 @@ export function CreatePullRequestDialog({
                 type="button"
                 className="q-btn ghost"
                 onClick={() => void generate()}
-                disabled={generating || busy}
+                // It would describe what is checked out by now, and send that to a model.
+                disabled={generating || busy || moved !== null}
               >
                 <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 <SwapLabel labels={[t("git.generate"), t("git.generating")]} on={generating} />

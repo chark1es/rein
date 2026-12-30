@@ -653,7 +653,7 @@ describe("what the panel sends is what it shows", () => {
     await screen.findByText(/another latest commit now/);
     // What was looked at is still there, and nothing goes out for it.
     expect(screen.getByText("src/widget.ts")).toBeTruthy();
-    for (const name of ["Commit", "Commit & push", "Push", "Create pull request…"]) {
+    for (const name of ["Commit", "Commit & push", "Push", "Create pull request…", "Generate"]) {
       expect(button(name).disabled).toBe(true);
     }
     const field = screen.getByLabelText("Commit message");
@@ -1277,8 +1277,12 @@ describe("CreatePullRequestDialog", () => {
     const view = render(dialog(null));
     const open = () => screen.getByRole("button", { name: "Open pull request" });
     await waitFor(() => expect((open() as HTMLButtonElement).disabled).toBe(false));
+    const generate = () => screen.getByRole<HTMLButtonElement>("button", { name: "Generate" });
+    expect(generate().disabled).toBe(false);
     view.rerender(dialog("commit"));
     await screen.findByText(/another latest commit now/);
+    // It would send what is checked out by now to a model.
+    expect(generate().disabled).toBe(true);
     fireEvent.click(open());
     expect(request.mock.calls.some(([body]) => body.type === "forge_open_pr")).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Look again" }));
