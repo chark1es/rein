@@ -1241,6 +1241,21 @@ impl PrLinkService {
         self.save_after_removal(None).await
     }
 
+    // Under persist. An empty store needs no restore. With existing
+    // watches, neither registration nor saving can proceed from scratch.
+    async fn require_loaded_watches(&self) -> Result<(), PrLinkError> {
+        if !self.lock_watches().loaded {
+            if !self.journal.pr_watches().await?.is_empty() {
+                return Err(PrLinkError::Journal(
+                    "The previous PR watches could not be restored. Restart rein before changing watches."
+                        .into(),
+                ));
+            }
+            self.lock_watches().loaded = true;
+        }
+        Ok(())
+    }
+
     async fn save_after_removal(
         &self,
         removed: Option<(&ThreadId, Option<(&ForgeRepoRef, u32)>)>,
@@ -1249,22 +1264,7 @@ impl PrLinkService {
         // persist that snapshotted before an unwatch could write after the
         // unwatch's own persist and bring the removed watch back on restart.
         let _order = self.persist.lock().await;
-        if !self.lock_watches().loaded {
-            // A new, empty store needs no restore. A failed load of an
-            // existing one never authorizes replacing it from memory.
-            if !self
-                .journal
-                .pr_watches()
-                .await
-                .map_err(|e| PrLinkError::Journal(e.to_string()))?
-                .is_empty()
-            {
-                return Err(PrLinkError::Journal(
-                    "The previous PR watches could not be restored.".into(),
-                ));
-            }
-            self.lock_watches().loaded = true;
-        }
+        self.require_loaded_watches().await?;
         let rows: Vec<StoredPrWatch> = {
             let watches = self.lock_watches();
             watches
@@ -1926,6 +1926,10 @@ impl PrLinkService {
         grant: Option<WatchGrant>,
         tells_agent: bool,
     ) -> Result<WatchStart, PrLinkError> {
+        if !self.lock_watches().loaded {
+            let _order = self.persist.lock().await;
+            self.require_loaded_watches().await?;
+        }
         let outcome = self
             .watch_unpersisted(thread_id, repo, number, grant, tells_agent)
             .await;
@@ -5718,6 +5722,14 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(later.save_watches().await.is_err());
+        let new = thread("new_after_failed_load");
+        sink.add(&new);
+        later.link_known(&new, "acct_1", &repo(), 7).await.unwrap();
+        assert!(matches!(
+            later.watch(&new, &repo(), 7).await,
+            Err(PrLinkError::Journal(message)) if message.contains("could not be restored")
+        ));
+        assert!(!later.is_watched(&new));
         sqlx::query("UPDATE daemon_pr_watches SET watched_at='invalid' WHERE thread_id=?")
             .bind(bad.as_str())
             .execute(pool)
@@ -5726,6 +5738,8 @@ pub(crate) mod tests {
         later.restore_watches().await;
         assert!(later.is_watched(&good));
         assert!(!later.is_watched(&bad));
+        later.watch(&new, &repo(), 7).await.unwrap();
+        assert!(later.is_watched(&new));
         later.save_watches().await.unwrap();
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
