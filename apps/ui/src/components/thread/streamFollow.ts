@@ -19,6 +19,14 @@ export const AT_END_PX = 8;
 /** How long after a pin its scroll events are taken as its own, in ms. */
 export const PIN_SETTLE_MS = 250;
 
+/**
+ * The least step of a scrollbar, in pixels of the screen. What a browser rounds a
+ * place by is at most half of one.
+ */
+const NUDGE_SCREEN_PX = 0.75;
+/** How soon a second such step has to follow, in ms. */
+const NUDGE_MS = 1_000;
+
 /** How far one drag scrolls back, in px, before the phone's keyboard closes. */
 export const KEYBOARD_CLOSE_PX = 16;
 
@@ -102,6 +110,8 @@ export class StreamFollow {
   private settleUntil = 0;
   /** Where the last pin left the scroller, and where its end was. */
   private pinned: { top: number; end: number } | null = null;
+  /** The last step up of about a pixel, and the pin it went up from. */
+  private nudged: { pin: object; at: number } | null = null;
   private frame: number | null = null;
   private touchY: number | null = null;
   /** Where this drag began, until it has closed the keyboard. */
@@ -326,7 +336,9 @@ export class StreamFollow {
     // drag moves a pixel at a time, so its place counts and not its step, also
     // while it is still near the end.
     const isBack = nearer && toEnd <= AT_END_PX;
-    if (this.following && !isBack && this.abovePin(top, end)) this.release({ cancel: true });
+    const isLeaving =
+      this.following && !isBack && (this.abovePin(top, end) || this.nudgedAgain(top, end));
+    if (isLeaving) this.release({ cancel: true });
     else if (toEnd <= AT_END_PX) {
       if (isBack || end <= 0) this.set(true);
     } else if (top < this.lastTop - 1 && this.now() >= this.settleUntil) {
@@ -334,6 +346,21 @@ export class StreamFollow {
     }
     this.lastTop = top;
     this.lastToEnd = toEnd;
+  }
+
+  /**
+   * Whether this is a second step up of about a pixel, each from a pin of its own:
+   * a scrollbar moved so slowly that a token pinned again in between. One alone may
+   * be the page's own doing. What the end moved up by explains as much of it.
+   */
+  private nudgedAgain(top: number, end: number): boolean {
+    const { pinned, nudged } = this;
+    if (!pinned || nudged?.pin === pinned) return false;
+    const up = pinned.top - top - Math.max(0, pinned.end - end);
+    if (up * (window.devicePixelRatio || 1) < NUDGE_SCREEN_PX) return false;
+    const at = this.now();
+    this.nudged = { pin: pinned, at };
+    return nudged !== null && at - nudged.at < NUDGE_MS;
   }
 
   /**
