@@ -2840,11 +2840,13 @@ impl PrLinkService {
                 let key = row.lease.1;
                 let generation = row.wake.generation;
                 match &result {
-                    Ok(queued) => {
+                    Ok(_) => {
                         if row.wake.ends_watch {
                             // Move to the receipt under one lock. Never expose
-                            // a live terminal watch with its ticket cleared.
-                            self.end_watch_if(key, &thread, generation, *queued);
+                            // a live terminal watch with its ticket cleared. A
+                            // notice that starts at once can leave earlier remarks
+                            // in the queue; the next poll drops an unused receipt.
+                            self.end_watch_if(key, &thread, generation, true);
                         }
                         self.note_wake_delivered(key, &thread, generation);
                     }
@@ -2872,7 +2874,7 @@ impl PrLinkService {
         self.end_watch_if(key, thread_id, generation, false);
     }
 
-    fn end_watch_if(&self, key: &PrKey, thread_id: &ThreadId, generation: u64, queued: bool) {
+    fn end_watch_if(&self, key: &PrKey, thread_id: &ThreadId, generation: u64, delivered: bool) {
         let mut watches = self.lock_watches();
         let Some(watched) = watches.prs.get_mut(key) else {
             return;
@@ -2895,7 +2897,7 @@ impl PrLinkService {
         if watched.watchers.is_empty() {
             watches.prs.remove(key);
         }
-        if queued {
+        if delivered {
             watches.finished.push(StoredPrWatch {
                 thread_id: thread_id.clone(),
                 account_id: key.account_id.clone(),
@@ -7120,7 +7122,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn queued_remarks_survive_merge_or_close_until_explicit_unwatch() {
         use crate::threads::LinkFactsSource;
-        for state in [ForgePrState::Merged, ForgePrState::Closed] {
+        // The last notice waits behind the remark, or starts a turn at once.
+        for (state, waits) in [
+            (ForgePrState::Merged, true),
+            (ForgePrState::Merged, false),
+            (ForgePrState::Closed, true),
+        ] {
             let (service, source, sink) = service().await;
             let id = thread("th_queued_merge");
             watched(&service, &sink, &id).await;
@@ -7129,6 +7136,7 @@ pub(crate) mod tests {
             service.poll_once().await;
             let remark = sink.last_news.lock().unwrap()[0].clone();
             assert!(remark.remark && !remark.terminal);
+            *sink.queue_news.lock().unwrap() = waits;
             source.set(|s| s.pr.summary.state = state);
             service.poll_once().await;
             assert!(!service.is_watched(&id));
