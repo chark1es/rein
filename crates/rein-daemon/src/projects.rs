@@ -340,7 +340,13 @@ impl ProjectService {
                 // record from before the folder disappeared no longer applies.
                 self.forget_unfinished(&path, "");
                 if git_init {
-                    git(&path, &["init", "--quiet"], Duration::from_secs(30)).await?;
+                    git_at(
+                        &path,
+                        &opened,
+                        &["init", "--quiet"],
+                        Duration::from_secs(30),
+                    )
+                    .await?;
                 }
                 (path, Some(opened))
             }
@@ -1365,8 +1371,9 @@ async fn finish_checkout(
     owner: &str,
 ) -> Result<(), ProtoError> {
     check_destination(path, opened)?;
-    let result = git(
+    let result = git_at(
         path,
+        opened,
         &[
             "config",
             "--local",
@@ -1910,15 +1917,66 @@ fn repo_name(url: &str) -> Option<String> {
     (!tail.is_empty() && tail != "." && tail != "..").then(|| tail.to_owned())
 }
 
+#[cfg(test)]
 async fn git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<(), ProtoError> {
+    let cwd = canonical(cwd).map_err(|e| internal(e.to_string()))?;
+    let opened = same_file::Handle::from_path(&cwd).map_err(|e| internal(e.to_string()))?;
+    git_at(&cwd, &opened, args, timeout).await
+}
+
+/// Run the write in the directory we opened. Another name lookup in the
+/// child would let a replacement receive the write after the last check.
+async fn git_at(
+    cwd: &Path,
+    opened: &same_file::Handle,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(), ProtoError> {
     let mut command = Command::new(crate::worktrees::git::program());
     command
         .args(args)
-        .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     check_effect()?;
+    #[cfg(windows)]
+    let _held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        // Deny delete sharing (and thus rename) until the child exits.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(cwd)
+            .and_then(same_file::Handle::from_file)
+            .map_err(|_| changed_folder())?;
+        if &held != opened {
+            return Err(changed_folder());
+        }
+        held
+    };
+    check_destination(cwd, opened)?;
+    #[cfg(not(unix))]
+    command.current_dir(cwd);
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = opened.as_file().as_raw_fd();
+        // SAFETY: the borrowed handle stays open through spawn. fchdir
+        // is async-signal-safe and we allocate nothing before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fchdir(fd) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    }
     let output = tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| internal(format!("git {} took too long and was stopped", args[0])))?
@@ -2198,6 +2256,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, ProtoErrorCode::Conflict);
         assert!(home.path().join("moved").is_dir());
+        assert!(!home.path().join("fresh/.git").exists());
         assert!(projects.list().await.is_empty());
     }
 

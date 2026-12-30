@@ -24277,8 +24277,9 @@ clones and any folder with other entries for manual inspection. Compare remotes
 as the project list does (including non-default ports and case-sensitive paths).
 For local file URLs accept an optional `.git` suffix unless the two paths
 name different directories or the comparison fails.
-Keep the new folder's handle across Git initialization and verify it again
-at registration. Recheck Files access after waits and before creating,
+Use the new folder's open handle for Git initialization and for clearing
+a clone marker. On Unix the child changes directory by descriptor. On Windows
+hold the directory against renames. Verify it again at registration. Recheck Files access after waits and before creating,
 initializing or registering a project.
 
 Registry changes keep their arrival order. Clone cancellation has reserved capacity
