@@ -335,6 +335,20 @@ fn refused(error: &ForgeError) -> bool {
 /// state machine is tested against a scripted forge without a socket.
 #[async_trait]
 pub trait PrSource: Send + Sync {
+    /// Fresh evidence of a build observed before the watch request.
+    fn recent_pending(&self, _account: &str, _repo: &ForgeRepoRef, _number: u32) -> Option<String> {
+        None
+    }
+
+    /// Pin all parts of a read to the same configured account.
+    fn read_permission(
+        &self,
+        _account: &str,
+        _repo: &ForgeRepoRef,
+    ) -> Result<Option<crate::server::Permission>, PrSourceError> {
+        Ok(crate::server::current_permission())
+    }
+
     /// Picks the account for a repository and returns its id.
     async fn resolve_account(
         &self,
@@ -1079,7 +1093,7 @@ impl PrLinkService {
                     row.thread_id.as_str().to_owned(),
                     ThreadWatch {
                         generation,
-                        held: seen.baseline.is_some(),
+                        held: seen.baseline.is_some() || seen.pending_head.is_some(),
                         seen,
                         grant: row.grant,
                         ..ThreadWatch::default()
@@ -1749,6 +1763,7 @@ impl PrLinkService {
             }
             _ => {}
         }
+        let pending = self.source.recent_pending(&record.account_id, repo, number);
         let (generation, known) = {
             let mut watches = self.lock_watches();
             let fresh = watches.allocate_generation();
@@ -1760,6 +1775,10 @@ impl PrLinkService {
                     generation: fresh,
                     ..ThreadWatch::default()
                 });
+            watch.held |= watch.seen.pending_head.is_some();
+            if watch.seen.baseline.is_none() && pending.is_some() {
+                watch.seen.pending_head = pending;
+            }
             watch.generation = fresh;
             watch.failed_reads = 0;
             // A re-watch never widens a watch. The caller's turn names its own
@@ -1767,7 +1786,10 @@ impl PrLinkService {
             // a caller with none (the person) leaves the existing grant in
             // place, so a wake turn that lost the triple cannot clear it.
             watch.grant = grant.or_else(|| watch.grant.clone());
-            (watch.generation, watch.seen.baseline.is_some())
+            (
+                watch.generation,
+                watch.seen.baseline.is_some() || watch.seen.pending_head.is_some(),
+            )
         };
         drop(hold);
 
@@ -1805,45 +1827,52 @@ impl PrLinkService {
         let now = Utc::now();
         match read {
             Ok(snapshot) => {
-                let mut watches = self.lock_watches();
-                let WatchRegistry {
-                    prs,
-                    next_generation,
-                    ..
-                } = &mut *watches;
-                if let Some(watched) = prs.get_mut(&key)
-                    && let Some(watch) = watched.watchers.get_mut(thread_id.as_str())
+                let status = (snapshot.summary.clone(), snapshot.checks.state);
                 {
-                    // The forge answers again.
-                    watched.limits = 0;
-                    watched.outages = 0;
-                    watched.retry_at = None;
-                    if watch.generation != generation {
-                        // A poll applied a fresher snapshot while this read
-                        // was in flight. Writing this one would move the
-                        // baseline backwards and make the next poll report
-                        // the same change again, or delete the watcher that
-                        // still has to deliver a merge.
-                        tracing::debug!(
-                            repo = %repo.full_name(),
-                            pr = number,
-                            "discarding a PR watch read a poll overtook"
-                        );
+                    let mut watches = self.lock_watches();
+                    let WatchRegistry {
+                        prs,
+                        next_generation,
+                        ..
+                    } = &mut *watches;
+                    if let Some(watched) = prs.get_mut(&key)
+                        && let Some(watch) = watched.watchers.get_mut(thread_id.as_str())
+                    {
+                        // The forge answers again.
+                        watched.limits = 0;
+                        watched.outages = 0;
+                        watched.retry_at = None;
+                        if watch.generation != generation {
+                            // A poll applied a fresher snapshot while this read
+                            // was in flight. Writing this one would move the
+                            // baseline backwards and make the next poll report
+                            // the same change again, or delete the watcher that
+                            // still has to deliver a merge.
+                            tracing::debug!(
+                                repo = %repo.full_name(),
+                                pr = number,
+                                "discarding a PR watch read a poll overtook"
+                            );
+                            return Ok(start);
+                        }
+                        watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
+                        // A merged or closed PR will never change in a way the
+                        // watch reports: it ends now rather than being polled
+                        // forever, unless the agent still has to hear something.
+                        let ended = is_over(&snapshot);
+                        let owes = watch.watch_again(snapshot, viewer.as_deref(), tells_agent, now);
+                        if ended && !owes {
+                            watched.watchers.remove(thread_id.as_str());
+                            if watched.watchers.is_empty() {
+                                prs.remove(&key);
+                            }
+                        }
+                    } else {
                         return Ok(start);
                     }
-                    watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
-                    // A merged or closed PR will never change in a way the
-                    // watch reports: it ends now rather than being polled
-                    // forever, unless the agent still has to hear something.
-                    let ended = is_over(&snapshot);
-                    let owes = watch.watch_again(snapshot, viewer.as_deref(), tells_agent, now);
-                    if ended && !owes {
-                        watched.watchers.remove(thread_id.as_str());
-                        if watched.watchers.is_empty() {
-                            prs.remove(&key);
-                        }
-                    }
                 }
+                self.publish_thread(thread_id, Some(&status.0), Some(status.1))
+                    .await;
             }
             Err(error) => {
                 if let PrSourceError::RateLimited { retry_after } = &error {
@@ -2009,8 +2038,18 @@ impl PrLinkService {
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<PrSnapshot, PrSourceError> {
+        let permission = self.source.read_permission(account_id, repo)?;
         for _ in 0..MAX_HEAD_READS {
-            if let Some(snapshot) = self.read_one_head(account_id, repo, number).await? {
+            let result = crate::server::checked_task(
+                permission.clone(),
+                self.read_one_head(account_id, repo, number),
+            )
+            .await;
+            if let Some(pin) = &permission {
+                pin.check()
+                    .map_err(|e| PrSourceError::Permanent(e.message))?;
+            }
+            if let Some(snapshot) = result? {
                 return Ok(snapshot);
             }
             tracing::debug!(
@@ -2711,6 +2750,25 @@ struct ThreadWatch {
 }
 
 impl ThreadWatch {
+    /// Seed only what a pending read proved. All other fields on the first
+    /// good snapshot are history, including old remarks and reviews.
+    fn seed_pending(&mut self, snapshot: &PrSnapshot, now: DateTime<Utc>) {
+        if self.seen.baseline.is_some() {
+            return;
+        }
+        let Some(head) = self.seen.pending_head.take() else {
+            return;
+        };
+        if snapshot.summary.head_sha.as_ref() != Some(&head) {
+            return;
+        }
+        let mut before = snapshot.clone();
+        before.summary.state = ForgePrState::Open;
+        before.checks =
+            rein_forge::finish_checks(&before.summary.repo, before.summary.number, head, vec![]);
+        self.seen = Seen::starting_at(before, true, now);
+    }
+
     /// Applies the read of a watch request, and says whether the agent still
     /// has something to hear.
     ///
@@ -2724,6 +2782,9 @@ impl ThreadWatch {
         tells_agent: bool,
         now: DateTime<Utc>,
     ) -> bool {
+        if !tells_agent && self.held {
+            self.seed_pending(&snapshot, now);
+        }
         if self.seen.baseline.is_none() {
             self.seen = Seen::starting_at(snapshot, tells_agent, now);
             return false;
@@ -2754,9 +2815,10 @@ impl ThreadWatch {
     fn owed(&self) -> Option<&Seen> {
         match &self.delivering {
             Some((_, previous)) => Some(previous),
-            None => (self.held || self.failed_wakes > 0).then_some(&self.seen),
+            None => (self.held || self.failed_wakes > 0 || self.seen.pending_head.is_some())
+                .then_some(&self.seen),
         }
-        .filter(|seen| seen.baseline.is_some())
+        .filter(|seen| seen.baseline.is_some() || seen.pending_head.is_some())
     }
 
     /// Takes back the state kept for the wake of `generation`.
@@ -2771,6 +2833,8 @@ impl ThreadWatch {
 /// was not delivered puts all of it back.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Seen {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_head: Option<String>,
     /// The last activity read during a busy turn. Terminal detail has no
     /// activity of its own, and a failed read must not erase held comments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2799,6 +2863,7 @@ impl Seen {
     /// what its memory holds.
     fn knowing(snapshot: PrSnapshot) -> Self {
         Self {
+            pending_head: None,
             held_activity: None,
             failure_seen: has_open_failure(&snapshot.checks),
             passed: passed_checks(None, &snapshot.checks).0,
@@ -2897,6 +2962,7 @@ impl WatchedPr {
             if watch.delivering.is_some() {
                 continue;
             }
+            watch.seed_pending(&snapshot, now);
             watch.held = !terminal && watch.seen.baseline.is_some() && busy.contains(thread);
             if watch.held {
                 if snapshot.comments.is_some() {
@@ -2963,6 +3029,7 @@ impl WatchedPr {
             let previous = std::mem::replace(
                 &mut watch.seen,
                 Seen {
+                    pending_head: None,
                     held_activity: None,
                     baseline: Some(next),
                     failure_seen,
@@ -3577,6 +3644,19 @@ impl ForgePrSource {
 
 #[async_trait]
 impl PrSource for ForgePrSource {
+    fn recent_pending(&self, account: &str, repo: &ForgeRepoRef, number: u32) -> Option<String> {
+        self.forge.recent_pending(account, repo, number)
+    }
+
+    fn read_permission(
+        &self,
+        account: &str,
+        repo: &ForgeRepoRef,
+    ) -> Result<Option<crate::server::Permission>, PrSourceError> {
+        let generation = self.forge.account_for(Some(account), repo)?;
+        Ok(Some(self.forge.open_permission(&generation)))
+    }
+
     async fn resolve_account(
         &self,
         account_id: Option<&str>,
@@ -3915,6 +3995,7 @@ pub(crate) mod tests {
         checks: ForgeChecks,
         comments: ForgeCommentPage,
         error: Option<PrSourceError>,
+        pending_head: Option<String>,
         comments_error: Option<PrSourceError>,
         checks_error: Option<PrSourceError>,
         signals: PrWatchSignals,
@@ -3957,6 +4038,7 @@ pub(crate) mod tests {
                     ),
                     comments: comments(Vec::new(), Vec::new()),
                     error: None,
+                    pending_head: None,
                     comments_error: None,
                     checks_error: None,
                     signals: PrWatchSignals::default(),
@@ -4031,6 +4113,9 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl PrSource for MockSource {
+        fn recent_pending(&self, _: &str, _: &ForgeRepoRef, _: u32) -> Option<String> {
+            self.state().pending_head.clone()
+        }
         async fn resolve_account(
             &self,
             _account_id: Option<&str>,
@@ -7869,6 +7954,63 @@ pub(crate) mod tests {
 
         service.poll_once().await;
         assert_eq!(sink.wakes().len(), MAX_COMMENT_ONLY_WAKES as usize);
+    }
+
+    #[tokio::test]
+    async fn unread_watch_only_recovers_a_transition_on_the_observed_pending_head() {
+        for (head, expected) in [(Some("sha-1"), 1), (Some("old"), 0), (None, 0)] {
+            let (service, source, sink) = service().await;
+            source.set(|state| {
+                state.pending_head = head.map(str::to_owned);
+                state.error = Some(PrSourceError::RateLimited {
+                    retry_after: Some(30),
+                });
+            });
+            watched(&service, &sink, &thread("th_pending")).await;
+            service.clear_pause(&repo(), 7);
+            source.set(|state| state.error = None);
+            alice_commented(&source);
+            set_checks(
+                &source,
+                "sha-1",
+                vec![check(
+                    "build",
+                    ForgeCheckStatus::Failure,
+                    Some(true),
+                    Some(3),
+                )],
+            );
+            service.poll_once().await;
+            service.poll_once().await;
+            assert_eq!(sink.wakes().len(), expected);
+            if expected > 0 {
+                assert!(sink.wakes()[0].1.contains("Checks failed"));
+                assert!(!sink.wakes()[0].1.contains("alice commented"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn watching_from_the_badge_shows_an_existing_failure_without_a_wake() {
+        let (service, source, sink) = service().await;
+        let id = thread("th_initial");
+        set_checks(
+            &source,
+            "sha-1",
+            vec![check(
+                "build",
+                ForgeCheckStatus::Failure,
+                Some(true),
+                Some(3),
+            )],
+        );
+        watched(&service, &sink, &id).await;
+        assert_eq!(
+            sink.last_brief(&id).flatten().unwrap().checks,
+            Some(ForgeChecksState::Failing)
+        );
+        service.poll_once().await;
+        assert!(sink.wakes().is_empty());
     }
 
     #[tokio::test]
