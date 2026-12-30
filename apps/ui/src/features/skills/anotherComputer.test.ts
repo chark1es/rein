@@ -1,15 +1,27 @@
 /** Skills when another computer comes to the front that has the same host name (ADR-321). */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ResponseBody, SkillInventory, SkillSummary } from "@/gen";
+import type { ClientRequest, ResponseBody, SkillInventory, SkillSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import { type KeptHosts, setKeptHosts } from "@/lib/keptHost";
 
-const front = vi.hoisted(() => ({
-  computer: "paired:a",
-  replaced: new Set<(client: unknown) => void>(),
-  client: { onEvent: () => () => undefined, onReady: () => () => undefined },
-  toasts: [] as { description?: string }[],
-}));
+const front = vi.hoisted(() => {
+  const ready = new Set<() => void>();
+  return {
+    computer: "paired:a",
+    replaced: new Set<(client: unknown) => void>(),
+    ready,
+    client: {
+      computer: 1,
+      onEvent: () => () => undefined,
+      onReady: (listener: () => void) => {
+        ready.add(listener);
+        return () => ready.delete(listener);
+      },
+      request: async (_body: ClientRequest): Promise<unknown> => undefined,
+    },
+    toasts: [] as { description?: string }[],
+  };
+});
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
@@ -61,6 +73,7 @@ const names = () => getSkillsState().inventory?.skills.map(({ name }) => name);
 
 beforeEach(() => {
   front.computer = "paired:a";
+  front.client.computer = 1;
   setKeptHosts({ ofComputer: () => front.computer, front: () => "local" } as unknown as KeptHosts);
   resetSkillsStore();
   front.toasts.length = 0;
@@ -172,5 +185,51 @@ describe("another computer of the same host name", () => {
     refuse();
     expect(await change).toBeNull();
     expect(getSkillsState().bulkReports.size).toBe(0);
+  });
+});
+
+describe("another computer that answers at the same address", () => {
+  const five = ["1", "2", "3", "4", "5"].map((id) => skill(id, `skill ${id}`));
+
+  it("gets no request of a removal that began with the one before it", async () => {
+    const removed: string[] = [];
+    let go: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    front.client.request = async (body) => {
+      if (body.type === "skills_list") return has(...five);
+      if (body.type !== "skills_remove") return { type: "skill_conflicts", conflicts: [] };
+      removed.push(body.skill_id);
+      await gate;
+      return { type: "ack" };
+    };
+    await loadSkills();
+    const change = changeSkills(
+      "remove",
+      five.map(({ id }) => id),
+    );
+    // Four go at a time.
+    expect(removed).toEqual(["1", "2", "3", "4"]);
+    front.client.computer = 2;
+    go();
+    const result = await change;
+    expect(removed).toEqual(["1", "2", "3", "4"]);
+    expect(result?.failures.map(({ id, error }) => [id, error.message])).toEqual([
+      ["5", "Another computer answers there now, so nothing was sent."],
+    ]);
+  });
+
+  it("is shown nothing of the list before it", async () => {
+    front.client.request = async (body) =>
+      body.type === "skills_list"
+        ? has(skill("1", front.client.computer === 1 ? "of the first" : "of the second"))
+        : { type: "skill_conflicts", conflicts: [] };
+    await loadSkills();
+    expect(names()).toEqual(["of the first"]);
+    front.client.computer = 2;
+    for (const listener of front.ready) listener();
+    expect(names()).toBeUndefined();
+    await vi.waitFor(() => expect(names()).toEqual(["of the second"]));
   });
 });

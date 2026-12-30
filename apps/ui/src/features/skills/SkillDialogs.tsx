@@ -35,6 +35,7 @@ import type {
   SkillSource,
   SkillSummary,
 } from "@/gen";
+import { useOpenedOn } from "@/hooks/use-opened-on";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatDateTime, formatList, formatNumber, i18n } from "@/lib/i18n";
 import { formatRelativeTime } from "@/lib/i18n/durations";
@@ -124,7 +125,9 @@ export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () =
   const [commit, setCommit] = useState("");
   const [subdir, setSubdir] = useState("");
   const [name, setName] = useState("");
-  const { t } = useTranslation(["dialogs", "common"]);
+  const { t } = useTranslation(["dialogs", "common", "shell"]);
+  // What is typed stays to be copied, though it is sent to no other computer.
+  const isReplaced = useOpenedOn(open);
   const [busy, setBusy] = useState(false);
   const [listing, setListing] = useState(false);
   const [offered, setOffered] = useState<SkillPackageEntry[] | null>(null);
@@ -302,7 +305,7 @@ export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () =
                   <Button
                     variant="secondary"
                     onClick={() => void listPackage()}
-                    disabled={listing || busy || !parsed}
+                    disabled={isReplaced || listing || busy || !parsed}
                   >
                     <SwapLabel
                       labels={[t("skills.add.skillsSh.list"), t("skills.add.skillsSh.listing")]}
@@ -419,7 +422,11 @@ export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () =
               </div>
             )}
 
-            {problem ? (
+            {isReplaced ? (
+              <div className="q-banner err" role="alert">
+                {t("shell:computerReplaced.stays")}
+              </div>
+            ) : problem ? (
               <div className="q-banner err">
                 {problem.kind === "secret"
                   ? t("skills.secretRefusal")
@@ -434,7 +441,7 @@ export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () =
           <Button variant="ghost" onClick={onClose}>
             {t("common:cancel")}
           </Button>
-          <Button onClick={() => void submit()} disabled={busy || listing}>
+          <Button onClick={() => void submit()} disabled={isReplaced || busy || listing}>
             <SwapLabel
               labels={[
                 t("skills.add.submit"),

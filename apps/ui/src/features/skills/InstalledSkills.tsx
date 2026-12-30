@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { TruncatedText } from "@/components/ui/tips";
 import type { SkillSummary } from "@/gen";
+import { useOpenedOn } from "@/hooks/use-opened-on";
 import { formatList } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { fold } from "@/lib/palette";
@@ -126,6 +127,7 @@ export function InstalledSkills({
   const [picked, setPicked] = useState(() => new Set<string>());
   const anchor = useRef<string | null>(null);
   const [confirm, setConfirm] = useState(false);
+  useOpenedOn(confirm, () => setConfirm(false));
   // Derive the retry selection from the report even if this page was away
   // when the daemon replied. Live rows below still decide what can be sent.
   const selected = report ? new Set(report.failures.map(({ id }) => id)) : picked;

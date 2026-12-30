@@ -22,6 +22,7 @@ import { HARNESS_LABELS } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { frontMachine, getState, pushToast } from "@/lib/store/appStore";
+import { type OpenedOn, openedOn } from "@/lib/store/openedOn";
 import { frontOwner } from "@/lib/store/pageOwner";
 import {
   askedHost,
@@ -165,8 +166,12 @@ export async function updateSkill(skillId: string, source: SkillSource): Promise
   }
 }
 
-async function requestSkillRemoval(host: HostId, skillId: string): Promise<void> {
-  const reply = await send({ type: "skills_remove", host, skill_id: skillId });
+async function requestSkillRemoval(
+  host: HostId,
+  skillId: string,
+  began: OpenedOn | null = null,
+): Promise<void> {
+  const reply = await send({ type: "skills_remove", host, skill_id: skillId }, began);
   if (reply.type !== "ack") {
     // i18n-ignore-next-line: a reply of the wrong type is a bug
     throw new Error(`Expected ack, got ${reply.type}.`);
@@ -177,8 +182,9 @@ async function requestSkillSwitch(
   host: HostId,
   skillId: string,
   on: boolean,
+  began: OpenedOn | null = null,
 ): Promise<SkillSummary> {
-  const reply = await send({ type: "skills_set_on", host, skill_id: skillId, on });
+  const reply = await send({ type: "skills_set_on", host, skill_id: skillId, on }, began);
   if (reply.type !== "skill_added" || reply.skill.id !== skillId) {
     // i18n-ignore-next-line: a reply of the wrong type is a bug
     throw new Error(`Expected the updated skill, got ${reply.type}.`);
@@ -216,6 +222,7 @@ export async function changeSkills(
   const rows = state.inventory.skills.filter((skill) => selected.has(skill.id));
   if (!rows.length) return null;
 
+  const began = openedOn();
   const { place, current, latest, finish } = beginBulkChange(host);
   const changes = new Map<string, SkillSummary | null>();
   const failures: SkillChangeResult["failures"] = [];
@@ -225,12 +232,12 @@ export async function changeSkills(
       if (!current()) return;
       try {
         if (action === "remove") {
-          await requestSkillRemoval(target, id);
+          await requestSkillRemoval(target, id, began);
           changes.set(id, null);
         } else {
           changes.set(
             id,
-            normaliseSkill(await requestSkillSwitch(target, id, action === "enable")),
+            normaliseSkill(await requestSkillSwitch(target, id, action === "enable", began)),
           );
         }
       } catch (error) {
