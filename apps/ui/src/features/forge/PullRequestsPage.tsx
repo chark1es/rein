@@ -1419,6 +1419,7 @@ function OpenPrButton({
    * stands for another one because the thread changed branch or went.
    */
   const [head, setHead] = useState<PrHead | null>(null);
+  const chosen = useLatest(head);
   const [busy, setBusy] = useState(false);
   /** The dialog on screen, for an answer that outlives it. */
   const shown = useRef<object | null>(null);
@@ -1495,6 +1496,13 @@ function OpenPrButton({
     if (!head || !go) return;
     const dialog = shown.current;
     const sent = written.read();
+    /** Whether the dialog still shows what this was sent from, through the same client. */
+    const same = () =>
+      dialog !== null &&
+      shown.current === dialog &&
+      getClient() === go.by &&
+      chosen.current?.threadId === head.threadId &&
+      chosen.current.host === head.host;
     setBusy(true);
     try {
       const pr = await go.api.openPr(head.threadId, repo, title, body, base, false, go.expect);
@@ -1513,7 +1521,8 @@ function OpenPrButton({
         variant: "error",
       });
       // Refused because something moved: say what. Nothing is sent again by itself.
-      if (isConflict(cause)) check();
+      // Another thread's reading is left alone: this says nothing about it.
+      if (isConflict(cause) && same()) check();
     } finally {
       setBusy(false);
     }
@@ -3067,6 +3076,15 @@ function PrDetail({
     }
   };
 
+  const hold = usePress();
+  /**
+   * A press on either button is also about who gets it: the thread linked to the
+   * pull request can take the place of the one on its branch at any moment.
+   */
+  const handing = (thread: ForgeReviewThread | null) =>
+    hold.button(JSON.stringify([agentThread?.host, agentThread?.thread_id, thread?.thread_id]), {
+      onClick: () => void handToAgent(thread),
+    });
   const handToAgent = async (thread: ForgeReviewThread | null) => {
     if (!agentThread) {
       pushToast({
@@ -3637,7 +3655,7 @@ function PrDetail({
                                   ? t("side.chooseThread")
                                   : t("conversation.needsThread"))
                             }
-                            onClick={() => void handToAgent(thread)}
+                            {...handing(thread)}
                           >
                             <HandIcon className="q-icon s14" aria-hidden />
                             <SwapLabel
@@ -4211,7 +4229,7 @@ function PrDetail({
                   className="q-btn ghost"
                   busy={handoff === "general"}
                   disabled={!can("hand") || handBusy || handoffNeeds !== null}
-                  onClick={() => void handToAgent(null)}
+                  {...handing(null)}
                 >
                   <HandIcon className="q-icon s14" aria-hidden />
                   <SwapLabel

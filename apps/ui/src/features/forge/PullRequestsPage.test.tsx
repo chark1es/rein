@@ -1105,6 +1105,68 @@ describe("the thread a pull request goes to", () => {
     expect(screen.queryByRole("option", { name: /Gadget work/ })).toBeNull();
   });
 
+  it.each(["Hand PR to agent", "Hand to agent"])(
+    "%s: goes to nobody when the thread changed while the button was down",
+    async (name) => {
+      const talk: ForgeReviewThread = {
+        thread_id: "PRRT_1",
+        path: "a.ts",
+        line: 2,
+        side: "right",
+        resolved: false,
+        outdated: false,
+        comments: [],
+      };
+      let answer: () => void = () => undefined;
+      const lookup = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      withThreads(
+        [thread("On its branch", { branch: "alice/fix" }), thread("Linked", { branch: "docs" })],
+        (request) => {
+          switch (request.type) {
+            case "list_pr_threads":
+              return lookup.then(() => ({
+                type: "pr_threads",
+                repo,
+                number: 7,
+                threads: [{ thread_id: "Linked", title: "Linked", watching: false }],
+              }));
+            case "forge_list_pr_comments":
+              return {
+                type: "forge_comments",
+                page: {
+                  repo,
+                  number: 7,
+                  comments: [],
+                  threads: [talk],
+                  reviews: [],
+                  has_more: false,
+                },
+              };
+            case "forge_hand_pr_to_agent":
+              return handoff(request.thread_id ?? "");
+            default:
+              return null;
+          }
+        },
+      );
+      await openPr();
+      const hand = await screen.findByRole<HTMLButtonElement>("button", { name });
+      await waitFor(() => expect(hand.disabled).toBe(false));
+      fireEvent.pointerDown(hand);
+      // The linked thread is found, and takes the place of the one on the branch.
+      await act(async () => answer());
+      await screen.findByRole("combobox", { name: "Agent thread: Linked" });
+      fireEvent.click(hand, { detail: 1 });
+      expect(requestsOfType("forge_hand_pr_to_agent")).toBe(0);
+      // Pressed again, it goes to the one that is named now.
+      await waitFor(() => expect(hand.disabled).toBe(false));
+      fireEvent.click(hand);
+      await waitFor(() => expect(sent("forge_hand_pr_to_agent")[0]?.thread_id).toBe("Linked"));
+    },
+  );
+
   it("hands it to the thread on its branch in this repository", async () => {
     withThreads(
       [
@@ -1323,6 +1385,36 @@ describe("a pull request being written", () => {
     expect(body().value).toBe("My description");
     fireEvent.click(submit());
     await waitFor(() => expect(sent("forge_open_pr")[0]?.expect?.head_commit).toBe(head));
+  });
+
+  it("leaves another thread's reading alone when the first one is refused late", async () => {
+    let refuse: () => void = () => undefined;
+    let answer: () => void = () => undefined;
+    const refused = new Promise<void>((resolve) => {
+      refuse = resolve;
+    });
+    const read = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    await write([a("feat/a"), b], (request) => {
+      if (request.type === "forge_open_pr") {
+        return refused.then(() => {
+          throw new ReinRequestError(protoError("conflict", "changed since"));
+        });
+      }
+      if (request.type !== "git_status" || request.thread_id !== "B") return null;
+      return read.then(() => ({ type: "git_status", status: statusOf("B") }));
+    });
+    fireEvent.click(submit());
+    await waitFor(() => expect(requestsOfType("forge_open_pr")).toBe(1));
+    fireEvent.click(screen.getByRole("combobox", { name: /^Thread/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /B/ }));
+    await screen.findByText("Reading what would be pushed…");
+    await act(async () => refuse());
+    await act(async () => answer());
+    // B's own answer is shown, not a reading that never ends.
+    await screen.findByText(/^feat\/b · aaaaaaa/);
+    await readable();
   });
 
   it("opens nothing here from a branch that is pushed to another repository", async () => {

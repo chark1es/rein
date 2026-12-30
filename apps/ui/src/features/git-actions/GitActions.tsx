@@ -45,6 +45,7 @@ import {
 import {
   buildMenuItems,
   CHAIN_LABEL,
+  changesKey,
   type ForgeContext,
   forkBaseName,
   type GitChainAction,
@@ -729,7 +730,14 @@ function ThreadGitActions({
 
   const press = usePress();
   /** What a press on the button, or on a row of its menu, says yes to. */
-  const asked = JSON.stringify([placeKey(status), intoRepo, pushUnread, paused, phase !== null]);
+  const asked = JSON.stringify([
+    placeKey(status),
+    changesKey(status),
+    intoRepo,
+    pushUnread,
+    paused,
+    phase !== null,
+  ]);
   const mainLabel = phase !== null ? t(`gitButton.phase.${phase}`) : actionText(quick.label);
   /** Why pressing it does nothing now, for its tooltip; null while it works. */
   const idleReason =
@@ -936,7 +944,7 @@ function ThreadGitActions({
         moved={confirmMoved}
         onLookAgain={() => lookAgain(confirming?.status ?? null)}
         place={confirming ? placeText(t, confirming.status) : null}
-        asked={placeKey(confirming?.status ?? null)}
+        asked={JSON.stringify([placeKey(confirming?.status ?? null), changesKey(status)])}
         cancelLabel={t("common:cancel")}
         continueLabel={t("gitButton.confirm.continue", { branch: confirmBranch })}
         {...(confirming && branchFrom

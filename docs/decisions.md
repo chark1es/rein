@@ -22522,7 +22522,8 @@ workspaces to keep this feature running.
    workspace, folder and listing id, and wait for a listing they overtook. A
    clean folder sends none. So a folder that is read again keeps its earlier
    badges for at most 3 s, counted from the first reading nothing confirmed:
-   counted from the last, a folder read every few seconds would keep them.
+   counted from the last, a folder read every few seconds would keep them. The
+   time is kept with the tree when the tab is left.
 5. **Reviews that were not all read hold what merges, and nothing else.**
    `mayAct` got two acts of its own for that, since closing or approving does
    not rest on somebody else's approval.
@@ -22534,7 +22535,13 @@ workspaces to keep this feature running.
 7. **A press is decided when it begins.** A browser clicks at the release, and
    a hint can change the page in between. `usePress` (`hooks/use-press.ts`)
    keeps what the press was about and drops it when that is another by then.
-   It is for every button that sends, approves, merges or deletes.
+   It is for every button that sends, approves, merges or deletes. Each pointer
+   and key is kept by itself with the control it is on, so two at once never
+   answer for each other. A click nothing began, such as a screen reader's,
+   counts only while nothing is down on that control. A row chosen by dragging
+   from the menu's button is decided when the pointer comes onto it. Lost
+   pointer capture ends nothing: a touch loses it before its click, and the
+   release or the cancel that always follows ends the press.
 
 Rejected: taking a newer status into an open question and saying so
 afterwards, because a press can already be on its way; and holding every

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -54,12 +54,22 @@ export function ConfirmDialog({
   }, [open, question]);
   const press = usePress();
   const pressed = JSON.stringify([question, about]);
+  const { forget } = press;
+  // What was still down on this question says nothing about the next one.
+  useEffect(() => {
+    if (!open) forget();
+  }, [open, forget]);
   return (
     <AlertDialog
       open={open}
       onOpenChange={(next, details) => {
         onOpenChange(next);
-        if (!next && details.returnValue === "confirm" && press.kept(pressed)) onConfirm();
+        if (
+          !next &&
+          details.returnValue === "confirm" &&
+          press.kept(pressed, confirm.current, details.event)
+        )
+          onConfirm();
       }}
     >
       <AlertDialogContent>

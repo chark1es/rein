@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
 
-import { cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 const pushToast = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/store/appStore", () => ({ pushToast }));
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
+import { installPopupStubs } from "@/test/popups";
 import { usePress } from "./use-press";
 
 const send = vi.fn();
@@ -97,6 +100,143 @@ describe("a press is decided when it begins", () => {
     view.rerender(dialog("b"));
     click();
     expect(onConfirm).not.toHaveBeenCalled();
+    expect(pushToast).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("several presses at once", () => {
+  /** The click a browser sends for one pointer. */
+  const clickOf = (pointerId: number, pointerType = "touch") =>
+    fireEvent(
+      button(),
+      new PointerEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        detail: 1,
+        pointerId,
+        pointerType,
+      }),
+    );
+
+  it("does not let a key answer for the mouse", () => {
+    const view = render(<Merge commit="a" />);
+    fireEvent.pointerDown(button(), { pointerId: 1 });
+    fireEvent.keyDown(button(), { key: " " });
+    view.rerender(<Merge commit="b" />);
+    clickOf(1, "mouse");
+    expect(send).not.toHaveBeenCalled();
+    // The key was put down before the change, too.
+    fireEvent.click(button(), { detail: 0 });
+    expect(send).not.toHaveBeenCalled();
+    expect(pushToast).toHaveBeenCalledTimes(2);
+  });
+
+  it("judges each finger by its own beginning", () => {
+    const view = render(<Merge commit="a" />);
+    fireEvent.pointerDown(button(), { pointerId: 1 });
+    view.rerender(<Merge commit="b" />);
+    fireEvent.pointerDown(button(), { pointerId: 2 });
+    clickOf(1);
+    expect(send).not.toHaveBeenCalled();
+    clickOf(2);
+    expect(send.mock.calls).toEqual([["b"]]);
+  });
+
+  it("lets a click nothing began through only while nothing is down there", () => {
+    render(<Merge commit="a" />);
+    fireEvent.pointerDown(button(), { pointerId: 1 });
+    fireEvent.click(button(), { detail: 0 });
+    expect(send).not.toHaveBeenCalled();
+    // Let go of somewhere else: no click follows, and nothing is left of it.
+    fireEvent.pointerUp(document.body, { pointerId: 1 });
+    fireEvent.click(button(), { detail: 0 });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("forgets a touch that became a scroll, so a screen reader can answer the next question", async () => {
+    const onConfirm = vi.fn();
+    const dialog = (open: boolean, title: string) => (
+      <ConfirmDialog
+        open={open}
+        title={title}
+        description="It goes into main."
+        confirmLabel="Merge"
+        onOpenChange={() => undefined}
+        onConfirm={onConfirm}
+      />
+    );
+    const view = render(dialog(true, "Merge #7?"));
+    await screen.findByRole("alertdialog");
+    fireEvent.pointerDown(button(), { pointerId: 4 });
+    fireEvent.pointerCancel(button(), { pointerId: 4 });
+    view.rerender(dialog(true, "Merge #8?"));
+    fireEvent.click(button(), { detail: 0 });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("forgets what was still down on a dialog that closed", async () => {
+    const onConfirm = vi.fn();
+    const dialog = (open: boolean, title: string) => (
+      <ConfirmDialog
+        open={open}
+        title={title}
+        description="It goes into main."
+        confirmLabel="Merge"
+        onOpenChange={() => undefined}
+        onConfirm={onConfirm}
+      />
+    );
+    const view = render(dialog(true, "Merge #7?"));
+    await screen.findByRole("alertdialog");
+    fireEvent.pointerDown(button(), { pointerId: 4 });
+    view.rerender(dialog(false, "Merge #7?"));
+    view.rerender(dialog(true, "Merge #8?"));
+    await screen.findByText("Merge #8?");
+    fireEvent.click(button(), { detail: 0 });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+});
+
+let move: (to: string) => void = () => undefined;
+function Rows() {
+  const press = usePress();
+  const [to, setTo] = useState("private");
+  move = setTo;
+  return (
+    <Menu>
+      <MenuTrigger>More</MenuTrigger>
+      <MenuContent>
+        <MenuItem {...press.item(to, () => send(to))}>Push</MenuItem>
+      </MenuContent>
+    </Menu>
+  );
+}
+describe("a menu's row that a press is dragged onto", () => {
+  beforeAll(installPopupStubs);
+
+  const mouse = { pointerId: 1, pointerType: "mouse", button: 0 };
+  /** Presses More, holds it, and moves onto the row. */
+  async function drag() {
+    render(<Rows />);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "More" }), mouse);
+    const row = await screen.findByRole("menuitem", { name: "Push" });
+    // The menu takes a release for a choice only after a while.
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 220)));
+    fireEvent.pointerEnter(row, { ...mouse, buttons: 1 });
+    return () => fireEvent.pointerUp(row, { ...mouse, clientX: 40, clientY: 40 });
+  }
+
+  it("does what the row said when the pointer came onto it", async () => {
+    const release = await drag();
+    release();
+    expect(send.mock.calls).toEqual([["private"]]);
+  });
+
+  it("does nothing when the row says something else by the release", async () => {
+    const release = await drag();
+    act(() => move("public"));
+    release();
+    expect(send).not.toHaveBeenCalled();
     expect(pushToast).toHaveBeenCalledTimes(1);
   });
 });

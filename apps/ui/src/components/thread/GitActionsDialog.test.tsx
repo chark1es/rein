@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GitPushTarget, GitThreadStatus, ThreadSummary } from "@/gen";
@@ -746,6 +747,30 @@ describe("what the panel sends is what it shows", () => {
     expect(screen.getByText(/^Now:/).textContent).toContain(is);
     fireEvent.click(button("Push"));
     await waitFor(() => expect(screen.queryByText(/^Before:/)).toBeNull());
+  });
+
+  it("says that a remote with several addresses is not confirmed, never that there is none", async () => {
+    const { push_target: _, ...nowhere } = AT;
+    now = { ...nowhere, remote_count: 1 };
+    await shown();
+    expect(screen.getByText(/could not confirm the one address/)).toBeTruthy();
+    expect(screen.queryByText(/has no remote/)).toBeNull();
+    expect(button("Push").disabled).toBe(true);
+  });
+
+  it("keeps long addresses, before and now, in a room of their own", async () => {
+    await shown();
+    const url = `https://git.example.com/${"a-very-long-group/".repeat(12)}widget.git`;
+    now = { ...AT, push_target: { ...(AT.push_target as GitPushTarget), url } };
+    await changed();
+    const note = (await screen.findByText(/^Now:/)).closest(".q-git-notes");
+    expect(note?.querySelector("button")?.textContent).toBe("Look again");
+    // Beside the files, which are still there, and limited in height.
+    expect(note?.contains(screen.getByText("src/widget.ts"))).toBe(false);
+    const css = readFileSync(new URL("../../styles/projectDialogs.css", import.meta.url), "utf8");
+    const rule = /\.q-git-notes \{([^}]*)\}/.exec(css)?.[1];
+    expect(rule).toMatch(/max-height: \d+px/);
+    expect(rule).toMatch(/overflow: auto/);
   });
 
   it("pushes and opens nothing while the daemon cannot say where to", async () => {

@@ -46,6 +46,7 @@ import {
 } from "@/features/git-actions/chain";
 import {
   type CommitSelection,
+  changesKey,
   commitSelection,
   type ForgeContext,
   lacksDestination,
@@ -565,7 +566,7 @@ export function GitActionsDialog({
     message,
     includeUnstaged,
     paths,
-    status && [status.staged, status.unstaged, status.untracked],
+    changesKey(status),
   ]);
   const place = status ? placeText(t, status) : null;
   const runChain = () => {
@@ -690,47 +691,49 @@ export function GitActionsDialog({
                   ))}
                 </LoadingState>
               ) : null}
-              {newer ? (
-                <p className="q-git-note" role="status">
-                  {t(`git.moved.${newer.moved}`)}{" "}
-                  <button type="button" className="q-link" onClick={lookAgain}>
-                    {t("git.lookAgain")}
-                  </button>
-                </p>
-              ) : unread ? (
-                <p className="q-git-note" role="status">
-                  {t("git.unread")}
-                </p>
-              ) : null}
-              {compared ? (
-                <p className="q-git-note q-git-place" role="status">
-                  <span>
-                    {t("git.before", {
-                      place: (compared.from && placeText(t, compared.from)) ?? "",
-                    })}
-                  </span>
-                  <span>{t("git.now", { place: placeText(t, compared.to) ?? "" })}</span>
-                </p>
-              ) : place ? (
-                <p className="q-git-note q-git-place">{place}</p>
-              ) : null}
-              {nowhere && status ? (
-                <p className="q-git-note" role="status">
-                  <NoDestination status={status} />
-                </p>
-              ) : null}
-              {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
-              {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
-              {unchosen !== null ? (
-                <p className="q-git-note" role="status">
-                  {t("git.unchosen", { path: unchosen })}
-                </p>
-              ) : null}
-              {selection && selection.whole.length > 0 ? (
-                <p className="q-git-note">
-                  {t("git.takesWhole", { count: selection.whole.length })}
-                </p>
-              ) : null}
+              <div className="q-git-notes">
+                {newer ? (
+                  <p className="q-git-note" role="status">
+                    {t(`git.moved.${newer.moved}`)}{" "}
+                    <button type="button" className="q-link" onClick={lookAgain}>
+                      {t("git.lookAgain")}
+                    </button>
+                  </p>
+                ) : unread ? (
+                  <p className="q-git-note" role="status">
+                    {t("git.unread")}
+                  </p>
+                ) : null}
+                {compared ? (
+                  <p className="q-git-note q-git-place" role="status">
+                    <span>
+                      {t("git.before", {
+                        place: (compared.from && placeText(t, compared.from)) ?? "",
+                      })}
+                    </span>
+                    <span>{t("git.now", { place: placeText(t, compared.to) ?? "" })}</span>
+                  </p>
+                ) : place ? (
+                  <p className="q-git-note q-git-place">{place}</p>
+                ) : null}
+                {nowhere && status ? (
+                  <p className="q-git-note" role="status">
+                    <NoDestination status={status} />
+                  </p>
+                ) : null}
+                {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
+                {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
+                {unchosen !== null ? (
+                  <p className="q-git-note" role="status">
+                    {t("git.unchosen", { path: unchosen })}
+                  </p>
+                ) : null}
+                {selection && selection.whole.length > 0 ? (
+                  <p className="q-git-note">
+                    {t("git.takesWhole", { count: selection.whole.length })}
+                  </p>
+                ) : null}
+              </div>
             </div>
 
             <div className="q-field q-field-block">
