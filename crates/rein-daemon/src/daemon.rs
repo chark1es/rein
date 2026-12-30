@@ -3635,6 +3635,7 @@ mod tests {
         journal.upsert_thread(&older).await.expect("row");
         journal
             .replace_pr_watches(&[StoredPrWatch {
+                dispatch: None,
                 thread_id: thread_id.clone(),
                 account_id: "acct_1".into(),
                 repo: pull_request.clone(),

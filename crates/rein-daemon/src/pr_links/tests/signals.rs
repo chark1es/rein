@@ -1040,3 +1040,19 @@ async fn a_cancelled_workflow_without_jobs_leaves_no_pending_row() {
         0
     );
 }
+
+#[tokio::test]
+async fn restart_does_not_repeat_an_accepted_approval() {
+    let (service, source, sink) = watching(|_| {}).await;
+    source.set(|s| s.signals.approvals = Some(vec![held("77", None)]));
+    service.poll_once().await;
+    assert_eq!(messages(&sink).len(), 1);
+    let restored = PrLinkService::new(service.journal.clone(), source.clone(), sink.clone());
+    restored.restore_watches().await;
+    restored.poll_once().await;
+    restored.poll_once().await;
+    assert_eq!(messages(&sink).len(), 1);
+    source.set(|s| s.signals.approvals = Some(vec![held("78", None)]));
+    restored.poll_once().await;
+    assert_eq!(messages(&sink).len(), 2);
+}

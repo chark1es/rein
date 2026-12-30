@@ -340,6 +340,11 @@ pub trait PrSource: Send + Sync {
         None
     }
 
+    /// A replacement login must not inherit queued content.
+    fn account_created(&self, _account: &str, _repo: &ForgeRepoRef) -> Option<DateTime<Utc>> {
+        None
+    }
+
     /// Pin all parts of a read to the same configured account.
     fn read_permission(
         &self,
@@ -427,7 +432,7 @@ pub trait PrSource: Send + Sync {
 /// with it. A restart restores the watcher from this row instead of dropping it
 /// or recreating it without the grant (which would widen it to the thread's
 /// mode).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPrWatch {
     /// Thread the wake runs in.
     pub thread_id: ThreadId,
@@ -445,6 +450,10 @@ pub struct StoredPrWatch {
     /// its thread. `None` when nothing waits: the first read after a restart
     /// is then the baseline.
     pub told: Option<String>,
+    /// An outstanding send and the state to install on acceptance. A
+    /// missing after-image means the send ends this watch.
+    #[serde(skip)]
+    pub(crate) dispatch: Option<(String, Option<String>)>,
 }
 
 /// The outside grant that asked for a watched PR's turn.
@@ -452,7 +461,7 @@ pub struct StoredPrWatch {
 /// A watch outlives the turn that created it, so it keeps both halves of the
 /// grant's authority: which grant it is (checked again at wake time) and the
 /// most autonomy that turn was allowed. Nothing secret is stored.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchGrant {
     /// The grant's client id.
     pub client_id: String,
@@ -547,6 +556,11 @@ pub trait PrWakeSink: Send + Sync {
         grant: Option<WatchGrant>,
     ) -> Result<(), WakeError>;
 
+    /// A journal-backed sink claims the dispatch in the accepting append.
+    fn records_receipts(&self) -> bool {
+        false
+    }
+
     /// Send one message with independently removable parts. True when queued.
     async fn wake_news(
         &self,
@@ -607,6 +621,9 @@ impl ThreadWakeSink {
 
 #[async_trait]
 impl PrWakeSink for ThreadWakeSink {
+    fn records_receipts(&self) -> bool {
+        true
+    }
     async fn thread_title(&self, thread_id: &ThreadId) -> Option<String> {
         self.manager
             .thread_summary(thread_id)
@@ -1148,6 +1165,7 @@ impl PrLinkService {
                     ThreadWatch {
                         generation,
                         instance: row.watched_at,
+                        account_created: seen.account_created,
                         latest_head: seen.latest_head.take(),
                         latest_ci: seen.latest_ci.take(),
                         held: seen.baseline.is_some() || seen.pending_head.is_some(),
@@ -1222,8 +1240,17 @@ impl PrLinkService {
                             number: key.number,
                             grant: watch.grant.clone(),
                             watched_at: watch.instance,
+                            dispatch: watch.ticket.as_ref().map(|(ticket, ends)| {
+                                let after = (!ends).then(|| {
+                                    serde_json::to_string(&watch.cursor())
+                                        .expect("watch cursor serializes")
+                                });
+                                (ticket.clone(), after)
+                            }),
                             told: {
-                                let mut stored = watch.owed().cloned().unwrap_or_default();
+                                let mut stored =
+                                    watch.owed().cloned().unwrap_or_else(|| watch.cursor());
+                                stored.account_created = watch.account_created;
                                 stored.latest_head.clone_from(&watch.latest_head);
                                 stored.latest_ci.clone_from(&watch.latest_ci);
                                 serde_json::to_string(&stored).ok()
@@ -1902,6 +1929,8 @@ impl PrLinkService {
                     generation: fresh,
                     ..ThreadWatch::default()
                 });
+            watch.ticket = None;
+            watch.account_created = self.source.account_created(&record.account_id, repo);
             watch.instance = Utc::now();
             watch.held |= watch.seen.pending_head.is_some();
             if watch.seen.baseline.is_none() && pending.is_some() {
@@ -2611,6 +2640,8 @@ impl PrLinkService {
                     news.push(PrNews {
                         key: row.lease.1.clone(),
                         instance: watch.instance,
+                        account_created: watch.account_created,
+                        ticket: None,
                         head: watch.latest_head.clone(),
                         terminal: row.wake.ends_watch,
                         ci: (*kind == NewsKind::Ci)
@@ -2625,6 +2656,31 @@ impl PrLinkService {
             if batch.is_empty() {
                 continue;
             }
+            if self.sink.records_receipts() {
+                let ticket = format!("{RECEIPT_PREFIX}{}:{}", batch.len(), uuid::Uuid::now_v7());
+                {
+                    let mut watches = self.lock_watches();
+                    for row in &batch {
+                        if let Some(watch) = watches
+                            .prs
+                            .get_mut(row.lease.1)
+                            .and_then(|pr| pr.watchers.get_mut(thread.as_str()))
+                            .filter(|watch| watch.generation == row.wake.generation)
+                        {
+                            watch.ticket = Some((ticket.clone(), row.wake.ends_watch));
+                        }
+                    }
+                }
+                // Before the append, recovery owes the previous baseline.
+                // Only the append can install the after-image or end a watch.
+                if let Err(error) = self.save_watches().await {
+                    tracing::warn!(%error, "PR dispatch could not be admitted");
+                    continue;
+                }
+                for part in &mut news {
+                    part.ticket = Some(ticket.clone());
+                }
+            }
             let message = news
                 .iter()
                 .map(|part| part.text.as_str())
@@ -2636,10 +2692,12 @@ impl PrLinkService {
                 let generation = row.wake.generation;
                 match &result {
                     Ok(queued) => {
-                        self.note_wake_delivered(key, &thread, generation);
                         if row.wake.ends_watch {
+                            // Move to the receipt under one lock. Never expose
+                            // a live terminal watch with its ticket cleared.
                             self.end_watch_if(key, &thread, generation, *queued);
                         }
+                        self.note_wake_delivered(key, &thread, generation);
                     }
                     Err(WakeError::Revoked(reason)) => {
                         tracing::info!(%thread,%reason,"ending a PR watch whose grant was revoked");
@@ -2697,6 +2755,7 @@ impl PrLinkService {
                 watched_at: ended.instance,
                 grant: ended.grant,
                 told: Some(FINAL_NOTICE.into()),
+                dispatch: None,
             });
         }
     }
@@ -2950,7 +3009,8 @@ impl<'a> PollQueue<'a> {
     }
 }
 
-const FINAL_NOTICE: &str = r#"{"queued_final_notice":true}"#;
+pub(crate) const RECEIPT_PREFIX: &str = "pr-watch:";
+pub(crate) const FINAL_NOTICE: &str = r#"{"queued_final_notice":true}"#;
 
 /// Stable across polls that differ only in retrieval time or result ordering.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3007,6 +3067,10 @@ impl CiRevision {
 pub struct PrNews {
     key: PrKey,
     pub(crate) instance: DateTime<Utc>,
+    #[serde(default)]
+    account_created: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    pub(crate) ticket: Option<String>,
     head: Option<String>,
     #[serde(default)]
     ci: Option<CiRevision>,
@@ -3075,9 +3139,11 @@ struct WatchedPr {
 
 #[derive(Default)]
 struct ThreadWatch {
+    account_created: Option<DateTime<Utc>>,
     instance: DateTime<Utc>,
     latest_head: Option<String>,
     latest_ci: Option<CiRevision>,
+    ticket: Option<(String, bool)>,
     /// Fresh evidence only. Never restored or inferred from what the agent was told.
     ci_until: Option<Instant>,
     /// What this watcher knows, and so what is not news to it.
@@ -3100,6 +3166,22 @@ struct ThreadWatch {
 }
 
 impl ThreadWatch {
+    fn cursor(&self) -> Seen {
+        let reminders = self
+            .seen
+            .baseline
+            .as_ref()
+            .map(|read| (read.summary.head_sha.clone(), read.memory.reminders()))
+            .or_else(|| self.seen.reminders.clone());
+        Seen {
+            account_created: self.account_created,
+            latest_head: self.latest_head.clone(),
+            latest_ci: self.latest_ci.clone(),
+            reminders,
+            ..Seen::default()
+        }
+    }
+
     fn note_ci(&mut self, snapshot: &PrSnapshot) {
         self.latest_head.clone_from(&snapshot.summary.head_sha);
         self.latest_ci.clone_from(&snapshot.ci);
@@ -3186,9 +3268,9 @@ impl ThreadWatch {
 
     /// Takes back the state kept for the wake of `generation`.
     fn take_delivering(&mut self, generation: u64) -> Option<Seen> {
-        self.delivering
-            .take_if(|(wake, _)| *wake == generation)
-            .map(|(_, previous)| previous)
+        let (_, previous) = self.delivering.take_if(|(wake, _)| *wake == generation)?;
+        self.ticket = None;
+        Some(previous)
     }
 }
 
@@ -3196,6 +3278,10 @@ impl ThreadWatch {
 /// was not delivered puts all of it back.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Seen {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reminders: Option<(Option<String>, WatchMemory)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_created: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     latest_ci: Option<CiRevision>,
     /// Stored independently of a held baseline so stale queued work stays
@@ -3232,6 +3318,8 @@ impl Seen {
     /// what its memory holds.
     fn knowing(snapshot: PrSnapshot) -> Self {
         Self {
+            account_created: None,
+            reminders: None,
             latest_ci: None,
             latest_head: None,
             pending_head: None,
@@ -3377,7 +3465,14 @@ impl WatchedPr {
                 // This watcher started while the read was in flight. It
                 // begins here: nothing before this moment is its news.
                 // Nobody has told it what waits for an approval.
+                let reminders = watch.seen.reminders.take();
                 watch.seen = Seen::starting_at(snapshot.clone(), false, now);
+                if let Some((head, known)) = reminders
+                    && head == snapshot.summary.head_sha
+                    && let Some(first) = &mut watch.seen.baseline
+                {
+                    first.memory.restore_reminders(known);
+                }
                 if terminal {
                     ended.push(thread.clone());
                 }
@@ -3462,6 +3557,8 @@ impl WatchedPr {
             let previous = std::mem::replace(
                 &mut watch.seen,
                 Seen {
+                    account_created: None,
+                    reminders: None,
                     latest_ci: None,
                     latest_head: None,
                     pending_head: None,
@@ -4098,6 +4195,13 @@ impl PrSource for ForgePrSource {
         self.forge.recent_pending(account, repo, number)
     }
 
+    fn account_created(&self, account: &str, repo: &ForgeRepoRef) -> Option<DateTime<Utc>> {
+        self.forge
+            .account_for(Some(account), repo)
+            .ok()
+            .map(|a| a.created_at)
+    }
+
     fn read_permission(
         &self,
         account: &str,
@@ -4224,6 +4328,14 @@ impl crate::threads::SettleHook for PrLinkService {
 #[async_trait]
 impl crate::threads::LinkFactsSource for PrLinkService {
     fn current_news(&self, thread: &ThreadId, part: &PrNews) -> bool {
+        if part.account_created.is_some()
+            && part.account_created
+                != self
+                    .source
+                    .account_created(&part.key.account_id, &part.key.repo)
+        {
+            return false;
+        }
         if self
             .source
             .read_permission(&part.key.account_id, &part.key.repo)
@@ -8311,6 +8423,8 @@ pub(crate) mod tests {
             PrNews {
                 key: key.clone(),
                 instance: watch.instance,
+                account_created: None,
+                ticket: None,
                 head: watch.latest_head.clone(),
                 terminal: false,
                 ci: watch.latest_ci.clone(),

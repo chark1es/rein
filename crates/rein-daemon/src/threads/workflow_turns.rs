@@ -85,6 +85,7 @@ impl ThreadManager {
             text,
             Vec::new(),
             SendWork {
+                client_message_id: pr_news.first().and_then(|part| part.ticket.clone()),
                 pr_news,
                 ceiling,
                 grant,

@@ -69,6 +69,25 @@ struct Hold {
 }
 
 impl WatchMemory {
+    /// The small set of notices that can fire without a transition.
+    /// Comments and reviews take a fresh baseline on an ordinary restart.
+    pub(super) fn reminders(&self) -> Self {
+        Self {
+            holds: self.holds.clone(),
+            behind: self.behind,
+            no_checks_told: self.no_checks_told,
+            no_checks_told_before: self.no_checks_told_before,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn restore_reminders(&mut self, saved: Self) {
+        self.holds = saved.holds;
+        self.behind = saved.behind;
+        self.no_checks_told = saved.no_checks_told;
+        self.no_checks_told_before = saved.no_checks_told_before;
+    }
+
     /// The memory a new watcher starts with: everything in `snapshot` is old
     /// news. Unless the answer to the watch request told it to the agent
     /// (`told`), that leaves out an outstanding approval and a required base
