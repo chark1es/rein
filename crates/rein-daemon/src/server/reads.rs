@@ -650,7 +650,14 @@ impl Connection {
                         Ok(result)
                     }
                     Task::Request(body) if handlers::forge::defers_reply(&body) => {
-                        handlers::forge::handle_deferred(&state, &origin, body).await
+                        let work = handlers::forge::handle_deferred(&state, &origin, body);
+                        if let handlers::forge::Account::Inferred(selected) = &gate.account {
+                            crate::forge::OPEN_ACCOUNT
+                                .scope(selected.clone(), work)
+                                .await
+                        } else {
+                            work.await
+                        }
                     }
                     Task::Request(body) if handlers::pr_stacks::defers_reply(&body) => {
                         handlers::pr_stacks::handle_deferred(&state, &origin, body).await
