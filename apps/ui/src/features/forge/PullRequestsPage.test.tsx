@@ -1387,6 +1387,36 @@ describe("a pull request being written", () => {
     await waitFor(() => expect(sent("forge_open_pr")[0]?.expect?.head_commit).toBe(head));
   });
 
+  it("leaves another thread's reading alone when the first one is refused late", async () => {
+    let refuse: () => void = () => undefined;
+    let answer: () => void = () => undefined;
+    const refused = new Promise<void>((resolve) => {
+      refuse = resolve;
+    });
+    const read = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    await write([a("feat/a"), b], (request) => {
+      if (request.type === "forge_open_pr") {
+        return refused.then(() => {
+          throw new ReinRequestError(protoError("conflict", "changed since"));
+        });
+      }
+      if (request.type !== "git_status" || request.thread_id !== "B") return null;
+      return read.then(() => ({ type: "git_status", status: statusOf("B") }));
+    });
+    fireEvent.click(submit());
+    await waitFor(() => expect(requestsOfType("forge_open_pr")).toBe(1));
+    fireEvent.click(screen.getByRole("combobox", { name: /^Thread/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /B/ }));
+    await screen.findByText("Reading what would be pushed…");
+    await act(async () => refuse());
+    await act(async () => answer());
+    // B's own answer is shown, not a reading that never ends.
+    await screen.findByText(/^feat\/b · aaaaaaa/);
+    await readable();
+  });
+
   it("opens nothing here from a branch that is pushed to another repository", async () => {
     withThreads([a("feat/a")], (request) => {
       if (request.type !== "git_status") return null;

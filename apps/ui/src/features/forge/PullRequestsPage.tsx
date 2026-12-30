@@ -1404,6 +1404,7 @@ function OpenPrButton({
    * stands for another one because the thread changed branch or went.
    */
   const [head, setHead] = useState<PrHead | null>(null);
+  const chosen = useLatest(head);
   const [busy, setBusy] = useState(false);
   /** The dialog on screen, for an answer that outlives it. */
   const shown = useRef<object | null>(null);
@@ -1480,6 +1481,13 @@ function OpenPrButton({
     if (!head || !go) return;
     const dialog = shown.current;
     const sent = written.read();
+    /** Whether the dialog still shows what this was sent from, through the same client. */
+    const same = () =>
+      dialog !== null &&
+      shown.current === dialog &&
+      getClient() === go.by &&
+      chosen.current?.threadId === head.threadId &&
+      chosen.current.host === head.host;
     setBusy(true);
     try {
       const pr = await go.api.openPr(head.threadId, repo, title, body, base, false, go.expect);
@@ -1498,7 +1506,8 @@ function OpenPrButton({
         variant: "error",
       });
       // Refused because something moved: say what. Nothing is sent again by itself.
-      if (isConflict(cause)) check();
+      // Another thread's reading is left alone: this says nothing about it.
+      if (isConflict(cause) && same()) check();
     } finally {
       setBusy(false);
     }
