@@ -873,7 +873,6 @@ impl ImportService {
             progress: progress.clone(),
         });
         let service = ImportRunner {
-            journal: Arc::clone(&self.journal),
             projects: Arc::clone(&self.projects),
             threads: Arc::clone(&self.threads),
             host: self.host.clone(),
@@ -903,7 +902,6 @@ async fn owned_keys(journal: &dyn Journal) -> HashSet<String> {
 }
 
 struct ImportRunner {
-    journal: Arc<dyn Journal>,
     projects: Arc<ProjectService>,
     threads: Arc<ThreadManager>,
     host: HostId,
@@ -1009,20 +1007,7 @@ impl ImportRunner {
         let Some(request) = prepare(file, &self.host, &self.home, remaining).await? else {
             return Ok(Imported::Nothing);
         };
-        // The whole file can name another conversation than its head did, and
-        // a thread may have picked it up since the scan.
-        if let Some(id) = request.resume_id.as_deref()
-            && self
-                .journal
-                .owns_session(request.source, id)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, "could not check conversation ownership");
-                    ImportFailure::Failed
-                })?
-        {
-            return Ok(Imported::AlreadyClaimed);
-        }
+        // The journal checks the parsed session under the claim's write lock.
         self.threads
             .import_thread(request)
             .await

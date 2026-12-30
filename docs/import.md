@@ -29,9 +29,9 @@ in the original app.
 The agent import tool skips sessions already used by rein, including those retired by a
 worktree move, rewind or provider switch. This history begins when the updated daemon first
 opens the journal. It cannot recover session IDs that had already been discarded.
-A project scan reads the ownership list once. Before creating a thread, rein
-checks just the provider and session ID found in the full transcript against
-both active and retired sessions.
+A project scan reads the ownership list once. In the transaction that creates
+the thread, rein checks the provider and session ID from the full transcript
+against both active and retired sessions.
 
 ## Where conversations come from
 

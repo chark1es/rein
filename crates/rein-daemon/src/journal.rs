@@ -2433,8 +2433,9 @@ pub trait Journal: Send + Sync {
     /// Claims a source conversation and writes its thread in one transaction.
     ///
     /// Returns the new thread's wire sequence numbers, or `None` when another
-    /// run had already claimed the source. A crash between the claim and the
-    /// thread write rolls both back, so a retry imports the conversation once.
+    /// run already claimed the source or a thread owns its native session.
+    /// A crash between the claim and the thread write rolls both back, so
+    /// a retry imports the conversation once.
     async fn commit_thread_import(
         &self,
         claim: &ImportedSourceRecord,
@@ -4433,15 +4434,8 @@ impl Journal for SqliteJournal {
         source: rein_protocol::ImportSource,
         id: &str,
     ) -> Result<bool, JournalError> {
-        // The active index and retired primary key are read in one snapshot.
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM daemon_threads WHERE harness = ?1 AND resume_id = ?2)
-                 OR EXISTS(SELECT 1 FROM daemon_retired_sessions WHERE harness = ?1 AND resume_id = ?2)",
-        )
-        .bind(source.as_str())
-        .bind(id)
-        .fetch_one(&self.pool)
-        .await?)
+        let mut conn = self.pool.acquire().await?;
+        owns_session_on(&mut conn, source.as_str(), id).await
     }
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
@@ -6324,6 +6318,22 @@ impl Journal for SqliteJournal {
     }
 }
 
+/// The active index and retired primary key are read in one snapshot.
+async fn owns_session_on(
+    conn: &mut sqlx::SqliteConnection,
+    harness: &str,
+    id: &str,
+) -> Result<bool, JournalError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM daemon_threads WHERE harness = ?1 AND resume_id = ?2)
+             OR EXISTS(SELECT 1 FROM daemon_retired_sessions WHERE harness = ?1 AND resume_id = ?2)",
+    )
+    .bind(harness)
+    .bind(id)
+    .fetch_one(conn)
+    .await?)
+}
+
 impl SqliteJournal {
     /// [`Journal::commit_thread_import`]'s transaction, with the row cache
     /// held by the caller.
@@ -6348,7 +6358,15 @@ impl SqliteJournal {
         .bind(claim.imported_at.to_rfc3339())
         .execute(&mut *tx)
         .await?;
+        // The claim insert took SQLite's writer lock. A session picked up
+        // since discovery must roll back that claim along with the import.
         if claimed.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        if let Some(id) = meta.resume_id.as_deref()
+            && owns_session_on(&mut tx, &plan.values.harness, id).await?
+        {
             tx.rollback().await?;
             return Ok(None);
         }
@@ -9951,6 +9969,46 @@ mod tests {
         let metas = journal.list_threads().await.unwrap();
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].thread_id.as_str(), "th_imported");
+    }
+
+    #[tokio::test]
+    async fn claiming_a_session_rechecks_active_and_retired_owners_inside_the_write() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let mut incoming = meta("th_incoming");
+        incoming.resume_id = Some("late".into());
+        let claim = ImportedSourceRecord {
+            key: "claude_code:session:late".into(),
+            thread_id: incoming.thread_id.clone(),
+            path: "/tmp/late.jsonl".into(),
+            imported_at: Utc::now(),
+        };
+        assert!(journal.owned_sessions().await.unwrap().is_empty());
+        let mut owner = meta("th_owner");
+        for resume in [Some("late".to_owned()), None] {
+            owner.resume_id = resume;
+            journal.upsert_thread(&owner).await.unwrap();
+            assert!(
+                journal
+                    .commit_thread_import(&claim, &incoming, &[], &[])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(journal.list_imported_sources().await.unwrap().is_empty());
+            assert_eq!(journal.list_threads().await.unwrap().len(), 1);
+        }
+        incoming.harness = HarnessKind::Codex;
+        let other = ImportedSourceRecord {
+            key: "codex:session:late".into(),
+            ..claim
+        };
+        assert!(
+            journal
+                .commit_thread_import(&other, &incoming, &[], &[])
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

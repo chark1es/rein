@@ -522,14 +522,15 @@ impl ImportService {
                 tracing::warn!(%error, "could not create an imported thread");
                 internal("That conversation could not be turned into a thread.")
             })?;
-        // `created` is false when the person's import took it in the meantime;
-        // the claim names the thread either way.
-        let thread_id = self
-            .claims()
-            .await?
-            .threads
-            .remove(&key)
-            .ok_or_else(|| internal("The imported thread could not be found."))?;
+        // A concurrent import leaves a claim. If a regular thread took the
+        // session instead, the transaction rejected our claim entirely.
+        let thread_id = self.claims().await?.threads.remove(&key).ok_or_else(|| {
+            if created {
+                internal("The imported thread could not be found.")
+            } else {
+                runs_in_rein()
+            }
+        })?;
         Ok(ImportedSession {
             thread_id,
             created,
