@@ -1864,8 +1864,14 @@ impl Inner {
                 {
                     Ok(page) => page,
                     Err(error) => {
-                        tracing::warn!(%child, %error, "could not recover skipped child events");
-                        break;
+                        // Keep this child's cursor and the live event after
+                        // the gap. Neither can advance past an unread page.
+                        tracing::warn!(%child, %error, cursor, "retrying skipped child events");
+                        if self.closed.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
                     }
                 };
                 if page.events.is_empty() {
@@ -4293,7 +4299,7 @@ mod tests {
         .await
         .unwrap();
         let mut view = finished("sa_1", SubagentState::Running, "", None);
-        view.child_thread_id = Some(child);
+        view.child_thread_id = Some(child.clone());
         view.result = None;
         view.finished_at = None;
         inner
@@ -4303,7 +4309,31 @@ mod tests {
             .insert("sa_1".into(), test_record(view));
         inner.recover_gap(end - 1, end).await;
         assert_eq!(state_of(&supervisor, "sa_1").await, SubagentState::Running);
-        inner.recover_gap(end - 1, end + 1).await;
+        let pool = inner
+            .threads
+            .turn_journal(&child)
+            .await
+            .unwrap()
+            .sql_pool()
+            .unwrap();
+        sqlx::query("ALTER TABLE daemon_wire_events RENAME TO unavailable")
+            .execute(pool)
+            .await
+            .unwrap();
+        let gap = inner.recover_gap(end - 1, end + 1);
+        tokio::pin!(gap);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut gap)
+                .await
+                .is_err()
+        );
+        sqlx::query("ALTER TABLE unavailable RENAME TO daemon_wire_events")
+            .execute(pool)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), gap)
+            .await
+            .unwrap();
         assert_eq!(
             state_of(&supervisor, "sa_1").await,
             SubagentState::Completed
