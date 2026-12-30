@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
@@ -11,6 +11,9 @@ const mock = vi.hoisted(() => ({
   continued: [] as Array<[string, string]>,
   supported: true,
   pending: undefined as string | undefined,
+  answered: [] as unknown[][],
+  answer: "accepted" as "accepted" | "refused" | "unclear",
+  logs: {} as Record<string, unknown>,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -18,15 +21,25 @@ vi.mock("@/lib/store/appStore", () => ({
     mock.continued.push([threadId, turnId]);
     return true;
   },
+  answerInterruptedQuestion: async (...args: unknown[]) => {
+    mock.answered.push(args);
+    return mock.answer;
+  },
   restartContinueSupported: () => mock.supported,
   threadTarget: () => ({ client: { restartQuestions: true } }),
   useApp: (selector: (state: unknown) => unknown) =>
-    selector({ logs: {}, pendingActions: { th_cut: mock.pending } }),
+    selector({
+      logs: mock.logs,
+      threads: { th_cut: { host: "atlas" } },
+      connection: { status: "online" },
+      pendingActions: { th_cut: mock.pending },
+    }),
 }));
 
+import { approvalDrafts } from "@/lib/sideDrafts";
 import { RestartContinueBar } from "./RestartContinueBar";
 
-await ensureNamespaces(["thread"]);
+await ensureNamespaces(["thread", "threadShell"]);
 
 function thread(patch: Record<string, unknown> = {}): ThreadSummary {
   return {
@@ -47,6 +60,10 @@ beforeEach(() => {
   mock.continued = [];
   mock.supported = true;
   mock.pending = undefined;
+  mock.answered = [];
+  mock.answer = "accepted";
+  mock.logs = {};
+  approvalDrafts.write(["atlas", "th_cut", "q1"], null);
 });
 
 afterEach(cleanup);
@@ -112,5 +129,86 @@ describe("RestartContinueBar", () => {
     render(<RestartContinueBar summary={thread()} />);
     const button = screen.getByRole("button", { name: "Continuing…" }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
+  });
+
+  describe("a question from before the restart (ADR-325)", () => {
+    const key = ["atlas", "th_cut", "q1"];
+    const cut = thread({
+      host: "atlas",
+      restart_interrupted: {
+        turn_id: "turn_cut",
+        at: "2026-12-08T10:00:00Z",
+        native_resume: true,
+        question_id: "q1",
+      },
+    });
+    const show = () => {
+      const question = (id: string, multi_select: boolean) => ({
+        id,
+        header: null,
+        question: `Which ${id}?`,
+        options: [
+          { id: `${id}.o1`, label: "One", description: null },
+          { id: `${id}.o2`, label: "Two", description: null },
+        ],
+        multi_select,
+      });
+      const approval = {
+        kind: "approval",
+        approvalKind: "question",
+        approvalId: "q1",
+        prompt: "",
+        options: [],
+        questions: [question("a", true), question("b", false)],
+      };
+      mock.logs = { th_cut: { turns: [{ id: "turn_cut", items: [approval] }], approvals: {} } };
+      approvalDrafts.write(key, {
+        answers: [
+          { picked: ["a.o1", "a.o2"], text: "and a note" },
+          { picked: [], text: "typed" },
+        ],
+        feedback: "",
+      });
+      render(<RestartContinueBar summary={cut} />);
+    };
+    const send = () => screen.getByRole("button", { name: "Send answer" }) as HTMLButtonElement;
+    const press = () => act(async () => void fireEvent.click(send()));
+
+    it("is answered with the picks and notes, once", async () => {
+      show();
+      await press();
+      expect(mock.answered).toEqual([
+        [
+          "th_cut",
+          "turn_cut",
+          "q1",
+          [
+            [["a.o1", "a.o2"], "and a note"],
+            [[], "typed"],
+          ],
+        ],
+      ]);
+      // Taken: until the thread says so, there is nothing to press again.
+      expect(send().disabled).toBe(true);
+      await press();
+      expect(mock.answered).toHaveLength(1);
+      // What went does not come back to the composer.
+      expect(approvalDrafts.read(key)?.carried?.answers).toEqual(["and a note", "typed"]);
+    });
+
+    it("stays with its words when it is refused, and when no answer comes", async () => {
+      show();
+      mock.answer = "refused";
+      await press();
+      expect(send().disabled).toBe(false);
+      const kept = approvalDrafts.read(key);
+      expect(kept?.answers[1]?.text).toBe("typed");
+      expect(kept?.carried).toBeUndefined();
+      // It may have arrived: the words are noted as sent, and still here.
+      mock.answer = "unclear";
+      await press();
+      expect(send().disabled).toBe(false);
+      expect(approvalDrafts.read(key)).toMatchObject({ left: true, answers: kept?.answers });
+    });
   });
 });

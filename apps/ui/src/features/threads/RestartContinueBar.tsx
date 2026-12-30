@@ -1,4 +1,5 @@
 import { RotateCcwIcon } from "lucide-react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { SwapLabel } from "@/components/common/SwapLabel";
@@ -98,24 +99,36 @@ function InterruptedQuestion({
   const press = usePress();
   const offline = useLinkDown();
   const cached = useApp((state) => state.logs[threadId]?.cached);
-  const blocked = pending || offline || !!cached;
+  // Taken: the summary that ends the question is on its way, and nothing goes twice. It
+  // names another question if one comes, which has a card of its own.
+  const [taken, setTaken] = useState(false);
+  const blocked = pending || taken || offline || !!cached;
   const about = JSON.stringify([threadId, turnId, approval.approvalId, draft.answers, blocked]);
   const submit = async (dismiss: boolean) => {
     if (blocked || (!dismiss && !draft.complete)) return;
     const answers: Array<[string[], string]> = dismiss
       ? []
       : draft.answers.map(({ picked, text }) => [picked, text]);
-    const sent = await answerInterruptedQuestion(threadId, turnId, approval.approvalId, answers);
-    if (!sent || dismiss) return;
-    // Any words hidden under a single selection still go back to the composer.
     const key = [summary.host, threadId, approval.approvalId];
     const saved = approvalDrafts.read(key);
-    if (saved) {
+    // Noted before it goes: the thread can say that it was taken ahead of the answer,
+    // and the words that went must not come back to the composer then. Any hidden
+    // under a single selection still do.
+    if (saved && !dismiss) {
       approvalDrafts.write(key, {
         ...saved,
         left: true,
         carried: { answers: answers.map(([, text]) => text.trim()), feedback: "" },
       });
+    }
+    const answer = await answerInterruptedQuestion(threadId, turnId, approval.approvalId, answers);
+    if (answer === "accepted") setTaken(true);
+    // Another device was first, perhaps: these words went nowhere and are the person's. What
+    // an earlier try noted stays, as that one may have arrived.
+    const now = answer === "refused" && !dismiss ? approvalDrafts.read(key) : null;
+    if (now?.left && !saved?.left) {
+      const { left: _left, carried: _carried, ...open } = now;
+      approvalDrafts.write(key, open);
     }
   };
   return (

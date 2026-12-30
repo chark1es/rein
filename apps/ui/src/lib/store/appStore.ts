@@ -7803,15 +7803,19 @@ export async function continueThread(threadId: ThreadId, turnId: string): Promis
   });
 }
 
-/** A new user message, never an answer into the lost provider session. */
+/**
+ * A new user message, never an answer into the lost provider session. `unclear` when
+ * no reply came: the thread shows whether it was taken, and a second try cannot be
+ * taken as well.
+ */
 export async function answerInterruptedQuestion(
   threadId: ThreadId,
   turnId: string,
   approvalId: string,
   answers: Array<[string[], string]>,
-): Promise<boolean> {
-  if (!threadTarget(threadId).client?.restartQuestions) return false;
-  return runThreadAction(threadId, "continue", {
+): Promise<Answer> {
+  if (!threadTarget(threadId).client?.restartQuestions) return "refused";
+  return askThread(threadId, "continue", {
     type: "answer_interrupted_question",
     thread_id: threadId,
     turn_id: turnId,
