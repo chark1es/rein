@@ -1019,7 +1019,8 @@ mod tests {
         assert_eq!((next[0].position, next[0].ordinal), (7, 2));
         assert_eq!(next[0].cursor, Some((2, 0)));
         assert_eq!((next[1].position, next[1].ordinal), (8, 0));
-        assert_eq!(model.cursor(), (6, 0));
+        // CAN cancelled the CSI, so the following "n" printed after "abmore".
+        assert_eq!(model.cursor(), (7, 0));
         let c1 = model.feed_queries(9, b"\x9bc");
         assert_eq!((c1[0].position, c1[0].ordinal), (8, 1));
         assert_eq!(c1[0].bytes, b"\x1b[c");

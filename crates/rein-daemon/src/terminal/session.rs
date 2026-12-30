@@ -385,8 +385,8 @@ impl Viewer {
             if self.closed.load(Ordering::SeqCst) {
                 return false;
             }
-            // The viewer can only answer queries from raw output it receives
-            // after this snapshot.
+            // The viewer can now answer the queries replayed in this
+            // snapshot, as well as any raw output that follows.
             self.record_snapshot_sent(snapshot.seq);
             permit.send(Outbound::Binary(snapshot_frame(stream_id, snapshot)));
             return true;
@@ -1337,9 +1337,9 @@ impl Session {
 
     /// Writes one queued input on the writer thread.
     ///
-    /// A viewer that detached while its input waited has it dropped, as if
-    /// it had never been sent. Only a failed write is an error, and it closes
-    /// the input: the PTY no longer takes any.
+    /// Detach drops waiting viewer frames. An accepted paste still drains
+    /// through its closing marker. Only a failed write is an error, and it
+    /// closes the input: the PTY no longer takes any.
     fn write_queued(
         &self,
         writer: &Mutex<Option<Box<dyn Write + Send>>>,
@@ -5009,6 +5009,35 @@ mod tests {
             .unwrap();
         session.write_viewer_input(2, b"?", QueryReply::No).unwrap();
         wait_for_bytes(&written, b"\x1b[?1;2credgreen!?").await;
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_tail_and_a_replayed_query_keep_distinct_original_ordinals() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        let (slow, _rx) = viewer();
+        session.add_viewer(1, 80, 24, true, Arc::clone(&slow));
+        let _ = session.capture_for_attach();
+        session.push_output(b"\x1b[5n\x1b[6");
+        let cut = session.resync(&slow, 0).seq;
+        slow.record_snapshot_sent(cut);
+        session
+            .write_viewer_input(1, b"status", at(cut, 0))
+            .unwrap();
+        session.push_output(b"n");
+        slow.record_sent(session.last_seq(), 1);
+        session
+            .write_viewer_input(1, b"cursor", at(cut, SNAPSHOT_ORDINAL_BASE))
+            .unwrap();
+        wait_for_bytes(&written, b"statuscursor").await;
+
+        // Another lagged viewer skips both chunks. The completed cursor
+        // report must be recorded at its original ordinal before recovery.
+        let (other, _other_rx) = viewer();
+        session.add_viewer(2, 80, 24, true, Arc::clone(&other));
+        let _ = session.resync(&other, 0);
+        session.write_viewer_input(2, b"!", QueryReply::No).unwrap();
+        wait_for_bytes(&written, b"statuscursor!").await;
     }
 
     #[tokio::test]
