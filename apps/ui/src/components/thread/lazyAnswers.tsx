@@ -3,6 +3,7 @@ import { type ComponentProps, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 
 import { approvalPromptText } from "@/features/subagents/subagentStore";
+import type { usePress } from "@/hooks/use-press";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { ApprovalItem } from "@/lib/store/projection";
 
@@ -38,6 +39,9 @@ const planBody = lazyChunk(() => answers().then((module) => module?.PlanBody));
 type QuestionProps = {
   draft: QuestionDraft;
   disabled: boolean;
+  /** The card's own, and what a press on it is about: one tap can be the answer. */
+  press: ReturnType<typeof usePress>;
+  about: string;
   onSend: (optionId: string) => void;
 };
 
@@ -90,6 +94,8 @@ export function RetryRow({ retry }: { retry: () => void }) {
 export function PlainQuestionFields({
   draft,
   disabled,
+  press,
+  about,
   onSend,
   retry,
 }: QuestionProps & { retry: () => void }) {
@@ -116,14 +122,16 @@ export function PlainQuestionFields({
                       className="q-btn secondary q-ask-opt"
                       aria-pressed={answer.picked.includes(key)}
                       disabled={disabled}
-                      onClick={() => {
-                        if (draft.oneTap) {
-                          const optionId = draft.optionId({ index, key });
-                          if (optionId !== null) onSend(optionId);
-                          return;
-                        }
-                        draft.pick(index, key);
-                      }}
+                      {...press.button(`${about} ${index} ${key}`, {
+                        onClick: () => {
+                          if (draft.oneTap) {
+                            const optionId = draft.optionId({ index, key });
+                            if (optionId !== null) onSend(optionId);
+                            return;
+                          }
+                          draft.pick(index, key);
+                        },
+                      })}
                     >
                       <span className="l">{option.label}</span>
                     </button>

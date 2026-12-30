@@ -18,6 +18,7 @@ import { foldMcpApproval, useMcpApprovalCards } from "@/features/mcp/approvals";
 import { respondMcpApproval } from "@/features/mcp/inventory";
 import type { McpShareApproval } from "@/gen";
 import { useNow } from "@/hooks/use-now";
+import { usePress } from "@/hooks/use-press";
 import { formatRelativeTime } from "@/lib/i18n/durations";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { sshAvailable } from "@/lib/platform/sshShell";
@@ -37,14 +38,24 @@ export function machineApprovalRoute(server: string, tool: string, canAdd: boole
 
 export function McpApprovalCard() {
   const { shown } = useMcpApprovalCards();
+  // Above the key, so a press begun on this request never answers the next one.
+  const press = usePress();
   const first = shown[0];
   if (!first) return null;
   // Keyed by the request: its buttons, and the focus on one, are never the next
   // request's. An Enter meant for this call must not approve another.
-  return <Card key={first.approval_id} approval={first} more={shown.length - 1} />;
+  return <Card key={first.approval_id} approval={first} more={shown.length - 1} press={press} />;
 }
 
-function Card({ approval: first, more }: { approval: McpShareApproval; more: number }) {
+function Card({
+  approval: first,
+  more,
+  press,
+}: {
+  approval: McpShareApproval;
+  more: number;
+  press: ReturnType<typeof usePress>;
+}) {
   const hosts = useApp((state) => state.hosts);
   const connection = useApp((state) => state.connection.status);
   const [sending, setSending] = useState(false);
@@ -56,6 +67,8 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
   const expiresAt = Date.parse(first.expires_at);
   const expiring = !(expiresAt - now > 0);
 
+  const about = (what: string) =>
+    JSON.stringify([first.approval_id, what, first.arguments_preview]);
   const answer = (decision: "approve" | "deny") => {
     if (blocked) return;
     setSending(true);
@@ -107,7 +120,9 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
         <button
           type="button"
           className="q-btn ghost"
-          onClick={() => foldMcpApproval(first.approval_id)}
+          {...press.button(about("later"), {
+            onClick: () => foldMcpApproval(first.approval_id),
+          })}
         >
           {t("shell:mcp.later")}
         </button>
@@ -115,7 +130,7 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
           type="button"
           className="q-btn secondary"
           disabled={blocked}
-          onClick={() => answer("deny")}
+          {...press.button(about("deny"), { onClick: () => answer("deny") })}
         >
           {t("mcp.approval.deny")}
         </button>
@@ -124,7 +139,7 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
           className="q-btn primary"
           data-approval-action="approve"
           disabled={blocked}
-          onClick={() => answer("approve")}
+          {...press.button(about("approve"), { onClick: () => answer("approve") })}
         >
           <SwapLabel
             labels={[t("mcp.approval.approveOnce"), t("mcp.approval.answering")]}

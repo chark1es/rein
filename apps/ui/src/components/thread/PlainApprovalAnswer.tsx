@@ -7,6 +7,7 @@ import {
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
 import type { ThreadSummary } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import { answerApproval } from "@/lib/answerApproval";
 import { useApp } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
@@ -38,6 +39,9 @@ export function PlainApprovalAnswer({
   const draft = useQuestionDraft(approval, thread.thread_id);
   // A copy saved on this device: no answer is taken until the thread is read.
   const saved = useApp((state) => state.logs[thread.thread_id]?.cached === true);
+  const press = usePress();
+  const about = (what: string) =>
+    JSON.stringify([approval.approvalId, what, saved, approvalPromptText(approval)]);
   const answer = (decision: "approve" | "deny", optionId?: string) => {
     void answerApproval(thread.thread_id, approval.approvalId, decision, optionId);
     onDone();
@@ -62,6 +66,8 @@ export function PlainApprovalAnswer({
         <PlainQuestionFields
           draft={draft}
           disabled={saved}
+          press={press}
+          about={about("answer")}
           onSend={(optionId) => answer("approve", optionId)}
           retry={retry}
         />
@@ -82,7 +88,7 @@ export function PlainApprovalAnswer({
           type="button"
           className="q-btn secondary"
           disabled={saved}
-          onClick={() => answer("deny")}
+          {...press.button(about("deny"), { onClick: () => answer("deny") })}
         >
           {isQuestion
             ? t("approval.skip")
@@ -95,11 +101,13 @@ export function PlainApprovalAnswer({
             type="button"
             className="q-btn primary"
             disabled={saved || (isQuestion && !draft.complete)}
-            onClick={() => {
-              if (!isQuestion) return answer("approve");
-              const optionId = draft.optionId();
-              if (optionId !== null) answer("approve", optionId);
-            }}
+            {...press.button(about("approve"), {
+              onClick: () => {
+                if (!isQuestion) return answer("approve");
+                const optionId = draft.optionId();
+                if (optionId !== null) answer("approve", optionId);
+              },
+            })}
           >
             {isQuestion
               ? t("approval.sendAnswer")

@@ -14,6 +14,7 @@ import {
 } from "@/features/subagents/subagentStore";
 import type { ApprovalDecision } from "@/gen";
 import { offerAnswer } from "@/hooks/approvalShortcut";
+import { usePress } from "@/hooks/use-press";
 import { answerApproval } from "@/lib/answerApproval";
 import { optionDecision } from "@/lib/approvalOptions";
 import { tildePath } from "@/lib/format";
@@ -36,6 +37,9 @@ export function ApprovalCard({
   shortcuts?: boolean;
 }) {
   const log = useApp((state) => state.logs[threadId]);
+  // Above the key: a press begun on one request is still known when the next has
+  // taken its place under the finger, and answers neither.
+  const press = usePress();
   const pending = (log?.turns ?? [])
     .flatMap((turn) => turn.items)
     .filter((item) => item.kind === "approval")
@@ -56,6 +60,7 @@ export function ApprovalCard({
       approval={first}
       more={pending.length - 1}
       shortcuts={shortcuts}
+      press={press}
     />
   );
 }
@@ -65,11 +70,13 @@ function ApprovalCardBody({
   approval: first,
   more,
   shortcuts,
+  press,
 }: {
   threadId: string;
   approval: ApprovalItem;
   more: number;
   shortcuts: boolean;
+  press: ReturnType<typeof usePress>;
 }) {
   const { t } = useTranslation("threadShell");
   const log = useApp((state) => state.logs[threadId]);
@@ -123,6 +130,9 @@ function ApprovalCardBody({
   const isQuestion = first.approvalKind === "question";
   const isPlan = first.approvalKind === "plan";
   const keepPlanning = () => respond("deny", feedback.trim() || undefined);
+  /** What a press is a yes to: this answer to this request, as it reads now. */
+  const about = (what: string) =>
+    JSON.stringify([first.approvalId, what, saved, approvalPromptText(first)]);
 
   return (
     <section
@@ -162,6 +172,8 @@ function ApprovalCardBody({
         <QuestionFields
           draft={draft}
           disabled={blocked}
+          press={press}
+          about={about("answer")}
           onSend={(optionId) => respond("approve", optionId)}
         />
       ) : isPlan ? (
@@ -178,7 +190,9 @@ function ApprovalCardBody({
         <>
           <div className="q-cmd">{approvalPromptText(first)}</div>
           {first.options.length > 0 ? (
-            <div className="q-ask-f" style={{ marginTop: 8 }}>
+            // New buttons once the thread was read: nothing pressed, and no focus,
+            // on the saved copy goes over to them.
+            <div key={`${saved}`} className="q-ask-f" style={{ marginTop: 8 }}>
               {first.options.map((option) => (
                 <HeldButton
                   key={option.id}
@@ -188,7 +202,9 @@ function ApprovalCardBody({
                   aria-disabled={waiting || undefined}
                   // Each option sends its own decision: a harness's Deny
                   // and Cancel options deny and cancel, from an older daemon too.
-                  onClick={() => respond(optionDecision(option), option.id)}
+                  {...press.button(about(`option ${option.id}`), {
+                    onClick: () => respond(optionDecision(option), option.id),
+                  })}
                 >
                   {option.label}
                 </HeldButton>
@@ -217,11 +233,14 @@ function ApprovalCardBody({
         ) : null}
         <span className="grow" />
         <HeldButton
+          key={`deny ${saved}`}
           reason={held}
           className="q-btn secondary"
           disabled={blocked}
           aria-disabled={waiting || undefined}
-          onClick={() => (isPlan ? keepPlanning() : respond("deny"))}
+          {...press.button(about("deny"), {
+            onClick: () => (isPlan ? keepPlanning() : respond("deny")),
+          })}
         >
           {isQuestion
             ? t("approval.skip")
@@ -237,16 +256,19 @@ function ApprovalCardBody({
         </HeldButton>
         {isQuestion && !draft.showSend ? null : (
           <HeldButton
+            key={`approve ${saved}`}
             reason={held}
             className="q-btn primary"
             data-approval-action="approve"
             disabled={blocked || (isQuestion && !draft.complete)}
             aria-disabled={waiting || undefined}
-            onClick={() => {
-              if (!isQuestion) return respond("approve");
-              const optionId = draft.optionId();
-              if (optionId !== null) respond("approve", optionId);
-            }}
+            {...press.button(about("approve"), {
+              onClick: () => {
+                if (!isQuestion) return respond("approve");
+                const optionId = draft.optionId();
+                if (optionId !== null) respond("approve", optionId);
+              },
+            })}
           >
             <SwapLabel
               labels={[

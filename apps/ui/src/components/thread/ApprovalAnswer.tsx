@@ -4,6 +4,7 @@ import { useId } from "react";
 import { useTranslation } from "react-i18next";
 
 import { approvalPromptText } from "@/features/subagents/subagentStore";
+import type { usePress } from "@/hooks/use-press";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { AnswerField } from "./AnswerField";
@@ -18,10 +19,15 @@ import { optionKey, type QuestionDraft } from "./questionDraft";
 export function QuestionFields({
   draft,
   disabled,
+  press,
+  about,
   onSend,
 }: {
   draft: QuestionDraft;
   disabled: boolean;
+  /** The card's own, and what a press on it is about: one tap can be the answer. */
+  press: ReturnType<typeof usePress>;
+  about: string;
   onSend: (optionId: string) => void;
 }) {
   const { t } = useTranslation("threadShell");
@@ -49,14 +55,16 @@ export function QuestionFields({
                       className="q-btn secondary q-ask-opt"
                       aria-pressed={picked}
                       disabled={disabled}
-                      onClick={() => {
-                        if (draft.oneTap) {
-                          const optionId = draft.optionId({ index, key });
-                          if (optionId !== null) onSend(optionId);
-                          return;
-                        }
-                        draft.pick(index, key);
-                      }}
+                      {...press.button(`${about} ${index} ${key}`, {
+                        onClick: () => {
+                          if (draft.oneTap) {
+                            const optionId = draft.optionId({ index, key });
+                            if (optionId !== null) onSend(optionId);
+                            return;
+                          }
+                          draft.pick(index, key);
+                        },
+                      })}
                     >
                       <span className="l">{option.label}</span>
                       {option.description ? <span className="d">{option.description}</span> : null}

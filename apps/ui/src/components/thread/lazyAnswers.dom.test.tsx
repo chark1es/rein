@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The answer form's chunk never arrives (offline, or renamed by a deploy).
@@ -7,9 +8,9 @@ vi.mock("./ApprovalAnswer", () => {
   throw new TypeError("Failed to fetch dynamically imported module");
 });
 
+import { usePress } from "@/hooks/use-press";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { ApprovalItem } from "@/lib/store/projection";
-
 import { PlanBody, QuestionFields } from "./lazyAnswers";
 import type { QuestionDraft } from "./questionDraft";
 
@@ -60,11 +61,16 @@ function draft(): QuestionDraft & { written: string[] } {
   };
 }
 
+/** The fields as a card has them. */
+function Fields(props: Omit<ComponentProps<typeof QuestionFields>, "press" | "about">) {
+  return <QuestionFields {...props} press={usePress()} about="q" />;
+}
+
 describe("approval answers without their chunk", () => {
   it("still lets a pending question be answered", async () => {
     const onSend = vi.fn();
     const questions = draft();
-    render(<QuestionFields draft={questions} disabled={false} onSend={onSend} />);
+    render(<Fields draft={questions} disabled={false} onSend={onSend} />);
     await flush();
     expect(document.querySelector("[data-answer-fallback]")).not.toBeNull();
     expect(screen.getByText("Which port should the server use?")).toBeTruthy();
@@ -108,7 +114,7 @@ describe("approval answers without their chunk", () => {
         return this.complete;
       },
     };
-    const { rerender } = render(<QuestionFields draft={oneTap} disabled={false} onSend={onSend} />);
+    const { rerender } = render(<Fields draft={oneTap} disabled={false} onSend={onSend} />);
     await flush();
     // The choices are on screen and answer with the agent's own ids.
     fireEvent.click(screen.getByRole("button", { name: "Not yet" }));
@@ -117,7 +123,7 @@ describe("approval answers without their chunk", () => {
     fireEvent.change(screen.getByPlaceholderText("Or answer in your own words"), {
       target: { value: "after lunch" },
     });
-    rerender(<QuestionFields draft={oneTap} disabled={false} onSend={onSend} />);
+    rerender(<Fields draft={oneTap} disabled={false} onSend={onSend} />);
     expect(screen.queryByRole("button", { name: "Send answer" })).toBeNull();
     const field = screen.getByPlaceholderText("Or answer in your own words");
     fireEvent.keyDown(field, { key: "Enter", keyCode: 229 });
