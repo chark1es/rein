@@ -66,6 +66,9 @@ struct ProjectsFile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Unfinished {
     path: PathBuf,
+    /// Older records have no proof in the matching Git config. Leave them alone.
+    #[serde(default)]
+    owner: String,
     /// The clone made the folder (it was not there, empty, before).
     fresh: bool,
 }
@@ -268,9 +271,17 @@ impl ProjectService {
                 // No total deadline: only a clone that stops making progress
                 // is stopped. Background clones report the same progress.
                 let (_cancel, never) = watch::channel(false);
-                clone::run(&parent, &url, &path, self.stall_timeout, never, |_| {})
-                    .await
-                    .map_err(clone::CloneFailure::into_error)?;
+                clone::run(
+                    &parent,
+                    &url,
+                    &path,
+                    None,
+                    self.stall_timeout,
+                    never,
+                    |_| {},
+                )
+                .await
+                .map_err(clone::CloneFailure::into_error)?;
                 path
             }
         };
@@ -557,10 +568,6 @@ impl ProjectService {
                     ended_at: None,
                 },
             );
-            self.note_unfinished(Unfinished {
-                path: path.clone(),
-                fresh,
-            });
         }
         let _ = self.clone_events.send(ProjectCloneEvent {
             clone: clone.clone(),
@@ -645,7 +652,10 @@ impl ProjectService {
         }) {
             return false;
         }
-        discard_partial(&leftover.path, leftover.fresh)
+        if self.refuse_chats_root(&leftover.path).is_err() {
+            return false;
+        }
+        discard_partial(leftover)
     }
 
     /// Records a clone as started; it stays recorded until its folder is a
@@ -690,63 +700,114 @@ impl ProjectService {
         name: Option<String>,
         cancel: watch::Receiver<bool>,
     ) {
+        let record = Unfinished {
+            path: path.clone(),
+            fresh,
+            owner: clone_id.clone(),
+        };
         let mut last_frame: Option<Instant> = None;
-        let result = clone::run(&parent, &url, &path, self.stall_timeout, cancel, |tick| {
-            let mut jobs = lock(&self.clones);
-            let Some(job) = jobs.get_mut(&clone_id) else {
-                return;
-            };
-            let clone = &mut job.clone;
-            let urgent = match tick {
-                clone::Tick::Progress(line) => {
-                    let changed = clone.stage != line.stage;
-                    clone.stage = line.stage;
-                    clone.stage_percent = line.percent;
-                    if let Some(overall) = clone::overall_percent(line.stage, line.percent) {
-                        clone.percent = Some(clone.percent.map_or(overall, |old| old.max(overall)));
+        let outcome = async {
+            if *cancel.borrow() {
+                return Err(None);
+            }
+            self.refuse_chats_root(&path).map_err(Some)?;
+            if fresh {
+                std::fs::create_dir(&path).map_err(|e| {
+                    Some(internal(format!(
+                        "could not reserve {}: {e}",
+                        path.display()
+                    )))
+                })?;
+            }
+            if canonical(&path).ok().as_ref() != Some(&path) || !is_empty_dir(&path) {
+                return Err(Some(internal("The clone destination changed.")));
+            }
+            let opened =
+                same_file::Handle::from_path(&path).map_err(|e| Some(internal(e.to_string())))?;
+            self.note_unfinished(record.clone());
+            let result = clone::run(
+                &parent,
+                &url,
+                &path,
+                Some(&clone_id),
+                self.stall_timeout,
+                cancel,
+                |tick| {
+                    let mut jobs = lock(&self.clones);
+                    let Some(job) = jobs.get_mut(&clone_id) else {
+                        return;
+                    };
+                    let clone = &mut job.clone;
+                    let urgent = match tick {
+                        clone::Tick::Progress(line) => {
+                            let changed = clone.stage != line.stage;
+                            clone.stage = line.stage;
+                            clone.stage_percent = line.percent;
+                            if let Some(overall) = clone::overall_percent(line.stage, line.percent)
+                            {
+                                clone.percent =
+                                    Some(clone.percent.map_or(overall, |old| old.max(overall)));
+                            }
+                            if line.bytes.is_some() {
+                                clone.received_bytes = line.bytes;
+                            }
+                            if line.stage == CloneStage::Receiving {
+                                clone.bytes_per_second = line.speed.or(clone.bytes_per_second);
+                            } else {
+                                clone.bytes_per_second = None;
+                            }
+                            clone.stalled = false;
+                            changed
+                        }
+                        clone::Tick::Stalled(stalled) => {
+                            clone.stalled = stalled;
+                            true
+                        }
+                    };
+                    let due = last_frame.is_none_or(|at| at.elapsed() >= FRAME_INTERVAL);
+                    if urgent || due {
+                        last_frame = Some(Instant::now());
+                        let _ = self.clone_events.send(ProjectCloneEvent {
+                            clone: clone.clone(),
+                        });
                     }
-                    if line.bytes.is_some() {
-                        clone.received_bytes = line.bytes;
+                },
+            )
+            .await;
+
+            let unchanged = canonical(&path).ok().as_ref() == Some(&path)
+                && same_file::Handle::from_path(&path).ok().as_ref() == Some(&opened);
+            if !unchanged || self.refuse_chats_root(&path).is_err() {
+                self.forget_unfinished(&path);
+                return Err(Some(internal("The clone destination changed.")));
+            }
+            if let Err(failure) = result {
+                if is_empty_dir(&path) {
+                    if fresh {
+                        let _ = std::fs::remove_dir(&path);
                     }
-                    if line.stage == CloneStage::Receiving {
-                        clone.bytes_per_second = line.speed.or(clone.bytes_per_second);
-                    } else {
-                        clone.bytes_per_second = None;
-                    }
-                    clone.stalled = false;
-                    changed
+                    self.forget_unfinished(&path);
+                } else if discard_partial(&record) {
+                    self.forget_unfinished(&path);
                 }
-                clone::Tick::Stalled(stalled) => {
-                    clone.stalled = stalled;
-                    true
-                }
-            };
-            let due = last_frame.is_none_or(|at| at.elapsed() >= FRAME_INTERVAL);
-            if urgent || due {
-                last_frame = Some(Instant::now());
-                let _ = self.clone_events.send(ProjectCloneEvent {
-                    clone: clone.clone(),
+                return Err(match failure {
+                    clone::CloneFailure::Cancelled => None,
+                    failure => Some(failure.into_error()),
                 });
             }
-        })
-        .await;
-
-        let outcome = match result {
-            Ok(()) => match canonical(&path) {
-                Ok(canonical) => self.register(canonical, name).await.map_err(Some),
-                Err(error) => Err(Some(internal(format!(
-                    "could not open {}: {error}",
-                    path.display()
-                )))),
-            },
-            Err(clone::CloneFailure::Cancelled) => Err(None),
-            Err(failure) => Err(Some(failure.into_error())),
-        };
-        // A folder that could not be removed stays recorded, so the next
-        // clone into it knows it is rein's own leftover.
-        if outcome.is_ok() || discard_partial(&path, fresh) {
+            // Git finished. Even if registration fails, this checkout may
+            // already contain the person's work and must never be removed.
             self.forget_unfinished(&path);
+            git(
+                &path,
+                &["config", "--local", "--unset", "rein.incomplete", &clone_id],
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(Some)?;
+            self.register_folder(&path, name).await.map_err(Some)
         }
+        .await;
         let mut jobs = lock(&self.clones);
         let Some(job) = jobs.get_mut(&clone_id) else {
             return;
@@ -963,21 +1024,54 @@ fn already_cloning(path: &Path) -> ProtoError {
     )
 }
 
-/// Removes what a failed or cancelled clone left. A folder that existed
-/// (empty) before the clone is kept, empty.
-/// Removes a partial clone (restoring the empty folder that was there when
-/// `fresh` is false); false when the partial folder could not be removed.
-fn discard_partial(path: &Path, fresh: bool) -> bool {
-    if let Err(error) = std::fs::remove_dir_all(path)
-        && error.kind() != std::io::ErrorKind::NotFound
+/// Only remove Git metadata carrying this clone's marker, never the
+/// checkout recursively. A concurrent chat or a person's files survive.
+fn discard_partial(record: &Unfinished) -> bool {
+    let path = &record.path;
+    let git = path.join(".git");
+    if record.owner.is_empty()
+        || canonical(path).ok().as_ref() != Some(path)
+        || !holds_only_git(path)
+        || git.is_symlink()
     {
-        tracing::warn!(path = %path.display(), %error, "could not remove a partial clone");
         return false;
     }
-    if !fresh && let Err(error) = std::fs::create_dir(path) {
-        tracing::warn!(path = %path.display(), %error, "could not restore an empty folder");
+    let Some(config) = crate::worktrees::git::read_bounded(&git.join("config")) else {
+        return false;
+    };
+    let expected = format!("incomplete = {}", record.owner);
+    if !config
+        .split(|b| *b == b'\n')
+        .any(|line| line.trim_ascii() == expected.as_bytes())
+    {
+        return false;
     }
-    true
+    // Move just this metadata aside. Never recurse over the destination.
+    // A late replacement must still have the same identity before removal.
+    let Ok(opened) = same_file::Handle::from_path(&git) else {
+        return false;
+    };
+    let Ok(temp) = tempfile::Builder::new()
+        .prefix(".rein-cleanup-")
+        .tempdir_in(path)
+    else {
+        return false;
+    };
+    let quarantine = temp.keep();
+    let moved = quarantine.join("partial");
+    if std::fs::rename(&git, &moved).is_err() {
+        let _ = std::fs::remove_dir(&quarantine);
+        return false;
+    }
+    if moved.is_symlink()
+        || same_file::Handle::from_path(&moved).ok().as_ref() != Some(&opened)
+        || crate::worktrees::git::read_bounded(&moved.join("config")).as_ref() != Some(&config)
+        || std::fs::remove_dir_all(&moved).is_err()
+    {
+        return false;
+    }
+    let _ = std::fs::remove_dir(&quarantine);
+    !record.fresh || std::fs::remove_dir(path).is_ok()
 }
 
 /// Where a clone goes.
@@ -1004,7 +1098,14 @@ enum Occupant {
 /// Whether two paths name one folder, resolving links where they exist (a
 /// folder that does not exist yet compares as written).
 fn same_folder(left: &Path, right: &Path) -> bool {
-    let resolve = |path: &Path| canonical(path).unwrap_or_else(|_| path.to_path_buf());
+    // A reserved child (especially chats) need not exist yet. Compare
+    // the actual parent even when one spelling passes through a link.
+    let resolve = |path: &Path| {
+        canonical(path)
+            .ok()
+            .or_else(|| Some(canonical(path.parent()?).ok()?.join(path.file_name()?)))
+            .unwrap_or_else(|| path.to_path_buf())
+    };
     left == right || resolve(left) == resolve(right)
 }
 
@@ -1838,6 +1939,7 @@ mod tests {
         std::fs::create_dir_all(path).unwrap();
         for args in [
             &["init", "--quiet"][..],
+            &["config", "rein.incomplete", "cln_fixture"][..],
             &["remote", "add", "origin", url][..],
         ] {
             assert!(
@@ -1865,6 +1967,7 @@ mod tests {
         half_clone(&partial, &url);
         // The daemon that started it recorded it, then was killed.
         service(data.path(), home.path()).note_unfinished(Unfinished {
+            owner: "cln_fixture".into(),
             path: partial.clone(),
             fresh: true,
         });
@@ -1931,6 +2034,7 @@ mod tests {
         half_clone(&partial, &url);
         std::fs::write(partial.join("notes.md"), "mine").unwrap();
         service(data.path(), home.path()).note_unfinished(Unfinished {
+            owner: "cln_fixture".into(),
             path: partial.clone(),
             fresh: true,
         });
@@ -1958,7 +2062,11 @@ mod tests {
         std::fs::create_dir_all(&kept).unwrap();
         let first = service(data.path(), home.path());
         for path in [kept.clone(), home.path().join("rein/gone")] {
-            first.note_unfinished(Unfinished { path, fresh: true });
+            first.note_unfinished(Unfinished {
+                path,
+                fresh: true,
+                owner: "cln_fixture".into(),
+            });
         }
         drop(first);
 
@@ -1966,6 +2074,7 @@ mod tests {
         assert_eq!(
             *lock(&reopened.unfinished),
             vec![Unfinished {
+                owner: "cln_fixture".into(),
                 path: kept.clone(),
                 fresh: true
             }]
@@ -1993,6 +2102,7 @@ mod tests {
         half_clone(&partial, url);
         let projects = service(data.path(), home.path());
         let leftover = Unfinished {
+            owner: "cln_fixture".into(),
             path: partial.clone(),
             fresh: true,
         };
@@ -2097,6 +2207,57 @@ mod tests {
             "nothing is left over"
         );
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_managed_link_reserves_chats_before_the_first_chat() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let real = home.path().join("actual");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, home.path().join("rein")).unwrap();
+        let projects = service(data.path(), home.path());
+        let parent = canonical(&real).unwrap();
+        let chosen = clone_destination(
+            &parent,
+            "https://example.org/acme/chats",
+            None,
+            &[],
+            &[],
+            &projects.chats_root(),
+            &|_| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            chosen,
+            Destination::Clone {
+                path: parent.join("chats-acme"),
+                existed: false
+            }
+        );
+        assert!(projects.refuse_chats_root(&parent.join("chats")).is_err());
+    }
+
+    #[test]
+    fn cleanup_leaves_a_replacement_repository_and_new_files_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let path = canonical(home.path()).unwrap().join("target");
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        let record = Unfinished {
+            path: path.clone(),
+            fresh: true,
+            owner: "cln_a".into(),
+        };
+        let config = path.join(".git/config");
+        std::fs::write(&config, "[rein]\n incomplete = cln_b\n").unwrap();
+        assert!(!discard_partial(&record));
+        assert!(config.exists());
+        std::fs::write(&config, "[rein]\n incomplete = cln_a\n").unwrap();
+        std::fs::create_dir(path.join("first-chat")).unwrap();
+        assert!(!discard_partial(&record));
+        assert!(path.join("first-chat").is_dir());
     }
 
     #[tokio::test]
