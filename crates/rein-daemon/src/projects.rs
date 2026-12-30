@@ -1444,7 +1444,11 @@ fn refuse_incomplete(path: &Path, record: Option<&Unfinished>) -> Result<(), Pro
         )
     })?;
     if marker(&contents).is_some() {
-        return Err(incomplete_checkout(path));
+        let mut error = incomplete_checkout(path);
+        error.hint = Some(
+            "The local Git config still marks this clone as unfinished. Remove rein.incomplete only after verifying the checkout is complete, or clone into another folder.".into(),
+        );
+        return Err(error);
     }
     Ok(())
 }
@@ -2600,6 +2604,26 @@ mod tests {
             std::fs::read_to_string(path.join("README.md")).unwrap(),
             "hello"
         );
+    }
+
+    #[tokio::test]
+    async fn opening_a_marked_folder_explains_what_blocks_it() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let projects = service(data.path(), home.path());
+        let git = home.path().join("api/.git");
+        std::fs::create_dir_all(&git).unwrap();
+        let config = git.join("config");
+        let contents = "[rein]\n incomplete = cln_fixture\n";
+        std::fs::write(&config, contents).unwrap();
+        let source = ProjectSource::Existing {
+            path: "~/api".into(),
+        };
+        let error = projects.add(source, None).await.unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert!(error.hint.unwrap().contains("rein.incomplete"));
+        assert_eq!(std::fs::read_to_string(config).unwrap(), contents);
+        assert!(projects.list().await.is_empty());
     }
 
     #[tokio::test]
