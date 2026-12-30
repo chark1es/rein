@@ -6,8 +6,11 @@ import {
   describeDestination,
   describeSchedule,
   draftOf,
+  draftToSave,
   effortKnown,
   emptyDraft,
+  followTask,
+  formFor,
   nextRunText,
   validateDraft,
   withKind,
@@ -107,5 +110,76 @@ describe("scheduled task form", () => {
     expect(nextRunText({ ...task, schedule: { kind: "webhook" }, webhook_path_set: true })).toBe(
       "Runs when its URL is called",
     );
+  });
+});
+
+describe("an open editor beside other changes", () => {
+  const opened = formFor(draftOf(task));
+  const written = (patch: Partial<ScheduleTask>) => ({
+    ...opened,
+    draft: { ...opened.draft, ...patch },
+  });
+  const now = (patch: Partial<ScheduleTask>) => draftOf({ ...task, ...patch });
+
+  it("saves only what was changed here, over the task as it is now", () => {
+    const form = written({ name: "Morning review" });
+    const { draft, conflicts } = draftToSave(
+      form,
+      // What the pickers make of untouched fields never counts as a change.
+      { ...form.draft, model: "default", reasoning_effort: "" },
+      now({ enabled: false, prompt: "Review the tests.", reasoning_effort: "high" }),
+      null,
+    );
+    expect(conflicts).toEqual([]);
+    expect(draft).toEqual(
+      now({
+        name: "Morning review",
+        enabled: false,
+        prompt: "Review the tests.",
+        reasoning_effort: "high",
+      }),
+    );
+  });
+
+  it("asks once before it replaces what somebody else wrote in the same field", () => {
+    const form = written({ prompt: "Mine." });
+    const theirs = now({ prompt: "Theirs." });
+    expect(draftToSave(form, form.draft, theirs, null).conflicts).toEqual(["prompt"]);
+    const again = draftToSave(form, form.draft, theirs, theirs);
+    expect(again.conflicts).toEqual([]);
+    expect(again.draft.prompt).toBe("Mine.");
+    // Changed once more since they were told: that is a new question.
+    expect(draftToSave(form, form.draft, now({ prompt: "Newer." }), theirs).conflicts).toEqual([
+      "prompt",
+    ]);
+  });
+
+  it("takes a schedule and its time zone as one", () => {
+    const form = written({ timezone: "Asia/Tokyo" });
+    const moved = now({ schedule: { kind: "daily", time: "18:00" } });
+    expect(draftToSave(form, form.draft, moved, null).conflicts).toEqual(["schedule"]);
+  });
+
+  it("does not ask when both made the same change", () => {
+    const form = written({ enabled: false });
+    expect(draftToSave(form, form.draft, now({ enabled: false }), null).conflicts).toEqual([]);
+  });
+
+  it("shows the live task where nothing was changed, and keeps what was", () => {
+    const form = followTask(
+      written({ prompt: "Mine." }),
+      now({ prompt: "Theirs.", enabled: false, model: "claude-opus" }),
+    );
+    expect(form.draft).toMatchObject({ prompt: "Mine.", enabled: false, model: "claude-opus" });
+    expect(form.base.prompt).toBe("Review the diff.");
+    expect(form.agentTaken).toBe(1);
+  });
+
+  it("takes its own save as the new start, but for what was written since", () => {
+    const sent = written({ name: "Morning", prompt: "First." });
+    const since = { ...sent, draft: { ...sent.draft, prompt: "First, and more." } };
+    const form = followTask(since, sent.draft, sent.draft);
+    expect(form.draft).toMatchObject({ name: "Morning", prompt: "First, and more." });
+    expect(form.base).toMatchObject({ name: "Morning", prompt: "First." });
   });
 });

@@ -539,6 +539,8 @@
       "enabledHint": "A paused task keeps its history and URL.",
       "enabledLabel": "Task enabled",
       "fixFields": "Fix the highlighted fields to save.",
+      "conflict": "Also changed somewhere else since you opened this: {{parts}}. Save again to replace that with your version.",
+      "savedBefore": "Saved. What you changed since is not saved yet.",
       "save": "Save task"
     },
     "webhook": {

@@ -194,6 +194,34 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
     }
   }
 
+  /**
+   * Saves an open editor's changes over the task as it is now, not as it was
+   * when the editor opened: it is read once more first, since another device
+   * may have paused it. `merge` says what to send for it, or null to send
+   * nothing yet. A task that is gone is sent as it is, and the daemon says so.
+   */
+  async function saveSchedule(
+    taskId: ScheduleTaskId,
+    merge: (now: ScheduleTask | null) => ScheduleDraft | null,
+  ): Promise<ScheduleTask | null> {
+    set({ saving: true, saveError: null });
+    let draft: ScheduleDraft | null;
+    try {
+      const response = await send({ type: "list_schedules" });
+      const tasks = response.type === "schedules" ? response.tasks : state.tasks;
+      set({ tasks, loaded: true });
+      draft = merge(tasks.find((task) => task.task_id === taskId) ?? null);
+    } catch (error) {
+      set({ saving: false, saveError: describe(error) });
+      return null;
+    }
+    if (!draft) {
+      set({ saving: false });
+      return null;
+    }
+    return updateSchedule(taskId, draft);
+  }
+
   /** Deletes a task and its history. */
   async function deleteSchedule(taskId: ScheduleTaskId): Promise<boolean> {
     set({ saveError: null });
@@ -331,6 +359,7 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
     loadSchedules,
     createSchedule,
     updateSchedule,
+    saveSchedule,
     deleteSchedule,
     setScheduleEnabled,
     runScheduleNow,
@@ -352,6 +381,7 @@ export const {
   loadSchedules,
   createSchedule,
   updateSchedule,
+  saveSchedule,
   deleteSchedule,
   setScheduleEnabled,
   runScheduleNow,
