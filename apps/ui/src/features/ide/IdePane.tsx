@@ -56,6 +56,7 @@ import {
   toggleTerminal,
   useApp,
 } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 import { latestRealTurn } from "@/lib/store/projection";
 import { activeThread } from "@/lib/thread-selection";
 import { cn } from "@/lib/utils";
@@ -81,9 +82,14 @@ function workspaceName(path: string): string {
   return path.split("/").filter(Boolean).at(-1) ?? path;
 }
 
-function workspaceFor(thread: ThreadSummary | null, turnId: string | null): WorkspaceOption | null {
+function workspaceFor(
+  thread: ThreadSummary | null,
+  turnId: string | null,
+  computer: MachineKey | null,
+): WorkspaceOption | null {
   if (!thread?.workspace_path) return null;
   return {
+    computer,
     path: thread.workspace_path,
     host: thread.host,
     threadId: thread.thread_id,
@@ -156,7 +162,12 @@ export function IdePane() {
   const latestTurn = useApp((state) =>
     threadId ? (latestRealTurn(state.logs[threadId]?.turns)?.id ?? null) : null,
   );
-  const workspace = useMemo(() => workspaceFor(thread, latestTurn), [thread, latestTurn]);
+  // An open thread is always the computer in front's.
+  const computer = useApp((state) => state.focus);
+  const workspace = useMemo(
+    () => workspaceFor(thread, latestTurn, computer),
+    [thread, latestTurn, computer],
+  );
 
   const [panel, setPanel] = useState<"search" | "diff" | null>(null);
   const session = useIdeSession(workspace, panel === "diff");

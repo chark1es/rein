@@ -23,6 +23,8 @@ import { workspaceChanges } from "@/lib/client/fsChanges";
 import { retainWorkspaceWatch } from "@/lib/client/fsWatch";
 import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import { getClient, onAppEvent } from "@/lib/store/appStore";
+import { useWorkOwner } from "@/lib/store/cache/keptWork";
+import type { MachineKey } from "@/lib/store/machines";
 import { conflictFromWrite, keepMineBaseEtag } from "./conflict";
 import {
   type DiskBase,
@@ -30,6 +32,7 @@ import {
   isUnsettled,
   isWriting,
   learnDisk,
+  mayHaveBeenSent,
   noteChange,
   readBegins,
   takeChange,
@@ -37,6 +40,8 @@ import {
   writeInTurn,
   writesEnded,
 } from "./fileWrites";
+import { bindEdits, editsAreKept, keepEdits, onEditsLeft, tabFromKept } from "./keptEdits";
+import { leaveGuard } from "./leaveGuard";
 import { dominantLineEnding, restoreLineEndings } from "./lineEndings";
 import { againstForScope, chooseCommit, type DiffSource, firstDiffPath } from "./sources";
 import {
@@ -55,6 +60,11 @@ import { IdeWorkspaceCache } from "./workspaceCache";
 export type WorkspaceOption = {
   path: string;
   host: HostId;
+  /**
+   * The connected computer the host is on. A host's id is only its name, so two
+   * computers can have the same one, and the same path on it.
+   */
+  computer?: MachineKey | null;
   threadId: ThreadId | null;
   threadTitle: string | null;
   turnId: TurnId | null;
@@ -302,14 +312,57 @@ const PREFERRED_FILES = [
 
 /** Open tabs belong to a project, not to the editor component's lifetime. */
 const IDE_CACHE = new IdeWorkspaceCache();
-// Unsaved edits live only in this page: a phone's own update must not reload it.
+// An unsaved edit may live only in this page, and its undo history always
+// does: a phone's own update must not reload it.
 addBusyCheck(() => IDE_CACHE.holdsEdits());
+
+const askBeforeLeaving = leaveGuard(() =>
+  IDE_CACHE.unsaved().some(({ key, tabs }) => !editsAreKept(key, tabs)),
+);
+
+/** Remembers a workspace's state, and keeps its unsaved edits on this device. */
+function remember(key: string, state: IdeState): void {
+  const before = IDE_CACHE.get(key)?.tabs.tabs ?? [];
+  IDE_CACHE.set(key, state);
+  if (before === state.tabs.tabs) return;
+  keepEdits(key, before, state.tabs.tabs);
+  askBeforeLeaving(IDE_CACHE.holdsEdits());
+}
+
+// A computer this device left takes its edits with it, also from an open view.
+onEditsLeft((key) => {
+  for (const view of VIEWS) {
+    if (view.key() === key) view.apply(() => ({ ...initialState(), workspaceKey: key }));
+  }
+  IDE_CACHE.drop(key);
+  askBeforeLeaving(IDE_CACHE.holdsEdits());
+});
+
+/**
+ * Puts tabs kept from before a restart into a workspace. What was typed in this
+ * page is newer, and stays.
+ */
+function withKeptTabs(current: IdeState, kept: readonly IdeTab[]): IdeState {
+  const tabs = [...current.tabs.tabs];
+  for (const tab of kept) {
+    const index = tabs.findIndex((open) => open.path === tab.path);
+    const open = tabs[index];
+    if (!open) tabs.push(tab);
+    else if (!isDirty(open) && current.conflict?.path !== tab.path) tabs[index] = tab;
+  }
+  return {
+    ...current,
+    restoredTabs: current.restoredTabs + kept.length,
+    tabs: { tabs, activePath: current.tabs.activePath ?? kept.at(-1)?.path ?? null },
+  };
+}
 
 /** The IDE's remembered workspaces; for tests. */
 export function ideCacheForTests(): IdeWorkspaceCache {
   return IDE_CACHE;
 }
-const projectKey = (host: string, path: string) => `${host}\u0000${path}`;
+const projectKey = ({ computer, host, path }: WorkspaceOption) =>
+  [...(computer ? [computer] : []), host, path].join("\u0000");
 const fileKey = (project: string, path: string) => `${project}\u0000${path}`;
 
 /** How long after a change on disk the open diff is read again. */
@@ -398,7 +451,7 @@ export function useIdeSession(
   const setState = useCallback((next: IdeState | ((current: IdeState) => IdeState)) => {
     applyState((current) => {
       const value = typeof next === "function" ? next(current) : next;
-      if (value.workspaceKey) IDE_CACHE.set(value.workspaceKey, value);
+      if (value.workspaceKey) remember(value.workspaceKey, value);
       return value;
     });
   }, []);
@@ -426,7 +479,7 @@ export function useIdeSession(
     }
     if (shown) return;
     const kept = IDE_CACHE.get(key);
-    if (kept) IDE_CACHE.set(key, next(kept));
+    if (kept) remember(key, next(kept));
   }, []);
 
   const patch = useCallback(
@@ -443,7 +496,7 @@ export function useIdeSession(
   const shownWorkspace = useCallback((): WorkspaceOption | null => {
     const target = workspaceRef.current;
     if (!target) return null;
-    return projectKey(target.host, target.path) === stateRef.current.workspaceKey ? target : null;
+    return projectKey(target) === stateRef.current.workspaceKey ? target : null;
   }, []);
 
   const request = workspace ? { host: workspace.host, workspace: workspace.path } : null;
@@ -456,7 +509,7 @@ export function useIdeSession(
     async (path: string) => {
       const target = workspaceRef.current;
       if (!target) return;
-      const key = projectKey(target.host, target.path);
+      const key = projectKey(target);
       try {
         const response = await getClient().request({
           type: "fs_list",
@@ -488,7 +541,7 @@ export function useIdeSession(
    */
   const refreshListing = useCallback(
     async (target: WorkspaceOption, path: string) => {
-      const key = projectKey(target.host, target.path);
+      const key = projectKey(target);
       let listing: FsListing | null = null;
       try {
         const response = await getClient().request({
@@ -538,7 +591,7 @@ export function useIdeSession(
       path: string,
       fromWatcher = false,
     ): Promise<DiskRead | null> => {
-      const file = fileKey(projectKey(target.host, target.path), path);
+      const file = fileKey(projectKey(target), path);
       for (;;) {
         // What a save is about to replace is not what the file holds.
         if (isWriting(file)) await writesEnded(file);
@@ -593,7 +646,7 @@ export function useIdeSession(
       over: IdeTab | null = null,
     ): Promise<ReloadEnd> => {
       if (!target) return "kept";
-      const key = projectKey(target.host, target.path);
+      const key = projectKey(target);
       const reveal = line === null ? {} : { revealLine: line, revealNonce: Date.now() };
       if (activate) {
         setStateFor(key, (current) => ({
@@ -778,7 +831,7 @@ export function useIdeSession(
       from: IdeTab | null,
       own: boolean,
     ): Promise<WriteEnd> => {
-      const key = projectKey(target.host, target.path);
+      const key = projectKey(target);
       const file = fileKey(key, path);
       const writing = writeInTurn(file, start, content, own, async (etag) => {
         const response = await getClient().request({
@@ -851,7 +904,7 @@ export function useIdeSession(
   /** Asks the person about a write the daemon refused. */
   const askAbout = useCallback(
     (target: WorkspaceOption, path: string, content: string, refused: FsWriteConflict) => {
-      setStateFor(projectKey(target.host, target.path), (current) => {
+      setStateFor(projectKey(target), (current) => {
         // What was typed since is the person's side as well.
         const now = tabAt(current, path);
         // The tab took that very text since: nothing is left to decide.
@@ -893,7 +946,7 @@ export function useIdeSession(
     async (path: string): Promise<boolean> => {
       const target = shownWorkspace();
       if (!target) return false;
-      const key = projectKey(target.host, target.path);
+      const key = projectKey(target);
       if (!(await saveTab(path))) return false;
       setStateFor(key, (current) => {
         const tab = current.tabs.tabs.find((entry) => entry.path === path);
@@ -916,7 +969,7 @@ export function useIdeSession(
       const { path, before } = diff;
       const target = shownWorkspace();
       if (!target || before === null) return "changed";
-      const key = projectKey(target.host, target.path);
+      const key = projectKey(target);
       const unsaved = (state: IdeState | undefined) => {
         const tab = tabAt(state, path);
         return state?.conflict?.path === path || (tab !== undefined && isDirty(tab));
@@ -945,7 +998,7 @@ export function useIdeSession(
     const { path, mine } = conflict;
     const theirs = { savedContent: conflict.theirs, etag: keepMineBaseEtag(conflict) };
     const answered = () =>
-      setStateFor(projectKey(target.host, target.path), (current) => ({
+      setStateFor(projectKey(target), (current) => ({
         ...current,
         conflict: null,
       }));
@@ -984,7 +1037,7 @@ export function useIdeSession(
     const read = await readDisk(target, path);
     if (!read) return;
     const { file } = read;
-    setStateFor(projectKey(target.host, target.path), (current) => {
+    setStateFor(projectKey(target), (current) => {
       // Answered or put away, or the text changed: what is shown now stands.
       if (current.conflict !== conflict) return current;
       if (!file || (file.content ?? "") !== conflict.theirs) {
@@ -1679,7 +1732,7 @@ export function useIdeSession(
     }
     const target = workspaceRef.current;
     if (!target) return;
-    const key = projectKey(target.host, target.path);
+    const key = projectKey(target);
     const run = { again: false };
     rescanRef.current = run;
     const live = () => rescanRef.current === run;
@@ -1866,8 +1919,7 @@ export function useIdeSession(
 
   const workspacePath = workspace?.path ?? null;
   const workspaceHost = workspace?.host ?? null;
-  const workspaceKey =
-    workspacePath && workspaceHost ? projectKey(workspaceHost, workspacePath) : null;
+  const workspaceKey = workspace?.path && workspace.host ? projectKey(workspace) : null;
   const [agentRetry, setAgentRetry] = useState(0);
   useEffect(() => {
     if (!workspacePath || !workspaceHost || !workspaceKey) return;
@@ -1990,6 +2042,28 @@ export function useIdeSession(
       rescanRef.current = null;
     };
   }, [workspaceKey, workspacePath, workspaceHost, loadListing, rescan]);
+
+  // Unsaved edits from before a reload or a restart come back once the
+  // connection said whose workspace this is, and are read against their files.
+  const owner = useWorkOwner(workspace?.computer ?? null);
+  useEffect(() => {
+    if (!owner || !workspaceKey || !workspaceHost || !workspacePath) return;
+    const entries = bindEdits(workspaceKey, owner, { host: workspaceHost, path: workspacePath });
+    const now = IDE_CACHE.get(workspaceKey) ?? { ...initialState(), workspaceKey };
+    // What is unsaved here already was typed before the connection answered.
+    keepEdits(workspaceKey, [], now.tabs.tabs);
+    const kept = entries.flatMap(({ rest: [path = ""], value, take }) => {
+      const open = tabAt(now, path);
+      if (!path || now.conflict?.path === path || (open && isDirty(open))) return [];
+      take();
+      mayHaveBeenSent(fileKey(workspaceKey, path), value.content);
+      return tabFromKept(path, value);
+    });
+    if (kept.length === 0) return;
+    remember(workspaceKey, withKeptTabs(now, kept));
+    setStateFor(workspaceKey, (current) => withKeptTabs(current, kept));
+    void rescan();
+  }, [owner, workspaceKey, workspaceHost, workspacePath, rescan, setStateFor]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: agentRetry retries a failed read after reconnect
   useEffect(() => {

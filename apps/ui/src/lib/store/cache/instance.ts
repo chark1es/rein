@@ -4,10 +4,12 @@
  * Kept apart from the app store so account code can forget saved threads
  * without loading the whole store, and so a forget can be ordered against the
  * saves the app store makes: every forget starts a new epoch, and a save that
- * began in an older epoch is dropped.
+ * began in an older epoch is dropped. Work kept from the IDE goes with the
+ * threads (`keptWork.ts`).
  */
 
 import { indexedDbBackend } from "./backend";
+import { forgetAllWork, forgetWorkOf, forgetWorkOfRemoved, noteWorkOwner } from "./keptWork";
 import { ThreadCache } from "./threadCache";
 
 /** The store; `undefined` until first asked for, `null` where there is none. */
@@ -25,6 +27,7 @@ export function noteLiveIdentity(
   identity: { target: string | null; hostKey: string } | null,
 ): void {
   live = identity;
+  noteWorkOwner(identity);
 }
 
 /** The saved-threads store, or null when this browser keeps no IndexedDB. */
@@ -54,6 +57,7 @@ export function savedThreadsEpoch(): number {
  */
 export async function forgetSavedThreads(): Promise<void> {
   epoch += 1;
+  forgetAllWork();
   const cache = savedThreads();
   if (!cache) return;
   try {
@@ -70,9 +74,10 @@ export async function forgetSavedThreads(): Promise<void> {
  */
 export async function forgetSavedTarget(target: string): Promise<void> {
   epoch += 1;
+  const connected = live !== null && live.target === target ? live.hostKey : null;
+  forgetWorkOf(target, connected);
   const cache = savedThreads();
   if (!cache) return;
-  const connected = live !== null && live.target === target ? live.hostKey : null;
   try {
     await cache.clearTarget(target);
     if (connected !== null) await cache.clearHost(connected);
@@ -86,9 +91,10 @@ export async function forgetSavedTarget(target: string): Promise<void> {
  * after a complete machine list: a removed computer takes its threads with it.
  */
 export function forgetRemovedMachines(machineIds: Iterable<string>): void {
+  const keep = new Set(machineIds);
+  forgetWorkOfRemoved(keep);
   const cache = savedThreads();
   if (!cache) return;
-  const keep = new Set(machineIds);
   // The live connection's computer left the account: nothing it shows may be
   // written back, now or by a save already queued (rule A).
   const retire = () => {

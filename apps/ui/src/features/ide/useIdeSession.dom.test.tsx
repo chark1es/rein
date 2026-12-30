@@ -17,6 +17,7 @@ import type {
 } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
+import { forgetSavedThreads, noteLiveIdentity } from "@/lib/store/cache/instance";
 
 import {
   DIFF_REFRESH_MS,
@@ -2715,5 +2716,161 @@ describe("watcher batches and searches (ADR-209)", () => {
     });
     expect(cancels()).toEqual(["search-1", "search-2"]);
     expect(latest?.state.search.running).toBe(false);
+  });
+});
+
+describe("unsaved edits are kept on this device (ADR-309)", () => {
+  const tab = (path: string) => latest?.state.tabs.tabs.find((entry) => entry.path === path);
+  const writes = () => state.requests.filter((request) => request.type === "fs_write");
+  const rows = () => Object.keys(localStorage).filter((key) => key.includes("ide-edit"));
+
+  /** Opens a file and types in it. */
+  async function edit(path: string, disk: string, mine: string): Promise<void> {
+    state.files[path] = disk;
+    if (!latest) await mount();
+    await act(async () => latest?.openFile(path));
+    await waitFor(() => tab(path)?.loading === false);
+    await act(async () => latest?.setTabContent(path, mine));
+  }
+
+  /** The page goes, with everything in its memory, and the IDE is opened again. */
+  async function reload(): Promise<void> {
+    window.dispatchEvent(new Event("pagehide"));
+    for (const root of roots) act(() => root.unmount());
+    roots = [];
+    ideCacheForTests().clear();
+    state.requests = [];
+    latest = null;
+    await mount();
+  }
+
+  /** Whether the browser would ask before the page is left. */
+  function asks(): boolean {
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    ideCacheForTests().clear();
+    workspace.computer = null;
+    state.checkEtags = true;
+    noteLiveIdentity({ target: null, hostKey: "journal:a" });
+  });
+
+  afterEach(() => {
+    noteLiveIdentity(null);
+    delete workspace.computer;
+  });
+
+  it("brings an edit back after a reload, and saves it over the file it was made on", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    await edit("b.ts", "two\n", "mine too\n");
+    await reload();
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    expect(tab("b.ts")?.content).toBe("mine too\n");
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
+    await waitFor(() => tab("a.ts")?.unsettled === false);
+    expect(latest?.state.external).toEqual({});
+    expect(writes()).toEqual([]);
+
+    await act(async () => expect(await latest?.saveTab("a.ts")).toBe(true));
+    expect(state.files["a.ts"]).toBe("mine\n");
+    await reload();
+    expect(tab("a.ts")).toBeUndefined();
+    expect(tab("b.ts")?.content).toBe("mine too\n");
+    expect(rows()).toHaveLength(1);
+  });
+
+  it("never writes over a file that changed since: it says so, and a save asks", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    state.files["a.ts"] = "agent\n";
+    await reload();
+    await waitFor(() => latest?.state.external["a.ts"] === "modified");
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    await act(async () => expect(await latest?.saveTab("a.ts")).toBe(false));
+    expect(latest?.state.conflict).toMatchObject({ mine: "mine\n", theirs: "agent\n" });
+    expect(state.files["a.ts"]).toBe("agent\n");
+  });
+
+  it("knows its own text on disk, saved just before the page went", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    state.files["a.ts"] = "mine\n";
+    await reload();
+    await waitFor(() => tab("a.ts")?.unsettled === false);
+    expect(latest?.state.external).toEqual({});
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+    expect(rows()).toEqual([]);
+  });
+
+  it("does not bring back an edit that was given up", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    expect(rows()).toHaveLength(1);
+    await act(async () => latest?.confirmClose("a.ts"));
+    expect(rows()).toEqual([]);
+  });
+
+  it("brings edits back once a late connection says whose they are", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    noteLiveIdentity(null);
+    await reload();
+    await waitFor(() => tab("a.ts")?.loading === false);
+    expect(tab("a.ts")?.content).toBe("one\n");
+    await act(async () => noteLiveIdentity({ target: null, hostKey: "journal:a" }));
+    await flush();
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
+  });
+
+  it("keeps them apart from the same path on another computer", async () => {
+    workspace.computer = "machine:m_1";
+    noteLiveIdentity({ target: "machine:m_1", hostKey: "journal:a" });
+    await edit("a.ts", "one\n", "mine\n");
+    workspace.computer = "machine:m_2";
+    noteLiveIdentity({ target: "machine:m_2", hostKey: "journal:b" });
+    await reload();
+    await waitFor(() => tab("a.ts")?.loading === false);
+    expect(tab("a.ts")?.content).toBe("one\n");
+    expect(rows()).toHaveLength(1);
+  });
+
+  it("forgets them at sign-out, and writes none of them back", async () => {
+    workspace.computer = "machine:m_1";
+    noteLiveIdentity({ target: "machine:m_1", hostKey: "journal:a" });
+    await edit("a.ts", "one\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    expect(rows()).toHaveLength(1);
+    await act(async () => forgetSavedThreads());
+    await flush();
+    expect(rows()).toEqual([]);
+    window.dispatchEvent(new Event("pagehide"));
+    expect(rows()).toEqual([]);
+    expect(tab("a.ts")).toBeUndefined();
+  });
+
+  it("asks before the page is left only when an edit cannot be kept", async () => {
+    await edit("a.ts", "one\n", "one\n");
+    expect(asks()).toBe(false);
+    await act(async () => latest?.setTabContent("a.ts", "mine\n"));
+    // Not written yet: leaving writes it.
+    expect(asks()).toBe(false);
+
+    const refuse = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    await act(async () => latest?.setTabContent("a.ts", "mine, longer\n"));
+    expect(asks()).toBe(true);
+    refuse.mockRestore();
+    expect(asks()).toBe(false);
+
+    await act(async () => latest?.confirmClose("a.ts"));
+    // A file for secrets is never put in web storage.
+    await edit(".env", "KEY=a\n", "KEY=b\n");
+    expect(asks()).toBe(true);
+    expect(rows()).toEqual([]);
+    await act(async () => expect(await latest?.saveTab(".env")).toBe(true));
+    expect(asks()).toBe(false);
   });
 });

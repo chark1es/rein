@@ -1,0 +1,145 @@
+import {
+  createKeptWork,
+  type KeptEntry,
+  onWorkForgotten,
+  type WorkOwner,
+} from "@/lib/store/cache/keptWork";
+import type { LineEnding } from "./lineEndings";
+import { createTab, type IdeTab, isDirty, nextDiskRevision } from "./tabs";
+
+/**
+ * Unsaved file edits, kept on this device until they are saved or given up
+ * (ADR-309), so a reload or a restart brings them back.
+ *
+ * An edit is kept with the text and the etag it is based on. It comes back as
+ * an unsaved tab whose file is then read, like any other tab's: a file that is
+ * as it was goes on being edited, and one that changed says so. Its save names
+ * the old etag, so the daemon refuses it over a changed file and the person is
+ * asked. Bringing an edit back never writes anything.
+ */
+type KeptEdit = Pick<IdeTab, "content" | "savedContent" | "etag" | "encoding" | "lineEnding">;
+
+/**
+ * Characters of kept edits, over all computers. A browser gives the page about
+ * 2.5 to 5 million, which drafts and settings need too.
+ */
+export const MAX_KEPT_EDIT_CHARS = 1_000_000;
+
+const LINE_ENDINGS: readonly LineEnding[] = ["\n", "\r\n", "\r"];
+
+const edits = createKeptWork<KeptEdit>("ide-edit", {
+  maxChars: MAX_KEPT_EDIT_CHARS,
+  parse(value) {
+    const edit = value as Partial<KeptEdit> | null;
+    return typeof edit?.content === "string" &&
+      typeof edit.savedContent === "string" &&
+      (edit.etag === null || typeof edit.etag === "string") &&
+      typeof edit.encoding === "string" &&
+      LINE_ENDINGS.includes(edit.lineEnding as LineEnding)
+      ? (edit as KeptEdit)
+      : null;
+  },
+});
+
+/**
+ * Files that exist to hold a secret: `.env`, private keys, credential files.
+ * No secret is written to web storage (ADR-038), so an edit to one stays in
+ * the page, which asks before it is closed.
+ */
+const SECRET_FILE =
+  /(^|\/)(\.env(\.[^/]*)?|[^/]*\.(env|pem|key|p12|pfx|jks|keystore)|id_(rsa|dsa|ecdsa|ed25519)|\.netrc|\.npmrc|\.pypirc|credentials(\.json)?)$/i;
+
+/** A workspace as its edits are stored: its host on the computer, and its path. */
+type Place = { host: string; path: string };
+
+/** Whose the edits of each workspace on screen or remembered are. */
+const bound = new Map<string, { owner: WorkOwner; place: Place }>();
+
+const partsOf = ({ host, path }: Place, file: string) => [host, path, file];
+
+/**
+ * Keeps the edits of the workspace `key` for `owner` from now on, and returns
+ * the ones kept before. A workspace already bound to another daemon stays that
+ * one's: its text is not this computer's.
+ */
+export function bindEdits(key: string, owner: WorkOwner, place: Place): KeptEntry<KeptEdit>[] {
+  const before = bound.get(key);
+  if (before && before.owner.hostKey !== owner.hostKey) return [];
+  bound.set(key, { owner, place });
+  return edits.list(owner, [place.host, place.path]);
+}
+
+/** The tab a kept edit comes back as. What its file holds now is not known yet. */
+export function tabFromKept(path: string, edit: KeptEdit): IdeTab {
+  return {
+    ...createTab(path),
+    ...edit,
+    unsettled: true,
+    loading: false,
+    diskRevision: nextDiskRevision(),
+  };
+}
+
+function isSameEdit(a: IdeTab, b: IdeTab): boolean {
+  return (
+    isDirty(a) &&
+    a.content === b.content &&
+    a.savedContent === b.savedContent &&
+    a.etag === b.etag &&
+    a.lineEnding === b.lineEnding
+  );
+}
+
+function keepEdit(owner: WorkOwner, place: Place, tab: IdeTab): void {
+  if (SECRET_FILE.test(tab.path)) return;
+  const { content, savedContent, etag, encoding, lineEnding } = tab;
+  const edit = { content, savedContent, etag, encoding, lineEnding };
+  edits.write(owner, partsOf(place, tab.path), edit);
+}
+
+/**
+ * Follows a change of a workspace's open tabs: an unsaved one is kept, and one
+ * that was saved, reverted or closed is not kept any more.
+ */
+export function keepEdits(key: string, before: readonly IdeTab[], now: readonly IdeTab[]): void {
+  const binding = bound.get(key);
+  if (!binding || before === now) return;
+  const { owner, place } = binding;
+  const left = new Map(before.map((tab) => [tab.path, tab]));
+  for (const tab of now) {
+    const was = left.get(tab.path);
+    left.delete(tab.path);
+    if (was === tab) continue;
+    if (!isDirty(tab)) {
+      if (was && isDirty(was)) edits.remove(owner, partsOf(place, tab.path));
+      continue;
+    }
+    if (!was || !isSameEdit(was, tab)) keepEdit(owner, place, tab);
+  }
+  for (const [path, tab] of left) {
+    if (isDirty(tab)) edits.remove(owner, partsOf(place, path));
+  }
+}
+
+/** Whether a reload now would find every one of these unsaved tabs again. */
+export function editsAreKept(key: string, tabs: readonly IdeTab[]): boolean {
+  const binding = bound.get(key);
+  if (!binding) return false;
+  const { owner, place } = binding;
+  const isKept = (tab: IdeTab) => edits.holds(owner, partsOf(place, tab.path));
+  // Another window may have removed one it saved or closed.
+  for (const tab of tabs) if (!isKept(tab)) keepEdit(owner, place, tab);
+  edits.flush();
+  return tabs.every(isKept);
+}
+
+/** Tells `drop` the workspaces of computers this device left. */
+export function onEditsLeft(drop: (key: string) => void): void {
+  onWorkForgotten((gone, left) => {
+    for (const [key, { owner }] of [...bound]) {
+      if (!gone(owner)) continue;
+      bound.delete(key);
+      if (left(owner)) drop(key);
+    }
+  });
+}
