@@ -4425,6 +4425,10 @@ impl crate::threads::SettleHook for PrLinkService {
 /// settlement), and how its linked PRs ended (a merge or a close settles it).
 #[async_trait]
 impl crate::threads::LinkFactsSource for PrLinkService {
+    fn news_ready(&self) -> bool {
+        self.lock_watches().loaded
+    }
+
     fn current_news(&self, thread: &ThreadId, part: &PrNews) -> bool {
         if part.account_created.is_some()
             && part.account_created
@@ -8496,7 +8500,7 @@ pub(crate) mod tests {
                 thread_id: None,
                 parent_thread_id: None,
                 subagent_id: None,
-                host,
+                host: host.clone(),
                 harness: rein_protocol::HarnessKind::ClaudeCode,
                 agent_id: None,
                 workspace_path: dir.path().display().to_string(),
@@ -8515,7 +8519,7 @@ pub(crate) mod tests {
             .expect("create")
             .thread_id;
         let grants = Arc::new(OAuthStore::open(dir.path()).expect("grant store"));
-        let sink = Arc::new(ThreadWakeSink::new(Arc::clone(&manager), grants));
+        let sink = Arc::new(ThreadWakeSink::new(Arc::clone(&manager), grants.clone()));
         let source = MockSource::new();
         let service = PrLinkService::new(journal.clone(), source.clone(), sink.clone());
         manager.set_link_facts_source(service.clone());
@@ -8585,7 +8589,42 @@ pub(crate) mod tests {
         let page = manager.thread_queue(&thread_id, 0).await.unwrap();
         assert_eq!(page.queued.len(), 2);
         assert!(page.queued[1].text.contains("was merged"));
+        manager.shutdown().await;
+        let (harness, _restarted_gate) = FakeHarness::new().with_completion_gate();
+        let manager = Arc::new(
+            ThreadManager::open(
+                journal.clone(),
+                Arc::new(StaticHarnessCatalog::with(Arc::new(harness))),
+                host,
+                ThreadManagerOptions {
+                    tick_interval: Duration::from_secs(3600),
+                    ..ThreadManagerOptions::default()
+                },
+                None,
+            )
+            .await
+            .expect("restart manager"),
+        );
+        let sink = Arc::new(ThreadWakeSink::new(manager.clone(), grants));
         let restored = PrLinkService::new(journal, source.clone(), sink.clone());
+        manager.set_link_facts_source(restored.clone());
+        // A failed startup read leaves the registry unloaded. Keep the row
+        // without authorizing a send until the watch can be checked.
+        assert!(
+            manager
+                .queue_message(
+                    &thread_id,
+                    &page.queued[1].message_id,
+                    rein_protocol::QueueAction::SendNow { turn_id: None },
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager.thread_queue(&thread_id, 0).await.unwrap().queued,
+            page.queued
+        );
+        assert!(!sink.is_busy(&thread_id).await);
         restored.restore_watches().await;
         assert!(!restored.is_watched(&thread_id));
         assert_eq!(restored.lock_watches().finished.len(), 1);

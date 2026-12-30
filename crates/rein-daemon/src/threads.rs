@@ -340,6 +340,11 @@ pub(crate) trait ThreadTerminals: Send + Sync {
 /// What the auto-settle sweep needs to know about a thread's pull requests.
 #[async_trait::async_trait]
 pub trait LinkFactsSource: Send + Sync {
+    /// An unavailable watch registry can neither authorize nor retire queued news.
+    fn news_ready(&self) -> bool {
+        true
+    }
+
     /// Validate one automatic notification under the thread lock. No I/O.
     fn current_news(&self, _thread: &ThreadId, _part: &crate::pr_links::PrNews) -> bool {
         true
@@ -14648,13 +14653,14 @@ impl ThreadManager {
             let previous_queue = record.meta.queued.clone();
             let previous_state = record.state.clone();
             let previous_revision = record.queue_revision;
-            self.inner.prune_news(&mut record);
+            let news_ready = self.inner.prune_news(&mut record);
             let waiting = scheduled
                 .as_ref()
                 .and_then(|run| record.waiting_run(&run.task_id))
                 .or_else(|| {
                     record.meta.queued.iter().position(|row| {
                         row.automatic
+                            && (news_ready || row.pr_news.is_empty())
                             && !row.message.delivery_unknown
                             && row.message.text == text
                             && row.message.attachments == resolved_attachments
@@ -14735,16 +14741,14 @@ impl ThreadManager {
         // Pruning changes the same rows as promotion. Restore their text
         // and versions together if the accepting append fails.
         let snapshot = record.start_snapshot();
-        self.inner.prune_news(&mut record);
+        let news_ready = self.inner.prune_news(&mut record);
         if control_waits
             || (!record.meta.restart.queue_held
                 && continuation.is_none()
                 && goal.is_none()
-                && record
-                    .meta
-                    .queued
-                    .first()
-                    .is_some_and(|front| !front.message.delivery_unknown))
+                && record.meta.queued.first().is_some_and(|front| {
+                    !front.message.delivery_unknown && (news_ready || front.pr_news.is_empty())
+                }))
         {
             let mut queued = QueuedMessage {
                 client_message_id: queued_client_id.clone(),
@@ -23419,7 +23423,7 @@ impl Inner {
         if parts.is_empty() {
             return Ok(false);
         }
-        let Some(source) = self.link_facts.get() else {
+        let Some(source) = self.link_facts.get().filter(|s| s.news_ready()) else {
             return Err(ManagerError::Conflict(
                 "Pull request watches are still loading.".into(),
             ));
@@ -23515,7 +23519,11 @@ impl Inner {
         Ok(removed.then_some(seq))
     }
 
-    fn prune_news(&self, record: &mut ThreadRecord) {
+    /// Return whether guarded rows were checked and can be promoted.
+    fn prune_news(&self, record: &mut ThreadRecord) -> bool {
+        if !self.link_facts.get().is_some_and(|s| s.news_ready()) {
+            return false;
+        }
         let thread = &record.meta.thread_id;
         let mut changed = false;
         record.meta.queued.retain_mut(|row| {
@@ -23530,6 +23538,7 @@ impl Inner {
         if changed {
             record.note_queue_change();
         }
+        true
     }
 
     /// The window known for the model a scheduled run brings to the thread.
@@ -24412,7 +24421,7 @@ impl Inner {
             record.meta.restart.queue_held = true;
         }
         // A stale automatic row must not block the typed row behind it.
-        self.prune_news(record);
+        let news_ready = self.prune_news(record);
         // A restart-mode steer cut this turn short so its row runs next, even
         // while a Stop holds the rest of the queue (ADR-183).
         // Read, not taken: a failed attempt is retried from its snapshot. The
@@ -24423,6 +24432,7 @@ impl Inner {
                 entry.message.message_id == steer.message_id
                     && entry.message.revision == steer.revision
                     && !entry.message.delivery_unknown
+                    && (news_ready || entry.pr_news.is_empty())
             })
         });
         // An agent asked for that restart and the person's Stop landed since:
@@ -24441,6 +24451,7 @@ impl Inner {
                 restart_row.or_else(|| {
                     record.meta.queued.iter().position(|entry| {
                         !entry.message.delivery_unknown
+                            && (news_ready || entry.pr_news.is_empty())
                             && !record.held_promotions.contains(&entry.message.message_id)
                     })
                 })
