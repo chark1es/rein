@@ -22507,6 +22507,38 @@ them. Overload can return a retryable refusal. Workspace hints are best effort,
 so focus and manual refresh remain available. The daemon need not poll idle
 workspaces to keep this feature running.
 
+### The interface
+
+1. **A write goes out for what was on screen.** Every commit, push, pull, new
+   branch and pull request carries the branch, `head_commit` and remote of the
+   status the person decided from, "" for a branch without a commit. After a
+   commit the pin moves to the id the daemon returned, not to the status read
+   after it: a hook may have added a commit, and that one is then refused
+   instead of pushed. An id that could not be read matches nothing.
+2. **An open question never takes a newer status by itself.** The app compares
+   branch, commit and remote. If one differs, the buttons are off, the reason
+   stands in room kept for it, and **Look again** shows what is there now.
+   Changed files are no difference; holding on those too would stop every
+   commit beside a working agent. A refusal by the daemon ends in the same
+   look. It is never sent again by itself.
+3. **A push without a status after it is a push that worked.** The last known
+   changes stay and are marked. Nothing is offered from them, so the push is
+   not repeated. The status is asked for again after 2, 6 and 20 s, then only
+   when somebody looks.
+4. **Hints and badges are only taken while they are current.** A hint starts a
+   read at once and drops the one before it. Badges are matched by client,
+   workspace, folder and listing id, and wait for a listing they overtook. A
+   clean folder sends none. So a folder that is read again keeps its earlier
+   badges for at most 3 s.
+5. **Reviews that were not all read hold what merges, and nothing else.**
+   `mayAct` got two acts of its own for that, since closing or approving does
+   not rest on somebody else's approval.
+
+Rejected: taking a newer status into an open question and saying so
+afterwards, because a press can already be on its way; and holding every
+action on an incomplete review read, which would take away closing and
+reviewing for a verdict neither needs.
+
 ## ADR-304: The shells bound the wait for a usable first screen
 
 **Status** Accepted. Extends ADR-120, ADR-221 and ADR-261.
