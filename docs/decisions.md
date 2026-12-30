@@ -20831,8 +20831,8 @@ events close together the second was a skip, so the one that mattered could be t
    skipped, takes the waiting row's place and id, so an edited prompt is the one that runs. A row that may
    already have been delivered does not count, since it never starts by itself.
 3. **A held queue keeps ADR-251's rule**: the run joins it, a later one reuses its row, and nothing
-   starts. The match is by task first, so an edited prompt no longer adds a second row, and then by the
-   same text and files, as before.
+   starts. Match a scheduled run only by task id. Only automatic messages without a task can
+   share a row by matching text and files.
 4. **The run carries its model, effort and speed, and the thread takes them when its turn starts.** They
    used to be set just before the send. On a live session that acts on the turn it is running, so a
    waiting run would have moved the person's own turn, and the messages ahead of it, to the task's

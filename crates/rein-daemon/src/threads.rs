@@ -14750,8 +14750,14 @@ impl ThreadManager {
                 .as_ref()
                 .and_then(|run| record.waiting_run(&run.task_id))
                 .or_else(|| {
+                    // A task owns its row even when another task or
+                    // automatic send uses exactly the same prompt.
+                    if scheduled.is_some() {
+                        return None;
+                    }
                     record.meta.queued.iter().position(|row| {
                         row.automatic
+                            && row.scheduled.is_none()
                             && (news_ready || row.pr_news.is_empty())
                             && !row.message.delivery_unknown
                             && row.message.text == text
