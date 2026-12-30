@@ -19,9 +19,12 @@ const CLOSING_MS = 600;
 const person = { at: Number.NEGATIVE_INFINITY, pointer: false, focusedByPointer: false };
 
 if (typeof document !== "undefined") {
+  // What had the focus when the window lost it, until the person does something.
+  let left: Element | null = null;
   const note = (pointer: boolean) => () => {
     person.at = performance.now();
     person.pointer = pointer;
+    left = null;
   };
   const quiet = { capture: true, passive: true } as const;
   document.addEventListener("pointerdown", note(true), quiet);
@@ -41,7 +44,6 @@ if (typeof document !== "undefined") {
   document.addEventListener("keydown", note(false), quiet);
   // The window that comes back focuses the same element again. That is nobody's
   // doing, and the last key was the one that left (Alt+Tab).
-  let left: Element | null = null;
   window.addEventListener("blur", () => {
     left = document.activeElement;
   });
