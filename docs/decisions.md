@@ -23907,8 +23907,10 @@ and account, including the account creation time for final notices. Check
 passes against the head, base, checked commit and revision of the jobs
 that decide the result. If the newest pass is retired before delivery,
 the next fresh passing read owes a replacement. Match a failure to its
-attempt even after a base change and each approval
-to its run and environment. Progress elsewhere leaves them queued. A push
+attempt even after a base change and each approval to its run and
+environment. Progress elsewhere leaves them queued. Check conflicts and
+required rebases independently against the latest known condition and
+the target branch named in a rebase instruction. A push
 leaves remarks in the queue. If the registry could not load, preserve
 guarded rows until the daemon can validate them. A person's edit
 removes the automatic guards.

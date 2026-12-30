@@ -623,6 +623,60 @@ async fn a_conflict_hides_the_rebase_until_it_is_solved() {
     assert!(told[1].contains("behind “main”"));
 }
 
+#[tokio::test]
+async fn queued_merge_instructions_follow_the_latest_condition_on_the_same_head() {
+    use crate::threads::LinkFactsSource;
+    let (service, source, sink) =
+        watching(|s| s.signals.merge_queue = Some(MergeQueueHistory::default())).await;
+    let id = thread("th_signals");
+    source.set(|s| {
+        s.pr.mergeable = ForgeMergeable::Conflicting;
+        s.signals.merge_queue = Some(removal("e1", at(4), None));
+    });
+    service.poll_once().await;
+    let queued: Vec<PrNews> =
+        serde_json::from_slice(&serde_json::to_vec(&*sink.last_news.lock().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(queued.len(), 2);
+    let conflict = queued
+        .iter()
+        .find(|p| p.text.contains("conflicts"))
+        .unwrap();
+    let removal = queued.iter().find(|p| p.block.is_none()).unwrap();
+    source.set(|s| s.pr.mergeable = ForgeMergeable::Unknown);
+    service.poll_once().await;
+    assert!(service.current_news(&id, conflict));
+
+    source.set(|s| {
+        s.pr.mergeable = ForgeMergeable::Mergeable;
+        s.signals.rebase_required = Some(true);
+    });
+    service.poll_once().await;
+    assert!(!service.current_news(&id, conflict));
+    assert!(service.current_news(&id, removal));
+    let main = sink.last_news.lock().unwrap()[0].clone();
+    assert!(main.text.contains("behind “main”"));
+    source.set(|s| s.signals.rebase_required = None);
+    service.poll_once().await;
+    assert!(service.current_news(&id, &main));
+
+    source.set(|s| {
+        s.pr.summary.base_branch = "release".into();
+        s.signals.rebase_required = Some(true);
+    });
+    service.poll_once().await;
+    assert!(!service.current_news(&id, &main));
+    let release = sink.last_news.lock().unwrap()[0].clone();
+    assert!(release.text.contains("behind “release”"));
+    source.set(|s| s.signals.rebase_required = Some(false));
+    service.poll_once().await;
+    let (restored, _, sink) = service_with_journal(service.journal.clone());
+    sink.add(&id);
+    restored.restore_watches().await;
+    assert!(!restored.current_news(&id, &release));
+    assert!(restored.current_news(&id, removal));
+}
+
 // R015: removal from the merge queue.
 
 #[tokio::test]

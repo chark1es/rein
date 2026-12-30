@@ -1572,8 +1572,9 @@ update, including any private remarks. A push retires old CI results.
 A change to the tested merge keeps a failure the forge still reports for
 the same attempt. If the queue drops an outdated pass before delivery,
 the next read that confirms a pass reports it again. Progress in another
-job leaves pending approvals, failures and required-check results in the queue. Reviews and
-comments in that message can still reach the agent after a push.
+job leaves pending approvals, failures and required-check results in the
+queue. A resolved conflict or a rebase no longer required drops out of the
+message. Reviews and comments can still reach the agent after a push.
 
 Accepting the message and recording what the watch reported happen together.
 A queued merge or close survives a restart even though its watch has ended.

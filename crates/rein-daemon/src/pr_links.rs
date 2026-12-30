@@ -2764,6 +2764,10 @@ impl PrLinkService {
                             }
                             _ => None,
                         },
+                        block: match kind {
+                            NewsKind::Blocked(block) => Some(block.clone()),
+                            _ => None,
+                        },
                         remark: *kind == NewsKind::Remark,
                         text: text.clone(),
                     });
@@ -3140,6 +3144,13 @@ enum CiFact {
     NoChecks,
 }
 
+/// A required update names the target branch in the instruction itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum MergeBlock {
+    Conflict,
+    Rebase(String),
+}
+
 /// Stable across polls that differ only in retrieval time or result ordering.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CiRevision {
@@ -3150,6 +3161,8 @@ struct CiRevision {
     // Older rows have only a revision covering the entire read.
     #[serde(default)]
     facts: BTreeSet<CiFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block: Option<MergeBlock>,
 }
 
 impl CiRevision {
@@ -3187,6 +3200,13 @@ impl CiRevision {
             base,
             revision: blake3::hash(&bytes).to_hex().to_string(),
             facts,
+            block: if snapshot.mergeable == ForgeMergeable::Conflicting {
+                Some(MergeBlock::Conflict)
+            } else if signals.rebase_required == Some(true) {
+                Some(MergeBlock::Rebase(snapshot.summary.base_branch.clone()))
+            } else {
+                None
+            },
         }
     }
 
@@ -3196,6 +3216,7 @@ impl CiRevision {
             base: self.base.clone(),
             revision: self.revision.clone(),
             facts: BTreeSet::from([fact.clone()]),
+            block: None,
         }
     }
 
@@ -3257,6 +3278,8 @@ pub struct PrNews {
     head: Option<String>,
     #[serde(default)]
     ci: Option<CiRevision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block: Option<MergeBlock>,
     #[serde(default)]
     remark: bool,
     terminal: bool,
@@ -3388,6 +3411,20 @@ impl ThreadWatch {
         if self.latest_head == snapshot.summary.head_sha
             && let (Some(previous), Some(current)) = (&self.latest_ci, &mut latest)
         {
+            // A forge recalculating mergeability has not cleared a block.
+            match &previous.block {
+                Some(MergeBlock::Conflict) if snapshot.mergeable == ForgeMergeable::Unknown => {
+                    current.block = Some(MergeBlock::Conflict);
+                }
+                Some(MergeBlock::Rebase(base))
+                    if current.block.is_none()
+                        && snapshot.signals.rebase_required.is_none()
+                        && base == &snapshot.summary.base_branch =>
+                {
+                    current.block.clone_from(&previous.block);
+                }
+                _ => {}
+            }
             // Missing run information cannot revoke a known approval. An
             // empty check page cannot retire an outstanding failure either.
             let unknown_holds = snapshot.summary.repo.forge == rein_protocol::ForgeKind::GitHub
@@ -3664,6 +3701,7 @@ impl Drop for ReadyWake<'_> {
 #[derive(Clone, PartialEq, Eq)]
 enum NewsKind {
     Ci(CiFact),
+    Blocked(MergeBlock),
     Remark,
     Pull,
 }
@@ -3825,8 +3863,11 @@ impl WatchedPr {
             // Every push to the base branch makes the forge work the merge
             // out again, and until then it cannot say. That takes back
             // nothing the watcher knows about this commit.
-            if !new_head && next.mergeable == ForgeMergeable::Unknown {
-                next.mergeable = baseline.mergeable;
+            if next.mergeable == ForgeMergeable::Unknown
+                && watch.latest_ci.as_ref().and_then(|ci| ci.block.as_ref())
+                    == Some(&MergeBlock::Conflict)
+            {
+                next.mergeable = ForgeMergeable::Conflicting;
             }
             // An empty page may borrow the previous jobs for comparison,
             // but only this read can redeem an undelivered pass.
@@ -3863,7 +3904,7 @@ impl WatchedPr {
                 match event.kind() {
                     NewsKind::Pull => pull.push(event),
                     NewsKind::Remark => remarks.push(event),
-                    kind @ NewsKind::Ci(_) => parts.push((kind, wake_message(&[event], &next))),
+                    kind => parts.push((kind, wake_message(&[event], &next))),
                 }
             }
             if !pull.is_empty() {
@@ -4042,6 +4083,8 @@ impl WatchEvent {
             }
             Self::AwaitingApproval { key, .. } => NewsKind::Ci(CiFact::Approval(key.clone())),
             Self::NoChecks { .. } => NewsKind::Ci(CiFact::NoChecks),
+            Self::Conflict { .. } => NewsKind::Blocked(MergeBlock::Conflict),
+            Self::NeedsRebase { base, .. } => NewsKind::Blocked(MergeBlock::Rebase(base.clone())),
             event if event.is_comment_only() => NewsKind::Remark,
             _ => NewsKind::Pull,
         }
@@ -4694,6 +4737,9 @@ impl crate::threads::LinkFactsSource for PrLinkService {
             }
             if watch.latest_head != part.head {
                 return false;
+            }
+            if let Some(block) = &part.block {
+                return watch.latest_ci.as_ref().and_then(|ci| ci.block.as_ref()) == Some(block);
             }
             let Some(ci) = &part.ci else {
                 return true;
@@ -9010,6 +9056,7 @@ pub(crate) mod tests {
                 head: watch.latest_head.clone(),
                 terminal: false,
                 ci: watch.latest_ci.clone(),
+                block: None,
                 remark: false,
                 text: "failed".into(),
             }
