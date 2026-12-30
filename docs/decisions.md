@@ -23956,6 +23956,8 @@ gives itself. That is made from the host's name. Two computers named alike had o
   checked a computer for an account. A sign-in that is on its way or failed is no evidence either. A thread of the saved
   list can open before the account is read. The session that is saved on this device says the day by then.
   rein-connect dates the arrival, and the words have this device's time, whose clock can be ahead: an hour is added.
+  A clock that was further ahead is noticed in two ways. A time that has not come yet counts as from before. And a
+  sign-out notes the newest time in what is there, all of which is from before it.
 - **Where a thread's words are is remembered with its computer**, not only with the way in, which another pairing takes
   over. A box that opened before its computer was known keeps its place. It is the first computer's that answers
   there, and no later one's.
@@ -23979,6 +23981,8 @@ it or takes it over like any other.
 - Old words from before a sign-out that are not offered stay unseen, also when the same person signs in again. Drafts
   with their files, answers and forms go after 30 days. Stashed prompts and chips have no such limit and stay stored.
   Chips alone do not say when they were written, and count as from before.
+- How far a clock was ahead while an older build ran is noted nowhere. If that build also made the sign-out, words
+  dated more than an hour too late count as from after it, once that time has come.
 - Only text can be offered. The files of an old draft stay with it until a box takes it over, or go when it is
   discarded.
 - **An earlier draft moved everything at once, in the background, into boxes that could be open.** That needed a journal
