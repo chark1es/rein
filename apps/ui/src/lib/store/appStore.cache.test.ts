@@ -432,6 +432,39 @@ describe("the first frame (ADR-297)", () => {
     expect(titles(app)).toEqual([]);
   });
 
+  it("shows none of a computer that refused another tab while they were read", async () => {
+    const cache = await savedCache();
+    const saved = await cache.loadTarget("machine:m_1", "machine:m_1");
+    let answer: (value: typeof saved) => void = () => undefined;
+    vi.spyOn(cache, "loadTarget").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const app = await import("./appStore");
+    const { noteRefusal } = await import("./refusals");
+    app.setThreadCacheForTests(cache);
+    const primed = app.primeSavedThreads();
+    noteRefusal("machine:m_1", { name: "atlas", host: null });
+    answer(saved);
+    await primed;
+    expect(titles(app)).toEqual([]);
+  });
+
+  it("takes them off again where another tab was refused before the app connects", async () => {
+    const app = await import("./appStore");
+    const { noteRefusal } = await import("./refusals");
+    app.setThreadCacheForTests(await savedCache());
+    await app.primeSavedThreads();
+    expect(titles(app)).toEqual(["Saved one", "Saved two"]);
+    noteRefusal("machine:m_1", { name: "atlas", host: null });
+    app.startConnection();
+    await flush();
+    expect(titles(app)).toEqual([]);
+    expect(app.getState().savedData).toBeNull();
+  });
+
   it("takes them off again where the app then connects to another computer", async () => {
     const app = await import("./appStore");
     app.setThreadCacheForTests(await savedCache());

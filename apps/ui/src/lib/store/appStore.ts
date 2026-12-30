@@ -2804,8 +2804,10 @@ export function startConnection(): void {
   const app = getClient();
   const focus = needsComputer(readBootConfig()) ? null : (clientKeys.get(app) ?? LOCAL_MACHINE);
   // It dials the computer that is selected now, which may not be the one the first
-  // render was made of.
-  const isOther = primedView !== null && primedView !== (focus && cacheTargetFor(focus));
+  // render was made of, or which may have refused another tab since.
+  const isOther =
+    primedView !== null &&
+    (focus === null || primedView !== cacheTargetFor(focus) || keptDataAccess(focus) !== "use");
   primedView = null;
   if (isOther) {
     dropShownView();
@@ -5166,8 +5168,8 @@ export async function primeSavedThreads(): Promise<void> {
   });
   const saved = await Promise.race([read, late]);
   clearTimeout(timer);
-  // Another tab may have picked another computer while it was read.
-  if (!saved || started || cacheTarget() !== target) return;
+  // Another tab may have picked another computer while it was read, or was refused by it.
+  if (!saved || started || cacheTarget() !== target || keptDataAccess(key) !== "use") return;
   putSavedInFront(saved);
   primedView = target;
 }
