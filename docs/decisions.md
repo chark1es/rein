@@ -9154,7 +9154,10 @@ was already connected. The `~` home folder was read once and kept across compute
   `host:port` when the URL names a port other than its scheme's usual one (two servers on one
   name are two forges). The host is always lower case; the path is lower-cased only on the
   hosted forges known to ignore its case (github.com, gitlab.com, bitbucket.org, codeberg.org),
-  since a self-hosted server may serve `Team/API` and `team/api` as two repositories. No
+  since a self-hosted server may serve `Team/API` and `team/api` as two repositories.
+  For a home-relative SSH path on other hosts, grouping and clone reuse prefix the key
+  with a digest of the explicit login. The conventional `git` login keeps the HTTPS key.
+  Memory keeps its existing host/path spelling so saved fork splits still apply. No
   `git` process runs; an older daemon sends none. Every project the daemon returns carries it (an
   add, a rename, a finished clone and a clone that reopened a folder), so a new checkout joins its
   group without a list. The sidebar groups folders by `repo:<repo>`, and
