@@ -1220,6 +1220,15 @@ impl DeviceRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Keeps the owner stable through a peer retry, including while signed out.
+    pub(crate) fn with_connect_owner<R>(
+        &self,
+        apply: impl FnOnce(Option<&super::SessionIdentity>) -> R,
+    ) -> R {
+        let current = self.owner();
+        apply(current.as_ref())
+    }
+
     /// Records the session the daemon starts with as the owner of the
     /// connect grants, without touching them: they load unverified, and only
     /// that session's first snapshot admits them.
@@ -1907,6 +1916,28 @@ mod tests {
         .expect("retry before the second tick");
         assert!(!open_registry(&path).is_admitted(&key));
         task.abort();
+    }
+
+    #[test]
+    fn replacing_connect_peers_holds_the_owner_through_publication() {
+        let devices = DeviceRegistry::in_memory();
+        let owner = super::super::SessionIdentity {
+            connect_url: "https://c.example".into(),
+            user_id: "account".into(),
+            device_id: "device".into(),
+            machine_id: "computer".into(),
+            sign_in_id: "session".into(),
+        };
+        devices.init_connect_owner(Some(owner.clone()));
+        let directory = crate::mcp_peers::PeerDirectory::new();
+        assert!(directory.replace_connect(&devices, &owner, || {
+            assert!(matches!(
+                devices.owner.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            Vec::new()
+        }));
+        assert!(devices.owner.try_lock().is_ok());
     }
 
     #[test]

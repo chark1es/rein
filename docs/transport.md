@@ -891,7 +891,9 @@ For shared MCP tools, a signed-in, approved daemon asks for
 `GET /v1/machines?peers=true`. The answer pairs the account's eligible machines,
 host switches and addresses with their daemon keys in one read. An older relay
 returns its usual machine list, so the daemon also asks `/v1/me` for the keys.
-Older daemons can still make both requests as before. A peer handshake has one
+Older daemons can still make both requests as before. A discovery response
+and any retries to save its peer keys belong to the sign-in that requested
+them. Changing accounts invalidates both. A peer handshake has one
 deadline, 10 s for direct paths or 20 s when the relay is a candidate. After a
 valid grants snapshot, even an empty one, the next reconnect waits 250–500 ms.
 Repeated failures double that range up to 15–30 s.

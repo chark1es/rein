@@ -22,9 +22,6 @@ use crate::computer_name::ComputerNames;
 use crate::hosts::{HostInventory, host_id_for};
 use crate::mcp_peers::{Peer, PeerDirectory};
 
-/// Source name under which connect reports peers.
-const SOURCE: &str = "connect";
-
 /// How long a failed read waits before the first retry, and at most.
 const RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(5);
 const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(300);
@@ -45,7 +42,6 @@ pub async fn run_peer_sync(
 ) {
     // `notify_one` stores a permit, so the first pass runs immediately.
     devices.topology().notify_one();
-    let mut listed_for = devices.connect_owner();
     let mut retry: Option<std::time::Duration> = None;
     loop {
         match retry {
@@ -54,51 +50,57 @@ pub async fn run_peer_sync(
             }
             None => devices.topology().notified().await,
         }
-        let owner = devices.connect_owner();
-        let read = refresh(&client, &hosts, &names).await;
-        if devices.connect_owner() != owner {
-            // The session changed under the read: it says nothing about the
-            // new one, whose change left a wake-up of its own.
-            retry = Some(RETRY_FIRST);
+        let owner = devices.with_connect_owner(|current| {
+            peers.discard_stale_connect(current);
+            current.cloned()
+        });
+        let Some(owner) = owner else {
+            retry = None;
             continue;
-        }
-        match read {
-            Ok(found) if owner.is_some() => {
-                peers.replace_source(SOURCE, found);
-                listed_for = owner;
-                retry = None;
+        };
+        // Taken before asking, so a read cannot undo a later rename (ADR-141).
+        let names_at = names.generation();
+        match client.peer_machines().await {
+            Ok(listing) => {
+                let applied = peers.replace_connect(&devices, &owner, || {
+                    apply_listing(listing, Some(&owner.machine_id), &hosts, &names, names_at)
+                });
+                retry = (!applied).then_some(RETRY_FIRST);
             }
-            Ok(_) | Err(_) if owner != listed_for => {
-                peers.replace_source(SOURCE, Vec::new());
-                retry = owner.is_some().then_some(RETRY_FIRST);
-                listed_for = owner;
-            }
-            Ok(_) => retry = None,
             Err(error) => {
                 tracing::debug!(%error, "could not refresh peer daemons from connect");
-                retry = owner.is_some().then(|| {
-                    retry.map_or(RETRY_FIRST, |last| last.saturating_mul(2).min(RETRY_MAX))
-                });
+                retry =
+                    Some(retry.map_or(RETRY_FIRST, |last| last.saturating_mul(2).min(RETRY_MAX)));
             }
         }
     }
 }
 
-/// One peer read: the account's machines, this one's switches and name.
+#[cfg(test)]
 pub(crate) async fn refresh(
     client: &ConnectClient,
     hosts: &HostInventory,
     names: &ComputerNames,
 ) -> anyhow::Result<Vec<Peer>> {
-    // Taken before asking, so an answer that began before the name last
-    // changed here is not taken as a rename (ADR-141).
     let names_at = names.generation();
-    let (machines, keys) = client.peer_machines().await?;
-    let own = client.machine_id();
-    if let Some(mine) = own
-        .as_deref()
-        .and_then(|own| machines.iter().find(|machine| machine.id == own))
-    {
+    let listing = client.peer_machines().await?;
+    Ok(apply_listing(
+        listing,
+        client.machine_id().as_deref(),
+        hosts,
+        names,
+        names_at,
+    ))
+}
+
+fn apply_listing(
+    (machines, keys): (Vec<MachineSummary>, PeerKeys),
+    own: Option<&str>,
+    hosts: &HostInventory,
+    names: &ComputerNames,
+    names_at: u64,
+) -> Vec<Peer> {
+    if let Some(mine) = own.and_then(|own| machines.iter().find(|machine| machine.id == own)) {
         if hosts.apply_switches(&mine.hosts) {
             tracing::info!("host switches changed in connect");
         }
@@ -107,7 +109,7 @@ pub(crate) async fn refresh(
         // now, and one made here is pushed (ADR-141).
         names.relay_name_read(&mine.name, names_at);
     }
-    Ok(peers_with_keys(&keys, &machines, own.as_deref()))
+    peers_with_keys(&keys, &machines, own)
 }
 
 /// Machine id to approved daemon device id and pinned public key.

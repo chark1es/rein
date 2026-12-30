@@ -45,7 +45,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::mcp::{TransportMcpTunnel, TunnelConnection};
-use crate::remote::{DeviceRegistry, PeerRelayConnector, RelayDialer, Role};
+use crate::remote::{DeviceRegistry, PeerRelayConnector, RelayDialer, Role, SessionIdentity};
 
 /// Marker for the grant-discovery handshake on `/secure-mcp`.
 pub(crate) const GRANTS_HANDSHAKE: &str = rein_protocol::legacy::LEGACY_MCP_GRANTS_HANDSHAKE;
@@ -99,9 +99,9 @@ pub struct PeerDirectory {
     /// Consecutive registry-write failures per peer key, and when the next
     /// attempt may retry. A failed admission is never permanent for the run.
     retries: std::sync::Mutex<HashMap<[u8; KEY_LEN], RetryState>>,
-    /// The last merged set a source reported. The retry driver re-applies it
-    /// without waiting for another report.
-    last: RwLock<Vec<Peer>>,
+    /// The session that supplied the connect source. Updated under the
+    /// registry owner lock, which also covers the admission retry driver.
+    connect_owner: std::sync::Mutex<Option<SessionIdentity>>,
     /// Wakes the retry driver when a source reports (or devices attach) so it
     /// can recompute its earliest deadline or re-run `apply`.
     retry_notify: tokio::sync::Notify,
@@ -144,7 +144,7 @@ impl PeerDirectory {
             devices: RwLock::new(None),
             version: watch::channel(0).0,
             retries: std::sync::Mutex::new(HashMap::new()),
-            last: RwLock::new(Vec::new()),
+            connect_owner: std::sync::Mutex::new(None),
             retry_notify: tokio::sync::Notify::new(),
             reconciled: AtomicBool::new(false),
         }
@@ -185,10 +185,6 @@ impl PeerDirectory {
             }
         }
         let after = self.peers();
-        *self
-            .last
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = after.clone();
         // A source has now reported: its union is authoritative even when
         // empty, so persisted hosts absent from it are revoked on this pass.
         self.reconciled.store(true, Ordering::SeqCst);
@@ -200,15 +196,48 @@ impl PeerDirectory {
         self.version.send_modify(|version| *version += 1);
     }
 
-    /// Re-applies the last merged set so a pending admission can retry without
-    /// waiting for another source report.
+    /// Commit the entire report under the same lock as sign-out. The read
+    /// itself can take seconds and always happens before taking this lock.
+    pub(crate) fn replace_connect(
+        &self,
+        devices: &DeviceRegistry,
+        owner: &SessionIdentity,
+        report: impl FnOnce() -> Vec<Peer>,
+    ) -> bool {
+        devices
+            .as_owner(owner, || {
+                *self.connect_owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(owner.clone());
+                self.replace_source("connect", report());
+            })
+            .is_some()
+    }
+
+    /// Called with the registry owner locked. Clear a former account before
+    /// another discovery read or retry, even if the new account is offline.
+    pub(crate) fn discard_stale_connect(&self, current: Option<&SessionIdentity>) {
+        let mut listed = self.connect_owner.lock().unwrap_or_else(|p| p.into_inner());
+        if listed.is_some() && listed.as_ref() != current {
+            *listed = None;
+            drop(listed);
+            self.replace_source("connect", Vec::new());
+        }
+    }
+
+    /// Retry the current set. A cached copy from before a sign-out or a
+    /// replacement could otherwise put a revoked host back on the allowlist.
     pub fn retry_pending(&self) {
-        let last = self
-            .last
+        let devices = self
+            .devices
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|p| p.into_inner())
             .clone();
-        self.apply(&last, &last);
+        if let Some(devices) = devices {
+            devices.with_connect_owner(|current| {
+                self.discard_stale_connect(current);
+                let peers = self.peers();
+                self.apply(&peers, &peers);
+            });
+        }
     }
 
     /// The earliest backoff deadline among pending admissions, if any.
@@ -1127,6 +1156,39 @@ mod tests {
             device_id: None,
             online: true,
         }
+    }
+
+    #[test]
+    fn a_discovery_result_and_its_retry_cannot_cross_an_account_change() {
+        let directory = PeerDirectory::new();
+        let devices = Arc::new(DeviceRegistry::in_memory());
+        directory.attach_devices(devices.clone());
+        let first = SessionIdentity {
+            connect_url: "https://c.example".into(),
+            user_id: "one".into(),
+            device_id: "d".into(),
+            machine_id: "m".into(),
+            sign_in_id: "first".into(),
+        };
+        let second = SessionIdentity {
+            user_id: "two".into(),
+            sign_in_id: "second".into(),
+            ..first.clone()
+        };
+        devices.init_connect_owner(Some(first.clone()));
+        let old = || vec![peer("old", 1)];
+        assert!(directory.replace_connect(&devices, &first, old));
+        assert!(devices.is_admitted(&[1; KEY_LEN]));
+        devices.set_connect_owner(Some(second.clone()));
+        directory.retry_pending();
+        assert!(!devices.is_admitted(&[1; KEY_LEN]));
+        assert!(directory.peers().is_empty());
+
+        assert!(directory.replace_connect(&devices, &second, || vec![peer("new", 2)]));
+        assert!(!directory.replace_connect(&devices, &first, old));
+        assert_eq!(directory.peers(), vec![peer("new", 2)]);
+        assert!(devices.is_admitted(&[2; KEY_LEN]));
+        assert!(!devices.is_admitted(&[1; KEY_LEN]));
     }
 
     #[test]
