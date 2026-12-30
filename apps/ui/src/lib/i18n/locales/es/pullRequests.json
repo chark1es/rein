@@ -676,6 +676,8 @@
     "later": "Su archivo no está cargado.",
     "open": "Abrir el archivo",
     "discard": "Descartar",
-    "unread": "No se pudo leer aquello para lo que se escribió."
+    "unread": "No se pudo leer aquello para lo que se escribió.",
+    "unclaimed": "En este dispositivo se empezó aquí una revisión antes de que rein guardara qué cuenta la escribió.",
+    "claim": "Es de esta cuenta"
   }
 }

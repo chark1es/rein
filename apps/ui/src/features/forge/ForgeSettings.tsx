@@ -14,7 +14,7 @@ import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
-import { type ForgeAccounts, ForgeApi, forgeLabel } from "@/features/forge/store";
+import { baseUrlsMatch, type ForgeAccounts, ForgeApi, forgeLabel } from "@/features/forge/store";
 import { forgetIssueEdits } from "@/features/issues/issueEdits";
 import { EachComputer } from "@/features/settingsScope/ScopedPage";
 import { SectionOnline } from "@/features/settingsScope/sectionLink";
@@ -29,7 +29,7 @@ import type {
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { formatList, formatRelativeTime, i18n } from "@/lib/i18n";
-import { getClient, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
+import { getClient, getState, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
 
 const NO_THREADS: Record<string, ThreadSummary> = {};
 
@@ -775,7 +775,17 @@ function ComputerForges({ computer }: { computer: string }) {
   const remove = async (account: ForgeAccount) => {
     try {
       await api(forgeClient).removeAccount(account.account_id);
-      forgetAccountDrafts(account.account_id);
+      // Drafts from before they were kept by account are this one's where no
+      // other account could have written them.
+      const alone =
+        Object.keys(getState().machines).length <= 1 &&
+        !data?.accounts.some(
+          (other) =>
+            other.account_id !== account.account_id &&
+            other.forge === account.forge &&
+            baseUrlsMatch(account.forge, other.base_url, account.base_url),
+        );
+      forgetAccountDrafts(account.account_id, alone ? account : null);
       forgetIssueEdits(account.account_id);
       pushToast({
         title: t("forges.toast.removed", {

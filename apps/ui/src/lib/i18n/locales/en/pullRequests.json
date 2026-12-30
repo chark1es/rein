@@ -656,6 +656,8 @@
     "later": "Its file is not loaded.",
     "open": "Open the file",
     "discard": "Discard",
-    "unread": "What it was written for could not be read."
+    "unread": "What it was written for could not be read.",
+    "unclaimed": "A review was started here on this device, before rein kept which account wrote it.",
+    "claim": "It is from this account"
   }
 }
