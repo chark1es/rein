@@ -648,7 +648,8 @@ describe("the new-device card's room", () => {
     await mount();
     const root = document.documentElement;
     expect(root.hasAttribute("data-ide-bar")).toBe(true);
-    expect(root.hasAttribute("data-ide-tabs")).toBe(true);
+    // The tabs come with the first file, which opens once it was read.
+    await waitFor(() => expect(root.hasAttribute("data-ide-tabs")).toBe(true));
     cleanup();
     expect(root.hasAttribute("data-ide-bar")).toBe(false);
     expect(root.hasAttribute("data-ide-tabs")).toBe(false);

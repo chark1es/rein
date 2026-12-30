@@ -22291,7 +22291,11 @@ the loaded pages and the scroll position. Turning a phone started the page again
   account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a
   row, has no stamp. `mayAct` has a rule per action that names the parts it needs, and compares their stamps with the
   page's and with the header's. An action that decides over a commit also needs its parts to be from the same round, and
-  no part, and nothing the forge's list or an event has said since, to name another head.
+  no part, and nothing the forge's list or an event has said since, to name a newer head.
+- **The header settles which commit is newer.** Two commit ids do not say which came first, so the header keeps the ones
+  that were named when it was asked for. A commit it did not know is news: it holds the actions, and the header is read
+  once for it. A part that names one the header outlived is late: it is read once more, and holds only what needs it. So
+  each commit costs a bounded number of reads, and every hold ends (`docs/forges.md` lists them).
 - **What was captured at the press is what is sent.** A button asks the rule when it is drawn, and `press` asks it again
   when it is sent. `press` is the only way to a write: it hands out an API that holds on to one client, with the stamp of
   that moment, and the answer counts only where that stamp still does. The Issues page has the same

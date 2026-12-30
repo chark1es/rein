@@ -34,6 +34,8 @@ export type PrDiscussion = {
    * of a text somebody else changed, {@link EditedMeanwhile} with that text.
    */
   write: (write: ForgePrWrite) => Promise<ForgePrWritten>;
+  /** The tools are on their way (again). */
+  reading: boolean;
   /** Whether such a change may be sent now, for drawing its control. */
   can: (write: WriteKind) => boolean;
 };
@@ -151,10 +153,11 @@ export function usePrDiscussion({
   const page = useLatest({ stamp, press });
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
+  const asked = JSON.stringify([signal, nonce]);
+  /** The question the last answer, or failure, was for. */
+  const [answered, setAnswered] = useState<string | null>(null);
 
   useEffect(() => {
-    void signal;
-    void nonce;
     if (accountId === null) {
       setTools(null);
       setError(null);
@@ -166,6 +169,7 @@ export function usePrDiscussion({
       .prReviewTools(repo, number, accountId)
       .then((next) => {
         if (cancelled) return;
+        setAnswered(asked);
         setTools(next);
         // They are about the commit they name, so a push takes the review back.
         setRead(from && { ...from, head: next.head_sha });
@@ -173,6 +177,7 @@ export function usePrDiscussion({
       })
       .catch((cause: unknown) => {
         if (cancelled) return;
+        setAnswered(asked);
         // Controls from an older read could change something that moved on.
         setTools(null);
         setError(hasNoActions(cause) ? null : errorText(cause));
@@ -180,7 +185,7 @@ export function usePrDiscussion({
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, signal, nonce]);
+  }, [api, repo, number, accountId, asked]);
 
   const subjects = useMemo(
     () => new Map(tools?.subjects.map((item) => [keyOf(item.subject), item] as const)),
@@ -218,6 +223,7 @@ export function usePrDiscussion({
     tools,
     read,
     error,
+    reading: accountId !== null && answered !== asked,
     reload,
     subject,
     write,
