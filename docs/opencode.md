@@ -41,14 +41,24 @@ a turn's end, a permission question or reply text. rein handles that like this:
 - **rein catches up each time the stream opens**, the first time too. It asks OpenCode which sessions are running
   (`/api/session/active`). If the thread's turn is no longer running, it reads the end from the
   session's history (`/api/session/{id}/message`) and finishes the turn the way the live event would
-  have: completed, failed with OpenCode's error, or stopped. If the stream carried no reply text for
-  that turn, the saved reply is shown. rein also lists each session's waiting permission requests
+  have: completed, failed with OpenCode's error, or stopped. rein restores tool results and appends
+  saved text only where the reply already shown matches the start of the saved blocks. If the
+  stream returns midway through a block, rein waits for its full text before showing the rest.
+  When no complete copy arrives, rein keeps the fragments it received. A tool
+  OpenCode explicitly aborted closes with the interruption reason in its output.
+  rein also lists each session's waiting permission requests
   (`/api/session/{id}/permission`) and questions (`/api/session/{id}/form`). It shows the ones it
   never saw and removes cards OpenCode has dropped. Subagent sessions are caught up the same way.
 - **An idle session with no end is caught up too.** If OpenCode reports the session idle after a
   turn started but the end never arrived, rein reads the end from history.
-- **rein never guesses.** A turn ends only on an end found in history that is newer than the turn.
-  Without one, the turn stays open, and Stop and force stop still work.
+- **Late events stay with their turn.** rein checks the session sequence and execution or
+  message IDs, so setting the clock back does not hide a reply. If an end is ambiguous, rein
+  checks whether OpenCode is still running the session and looks up the saved result. After
+  three failed status checks it reports the uncertainty instead of claiming success.
+  While rein retrieves a missing reply after the execution ends, it declines new steers.
+  A Stop that overtakes a steer is repeated when OpenCode answers the write.
+  Until OpenCode confirms cancellation, an unanswered steer stays marked **May have been
+  delivered**. Resuming the queue never sends it a second time.
 
 ## When a turn ends
 

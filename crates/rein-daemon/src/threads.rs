@@ -2242,7 +2242,7 @@ struct ThreadRecord {
     /// (ADR-183). Each one's `sending` claim stays until its
     /// [`HarnessEvent::SteerReceipt`]: accepted journals it into the running
     /// turn, declined puts it back at the queue front, and a turn that settles
-    /// first puts it back too. Kept in memory: after a daemon restart the
+    /// first puts it back as uncertain for OpenCode. After a daemon restart the
     /// `sending` claim is a **May have been delivered** row, as for any write
     /// whose outcome is unknown.
     awaiting_steers: Vec<QueuedMessageId>,
@@ -6175,10 +6175,15 @@ impl ThreadRecord {
     ///
     /// Returns whether it was still waiting for its receipt.
     fn requeue_unread_steer(&mut self, message_id: &QueuedMessageId) -> bool {
-        self.requeue_unread_steer_at(message_id, 0)
+        self.requeue_unread_steer_at(message_id, 0, false)
     }
 
-    fn requeue_unread_steer_at(&mut self, message_id: &QueuedMessageId, index: usize) -> bool {
+    fn requeue_unread_steer_at(
+        &mut self,
+        message_id: &QueuedMessageId,
+        index: usize,
+        uncertain: bool,
+    ) -> bool {
         let Some(at) = self.awaiting_steers.iter().position(|id| id == message_id) else {
             return false;
         };
@@ -6187,7 +6192,8 @@ impl ThreadRecord {
         let Some(position) = self.claim_position(message_id) else {
             return false;
         };
-        let claim = self.meta.claimed.remove(position);
+        let mut claim = self.meta.claimed.remove(position);
+        claim.message.message.delivery_unknown |= uncertain;
         self.drop_queued_row(message_id);
         restore_queue_item(self, index, claim.message);
         self.note_queue_change();
@@ -6195,9 +6201,9 @@ impl ThreadRecord {
     }
 
     /// Every steer still waiting for a receipt when its turn settles goes
-    /// back to the queue front, oldest first (ADR-183). Nothing can read it
-    /// into that turn any more. A write still in flight is left to the call
-    /// that is making it.
+    /// back to the queue front, oldest first (ADR-183). OpenCode's inbox
+    /// outlives the turn, so its rows require a decision. A write still in
+    /// flight is left to the call that is making it.
     fn requeue_unread_steers(&mut self, in_flight: &HashSet<QueuedMessageId>) -> bool {
         let waiting: Vec<_> = self
             .awaiting_steers
@@ -6207,7 +6213,10 @@ impl ThreadRecord {
             .collect();
         let mut front = 0;
         for id in waiting {
-            if self.requeue_unread_steer_at(&id, front) {
+            // OpenCode can accept a POST even after Stop. Only its explicit
+            // inbox cancellation (handled above) permits automatic resend.
+            let uncertain = self.meta.harness == HarnessKind::Opencode;
+            if self.requeue_unread_steer_at(&id, front, uncertain) {
                 front += 1;
             }
         }
@@ -13272,7 +13281,7 @@ impl ThreadManager {
                     // The claim is in flight from before its `sending` write
                     // until the adapter answers: a settlement or a rewind in
                     // that window must not surface it as an uncertain row.
-                    let _in_flight = InFlightClaim::new(&self.inner, &message_id);
+                    let in_flight = InFlightClaim::new(&self.inner, &message_id);
                     // The sender's grant and the thread's peer binding, both
                     // confirmed before the session lock, as a dispatch is.
                     let grants = SteerGrants::new(grant.clone(), bound);
@@ -13441,6 +13450,9 @@ impl ThreadManager {
                             // The provider answers later. Until then the claim
                             // is the steering row a client shows in the queue.
                             let mut record = handle.lock().await;
+                            // Transfer responsibility to settlement while the
+                            // record is locked, before it can skip this write.
+                            drop(in_flight);
                             self.inner
                                 .settle_unanswered_steer(&mut record, &steer_tag, &active_turn_id)
                                 .await?;
@@ -14704,7 +14716,7 @@ impl ThreadManager {
             // until the adapter answers, a settlement or a rewind in the window
             // between that write and the adapter call must see the claim as
             // still being written, never as an uncertain row to surface.
-            let _in_flight = InFlightClaim::new(&self.inner, message_id);
+            let in_flight = InFlightClaim::new(&self.inner, message_id);
             // Say durably that the adapter call is starting before it starts.
             // From here on delivery is unknown, so a restart must never put the
             // message back in the queue and send it a second time. If this
@@ -14830,6 +14842,7 @@ impl ThreadManager {
                     // The row stays in the queue page as the steering claim
                     // until the provider answers (ADR-183).
                     let mut record = handle.lock().await;
+                    drop(in_flight);
                     self.inner
                         .settle_unanswered_steer(&mut record, message_id, &active_turn_id)
                         .await?;
@@ -22804,7 +22817,7 @@ impl Inner {
         // inside this settlement's own append: waiting for a restart would hide
         // the row while the UI offers an edit the daemon refuses.
         record.settle_promoted_claim(turn_id);
-        // Steers the provider never answered did not reach this turn.
+        // An unanswered steer may still be in a persistent inbox.
         record.requeue_unread_steers(&self.in_flight_claim_ids());
 
         let now = self.now();
@@ -23397,13 +23410,12 @@ impl Inner {
         // The launch permit goes with the start: a start abandoned at the
         // deadline still launches, so an update waits for it (ADR-227).
         let mut task = tokio::spawn(async move {
-            let started = rein_harness::agent_process::in_family(
+            rein_harness::agent_process::in_launch(
                 family,
+                launch,
                 harness.start_session_with(spec, snapshot),
             )
-            .await;
-            drop(launch);
-            started
+            .await
         });
         match tokio::time::timeout_at(deadline, &mut task).await {
             Ok(Ok(Ok(session))) => Ok(session),
@@ -23585,6 +23597,20 @@ impl Inner {
         self.release_fork_copy(&thread_id, generation).await;
     }
 
+    /// Folder checks cannot start a process. A stalled mount must not
+    /// keep the CLI update permit after the person is told the start failed.
+    async fn check_launch_folder<T>(
+        launch: Option<crate::harness_versions::LaunchPermit>,
+        wait: Duration,
+        check: impl std::future::Future<Output = Option<Result<T, String>>>,
+    ) -> Result<Option<(Option<crate::harness_versions::LaunchPermit>, T)>, String> {
+        let held = tokio::time::timeout(wait, check).await.map_err(|_| {
+            "Checking the agent's working folder timed out. Check that the folder is connected."
+                .to_owned()
+        })?;
+        Ok(held.transpose()?.map(|held| (launch, held)))
+    }
+
     async fn start_session(self: &Arc<Self>, handle: ThreadHandle) {
         // A source whose session is being copied by a native fork holds its
         // next dispatch until the copy finishes, so the fork cannot read the
@@ -23677,7 +23703,7 @@ impl Inner {
             return;
         }
         let mut left_missing = false;
-        let (launch, held) = loop {
+        let checked = loop {
             // An update is replacing this harness's CLI: wait for it rather than
             // launch a missing or half-written binary (ADR-227). The permit is
             // held until the process has launched.
@@ -23687,24 +23713,32 @@ impl Inner {
             // That can take long as well, and nothing starts in what came in the
             // worktree's place since. Whose code is there is read once it is
             // there: a stranger's configures and runs nothing by itself (ADR-266).
-            if (left_missing || self.worktree_is_there(&handle).await)
-                && let Ok(held) = self.held_environment(&handle).await
-            {
-                break (launch, held);
+            let checked = Self::check_launch_folder(launch, Duration::from_secs(15), async {
+                if left_missing || self.worktree_is_there(&handle).await {
+                    self.held_environment(&handle).await.ok()
+                } else {
+                    None
+                }
+            })
+            .await;
+            match checked {
+                Ok(Some(ready)) => break Ok(ready),
+                Err(error) => break Err(error),
+                Ok(None) => {}
             }
-            // A setup or a checkout can take minutes, and an update of the
-            // harness would wait for the permit all that time.
-            drop(launch);
-            self.folder_is_free(&handle).await;
+            // The permit is already released before the bounded folder wait.
             if !self.worktree_ready(&handle, generation).await {
                 return;
             }
-            // For a turn that is over nothing is checked out: that is handled
-            // where the session is built, below.
-            left_missing = !self.worktree_is_there(&handle).await;
+            left_missing = match tokio::time::timeout(
+                Duration::from_secs(15), self.worktree_is_there(&handle),
+            ).await {
+                Ok(present) => !present,
+                Err(_) => break Err("Checking the agent's working folder timed out. Check that the folder is connected.".into()),
+            };
         };
-        let held = match held {
-            Ok(held) => held,
+        let (launch, held) = match checked {
+            Ok(ready) => ready,
             Err(error) => {
                 let turn = {
                     let mut record = handle.lock().await;
@@ -24083,15 +24117,13 @@ impl Inner {
                     fork_confirmed = Some(confirmed);
                 })
         } else {
-            let started = rein_harness::agent_process::in_family(
+            rein_harness::agent_process::in_launch(
                 family,
+                launch,
                 harness.start_session_with(spec, snapshot),
             )
             .await
-            .map_err(StartFailure::Failed);
-            // Launched, or failed to: an update may replace the CLI now.
-            drop(launch);
-            started
+            .map_err(StartFailure::Failed)
         };
         let channel_applied = started
             .as_ref()
@@ -27290,6 +27322,22 @@ impl Inner {
                 }
                 continue;
             }
+            // A session switch belongs to the live process even if a queued
+            // prompt's write later fails. Persist it before the hold below.
+            // Only the original SessionStarted spends a fork, import or rewind.
+            if let HarnessEvent::SessionChanged { session_id } = event {
+                if record.started_generation == Some(generation)
+                    && record.history_rejected != Some(generation)
+                    && record.handoff_satisfied_by != Some(generation)
+                    && record.meta.resume_id.as_ref() != Some(&session_id)
+                {
+                    record.meta.resume_id = Some(session_id);
+                    if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
+                        tracing::warn!(thread_id = %record.meta.thread_id, %error, "failed to save a changed session id");
+                    }
+                }
+                continue;
+            }
             // The harness's own goal changed (ADR-144): a thread fact, kept
             // on its row, not a turn event.
             if let HarnessEvent::Goal { report } = event {
@@ -27687,7 +27735,8 @@ impl Inner {
 
             match event {
                 // Taken out above, before any turn bookkeeping.
-                HarnessEvent::CommandsAdvertised { .. }
+                HarnessEvent::SessionChanged { .. }
+                | HarnessEvent::CommandsAdvertised { .. }
                 | HarnessEvent::SteerReceipt { .. }
                 | HarnessEvent::PromptSuggestion { .. }
                 | HarnessEvent::Goal { .. } => {}
@@ -32488,6 +32537,18 @@ mod tests {
     use crate::harnesses::StaticHarnessCatalog;
     use crate::journal::SqliteJournal;
     use crate::text_generation::{TextGeneration, TextGenerationError};
+
+    #[tokio::test]
+    async fn a_stalled_checkout_check_releases_the_update_permit() {
+        let gate = crate::harness_versions::UpdateGate::new();
+        let kind = HarnessKind::Codex;
+        let launch = gate.try_launch(kind);
+        assert!(gate.launching(kind));
+        let result =
+            Inner::check_launch_folder::<()>(launch, Duration::ZERO, std::future::pending()).await;
+        assert!(matches!(result, Err(message) if message.contains("working folder timed out")));
+        assert!(!gate.launching(kind));
+    }
 
     #[test]
     fn a_promoted_turn_gets_its_own_admission_deadline() {
@@ -41493,6 +41554,17 @@ mod tests {
             .handle(&created.thread_id)
             .await
             .expect("thread handle");
+        // Stop can also land just before a busy folder sends this
+        // startup back for another try. Do not enter the retry loop.
+        let generation = {
+            let mut record = handle.lock().await;
+            let generation = record.next_session_gen();
+            record.session = SessionSlot::Starting(generation);
+            generation
+        };
+        assert!(!manager.inner.worktree_ready(&handle, generation).await);
+        assert!(matches!(handle.lock().await.session, SessionSlot::None));
+
         // The state a Stop between spawn and capture leaves: no turn to carry
         // and no session. The startup that was spawned then must start nothing.
         manager.inner.spawn_session(handle.clone());
@@ -56003,16 +56075,29 @@ mod tests {
         rein_harness::EventInjector,
         tempfile::TempDir,
     ) {
+        pending_steer_for(HarnessKind::Codex).await
+    }
+
+    async fn pending_steer_for(
+        kind: HarnessKind,
+    ) -> (
+        ThreadManager,
+        broadcast::Receiver<WireEvent>,
+        CreatedThread,
+        rein_harness::SteerCount,
+        rein_harness::EventInjector,
+        tempfile::TempDir,
+    ) {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, steers) = FakeHarness::with_events(running_script())
-            .with_kind(HarnessKind::Codex)
+            .with_kind(kind)
             .with_steer_count();
         let (harness, injector) = harness.with_pending_steers().with_event_injector();
         let host = HostId::new("host_test");
         let manager = open_test_manager(harness, host.clone()).await;
         let mut events = manager.subscribe();
         let mut request = new_thread(host, workspace.path(), "first");
-        request.harness = HarnessKind::Codex;
+        request.harness = kind;
         let created = manager.create_thread(request).await.expect("create");
         wait_for_running_turn(&mut events).await;
         (manager, events, created, steers, injector, workspace)
@@ -56197,6 +56282,29 @@ mod tests {
         );
         let summary = manager.thread_summary(&created.thread_id).await.unwrap();
         assert_eq!(summary.active_turn_id, Some(created.turn_id.clone()));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stopping_opencode_does_not_make_an_unanswered_steer_sendable_again() {
+        let (manager, mut events, created, _steers, _injector, _workspace) =
+            pending_steer_for(HarnessKind::Opencode).await;
+        steer_now(&manager, &created, "go left").await;
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(queued_texts(&page), ["go left"]);
+        assert!(page.queued[0].delivery_unknown && !page.queued[0].steerable);
+
+        // A new message lifts the Stop hold. Only that message can run.
+        let next = manager
+            .send_message(&created.thread_id, "go right".into(), Vec::new())
+            .await
+            .unwrap();
+        assert!(next.queued_message_id.is_none());
+        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(queued_texts(&page), ["go left"]);
+        assert!(page.queued[0].delivery_unknown);
         manager.shutdown().await;
     }
 

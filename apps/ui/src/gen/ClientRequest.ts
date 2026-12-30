@@ -2848,6 +2848,14 @@ model: string,
  */
 generator_id: TextGeneratorId | null, } | { "type": "transcribe_audio", 
 /**
+ * Never forward this recording to a generator, even after a settings change.
+ */
+local_only?: boolean, 
+/**
+ * The host dictation choice when recording began.
+ */
+speech_epoch?: string, 
+/**
  * Content address of the uploaded recording.
  */
 blob: AttachmentId, 

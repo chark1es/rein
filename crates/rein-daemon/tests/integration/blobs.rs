@@ -669,6 +669,8 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
     // Off until a generator is picked: nothing is sent anywhere.
     let off = client
         .request(ClientRequest::TranscribeAudio {
+            speech_epoch: None,
+            local_only: false,
             blob: blob.id.clone(),
             path: None,
         })
@@ -717,7 +719,33 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
     };
     assert!(settings.enabled());
 
-    // The device sends the recording again.
+    // A recording begun under a local choice must not follow a later
+    // settings change. The provider expects only the ordinary request below.
+    let upload = client
+        .upload("dictation.webm", Some("audio/webm"), &audio)
+        .await;
+    let local = client.commit(&upload, &content_hash(&audio)).await.unwrap();
+    client
+        .request(ClientRequest::TranscribeAudio {
+            speech_epoch: None,
+            local_only: true,
+            blob: local.id,
+            path: None,
+        })
+        .await
+        .expect_err("no local model is ready");
+    assert!(provider.received_requests().await.unwrap().is_empty());
+
+    // The device starts a new recording with the current destination.
+    let ResponseBody::LocalSpeech { view } = client
+        .request(ClientRequest::LocalSpeech {
+            request: rein_protocol::local_speech::LocalSpeechRequest::Status,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected speech settings")
+    };
     let upload = client
         .upload("dictation.webm", Some("audio/webm"), &audio)
         .await;
@@ -728,6 +756,8 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
 
     let answer = client
         .request(ClientRequest::TranscribeAudio {
+            speech_epoch: view.speech_epoch,
+            local_only: false,
             blob: blob.id.clone(),
             path: None,
         })

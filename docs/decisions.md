@@ -7066,6 +7066,14 @@ audio blob at once: a recording discarded after its upload committed but before 
 went out would otherwise sit on the host until the sweep. It refuses anything that is not audio, so
 it is not a general delete.
 
+**Recording destination.** The app binds each recording and retry to the host’s speech choice,
+generator and endpoint. A host advertising `speech_destinations` checks that binding when the
+HTTP client takes the audio. On older hosts the app compares the visible settings before opening
+the microphone, before every upload and again before asking for transcription. An unreadable
+setting matches only one that was equally unreadable when recording began. The app cannot see
+changes hidden on both reads or a change between the last read and the old daemon’s own read.
+An older host that cannot enforce local transcription cannot take a local recording.
+
 **Shortcut.** `mod+alt+v` (V for voice), because rein binds `mod+shift+d` to the Changes panel and
 moving an existing chord would break muscle memory. It is free in every browser and OS rein runs
 on, rebindable, and shown in the shortcuts dialog.
@@ -14677,9 +14685,8 @@ idle while admitting a follow-up. ACP does not promise concurrent prompt handlin
     result's usage carries into the steer's own result, and only that result ends the turn.
     A steer Claude starts after the held result continues rein's turn.
   - **Declined.** Claude reports `cancelled`, `discarded` or `refused`, or OpenCode
-    reports `session.inbox.cancelled`. The turn can also end interrupted or failed with
-    the steer still unread, which includes a Stop. A Stop after the held result declines
-    the steer at once. In each case `SteerReceipt { accepted: false }` comes before the
+    reports `session.inbox.cancelled`. For Claude, interruption or failure also declines
+    an unread steer. A Stop after Claude's held result declines the steer at once. In each case `SteerReceipt { accepted: false }` comes before the
     end it releases. The daemon puts the message back at the queue front as an ordinary
     row, never as **May have been delivered**: the model never read it. Under a Stop's
     hold it waits there.
@@ -14693,10 +14700,11 @@ idle while admitting a follow-up. ACP does not promise concurrent prompt handlin
   - Until the receipt, the claim stays durably `sending` and is shown as the steering row
     in the queue. `MessageAccepted.steer_pending` marks it, so a client does not read it as
     a fallback.
-- **No receipt and no end.** If the provider process dies, the adapter declines every
-  unread steer when its stream closes. Whatever settles the turn also requeues any steer
-  still waiting, at the queue front. Neither provider persists an unread queued steer, so a
-  new session would not have it. Claude reports `started` before the model reads the
+- **No receipt and no end.** OpenCode can still take a POST after an interrupt, even
+  when rein already saw the execution end. An unanswered steer becomes **May have been
+  delivered** at settlement and never starts automatically. Claude's adapter declines
+  unread steers when its stream closes, and settlement returns any still waiting to the
+  queue front. Claude reports `started` before the model reads the
   message, so the only window where it could have been read is a crash between those two
   steps, which the next turn would show. A steer whose turn settled during its write, and
   which the transport then took, has no such answer: it becomes **May have been delivered** and
@@ -22587,6 +22595,38 @@ content, and a broken interface update may never draw at all.
 - iOS keyboard motion stays in debug builds until the device checks in [mobile.md](mobile.md) cover
   interactive dismissal and floating keyboards. The existing inset and viewport rules remain
   the fallback and own the settled layout.
+
+## ADR-305: A launch owns its permit while the system starts the process
+
+**Status:** accepted. Extends ADR-140 and ADR-227.
+
+### Context
+
+Checking a working directory and starting a child can wait on a disconnected
+mount. Cancelling the async task cannot interrupt a system call already in
+progress. Releasing its launch permit at that point would let a CLI update
+replace the executable during the launch.
+
+### Decision
+
+Run these operations on Tokio's blocking pool. Allow eight concurrent
+starts. A call still blocked after one second gives up its normal slot so
+a healthy folder can proceed. Cap all outstanding calls at sixteen, including
+stalled ones. Wait at most three seconds for a slot and fifteen seconds for
+each operation. Keep handshakes and retry waits outside these limits.
+
+Pass the thread family to the worker. A worker takes a reference to the
+update permit just before it can launch a child, including for native forks.
+A folder check has no way to launch a child and needs no such reference.
+
+### Consequences
+
+Sixteen stuck system calls still prevent new launches. The caller gets an
+error explaining the wait and can try again. Cancelling or timing out the
+caller closes the result channel. A late child loses its owner and is
+terminated under the usual process supervision. For ACP, a guard explicitly
+kills the client until a session takes over because the reader and supervisor
+also hold the transport.
 
 ## ADR-306: Rewritten files keep the lines that survived
 

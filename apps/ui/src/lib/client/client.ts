@@ -121,6 +121,21 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "list_project_action_runs",
 ]);
 
+function ignoresRecordingGuard(body: ClientRequest, localOnly: boolean, destination: boolean) {
+  return (
+    body.type === "transcribe_audio" &&
+    ((body.local_only && !localOnly) || (body.speech_epoch != null && !destination))
+  );
+}
+
+function removesSpeechModel(body: ClientRequest): boolean {
+  return body.type === "local_speech" && body.request.type === "remove";
+}
+
+function removesPartialDownload(body: ClientRequest): boolean {
+  return body.type === "local_speech" && body.request.type === "remove_partial";
+}
+
 /** The project's other folders, and a start that names some (`hello.project_folders`, ADR-278). */
 function needsProjectFolders(body: ClientRequest): boolean {
   return (
@@ -1507,6 +1522,24 @@ export class ReinClient {
   private homeWidgetsSupported = false;
   /** Whether the daemon runs speech models itself (`hello.local_speech`). */
   private localSpeechSupported = false;
+  private localSpeechPartials = false;
+  private localSpeechGuard = false;
+  private speechEpochs = false;
+
+  /** Older hosts may report a local choice without enforcing local_only. */
+  get hasSpeechStatus(): boolean {
+    return this.localSpeechSupported;
+  }
+
+  get honorsLocalOnly(): boolean {
+    return this.localSpeechGuard;
+  }
+
+  /** Check before uploading, and again at request time after a reconnect. */
+  get keepsSpeechLocal(): boolean {
+    return this.localSpeechGuard && this.speechEpochs;
+  }
+
   private readonly homeWidgetsListeners = new Set<(view: HomeWidgetsView) => void>();
   /** Whether the daemon lets its agents use this app's browser (`hello.browser_agent`, ADR-148). */
   private browserAgentSupported = false;
@@ -2311,8 +2344,17 @@ export class ReinClient {
     if (body.type === "app_appearance" && !this.appAppearanceSupported) {
       throw new ReinRequestError(clientProto("unsupported", "appAppearanceUnsupported"));
     }
-    if (body.type === "local_speech" && !this.localSpeechSupported) {
+    if (
+      (body.type === "local_speech" && !this.localSpeechSupported) ||
+      (removesPartialDownload(body) && !this.localSpeechPartials)
+    ) {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechUnsupported"));
+    }
+    if (
+      (removesSpeechModel(body) && !this.localSpeechGuard) ||
+      ignoresRecordingGuard(body, this.localSpeechGuard, this.keepsSpeechLocal)
+    ) {
+      throw new ReinRequestError(clientProto("unsupported", "localSpeechGuardUnsupported"));
     }
     if (body.type === "server_browser" && !this.serverBrowserSupported) {
       throw new ReinRequestError(clientProto("unsupported", "serverBrowserUnsupported"));
@@ -2826,6 +2868,9 @@ export class ReinClient {
       this.localServersSupported = hello.local_servers ?? false;
       this.homeWidgetsSupported = hello.home_widgets ?? false;
       this.localSpeechSupported = hello.local_speech ?? false;
+      this.localSpeechPartials = hello.local_speech_partials ?? false;
+      this.localSpeechGuard = hello.local_speech_guard ?? false;
+      this.speechEpochs = hello.speech_epochs === true && hello.speech_destinations === true;
       this.browserAgentSupported = hello.browser_agent ?? false;
       this.serverBrowserSupported = hello.server_browser ?? false;
       this.appAppearanceSupported = hello.app_appearance ?? false;
