@@ -168,6 +168,7 @@ import {
   type HeldStatus,
   heldReplyIdIn,
   heldReplyIsOver,
+  heldReplySent,
   readAllHeldReplies,
   removeHeldReply,
   saveHeldReply,
@@ -4882,7 +4883,7 @@ async function showSavedLog(threadId: ThreadId): Promise<void> {
   // A live load got there first; it is newer than anything saved.
   if (current?.loaded) return;
   const { truncated, ...transcript } = saved;
-  const painted: ThreadLog = {
+  let painted: ThreadLog = {
     ...createThreadLog(),
     ...transcript,
     loaded: true,
@@ -4891,6 +4892,9 @@ async function showSavedLog(threadId: ThreadId): Promise<void> {
     saved: true,
     ...(truncated ? { truncated: true } : {}),
   };
+  // Rows of replies that wait, or were not sent, are in no saved log.
+  const { pending = [] } = withHeldRows(state.focus, state.logs)[threadId] ?? {};
+  painted = withoutDeliveredPending({ ...painted, pending });
   setState({
     ...state,
     logs: {
@@ -8244,10 +8248,17 @@ type OutboxEntry = {
   leave?: "repeats" | "once" | undefined;
   /** Its stored copy was written or read here: where that is gone, another window settled it. */
   stored?: boolean;
+  /**
+   * A copy with this id was stored at some time, so another window can have it, now
+   * or later. One that never was is this window's alone.
+   */
+  known?: boolean;
   /** An earlier run of the app, or another window, had it. */
   restored?: boolean;
-  /** The person asked for it just now, in this very step: nothing else can have sent it. */
+  /** It got its id just now, in this very step: nothing else can have sent it. */
   pressed?: boolean;
+  /** The person sent it again under the id it had: another window may have it as well. */
+  byHand?: boolean;
   /**
    * The composer waiting on this send's first answer. A refusal it hears
    * leaves the draft in the composer; one heard later keeps the row instead.
@@ -8371,7 +8382,7 @@ function persistHeld(
     status,
     ...(entry.steer ? { steer: true, observedTurn: entry.observedTurn ?? null } : {}),
   });
-  if (stored) entry.stored = true;
+  if (stored) entry.stored = entry.known = true;
   if (stored || memoryOnlySaid) return stored;
   memoryOnlySaid = true;
   pushToast({
@@ -8784,12 +8795,26 @@ async function pumpOutbox(
         keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
         continue;
       }
+      // Another window sent it, and could not say so in the database.
+      const sent =
+        entry.held && !entry.maybeSent
+          ? heldReplySent(entry.host, threadId, entry.clientMessageId)
+          : null;
+      if (sent) {
+        entry.maybeSent = true;
+        entry.maybeSentUnkeyed ||= sent.maybeSentUnkeyed;
+        continue;
+      }
       // Every window that read the stored copy has the reply. One of them may have
       // discarded it, and a daemon without message ids takes a repeat as a second
-      // message: the database says whether it may go, for each attempt anew. What
-      // the person asks for now is this window's, once the copy says that it left.
+      // message: the database says whether it may go, for each attempt anew, also
+      // when the person asked for it. Only a reply no other window can know needs
+      // no such leave: one that got its id just now, once the copy says that it
+      // left, and one that no storage ever took.
       const mayGo =
-        leave === (deduplicates ? "repeats" : "once") || (deduplicates && !keepsReplyClaims());
+        leave === (deduplicates ? "repeats" : "once") ||
+        (deduplicates && !keepsReplyClaims()) ||
+        !entry.known;
       if (entry.held && !mayGo) {
         const isMarked = entry.pressed && persistHeld(entry, "waiting", { deduplicates });
         if (!isMarked) {
@@ -8797,11 +8822,14 @@ async function pumpOutbox(
           if (generation !== outboxGeneration) return;
           // Discarded meanwhile.
           if (!outbox.includes(entry)) continue;
-          if (answer === "mine") {
+          // No database to ask. The person did ask, and other windows look at the
+          // copy then, which says that it left right before it does (`heldReplySent`).
+          const isAsked = answer === "none" && entry.byHand === true;
+          if (answer === "mine" || (isAsked && persistHeld(entry, "waiting"))) {
             // The connection may be another one by now. Else it goes in this very
             // step, so nothing comes between the answer and the send.
             entry.leave = deduplicates ? "repeats" : "once";
-            if (!deduplicates) entry.claimed = true;
+            if (!deduplicates && answer === "mine") entry.claimed = true;
           } else if (answer === "over") dropSettled(entry);
           else keepUnsent(entry, answer === "none" ? "gaveUp" : "uncertain");
           continue;
@@ -8949,7 +8977,7 @@ function enqueueSend(entry: OutboxEntry): void {
   persistHeld(entry, "waiting");
   outbox.push(entry);
   // Only until the pump waits for anything: it runs on its own from then on.
-  entry.pressed = true;
+  entry.pressed = entry.byHand !== true;
   void pumpOutbox(entry.machine, entry.threadId, entry.steer);
   entry.pressed = false;
 }
@@ -9100,7 +9128,15 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
   // A new id is a new message: the old stored copy goes, the new one is held.
   if (fresh) release(entry);
   // Before anything the outbox asks about it: this press comes after a discard.
-  else void reviveReply(entry.clientMessageId);
+  else {
+    void reviveReply(entry.clientMessageId);
+    // Before this window writes its own copy over what another one noted there.
+    const sent = heldReplySent(entry.host, threadId, entry.clientMessageId);
+    if (sent) {
+      entry.maybeSent = true;
+      entry.maybeSentUnkeyed ||= sent.maybeSentUnkeyed;
+    }
+  }
   const clientMessageId = fresh ? newStartId() : entry.clientMessageId;
   const nextLocalId = fresh ? clientItemId(clientMessageId) : localId;
   patchPending(machine, threadId, localId, {
@@ -9121,6 +9157,8 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     claimed: fresh ? false : (entry.claimed ?? false),
     // It is this window's from here on, whatever became of the copy before.
     stored: false,
+    known: fresh ? false : (entry.known ?? false),
+    byHand: !fresh,
     restored: false,
     steer: false,
     observedTurn: undefined,
@@ -9313,6 +9351,7 @@ function takeBackHeld(tries: number): void {
         at: reply.at,
         held: true,
         stored: true,
+        known: true,
         restored: true,
       };
       machines.add(machine);

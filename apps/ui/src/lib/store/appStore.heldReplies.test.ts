@@ -330,6 +330,49 @@ describe("a daemon that takes a repeat as a second message", () => {
     expect(after.rows()).toMatchObject([{ unsent: true, uncertain: true }]);
   });
 
+  it("gets a reply once that one window sends again by hand while another still waits", async () => {
+    fake.daemon.answer = () => new Promise(() => undefined);
+    // The first window gave up on it; the second one brought it back to send it.
+    keep({ status: "gaveUp" });
+    const first = await openWindow();
+    keep();
+    const second = await openWindow();
+    first.connect("jrn_a");
+    first.app.retryUnsentMessage("t_1", first.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(first.sent()).toEqual(["still to send"]));
+    second.connect("jrn_a");
+    await settled();
+    expect(second.sent()).toEqual([]);
+    expect(second.rows()).toMatchObject([{ unsent: true, uncertain: true }]);
+  });
+
+  it("gets it once also where only the stored copy can say so", async () => {
+    vi.stubGlobal("indexedDB", undefined);
+    fake.daemon.answer = () => new Promise(() => undefined);
+    keep({ status: "gaveUp" });
+    const first = await openWindow();
+    const second = await openWindow();
+    for (const page of [first, second]) page.connect("jrn_a");
+    first.app.retryUnsentMessage("t_1", first.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(first.sent()).toHaveLength(1));
+    second.app.retryUnsentMessage("t_1", second.rows()[0]?.id ?? "");
+    await settled();
+    expect(second.sent()).toEqual([]);
+  });
+
+  it("gets a reply that only this window has, though no storage takes anything", async () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    const page = await openWindow();
+    // The database is there, and refuses as well.
+    await vi.waitFor(() => expect(idb.rows("rein-kept-work", "workIndex")).toBeDefined());
+    idb.failWrites("rein-kept-work", "workIndex");
+    expect(await page.app.sendMessage("t_1", "only here")).toBe("queued");
+    page.connect("jrn_a");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["only here"]));
+  });
+
   it("gets nothing by itself where no claim can be stored, and the person's Retry is sent", async () => {
     keep();
     vi.stubGlobal("indexedDB", undefined);
