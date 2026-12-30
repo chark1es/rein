@@ -118,10 +118,10 @@ is missing the rollout is imported on its own. Each predecessor must identify th
 expected session in its own header. A mismatch stops the import, even when the
 file name and byte offset look right. If the original working folder is gone,
 rein keeps the messages and warns when a later folder identifies the checkout.
-Offsets for compressed history
-count decoded bytes. A corrupt or truncated compressed stream, including a
-rewind base, stops that import before a thread is created. Both the decoded
-rollout and its inherited history count toward the project byte limit.
+Offsets for compressed history count decoded bytes. A corrupt or truncated
+compressed stream, including a rewind base, stops that import before a thread
+is created. Both the decoded rollout and its inherited history count toward
+the project byte limit.
 
 For Claude Code, rein recognises a harness element by its content block.
 A command or notification must be complete, so a prompt that
