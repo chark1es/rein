@@ -314,6 +314,32 @@ async fn overlapping_imports_of_one_conversation_make_one_thread() {
 }
 
 #[tokio::test]
+async fn a_refused_claim_leaves_the_project_unregistered() {
+    let fixture = Fixture::new().await;
+    fixture.claude("T", Some("T"), "Help", 10);
+    let found = fixture.find(Some("T")).await.unwrap();
+    let pause = fixture.manager.pause_next_import_commit();
+    let (result, ()) = tokio::join!(fixture.import.import_session(found), async {
+        tokio::time::timeout(Duration::from_secs(10), pause.arrived())
+            .await
+            .unwrap();
+        let mut owner = crate::journal::ThreadMeta::for_tests(
+            ThreadId::new("th_owner"),
+            HostId::new("host_import"),
+            HarnessKind::ClaudeCode,
+            Utc::now(),
+        );
+        owner.resume_id = Some("T".into());
+        fixture.journal.upsert_thread(&owner).await.unwrap();
+        pause.release();
+    });
+    assert_eq!(result.unwrap_err().code, ProtoErrorCode::Conflict);
+    assert!(fixture.projects.list().await.is_empty());
+    assert!(fixture.import.claims().await.unwrap().keys.is_empty());
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_claim_cannot_send_a_rewinds_prompt_to_a_different_project() {
     let fixture = Fixture::new().await;
     let original = fixture.codex(Some("T"), "Original", 200);
@@ -374,6 +400,7 @@ async fn a_batch_rejects_other_projects_even_in_the_middle_of_a_transcript() {
     assert_eq!(fixture.threads().await, 0);
     assert!(fixture.import.claims().await.unwrap().keys.is_empty());
     assert_eq!(fixture.import.status().await.unwrap().skipped, 3);
+    assert!(fixture.projects.list().await.is_empty());
     fixture.manager.shutdown().await;
 }
 

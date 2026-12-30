@@ -1005,7 +1005,7 @@ impl ImportRunner {
         let mut progress = progress;
         let mut retry_last = Arc::clone(&self.state.lock().await.retry_last);
         progress.warnings.extend(self.warnings.iter().cloned());
-        let registered = self
+        let mut registered = self
             .projects
             .list()
             .await
@@ -1015,16 +1015,6 @@ impl ImportRunner {
         for group in groups {
             progress.current_project = Some(group.name.clone());
             self.publish(&progress).await;
-            if !registered.contains(&group.path.display().to_string())
-                && let Some(warning) = add_project(
-                    &self.projects,
-                    group.path.display().to_string(),
-                    &group.name,
-                )
-                .await
-            {
-                progress.warnings.push(warning);
-            }
             let mut remaining = MAX_PROJECT_BYTES;
             for file in group.files {
                 if file.already_imported {
@@ -1049,7 +1039,16 @@ impl ImportRunner {
                 }
                 progress.conversations_done += 1;
                 match result {
-                    Ok(Imported::Created) => progress.imported += 1,
+                    Ok(Imported::Created) => {
+                        progress.imported += 1;
+                        let root = file.project.root.display().to_string();
+                        if registered.insert(root.clone())
+                            && let Some(warning) =
+                                add_project(&self.projects, root, &group.name).await
+                        {
+                            progress.warnings.push(warning);
+                        }
+                    }
                     Ok(Imported::AlreadyClaimed) => progress.skipped += 1,
                     Ok(Imported::Nothing) => progress.skipped += 1,
                     Err(ImportFailure::Skipped(reason)) => {

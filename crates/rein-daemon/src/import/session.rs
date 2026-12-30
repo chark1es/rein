@@ -474,17 +474,6 @@ impl ImportService {
         {
             return Err(runs_in_rein());
         }
-        let mut warnings = Vec::new();
-        let project = &found.project;
-        if !self
-            .projects
-            .list()
-            .await
-            .iter()
-            .any(|registered| registered.path == project.path)
-        {
-            warnings.extend(add_project(&self.projects, project.path.clone(), &project.name).await);
-        }
         let start_id = format!(
             "{AGENT_LAUNCH_PREFIX}import:{}",
             uuid::Uuid::now_v7().simple()
@@ -508,6 +497,17 @@ impl ImportService {
         })?;
         if !created {
             return self.reuse_import(thread_id, &found.file.project).await;
+        }
+        let mut warnings = Vec::new();
+        let project = &found.project;
+        if !self
+            .projects
+            .list()
+            .await
+            .iter()
+            .any(|registered| registered.path == project.path)
+        {
+            warnings.extend(add_project(&self.projects, project.path.clone(), &project.name).await);
         }
         Ok(ImportedSession {
             thread_id,
