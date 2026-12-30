@@ -269,6 +269,8 @@ struct Inner {
     persist_lock: Mutex<()>,
     events: broadcast::Sender<SubagentEvent>,
     watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
+    /// The cursor and receiver are captured under the same append hold.
+    feed: std::sync::Mutex<Option<(u64, broadcast::Receiver<Arc<WireEvent>>)>>,
     closed: AtomicBool,
     /// Registered projects, for picking a peer's child's folder (ADR-157).
     projects: std::sync::OnceLock<Arc<crate::projects::ProjectService>>,
@@ -474,7 +476,7 @@ impl SubagentManager {
             .map_err(|error| {
                 SubagentError::Internal(format!("could not open the subagent store: {error}"))
             })?;
-        let manager = Self::with_store(threads, catalog, data_dir, store, options);
+        let manager = Self::with_store(threads, catalog, data_dir, store, options).await?;
         manager.inner.restore().await;
         Ok(manager)
     }
@@ -489,16 +491,24 @@ impl SubagentManager {
         let store = SubagentStore::in_memory().await.map_err(|error| {
             SubagentError::Internal(format!("could not open the subagent store: {error}"))
         })?;
-        Ok(Self::with_store(threads, catalog, data_dir, store, options))
+        Self::with_store(threads, catalog, data_dir, store, options).await
     }
 
-    fn with_store(
+    async fn with_store(
         threads: Arc<ThreadManager>,
         catalog: Arc<dyn HarnessCatalog>,
         data_dir: PathBuf,
         store: SubagentStore,
         options: SubagentOptions,
-    ) -> Self {
+    ) -> Result<Self, SubagentError> {
+        let feed = {
+            let _hold = threads.lock_append().await;
+            let cursor = threads
+                .journal_head()
+                .await
+                .map_err(|e| SubagentError::Internal(e.to_string()))?;
+            (cursor, threads.subscribe_shared())
+        };
         let (events, _) = broadcast::channel(256);
         let (holders, holders_rx) = tokio::sync::mpsc::unbounded_channel();
         let manager = Self {
@@ -514,6 +524,7 @@ impl SubagentManager {
                 persist_lock: Mutex::new(()),
                 events,
                 watcher: std::sync::Mutex::new(None),
+                feed: std::sync::Mutex::new(Some(feed)),
                 closed: AtomicBool::new(false),
                 projects: std::sync::OnceLock::new(),
                 listing: std::sync::OnceLock::new(),
@@ -537,7 +548,7 @@ impl SubagentManager {
             .inner
             .threads
             .set_peer_confirmer(Arc::new(serve::GrantConfirm::new(&manager.inner)));
-        manager
+        Ok(manager)
     }
 
     /// Lets the supervisor read the harnesses' model lists: a spawn's model,
@@ -586,7 +597,12 @@ impl SubagentManager {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            let mut events = inner.threads.subscribe_shared();
+            let Some((mut cursor, mut events)) =
+                inner.feed.lock().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                return;
+            };
+            let mut lagged = false;
             let mut ticker = tokio::time::interval(tick_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
@@ -596,13 +612,21 @@ impl SubagentManager {
                 }
                 tokio::select! {
                     item = events.recv() => match item {
-                        Ok(event) => inner.handle_wire(&event).await,
+                        Ok(event) => {
+                            if lagged {
+                                inner.recover_gap(cursor, event.seq).await;
+                                lagged = false;
+                            }
+                            inner.handle_wire(&event).await;
+                            cursor = event.seq;
+                        }
                         Err(broadcast::error::RecvError::Lagged(missed)) => {
-                            tracing::debug!(missed, "subagent watcher skipped thread events");
+                            lagged = true;
+                            tracing::debug!(missed, "subagent watcher recovering skipped thread events");
                         }
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
-                    _ = ticker.tick() => inner.tick().await,
+                    _ = ticker.tick(), if !lagged => inner.tick().await,
                     Some(thread) = async {
                         match holders.as_mut() {
                             Some(holders) => holders.recv().await,
@@ -1792,6 +1816,69 @@ impl Inner {
         depth
     }
 
+    /// Only events strictly between the two received rows were lost.
+    /// Re-read those in order, bounded by each unfinished local run's
+    /// start. A later follow-up must never inherit its predecessor's end.
+    async fn recover_gap(&self, after: u64, before: u64) {
+        let runs: Vec<_> = self
+            .records
+            .lock()
+            .await
+            .pending()
+            .filter_map(|(id, record)| {
+                if record.view.is_terminal() || record.finalizing || record.view.remote.is_some() {
+                    return None;
+                }
+                Some((
+                    id.clone(),
+                    record.view.child_thread_id.clone()?,
+                    record.run_from,
+                ))
+            })
+            .collect();
+        for (id, child, run_from) in runs {
+            let Ok(journal) = self.threads.turn_journal(&child).await else {
+                continue;
+            };
+            let mut cursor = after.max(run_from.unwrap_or_default());
+            while cursor < before.saturating_sub(1) {
+                let page = match journal
+                    .read_wire_page(&child, cursor, 128, 1024 * 1024)
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(error) => {
+                        tracing::warn!(%child, %error, "could not recover skipped child events");
+                        break;
+                    }
+                };
+                if page.events.is_empty() {
+                    break;
+                }
+                for event in page.events {
+                    cursor = event.seq;
+                    if cursor >= before {
+                        break;
+                    }
+                    let current = self.records.lock().await.get(&id).is_some_and(|record| {
+                        !record.view.is_terminal()
+                            && !record.finalizing
+                            && record.run_from == run_from
+                            && record.view.child_thread_id.as_ref() == Some(&child)
+                    });
+                    if !current {
+                        cursor = before;
+                        break;
+                    }
+                    self.handle_wire(&event).await;
+                }
+                if !page.more {
+                    break;
+                }
+            }
+        }
+    }
+
     async fn handle_wire(&self, event: &WireEvent) {
         match &event.event {
             Event::NativeSubagentUpdated {
@@ -1831,7 +1918,9 @@ impl Inner {
                     let Some(record) = records.get_mut(&id) else {
                         return;
                     };
-                    if record.view.is_terminal() {
+                    if record.view.is_terminal()
+                        || record.run_from.is_some_and(|after| event.seq <= after)
+                    {
                         return;
                     }
                     // A restart's continuation is the cut-short turn going
@@ -1976,6 +2065,12 @@ impl Inner {
                 let vouched = {
                     let mut records = self.records.lock().await;
                     match records.get_mut(&id) {
+                        Some(record)
+                            if record.view.is_terminal()
+                                || record.run_from.is_some_and(|after| event.seq <= after) =>
+                        {
+                            return;
+                        }
                         Some(record) => {
                             record.turns_completed = record.turns_completed.saturating_add(1);
                             record.view.progress.turns_completed = record.turns_completed;
@@ -4161,6 +4256,45 @@ mod tests {
 
     /// t3code #34958/#36411: a child that ended its turn while its own
     /// subagent works is not finished; it is once nothing is owed any more.
+    #[tokio::test]
+    async fn a_dropped_child_completion_is_replayed_only_in_the_gap() {
+        let data = tempfile::tempdir().unwrap();
+        let (supervisor, child) = supervisor_with_parent(data.path(), data.path()).await;
+        let inner = &supervisor.inner;
+        let end = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = inner.threads.get_thread(&child, 0).await.unwrap();
+                if let Some(end) = snapshot
+                    .events
+                    .iter()
+                    .find(|row| matches!(row.event, Event::TurnCompleted { .. }))
+                {
+                    break end.seq;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut view = finished("sa_1", SubagentState::Running, "", None);
+        view.child_thread_id = Some(child);
+        view.result = None;
+        view.finished_at = None;
+        inner
+            .records
+            .lock()
+            .await
+            .insert("sa_1".into(), test_record(view));
+        inner.recover_gap(end - 1, end).await;
+        assert_eq!(state_of(&supervisor, "sa_1").await, SubagentState::Running);
+        inner.recover_gap(end - 1, end + 1).await;
+        assert_eq!(
+            state_of(&supervisor, "sa_1").await,
+            SubagentState::Completed
+        );
+        supervisor.shutdown().await;
+    }
+
     #[tokio::test]
     async fn a_waiting_run_ends_only_once_nothing_is_owed() {
         let data = tempfile::tempdir().expect("data");
