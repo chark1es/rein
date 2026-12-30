@@ -408,6 +408,35 @@ impl Revocations {
             .is_some_and(|(file, registry)| file < registry)
     }
 
+    /// Keep the acknowledgement across writes if cleanup fails. An older
+    /// daemon cannot interpret it, so retry cleanup before a downgrade.
+    fn clear_acknowledged(&mut self, registry: &Path) {
+        if self.revision.is_none() || !self.keys.is_empty() || self.unsaved {
+            return;
+        }
+        let path = registry.with_file_name("devices.revoked");
+        // A retry may be much later. Never clear a different file that
+        // appeared after the registry acknowledged our revision.
+        match Self::load(&path) {
+            Ok(current) if current.revision == self.revision => {}
+            Ok(_) if matches!(path.try_exists(), Ok(false)) => {
+                self.revision = None;
+                return;
+            }
+            _ => {
+                tracing::warn!(path = %path.display(), "could not verify the acknowledged revocation file");
+                return;
+            }
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => self.revision = None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.revision = None,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "could not clear the device revocation sidecar")
+            }
+        }
+    }
+
     fn save(&mut self, path: &Path) -> Result<(), PersistError> {
         // A new revision even for another removal of the very same key.
         // Legacy readers still see the individual hex lines.
@@ -631,7 +660,24 @@ impl DeviceRegistry {
         if origin.is_remote() {
             return None;
         }
-        self.revocation_error.as_ref().map(ToString::to_string)
+        if let Some(error) = &self.revocation_error {
+            return Some(error.to_string());
+        }
+        let path = self.path.as_ref()?.with_file_name("devices.revoked");
+        let notes = self.revocations.lock().unwrap_or_else(|p| p.into_inner());
+        let issue = if notes.unsaved {
+            "A device removal is only in memory. Do not restart or downgrade until it is saved."
+        } else if !notes.keys.is_empty() {
+            "A device removal is waiting to be saved in devices.json."
+        } else if notes.revision.is_some() {
+            "A device removal was saved but its recovery file could not be cleared."
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{issue} Check free space and permissions. Rein retries every minute. Only downgrade once {} is gone.",
+            path.display()
+        ))
     }
 
     fn persist(&self, entries: &HashMap<[u8; KEY_LEN], Entry>) -> Result<(), PersistError> {
@@ -699,17 +745,7 @@ impl DeviceRegistry {
         notes.removed_keys = removed_keys;
         notes.keys.clear();
         notes.unsaved = false;
-        // The replacement itself acknowledges the removals. If cleanup
-        // fails, retain that acknowledgement on subsequent writes too.
-        if notes.revision.is_some() {
-            match std::fs::remove_file(path.with_file_name("devices.revoked")) {
-                Ok(()) => notes.revision = None,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => notes.revision = None,
-                Err(error) => {
-                    tracing::warn!(%error, "could not clear the device revocation sidecar")
-                }
-            }
-        }
+        notes.clear_acknowledged(path);
         Ok(())
     }
 
@@ -791,6 +827,12 @@ impl DeviceRegistry {
     /// relay snapshot to retry the write. Save only the current grants.
     pub(super) fn retry_revocations(&self) {
         if !self.dirty.load(Ordering::Relaxed) {
+            if let Some(path) = &self.path {
+                self.revocations
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear_acknowledged(path);
+            }
             return;
         }
         let entries = self.read();
@@ -2094,6 +2136,48 @@ mod tests {
         assert!(registry.is_admitted(&key));
     }
 
+    #[test]
+    fn pending_removal_and_failed_cleanup_are_visible_locally_until_retried() {
+        use super::super::SessionOrigin;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let sidecar = path.with_file_name("devices.revoked");
+        let registry = open_registry(&path);
+        let key = [7; KEY_LEN];
+        registry.insert_direct(key, vec![PairScope::View]).unwrap();
+        registry.fail_persist_once();
+        registry.remove_direct(&key).1.unwrap_err();
+        let warning = || registry.pairing_warning(&SessionOrigin::local());
+        let pending = warning().unwrap();
+        assert!(pending.contains("waiting to be saved"));
+        assert!(pending.contains(sidecar.to_str().unwrap()));
+        assert!(
+            registry
+                .pairing_warning(&SessionOrigin::secure(key))
+                .is_none()
+        );
+
+        // The registry write succeeds but removing the sidecar fails.
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::create_dir(&sidecar).unwrap();
+        registry.retry_revocations();
+        assert!(warning().unwrap().contains("could not be cleared"));
+        std::fs::remove_dir(&sidecar).unwrap();
+        let writes = registry.writes.load(Ordering::Relaxed);
+        let replacement = format!("revision:{}\n{}", Uuid::now_v7(), hex::encode(key));
+        write_secret_file(&sidecar, replacement.as_bytes()).unwrap();
+        registry.retry_revocations();
+        assert!(
+            sidecar.exists(),
+            "a different revision must survive a retry"
+        );
+        std::fs::remove_file(&sidecar).unwrap();
+        registry.retry_revocations();
+        assert_eq!(registry.writes.load(Ordering::Relaxed), writes);
+        assert!(warning().is_none());
+        assert!(!open_registry(&path).is_admitted(&key));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_direct_removal_that_fails_both_writes_warns_and_retries_while_signed_out() {
         use std::sync::Arc;
@@ -2109,6 +2193,12 @@ mod tests {
         let message = error.unwrap_err().to_string();
         assert!(removed && !registry.is_admitted(&key));
         assert!(message.contains("only until rein restarts") && message.contains("retry"));
+        assert!(
+            registry
+                .pairing_warning(&super::super::SessionOrigin::local())
+                .unwrap()
+                .contains("only in memory")
+        );
         std::fs::remove_dir(&sidecar).unwrap();
         let options = rein_transport::server::SecureOptions::new(
             rein_transport::keys::DeviceIdentity::generate().unwrap(),

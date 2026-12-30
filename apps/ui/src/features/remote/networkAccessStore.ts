@@ -236,6 +236,7 @@ export async function revokeDirectDevice(key: string): Promise<boolean> {
     return true;
   } catch (error) {
     update({ revoking: null, devicesError: describe(error) });
+    void loadNetworkAccess(); // A pending removal also belongs in the computer's warning.
     return false;
   }
 }

@@ -133,5 +133,6 @@ describe("network access store", () => {
     expect(await revokeDirectDevice(phone.key)).toBe(false);
     expect(getNetworkAccessState().devices).toEqual([phone]);
     expect(getNetworkAccessState().devicesError).toContain("no device paired directly");
+    expect(request).toHaveBeenLastCalledWith({ type: "get_network_access" });
   });
 });
