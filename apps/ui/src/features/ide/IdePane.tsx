@@ -246,10 +246,12 @@ export function IdePane() {
     if (path) openForTyping(path, line);
   }, [pendingIdePath, pendingIdeLine, openForTyping, sessionReady]);
 
-  // The panel's tree highlights the file the editor is showing.
+  // The panel's tree highlights the file the editor is showing, and its question before a
+  // revert names the files that neither the editor nor the diff has shown.
+  const ideDiffPath = panel === "diff" ? (state.diff?.path ?? null) : null;
   useEffect(() => {
-    setIdeActivePath(ideActivePath);
-  }, [ideActivePath]);
+    setIdeActivePath(ideActivePath, ideDiffPath);
+  }, [ideActivePath, ideDiffPath]);
 
   useEffect(() => () => setIdeActivePath(null), []);
 

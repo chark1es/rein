@@ -752,6 +752,38 @@ describe("terminal controller query replies", () => {
     }
   });
 
+  it.each(["pointerdown", "contextmenu"])(
+    "gives a paste from a menu no Enter of a refused one (%s)",
+    async (gesture) => {
+      vi.useFakeTimers();
+      toasts.pushed.length = 0;
+      const readText = async () => Promise.reject(new Error("denied"));
+      vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText } });
+      try {
+        const sent: BinaryFrame[] = [];
+        const input = surface();
+        const { controller, term } = await startController(sent, 0, { view: { element: input } });
+        Object.assign(term, { textarea: input });
+        term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+        term.input("\r");
+        await vi.advanceTimersByTimeAsync(500);
+        window.dispatchEvent(new Event(gesture));
+        input.dispatchEvent(
+          Object.assign(new Event("paste", { cancelable: true }), {
+            clipboardData: { getData: () => "rm -r build" },
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(sent.map(payload)).toEqual(["rm -r build"]);
+        expect(toasts.pushed.map(({ title }) => title)).toEqual(["Paste cancelled"]);
+        controller.dispose();
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("offers a paste that came right after a cancelled one, and pastes it when asked", async () => {
     vi.useFakeTimers();
     toasts.pushed.length = 0;
@@ -777,14 +809,68 @@ describe("terminal controller query replies", () => {
       ]);
       toasts.pushed[1]?.action?.onClick();
       expect(sent.map(payload)).toEqual(["ls"]);
+      // Pressed twice it is one paste.
+      toasts.pushed[1]?.action?.onClick();
+      expect(sent).toHaveLength(1);
       controller.dispose();
-      // There is nothing left to paste into.
-      expect(toasts.dismissed).toEqual(["Nothing was pasted"]);
     } finally {
       vi.unstubAllGlobals();
       vi.useRealTimers();
     }
   });
+
+  it.each(["hidden", "reconnect", "typing", "paste", "closed"])(
+    "withdraws the offer of a paste on %s",
+    async (reason) => {
+      vi.useFakeTimers();
+      toasts.pushed.length = 0;
+      toasts.dismissed.length = 0;
+      vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText: async () => "" } });
+      try {
+        const sent: BinaryFrame[] = [];
+        const { client, link } = linkedClient(sent);
+        const input = surface();
+        const { controller, term } = await startController(sent, 0, {
+          client,
+          view: { element: input },
+        });
+        Object.assign(term, { textarea: input });
+        const native = (text: string) =>
+          input.dispatchEvent(
+            Object.assign(new Event("paste", { cancelable: true }), {
+              clipboardData: { getData: () => text },
+            }),
+          );
+        term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+        window.dispatchEvent(new Event("blur"));
+        native("rm -r build");
+        const offer = toasts.pushed.at(-1);
+        expect(offer?.title).toBe("Nothing was pasted");
+        // What a program hears of the pointer and the focus is not typing.
+        term.input("\x1b[O");
+        expect(toasts.dismissed).toEqual([]);
+        sent.length = 0;
+        // What its view does as it is hidden or shows another terminal.
+        if (reason === "hidden") controller.clipboard.cancel();
+        if (reason === "reconnect") {
+          link.drop();
+          link.hello();
+          await flush();
+        }
+        if (reason === "typing") input.dispatchEvent(new Event("keydown"));
+        if (reason === "paste") native("ls");
+        if (reason === "closed") controller.dispose();
+        expect(toasts.dismissed).toHaveLength(1);
+        offer?.action?.onClick();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(sent.map(payload)).toEqual(reason === "paste" ? ["ls"] : []);
+        controller.dispose();
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each(["cancelled", "pasted"])(
     "ignores the browser's late event of a paste that was %s, whatever is typed before it",
@@ -2428,27 +2514,36 @@ describe("terminal controller query replies", () => {
       },
     );
 
-    it("keeps what waits when the last paste is long written", async () => {
-      vi.useFakeTimers();
-      toasts.pushed.length = 0;
-      const sent: BinaryFrame[] = [];
-      const { client, link } = linkedClient(sent);
-      client.terminalPaste = false;
-      client.terminalPasteAck = false;
-      const { controller, term } = await startController(sent, 0, { client });
-      controller.paste("echo done");
-      await vi.advanceTimersByTimeAsync(31_000);
-      link.refuse = () => new Error("window is full");
-      term.input("k");
-      link.drop();
-      link.refuse = null;
-      link.hello();
-      await flush();
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(sent.map(payload)).toEqual(["echo done", "k"]);
-      expect(toasts.pushed).toEqual([]);
-      controller.dispose();
-    });
+    it.each([true, false])(
+      "holds an old paste for written only once typing got out behind it (%s)",
+      async (isTypedBehind) => {
+        vi.useFakeTimers();
+        toasts.pushed.length = 0;
+        const sent: BinaryFrame[] = [];
+        const { client, link } = linkedClient(sent);
+        client.terminalPaste = false;
+        client.terminalPasteAck = false;
+        const { controller, term } = await startController(sent, 0, { client });
+        controller.paste("echo done");
+        await vi.advanceTimersByTimeAsync(31_000);
+        const before = isTypedBehind ? ["echo done", "j"] : ["echo done"];
+        if (isTypedBehind) term.input("j");
+        // An answer of xterm's own says nothing about the paste.
+        controller.send("reply", { position: 1, ordinal: 0 });
+        link.refuse = () => new Error("window is full");
+        term.input("\r");
+        link.drop();
+        link.refuse = null;
+        link.hello();
+        await flush();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(sent.map(payload)).toEqual([...before, "reply", ...(isTypedBehind ? ["\r"] : [])]);
+        expect(toasts.pushed.map((toast) => toast.title)).toEqual(
+          isTypedBehind ? [] : [i18n.t("thread:terminal.inputNotSent")],
+        );
+        controller.dispose();
+      },
+    );
 
     it("drops the tail and Enter when a fresh attach replaces the viewer in place", async () => {
       const { controller, term, link, sent } = await startBlockedPaste();

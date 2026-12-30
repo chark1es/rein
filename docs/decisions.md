@@ -22112,7 +22112,8 @@ That accident was also the only thing that kept the tab current.
    that names none is shown and not reverted by. With an older daemon the version it was asked for stands in, for a
    diff that was read here and not for one kept from before. While they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
    and "Revert all" leaves it out and counts it. A file whose changes were not near the view yet is in it, and the
-   question before a revert says how many of those there are. A file over the read limit is never shown: its one readable
+   question before a revert says how many of those there are. Beside the IDE, a file counts as shown once it was
+   opened there in the editor or the diff. A file over the read limit is never shown: its one readable
    side would look like the whole change. The panel says so and draws no line, and Revert leaves the file as it
    is, from the IDE as well and also one the turn created. It is asked for once more with the next list, as it can
    have grown only for a moment. A first load, or a reload after a revert, still switches Revert off until it lands.
@@ -23070,14 +23071,18 @@ cannot show a completed question the program is still waiting on.
   returns `PtyPasteResult` (kind 12) on that stream and sequence, with one byte, 1 for accepted
   into the queue or 0 for refused. Only this viewer's following typing waits, from the gesture
   through the clipboard read and confirmation. An empty clipboard releases it. Where the browser refuses
-  the read, wait 1.5 seconds more for its own paste event, which some webviews deliver late. Drop the typing on
+  the read, wait 1.5 seconds more for its own paste event, which some webviews deliver late. A pointer or menu
+  gesture ends that wait, as what is pasted then is another paste. Drop the typing on
   cancellation, ten seconds without a clipboard result, refusal, loss of the viewer or 20 seconds
   without confirmation. A paste event within 1.5 seconds of a cancelled paste does not say whether it is that
-  one or a new one from a menu: offer it in a notice and paste nothing unasked. Ctrl+C discards held typing and interrupts without waiting for either
+  one or a new one from a menu: offer it in a notice and paste nothing unasked. The offer
+  ends when its terminal is hidden or cut off, and with the next key or paste there. Ctrl+C discards held typing and interrupts without waiting for either
   result. If the send window is full, remove the queued paste and its following keys and abort
   any unfinished reservation before sending the interrupt. A complete paste cannot be retracted.
   Accepted into the queue is not written: with the viewer, the daemon drops what still waits there. So when a
-  viewer is lost, the app also drops the typing that has not gone out yet behind a paste of the last 30 seconds, and says so.
+  viewer is lost, the app also drops the typing that has not gone out yet behind a paste, and says so. A paste counts
+  however old it is while no typing got out behind it, as it waits for as long as the program reads nothing, and
+  else for 30 seconds.
   Older daemons receive the previous format, at most one unmarked frame if they cannot assemble parts.
 - Remove control characters except tabs and line breaks before xterm adds brackets. Repeat the
   check on the assembled bytes in the daemon, keeping only an outer bracket pair. Older apps

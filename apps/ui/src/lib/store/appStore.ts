@@ -344,6 +344,8 @@ export type UiState = {
   pendingIdeLine: number | null;
   /** The file the IDE editor currently shows, for the panel tree's selection. */
   ideActivePath: string | null;
+  /** The file whose diff the IDE shows, which needs no tab of its own. */
+  ideDiffPath?: string | null;
   /** The HTML file the Preview tab shows, scoped to its thread. */
   /**
    * The open preview: a workspace file, or a dev server's page when `server`
@@ -2206,10 +2208,10 @@ export function openInIde(path: string, line: number | null = null): void {
   });
 }
 
-export function setIdeActivePath(path: string | null): void {
+export function setIdeActivePath(path: string | null, diffPath: string | null = null): void {
   const state = getState();
-  if (state.ui.ideActivePath === path) return;
-  setState({ ...state, ui: { ...state.ui, ideActivePath: path } });
+  if (state.ui.ideActivePath === path && (state.ui.ideDiffPath ?? null) === diffPath) return;
+  setState({ ...state, ui: { ...state.ui, ideActivePath: path, ideDiffPath: diffPath } });
 }
 
 export function takePendingIdePath(): string | null {

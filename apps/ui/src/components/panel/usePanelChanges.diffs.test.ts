@@ -554,6 +554,17 @@ it("counts the files of a revert whose changes were not shown yet", async () => 
   expect(result.current.planRevert("b.ts")?.unseen).toBe(1);
 });
 
+it("counts beside the IDE the files that were not opened there", async () => {
+  const { result } = await shown({ wanted: "none" });
+  expect(result.current.planRevert()?.unseen).toBe(3);
+  act(() => result.current.showNear(["b.ts"]));
+  expect(result.current.planRevert()?.unseen).toBe(2);
+  expect(result.current.planRevert("b.ts")?.unseen).toBe(0);
+  // Its own editor reads the file: no diff is asked for here.
+  await settle();
+  expect(diffRequests()).toEqual([]);
+});
+
 describe("a file that is too large to show", () => {
   it.each([true, false])("is never reverted from here (versions named: %s)", async (named) => {
     mock.named = named;

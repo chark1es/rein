@@ -14,7 +14,7 @@ import {
   SmartphoneIcon,
   XIcon,
 } from "lucide-react";
-import { lazy, type ReactNode, Suspense, useRef } from "react";
+import { lazy, type ReactNode, Suspense, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { BrowserPane, DevicePanel } from "@/components/shell/lazyPanes";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -125,6 +125,7 @@ export function RightPanel({
   const panel = useRef<HTMLElement>(null);
   usePanelFocusReturn(panel);
   const ideActivePath = useApp((state) => state.ui.ideActivePath);
+  const ideDiffPath = useApp((state) => state.ui.ideDiffPath ?? null);
   // Diffs only for the Changes tab's own diff stream; the IDE reads files itself.
   // The Files tab names the turn's files and lines, so it keeps the list fresh too.
   const changes = usePanelChanges(
@@ -132,6 +133,12 @@ export function RightPanel({
     tab === "changes" && !ide ? "near" : "none",
     tab === "changes" || tab === "files",
   );
+  // What was opened in the IDE was shown as well as what neared the view here.
+  const { showNear } = changes;
+  useEffect(() => {
+    const opened = [ideActivePath, ideDiffPath].filter((path): path is string => path !== null);
+    if (ide && opened.length > 0) showNear(opened);
+  }, [ide, ideActivePath, ideDiffPath, showNear]);
   const changeCount = changes.changes?.files.length ?? 0;
   const subagents = useSubagentCount(thread.thread_id);
   const subagentTotal = subagents.total;
