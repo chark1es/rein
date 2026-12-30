@@ -572,6 +572,14 @@ export function mayGoTo(host: string, client: object): boolean {
   return owner === hosts.ofClient(client);
 }
 
+/** The same for what is a thread's. */
+export function mayThreadGoTo(host: string, threadId: string, client: object): boolean {
+  if (mayGoTo(host, client)) return true;
+  // A daemon that says nothing of itself gets a new name with each hello. A thread
+  // that it listed since is its own all the same.
+  return host.includes("@@once:") && hasThread(client, threadId);
+}
+
 /** The owner of the computer `machine` leads to now; null where nothing says. */
 export function computerOwner(machine: string): string | null {
   return hosts?.ofComputer(machine) ?? null;

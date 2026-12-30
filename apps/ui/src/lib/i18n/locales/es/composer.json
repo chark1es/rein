@@ -42,6 +42,7 @@
     "other": "Tu mensaje se conserva como borrador.",
     "open": "Abrir hilo"
   },
+  "otherComputer": "Ahora responde otro equipo, así que no se envió nada. Tu borrador se queda con el primero.",
   "edit": {
     "title": "Editando un mensaje en cola",
     "titleNoSteer": "Editando un mensaje en cola · este agente no puede recibirlo a mitad de turno",

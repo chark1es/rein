@@ -343,8 +343,15 @@ import {
   resetReferenceMemory,
   writeReferences,
 } from "@/lib/composerReferences";
-import { draftStorageKey, flushDrafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
+import {
+  draftStorageKey,
+  flushDrafts,
+  readThreadDraft,
+  writeDraftFromOutside,
+  writeThreadDraft,
+} from "@/lib/drafts";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { resetKeptHostsForTests, setKeptHosts } from "@/lib/keptHost";
 import { pushStash, readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
 import { approvalDrafts, queuedEdits } from "@/lib/sideDrafts";
 import { Composer } from "./Composer";
@@ -3521,6 +3528,37 @@ describe("follow-up behaviour and queued messages", () => {
     expect(queuedEdits.read([HOST, THREAD])).toBeNull();
   });
 
+  it("keeps an edit that differs from what another device saved in its first indentation alone", async () => {
+    const row = { ...queuedMessage("qm_one", "queued words"), revision: 3 };
+    render(showQueued({}, [row]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    fireEvent.change(input, { target: { value: "    if ready:\n        go()" } });
+    mock.editQueuedMessage.mockResolvedValueOnce({
+      ...row,
+      text: "if ready:\n        go()",
+      revision: 5,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByText(/Changed elsewhere since/)).toBeTruthy());
+    expect(input.value).toBe("    if ready:\n        go()");
+    expect(queuedEdits.read([HOST, THREAD])).toMatchObject({ text: "    if ready:\n        go()" });
+  });
+
+  it("does not ask about its own words, saved before the computer was updated", async () => {
+    const row = queuedMessage("qm_one", "queued words");
+    const view = render(showQueued({}, [row]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    fireEvent.change(input, { target: { value: "saved, with the answer lost" } });
+    view.rerender(showQueued({}, [{ ...row, text: "saved, with the answer lost", revision: 7 }]));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Save" })).toBeNull());
+    expect(screen.queryByText(/Changed elsewhere since/)).toBeNull();
+  });
+
   it("goes on from its own save when more was typed meanwhile", async () => {
     const row = { ...queuedMessage("qm_one", "queued words"), revision: 0 };
     let answer: (ok: boolean) => void = () => undefined;
@@ -4052,6 +4090,40 @@ describe("follow-up behaviour and queued messages", () => {
     },
   );
 
+  it("stashes the words from before, typed again over a Save on its way", async () => {
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.editQueuedMessage.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    render(showQueued({}, two()));
+    const input = editNewest("changed second");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    // By the time of the answer that is a change of what is saved.
+    fireEvent.change(input, { target: { value: "second queued" } });
+    edit("qm_one", "first queued");
+    expect(stashed()).toEqual(["second queued"]);
+    await act(async () => answer(true));
+    expect(stashed()).toEqual(["second queued"]);
+  });
+
+  it.each([
+    ["a Save", () => fireEvent.click(screen.getByRole("button", { name: "Save" }))],
+    ["a letter", () => fireEvent.change(textarea(), { target: { value: "changed further" } })],
+    ["Cancel", () => fireEvent.click(screen.getByRole("button", { name: "Cancel" }))],
+  ])("loses no edit of another message that another window left, by %s", async (what, act_) => {
+    render(showQueued({}, two()));
+    editNewest("changed second");
+    // The other window writes to the place both share.
+    const theirs = { messageId: "qm_one", originalText: "first queued", text: "changed there" };
+    queuedEdits.write([HOST, THREAD], theirs);
+    act_();
+    await settleSends();
+    if (what === "Cancel") expect(queuedEdits.read([HOST, THREAD])).toEqual(theirs);
+    else expect(stashed()).toEqual(["changed there"]);
+  });
+
   it("keeps an edit that reopened while the draft's send was on its way", async () => {
     writeThreadDraft(HOST, THREAD, "the draft");
     queuedEdits.write([HOST, THREAD], {
@@ -4409,6 +4481,52 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
     expect(sent).not.toContain("Of the second");
     await waitFor(() => expect(readReferences(key)).toEqual([next]));
     expect(input.value).toBe("First question");
+  });
+
+  it("shows what was added to its draft from outside, and the next letter keeps it", () => {
+    renderComposer();
+    typeInto(textarea(), "My own words");
+    act(() => void writeDraftFromOutside(HOST, THREAD, "My own words\n\nReview comment"));
+    expect(textarea().value).toBe("My own words\n\nReview comment");
+    typeInto(textarea(), `${textarea().value}!`);
+    expect(readThreadDraft(HOST, THREAD)).toBe("My own words\n\nReview comment!");
+  });
+
+  it("sends nothing to another computer that took the place of its own during the check", async () => {
+    let there = "paired:a";
+    setKeptHosts({
+      ofThread: () => there,
+      ofComputer: () => there,
+      ofClient: () => there,
+      front: () => "local",
+      countOf: () => 1,
+      hasThread: () => true,
+      mayTake: () => true,
+      remember: () => undefined,
+    });
+    try {
+      let release: () => void = () => undefined;
+      mock.prepare.hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mock.sendMessage.mockClear();
+      renderComposer();
+      typeInto(textarea(), "Only for the first computer");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+      there = "paired:b";
+      await act(async () => release());
+      await waitFor(() =>
+        expect(mock.pushToast).toHaveBeenCalledWith(
+          expect.objectContaining({ title: expect.stringContaining("Another computer answers") }),
+        ),
+      );
+      expect(mock.sendMessage).not.toHaveBeenCalled();
+      expect(readThreadDraft(`${HOST}@@paired:a`, THREAD)).toBe("Only for the first computer");
+    } finally {
+      writeThreadDraft(`${HOST}@@paired:a`, THREAD, "");
+      resetKeptHostsForTests();
+    }
   });
 
   it("leaves a chip taken out and added again to the message it was added to", async () => {

@@ -23206,7 +23206,8 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
 - **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
-  leaving and coming back cannot save twice. Newer words stay in the box. What became of the edit is read from
+  leaving and coming back cannot save twice. Newer words stay in the box. Two windows share one place for an unsaved
+  edit: one of another message that is there is stashed, never written over or deleted. What became of the edit is read from
   what is kept of it, under the place named at the press, never from the box: that can be closed by the time of the
   answer, and whichever box shows the thread then is told.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through

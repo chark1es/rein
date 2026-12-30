@@ -950,6 +950,18 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(await second).toEqual({ keys: [], attachments: [] });
   });
 
+  it("sends nothing when it is cancelled during the last check of its files", async () => {
+    seed(TRAY, [{ ...storedRef(), key: "due" }]);
+    const hook = await load();
+    expect(hook.readTray(TRAY).keys).toEqual(["due"]);
+    const wait = new AbortController();
+    const pending = hook.prepareSubmission(TRAY, wait.signal, clientNumbered(101) as never);
+    expect(requested("get_blob")).toBe(1);
+    wait.abort();
+    expect(await pending).toBeNull();
+    expect(hook.readTray(TRAY).keys).toEqual(["due"]);
+  });
+
   it("sends what finished uploading while the send waited", async () => {
     daemon.commitAs = "ab".repeat(32);
     await load();
