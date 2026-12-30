@@ -26,8 +26,7 @@ use super::{
 /// Uses the same streaming record reader as the import, so a record with a
 /// multi-megabyte attachment beside a short prompt still shows its prompt; a
 /// fixed line cap would hide the conversation from discovery altogether.
-pub(crate) fn peek(path: &Path) -> Result<Peek, SkipReason> {
-    let head = Budget::new(super::MAX_FILE_BYTES);
+pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     let mut records = RecordReader::new(head.open(path)?);
     let mut budget = RecordBudget::default();
     let mut cwd: Option<PathBuf> = None;
@@ -548,11 +547,9 @@ mod tests {
         };
         let follow = queued(json!("  and the docs\n"));
         let (_dir, path) = write_transcript(std::slice::from_ref(&follow));
-        assert!(peek(&path).unwrap().has_visible);
-        assert_eq!(
-            peek(&path).unwrap().first_prompt.as_deref(),
-            Some("and the docs")
-        );
+        let head = peek(&path, &Budget::new(super::super::MAX_FILE_BYTES)).unwrap();
+        assert!(head.has_visible);
+        assert_eq!(head.first_prompt.as_deref(), Some("and the docs"));
         let parsed = parse(&path).unwrap();
         assert_eq!(parsed.title, "and the docs");
         assert_eq!(
@@ -600,7 +597,13 @@ mod tests {
             let (_dir, path) = write_transcript(&lines);
             let parsed = parse(&path).unwrap();
             assert_eq!(parsed.title, expected);
-            assert_eq!(peek(&path).unwrap().first_prompt.as_deref(), Some(expected));
+            assert_eq!(
+                peek(&path, &Budget::new(super::super::MAX_FILE_BYTES))
+                    .unwrap()
+                    .first_prompt
+                    .as_deref(),
+                Some(expected)
+            );
             assert_eq!(parsed.messages[2].text, request);
             if expected == "Fix it" {
                 lines.push(json!({"customTitle":"Saved"}));
@@ -827,7 +830,11 @@ mod tests {
         let progress = "{\"type\":\"progress\"}\n".repeat(super::super::MAX_RECORDS + 1);
         let reply = record("assistant", "OK", None);
         std::fs::write(&path, format!("{progress}{prompt}\n{reply}\n")).unwrap();
-        assert!(peek(&path).unwrap().has_visible);
+        assert!(
+            peek(&path, &Budget::new(super::super::MAX_FILE_BYTES))
+                .unwrap()
+                .has_visible
+        );
         assert_eq!(parse(&path).unwrap().messages.len(), 2);
 
         let extra = "{\"type\":\"user\",\"message\":{\"content\":\"go\"}}\n"

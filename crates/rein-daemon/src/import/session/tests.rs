@@ -703,7 +703,8 @@ async fn plain_and_compressed_copies_share_one_session_and_claim() {
     let fixture = Fixture::new().await;
     let path = fixture.codex(Some("older"), "Port the importer", 300);
     let compressed = input::compressed_copy(&path);
-    if let Err(SkipReason::MissingDecoder) = codex::peek(&compressed) {
+    if let Err(SkipReason::MissingDecoder) = codex::peek(&compressed, &Budget::new(MAX_FILE_BYTES))
+    {
         fixture.manager.shutdown().await;
         return;
     }

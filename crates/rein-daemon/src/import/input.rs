@@ -168,3 +168,39 @@ fn byte_budget_is_shared_and_never_silently_truncates() {
     assert_eq!(SkipReason::from(error), SkipReason::ByteLimit);
     assert_eq!(buf.len(), 5);
 }
+
+#[test]
+fn a_cancelled_scan_stops_at_the_next_buffer_refill() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("progress.jsonl");
+    std::fs::write(&path, vec![b'x'; 32 * 1024]).unwrap();
+    let budget = Budget::new(MAX_FILE_BYTES);
+    let mut reader = budget.open(&path).unwrap();
+    reader.read_exact(&mut [0]).unwrap();
+    let left = budget.remaining.get();
+    drop(super::StopOnDrop(budget.cancel.clone()));
+    assert!(reader.read_to_end(&mut Vec::new()).is_err());
+    assert_eq!(budget.remaining.get(), left);
+}
+
+#[test]
+fn a_small_frame_cannot_expand_past_the_project_allowance() {
+    // One final run-length block of 64 KiB. The whole file fits in 13 bytes.
+    let size = 64 * 1024u32;
+    let mut data = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+    data.extend_from_slice(&size.to_le_bytes());
+    data.extend_from_slice(&((size << 3) | 3).to_le_bytes()[..3]);
+    data.push(b'x');
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("small.jsonl.zst");
+    std::fs::write(&path, data).unwrap();
+    let budget = Budget::new(1024);
+    let mut reader = match budget.open(&path) {
+        Err(SkipReason::MissingDecoder) => return,
+        result => result.unwrap(),
+    };
+    let mut out = Vec::new();
+    let error = reader.read_to_end(&mut out).unwrap_err();
+    assert_eq!(SkipReason::from(error), SkipReason::ByteLimit);
+    assert_eq!(out.len(), 1024);
+}

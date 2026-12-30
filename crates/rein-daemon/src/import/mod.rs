@@ -30,6 +30,7 @@ use tokio::sync::{Mutex, broadcast};
 
 use self::input::Budget;
 use crate::journal::Journal;
+use crate::process_tree::Cancel;
 use crate::projects::ProjectService;
 use crate::threads::{ImportedThreadMessage, NewImportedThread, ThreadManager};
 
@@ -770,8 +771,17 @@ impl ImportService {
         let claude_home = self.claude_home.clone();
         let codex_home = self.codex_home.clone();
         let home_warnings = self.home_warnings.clone();
+        let heads = Heads::default();
+        let _stop = StopOnDrop(heads.cancel.clone());
         let result = tokio::task::spawn_blocking(move || {
-            scan_blocking(&home, &claude_home, &codex_home, &imported, &registered)
+            scan_blocking(
+                &home,
+                &claude_home,
+                &codex_home,
+                &imported,
+                &registered,
+                heads,
+            )
         })
         .await;
         match result {
@@ -1135,6 +1145,16 @@ async fn prepare(
     }))
 }
 
+/// Dropping an async task does not stop its blocking reader. Check the
+/// flag before each buffer refill and before opening another transcript.
+struct StopOnDrop(Cancel);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Parses one transcript on the blocking pool.
 ///
 /// The parsers use ordinary blocking file I/O. Running them inline would stall
@@ -1146,13 +1166,6 @@ async fn parse_off_runtime(
     remaining: &mut u64,
     codex_names: Option<Arc<names::CodexNames>>,
 ) -> Result<ParsedConversation, ImportFailure> {
-    struct StopOnDrop(crate::process_tree::Cancel);
-    impl Drop for StopOnDrop {
-        fn drop(&mut self) {
-            self.0.cancel();
-        }
-    }
-
     let budget = Budget::new(*remaining);
     let _stop = StopOnDrop(budget.cancel.clone());
     let parsed = tokio::task::spawn_blocking(move || {
@@ -1326,6 +1339,7 @@ fn scan_blocking(
     codex_home: &Path,
     imported: &ImportedSources,
     registered: &HashSet<PathBuf>,
+    mut heads: Heads,
 ) -> ScanOutcome {
     let mut warnings = Vec::new();
     let mut candidates = discover_all(claude_home, codex_home, &mut warnings);
@@ -1334,7 +1348,6 @@ fn scan_blocking(
     }
     let codex_names = Arc::new(names::CodexNames::new(codex_home));
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
-    let mut identities: HashMap<PathBuf, Option<GitGroup>> = HashMap::new();
     // Claude keeps one folder per working directory, so once a project's quota
     // is full its other transcripts are not read at all. The folder maps to the
     // group whose quota filled, so an already-imported transcript in it is
@@ -1343,6 +1356,9 @@ fn scan_blocking(
     #[cfg(test)]
     let mut peeks = 0u64;
     for candidate in candidates {
+        if heads.cancel.is_cancelled() {
+            break;
+        }
         let folder = candidate
             .path
             .parent()
@@ -1368,7 +1384,7 @@ fn scan_blocking(
         {
             peeks += 1;
         }
-        let located = match examine(&candidate, home, imported, &mut identities) {
+        let located = match examine(&candidate, home, imported, &mut heads) {
             Examined::Located(located) => *located,
             Examined::Hidden | Examined::Commands => continue,
             Examined::Unusable(warning) => {
@@ -1569,22 +1585,39 @@ enum Examined {
     Unusable(String),
 }
 
+/// Shared only within one scan. If zstd is absent, make one failed
+/// process launch, even for an archive containing many rollouts.
+#[derive(Default)]
+struct Heads {
+    identities: HashMap<PathBuf, Option<GitGroup>>,
+    cancel: Cancel,
+    missing_decoder: bool,
+}
+
 /// Reads one transcript's head and decides whether it may be offered at all.
 fn examine(
     candidate: &Candidate,
     home: &Path,
     imported: &ImportedSources,
-    identities: &mut HashMap<PathBuf, Option<GitGroup>>,
+    heads: &mut Heads,
 ) -> Examined {
+    let bytes = Budget {
+        remaining: MAX_FILE_BYTES.into(),
+        cancel: heads.cancel.clone(),
+    };
     let peek = match candidate.source {
-        ImportSource::ClaudeCode => claude::peek(&candidate.path),
-        ImportSource::Codex => codex::peek(&candidate.path),
+        ImportSource::ClaudeCode => claude::peek(&candidate.path, &bytes),
+        ImportSource::Codex if heads.missing_decoder && input::compressed(&candidate.path) => {
+            Err(SkipReason::MissingDecoder)
+        }
+        ImportSource::Codex => codex::peek(&candidate.path, &bytes),
     };
     let peek = match peek {
         Ok(peek) => peek,
         Err(SkipReason::Empty) => return Examined::Hidden,
         Err(SkipReason::OnlyCommands) => return Examined::Commands,
         Err(reason @ SkipReason::MissingDecoder) => {
+            heads.missing_decoder = true;
             return Examined::Unusable(reason.message().to_owned());
         }
         Err(reason) => {
@@ -1606,7 +1639,8 @@ fn examine(
             peek.cwd.display()
         ));
     }
-    let identity = identities
+    let identity = heads
+        .identities
         .entry(peek.cwd.clone())
         .or_insert_with(|| git_group(&peek.cwd));
     let (key, path, name, git, project_path) = match identity {
@@ -2140,6 +2174,7 @@ mod tests {
             &home_path.join(".codex"),
             &imported,
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(outcome.scan.projects.len(), 1);
         assert_eq!(
@@ -2292,6 +2327,7 @@ mod tests {
             &home.path().join(".codex"),
             &imported,
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(outcome.scan.projects.len(), 1);
         assert_eq!(outcome.scan.projects[0].conversations, 2);
@@ -2359,6 +2395,7 @@ mod tests {
             &home.path().join(".codex"),
             &imported,
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(outcome.scan.projects.len(), 1);
         assert_eq!(outcome.scan.projects[0].conversations, 1);
@@ -2536,6 +2573,7 @@ mod tests {
                 &home.path().join(".codex"),
                 &imported,
                 &HashSet::new(),
+                Heads::default(),
             );
             outcome
                 .scan
@@ -2582,6 +2620,7 @@ mod tests {
             &home_path.join(".codex"),
             &ImportedSources::default(),
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(outcome.scan.projects.len(), 1);
         assert_eq!(
@@ -2613,6 +2652,7 @@ mod tests {
             &home_path.join(".codex"),
             &imported,
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(outcome.scan.projects[0].conversations, 101);
         assert_eq!(outcome.scan.projects[0].importable, 100);
@@ -2669,6 +2709,7 @@ mod tests {
             &home_path.join(".codex"),
             &imported,
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(
             outcome.peeks,

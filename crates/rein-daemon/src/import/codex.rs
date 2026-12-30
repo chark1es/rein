@@ -63,8 +63,7 @@ struct HistoryBase {
 ///
 /// Uses the same streaming record reader as the import, so a record with a
 /// multi-megabyte attachment beside a short prompt still shows its prompt.
-pub(crate) fn peek(path: &Path) -> Result<Peek, SkipReason> {
-    let head = Budget::new(super::MAX_FILE_BYTES);
+pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     let mut records = RecordReader::new(head.open(path)?);
     let mut budget = RecordBudget::default();
     let mut cwd: Option<PathBuf> = None;
@@ -1458,7 +1457,7 @@ mod tests {
         ]);
         let parsed = parse(&path).expect("parse");
         assert_eq!(parsed.session_id.as_deref(), Some("codex-session-1"));
-        let peek = peek(&path).expect("peek");
+        let peek = peek(&path, &Budget::new(super::super::MAX_FILE_BYTES)).expect("peek");
         assert_eq!(peek.session_id.as_deref(), Some("codex-session-1"));
     }
 

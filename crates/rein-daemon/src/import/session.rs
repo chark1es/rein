@@ -103,6 +103,7 @@ struct Walk {
 
 /// Everything a lookup reads, so it can run off the async runtime.
 struct Lookup {
+    cancel: Cancel,
     home: PathBuf,
     claude_home: PathBuf,
     codex_home: PathBuf,
@@ -133,10 +134,16 @@ impl Lookup {
             capped: candidates.len() > self.max_heads,
             ..Walk::default()
         };
-        let mut identities = HashMap::new();
+        let mut heads = Heads {
+            cancel: self.cancel.clone(),
+            ..Heads::default()
+        };
         let names = Arc::new(names::CodexNames::new(&self.codex_home));
         for candidate in candidates.into_iter().take(self.max_heads) {
-            let located = match examine(&candidate, &self.home, &self.imported, &mut identities) {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            let located = match examine(&candidate, &self.home, &self.imported, &mut heads) {
                 Examined::Located(located) => *located,
                 Examined::Hidden => continue,
                 Examined::Commands => {
@@ -376,6 +383,7 @@ impl ImportService {
         limit: usize,
     ) -> Result<Option<SessionPage>, ProtoError> {
         let lookup = self.lookup().await?;
+        let _stop = StopOnDrop(lookup.cancel.clone());
         let key = project_key.to_owned();
         let mut page = tokio::task::spawn_blocking(move || lookup.page(&key, offset, limit))
             .await
@@ -398,6 +406,7 @@ impl ImportService {
         except: &ThreadId,
     ) -> Result<FoundSession, ProtoError> {
         let lookup = self.lookup().await?;
+        let _stop = StopOnDrop(lookup.cancel.clone());
         let key = project_key.to_owned();
         let session = session_id.map(str::to_owned);
         let except = except.clone();
@@ -509,6 +518,7 @@ impl ImportService {
 
     async fn lookup(&self) -> Result<Lookup, ProtoError> {
         Ok(Lookup {
+            cancel: Cancel::new(),
             home: self.home.clone(),
             claude_home: self.claude_home.clone(),
             codex_home: self.codex_home.clone(),
