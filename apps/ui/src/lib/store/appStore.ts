@@ -86,6 +86,7 @@ import { trimMessage } from "@/lib/messageText";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { localDaemonShell } from "@/lib/platform/localDaemonShell";
+import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import { hasLocalDaemon, isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import type { PullRequestStart } from "@/lib/pullStart";
 import { forgetVisits, rememberVisit, renameVisit } from "@/lib/recentThreads";
@@ -169,6 +170,8 @@ import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache
 import {
   type ComputerIdentity,
   type HeldStatus,
+  type HeldThread,
+  heldOrder,
   heldReplyIdIn,
   heldReplyIsOver,
   heldReplySent,
@@ -8473,6 +8476,8 @@ type OutboxEntry = {
   waited?: boolean;
   /** When the message first waited; the give-up clock runs from here. */
   since: number;
+  /** Its place among its thread's messages (`HeldReply.order`). */
+  order: number;
   /** The daemon the message was written for, when the client knew it. */
   daemonMachineId: string | null;
   /** The computer it was written for, as its connection named it. */
@@ -8601,6 +8606,14 @@ function pumpKey(machine: MachineKey | null, threadId: ThreadId): string {
 function sameThread(entry: OutboxEntry, machine: MachineKey | null, threadId: ThreadId): boolean {
   return entry.machine === machine && entry.threadId === threadId;
 }
+/** The place of the message written last, here or in a run before this one. */
+let lastOrder = 0;
+/** The place of one written now: after every other, also of the same millisecond. */
+function nextOrder(): number {
+  lastOrder = Math.max(Date.now(), lastOrder + 1);
+  return lastOrder;
+}
+
 /** Bumped by a reset, so a pump from before it stops. */
 let outboxGeneration = 0;
 /** Messages kept as Not sent (or May have been delivered), by row id. */
@@ -8634,6 +8647,7 @@ function persistHeld(
     attachments: entry.attachments,
     at: entry.at,
     since: entry.since,
+    order: entry.order,
     daemonMachineId: entry.daemonMachineId,
     ...(entry.machine !== null ? { machine: entry.machine } : {}),
     identity: entry.identity,
@@ -8697,6 +8711,9 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
     if (entry && !entry.arrived && isOverElsewhere(entry)) dropSettled(entry);
   });
 }
+
+// A reply this device did not store goes with the page.
+addBusyCheck(() => [...outbox, ...unsent.values()].some(({ held, stored }) => held && !stored));
 
 /** Forgets a reply's stored copy once nothing more can happen to it. */
 function release(entry: OutboxEntry): void {
@@ -8989,6 +9006,14 @@ async function pumpOutbox(
         (candidate) => candidate.steer === steer && sameThread(candidate, machine, threadId),
       );
       if (!entry) return;
+      if (isRecovering(threadId)) {
+        // One written before it may still be missing (`takeBackHeld`).
+        report(entry, "queued");
+        patchPending(machine, threadId, entry.localId, { waiting: true });
+        await new Promise<void>((resolve) => recoveryWaits.add(resolve));
+        entry.waited = true;
+        continue;
+      }
       const { leave } = entry;
       entry.leave = undefined;
       const left = entry.since + OUTBOX_GIVE_UP_MS - Date.now();
@@ -9338,6 +9363,7 @@ export async function sendMessage(
     steer: options.steer ?? false,
     observedTurn,
     since: Date.now(),
+    order: nextOrder(),
     daemonMachineId: slice.daemonMachineId,
     identity: identityOf(machine),
     maybeSent: false,
@@ -9423,6 +9449,7 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     steer: false,
     observedTurn: undefined,
     since: Date.now(),
+    order: nextOrder(),
     daemonMachineId: sliceFor(machine)?.daemonMachineId ?? entry.daemonMachineId,
     // The person asks for it on the computer they look at now.
     identity: identityOf(machine),
@@ -9443,7 +9470,7 @@ export function undeliveredReplies(
   target: string = keptDataTarget(computer),
 ): UndeliveredReply[] {
   return heldFor(computer, target)
-    .sort((a, b) => a.since - b.since)
+    .sort((a, b) => a.order - b.order)
     .map(({ localId, text, at }) => ({ id: localId, text, at }));
 }
 
@@ -9517,13 +9544,18 @@ function withHeldRows(
   const held = [...outbox, ...unsent.values()].filter((entry) => entry.machine === machine);
   if (held.length === 0) return logs;
   // Oldest first, in the order the replies were written.
-  held.sort((a, b) => a.since - b.since);
+  held.sort((a, b) => a.order - b.order);
+  const places = new Map(held.map(({ localId, order }) => [localId, order]));
   let next = logs;
   for (const entry of held) {
     const log = next[entry.threadId] ?? createThreadLog();
     if (log.pending.some((message) => message.id === entry.localId)) continue;
     if (next === logs) next = { ...logs };
-    next[entry.threadId] = { ...log, pending: [...log.pending, heldRow(entry)] };
+    // One that was read only later goes above those written after it.
+    const later = log.pending.findIndex(({ id }) => (places.get(id) ?? 0) > entry.order);
+    const at = later < 0 ? log.pending.length : later;
+    const pending = [...log.pending.slice(0, at), heldRow(entry), ...log.pending.slice(at)];
+    next[entry.threadId] = { ...log, pending };
   }
   return next;
 }
@@ -9531,6 +9563,15 @@ function withHeldRows(
 let heldRestored = false;
 /** When replies the browser refused to read are asked for again, in ms. */
 const HELD_READ_RETRY_MS = [500, 5_000, 30_000];
+/**
+ * The threads whose replies are not all read yet, null for any thread. Nothing goes
+ * out for one meanwhile: a reply that is still missing may have been written first.
+ */
+let recovering: ReadonlySet<ThreadId | null> = new Set();
+/** Wakes the pumps that wait for that to change. */
+const recoveryWaits = new Set<() => void>();
+
+const isRecovering = (threadId: ThreadId) => recovering.has(null) || recovering.has(threadId);
 
 /**
  * Brings back the replies a previous run held (ADR-093): waiting ones as
@@ -9545,16 +9586,62 @@ export function restoreHeldReplies(): void {
 }
 
 function takeBackHeld(tries: number): void {
-  const restored = readAllHeldReplies(Date.now(), () => {
-    // Those that could be read are back at once; what comes later joins them,
-    // since a reply that is back already is left alone below.
-    const wait = HELD_READ_RETRY_MS[tries];
+  const unread = new Set<ThreadId | null>();
+  const restored = readAllHeldReplies(Date.now(), (threadId) => unread.add(threadId));
+  recovering = unread;
+  // Those that could be read are back at once, and wait; what comes later joins
+  // them, since a reply that is back already is left alone.
+  putBack(restored);
+  const wait = HELD_READ_RETRY_MS[tries];
+  if (unread.size > 0 && wait !== undefined) {
     const generation = outboxGeneration;
-    if (wait === undefined) return;
     setTimeout(() => {
       if (generation === outboxGeneration) takeBackHeld(tries + 1);
     }, wait);
+  } else {
+    for (const threadId of unread) if (threadId !== null) stopAfterUnread(threadId);
+    recovering = new Set();
+  }
+  wakeRecovery();
+}
+
+function wakeRecovery(): void {
+  const waiting = [...recoveryWaits];
+  recoveryWaits.clear();
+  for (const wake of waiting) wake();
+}
+
+/**
+ * A reply of this thread stays unreadable. It is where it was, and the next start asks
+ * for it again. What waited behind it is not sent past it, nor held any longer: it is
+ * kept as Not sent, for the person to decide. What they write from now on goes.
+ */
+function stopAfterUnread(threadId: ThreadId): void {
+  const behind = outbox.filter((entry) => entry.threadId === threadId);
+  for (const entry of behind) {
+    report(entry, "queued");
+    const deduplicates = outboxClient(entry.machine)?.clientMessageIds ?? false;
+    keepUnsent(entry, mayResend(entry, deduplicates) ? "gaveUp" : "uncertain");
+  }
+  pushToast({
+    variant: "error",
+    title: i18n.t("shell:composerToasts.unread.title"),
+    description:
+      behind.length > 0
+        ? i18n.t("shell:composerToasts.unread.behind")
+        : i18n.t("shell:composerToasts.unread.alone"),
   });
+}
+
+/** Puts a reply back before those of its thread that were written after it. */
+function enqueueInOrder(entry: OutboxEntry): void {
+  const later = outbox.findIndex(
+    (each) => sameThread(each, entry.machine, entry.threadId) && each.order > entry.order,
+  );
+  outbox.splice(later < 0 ? outbox.length : later, 0, entry);
+}
+
+function putBack(restored: readonly HeldThread[]): void {
   if (restored.length === 0) return;
   // Time with the app closed doesn't count toward giving up: a reply whose
   // window already ran out gets a fresh one from now, so it is still sent
@@ -9576,8 +9663,9 @@ function takeBackHeld(tries: number): void {
   const machines = new Set<MachineKey | null>();
   for (const { host, threadId, replies } of restored) {
     // Oldest first, so replies are sent again in the order they were written.
-    const ordered = [...replies].sort((a, b) => a.since - b.since);
-    for (const reply of ordered) {
+    for (const reply of replies) {
+      const order = heldOrder(reply);
+      lastOrder = Math.max(lastOrder, order);
       const machine = reply.machine ?? legacy;
       const localId = clientItemId(reply.clientMessageId);
       if (
@@ -9599,6 +9687,7 @@ function takeBackHeld(tries: number): void {
         waited: true,
         since:
           reply.status === "waiting" && reply.since + OUTBOX_GIVE_UP_MS <= now ? now : reply.since,
+        order,
         daemonMachineId: reply.daemonMachineId,
         // An account's computer is named by its key already.
         identity: reply.identity ?? {
@@ -9616,7 +9705,7 @@ function takeBackHeld(tries: number): void {
       };
       machines.add(machine);
       if (reply.status === "waiting") {
-        outbox.push(entry);
+        enqueueInOrder(entry);
         const { steer } = entry;
         waitingThreads.set(`${steer} ${pumpKey(machine, threadId)}`, { machine, threadId, steer });
       } else {
@@ -9644,6 +9733,8 @@ export function resetOutboxForTests(): void {
   memoryOnlySaid = false;
   resetRefusedSendsForTests();
   outboxGeneration += 1;
+  recovering = new Set();
+  wakeRecovery();
   outbox.length = 0;
   pumping.clear();
   unsent.clear();

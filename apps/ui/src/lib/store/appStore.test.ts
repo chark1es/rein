@@ -3390,11 +3390,80 @@ describe("the send outbox (ADR-093)", () => {
     };
     restoreHeldReplies();
     expect(pending()).toEqual([]);
+    fake.request.mockResolvedValue(accepted);
+    setConnection("online");
+    await settle();
     storage.getItem = getItem;
     vi.advanceTimersByTime(500);
     expect(pending().map((row) => row.text)).toEqual(["A", "B"]);
-    vi.advanceTimersByTime(60_000);
-    expect(pending()).toHaveLength(2);
+    await settle();
+    await settle();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sends().map((body) => body.text)).toEqual(["A", "B"]);
+  });
+
+  /** A and B wait; the app starts again and cannot read A, for as long as `isBusy` says so. */
+  const restartWithoutA = async (isBusy: () => boolean) => {
+    const storage = memoryStorage();
+    const getItem = storage.getItem;
+    setHeldReplyStorageForTests(storage);
+    setConnection("offline");
+    await sendMessage(threadId, "A");
+    await sendMessage(threadId, "B");
+    resetOutboxForTests();
+    store.setState({
+      ...getState(),
+      logs: { [threadId]: { ...createThreadLog(), loaded: true } },
+    });
+    storage.getItem = (key) => {
+      const value = getItem(key);
+      if (isBusy() && value?.includes('"text":"A"')) throw new Error("the disk is busy");
+      return value;
+    };
+    fake.request.mockResolvedValue(accepted);
+    restoreHeldReplies();
+    setConnection("online");
+    await settle();
+  };
+
+  it("sends nothing for a thread before its replies are all back, and then in their order", async () => {
+    vi.useFakeTimers();
+    let isBusy = true;
+    await restartWithoutA(() => isBusy);
+    // B is back, and so is what the person writes now. Neither overtakes A.
+    const outcome = await sendMessage(threadId, "C");
+    expect(outcome).toBe("queued");
+    expect(pending().map((row) => row.text)).toEqual(["B", "C"]);
+    expect(sends()).toEqual([]);
+
+    isBusy = false;
+    vi.advanceTimersByTime(500);
+    expect(pending().map((row) => row.text)).toEqual(["A", "B", "C"]);
+    for (let turn = 0; turn < 5; turn += 1) await settle();
+    expect(sends().map((body) => body.text)).toEqual(["A", "B", "C"]);
+  });
+
+  it("holds no thread for good when a reply stays unreadable, sends nothing past it and says so", async () => {
+    vi.useFakeTimers();
+    let isBusy = true;
+    await restartWithoutA(() => isBusy);
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(sends()).toEqual([]);
+    expect(pending()[0]).toMatchObject({ text: "B", waiting: true });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sends()).toEqual([]);
+    expect(pending()).toEqual([expect.objectContaining({ text: "B", unsent: true })]);
+    expect(lastToast()?.title).toBe("A message kept on this device can’t be read.");
+    expect(lastToast()?.description).toContain("Retry sends it");
+
+    // What the person writes or asks for now goes.
+    expect(await sendMessage(threadId, "C")).toBe("sent");
+    retryUnsentMessage(threadId, pending()[0]?.id ?? "");
+    await settle();
+    expect(sends().map((body) => body.text)).toEqual(["C", "B"]);
+    // A is still there for the next start.
+    isBusy = false;
+    expect(heldReplies()).toEqual([expect.objectContaining({ text: "A", status: "waiting" })]);
   });
 
   const fallbackToasts = () =>

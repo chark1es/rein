@@ -23024,9 +23024,18 @@ turn, because every place rein keeps is a row, and a turn is one row.
 
 - **Each held reply has a record of its own,** so keeping one never reads another. The old list is still
   read, and written only after it was read whole. What this build does not know in it stays. A reply that is
-  over with while the list cannot be changed leaves a mark, so that it cannot come back and go twice. A read
+  over with while the list cannot be changed leaves a mark, so that it cannot come back and go twice. A record,
+  also one that cannot be read, hides the same reply in the old list: it may say that the reply gave up. A read
   the browser refuses is tried again for half a minute, and a write it refuses is said once. The limit of 20
   kept replies is gone: it deleted words nobody had sent. The limit on how many wait at once stays.
+- **Nothing goes out for a thread before its replies are all back.** One that cannot be read yet may have been
+  written first. Each reply keeps its place in the thread, apart from the clock that a start gives it anew, so one
+  that comes back late goes before those written after it. If a reply is still unreadable after that half minute, the
+  hold ends: what waited in that thread is kept as Not sent, a notice says why, and Retry sends it. Sending it by
+  itself would have put it before the missing one, and holding it on would have stopped the thread for good. What the
+  person writes from then on goes. The unreadable reply stays stored, and the next start asks for it again. Where the
+  browser cannot even list what is stored, every thread is held for the same time, and then goes on. A browser that
+  keeps the page from its storage altogether kept nothing there, so nothing is held.
 - **A refusal asks the box, not the caller.** That somebody waits for the answer says nothing about what the
   box holds. If the draft, its files and its chips are all still there, the box keeps them. If not, the
   message stays in the thread as Not sent. There is always one copy, and nothing is sent again by itself.
