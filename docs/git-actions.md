@@ -429,10 +429,11 @@ When a commit fails, rein tries to undo only its own staging. If a hook
 staged another file, rein can keep that file staged and restore the hunks
 you chose in the first one. Newer staging on the same path takes precedence.
 If the branch moved, the index is locked or a comparison is inconclusive,
-review what is still staged before trying again. Where a hook could reject
-the commit, a private staging preview uses Git's normal path and mode
-handling with hooks off. Only the real add
-runs clean filters such as Git LFS. Where a filter prevents the preview,
+review what is still staged before trying again. Without hooks, rein compares the
+index after staging with the latest index. Where a hook could stage files
+or reject the commit, a private staging preview uses Git's normal path and
+mode handling with hooks off. Only the real add runs clean filters such as
+Git LFS. Where a filter prevents the preview,
 rein leaves staging alone after a failure.
 
 When rollback is incomplete, the error includes the saved original index

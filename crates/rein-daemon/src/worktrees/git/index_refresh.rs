@@ -778,6 +778,15 @@ fn restore_paths(
     (by_path(&actual)? == desired).then_some(candidate)
 }
 
+/// Only a successful hook-free add can serve as its own prediction.
+/// An unavailable preview is never interchangeable with a hook-free add.
+#[derive(Debug, Default)]
+enum Prediction {
+    #[default]
+    HookFree,
+    Preview(Option<KeptIndex>),
+}
+
 /// The index as it was before rein staged files for a commit, to put back
 /// when that commit fails (t3code #48959). Staging everything flattens hunks
 /// chosen with `git add -p` and stages untracked files, which the next plain
@@ -791,9 +800,10 @@ pub(crate) struct IndexBackup {
     /// The index before rein staged anything; `None` when there was none yet
     /// (an unborn repository).
     before: Option<KeptIndex>,
-    /// What the same pathspec staged without repository hooks, starting
-    /// from the original index. Never infer this from the real index.
-    expected: Option<KeptIndex>,
+    /// Prediction through the last successful batch. A retry must start
+    /// from here, not from the result of a batch that failed.
+    expected: Prediction,
+    pending: Prediction,
     /// The index right after rein's own staging; `None` until it staged.
     staged: Option<KeptIndex>,
     /// Another git wrote the index between two of rein's `add` runs, so what
@@ -833,7 +843,8 @@ impl IndexBackup {
         Some(Self {
             index,
             before,
-            expected: None,
+            expected: Prediction::HookFree,
+            pending: Prediction::HookFree,
             staged: None,
             shared: false,
         })
@@ -855,10 +866,10 @@ impl IndexBackup {
         }
     }
 
-    /// Only a hook that can reject a commit justifies hashing the
+    /// Only a hook that can stage or reject justifies hashing the
     /// worktree twice. Resolve hooks through Git, including core.hooksPath
     /// relative to the worktree root, and allow configured hooks too.
-    fn can_reject(dir: &Path, limit: Duration) -> bool {
+    fn needs_preview(dir: &Path, limit: Duration) -> bool {
         let start = Instant::now();
         let mut settings = command(dir);
         settings.args(["config", "--get-regexp", r"^hook\..*\.command$"]);
@@ -889,22 +900,27 @@ impl IndexBackup {
         };
         !status.success()
             || !hooks.is_absolute()
-            || ["pre-commit", "prepare-commit-msg", "commit-msg"]
-                .iter()
-                .any(|name| match std::fs::metadata(hooks.join(name)) {
-                    Ok(meta) => {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            meta.permissions().mode() & 0o111 != 0
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            meta.is_file()
-                        }
+            || [
+                "post-index-change",
+                "pre-commit",
+                "prepare-commit-msg",
+                "commit-msg",
+            ]
+            .iter()
+            .any(|name| match std::fs::metadata(hooks.join(name)) {
+                Ok(meta) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        meta.permissions().mode() & 0o111 != 0
                     }
-                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-                })
+                    #[cfg(not(unix))]
+                    {
+                        meta.is_file()
+                    }
+                }
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            })
     }
 
     pub(crate) fn prepare_add(
@@ -916,10 +932,12 @@ impl IndexBackup {
     ) {
         let start = Instant::now();
         self.before_add();
-        if Self::can_reject(dir, limit) {
+        // Once any batch required a preview, keep using its independent
+        // result even if the hook removes itself.
+        if matches!(self.expected, Prediction::Preview(_)) || Self::needs_preview(dir, limit) {
             self.preview_add(dir, args, input, limit.saturating_sub(start.elapsed()));
         } else {
-            self.expected = None;
+            self.pending = Prediction::HookFree;
         }
     }
 
@@ -945,7 +963,7 @@ impl IndexBackup {
         input: Option<&[u8]>,
         limit: Duration,
     ) {
-        self.expected = self.predict_add(dir, args, input, limit);
+        self.pending = Prediction::Preview(self.predict_add(dir, args, input, limit));
     }
 
     fn predict_add(
@@ -956,7 +974,10 @@ impl IndexBackup {
         limit: Duration,
     ) -> Option<KeptIndex> {
         let copy = match &self.staged {
-            Some(_) => KeptIndex::of(&self.expected.as_ref()?.0)?,
+            Some(staged) => match &self.expected {
+                Prediction::HookFree => KeptIndex::of(&staged.0)?,
+                Prediction::Preview(copy) => KeptIndex::of(&copy.as_ref()?.0)?,
+            },
             None => match &self.before {
                 Some(old) => KeptIndex::of(&old.0)?,
                 None if self.index.try_exists().ok()? => return None,
@@ -1008,6 +1029,7 @@ impl IndexBackup {
 
     /// Called right after each `add` that succeeded.
     pub(crate) fn staged(&mut self) {
+        self.expected = std::mem::take(&mut self.pending);
         self.staged = KeptIndex::of(&self.index);
         self.shared = self.shared || self.staged.is_none();
     }
@@ -1121,30 +1143,30 @@ impl IndexBackup {
         }
         // A commit rewrites the index when it refreshes it, so what it stages
         // is compared, not the file.
-        let Some(expected) = self
-            .expected
-            .as_ref()
-            .and_then(|copy| entries(dir, &copy.0, left()))
-        else {
-            return Restore::Changed;
-        };
         let Some(observed) = entries(dir, &staged.0, left()) else {
             return Restore::Failed;
         };
+        let preview = match &self.expected {
+            Prediction::HookFree => None,
+            Prediction::Preview(None) => return Restore::Changed,
+            Prediction::Preview(Some(copy)) => {
+                let Some(listing) = entries(dir, &copy.0, left()) else {
+                    return Restore::Failed;
+                };
+                Some((copy, listing))
+            }
+        };
+        let expected = preview.as_ref().map_or(&observed, |(_, listing)| listing);
         let Some(current) = entries(dir, &self.index, left()) else {
             return Restore::Failed;
         };
         let Some(visible_now) = visible(dir, &self.index, left()) else {
             return Restore::Failed;
         };
-        let partial = if expected == observed && expected == current {
-            if self
-                .expected
-                .as_ref()
-                .and_then(|copy| visible(dir, &copy.0, left()))
-                .as_ref()
-                != Some(&visible_now)
-                || visible(dir, &staged.0, left()).as_ref() != Some(&visible_now)
+        let partial = if *expected == observed && observed == current {
+            if preview.as_ref().is_some_and(|(copy, _)| {
+                visible(dir, &copy.0, left()).as_ref() != Some(&visible_now)
+            }) || visible(dir, &staged.0, left()).as_ref() != Some(&visible_now)
             {
                 return Restore::Changed;
             }
@@ -1155,7 +1177,7 @@ impl IndexBackup {
                     dir,
                     &self.index,
                     before,
-                    &expected,
+                    expected,
                     &observed,
                     &current,
                     left,
