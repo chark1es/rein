@@ -212,16 +212,20 @@ export type ScheduleForm = {
   draft: ScheduleDraft;
   /** How often the saved task's harness and model were taken over. */
   agentTaken: number;
+  /** What it showed when the save on its way was sent; null while none is. */
+  sending: ScheduleDraft | null;
 };
 
 export function formFor(draft: ScheduleDraft): ScheduleForm {
-  return { base: draft, draft, agentTaken: 0 };
+  return { base: draft, draft, agentTaken: 0, sending: null };
 }
 
 /**
  * The form after the saved task changed: what the person left alone follows it,
  * what they changed stays theirs. `sent` is what this form saved, when the
- * change is its own: what was not written since is then left alone too.
+ * change is its own: what was not written since is then left alone too. While that
+ * save is on its way the task may change first, and a field put back to how it was
+ * before the save is one the person changed, though it looks untouched.
  */
 export function followTask(
   form: ScheduleForm,
@@ -229,18 +233,24 @@ export function followTask(
   sent: ScheduleDraft | null = null,
 ): ScheduleForm {
   let next = form;
+  const { sending } = form;
   for (const part of PARTS) {
+    const putBack =
+      sending !== null &&
+      samePart(form.draft, form.base, part) &&
+      !samePart(form.draft, sending, part);
     if (samePart(form.draft, saved, part)) {
       if (!samePart(form.base, saved, part)) {
         next = { ...next, base: withPart(next.base, saved, part) };
       }
-    } else if (samePart(form.draft, sent ?? form.base, part)) {
+    } else if (samePart(form.draft, sent ?? form.base, part) && (sent || !putBack)) {
       next = {
+        ...next,
         base: withPart(next.base, saved, part),
         draft: withPart(next.draft, saved, part),
         agentTaken: next.agentTaken + (part === "agent" ? 1 : 0),
       };
-    } else if (sent) {
+    } else if (sent || putBack) {
       // Written after the save was sent, over what the save made of it.
       next = { ...next, base: withPart(next.base, saved, part) };
     }

@@ -674,6 +674,7 @@ function ScheduleEditor({
     setConflict(null);
     setSaveError(null);
     setKept(false);
+    setForm((latest) => ({ ...latest, sending: draft }));
     const saved = task
       ? await schedules.saveSchedule(task.task_id, (now) => {
           if (!now) return current;
@@ -684,13 +685,14 @@ function ScheduleEditor({
         })
       : await schedules.createSchedule(current);
     if (!saved) {
+      setForm((latest) => ({ ...latest, sending: null }));
       setConflict(clash);
       if (!clash) setSaveError(schedules.getSchedulesState().saveError);
       return;
     }
     const done = changes.current === sent;
     // What was written meanwhile stays, now as a change to what was saved.
-    setForm((latest) => followTask(latest, draftOf(saved), draft));
+    setForm((latest) => ({ ...followTask(latest, draftOf(saved), draft), sending: null }));
     setKept(!done);
     onSaved(saved, done);
   };
