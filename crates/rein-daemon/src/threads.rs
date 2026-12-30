@@ -20673,15 +20673,24 @@ impl Inner {
     }
 
     fn blocked_by_child(&self, parent: &ThreadId) -> bool {
-        self.quarantined.get().is_some_and(|held| {
-            held.values().any(|row| {
+        self.held_children_of(parent).next().is_some()
+    }
+
+    fn held_children_of<'a>(
+        &'a self,
+        parent: &'a ThreadId,
+    ) -> impl Iterator<Item = &'a crate::journal::QuarantinedThread> {
+        self.quarantined
+            .get()
+            .into_iter()
+            .flat_map(|held| held.values())
+            .filter(move |row| {
                 row.run.get().is_some_and(|run| &run.parent == parent)
-                    || match &row.parent {
-                        Err(()) => true,
-                        Ok(id) => id.as_ref() == Some(parent),
-                    }
+                    || row
+                        .parent
+                        .as_ref()
+                        .map_or(true, |id| id.as_ref() == Some(parent))
             })
-        })
     }
 
     async fn handle(&self, thread_id: &ThreadId) -> Result<ThreadHandle, ManagerError> {
@@ -30710,6 +30719,9 @@ impl Inner {
             .get(thread_id.as_str())
             .copied()
             .unwrap_or(0)
+            .saturating_add(
+                u32::try_from(self.held_children_of(thread_id).count()).unwrap_or(u32::MAX),
+            )
     }
 
     /// Ends the live harness sessions that sat idle past the timeout
@@ -31334,13 +31346,7 @@ impl Inner {
             .map(|wakeups| wakeups.wakeups_for(&thread_id))
             .unwrap_or_default();
         let mut waits = record.waits.own_waits(now, live, &pull_requests, &wakeups);
-        let children = self
-            .working_children
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(thread_id.as_str())
-            .copied()
-            .unwrap_or(0);
+        let children = self.working_children_of(&thread_id);
         if children > 0 {
             waits.push(rein_protocol::ThreadWait::Subagents { count: children });
         }
@@ -31384,7 +31390,7 @@ impl Inner {
                 let own = record.waits.own_waits(now, live, &pull_requests, &wakeups);
                 let watched =
                     source.is_some_and(|source| source.is_watched(&record.meta.thread_id));
-                if watched || !own.is_empty() {
+                if watched || !own.is_empty() || self.blocked_by_child(&record.meta.thread_id) {
                     held.insert(id.clone());
                 }
             }
@@ -31476,6 +31482,11 @@ impl Inner {
     /// then the streamed text of settled replies (ADR-229), then the rows
     /// finished tool calls replaced (ADR-263).
     async fn compact_journal(&self) {
+        // Compaction deletes across all threads. Preserve even superseded
+        // wire rows while they might be needed to recover a damaged one.
+        if self.quarantined.get().is_some_and(|rows| !rows.is_empty()) {
+            return;
+        }
         let head = match self.journal.head().await {
             Ok(head) => head,
             Err(error) => {
@@ -33246,6 +33257,7 @@ mod tests {
             );
             assert_eq!(manager.held_child_count(&owner), 1);
             assert!(manager.blocked_by_child(&owner));
+            assert_eq!(manager.inner.working_children_of(&owner), 1);
             assert!(matches!(
                 manager
                     .move_thread_to_project(&ThreadId::new("healthy"), "/other")
