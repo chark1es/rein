@@ -252,6 +252,7 @@ const HELD_INTERRUPTED: &str =
     "The launch was interrupted. Rein will check whether the prompt arrived before trying again.";
 
 struct LaunchHold {
+    notice_due: bool,
     retry_at: DateTime<Utc>,
     reason: &'static str,
 }
@@ -427,6 +428,7 @@ impl ScheduleService {
                 (
                     id,
                     LaunchHold {
+                        notice_due: false,
                         retry_at: clock.now(),
                         reason: HELD_RECEIPT,
                     },
@@ -452,6 +454,7 @@ impl ScheduleService {
                 {
                     tracing::error!(task=%id,thread=%target,"scheduled thread is missing. Holding until repair");
                     holds.entry(id.clone()).or_insert(LaunchHold {
+                        notice_due: false,
                         retry_at: clock.now(),
                         reason: HELD_THREAD,
                     });
@@ -544,15 +547,7 @@ impl ScheduleService {
                     "The task's thread needs repair. Check the damaged conversations on this computer and restart rein after repair.",
                     |hold| hold.reason,
                 );
-                task.last_run = Some(ScheduleRun {
-                    run_id: 0,
-                    task_id: task.task_id.clone(),
-                    scheduled_for: task.next_run_at,
-                    started_at: self.inner.clock.now(),
-                    thread_id: None,
-                    outcome: ScheduleRunOutcome::Skipped,
-                    detail: Some(detail.into()),
-                });
+                self.inner.show_hold(task, detail);
             }
         }
         list.sort_by(|left, right| {
@@ -926,9 +921,32 @@ impl ScheduleService {
                 Ok(prompt) => prompt,
                 Err(message) => return WebhookOutcome::Rejected(message),
             };
-            self.admit_locked(task, Trigger::Webhook, None, Some(prompt.clone()))
-                .await
-                .map(|(task, reservation)| (task, reservation, prompt))
+            let result = self
+                .admit_locked(task, Trigger::Webhook, None, Some(prompt.clone()))
+                .await;
+            if matches!(result, Err(AdmissionError::Held)) {
+                // Only append history. Writing the task could overwrite the
+                // very receipt or timing data that needs repair.
+                let mut skip = ScheduleRun {
+                    run_id: 0,
+                    task_id: task_id.clone(),
+                    scheduled_for: None,
+                    started_at: self.inner.clock.now(),
+                    thread_id: None,
+                    outcome: ScheduleRunOutcome::Skipped,
+                    detail: Some("Webhook skipped while the task is held for recovery.".into()),
+                };
+                if let Err(error) = self
+                    .inner
+                    .journal
+                    .append_schedule_run(&mut skip, HISTORY_LIMIT)
+                    .await
+                {
+                    tracing::warn!(%task_id, %error, "could not save a skipped webhook");
+                }
+                return WebhookOutcome::Skipped;
+            }
+            result.map(|(task, reservation)| (task, reservation, prompt))
         };
         let (task, reservation, prompt) = match admitted {
             Ok(admitted) => admitted,
@@ -939,7 +957,7 @@ impl ScheduleService {
             }
             // The previous run is still waiting for its journal write. Do not
             // queue another delivery behind it.
-            Err(AdmissionError::Held | AdmissionError::Pending) => return WebhookOutcome::Skipped,
+            Err(AdmissionError::Pending) => return WebhookOutcome::Skipped,
             Err(_) => return WebhookOutcome::NotFound,
         };
         let service = self.clone();
@@ -970,6 +988,21 @@ impl ScheduleService {
         for id in due {
             if let Err(error) = self.recheck_held(&id, now).await {
                 tracing::warn!(task=%id, %error, "could not verify a held launch");
+            }
+        }
+        // Drop can mark a launch interrupted while the task map is
+        // locked. Publish on the runner wake, under the usual edit lock.
+        let notices: Vec<_> = lock(&self.inner.held_launches)
+            .iter()
+            .filter(|(_, hold)| hold.notice_due)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in notices {
+            let _write = self.write_lock(&id).await;
+            if let Some(task) = self.task(&id).await {
+                self.inner.announce(ScheduleEvent::Upserted {
+                    task: Box::new(task),
+                });
             }
         }
         // A manual or webhook dispatch owns a distinct request, independent
@@ -1142,6 +1175,7 @@ impl ScheduleService {
         let mut recovered = dispatch::recover(journal, std::slice::from_mut(&mut task)).await?;
         if recovered.held.contains(id) {
             if let Some(hold) = lock(&self.inner.held_launches).get_mut(id) {
+                hold.notice_due |= hold.reason != HELD_RECEIPT;
                 hold.reason = HELD_RECEIPT;
             }
             return Ok(());
@@ -1161,6 +1195,7 @@ impl ScheduleService {
         for target in task.thread_id.iter().chain(latest) {
             if !matches!(self.inner.manager.lookup_thread(target).await, Ok(Some(_))) {
                 if let Some(hold) = lock(&self.inner.held_launches).get_mut(id) {
+                    hold.notice_due |= hold.reason != HELD_THREAD;
                     hold.reason = HELD_THREAD;
                 }
                 return Ok(());
@@ -3077,6 +3112,7 @@ impl Inner {
         lock(&self.held_launches).insert(
             id.clone(),
             LaunchHold {
+                notice_due: true,
                 retry_at: self.clock.now() + backoff_for(1),
                 reason: HELD_INTERRUPTED,
             },
@@ -3084,8 +3120,26 @@ impl Inner {
         self.wake.notify_one();
     }
 
+    fn show_hold(&self, task: &mut ScheduleTask, detail: &str) {
+        task.last_run = Some(ScheduleRun {
+            run_id: 0,
+            task_id: task.task_id.clone(),
+            scheduled_for: task.next_run_at,
+            started_at: self.clock.now(),
+            thread_id: None,
+            outcome: ScheduleRunOutcome::Skipped,
+            detail: Some(detail.into()),
+        });
+    }
+
     /// Records a task change in the wake-up snapshot, then announces it.
-    fn announce(&self, event: ScheduleEvent) {
+    fn announce(&self, mut event: ScheduleEvent) {
+        if let ScheduleEvent::Upserted { task } = &mut event
+            && let Some(hold) = lock(&self.held_launches).get_mut(&task.task_id)
+        {
+            hold.notice_due = false;
+            self.show_hold(task, hold.reason);
+        }
         {
             let mut wakeups = lock(&self.wakeups);
             match &event {

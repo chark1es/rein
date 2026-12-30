@@ -1141,6 +1141,35 @@ fn event(secret: &str, action: &str) -> WebhookRequest {
 }
 
 #[tokio::test]
+async fn an_interrupted_launch_announces_its_hold_and_records_a_skipped_webhook() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let (task, secret) = opened_only(&f).await;
+    let mut changes = f.service.subscribe();
+    let (_, reservation) = f
+        .service
+        .admit(&task.task_id, Trigger::Webhook, None)
+        .await
+        .unwrap();
+    drop(reservation);
+    f.service.run_due_settled().await;
+    let ScheduleEvent::Upserted { task: shown } = changes.try_recv().unwrap() else {
+        panic!("expected the hold");
+    };
+    assert_eq!(
+        shown.last_run.as_ref().unwrap().detail.as_deref(),
+        Some(HELD_INTERRUPTED)
+    );
+    assert!(f.service.runs(&task.task_id).await.unwrap().is_empty());
+    assert_eq!(
+        deliver(&f.service, &secret, event(&secret, "opened")).await,
+        WebhookOutcome::Skipped
+    );
+    let history = f.service.runs(&task.task_id).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].outcome, ScheduleRunOutcome::Skipped);
+}
+
+#[tokio::test]
 async fn a_delivery_that_does_not_match_starts_nothing_and_blocks_nothing() {
     let (harness, gate) = FakeHarness::new().with_start_gate();
     let clock = Arc::new(ManualClock::at(Utc::now()));
