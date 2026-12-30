@@ -23228,8 +23228,10 @@ turn, because every place rein keeps is a row, and a turn is one row.
   hold ends: what waited in that thread is kept as Not sent, a notice says why, and Retry sends it. Sending it by
   itself would have put it before the missing one, and holding it on would have stopped the thread for good. What the
   person writes from then on goes. The unreadable reply stays stored, and the next start asks for it again. The
-  notice says so, as it is sent by itself then. A stored copy that cannot be read at the moment of a send is not
-  taken for one that never left, by a press on Retry neither: another window may have noted there that it went. It is
+  notice says so, as it is sent by itself then. Where storage does not even say which threads have
+  replies, the hold ends the same way, with a notice of its own. A stored copy that cannot be read at the moment of a send is not
+  taken for one that never left, by a press on Retry neither: another window may have noted there that it went. One that is gone once
+  it can be read was settled by another window, and is not written back. It is
   not written over, and a daemon that takes repeats twice gets nothing until it can be read. After two minutes the
   reply is May have been delivered, and only Send again sends it. Where the
   browser cannot even list what is stored, every thread is held for the same time, and then goes on. A browser that
@@ -23571,8 +23573,11 @@ deletes reads it again and decides.
   unknown outcome, any other was not sent. What another computer is, one rule says (`reached.ts`): another
   rein-connect machine or another journal, and without journals another host id. A restart, an update, a sign-in and
   another host name change nothing. A copied disk names the same journal. Where it says that it does not go on from
-  what this device read, nothing with an id is sent to it again, as the ids are in the history it lacks. Work of more
-  than one request passes the computer it began with to each (`client.computer`).
+  what this device read, nothing with an id is sent to it again, as the ids are in the history it lacks. That holds
+  beyond one request: a waiting reply and a start note how many histories the connection had lost before their first
+  copy (`historiesLost`). A reply then stays as May have been delivered, and a start looks for its thread in the list
+  and else says that nobody knows. A gap that was only too long looks the same, so a few more replies ask the person.
+  Work of more than one request passes the computer it began with to each (`client.computer`).
 - **A connection says which computer it is.** Its threads, images and unsaved edits are saved under the journal its
   hello named and the owner of that computer (ADR-323). Two computers restored from one disk name the same journal.
   They share nothing, and removing one leaves the other's. What a released version saved, by the journal alone, goes

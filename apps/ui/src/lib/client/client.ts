@@ -1603,8 +1603,15 @@ export class ReinClient {
   private reachedComputer = 0;
   /** The same as the listeners know it: a request made before they do is for the one before. */
   private knownComputer = 0;
-  /** How often a daemon came back without the history this client had read from it. */
-  private historiesLost = 0;
+  /** The last hello the listeners know, for {@link knownComputer}. */
+  private knownHello: Offers = {};
+  /**
+   * How often a daemon came back without the history this client had read from it: the
+   * ids it took before are in there. {@link request} sends nothing with an id again
+   * past such a loss. Who asks anew after a lost answer notes the number before the
+   * first copy, and holds to the same.
+   */
+  historiesLost = 0;
   terminalPaste = false;
   terminalPasteAck = false;
   workspaceUpdatesSupported = false;
@@ -3335,6 +3342,7 @@ export class ReinClient {
       this.heldAppearance = undefined;
       this.heldDamaged = undefined;
       this.knownComputer = this.reachedComputer;
+      this.knownHello = hello;
       emit([...this.readyListeners], ready);
       // One still unanswered closes its own replay first (`applySubscribeResult`).
       if (live() && this.subscribeAccepted) this.watchDamagedThreads();
