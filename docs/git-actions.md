@@ -448,8 +448,10 @@ When rollback is incomplete, even if a hook reset the index to a new HEAD,
 the error includes the saved original index
 and a command to inspect it in the checkout. rein keeps up to three per
 checkout in its data folder for four weeks. It never installs one by itself.
-If an existing index cannot be backed up, staging stops. A new repository
-with no index yet can make its first commit as usual.
+This also protects partially staged files when you leave **Include unstaged
+changes** off. If rein cannot preserve the existing index, the commit stops
+before any staging or hooks. A new repository with no index yet can make
+its first commit as usual.
 
 A hook can amend a commit after Git creates it. rein records the original
 ID in the branch reflog, even where reflogs are normally off. If the branch
@@ -520,8 +522,11 @@ the commit is refused before anything is staged, naming the git version.
 
 The destination shown for a push must be the only one Git will write to.
 If a remote has several push addresses, choose a remote with one destination.
-rein checks the resolved addresses again before a push and after fetching
-for a pull. Restacking uses the same check and checkout reservation. Opening
+rein checks the resolved addresses again before a push. Pull checks the
+fetch address before and after fetching. If that address differs from the
+push address, Pull needs a separate confirmation of the fetch address in
+the request. Refresh Git status and update older apps to send it.
+Restacking uses the same check and checkout reservation. Opening
 a pull request holds the reservation until the forge answers.
 
 **Push** publishes the current branch under its own name on the push remote:
@@ -593,6 +598,8 @@ metadata again on every read. Explicit
 commit and review reads can still publish a verified stat refresh (ADR-207).
 Apps that subscribe to status updates hear when another Git switches the
 branch or releases the checkout's index lock, including in a linked worktree.
+A commit in rein also refreshes open diffs against HEAD. Where the checkout
+has a HEAD reflog, rein watches it for commits made in a terminal.
 If the system cannot watch that folder, refresh on focus still works.
 
 Pre-push hooks have the same 30-minute safety limit as a commit. You can

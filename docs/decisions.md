@@ -22585,7 +22585,10 @@ every push, including on Windows. Hooks see the ID as the source ref.
    not rest on somebody else's approval. A missing GitHub review page
    leaves the verdict incomplete. The daemon withholds merge, auto-merge
    and queue entry while keeping the other permitted actions available.
-   Stack preflight checks the selected layers before the first merge.
+   Stack preflight checks the selected layers before the first merge,
+   including layers that are behind their temporary base. Incomplete
+   reviews pause the watch. A single thread notice explains why, without
+   starting an agent turn.
 6. **Where it goes is on screen, too.** The commit and the whole push address
    stand beside every button that pushes. A branch the daemon knows no
    destination for is not pushed, and no detected remote stands in for it. A
