@@ -23,13 +23,34 @@ export type ThreadPatch = {
   readonly fields: Fields;
   /** The daemon's values the patch was laid over, plus any it only watches. */
   readonly base: Fields;
-  /** The daemon accepted the action; its summary may still be on its way. */
+  /** What the thread asked of the person when the patch was laid. */
+  readonly hand?: Hand;
+  /** The action was answered; the summary that shows it may still be on its way. */
   readonly done: boolean;
   /** A drag or move: the list takes no other until it is answered. */
   readonly drop?: true;
-  /** A settle or archive, which gives way when the agent starts to work. */
-  readonly putsAway?: true;
 };
+
+/** The fields by which a thread asks for the person. */
+type Hand = Pick<ThreadSummary, "agent_state" | "needs_attention" | "pending_guest_requests">;
+
+export function handOf(live: ThreadSummary): Hand {
+  return {
+    agent_state: live.agent_state,
+    needs_attention: live.needs_attention,
+    pending_guest_requests: live.pending_guest_requests,
+  };
+}
+
+/** Whether the thread asks for the person in a way it did not when `then` was read. */
+function handRaised(live: ThreadSummary, then: Hand): boolean {
+  const asks = live.agent_state === "awaiting_approval" || live.agent_state === "error";
+  return (
+    (asks && live.agent_state !== then.agent_state) ||
+    (live.needs_attention && !then.needs_attention) ||
+    (live.pending_guest_requests ?? 0) > (then.pending_guest_requests ?? 0)
+  );
+}
 
 /** One computer's patches, by its own thread ids, oldest first. */
 export type PendingPatches = Record<ThreadId, readonly ThreadPatch[]>;
@@ -121,7 +142,14 @@ export function stillPending(
       for (const [field] of fields) held.add(field);
       kept.push(entry);
     };
-    if (patch.putsAway && settleRefused(live)) {
+    // The thread came to life under it: an agent at work is never settled, and
+    // nothing that newly needs the person may stay out of sight.
+    const settles = patch.fields.settled_override === "settled" || patch.fields.archived_at != null;
+    const hides = settles || patch.fields.snoozed_until != null;
+    if (
+      (settles && settleRefused(live)) ||
+      (hides && patch.hand !== undefined && handRaised(live, patch.hand))
+    ) {
       changed = true;
       continue;
     }

@@ -167,6 +167,7 @@ import {
 } from "./machines";
 import {
   changedFields,
+  handOf,
   type PendingPatches,
   shownThread,
   shownThreads,
@@ -5595,7 +5596,6 @@ export type PatchPlan = {
   /** Whether the daemon would take it now; false shows nothing early. */
   allowed?: (shown: ThreadSummary, daemonNow: number) => boolean;
   drop?: true;
-  putsAway?: true;
 };
 
 let nextPatchId = 1;
@@ -5675,9 +5675,9 @@ export function layPatches(plans: readonly PatchPlan[]): Array<number | null> {
         id,
         fields,
         base,
+        hand: handOf(live),
         done: false,
         ...(plan.drop ? { drop: true } : {}),
-        ...(plan.putsAway ? { putsAway: true } : {}),
       };
       patches[own] = [...(patches[own] ?? []), patch];
       next.set(key, patches);
@@ -5783,7 +5783,6 @@ function settlePlan(threadId: ThreadId): PatchPlan {
   return {
     changes: [{ threadId, change: (thread) => applyDrop(thread, "settled", now) }],
     allowed: canPutAway,
-    putsAway: true,
   };
 }
 
@@ -5798,7 +5797,6 @@ function archivePlan(threadId: ThreadId): PatchPlan {
     ],
     allowed: (shown, daemonNow) =>
       canPutAway(shown, daemonNow) && shown.parent_thread_id == null && shown.side_chat_of == null,
-    putsAway: true,
   };
 }
 
@@ -6720,7 +6718,7 @@ export async function dropThread(
           })),
       ],
       drop: true,
-      ...(settles ? { allowed: canPutAway, putsAway: true as const } : {}),
+      ...(settles ? { allowed: canPutAway } : {}),
     },
     request,
   );

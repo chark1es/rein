@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ThreadSummary } from "@/gen";
 import {
   changedFields,
+  handOf,
   shownThread,
   shownThreads,
   stillPending,
@@ -24,14 +25,9 @@ const row = (patch: Partial<ThreadSummary> = {}): ThreadSummary =>
 
 let nextId = 1;
 /** The patch that turns `live` (as it shows now) into `next`. */
-function patch(
-  live: ThreadSummary,
-  next: ThreadSummary,
-  shown: ThreadSummary = live,
-  extra: Partial<ThreadPatch> = {},
-): ThreadPatch {
+function patch(live: ThreadSummary, next: ThreadSummary, shown: ThreadSummary = live): ThreadPatch {
   const fields = changedFields(shown, next);
-  return { id: nextId++, fields, base: valuesOf(live, fields), done: false, ...extra };
+  return { id: nextId++, fields, base: valuesOf(live, fields), hand: handOf(live), done: false };
 }
 
 const settled = (thread: ThreadSummary, at = "2026-01-01T10:00:00.000Z"): ThreadSummary => ({
@@ -62,8 +58,26 @@ describe("a pending patch over the daemon's summary (ADR-296)", () => {
 
   it("lets a settle go when the agent starts to work", () => {
     const live = row();
-    const own = [patch(live, settled(live), live, { putsAway: true })];
+    const own = [patch(live, settled(live))];
     expect(stillPending(row({ active_turn_id: "turn_2" }), own)).toEqual([]);
+  });
+
+  it.each([
+    ["an approval or a question", { agent_state: "awaiting_approval" }],
+    ["a failure", { agent_state: "error" }],
+    ["a guest's message", { pending_guest_requests: 1 }],
+    ["anything the daemon says needs the person", { needs_attention: true }],
+  ] as const)("lets a snooze go at once for %s", (_label, news) => {
+    const live = row({ agent_state: "thinking" });
+    const own = [patch(live, { ...live, snoozed_until: "2999-01-01T00:00:00.000Z" })];
+    expect(stillPending(row({ agent_state: "running_tool" }), own)).toBe(own);
+    expect(stillPending({ ...live, ...news }, own)).toEqual([]);
+  });
+
+  it("keeps the snooze of a thread that asked for the person already", () => {
+    const live = row({ agent_state: "error", needs_attention: true });
+    const own = [patch(live, { ...live, snoozed_until: "2999-01-01T00:00:00.000Z" })];
+    expect(stillPending({ ...live, title: "Renamed" }, own)).toBe(own);
   });
 
   it("keeps an Undo pressed before the settle it undoes was seen, until both landed", () => {

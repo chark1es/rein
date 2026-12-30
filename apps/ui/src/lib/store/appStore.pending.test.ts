@@ -253,6 +253,14 @@ describe("Undo of an action still on its way", () => {
     expect(waiting()[0]?.body).toMatchObject({ type: "pin_thread", order_key: "c" });
   });
 
+  it("shows a thread again at once when it asks for the person before the snooze lands", () => {
+    seed([row("a", { agent_state: "thinking", working: true })]);
+    void snoozeThread("a", "2999-01-01T00:00:00.000Z");
+    expect(section("snoozed")).toEqual(["a"]);
+    summary("a", { agent_state: "awaiting_approval", needs_attention: true, working: false });
+    expect(section("active")).toEqual(["a"]);
+  });
+
   it("sends nothing when the action itself was refused", async () => {
     seed([row("a")]);
     void settleThread("a");
