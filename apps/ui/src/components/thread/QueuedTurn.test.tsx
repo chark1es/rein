@@ -186,6 +186,31 @@ describe("QueuedTurn", () => {
     }
   });
 
+  it.each([
+    ["Move up", "another message", { message_id: "qm_two" }, 1],
+    ["Move down", "another message", { message_id: "qm_two" }, 1],
+    ["Move up", "the message in another place", {}, 2],
+  ])("does nothing for %s when the row became %s under the finger", (name, _what, is, index) => {
+    const row = (changed: Partial<QueuedMessage> = {}, at = 1) => (
+      <QueuedTurn
+        threadId="th_one"
+        summary={summary()}
+        message={{ ...message, ...changed }}
+        index={at}
+        total={4}
+        editing={false}
+      />
+    );
+    const view = render(row());
+    const button = screen.getByRole("button", { name });
+    fireEvent.pointerDown(button);
+    view.rerender(row(is, index));
+    fireEvent.click(button, { detail: 1 });
+    expect(mock.moveQueuedMessage).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(mock.moveQueuedMessage).toHaveBeenCalledTimes(1);
+  });
+
   it.each<[string, Partial<QueuedMessage>, Partial<ThreadSummary>]>([
     ["other words", { text: "another thought" }, {}],
     ["other files", { attachments: [{ id: "b" }] as never }, {}],
