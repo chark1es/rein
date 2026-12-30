@@ -1573,7 +1573,13 @@ impl Forge for GitHubClient {
         let (pr, repository, reviews, viewer) = futures::try_join!(
             self.fetch_pr(repo, number),
             self.http.request(Method::GET, &repo_url, None, true),
-            self.review_pages(&reviews_url),
+            async {
+                Ok::<_, ForgeError>(
+                    optional_read(optional_deadline(), self.review_pages(&reviews_url))
+                        .await
+                        .and_then(Result::ok),
+                )
+            },
             async { Ok::<_, ForgeError>(self.get_json(&user_url).await.ok()) },
         )?;
         let scopes = token_scopes(&repository.headers);
@@ -1595,9 +1601,16 @@ impl Forge for GitHubClient {
         .filter(|(key, _)| repository[key].as_bool() != Some(false))
         .map(|(_, method)| method)
         .collect();
-        let queue = self
-            .merge_rules(repo, &text(&pr["base"], "ref"), &mut merge_methods)
-            .await?;
+        // Neither a missing page nor a known prefix proves the viewer
+        // still approves. A dismissal may be on the unread page. Leave
+        // reviewing and closing available, and refuse merging on this read.
+        let queue = if reviews.is_some() {
+            self.merge_rules(repo, &text(&pr["base"], "ref"), &mut merge_methods)
+                .await?
+        } else {
+            merge_methods.clear();
+            false
+        };
 
         let lacks_scope = scopes.is_some_and(|scopes| {
             !scopes.iter().any(|scope| scope == "repo")
@@ -1623,7 +1636,9 @@ impl Forge for GitHubClient {
         let push = may(&["push", "maintain", "admin"]);
         let manage = account.or(unless(own || push || may(&["triage"])));
         let review = account.or(own.then_some(ForgeActionBlock::OwnPullRequest));
-        let merge = account.or(unless(push)).or(if queue {
+        let merge = account.or(unless(push)).or(if reviews.is_none() {
+            Some(ForgeActionBlock::Checking)
+        } else if queue {
             Some(ForgeActionBlock::MergeQueue)
         } else {
             merge_block(&pr)
@@ -1636,7 +1651,9 @@ impl Forge for GitHubClient {
             head_repo: fork_name(repo, &pr["head"]["repo"]),
             merge_methods,
             merge,
-            approve: review.or(approved_head(&reviews, login.as_deref(), &head_sha)
+            approve: review.or(reviews
+                .as_ref()
+                .is_some_and(|reviews| approved_head(reviews, login.as_deref(), &head_sha))
                 .then_some(ForgeActionBlock::AlreadyApproved)),
             request_changes: review,
             manage,

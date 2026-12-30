@@ -5697,6 +5697,9 @@ pub(crate) async fn serve_all(
 }
 
 #[cfg(test)]
+pub(crate) use tests::disconnected_forge_write;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -8798,6 +8801,79 @@ mod tests {
         assert!(recording.sent.lock().unwrap().is_empty());
     }
 
+    /// Let the mock forge end a local session at a specific request.
+    /// Closing the last sender proves the dispatch task has finished.
+    pub(crate) async fn disconnected_forge_write(
+        forge: Arc<ForgeService>,
+        body: ClientRequest,
+        on_first_merge: impl FnOnce(watch::Sender<()>),
+    ) {
+        let (_data, mut state, _) = replay_fixture().await;
+        state.forge = forge;
+        let (conn, mut rx) = replay_connection(&state, 4);
+        on_first_merge(conn.reads.generation.clone());
+        assert!(conn.after_saves(1, 1, body).is_none());
+        drop(conn);
+        assert!(
+            rx.recv().await.is_none(),
+            "the expired session received an answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_and_open_pr_keep_the_grant_but_lose_the_reply_on_disconnect() {
+        let (_data, mut state, thread_id) = replay_fixture().await;
+        let (_server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let open = ClientRequest::ForgeOpenPr {
+            thread_id: thread_id.clone(),
+            repo: Some(repo),
+            title: "Open".into(),
+            body: String::new(),
+            base: "main".into(),
+            draft: false,
+            long_push: true,
+            expect: None,
+        };
+        for body in [
+            ClientRequest::GitPush {
+                thread_id,
+                set_upstream: true,
+                long_push: true,
+                expect: None,
+            },
+            open.clone(),
+        ] {
+            let (mut conn, mut rx) = replay_connection(&state, 4);
+            let key = [62; 32];
+            state
+                .devices
+                .insert_scoped("publish", key, vec![body.required_scope()])
+                .unwrap();
+            conn.origin = SessionOrigin::secure(key);
+            let gate = reads::Gate::new(&conn, &body).unwrap();
+            gate.ready().await.unwrap();
+            checked_task(gate.work_permission(&body), async {
+                check_effect().unwrap();
+                conn.reads.cancel();
+                check_effect().unwrap();
+                assert!(gate.permission().unwrap().check().is_err());
+                assert!(gate.answer(1, "private".into()).await.is_err());
+                assert!(rx.try_recv().is_err());
+                state.devices.remove_key(&key).1.unwrap();
+                assert!(check_effect().is_err());
+            })
+            .await;
+        }
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let gate = reads::Gate::new(&conn, &open).unwrap();
+        let work = gate.work_permission(&open).unwrap();
+        conn.reads.cancel();
+        work.check().unwrap();
+        state.forge.remove_account("acct_pr").unwrap();
+        assert!(work.check().is_err());
+    }
+
     #[tokio::test]
     async fn a_recorded_start_survives_engine_replacement_but_not_grant_removal() {
         let (_data, state, _) = replay_fixture().await;
@@ -8845,6 +8921,25 @@ mod tests {
         );
         drop(held);
         drop(wait.await);
+    }
+
+    #[tokio::test]
+    async fn a_deferred_answer_charges_its_bytes_until_the_writer_drops_it() {
+        let (_data, state, _) = replay_fixture().await;
+        let (conn, mut rx) = replay_connection(&state, 4);
+        let replies = conn.reads.replies.clone();
+        let capacity = replies.available_permits();
+        assert!(
+            conn.after_saves(1, 1, ClientRequest::ListWorktrees)
+                .is_none()
+        );
+        let reply = rx.recv().await.unwrap();
+        let Outbound::Reply { text, .. } = &reply else {
+            panic!("expected a charged reply")
+        };
+        assert_eq!(replies.available_permits(), capacity - text.len());
+        drop(reply);
+        let _all = replies.acquire_many(capacity as u32).await.unwrap();
     }
 
     #[tokio::test]
@@ -8934,6 +9029,26 @@ mod tests {
         })
         .await;
         assert!(saved.is_err());
+        assert_eq!(state.worktree_settings.get().branch_prefix, before);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_never_passed_the_save_queue_is_cancelled_with_the_session() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let mut settings = state.worktree_settings.get();
+        let before = settings.branch_prefix.clone();
+        settings.branch_prefix = "unstarted/".into();
+        let held = connection.reads.turn(true);
+        assert!(
+            connection
+                .after_saves(1, 1, ClientRequest::SetWorktreeSettings { settings })
+                .is_none()
+        );
+        connection.reads.cancel();
+        drop(held);
+        drop(connection);
+        assert!(rx.recv().await.is_none());
         assert_eq!(state.worktree_settings.get().branch_prefix, before);
     }
 

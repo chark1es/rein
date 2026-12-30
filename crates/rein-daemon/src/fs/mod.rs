@@ -1225,7 +1225,7 @@ impl FsService {
                 // The working-tree side is bounded exactly like an editor read:
                 // an oversized file is reported as too large instead of being
                 // loaded.
-                let working = working_side(path.as_deref());
+                let working = working_git_side(&root, &rel_path, path.as_deref())?;
                 let mut too_large = working.too_large;
                 // `HEAD:./path` is relative to the workspace, which can be a
                 // subdirectory of the repository; go through the repository
@@ -1356,7 +1356,7 @@ impl FsService {
                 })
             }
             DiffAgainst::Base { base } => {
-                let working = working_side(path.as_deref());
+                let working = working_git_side(&root, &rel_path, path.as_deref())?;
                 let repo = git::repository_root(&root).ok_or_else(|| {
                     FsError::NotFound("This workspace is not a git repository.".into())
                 })?;
@@ -1843,6 +1843,22 @@ struct WorkingSide {
     after: Option<String>,
     /// The bytes are not text.
     binary: bool,
+}
+
+fn working_git_side(root: &Path, rel: &str, path: Option<&Path>) -> Result<WorkingSide, FsError> {
+    let working = working_side(path);
+    if !working.present
+        && let Some(path) = path
+        && let Some(after) = git_diff::working_gitlink(root, rel, path)?
+    {
+        return Ok(WorkingSide {
+            too_large: false,
+            present: true,
+            after: Some(after),
+            binary: false,
+        });
+    }
+    Ok(working)
 }
 
 fn working_side(path: Option<&Path>) -> WorkingSide {

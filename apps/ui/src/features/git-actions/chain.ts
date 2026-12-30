@@ -152,7 +152,10 @@ export const NO_MESSAGE = "\u0000git.failed";
 
 /** A transport failure gives no evidence about what reached the remote. */
 export function unconfirmedPush(cause: unknown): boolean {
-  if (cause instanceof ReinRequestError && clientSource(cause.proto)) return true;
+  if (cause instanceof ReinRequestError) {
+    if (cause.proto.code === "delivery_unclear" || clientSource(cause.proto)) return true;
+  }
+  // Older daemons described an interrupted push only in the message.
   return /may have landed|may or may not have reached|timed out|connection (?:lost|closed)/i.test(
     describeError(cause),
   );

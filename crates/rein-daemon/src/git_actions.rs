@@ -212,6 +212,9 @@ pub enum GitActionError {
     /// The remote rejected the credential.
     #[error("{0}")]
     Unauthorized(String),
+    /// Git started publishing but could not confirm the remote result.
+    #[error("{0}")]
+    PushUnconfirmed(String),
     /// A git command failed.
     #[error("{0}")]
     Git(String),
@@ -262,6 +265,10 @@ impl GitActionError {
                 ProtoErrorCode::Unauthorized,
                 "Sign in to the git remote in a terminal, then push again.",
             ),
+            Self::PushUnconfirmed(_) => (
+                ProtoErrorCode::DeliveryUnclear,
+                "Check the remote branch before trying again.",
+            ),
             Self::Git(_) => (
                 ProtoErrorCode::Internal,
                 "Read the git message above, fix it in the workspace and try again.",
@@ -295,6 +302,7 @@ impl GitActionError {
             Self::InvalidRequest(message) => Self::InvalidRequest(add(message)),
             Self::Conflict(message) => Self::Conflict(add(message)),
             Self::Unauthorized(message) => Self::Unauthorized(add(message)),
+            Self::PushUnconfirmed(message) => Self::PushUnconfirmed(add(message)),
             Self::Git(message) => Self::Git(add(message)),
             Self::Local(message) => Self::Local(add(message)),
             Self::Locked { .. } => Self::Conflict(add(self.to_string())),
@@ -1908,7 +1916,7 @@ impl RemotePin {
     }
 
     pub(crate) fn after_push(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
-        self.verify(workspace, remote).map_err(|_| GitActionError::Conflict(
+        self.verify(workspace, remote).map_err(|_| GitActionError::PushUnconfirmed(
             "The remote address changed or could not be verified during the push. The push may have landed. Check both destinations before retrying.".into()
         ))
     }
@@ -2268,8 +2276,10 @@ fn undo_staging(
     };
     if !commit_target(workspace, &budget).is_ok_and(|now| now == *target) {
         return recover(match backup.still_staged(workspace, STATUS_TIMEOUT) {
-            // The commit landed after all, or what moved the branch took them.
-            Some(false) => return error,
+            // A hook can reset the index to a different HEAD, losing
+            // partial staging even though the new index is clean. A clean
+            // index alone does not prove that our commit landed.
+            Some(false) => error,
             Some(true) => error.with_note(
                 "The files rein staged for this commit are still staged, because the branch or its last commit may have changed meanwhile.",
             ),
@@ -3515,7 +3525,7 @@ fn push_result(output: Result<git::RawOutput, String>) -> Result<(), GitActionEr
                     )
                 }) =>
         {
-            Err(GitActionError::Git(format!(
+            Err(GitActionError::PushUnconfirmed(format!(
                 "the connection broke off during the push, so it may or may not have reached the remote; check the remote branch before pushing again: {}",
                 tail(&rein_forge::redact(&redact_url_credentials(&stderr)))
             )))

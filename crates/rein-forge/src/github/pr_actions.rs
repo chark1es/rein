@@ -14,7 +14,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use super::{GitHubClient, encode_segment, graphql_rate_limit};
-use crate::common::{optional_text, text, validate_repo};
+use crate::common::{optional_deadline, optional_read, optional_text, text, validate_repo};
 use crate::error::{ForgeError, Result};
 use crate::pr_actions::{branch_in_use, branch_moved, guard};
 use crate::pulls::{MergeRequest, full_sha};
@@ -80,7 +80,32 @@ impl GitHubClient {
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<ForgePrLifecycle> {
-        Ok(self.lifecycle(repo, number).await?.lifecycle)
+        let mut now = self.lifecycle(repo, number).await?.lifecycle;
+        let merges = |kind: &ForgePrActionKind| {
+            matches!(
+                kind,
+                ForgePrActionKind::Merge
+                    | ForgePrActionKind::JoinMergeQueue
+                    | ForgePrActionKind::EnableAutoMerge
+            )
+        };
+        if now.actions.iter().any(merges) {
+            let snapshot = self.snapshot(repo, number);
+            let reviews = snapshot
+                .reviews
+                .complete
+                .get_or_init(|| self.fetch_reviews(repo, number, &snapshot.reviews));
+            if !matches!(
+                optional_read(optional_deadline(), reviews).await,
+                Some(Ok(_))
+            ) {
+                now.actions.retain(|kind| !merges(kind));
+                now.merge_blocked = Some(ForgeMergeBlock::Reviews);
+                now.merge_methods.clear();
+                now.default_merge_method = None;
+            }
+        }
+        Ok(now)
     }
 
     async fn lifecycle(&self, repo: &ForgeRepoRef, number: u32) -> Result<Read> {

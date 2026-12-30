@@ -238,6 +238,53 @@ async fn a_push_during_the_merge_is_named_as_one() {
 }
 
 #[tokio::test]
+async fn github_keeps_review_and_close_when_a_later_page_fails_or_never_ends() {
+    for truncated in [false, true] {
+        let (server, client) =
+            github(github_pr(SEEN, json!({})), github_repository(), json!([])).await;
+        let repo = repo(ForgeKind::GitHub, &server);
+        let link = format!(
+            "<{}{GITHUB}/pulls/7/reviews?page=2>; rel=\"next\"",
+            server.uri()
+        );
+        Mock::given(method("GET"))
+            .and(path(format!("{GITHUB}/pulls/7/reviews")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Link", link.as_str())
+                    .set_body_json(json!([{
+                        "state":"APPROVED","user":{"login":"bob"},"commit_id":SEEN
+                    }])),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        if !truncated {
+            Mock::given(method("GET"))
+                .and(path(format!("{GITHUB}/pulls/7/reviews")))
+                .and(wiremock::matchers::query_param("page", "2"))
+                .respond_with(ResponseTemplate::new(403))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        let actions = client.pr_actions(&repo, 7).await.unwrap();
+        assert!(
+            actions.approve.available
+                && actions.request_changes.available
+                && actions.close.available
+        );
+        assert_eq!(actions.merge.block, Some(ForgeActionBlock::Checking));
+        assert!(
+            act_on_pr(&client, &repo, 7, SEEN, &merge(ForgeMergeMethod::Merge))
+                .await
+                .is_err()
+        );
+        assert!(writes(&server).await.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn github_says_why_a_merge_is_unavailable_and_never_sends_it() {
     for (change, block) in [
         (

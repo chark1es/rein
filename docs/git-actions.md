@@ -444,7 +444,8 @@ mode handling with hooks off. Only the real add runs clean filters such as
 Git LFS. Where a filter prevents the preview,
 rein leaves staging alone after a failure.
 
-When rollback is incomplete, the error includes the saved original index
+When rollback is incomplete, even if a hook reset the index to a new HEAD,
+the error includes the saved original index
 and a command to inspect it in the checkout. rein keeps up to three per
 checkout in its data folder for four weeks. It never installs one by itself.
 If an existing index cannot be backed up, staging stops. A new repository
@@ -465,8 +466,9 @@ whitespace cleanup only when Git would remove text you entered. On Unix a
 space at either end of a selected file name is part of the name.
 
 The status, generated messages and branch review show submodule commit
-changes even when `diff.ignoreSubmodules=all`. Uncommitted edits inside the
-submodule belong to its own checkout.
+changes even when `diff.ignoreSubmodules=all`. The diff shows the old and
+new commit IDs. Uncommitted edits inside the submodule belong to its own
+checkout.
 
 A message that **Generate** is still writing goes into the panel only while nothing
 newer took its place: typing, a commit and another **Generate** each drop it. Closing

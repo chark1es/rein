@@ -22493,8 +22493,12 @@ Each page carries the cursor for continuing where it left off.
 Queued work checks the device's permission, engine and thread again after
 waiting and before replying. An account-backed read verifies its account
 generation when publishing. Disconnect and engine replacement cancel
-outstanding reads. A save already writing finishes in order and is audited. The old engine cannot install a new PR reader or reply through the new
-engine. A blocking system call already in progress can still finish.
+outstanding reads and writes still waiting for earlier saves. Once a write
+passes its dispatch check, losing the session cannot interrupt it halfway.
+A stack merge can finish retargeting its dependents. Device, scope and
+account checks still apply at each step. A save already writing finishes
+in order and is audited. Only the original session and engine can receive
+the answer or install a PR reader. A blocking system call already in progress can still finish.
 
 A hello with `workspace_updates` lets a client request late Git badges with a
 listing id and opt into status invalidations. The client matches badges to
@@ -22546,7 +22550,10 @@ every push, including on Windows. Hooks see the ID as the source ref.
    time is kept with the tree when the tab is left.
 5. **Reviews that were not all read hold what merges, and nothing else.**
    `mayAct` got two acts of its own for that, since closing or approving does
-   not rest on somebody else's approval.
+   not rest on somebody else's approval. A missing GitHub review page
+   leaves the verdict incomplete. The daemon withholds merge, auto-merge
+   and queue entry while keeping the other permitted actions available.
+   Stack preflight checks the selected layers before the first merge.
 6. **Where it goes is on screen, too.** The commit and the whole push address
    stand beside every button that pushes. A branch the daemon knows no
    destination for is not pushed, and no detected remote stands in for it. A
@@ -23257,7 +23264,8 @@ reflogs for that command even where logging is off. A hook can amend the
 commit, so a match on its parent alone is insufficient. The app pins any
 subsequent push to the original ID.
 Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
-A forge request after a push retains its own time allowance.
+A forge request after a push retains its own time allowance. Closing the
+app after dispatch does not cancel either step. Revoking access still does.
 
 For a rejected commit, compare four versions of the index. Start with the
 original, predict what add would stage without hooks, then inspect the real
@@ -23282,7 +23290,8 @@ Admit at most eight shared Git read jobs at a time across workspaces. Passive
 jobs take at most four slots. A blocking worker owns its slot until it exits.
 Passive status reads back off on the actual worktree's index lock and never
 install their private refresh. A persistent lock leaves status readable with
-writes disabled. Cache up to 16 validated private refreshes within 32 MiB.
+writes disabled. Subsequent passive reads skip the wait for an unchanged
+lock, retaining at most 32 lock stamps. Cache up to 16 validated private refreshes within 32 MiB.
 Check the original index bytes and stamp, preserve the private mtime and let
 Git recheck working files on every read. Disable reuse when ctime is
 untrusted or stat checks are minimal. Watch the directory containing HEAD for clients

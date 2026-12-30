@@ -55,7 +55,7 @@ impl<'a> Publish<'a> {
         crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
         let output = git::run_long_write(&mut command, cancel, limit);
         if output.is_err() {
-            return Err(GitActionError::Git("Git stopped without confirming the push. It may have landed. Check the remote branch before trying again.".into()));
+            return Err(GitActionError::PushUnconfirmed("Git stopped without confirming the push. It may have landed. Check the remote branch before trying again.".into()));
         }
         self.pin.after_push(self.dir, self.remote)?;
         push_result(output)
@@ -75,7 +75,7 @@ impl<'a> Publish<'a> {
             .into(),
         );
         self.send(args, limit, cancel).map_err(|error| {
-            if self.recurse && error.to_string().to_ascii_lowercase().contains("submodule") {
+            if self.recurse && !matches!(error,GitActionError::PushUnconfirmed(_)) && error.to_string().to_ascii_lowercase().contains("submodule") {
                 GitActionError::Conflict(format!("This push covers only the parent branch. Publish the listed submodule commits separately. {error}"))
             } else {
                 error
