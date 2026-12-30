@@ -115,7 +115,7 @@ let edits = NO_EDITS;
 const listeners = new Set<() => void>();
 /** Comments and edits whose words were changed in this window, by id. */
 const writtenHere = new Set<string>();
-/** New comments that were typed at in this window, by their place. */
+/** New comments with words of this window that are not stored yet, by their place. */
 const typedHere = new Set<string>();
 /** Comments that go on under another id, by the one they had. */
 const became = new Map<string, string>();
@@ -192,7 +192,11 @@ const kept = createKeptWork<KeptReview>("ide-review", {
   partOf: ([threadId = "", part, id = ""]) => (part === "edit" ? [threadId, "comment", id] : null),
   // Words that are stored are not only this window's any more: whoever ends the comment
   // has seen them, or leaves it as it is.
-  onStored(_hostKey, [, , id = ""], value) {
+  onStored(hostKey, [threadId = "", , id = "", scope = ""], value) {
+    if (value.kind === "draft") {
+      const place = { computer: hostKey, threadId: threadId as ThreadId, path: id || null, scope };
+      if (drafts.get(placeKey(place)) === value.draft) typedHere.delete(placeKey(place));
+    }
     if (value.kind === "edit" && edits[id] === value.text) writtenHere.delete(id);
     if (value.kind === "comment" && !(id in edits)) {
       const [now] = commentsNow([{ id }]);
@@ -484,7 +488,9 @@ function changedElsewhere(
     if (!leaving.has(id)) goneElsewhere(id, over);
     return false;
   }
-  if (discarded && kind === "edit") {
+  // Saved or given up in the window that has it, too: kept here, it would go in place of
+  // the comment's newer words. Words typed here since stay.
+  if (kind === "edit" && (discarded || (!value && isRemoved && !writtenHere.has(id)))) {
     const { [id]: _edit, ...rest } = edits;
     edits = rest;
     emit();

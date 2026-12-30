@@ -138,8 +138,9 @@ are there once the computer answers.
   simply saved.
 - **Another branch is named.** When the folder is on another branch than the one you began an edit on, a
   line above the editor says both.
-- **They go when you save, send, close without saving or delete them.** Signing out forgets all of them,
-  and removing a computer on this device forgets that computer's, in every window. So does a month
+- **They go when you save, send, close without saving or delete them.** Signing out forgets all of them.
+  Only what is open on this device's own computer, or on one paired with it, stays open in the page, and is kept
+  again from its next connection on. Removing a computer on this device forgets that computer's, in every window. So does a month
   without a change, also while the app stays open. Changing the edit of a comment counts for the comment.
 - **A computer that refuses this device hides them.** The notice after the thread list offers them for
   copying or discarding. After 7 days the version an edit was based on goes, and the lines a comment
