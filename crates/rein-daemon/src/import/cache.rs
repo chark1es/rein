@@ -17,15 +17,36 @@ pub(super) struct HeadCache(Arc<Mutex<Entries>>);
 struct Entries {
     // Candidate includes source, path, size and modification time.
     previews: HashMap<Candidate, Result<Peek, SkipReason>>,
+    // A hint for the next full scan, independent of preview eviction.
+    // Never reorder the candidates themselves: newest copies must win.
+    resume: Option<(u64, bool)>,
     oldest: VecDeque<Candidate>,
     #[cfg(test)]
     reads: usize,
 }
 
 impl HeadCache {
+    pub(super) fn search_start(&self, candidates: &[Candidate]) -> usize {
+        let resume = self.0.lock().unwrap_or_else(|p| p.into_inner()).resume;
+        let Some((key, after)) = resume else {
+            return 0;
+        };
+        candidates
+            .iter()
+            .position(|file| super::revision(file) == key)
+            .map(|index| index + usize::from(after))
+            .filter(|index| *index < candidates.len())
+            .unwrap_or(0)
+    }
+
+    pub(super) fn resume_search(&self, next: Option<(u64, bool)>) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).resume = next;
+    }
+
     pub(super) fn preview(
         &self,
         file: &Candidate,
+        budget: &super::Budget,
         read: impl FnOnce() -> Result<Peek, SkipReason>,
     ) -> Result<Peek, SkipReason> {
         let cached = {
@@ -48,6 +69,9 @@ impl HeadCache {
         }
         // Never keep a transient read failure, or hold a lock over I/O.
         let result = read();
+        if budget.deferred.get() {
+            return result;
+        }
         let mut bytes = file.path.as_os_str().len() * 2;
         match &result {
             Ok(head) => {

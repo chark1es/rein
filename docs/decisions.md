@@ -23076,11 +23076,16 @@ Charge decoded bytes, including rewind history, to the 4 GiB project budget.
 Check each predecessor's session id and declared base again when reading
 its prefix. If an inherited working folder is gone, keep its messages with
 a warning when the current checkout can be verified. If the initial folder
-is gone, continue the same scan beyond the 200-line preview until a usable
-folder appears or the transcript ends, within the line and byte limits. Cache
-the preview until a missing folder returns, the chosen folder disappears or
-the transcript changes. Allow one minute for the picker or a batch start
-to respond while discovery runs. Outside Git, keep the first usable folder as the
+is gone, share 256 MiB of decoded bytes per scan across both formats for
+folder searches beyond the first 200 lines. Start with the newest files.
+On exhaustion use the original preview without caching it. On the next scan
+give the interrupted file a full allowance, or move on if it already used
+one by itself. Keep examining previews in order so newer copies still win.
+Cache completed previews until a missing folder returns, the chosen folder
+disappears or the transcript changes. Allow one minute for the picker or a
+batch start to respond. Run at most two full scans at a time on dedicated
+threads and cancel discovery when the request ends.
+Outside Git, keep the first usable folder as the
 project when visiting its descendants.
 A nested Git checkout is still a different project. Check the Downloads
 exclusion before treating any visit as a subfolder of the project.

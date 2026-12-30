@@ -152,7 +152,7 @@ impl Lookup {
                 }
                 older = None;
             }
-            let located = match examine(&candidate, &self.home, &self.imported, &mut heads) {
+            let located = match examine(&candidate, &self.home, &self.imported, &mut heads, true) {
                 Examined::Located(located) => *located,
                 Examined::Hidden => continue,
                 Examined::Commands => {

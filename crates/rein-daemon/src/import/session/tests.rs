@@ -1397,6 +1397,77 @@ async fn discovery_stops_when_the_late_folder_completes_the_preview() {
 }
 
 #[tokio::test]
+async fn one_folder_search_budget_serves_both_harnesses_newest_first() {
+    let mut f = Fixture::new().await;
+    let later = f.workspace.clone();
+    f.workspace = f.home.join("gone");
+    let visit = serde_json::json!({"type":"progress","cwd":later});
+    let tail = format!("{visit}\n");
+    let claude = f.claude("first", Some("first"), "First", 10);
+    let codex = f.codex(Some("second"), "Second", 20);
+    for (path, age) in [(&claude, 10), (&codex, 20)] {
+        let body = std::fs::read_to_string(path).unwrap();
+        let filler = "bad\n".repeat(198);
+        std::fs::write(path, format!("{body}{filler}{tail}")).unwrap();
+        written(path, age);
+    }
+    let scan = || {
+        scan_blocking(
+            &f.home,
+            &f.home.join(".claude"),
+            &f.home.join(".codex"),
+            &ImportedSources::default(),
+            &HashSet::new(),
+            Heads {
+                cache: f.import.cache.clone(),
+                search_spent: FOLDER_SEARCH_BYTES - tail.len() as u64,
+                ..Heads::default()
+            },
+        )
+    };
+    let first = scan();
+    assert_eq!(first.scan.projects[0].importable, 1);
+    let newest = &first.groups.values().next().unwrap().files[0].candidate;
+    assert_eq!(newest.source, ImportSource::ClaudeCode);
+    assert_eq!(f.import.cache.reads(), 2);
+    assert_eq!(scan().scan.projects[0].importable, 2);
+    assert_eq!(f.import.cache.reads(), 3);
+
+    // Even if the newest search cannot finish in a whole scan, it must
+    // not take the allowance every time and starve the older transcript.
+    let body = std::fs::read_to_string(&claude).unwrap();
+    std::fs::write(&claude, body.replace(&tail, &format!("{{}}\n{tail}"))).unwrap();
+    written(&claude, 5);
+    written(&codex, 30);
+    assert!(scan().scan.projects.is_empty());
+    let next = scan();
+    let older = &next.groups.values().next().unwrap().files[0].candidate;
+    assert_eq!(older.source, ImportSource::Codex);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_partial_folder_search_returns_the_original_preview() {
+    let f = Fixture::new().await;
+    let old = f.home.join("gone");
+    let path = f.claude_in(&old, "copy", None, "Start", 10);
+    let body = std::fs::read_to_string(&path).unwrap();
+    let id = serde_json::json!({"type":"progress","sessionId":"late"});
+    let visit = serde_json::json!({"type":"progress","cwd":f.workspace});
+    let tail = format!("{id}\n{visit}");
+    // The cut lands after a valid JSON prefix of a malformed line.
+    std::fs::write(&path, format!("{body}{}{tail}broken\n", "{}\n".repeat(198))).unwrap();
+    let budget = Budget::new(MAX_FILE_BYTES);
+    budget.search.set(tail.len() as u64);
+    let preview = claude::peek(&path, &budget).unwrap();
+    assert_eq!(preview.cwd, old);
+    assert!(!preview.named_session);
+    assert_eq!(budget.search.get(), 0);
+    assert!(budget.deferred.get());
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_transcript_without_a_folder_is_read_once_until_it_grows() {
     let f = Fixture::new().await;
     let path = f.claude("late", Some("late"), "Start", 10);

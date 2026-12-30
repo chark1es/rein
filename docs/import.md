@@ -160,8 +160,13 @@ newest first. Only conversations with a visible request or reply that have
 yet to be imported count toward these limits. Discovery
 looks past the first 200 lines when it has seen only setup or commands,
 when a transcript has yet to name its session, or when it has yet to name
-a usable folder. A renamed copy
-therefore appears under its original session ID when one is available.
+a usable folder. A renamed copy therefore appears under its original
+session ID when one is available.
+
+Across both formats, one scan reads up to 256 MiB of additional decoded
+data to find missing folders, newest conversations first. If that runs
+out, the next scan gives unfinished searches priority. A folder more
+than 256 MiB beyond a single preview remains out of reach.
 
 Scans and starts run in the background so the connection can still handle
 other requests. The daemon keeps up to 4,096 small previews in memory and
