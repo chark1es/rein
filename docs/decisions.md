@@ -23561,7 +23561,9 @@ to the named branch. Never repeat a real push after an uncertain result.
 Record the original commit with a transaction-specific reflog action. Enable
 reflogs for that command even where logging is off. A hook can amend the
 commit, so a match on its parent alone is insufficient. The app pins any
-subsequent push to the original ID.
+subsequent push to the original ID. If Git times out during commit, look
+for that transaction before recovering the index. Report a recorded commit
+as usual, and an unverified result as uncertain.
 Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
 A forge request after a push retains its own time allowance. Closing the
 app after dispatch does not cancel either step. Revoking access still does.
