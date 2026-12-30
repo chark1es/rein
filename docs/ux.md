@@ -654,7 +654,9 @@ The desktop banner and the phone's line under Inbox read the same model and say 
 
 The open thread waits before it says anything too (ADR-297). For the first 3 s of a drop, the live
 line, Stop, the composer, the approval buttons and Usage stay as they are: a Stop, a steer or an answer
-pressed meanwhile is held until the link is back, and names the turn or question it is for. The 3 s start
+pressed meanwhile is held until the link is back, and names the turn or question it is for. A thread that
+only waits has no turn to name, so its Stop goes at once. A steer whose turn is over by then is not sent:
+it stays in the thread as Not sent, with Retry. The 3 s start
 over when the page is shown again, so coming back to the phone does not flash a paused thread. A client
 that stopped retrying shows at once.
 

@@ -22054,20 +22054,29 @@ state and back, and at launch showed one computer out of several.
   event never moves the cursor past a hole.
 - **A drop is shown after three seconds.** `useLinkDown()` is the one answer for the open thread, the
   composer, approvals and Usage: at once when the client gave up, after 3 s while it reconnects, never for a
-  first connect that has not failed. It decides what is shown and offered, not what is sent. Settings keeps
+  first connect that has not failed. It decides what is shown and offered, not what is sent. A Stop with no turn
+  to name is the exception: held for the reconnect it could stop a later turn, so it is offered and sent only
+  while connected. A steer that waited, a reload included, keeps the turn it was for. If that turn is over by the
+  time the live list is read, the text stays as Not sent for the person to decide. Settings keeps
   an open section mounted for the whole visit and waits 10 s before it calls a computer unreachable.
 - **Every known computer is there at launch.** The computers the last complete account read kept are saved in
   `localStorage` with their pinned daemon keys, for one account, device and rein-connect. They are dialed only
   if they pass the rules again: not removed here, not last seen switched off, and vouched for by the account or
   still on the list of compared codes with that key. The next complete read decides, and one without the
-  account's devices (which carry the keys) decides nothing. Saved copies of every computer are kept current.
+  account's devices (which carry the keys) decides nothing. A computer already in front goes too when the answer
+  withdraws its trust: this device is no longer linked, or the key it publishes was never compared. One that
+  refuses this device loses its rows, saved threads, images and launch entry, in front or behind. Saved copies of
+  every computer are kept current, and forgetting one computer never stops the saves of another.
 - **An app put away does not dial.** On Android a drop is left alone until the app is back, unless a reply, a
   start or an upload waits for that computer.
 - **A late tick means the device slept.** The transport compares the wall clock with the time each tick was
   due, on a page in view, and runs the resume path (ADR-113) on every platform.
 - **Chat images are kept beside the saved threads.** They have a database of their own, because an older
   build cannot open a thread database with a newer version, and could then neither show nor delete it.
-  Orphans an older build leaves are dropped at the next start.
+  Orphans an older build leaves are dropped at the next start. A sign-out empties that database in one
+  transaction that also names a new generation, and every write checks it, so a tab left open cannot put
+  anything back. Saved threads check a mark in `localStorage` the same way. A saved message keeps an image's
+  address apart from its id, to look on this device only: nothing that asks a computer reads it.
 
 ### Consequences
 
