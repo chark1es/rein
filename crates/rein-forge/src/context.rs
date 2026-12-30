@@ -103,7 +103,7 @@ pub fn pr_context_for_agent(
     let _ = writeln!(out);
     let _ = writeln!(out, "## Description");
     let _ = writeln!(out);
-    let body = pr.body.trim();
+    let body = rein_protocol::trim_message(&pr.body);
     if body.is_empty() {
         let _ = writeln!(out, "_(no description)_");
     } else {
@@ -250,7 +250,7 @@ fn write_thread(out: &mut String, thread: &ForgeReviewThread, spent: &mut usize)
             let _ = writeln!(out, "- _further comments omitted_");
             break;
         }
-        let body = truncate(comment.body.trim(), MAX_COMMENT);
+        let body = truncate(rein_protocol::trim_message(&comment.body), MAX_COMMENT);
         *spent = spent.saturating_add(body.len());
         let _ = writeln!(out, "- **@{}** wrote:", one_line(&comment.author));
         write_quote(out, "  ", &body);

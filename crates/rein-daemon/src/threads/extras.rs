@@ -388,7 +388,7 @@ impl ThreadManager {
         question: &str,
         side_start_id: Option<String>,
     ) -> Result<ForkedThread, ManagerError> {
-        let question = question.trim();
+        let question = rein_protocol::trim_message(question);
         if question.is_empty() {
             return Err(ManagerError::InvalidRequest(
                 "a side question cannot be empty".into(),

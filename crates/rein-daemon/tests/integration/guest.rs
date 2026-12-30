@@ -465,7 +465,7 @@ async fn a_guest_reads_the_thread_and_sends_a_request_the_owner_approves() {
 
     // A guest submits a message; nothing runs yet.
     let message = GuestMessageInput {
-        text: "please check the logs".into(),
+        text: "\n    please check the logs\n    and report back  ".into(),
         attachments: Vec::new(),
     };
     let (status, body) = browser.post("/messages", &message).await;
@@ -475,7 +475,10 @@ async fn a_guest_reads_the_thread_and_sends_a_request_the_owner_approves() {
     let mut saw_request = false;
     for _ in 0..20 {
         if let Event::GuestRequested { request, .. } = owner.next_event().await {
-            assert_eq!(request.text, "please check the logs");
+            assert_eq!(
+                request.text,
+                "    please check the logs\n    and report back"
+            );
             saw_request = true;
             break;
         }
@@ -521,7 +524,9 @@ async fn a_guest_reads_the_thread_and_sends_a_request_the_owner_approves() {
             Event::ItemCompleted {
                 item: rein_protocol::Item::Message { role, text, .. },
                 ..
-            } if role == rein_protocol::MessageRole::User && text == "please check the logs" => {
+            } if role == rein_protocol::MessageRole::User
+                && text == "    please check the logs\n    and report back" =>
+            {
                 ran = true;
             }
             Event::GuestRequestResolved { sent: true, .. } => resolved = true,
