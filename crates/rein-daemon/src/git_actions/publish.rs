@@ -74,7 +74,7 @@ impl<'a> Publish<'a> {
             }
             .into(),
         );
-        self.send(args, limit,cancel).map_err(|error| {
+        self.send(args, limit, cancel).map_err(|error| {
             if self.recurse && error.to_string().to_ascii_lowercase().contains("submodule") {
                 GitActionError::Conflict(format!("This push covers only the parent branch. Publish the listed submodule commits separately. {error}"))
             } else {

@@ -941,9 +941,9 @@ async fn publishing<T: Send + 'static>(
     }
     loop {
         tokio::select! {
-            result=&mut job=>return result,
-            _=tokio::time::sleep(Duration::from_secs(1))=>{
-                if crate::server::check_effect().is_err(){
+            result = &mut job => return result,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                if crate::server::check_effect().is_err() {
                     running.0.cancel();
                     return job.await;
                 }
@@ -1296,12 +1296,7 @@ fn ensure_commit_target(
     budget: &CommitBudget,
     action: &str,
 ) -> Result<(), GitActionError> {
-    if let Some(operation) = operation_in_progress(workspace, budget.read()?) {
-        return Err(GitActionError::Conflict(format!(
-            "a {} started while rein waited; finish or abort it, then {action} again",
-            operation.label()
-        )));
-    }
+    operation_guard(workspace, action, budget)?;
     if commit_target(workspace, budget)? != *target {
         return Err(target_changed());
     }
@@ -2196,7 +2191,9 @@ fn undo_staging(
             None => error.with_note(MAYBE_STAGED),
         };
     }
-    match backup.restore(workspace, budget.deadline.saturating_duration_since(Instant::now()), || commit_target(workspace,&budget).is_ok_and(|now|now==*target)) {
+    let unchanged = || commit_target(workspace, &budget).is_ok_and(|now| now == *target);
+    let left = budget.deadline.saturating_duration_since(Instant::now());
+    match backup.restore(workspace, left, unchanged) {
         git::Restore::Partial => error.with_note("Other changes are still staged. Review the index before retrying."),
         git::Restore::Restored => error,
         git::Restore::Changed => error.with_note(
@@ -2281,10 +2278,10 @@ fn stage_and_commit(
             }
         };
         for (run, input) in &runs {
+            check()?;
             if let Some(backup) = backup.as_mut() {
                 backup.before_add();
             }
-            check()?;
             git_write_input(
                 workspace,
                 run,
@@ -2306,7 +2303,16 @@ fn stage_and_commit(
     }
 
     let prefix = if paths.is_none() {
-        git_opt(workspace, &["rev-parse", "--show-prefix"], budget.read()?).unwrap_or_default()
+        let bytes =
+            git::run_bytes_with_timeout(workspace, ["rev-parse", "--show-prefix"], budget.read()?)
+                .map_err(|e| budget.read_error(e))?;
+        let prefix = bytes
+            .strip_suffix(b"\n")
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .ok_or_else(|| {
+                GitActionError::Git("Git could not confirm the workspace prefix.".into())
+            })?;
+        prefix.to_owned()
     } else {
         String::new()
     };
@@ -3164,6 +3170,14 @@ fn push_command_args(branch: &str, remote: &str) -> Vec<String> {
 /// Check the operation markers without a file scan. Unlike a best-effort
 /// status label, an unreadable marker must stop the action.
 fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
+    operation_guard(workspace, action, &CommitBudget::start())
+}
+
+fn operation_guard(
+    workspace: &Path,
+    action: &str,
+    budget: &CommitBudget,
+) -> Result<(), GitActionError> {
     let mut args = vec!["rev-parse", "--is-inside-work-tree"];
     for name in [
         "rebase-merge",
@@ -3175,7 +3189,7 @@ fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
     ] {
         args.extend(["--git-path", name]);
     }
-    let raw = git_bytes(workspace, &args, STATUS_TIMEOUT)?;
+    let raw = git_bytes(workspace, &args, budget.read()?)?;
     let invalid = || GitActionError::Git("could not verify git operation state".into());
     let text = std::str::from_utf8(&raw).map_err(|_| invalid())?;
     let mut lines = text.lines();
@@ -3209,7 +3223,7 @@ fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
                 || !git_bytes(
                     workspace,
                     &["ls-files", "-u", "-z", "--", ":/"],
-                    STATUS_TIMEOUT,
+                    budget.read()?,
                 )?
                 .is_empty() =>
         {

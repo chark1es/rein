@@ -3460,6 +3460,28 @@ mod lock_retry_unix {
     }
 
     #[test]
+    fn unreadable_workspace_prefix_never_permits_a_whole_index_commit() {
+        let repo = Repo::new();
+        repo.write("a.txt", "at root\n");
+        repo.git(&["add", "a.txt"]);
+        std::fs::create_dir(repo.path().join("sub")).unwrap();
+        let head = repo.head();
+        let scratch = tempfile::tempdir().unwrap();
+        let fake = scratch.path().join("git");
+        executable(
+            &fake,
+            "#!/bin/sh\ncase \" $* \" in *' --show-prefix '*) exit 128;; esac\nexec git \"$@\"\n",
+        );
+        let error = with_git(fake, || {
+            commit_blocking(&repo.path().join("sub"), "Rejected", false, None)
+        })
+        .unwrap_err();
+        assert!(matches!(error, GitActionError::Git(_)));
+        assert_eq!(repo.head(), head);
+        assert_eq!(repo.git(&["show", ":a.txt"]), "at root");
+    }
+
+    #[test]
     fn a_switch_after_staging_stops_the_initial_commit_without_a_lock_retry() {
         let repo = Repo::new();
         repo.git(&["branch", "other"]);
