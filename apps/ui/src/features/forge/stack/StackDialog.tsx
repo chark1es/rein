@@ -72,6 +72,8 @@ export function StackDialog({
   const [rules, setRules] = useState<ForgePrLifecycle | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** No answer came: what became of the layers is not known, and is not asked for again here. */
+  const [isUnknown, setIsUnknown] = useState(false);
   const [outcome, setOutcome] = useState<ForgeStackOutcome | null>(null);
   const visible = useRef(open);
   visible.current = open;
@@ -89,6 +91,7 @@ export function StackDialog({
     void stack;
     setThrough(number);
     setError(null);
+    setIsUnknown(false);
     setOutcome(null);
   }, [open, stack, number]);
 
@@ -161,10 +164,12 @@ export function StackDialog({
       }
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
-      setError(message);
+      const isLost = !wasRefused(cause);
+      setIsUnknown(isLost);
+      setError(isLost ? joinSentences([t("stack.unknown"), message]) : message);
       if (!visible.current) {
         pushToast({
-          title: t(wasRefused(cause) ? "stack.failed" : "stack.unknown"),
+          title: t(isLost ? "stack.unknown" : "stack.failed"),
           description: message,
           variant: "error",
         });
@@ -268,10 +273,10 @@ export function StackDialog({
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             <SwapLabel
               labels={[t("common:cancel"), t("common:close")]}
-              on={busy || outcome !== null}
+              on={busy || outcome !== null || isUnknown}
             />
           </Button>
-          {outcome ? null : (
+          {outcome || isUnknown ? null : (
             // After a refusal the pins are old, so the question starts over.
             <ActButton
               className={buttonVariants()}
