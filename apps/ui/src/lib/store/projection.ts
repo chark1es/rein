@@ -1127,15 +1127,18 @@ function foldInto(draft: Draft, event: Event, at: string): void {
 
     case "approval_resolved": {
       const log = writable(draft);
+      // An answer that is not told is one all the same.
+      const isAnswered =
+        event.option_id != null || event.by_device != null || event.public_answer === false;
       log.approvals = {
         ...log.approvals,
         [event.approval_id]: {
           ...log.approvals[event.approval_id],
           status: "resolved",
-          ...(event.option_id == null && event.by_device == null ? { withdrawn: true } : {}),
+          ...(isAnswered ? {} : { withdrawn: true }),
         },
       };
-      if (event.option_id != null || event.by_device != null) keepAnswers(draft, event);
+      if (isAnswered) keepAnswers(draft, event);
       return;
     }
 

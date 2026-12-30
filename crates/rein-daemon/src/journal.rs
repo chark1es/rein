@@ -1853,7 +1853,7 @@ pub(crate) async fn protect_answer(
         return Ok(());
     }
     if public_answer.is_none() {
-        let card: Option<String> = sqlx::query_scalar(
+        let card = sqlx::query(
             "SELECT event_json FROM daemon_wire_events
              WHERE thread_id = ? AND seq < ?
                AND CASE WHEN json_valid(event_json) THEN
@@ -1867,13 +1867,16 @@ pub(crate) async fn protect_answer(
         .bind(approval_id.as_str())
         .fetch_optional(reader)
         .await?;
-        // Whether something was allowed is no typed answer.
+        // A damaged row says nothing about the answer, so the answer stays
+        // hidden. Whether something was allowed is no typed answer.
         if let Some(Event::ApprovalRequested {
             kind,
             questions,
             options,
             ..
-        }) = card.and_then(|json| owned_event(&json, thread_id).ok())
+        }) = card
+            .and_then(|row| row.try_get::<String, _>("event_json").ok())
+            .and_then(|json| owned_event(&json, thread_id).ok())
             && (kind != rein_protocol::ApprovalKind::Question
                 || !questions.is_empty()
                 || options.iter().any(|option| &option.id == answer))
@@ -11897,6 +11900,28 @@ mod tests {
         let last = journal.append_wire(&id, &allowed).await.unwrap()[0];
         let page = journal.read_wire_since(&id, last).await.unwrap();
         assert_eq!(page[0].event, answer(None));
+        // A card that is no text any more keeps nothing else from being read.
+        let rows = journal
+            .append_wire(&id, &[ask("other"), answer(None)])
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE daemon_wire_events
+             SET event_json = replace(event_json, 'Which?', CAST(x'FF' AS TEXT)) WHERE seq = ?",
+        )
+        .bind(rows[0] as i64)
+        .execute(&journal.pool)
+        .await
+        .unwrap();
+        let page = journal.read_wire_since(&id, rows[0]).await.unwrap();
+        assert!(matches!(
+            page[0].event,
+            Event::ApprovalResolved {
+                option_id: None,
+                public_answer: Some(false),
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

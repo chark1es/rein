@@ -2961,6 +2961,7 @@ mod tests {
         for (name, bytes) in [
             ("notes", "mine"),
             ("objects/pack/notes", "mine"),
+            ("objects/pack/tmp_pack_notes.txt", "mine"),
             ("hooks/pre-commit.sample", "my hook"),
             ("info/exclude", "my exclusions"),
             ("HEAD", "ref: refs/heads/mine\n"),

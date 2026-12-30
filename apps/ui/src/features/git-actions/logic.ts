@@ -545,10 +545,11 @@ export function buildMenuItems(
   })();
   // Creating a request pushes first when the remote lacks the branch's
   // commits; the daemon checks again, so a stale count only adds a no-op push.
-  // With unknown counts the open alone runs: it pushes when the probe says so.
+  // Where the counts are of another repository the open alone runs: it asks, and
+  // pushes when the probe says so.
   const needsPush =
     target !== null &&
-    !target.counts_unknown &&
+    !openingMayPush(target) &&
     (!target.remote_branch_exists || target.ahead > 0) &&
     pushReason === null;
   items.push({ id: "pr", action: needsPush ? "push_pr" : "pr", disabledReason: prReason });

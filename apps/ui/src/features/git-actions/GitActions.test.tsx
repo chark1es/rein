@@ -701,6 +701,17 @@ describe("GitActions button", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("asks before Create pull request in the menu pushes to a split origin", async () => {
+    daemon({ status: retarget(COMMITTED_STATUS, splitOrigin) });
+    renderButton();
+    await screen.findByRole("button", { name: "Push & create PR" });
+    fireEvent.click(screen.getByRole("button", { name: "Git action options" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^Create/ }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText(/may push feature\/widget/)).toBeTruthy();
+    expect(writes()).toEqual([]);
+  });
+
   it("keeps Create PR and asks about its possible push on a split origin with Labs off", async () => {
     daemon({ status: retarget(PUSHED_STATUS, splitOrigin) });
     renderButton();

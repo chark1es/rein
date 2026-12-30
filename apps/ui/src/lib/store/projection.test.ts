@@ -1144,6 +1144,10 @@ describe("foldEvent", () => {
     );
     const hidden = foldEvent(before, { ...event, option_id: null, public_answer: false });
     expect(hidden.turns[0]?.items[0]).toMatchObject({ publicAnswer: false, answers: [] });
+    const nobody = { ...event, option_id: null, by_device: null, public_answer: false };
+    const kept = foldEvent(before, nobody);
+    expect(kept.approvals[event.approval_id]?.withdrawn).toBeUndefined();
+    expect(kept.turns[0]?.items[0]).toMatchObject({ publicAnswer: false, answers: [] });
     // What was chosen from the card itself is no secret.
     const choices = foldEvent(createThreadLog(), {
       type: "approval_requested",

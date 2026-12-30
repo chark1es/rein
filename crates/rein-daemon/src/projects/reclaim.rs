@@ -87,12 +87,14 @@ type Layout = BTreeMap<PathBuf, Option<Vec<u8>>>;
 fn downloaded(name: &str) -> bool {
     ["tmp_pack_", "tmp_idx_", "tmp_rev_"]
         .iter()
-        .any(|prefix| name.starts_with(prefix))
+        .filter_map(|prefix| name.strip_prefix(prefix))
+        .any(|end| end.len() == 6 && end.bytes().all(|b| b.is_ascii_alphanumeric()))
         || name
             .strip_prefix("pack-")
             .and_then(|rest| rest.split_once('.'))
             .is_some_and(|(hash, kind)| {
-                hash.bytes().all(|b| b.is_ascii_hexdigit())
+                matches!(hash.len(), 40 | 64)
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
                     && matches!(kind, "pack" | "idx" | "rev" | "keep")
             })
 }
