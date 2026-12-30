@@ -23520,3 +23520,73 @@ A slow link or badge can be absent until the folder is opened again. The picker 
 original path through on selection, drop, Enter and blur. An empty input still opens home.
 The daemon refuses a selected or canonical folder ending in whitespace while clients trim
 workspace keys. That keeps two differently named folders from sharing a project or draft.
+
+### Requests and replies for the app
+
+These examples show request and response bodies in order. Read the hello again on each
+connection. With `{"type":"hello","thread_search":true,"search_details":true}` (other
+fields omitted), use the following exchanges. If `search_details` is false or absent, use
+the original requests, complete lists and text-based Find. Never send `search_threads`
+without `thread_search`. Associate each response id with its connection, host, workspace,
+query and picker opening. Ignore a late reply after any of those change, including a return
+to the same text after editing it. Abort pending navigation when its thread changes.
+
+**A quoted reply.** Search for `deploy`, then continue from the cursor only when more
+results are requested. Both messages might contain that word.
+
+```jsonl
+{"type":"search_threads","query":"deploy","limit":1}
+{"type":"thread_search","hits":[{"thread_id":"t1","kind":"message","role":"assistant","snippet":"deploy now","seq":44,"turn_id":"u4","item_id":"m6"}],"next_before_seq":44}
+{"type":"search_threads","query":"deploy","limit":1,"before_seq":44}
+{"type":"thread_search","hits":[{"thread_id":"t2","kind":"message","role":"user","snippet":"deploy later","seq":12,"turn_id":"u1","item_id":"m2"}]}
+```
+
+For the first result, page back in `t1` until `u4/m6` is loaded. Skip earlier occurrences in
+tools and other replies. A rewind or missing item ends the jump. Do not substitute a
+different matching message. PR hits have no message identity.
+
+**Files.** A previous snapshot can include a file deleted in the meantime. Replace the
+visible results on each accepted reply. The second example response is final even though
+the result limit was reached.
+
+```jsonl
+{"type":"fs_find_files","host":"h","workspace":"/code","query":"main","limit":1,"progressive":true}
+{"type":"fs_files","paths":["old/main.rs"],"truncated":false,"scanning":true}
+{"type":"fs_find_files","host":"h","workspace":"/code","query":"main","limit":1,"progressive":true}
+{"type":"fs_files","paths":["src/main.rs"],"truncated":true,"scanning":false}
+```
+
+Stop polling on dismissal, an error or a final answer. A conflict on opening a path means
+the file or workspace changed. Refresh the active query and let the person choose again.
+
+**Comparison branches.** Start with an empty query on opening. Typing a filter starts
+another first page. Append a page only for the exact cursor requested. The cursor examples
+stand for opaque daemon values.
+
+```jsonl
+{"type":"fs_branches","host":"h","workspace":"/code","query":"","limit":1}
+{"type":"fs_branches","branches":{"branches":["main"],"default_base":"main","current":"work","next_cursor":"c1"}}
+{"type":"fs_branches","host":"h","workspace":"/code","query":"fix","limit":1}
+{"type":"fs_branches","branches":{"branches":["fix/a"],"default_base":"main","current":"work","next_cursor":"c2"}}
+{"type":"fs_branches","host":"h","workspace":"/code","query":"fix","limit":1,"cursor":"c2"}
+{"type":"fs_branches","branches":{"branches":["fix/b"],"default_base":"main","current":"work"}}
+```
+
+Keep `current` and `default_base` accessible without duplicating names. A missing cursor
+ends the list. On a cursor conflict discard the old pages and repeat the first request
+for the current filter without the cursor. Never append an old page to a new snapshot.
+
+### Folder safety and admission
+
+Compare the resolved parents of proposed and reserved folders even before the first chat
+exists. A background clone writes its id in temporary local Git configuration. Remove
+the marker on success and keep the entire checkout even if registration fails. A failed
+clone may remove its own marked Git metadata and an empty folder it created. Leave
+unmarked older partial clones and any folder with other entries for manual inspection.
+Recheck Files access after waits and before creating, initializing or registering a project.
+
+Simultaneous identical editor reads and directory listings share only the running operation.
+At most half of each pool can serve one path group. Determine that group without waiting on
+a filesystem call, using a Windows volume or share, or the first two Unix path components.
+Different aliases of one drive may fall in separate groups. Every caller still needs access
+when its own reply is sent.
