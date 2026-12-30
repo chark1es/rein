@@ -23697,8 +23697,6 @@ impl Inner {
             if !self.worktree_ready(&handle, generation).await {
                 return;
             }
-            // For a turn that is over nothing is checked out: that is handled
-            // where the session is built, below.
             left_missing = match tokio::time::timeout(
                 Duration::from_secs(15), self.worktree_is_there(&handle),
             ).await {
@@ -41196,6 +41194,17 @@ mod tests {
             .handle(&created.thread_id)
             .await
             .expect("thread handle");
+        // Stop can also land just before a busy folder sends this
+        // startup back for another try. Do not enter the retry loop.
+        let generation = {
+            let mut record = handle.lock().await;
+            let generation = record.next_session_gen();
+            record.session = SessionSlot::Starting(generation);
+            generation
+        };
+        assert!(!manager.inner.worktree_ready(&handle, generation).await);
+        assert!(matches!(handle.lock().await.session, SessionSlot::None));
+
         // The state a Stop between spawn and capture leaves: no turn to carry
         // and no session. The startup that was spawned then must start nothing.
         manager.inner.spawn_session(handle.clone());

@@ -548,8 +548,8 @@ impl Inner {
     }
 
     /// Makes sure a session starts in the thread's worktree, not in a folder
-    /// that is gone or was cut short. `false` when it cannot: the turn has
-    /// then failed with the reason.
+    /// that is gone or was cut short. `false` if this startup no longer
+    /// carries a turn or the turn failed with the reason.
     ///
     /// Called with the startup slot claimed and nothing locked: a checkout may
     /// run the project's hooks for minutes.
@@ -558,29 +558,33 @@ impl Inner {
         handle: &ThreadHandle,
         generation: u64,
     ) -> bool {
-        let Some(creator) = self.worktrees.get() else {
-            return true;
-        };
-        let (path, target, turn, person_started) = {
-            let record = handle.lock().await;
-            // Whatever ended the turn or its grant meanwhile is handled where
-            // the session is built; nothing is checked out for it.
-            let Some(turn) = record
-                .active
-                .as_ref()
-                .map(|active| Arc::clone(&active.dispatch))
-                .filter(|turn| {
-                    !record.closed
-                        && record.session.is_starting(generation)
-                        && self.grant_allows(turn.grant())
-                })
-            else {
+        let (creator, path, target, turn, person_started) = {
+            let mut record = handle.lock().await;
+            // A busy folder sends us back here. Never retry an abandoned
+            // start, even when there is no checkout to wait for.
+            if record.closed
+                || self.closed.load(Ordering::Relaxed)
+                || !record.session.is_starting(generation)
+            {
+                return false;
+            }
+            let Some(active) = &record.active else {
+                record.session = SessionSlot::None;
+                return false;
+            };
+            let Some(creator) = self.worktrees.get() else {
                 return true;
             };
+            let turn = &active.dispatch;
+            // A revoked grant is refused where the session is built.
+            if !self.grant_allows(turn.grant()) {
+                return true;
+            }
             (
+                creator,
                 std::path::PathBuf::from(&record.meta.workspace_path),
                 Target::of(&record.meta),
-                Arc::clone(&turn),
+                Arc::clone(turn),
                 record.meta.parent_thread_id.is_none() && turn.grant().is_none(),
             )
         };
