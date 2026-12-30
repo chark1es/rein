@@ -267,19 +267,21 @@ impl TextGenerationService {
     ///
     /// `mime` is the blob's sniffed type. An empty transcript is a valid
     /// answer: the recording held no speech.
-    pub async fn transcribe(&self, audio: &[u8], mime: &str) -> Result<String, DictationError> {
-        self.transcribe_hinted(audio, mime, None).await
+    #[cfg(test)]
+    async fn transcribe(&self, audio: &[u8], mime: &str) -> Result<String, DictationError> {
+        self.transcribe_hinted(audio, mime, None, || true).await
     }
 
-    /// [`Self::transcribe`] with words the recording may hold, which the
+    /// Transcribe with words the recording may hold, which the
     /// speech model then spells that way (`prompt` in OpenAI's API).
-    pub async fn transcribe_hinted(
+    pub(crate) async fn transcribe_hinted(
         &self,
         audio: &[u8],
         mime: &str,
         hint: Option<&str>,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<String, DictationError> {
-        self.transcribe_within(audio, mime, hint, TRANSCRIBE_TIMEOUT)
+        self.transcribe_within(audio, mime, hint, TRANSCRIBE_TIMEOUT, allowed)
             .await
     }
 
@@ -292,6 +294,7 @@ impl TextGenerationService {
         mime: &str,
         hint: Option<&str>,
         budget: Duration,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<String, DictationError> {
         let deadline = tokio::time::Instant::now() + budget;
         if audio.is_empty() {
@@ -339,6 +342,22 @@ impl TextGenerationService {
             "{}/audio/transcriptions",
             generator.base_url.trim_end_matches('/')
         );
+        // The settings and key reads above may have waited for the disk.
+        // Check again now, and at the actual handoff of the one audio
+        // frame: even the first poll of send() may only start a connection.
+        if !allowed() {
+            return Err(DictationError::ChoiceChanged);
+        }
+        let allowed = std::sync::Arc::new(allowed);
+        let at_upload = allowed.clone();
+        let size = body.len();
+        let body = reqwest::Body::wrap_stream(futures::stream::once(async move {
+            if at_upload() {
+                Ok(body)
+            } else {
+                Err(DictationError::ChoiceChanged)
+            }
+        }));
         let mut request = self
             .http
             .post(&url)
@@ -347,6 +366,7 @@ impl TextGenerationService {
                 "content-type",
                 format!("multipart/form-data; boundary={boundary}"),
             )
+            .header("content-length", size)
             .body(body);
         if let Some(key) = key {
             request = request.bearer_auth(key);
@@ -356,6 +376,9 @@ impl TextGenerationService {
             .await
             .map_err(|_| DictationError::Timeout)?
             .map_err(|error| {
+                if !allowed() {
+                    return DictationError::ChoiceChanged;
+                }
                 if error.is_timeout() {
                     DictationError::Timeout
                 } else {
@@ -471,6 +494,36 @@ mod tests {
         bytes.extend_from_slice(b"\x9f\x42\x82\x84webm");
         bytes.extend(std::iter::repeat_n(0u8, 64));
         bytes
+    }
+
+    #[tokio::test]
+    async fn a_change_while_opening_the_connection_withholds_the_audio_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        let (_dir, service) = service();
+        let id = add_generator(
+            &service,
+            TextGeneratorKind::OpenAiCompatible,
+            &server.uri(),
+            None,
+        )
+        .await;
+        service
+            .set_dictation_settings(settings(&id, "speech"))
+            .await
+            .unwrap();
+        // Allowed when assembling the POST, revoked when the HTTP client
+        // asks for the bytes. A check only before send() would leak them.
+        let checks = AtomicUsize::new(0);
+        let result = service
+            .transcribe_hinted(&webm_bytes(), "video/webm", None, move || {
+                checks.fetch_add(1, Ordering::SeqCst) == 0
+            })
+            .await;
+        assert!(matches!(result, Err(DictationError::ChoiceChanged)));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -733,6 +786,7 @@ mod tests {
                 "video/webm",
                 None,
                 Duration::from_millis(500),
+                || true,
             )
             .await;
         assert!(

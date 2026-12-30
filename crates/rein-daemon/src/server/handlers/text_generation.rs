@@ -312,7 +312,10 @@ async fn transcribe(
             info.size,
             state
                 .text_generation
-                .transcribe_hinted(&bytes, &info.mime, hint.as_deref())
+                .transcribe_hinted(&bytes, &info.mime, hint.as_deref(), {
+                    let speech = state.local_speech.clone();
+                    move || speech.permits_generator(speech_epoch.as_deref())
+                })
                 .await
                 .map_err(ProtoError::from),
         ),
