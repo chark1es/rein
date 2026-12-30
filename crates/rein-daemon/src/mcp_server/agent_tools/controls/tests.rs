@@ -794,3 +794,68 @@ async fn settings_change_without_the_permission_mode() {
     assert_eq!(after["runtime_mode"], "full_access");
     setup.stop().await;
 }
+
+#[tokio::test]
+async fn withdrawing_native_input_closes_the_pending_card() {
+    use rein_harness::PrivateQuestions;
+    use rein_protocol::{Event, SecretRequestStatus};
+
+    let (setup, _injector) = Setup::running().await;
+    let service = SecretRequests::open(setup._dir.path()).unwrap();
+    let provider = Arc::new(setup.provider.with_secret_requests(service.clone()));
+    let thread = setup.target;
+    let turn = provider
+        .manager
+        .active_turn_admission(&thread)
+        .await
+        .unwrap()
+        .0;
+    let card = NativeCard {
+        provider: Arc::downgrade(&provider),
+        thread: thread.clone(),
+        turn,
+    };
+    let mut events = provider.manager.subscribe();
+    let (withdraw, cancelled) = tokio::sync::watch::channel(());
+    let fields = vec![
+        rein_protocol::SecretRequestField {
+            name: "q0".into(),
+            label: "Login?".into(),
+            placeholder: Some("Work, Home".into()),
+            secret: false,
+        },
+        rein_protocol::SecretRequestField {
+            name: "q1".into(),
+            label: "PIN?".into(),
+            placeholder: None,
+            secret: true,
+        },
+    ];
+    let expected = fields.clone();
+    let ask = tokio::spawn(async move { card.ask(fields, cancelled).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let id = loop {
+            if let Event::SecretRequested { request, .. } = events.recv().await.unwrap().event {
+                assert_eq!(request.fields, expected);
+                break request.request_id;
+            }
+        };
+        assert!(service.is_waiting(&thread, &id));
+        drop(withdraw);
+        assert!(ask.await.unwrap().is_none());
+        assert!(!service.is_waiting(&thread, &id));
+        loop {
+            if let Event::SecretRequestResolved {
+                request_id, status, ..
+            } = events.recv().await.unwrap().event
+            {
+                assert_eq!(request_id, id);
+                assert_eq!(status, SecretRequestStatus::Cancelled);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    provider.manager.shutdown().await;
+}

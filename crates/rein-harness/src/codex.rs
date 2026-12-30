@@ -585,7 +585,7 @@ async fn private_response(
         return declined();
     };
     let mut ids = Vec::new();
-    let mut labels = Vec::new();
+    let mut fields = Vec::new();
     for question in questions {
         let Some(id) = question["id"].as_str().filter(|id| !id.is_empty()) else {
             return declined();
@@ -599,11 +599,35 @@ async fn private_response(
         if ids.contains(&id) {
             return declined();
         }
+        let secret = match question.get("isSecret") {
+            None => false,
+            Some(Value::Bool(secret)) => *secret,
+            _ => return declined(),
+        };
+        let placeholder = question["options"]
+            .as_array()
+            .filter(|_| !secret)
+            .map(|options| {
+                options
+                    .iter()
+                    .filter_map(|option| option["label"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+                    .chars()
+                    .take(120)
+                    .collect::<String>()
+            })
+            .filter(|hint| !hint.is_empty());
+        fields.push(rein_protocol::SecretRequestField {
+            name: format!("q{}", ids.len()),
+            label: label.to_owned(),
+            placeholder,
+            secret,
+        });
         ids.push(id);
-        labels.push(label.to_owned());
     }
     let Some(files) = cards
-        .ask(labels, cancelled)
+        .ask(fields, cancelled)
         .await
         .filter(|f| f.len() == ids.len())
     else {
@@ -620,6 +644,17 @@ async fn private_response(
 }
 
 impl SharedState {
+    // The daemon card belongs to the root turn. A child can outlive it,
+    // and its request must never receive a file meant for the parent.
+    fn private_card(&self, params: &Value) -> Option<Arc<dyn crate::PrivateQuestions>> {
+        if params["threadId"].as_str()? != self.session_id.as_deref()?
+            || params["turnId"].as_str()? != self.turn_id.as_deref()?
+        {
+            return None;
+        }
+        self.private_questions.clone()
+    }
+
     /// Only a successful RPC can take the legacy path. Remove its
     /// registration under the same lock so a late item cannot count twice.
     fn steer_acknowledged(&mut self, id: &str) -> bool {
@@ -2026,7 +2061,7 @@ fn spawn_stdout_reader(
                 if let Some(rpc_id) = value.get("id") {
                     let params = value.get("params").cloned().unwrap_or(Value::Null);
                     if protocol::asks_for_secret(method, &params)
-                        && let Some(cards) = lock(&shared).private_questions.clone()
+                        && let Some(cards) = lock(&shared).private_card(&params)
                     {
                         // A duplicate RPC joins the original card. The reader
                         // must stay free to handle Stop or a withdrawal.
@@ -3274,19 +3309,39 @@ mod tests {
         impl crate::PrivateQuestions for Cards {
             async fn ask(
                 &self,
-                labels: Vec<String>,
+                fields: Vec<rein_protocol::SecretRequestField>,
                 _: tokio::sync::watch::Receiver<()>,
             ) -> Option<Vec<String>> {
-                assert_eq!(labels, ["Account?", "PIN?"]);
+                assert_eq!(fields[0].label, "Account?");
+                assert!(!fields[0].secret);
+                assert_eq!(fields[0].placeholder.as_deref(), Some("A, B"));
+                assert_eq!(fields[1].label, "PIN?");
+                assert!(fields[1].secret);
+                assert!(fields[1].placeholder.is_none());
                 Some(vec!["file-one".into(), "file-two".into()])
             }
         }
         let (_cancel, cancelled) = tokio::sync::watch::channel(());
         let params = json!({"questions":[
-            {"id":"account","question":"Account?"},
+            {"id":"account","question":"Account?","options":[{"label":"A"},{"label":"B"}]},
             {"id":"pin","question":"PIN?","isSecret":true}
         ]});
-        let reply = private_response(Arc::new(Cards), &json!(42), &params, cancelled).await;
+        let mut state = SharedState::new();
+        state.session_id = Some("root".into());
+        state.turn_id = Some("active".into());
+        state.private_questions = Some(Arc::new(Cards));
+        for wrong in [
+            json!({"threadId":"child","turnId":"active"}),
+            json!({"threadId":"root","turnId":"old"}),
+            json!({"threadId":"root"}),
+            json!({"turnId":"active"}),
+        ] {
+            assert!(state.private_card(&wrong).is_none());
+        }
+        let cards = state
+            .private_card(&json!({"threadId":"root","turnId":"active"}))
+            .unwrap();
+        let reply = private_response(cards, &json!(42), &params, cancelled).await;
         assert_eq!(reply["id"], 42);
         for (id, path) in [("account", "file-one"), ("pin", "file-two")] {
             assert!(

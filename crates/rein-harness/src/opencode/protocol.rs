@@ -145,7 +145,7 @@ pub struct OpenCodeParser {
     /// An inbox read cannot rule out a POST still on its way.
     pub(super) steer_write: std::sync::Weak<()>,
     // A read of an idle turn can be cancelled by a reconnect or timeout.
-    pub(super) idle_read: Option<(TurnProbe, std::sync::Weak<()>)>,
+    idle_read: Option<(TurnProbe, std::sync::Weak<()>)>,
     session_id: Option<String>,
     model: Option<String>,
     started: bool,
@@ -762,7 +762,7 @@ impl OpenCodeParser {
         self.ending
             || (self.turn_done && !self.admission.holds())
             || self.idle_read.as_ref().is_some_and(|(probe, read)| {
-                read.upgrade().is_some() && self.turn_probe().as_ref() == Some(probe)
+                read.upgrade().is_some() && &self.current_probe() == probe
             })
     }
 
@@ -850,11 +850,29 @@ impl OpenCodeParser {
 
     /// The open turn, if any.
     pub(super) fn turn_probe(&self) -> Option<TurnProbe> {
-        self.turn_open.then_some(TurnProbe {
+        self.turn_open.then(|| self.current_probe())
+    }
+
+    // The execution may be closed while its end still waits for receipts.
+    fn current_probe(&self) -> TurnProbe {
+        TurnProbe {
             generation: self.turn_generation,
             revision: self.end_revision,
             since_ms: self.turn_since_ms,
-        })
+        }
+    }
+
+    pub(super) fn guard_idle_read(&mut self) -> Arc<()> {
+        let probe = self.current_probe();
+        if let Some((current, read)) = &self.idle_read
+            && *current == probe
+            && let Some(read) = read.upgrade()
+        {
+            return read;
+        }
+        let read = Arc::new(());
+        self.idle_read = Some((probe, Arc::downgrade(&read)));
+        read
     }
 
     /// A block in progress may have lost more than its end.

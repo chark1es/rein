@@ -117,8 +117,12 @@ impl ThreadManager {
                 approval_id,
                 option_id,
                 by_device,
+                public_answer,
                 ..
-            } => approval_id == id && (option_id.is_some() || by_device.is_some()),
+            } => {
+                approval_id == id
+                    && (option_id.is_some() || by_device.is_some() || *public_answer == Some(false))
+            }
             _ => false,
         }) {
             return Err(stale());

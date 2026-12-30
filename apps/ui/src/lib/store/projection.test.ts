@@ -1142,6 +1142,8 @@ describe("foldEvent", () => {
     expect(JSON.stringify(foldEvent(before, { ...event, public_answer: true }))).toContain(
       "untagged-value",
     );
+    const hidden = foldEvent(before, { ...event, option_id: null, public_answer: false });
+    expect(hidden.turns[0]?.items[0]).toMatchObject({ publicAnswer: false, answers: [] });
     // What was chosen from the card itself is no secret.
     const choices = foldEvent(createThreadLog(), {
       type: "approval_requested",

@@ -15196,8 +15196,9 @@ down was gone, and nothing read them back:
 5. **Idle is a reason to look, not an end.** `session.idle` or `session.status idle` after a
    started execution whose end never arrived triggers the same catch-up after a short wait. Idle
    carries no outcome, and it may arrive before the end. During a confirmed idle session’s
-   history read, a steer stays with Rein’s queue. Dropping the read or finding the session
-   active releases that guard. A later execution has its own admission state.
+   history read, a steer stays with Rein’s queue, including while an earlier steer’s receipt
+   is being checked against the inbox. Dropping the read or finding the session active
+   releases that guard. A later execution has its own admission state.
 6. **Only the execution ends a turn.** A failed step adds its usage and keeps its error. A failed
    compaction keeps its error and is logged. An `execution.failed` without an error reports the
    kept one.
@@ -23411,11 +23412,16 @@ turn, because every place rein keeps is a row, and a turn is one row.
   The raw answer names suggestions by opaque ids and is not kept. The saved copy goes through the same
   redaction as the question. Nothing of a permission or a withdrawn question is kept.
   If Codex marks any question in a batch `isSecret`, the whole batch uses the turn’s private
-  card (ADR-151), even with MCP tools off. Codex receives only file paths, one per field.
-  A withdrawn request closes the card. A malformed or unavailable card sends no answers.
-  Older Codex questions stored no privacy mark and had no structured question list. The app
-  hides all such unmarked answers on replay and cache load, including plain questions from
-  other agents with the same shape. New ordinary answers carry `public_answer`. The owner can
+  card (ADR-151), even with MCP tools off. The card masks the secret fields and shows
+  ordinary fields as plain text with suggestions as hints. Codex receives only file paths,
+  one per field.
+  Only a request naming the active root thread and turn can open this card. Child agents
+  must ask separately through their own tools. Withdrawal or the end of the turn closes
+  the card. A malformed or unavailable card sends no answers.
+  Older Codex questions stored no privacy mark and had no structured question list. On
+  replay and export the daemon withholds these answers, including plain answers from
+  other agents with the same shape. The app also hides them on cache load. A choice
+  from the original card stays visible. New ordinary answers carry `public_answer`. The owner can
   [remove old answers from the journal](private-answers.md).
 - **What Find opens is not the person's choice.** It is not remembered, and closing a row closes it under the
   match until the next step.
