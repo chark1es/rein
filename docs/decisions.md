@@ -1593,7 +1593,6 @@ configs no longer name one. The handoff above (stop the daemon, verify `reind.ex
 the install record) is unchanged. Other machines can now ask this shell to update, through the
 daemon it started (ADR-095).
 
-
 ## ADR-044: A guest link is a narrow HTTP surface bound to one thread and one browser
 
 **Status:** Accepted
@@ -1849,7 +1848,6 @@ extended-length prefix, so a symlinked `~/Downloads` stays excluded. Warnings sa
 a limit was reached without naming message text. Kept text and titles pass
 through the existing token redactor before they reach the journal, and nothing is
 logged from a transcript.
-
 
 ## ADR-046: Two token populations for the two MCP audiences
 
@@ -3001,7 +2999,6 @@ order key, as in T3; moving it is a pin reorder. `Hello` reports
 that understands them. **Downgrading is unsupported**: an older daemon cannot
 decode the new event types in the log.
 
-
 ## ADR-057: Each host has an account-wide on/off switch, stored on Connect
 
 **Status:** Accepted
@@ -3227,7 +3224,6 @@ holding anything else falls back to `<repository>-<owner>` unless the person
 typed the folder name, which is never changed behind their back. Two clones
 into one folder are refused while the first runs. The URL a snapshot carries
 has any credentials removed.
-
 
 ## ADR-060: Chats have no project; a new worktree can start from origin
 
@@ -5020,7 +5016,6 @@ turns from per-row means and would make the page disagree with the daemon's own 
 account-limit windows (see above); merging every report by default, which would change the ids
 that prices, failover and sync rely on.
 
-
 ## ADR-085: Memory is a daemon store with daemon-decided scopes
 
 **Status:** Accepted (Phase 1; behind Settings → Labs → Memory, off by default)
@@ -5948,7 +5943,6 @@ or live events into saved logs (a log saved before the cursor would get a hole);
 cursor the daemon did not accept; holding the append lock while streaming with a smaller cap (any
 slow client still stalls appends); a server-side snapshot response carrying the threads (the
 existing list and `GetThread` paging already bound it).
-
 
 ## ADR-095: Desktop updates install silently, and any rein can update other machines
 
@@ -14326,7 +14320,6 @@ new start or a settled answer (installed, or gone) ends it. A machine that moved
 keeps writing its run's log. The sidebar pill settles a run whose end it did not hear after the
 same limit, and on a reconnect of the same client, as "lost track".
 
-
 ## ADR-178: One-RTT plain IK open/welcome, upgrade handshake piggyback, pipelined bootstrap, and non-blocking daemon startup
 
 - **Status:** Accepted
@@ -17412,7 +17405,6 @@ it was minted even while its agent kept using it.
 - A server that ignores SIGTERM takes up to 2 s longer to stop.
 - A turn that runs for more than a day without calling any rein tool can still lose its token; a
   timer that re-touches during a long turn is a follow-up.
-
 
 ## ADR-225: Subagents wake their idle parent and survive restarts; schedules keep time through sleep
 
@@ -22526,6 +22518,62 @@ An edit undone before the second check can go undetected. The named remote
 keeps Git's own URL rewriting, credentials, hooks, LFS and tracking updates.
 Replacing those with a temporary remote and a hook wrapper would affect
 every push, including on Windows. Hooks see the ID as the source ref.
+
+### The interface
+
+1. **A write goes out for what was on screen.** Every commit, push, pull, new
+   branch and pull request carries the branch, `head_commit` and remote of the
+   status the person decided from, "" for a branch without a commit. After a
+   commit the pin moves to the id the daemon returned, not to the status read
+   after it: a hook may have added a commit, and that one is then refused
+   instead of pushed. An id that could not be read matches nothing.
+2. **An open question never takes a newer status by itself.** The app compares
+   branch, commit and remote. If one differs, the buttons are off, the reason
+   stands in room kept for it, and **Look again** shows what is there now.
+   Changed files are no difference; holding on those too would stop every
+   commit beside a working agent. A refusal by the daemon ends in the same
+   look. It is never sent again by itself.
+3. **A push without a status after it is a push that worked.** The last known
+   changes stay and are marked. Nothing is offered from them, so the push is
+   not repeated. The status is asked for again after 2, 6 and 20 s, then only
+   when somebody looks.
+4. **Hints and badges are only taken while they are current.** A hint starts a
+   read at once and drops the one before it. Badges are matched by client,
+   workspace, folder and listing id, and wait for a listing they overtook. A
+   clean folder sends none. So a folder that is read again keeps its earlier
+   badges for at most 3 s, counted from the first reading nothing confirmed:
+   counted from the last, a folder read every few seconds would keep them. The
+   time is kept with the tree when the tab is left.
+5. **Reviews that were not all read hold what merges, and nothing else.**
+   `mayAct` got two acts of its own for that, since closing or approving does
+   not rest on somebody else's approval.
+6. **Where it goes is on screen, too.** The commit and the whole push address
+   stand beside every button that pushes. A branch the daemon knows no
+   destination for is not pushed, and no detected remote stands in for it. A
+   branch made for the push must go to the place that was confirmed, since
+   `branch.<name>.pushRemote` does not come along.
+7. **A press is decided when it begins.** A browser clicks at the release, and
+   a hint can change the page in between. `usePress` (`hooks/use-press.ts`)
+   keeps what the press was about and drops it when that is another by then.
+   It is for every button that sends, approves, merges or deletes. Each pointer
+   and key is kept by itself with the control it is on, so two at once never
+   answer for each other. A click nothing began, such as a screen reader's,
+   counts only while nothing is down on that control. A pointer known to have
+   gone down on something else counts for nothing: a touch clicks what is under
+   it when it is let go, which can be the button of a card that has taken
+   another's place. A row chosen by dragging
+   from the menu's button is decided when the pointer comes onto it. Lost
+   pointer capture ends nothing: a touch loses it before its click, and the
+   release or the cancel that always follows ends the press.
+8. **A commit takes only what it was sent with.** Its draft is cleared field by
+   field: a message changed since the press stays, the files left out of this
+   commit do not. Those belong to a workspace and branch, and are dropped on a
+   fresh status that names another branch, never on an old or missing one.
+
+Rejected: taking a newer status into an open question and saying so
+afterwards, because a press can already be on its way; and holding every
+action on an incomplete review read, which would take away closing and
+reviewing for a verdict neither needs.
 
 ## ADR-303: Share reconnect work without carrying access across sessions
 

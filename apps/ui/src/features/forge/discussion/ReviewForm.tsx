@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
 import type { ForgeDraftReviewVerdict, ForgeFileDiff } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import { trimMessage } from "@/lib/messageText";
 import { pushToast } from "@/lib/store/appStore";
 import { ActButton, SwapLabel } from "../SwapLabel";
@@ -95,6 +96,7 @@ function ReviewForm({
   const complete = !held && !pushed && verdict !== null && !missing && moved + unknown === 0;
   const ready = !busy && complete;
 
+  const press = usePress();
   const submit = async () => {
     if (!ready || !verdict) return;
     setBusy(true);
@@ -228,7 +230,9 @@ function ReviewForm({
           busy={busy}
           disabled={!complete}
           aria-describedby={error ? errorId : undefined}
-          onClick={() => void submit()}
+          {...press.button(JSON.stringify([reviewed, verdict, review]), {
+            onClick: () => void submit(),
+          })}
         >
           <SwapLabel
             on={busy ? 1 : 0}

@@ -825,6 +825,19 @@ The verdict stays unknown until the reviews can be read in full. A watch
 keeps its last complete read and tries again. Merging, enabling auto-merge
 and joining the merge queue require a complete review read.
 
+The app shows such a verdict as **Review unknown** in the list, never as
+approved or as nothing, and says so beside the reviewers. The **Approved**
+filter leaves the row out; **No review shown** lists it. Merge, merge when
+ready, the merge queue and a stack's merge are off with the reason, and
+**Retry** reads the pull request again. Everything else, such as closing,
+approving or restacking, goes on (`merge` and `mergeFromHeader` in `mayAct`).
+
+**Open PR** on the page reads what the chosen thread has checked out, shows the
+branch, the commit and the address it is pushed to, and sends them along. It
+opens only on the repository the branch is pushed to, or on the one the forge
+says that was forked from. An older daemon names no address, and then it works
+as before.
+
 `ForgeGetPrLifecycle` answers what the account can do to one pull request now,
 and `ForgeApplyPrLifecycle` does it. Neither says anything about a forge in general: the
 answer depends on the account, the repository's settings and the pull request's
@@ -1281,11 +1294,12 @@ last three rows for the commit in the header.
 
 | Action | Comes back when these were read |
 |---|---|
-| Merge, close, reopen, mark ready, approve, request changes | pull request, what the account may do, and the files if any are on screen |
-| The header's menu, stack merge and restack | pull request, their own list, and the files if any are on screen |
+| Close, reopen, mark ready, approve, request changes | pull request, what the account may do, and the files if any are on screen |
+| Merge | the same, and every review |
+| The header's menu, stack merge and restack | pull request, their own list, and the files if any are on screen; what merges also needs every review |
 | Submit a review with line comments | pull request, review tools, and the files if any are on screen |
 | Comment on a line, mark as viewed | pull request and files |
-| Work on this PR | as for a merge, and the folder it starts in |
+| Work on this PR | as for closing it, and the folder it starts in |
 | Resolve a conversation | pull request, conversation, and what the account may do |
 | Re-run failed checks | pull request and checks |
 | Reply, comment | pull request and conversation |

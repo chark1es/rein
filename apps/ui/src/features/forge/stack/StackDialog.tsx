@@ -21,6 +21,7 @@ import type {
   ForgeStackLayer,
   ForgeStackOutcome,
 } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { pushToast } from "@/lib/store/appStore";
 import type { Press } from "../reads";
@@ -42,6 +43,7 @@ export function StackDialog({
   number,
   accountId,
   held = false,
+  partialReviews = false,
   press,
   onOpenChange,
   onSettled,
@@ -53,6 +55,8 @@ export function StackDialog({
   accountId: string | null;
   /** The page has to read again what this changes before it may be sent. */
   held?: boolean;
+  /** Not every review could be read, so a merge may not be sent. */
+  partialReviews?: boolean;
   /** Asked when it is sent: what it goes through, or null while it may not be done. */
   press: () => Pick<Press, "api"> | null;
   onOpenChange: (open: boolean) => void;
@@ -117,15 +121,18 @@ export function StackDialog({
 
   const blocked = !merging
     ? null
-    : draft
-      ? t("stack.ask.draft", { number: draft.number })
-      : rules?.merge_queue
-        ? t("stack.ask.queue", { base })
-        : rules && methods.length === 0
-          ? t("stack.ask.noMethod")
-          : null;
+    : partialReviews
+      ? t("reviewsPartial.held")
+      : draft
+        ? t("stack.ask.draft", { number: draft.number })
+        : rules?.merge_queue
+          ? t("stack.ask.queue", { base })
+          : rules && methods.length === 0
+            ? t("stack.ask.noMethod")
+            : null;
   const ready = !merging || (rules !== null && method !== null && blocked === null);
 
+  const hold = usePress();
   const run = async () => {
     const go = press();
     if (!go) {
@@ -265,7 +272,9 @@ export function StackDialog({
               className={buttonVariants()}
               busy={busy}
               disabled={held || !ready || error !== null}
-              onClick={() => void run()}
+              {...hold.button(JSON.stringify([action, base, method, pinsOf(taken)]), {
+                onClick: () => void run(),
+              })}
             >
               <SwapLabel
                 // As wide as for the whole stack, so picking a layer never moves Cancel.

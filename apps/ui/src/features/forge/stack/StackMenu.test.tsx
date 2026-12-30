@@ -121,7 +121,7 @@ const api = () => new ForgeApi((request) => mock.request(request));
 
 function mount(
   change: Partial<ForgePrSummary> = {},
-  props: { held?: boolean; press?: () => null } = {},
+  props: { held?: boolean; partialReviews?: boolean; press?: () => null } = {},
 ) {
   const calls = { onOpenPr: vi.fn(), onChanged: vi.fn(), press: () => ({ api: api() }) };
   render(
@@ -176,6 +176,16 @@ describe("the stack menu", () => {
     for (const item of items) {
       expect(item.getAttribute("aria-disabled")).toBe("true");
     }
+  });
+
+  it("merges nothing over reviews that were not all read, but restacks", async () => {
+    serve(three);
+    mount({}, { partialReviews: true });
+    fireEvent.click(await screen.findByRole("button", { name: /Stack 2 of 3/ }));
+    const [restack, merge] = (await screen.findAllByRole("menuitem")).slice(-2);
+    expect(restack?.getAttribute("aria-disabled")).not.toBe("true");
+    expect(merge?.getAttribute("aria-disabled")).toBe("true");
+    expect(merge?.textContent).toContain("Some reviews could not be read");
   });
 
   it("asks again when a confirmed change is sent", async () => {

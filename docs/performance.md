@@ -71,7 +71,10 @@ otherwise load it lazily (see below).
   workspace searches wait for earlier saves in the same folder tree. Saves
   in separate workspaces can proceed independently. Older history arrives in pages
   even on the same computer. A folder can appear before Git reports which
-  entries changed (ADR-301).
+  entries changed (ADR-301). The Files tab keeps the badge's place in every
+  row, takes late badges only for the latest listing of their folder, and
+  leaves the earlier ones up to 3 s while a folder is read again, so they do
+  not blink.
 - **Independent reads can overlap.** Git reads the index and working tree
   alongside branch information. A commit diff reads both blobs from one
   bounded stream and checks missing paths against the pinned tree. GitHub

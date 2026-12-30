@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ForgePrSummary, ForgeRepoRef, ThreadSummary } from "@/gen";
@@ -113,7 +113,10 @@ function client(): { api: () => ForgeApi; request: ReturnType<typeof vi.fn> } {
   };
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  formDrafts.write(["link-pr", "host_1", "th_1"], null);
+});
 
 describe("Link pull request dialog", () => {
   it("closes when another thread comes on screen, links nothing there and keeps the address", async () => {
@@ -178,6 +181,61 @@ describe("Link pull request dialog", () => {
       account_id: null,
       repo,
       number: 12,
+    });
+  });
+
+  it.each(["typed meanwhile", "after opening it again"])(
+    "keeps an address %s, and the form it is in",
+    async (when) => {
+      const { request } = client();
+      let answer: () => void = () => undefined;
+      const answered = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      const api = () =>
+        new ForgeApi(async (body) => {
+          if (body.type === "link_pull_request") await answered;
+          return request(body as never) as never;
+        });
+      const onClose = vi.fn();
+      const at = (open: boolean) => (
+        <LinkPullRequestDialog open={open} thread={thread} onClose={onClose} api={api} />
+      );
+      const field = () => screen.getByLabelText<HTMLInputElement>("Pull request URL");
+      const type = (value: string) => fireEvent.change(field(), { target: { value } });
+      const view = render(at(true));
+      type("https://github.com/rein/api/pull/42");
+      fireEvent.click(screen.getByRole("button", { name: "Link" }));
+      const again = when === "after opening it again";
+      if (again) {
+        view.rerender(at(false));
+        view.rerender(at(true));
+      } else type("https://github.com/rein/api/pull/43");
+      // To the end of what the answer sets off, so a clear or a close would show.
+      await act(async () => {
+        answer();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(request.mock.calls.filter(([body]) => body.type === "link_pull_request")).toHaveLength(
+        1,
+      );
+      expect(onClose).not.toHaveBeenCalled();
+      // What was linked is gone; what was not is still there.
+      expect(field().value).toBe(again ? "" : "https://github.com/rein/api/pull/43");
+    },
+  );
+
+  it("keeps a typed address when another pull request is picked from the list", async () => {
+    const { api } = client();
+    const onClose = vi.fn();
+    render(<LinkPullRequestDialog open thread={thread} onClose={onClose} api={api} />);
+    fireEvent.change(screen.getByLabelText("Pull request URL"), {
+      target: { value: "https://github.com/rein/api/pull/43" },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(formDrafts.read(["link-pr", "host_1", "th_1"])).toEqual({
+      url: "https://github.com/rein/api/pull/43",
     });
   });
 

@@ -80,6 +80,14 @@ describe("filters and saved views", () => {
     expect(refine({ drafts: "ready" })).toBe(false);
   });
 
+  it("never lists a pull request as approved whose reviews were not all read", () => {
+    const row = pr(12, { review: "approved", reviews_incomplete: true });
+    const shown = (review: PrRefine["review"]) => matchesRefine(row, { ...NO_REFINE, review });
+    expect(shown("approved")).toBe(false);
+    expect(shown("pending")).toBe(true);
+    expect(shown("any")).toBe(true);
+  });
+
   it("saves, applies and deletes a view", async () => {
     const applied = vi.fn<(view: SavedPrView) => void>();
     render(

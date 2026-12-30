@@ -55,7 +55,8 @@
   "reviewChip": {
     "changes_requested": "要求修改",
     "approved": "已批准",
-    "commented": "有评审意见"
+    "commented": "有评审意见",
+    "unknown": "评审结果未知"
   },
   "mergeable": {
     "mergeable": "无冲突",
@@ -85,7 +86,10 @@
     "opened": "已创建 {{repo}}#{{number}}。",
     "failed": "未能创建拉取请求。",
     "moved": "此线程已不在 {{branch}} 上。请选择要从哪个线程创建；你填写的内容已保留。",
-    "movedNoThread": "此线程已不在 {{branch}} 上，也没有其他线程可以在这里创建拉取请求。你填写的内容已保留。"
+    "movedNoThread": "此线程已不在 {{branch}} 上，也没有其他线程可以在这里创建拉取请求。你填写的内容已保留。",
+    "reading": "正在读取将要推送的内容…",
+    "elsewhere": "此分支推送到 {{where}}，而不是此仓库，因此无法在这里创建。",
+    "notRead": "无法读取将要推送的内容：{{error}}"
   },
   "detail": {
     "label": "拉取请求",
@@ -642,5 +646,9 @@
     "unread": "无法读取它所针对的内容。",
     "unclaimed": "在 rein 开始记录由哪个账户编写之前，此设备上已在这里开始了一次评审。",
     "claim": "它属于此账户"
+  },
+  "reviewsPartial": {
+    "held": "部分评审无法读取，因此 rein 无法判断批准是否仍然有效。读取完成之前无法合并。",
+    "unknown": "部分评审无法读取。评审结果未知。"
   }
 }

@@ -60,7 +60,7 @@ import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
 import { HeldButton } from "@/components/ui/tips";
 import { Tip } from "@/components/ui/tooltip";
 import { PrActions } from "@/features/forge/actions/PrActions";
-import { hasNoActions, PANEL_ACTIONS } from "@/features/forge/actions/plan";
+import { hasNoActions, NEEDS_REVIEWS, PANEL_ACTIONS } from "@/features/forge/actions/plan";
 import { PrArtifacts } from "@/features/forge/artifacts";
 import { draftPlace, useCommentDrafts } from "@/features/forge/commentDrafts";
 import {
@@ -92,9 +92,11 @@ import { CloseQuestion, PrRow } from "@/features/forge/list/PrRow";
 import { usePrList } from "@/features/forge/list/usePrList";
 import { useRowActions } from "@/features/forge/list/useRowActions";
 import { useRowIntent } from "@/features/forge/list/useRowIntent";
+import { useOpenSource } from "@/features/forge/openFrom";
 import {
   actingName,
   BlockReasons,
+  PartialReviews,
   PrActionsPanel,
   ReviewButtons,
 } from "@/features/forge/PrActions";
@@ -168,11 +170,15 @@ import {
   requiredMark,
   rerunAction,
   reviewChip,
+  reviewVerdict,
   shortSha,
   stateLabel,
   summaryChecksLabel,
 } from "@/features/forge/store";
-import { sameRepo } from "@/features/git-actions/logic";
+import { isConflict, NO_MESSAGE } from "@/features/git-actions/chain";
+import { lacksDestination, placeKey, sameRepo } from "@/features/git-actions/logic";
+import { NoDestination } from "@/features/git-actions/NoDestination";
+import { placeText } from "@/features/git-actions/place";
 import { useTrackerReads } from "@/features/issues/useTrackerReads";
 import { useProjects } from "@/features/projects/store";
 import type {
@@ -197,6 +203,7 @@ import type {
 import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
 import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
+import { usePress } from "@/hooks/use-press";
 import { glyphForThread } from "@/lib/agentGlyph";
 import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
@@ -1216,7 +1223,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
               {visiblePrs.map((pr, index) => {
                 const state = stateLabel(pr.state);
                 const checks = summaryChecksLabel(pr.checks);
-                const review = reviewChip(pr.review);
+                const review = reviewChip(reviewVerdict(pr));
                 return (
                   <PrRow
                     key={`${pr.repo.owner}/${pr.repo.repo}#${pr.number}`}
@@ -1389,13 +1396,15 @@ function OpenPrButton({
   /** `shown`: the dialog it was opened from is still there. */
   onOpened: (pr: ForgePullRequest, shown: boolean, by: ReinClient) => void;
 }) {
-  const { t } = useTranslation(["pullRequests", "common"]);
+  const { t } = useTranslation(["pullRequests", "common", "dialogs"]);
+  const { t: placeT } = useTranslation("dialogs");
   const [open, setOpen] = useState(false);
   /**
    * What the dialog opens from. It stays with this thread and branch: it never
    * stands for another one because the thread changed branch or went.
    */
   const [head, setHead] = useState<PrHead | null>(null);
+  const chosen = useLatest(head);
   const [busy, setBusy] = useState(false);
   /** The dialog on screen, for an answer that outlives it. */
   const shown = useRef<object | null>(null);
@@ -1409,9 +1418,27 @@ function OpenPrButton({
     (item) => item.thread_id === head?.threadId && item.branch === head.branch,
   );
   const ready = from !== undefined;
-  const allowed = useLatest(() => from !== undefined && mayOpen(from.workspace_path));
-  /** What the request goes through, when the accounts and the remotes were read by it. */
-  const pressOpen = () => (allowed.current() ? { api: frontApi(), by: getClient() } : null);
+  const { source, moved, check, lookAgain } = useOpenSource(
+    open && from ? { threadId: from.thread_id, workspace: from.workspace_path } : null,
+    repo,
+  );
+  const status = source.kind === "ready" || source.kind === "elsewhere" ? source.status : null;
+  /** The thread's own word can be older than its checkout. */
+  const strayed = status !== null && status.branch !== head?.branch;
+  const sendable = source.kind === "ready" && !strayed && moved === null ? source : null;
+  const allowed = useLatest(() =>
+    from !== undefined && mayOpen(from.workspace_path) ? sendable : null,
+  );
+  /**
+   * What the request goes through, when the accounts, the remotes and the branch
+   * were read by it, and what it is held to: the commit and the place on screen.
+   */
+  const pressOpen = () => {
+    const from = allowed.current();
+    const by = getClient();
+    return from && from.by === by ? { api: frontApi(), by, expect: from.pin } : null;
+  };
+  const press = usePress();
   const written = useFormDraft(openPrDraft(repo, head));
   const title = written.typed.title ?? head?.title ?? "";
   const body = written.typed.body ?? "";
@@ -1454,9 +1481,16 @@ function OpenPrButton({
     if (!head || !go) return;
     const dialog = shown.current;
     const sent = written.read();
+    /** Whether the dialog still shows what this was sent from, through the same client. */
+    const same = () =>
+      dialog !== null &&
+      shown.current === dialog &&
+      getClient() === go.by &&
+      chosen.current?.threadId === head.threadId &&
+      chosen.current.host === head.host;
     setBusy(true);
     try {
-      const pr = await go.api.openPr(head.threadId, repo, title, body, base);
+      const pr = await go.api.openPr(head.threadId, repo, title, body, base, false, go.expect);
       pushToast({
         title: t("open.opened", { repo: `${repo.owner}/${repo.repo}`, number: pr.summary.number }),
         variant: "success",
@@ -1471,6 +1505,9 @@ function OpenPrButton({
         description: cause instanceof Error ? cause.message : String(cause),
         variant: "error",
       });
+      // Refused because something moved: say what. Nothing is sent again by itself.
+      // Another thread's reading is left alone: this says nothing about it.
+      if (isConflict(cause) && same()) check();
     } finally {
       setBusy(false);
     }
@@ -1488,7 +1525,7 @@ function OpenPrButton({
   // Why an open dialog cannot go on; its text stays.
   const blocked = !head
     ? null
-    : !ready
+    : !ready || strayed
       ? t(first ? "open.moved" : "open.movedNoThread", { branch: head.branch })
       : refused;
 
@@ -1528,6 +1565,38 @@ function OpenPrButton({
               {blocked}
             </p>
           ) : null}
+          {/* Two lines from the start, so what is under it stays. */}
+          <div className="q-pr-why q-pr-from" role="status">
+            {moved ? (
+              <>
+                {t(`dialogs:git.moved.${moved}`)}{" "}
+                <button type="button" className="q-link" onClick={lookAgain}>
+                  {t("dialogs:git.lookAgain")}
+                </button>
+              </>
+            ) : source.kind === "reading" ? (
+              t("open.reading")
+            ) : source.kind === "failed" ? (
+              <>
+                {t("open.notRead", {
+                  error: source.error === NO_MESSAGE ? t("dialogs:git.failed") : source.error,
+                })}{" "}
+                <button type="button" className="q-link" onClick={lookAgain}>
+                  {t("common:retry")}
+                </button>
+              </>
+            ) : source.kind === "elsewhere" ? (
+              lacksDestination(source.status) ? (
+                <NoDestination status={source.status} />
+              ) : (
+                t("open.elsewhere", {
+                  where: source.status.push_target?.url ?? source.status.push_target?.remote ?? "",
+                })
+              )
+            ) : (
+              placeText(placeT, source.status)
+            )}
+          </div>
           <label className="q-field" style={{ display: "block" }}>
             <span className="t">{t("open.titleField")}</span>
             <input
@@ -1568,10 +1637,14 @@ function OpenPrButton({
               blocked !== null ||
               !from ||
               !mayOpen(from.workspace_path) ||
+              sendable === null ||
               title.trim() === "" ||
               base.trim() === ""
             }
-            onClick={() => void submit()}
+            {...press.button(
+              JSON.stringify([head?.threadId, placeKey(status), moved, title, body, base]),
+              { onClick: () => void submit() },
+            )}
           >
             <SwapLabel on={busy ? 1 : 0} labels={[t("open.submit"), t("open.submitting")]} />
           </ActButton>
@@ -1996,6 +2069,7 @@ function PrDetail({
             base,
             baseSha: detail.base_sha,
             forgeHead,
+            partialReviews: detail.summary.reviews_incomplete === true,
             passed: known.filter(
               (head) => !sameCommit(head, forgeHead) && !sameCommit(head, value.summary.head_sha),
             ),
@@ -2443,6 +2517,7 @@ function PrDetail({
           base: after.summary.base_branch,
           baseSha: after.base_sha,
           forgeHead: after.summary.head_sha,
+          partialReviews: after.summary.reviews_incomplete === true,
         },
       });
       setError(null);
@@ -2544,7 +2619,12 @@ function PrDetail({
    * when the head has moved; the next read of the actions then says so.
    */
   const act = async (action: ForgePrAction) => {
-    const go = action.type === "resolve_thread" ? press("resolve") : press("decide");
+    const go =
+      action.type === "resolve_thread"
+        ? press("resolve")
+        : action.type === "merge"
+          ? press("merge")
+          : press("decide");
     const seenHead = go?.from.head;
     if (!go || !seenHead || !beginPrWrite(place, "act", actingName(action))) return;
     const words = action.type === "review" ? action.body : "";
@@ -2978,6 +3058,15 @@ function PrDetail({
     }
   };
 
+  const hold = usePress();
+  /**
+   * A press on either button is also about who gets it: the thread linked to the
+   * pull request can take the place of the one on its branch at any moment.
+   */
+  const handing = (thread: ForgeReviewThread | null) =>
+    hold.button(JSON.stringify([agentThread?.host, agentThread?.thread_id, thread?.thread_id]), {
+      onClick: () => void handToAgent(thread),
+    });
   const handToAgent = async (thread: ForgeReviewThread | null) => {
     if (!agentThread) {
       pushToast({
@@ -3058,6 +3147,16 @@ function PrDetail({
       (startIn ? null : t("start.needsProject")))
     : null;
   const deciding = can("decide");
+  /**
+   * The forge did not give all the reviews: no verdict stands, and what merges
+   * waits for them while the rest goes on. A row alone does not say so.
+   */
+  const partial =
+    pr?.summary.reviews_incomplete === true ||
+    (deciding && !can("merge")) ||
+    (can("lifecycle") && !can("mergeFromHeader"))
+      ? { reading: loading, retry: () => setDetailNonce((value) => value + 1) }
+      : null;
   /** The lines on screen are of the commit in the header. */
   const lines = can("lines");
   /** Nothing but its row is known, and the read failed. */
@@ -3178,7 +3277,8 @@ function PrDetail({
             accountId={account.account_id}
             about={about}
             held={!can("stack")}
-            press={() => press("stack")}
+            partialReviews={partial !== null}
+            press={(action) => (action === "merge" ? press("mergeFromHeader") : press("stack"))}
             onOpenPr={onOpenPr}
             onChanged={() => refreshInPlace(true)}
           />
@@ -3191,8 +3291,9 @@ function PrDetail({
             about={about}
             {...(panel ? { elsewhere: PANEL_ACTIONS } : {})}
             held={acting !== null || !can("lifecycle")}
+            partialReviews={partial !== null}
             press={(action) => {
-              const go = press("lifecycle");
+              const go = NEEDS_REVIEWS.has(action) ? press("mergeFromHeader") : press("lifecycle");
               if (!go || !beginPrWrite(place, "act", action)) return null;
               lifecycleFrom.current = go.from;
               return go;
@@ -3536,7 +3637,7 @@ function PrDetail({
                                   ? t("side.chooseThread")
                                   : t("conversation.needsThread"))
                             }
-                            onClick={() => void handToAgent(thread)}
+                            {...handing(thread)}
                           >
                             <HandIcon className="q-icon s14" aria-hidden />
                             <SwapLabel
@@ -3597,6 +3698,7 @@ function PrDetail({
                                 actions={offered}
                                 acting={acting}
                                 disabled={commentBusy || !deciding}
+                                head={summary?.head_sha ?? null}
                                 body={trimMessage(commentDraft)}
                                 why={reviewWhy}
                                 onAct={(action) => void act(action)}
@@ -3913,6 +4015,7 @@ function PrDetail({
                     checks={run.read && !otherChecks ? checks : null}
                     error={actionsError}
                     settling={!deciding}
+                    reviews={partial}
                     moved={moved}
                     doubt={inDoubt ? (loading ? "reading" : "failed") : null}
                     acting={acting}
@@ -4005,9 +4108,11 @@ function PrDetail({
                   </div>
                 )
               ) : pr.reviewers.length === 0 ? (
-                <p className="q-faint" style={{ fontSize: 12, margin: "4px 0" }}>
-                  {t("side.noReviews")}
-                </p>
+                partial ? null : (
+                  <p className="q-faint" style={{ fontSize: 12, margin: "4px 0" }}>
+                    {t("side.noReviews")}
+                  </p>
+                )
               ) : (
                 pr.reviewers.map((review) => (
                   <div className="q-chk" key={review.author}>
@@ -4033,6 +4138,7 @@ function PrDetail({
                   </div>
                 ))
               )}
+              {partial ? <PartialReviews words="unknown" {...partial} /> : null}
               <ReviewerPicker
                 discussion={discussion}
                 repo={repo}
@@ -4105,7 +4211,7 @@ function PrDetail({
                   className="q-btn ghost"
                   busy={handoff === "general"}
                   disabled={!can("hand") || handBusy || handoffNeeds !== null}
-                  onClick={() => void handToAgent(null)}
+                  {...handing(null)}
                 >
                   <HandIcon className="q-icon s14" aria-hidden />
                   <SwapLabel

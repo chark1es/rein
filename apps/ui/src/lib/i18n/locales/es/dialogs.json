@@ -218,7 +218,23 @@
     "unchosen": "Estos archivos no se pueden incluir en un commit sin {{path}}: un archivo nuevo o una carpeta ocupa ahí el lugar de un archivo anterior. Marca todos los archivos, o desactiva «Incluir cambios sin preparar» y marca todos los preparados.",
     "takesWhole_one": "{{count, number}} archivo elegido está preparado solo en parte. Un commit de archivos elegidos incluye todos sus cambios.",
     "takesWhole_many": "{{count, number}} archivos elegidos están preparados solo en parte. Un commit de archivos elegidos incluye todos sus cambios.",
-    "takesWhole_other": "{{count, number}} archivos elegidos están preparados solo en parte. Un commit de archivos elegidos incluye todos sus cambios."
+    "takesWhole_other": "{{count, number}} archivos elegidos están preparados solo en parte. Un commit de archivos elegidos incluye todos sus cambios.",
+    "pushedUnread": "Todavía no se pudo leer qué cambió desde entonces; rein vuelve a preguntar.",
+    "unread": "Push hecho. Esto es de antes del push: todavía no se pudo leer el estado posterior.",
+    "lookAgain": "Volver a mirar",
+    "moved": {
+      "branch": "Este espacio de trabajo está ahora en otra rama, no en la que se muestra aquí. Vuelve a mirar antes de seguir.",
+      "commit": "El último commit de esta rama ya no es el que se muestra aquí. Vuelve a mirar antes de seguir.",
+      "remote": "Un push iría ahora a otro sitio, no al que se muestra aquí. Vuelve a mirar antes de seguir."
+    },
+    "noCommitYet": "sin commits todavía",
+    "before": "Antes: {{place}}",
+    "now": "Ahora: {{place}}",
+    "noDestination": {
+      "several": "Este espacio de trabajo tiene varios remotos y rein no adivina adónde va un push: ninguno es origin, o el elegido tiene más de una dirección. Elige uno en una terminal y actualiza:",
+      "none": "Este espacio de trabajo no tiene ningún remoto, así que no hay adónde hacer push.",
+      "unconfirmed": "rein no pudo confirmar la única dirección a la que va un push desde aquí. Puede que el remoto tenga varias direcciones de push, o una que no se puede leer. Míralas en una terminal:"
+    }
   },
   "pullRequest": {
     "title": "Crear pull request",
@@ -283,8 +299,10 @@
       "noRemote": "Este espacio de trabajo no tiene un remoto al que hacer push.",
       "noCommits": "Aún no hay commits para hacer push.",
       "upToDate": "Al día: nada que confirmar ni enviar.",
-      "ambiguousRemote": "Hay varios remotos y ninguno es origin. Configura primero el upstream de esta rama y el push lo usará.",
-      "forgeLoading": "Consultando la forja…"
+      "ambiguousRemote": "Hay varios remotos y no está claro a cuál va un push. Configura primero el upstream de esta rama y el push lo usará.",
+      "forgeLoading": "Consultando la forja…",
+      "unread": "Push hecho. Todavía no se pudo leer el estado posterior; rein vuelve a preguntar.",
+      "unconfirmedRemote": "No se pudo confirmar la única dirección a la que va un push. Puede que el remoto tenga varias direcciones de push."
     },
     "menu": {
       "commit": "Commit…",
@@ -312,8 +330,10 @@
       "onDefault": "Estás en la rama predeterminada.",
       "noCommits": "Aún no hay commits para una pull request.",
       "noCommitsAhead": "Aún no hay commits por delante de {{base}}.",
-      "ambiguousRemote": "Hay varios remotos y ninguno es origin; configura primero el upstream de esta rama.",
-      "forgeElsewhere": "Esta rama hace push a {{remote}}, que no es un remoto de forja compatible."
+      "ambiguousRemote": "Hay varios remotos y no está claro a cuál va un push; configura primero el upstream de esta rama.",
+      "forgeElsewhere": "Esta rama hace push a {{remote}}, que no es un remoto de forja compatible.",
+      "unread": "Todavía no se pudo leer el estado posterior al push.",
+      "unconfirmedRemote": "No se pudo confirmar la dirección de push."
     },
     "failed": {
       "commit": "El commit falló",
@@ -349,6 +369,17 @@
       "details": "«{{thread}}» necesita un título de pull request para continuar.",
       "untitled": "Nuevo hilo",
       "open": "Abrir hilo"
+    },
+    "refused": {
+      "branch": "Este espacio de trabajo está ahora en {{now}}, no en {{before}}, así que rein se detuvo.",
+      "detached": "Este espacio de trabajo ya no tiene ninguna rama activa, y antes estaba en {{before}}, así que rein se detuvo.",
+      "commit": "El último commit de {{branch}} ya no es el que viste, así que rein se detuvo.",
+      "remote": "Un push desde {{branch}} iría ahora a otro sitio que cuando miraste, así que rein se detuvo."
+    },
+    "elsewhere": {
+      "title": "La rama nueva hace push a otro sitio",
+      "body": "Se creó {{branch}}, pero haría push a {{now}}, no a {{before}}. No se hizo ningún commit ni push.",
+      "nowhere": "ningún sitio"
     }
   },
   "guest": {

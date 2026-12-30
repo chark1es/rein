@@ -16,7 +16,10 @@ Push, pull and opening a pull request check the branch and unfinished git
 operations without listing every changed file first. Git still checks whether
 a pull can fast-forward safely. If a push succeeds and the following status
 read fails, the daemon reports that the push landed and marks the status
-unavailable. Refresh the status before deciding what to do next.
+unavailable. The app then says that the push worked. It keeps the last known
+changes, marks them as from before the push, and offers nothing decided from
+them. It asks again a few times by itself, then on focus, when the menu opens
+and with the panel's refresh button.
 
 The button reads the workspace's status (and, for a pull request, the forge)
 and offers one action. It decides from one record only, the status's
@@ -218,6 +221,33 @@ commit id. The daemon checks the branch and any named remote and URL, then
 guards against changes during the action. A request without a pin starts
 from the checkout as the daemon finds it.
 
+**Nothing goes on unseen.** The push question, the panel and the pull request
+dialog hold the status they were opened with. When the branch, its latest
+commit or the place a push goes to is another one by then, they say which,
+turn their buttons off and offer **Look again**, which shows the workspace as
+it is now. What you typed is kept. Changed files of the same commit are simply
+shown: a commit takes the files as they are when it is made. A chain that
+waited for a message goes on after another look at the same branch and remote;
+on another one it ends, and the panel offers its own buttons. If the daemon
+refuses a step because the workspace moved, the toast says what changed and
+offers the same look, never a retry. The panel's own Commit, Push and Commit &
+push carry the same pin.
+
+The panel, the push question and the pull request dialogs name the branch, the
+short commit and the whole address a push goes to; the button says it in its
+tip. After **Look again** the panel shows both, before and now, until the next
+press: an amended commit or another push address changes no count.
+
+Without one confirmed address nothing is pushed, and the panel says why: no
+remote, several and none chosen, or a remote whose single address could not be
+confirmed, such as one with two push URLs.
+
+A press is decided when it begins. If the commit, the place or the files
+change while a button is down, letting go does nothing and rein says so. A
+held Enter is one press.
+
+With a daemon that names no commit, branch and remote are checked as before.
+
 The chain stops at the first step that fails. The toast names the step
 (*Commit failed*, *Push failed*, *Could not open the pull request*), quotes
 git's or the forge's message, and says what had already finished ("Committed
@@ -268,6 +298,10 @@ commit (when there is something to commit), push, pull request.
   agent there would go on on another branch.
 - The chain that follows is pinned to the new branch, so nothing it writes can
   reach `main`. When the branch cannot be created, nothing runs.
+- The new branch must push to the remote and address the question named. A
+  setting of `main` alone (`branch.main.pushRemote`) does not come along, and
+  git would fall back to `origin`. rein then stops after making the branch,
+  names both places and commits nothing.
 
 ### Pull
 
@@ -302,8 +336,11 @@ A daemon older than these actions does not send `can_pull` or
 ### When the status is read
 
 The status is re-read when the thread's activity changes (after a short
-settle), when the window regains focus, when the chevron menu opens and after
-every chain. The forge is asked again when the branch or push remote changes,
+settle), when the window regains focus, when the chevron menu opens, after
+every chain, and at once when the daemon says that a git action in another app
+changed the workspace. Such a hint also asks the forge, and an older read
+still on its way is dropped. After a reconnect the status is read again, since
+hints are not repeated; a daemon without them leaves the rest as it was. The forge is asked again when the branch or push remote changes,
 when the window regains focus, when the menu opens and after a chain; never on
 a timer. An answer read for another branch is never shown: until the forge
 answers for the branch now checked out, the button waits rather than offering
@@ -340,7 +377,12 @@ reason and the same chain.
 
 Every listed path has a checkbox, all on. Taking some out commits only the
 rest, and **Generate** describes only those. A path listed as both staged and
-unstaged is one choice.
+unstaged is one choice. The choice belongs to the branch it was made on: once a
+fresh status names another one, every file is ticked again. It goes along to a
+branch rein makes for the same changes.
+
+A commit forgets the message and the choice it was sent with. What you type
+while it runs is kept for the next one.
 
 - Without **Include unstaged changes** only the staged files are on offer.
 - A commit of chosen files takes each file whole (`git commit --only`), so a

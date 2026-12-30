@@ -208,7 +208,23 @@
     "tooManyToChoose": "改动太多，无法在这里选择单个文件。",
     "noneChosen": "请至少选择一个要提交的文件。",
     "unchosen": "不包含 {{path}} 就无法提交这些文件：那里有新文件或文件夹占用了旧文件的位置。请勾选所有文件，或关闭“包含未暂存的改动”并勾选所有已暂存的文件。",
-    "takesWhole_other": "所选文件中有 {{count, number}} 个只暂存了一部分。提交所选文件会包含其全部改动。"
+    "takesWhole_other": "所选文件中有 {{count, number}} 个只暂存了一部分。提交所选文件会包含其全部改动。",
+    "pushedUnread": "暂时无法读取此后的变化；rein 会再次读取。",
+    "unread": "已推送。这里显示的是推送之前的内容：暂时无法读取推送后的状态。",
+    "lookAgain": "重新查看",
+    "moved": {
+      "branch": "此工作区现在所在的分支不是这里显示的分支。继续之前请重新查看。",
+      "commit": "此分支的最新提交已不是这里显示的提交。继续之前请重新查看。",
+      "remote": "现在推送的目标与这里显示的不同。继续之前请重新查看。"
+    },
+    "noCommitYet": "尚无提交",
+    "before": "之前：{{place}}",
+    "now": "现在：{{place}}",
+    "noDestination": {
+      "several": "此工作区有多个远程仓库，rein 不会猜测推送目标：其中没有 origin，或者所选的远程仓库有多个地址。请在终端中选择一个，然后刷新：",
+      "none": "此工作区没有远程仓库，因此无处可推送。",
+      "unconfirmed": "rein 无法确认从这里推送的唯一地址。该远程仓库可能有多个推送地址，或者地址无法读取。请在终端中查看："
+    }
   },
   "pullRequest": {
     "title": "创建拉取请求",
@@ -273,8 +289,10 @@
       "noRemote": "此工作区没有可推送的远程仓库。",
       "noCommits": "还没有可推送的提交。",
       "upToDate": "已是最新：没有要提交或推送的内容。",
-      "ambiguousRemote": "有多个远程仓库且没有 origin。请先设置此分支的上游，推送会使用它。",
-      "forgeLoading": "正在检查代码托管平台…"
+      "ambiguousRemote": "有多个远程仓库，无法确定推送到哪一个。请先设置此分支的上游，推送会使用它。",
+      "forgeLoading": "正在检查代码托管平台…",
+      "unread": "已推送。暂时无法读取推送后的状态；rein 会再次读取。",
+      "unconfirmedRemote": "无法确认唯一的推送地址。该远程仓库可能有多个推送地址。"
     },
     "menu": {
       "commit": "提交…",
@@ -302,8 +320,10 @@
       "onDefault": "当前位于默认分支。",
       "noCommits": "还没有可用于拉取请求的提交。",
       "noCommitsAhead": "还没有领先于 {{base}} 的提交。",
-      "ambiguousRemote": "有多个远程仓库且没有 origin；请先设置此分支的上游。",
-      "forgeElsewhere": "此分支推送到 {{remote}}，它不是受支持的代码托管远程仓库。"
+      "ambiguousRemote": "有多个远程仓库，无法确定推送到哪一个；请先设置此分支的上游。",
+      "forgeElsewhere": "此分支推送到 {{remote}}，它不是受支持的代码托管远程仓库。",
+      "unread": "暂时无法读取推送后的状态。",
+      "unconfirmedRemote": "无法确认推送地址。"
     },
     "failed": {
       "commit": "提交失败",
@@ -337,6 +357,17 @@
       "details": "“{{thread}}”需要填写拉取请求标题才能继续。",
       "untitled": "新对话",
       "open": "打开线程"
+    },
+    "refused": {
+      "branch": "此工作区现在位于 {{now}}，而不是 {{before}}，因此 rein 已停止操作。",
+      "detached": "此工作区现在没有检出任何分支，而不是 {{before}}，因此 rein 已停止操作。",
+      "commit": "{{branch}} 的最新提交与你查看时不同，因此 rein 已停止操作。",
+      "remote": "从 {{branch}} 推送的目标与你查看时不同，因此 rein 已停止操作。"
+    },
+    "elsewhere": {
+      "title": "新分支的推送目标不同",
+      "body": "已创建 {{branch}}，但它会推送到 {{now}}，而不是 {{before}}。没有提交或推送任何内容。",
+      "nowhere": "无"
     }
   },
   "guest": {

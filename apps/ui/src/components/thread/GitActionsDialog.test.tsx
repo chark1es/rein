@@ -1,22 +1,32 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GitThreadStatus, ThreadSummary } from "@/gen";
+import type { GitPushTarget, GitThreadStatus, ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const request = vi.hoisted(() => vi.fn());
 const pushToast = vi.hoisted(() => vi.fn());
 const openExternalUrl = vi.hoisted(() => vi.fn(async () => {}));
 
+/** One client, as the app keeps. */
+const client = vi.hoisted(() => ({
+  request: (...args: unknown[]) => request(...args),
+  workspaceUpdatesSupported: true,
+}));
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request }),
+  getClient: () => client,
+  clientFor: () => client,
+  onClientChange: () => () => {},
+  onMachineReady: () => () => {},
   useApp: (select: (state: unknown) => unknown) => select({ focus: null }),
   pushToast,
 }));
 vi.mock("@/lib/platform/openExternal", () => ({ openExternalUrl }));
 
 import { clearCommitDraft } from "@/features/git-actions/store";
+import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 import { formDrafts } from "@/lib/sideDrafts";
 
 import { CreatePullRequestDialog, GitActionsDialog } from "./GitActionsDialog";
@@ -556,6 +566,296 @@ describe("GitActionsDialog", () => {
   });
 });
 
+describe("what the panel sends is what it shows", () => {
+  const SEEN = "a".repeat(40);
+  const MADE = "b".repeat(40);
+  const LATER = "c".repeat(40);
+  const AT: GitThreadStatus = {
+    ...STATUS,
+    head_commit: SEEN,
+    push_target: {
+      remote: "origin",
+      url: "https://github.com/acme/widget.git",
+      repo: null,
+      branch: "feature/widget",
+      remote_branch_exists: true,
+      ahead: 2,
+      behind: 0,
+      default_branch: "main",
+      ahead_of_default: 2,
+    },
+  };
+  let now: GitThreadStatus;
+  const push = vi.fn();
+
+  beforeEach(() => {
+    request.mockReset();
+    pushToast.mockReset();
+    clearCommitDraft("th_1");
+    now = AT;
+    push.mockReset().mockImplementation(() => ({ status: now }));
+    respond((body) => {
+      if (body.type === "git_status") return { type: "git_status", status: now };
+      if (body.type === "git_commit") {
+        now = { ...now, head_commit: MADE, staged: { count: 0, paths: [], truncated: false } };
+        const result = { commit: MADE, short_commit: "bbbbbbb", subject: "s", status: now };
+        return { type: "git_committed", result };
+      }
+      if (body.type === "git_push") {
+        const result = { branch: "feature/widget", upstream: "origin/feature/widget" };
+        return { type: "git_pushed", result: { ...result, ...push() } };
+      }
+      throw new Error(`unexpected ${body.type}`);
+    });
+  });
+  afterEach(cleanup);
+
+  const sent = (type: string) =>
+    request.mock.calls.map(([body]) => body).filter((body) => body.type === type);
+  const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
+  const changed = () =>
+    act(async () => {
+      deliverWorkspaceUpdate(client, { kind: "git_status_changed", workspace: "/work/widget" });
+    });
+  async function shown() {
+    renderActions();
+    await screen.findByText("src/widget.ts");
+    fireEvent.change(screen.getByLabelText("Commit message"), { target: { value: "Mine" } });
+  }
+
+  it("pins the commit to what was shown, and the push to the commit it made", async () => {
+    await shown();
+    fireEvent.click(button("Commit & push"));
+    await waitFor(() => expect(sent("git_push")).toHaveLength(1));
+    const place = {
+      branch: "feature/widget",
+      push_remote: "origin",
+      push_url: "https://github.com/acme/widget.git",
+    };
+    expect(sent("git_commit")[0].expect).toEqual({ head_commit: SEEN, ...place });
+    expect(sent("git_push")[0].expect).toEqual({ head_commit: MADE, ...place });
+  });
+
+  it("holds everything when another commit came in, until the person looks again", async () => {
+    await shown();
+    now = {
+      ...AT,
+      head_commit: LATER,
+      staged: { count: 1, paths: ["other.ts"], truncated: false },
+    };
+    await changed();
+    await screen.findByText(/another latest commit now/);
+    // What was looked at is still there, and nothing goes out for it.
+    expect(screen.getByText("src/widget.ts")).toBeTruthy();
+    for (const name of ["Commit", "Commit & push", "Push", "Create pull request…"]) {
+      expect(button(name).disabled).toBe(true);
+    }
+    const field = screen.getByLabelText("Commit message");
+    fireEvent.keyDown(field, { key: "Enter", ctrlKey: true });
+    expect(sent("git_commit")).toEqual([]);
+
+    fireEvent.click(button("Look again"));
+    await screen.findByText("other.ts");
+    await waitFor(() => expect(button("Commit").disabled).toBe(false));
+    expect((field as HTMLTextAreaElement).value).toBe("Mine");
+    fireEvent.click(button("Commit"));
+    await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
+    expect(sent("git_commit")[0].expect.head_commit).toBe(LATER);
+  });
+
+  it("takes changed files of the same commit without a word", async () => {
+    await shown();
+    now = { ...AT, staged: { count: 1, paths: ["other.ts"], truncated: false } };
+    await changed();
+    await screen.findByText("other.ts");
+    expect(screen.queryByRole("button", { name: "Look again" })).toBeNull();
+    expect(button("Commit").disabled).toBe(false);
+  });
+
+  it("goes on with a chain only from the commit it was decided from", async () => {
+    now = { ...AT, head_commit: LATER };
+    const run = vi.fn();
+    const onSeen = vi.fn();
+    render(
+      <GitActionsDialog
+        summary={THREAD}
+        open
+        onOpenChange={vi.fn()}
+        chain={{ label: "Commit, push & PR", status: AT, onSeen, run }}
+      />,
+    );
+    await screen.findByText(/another latest commit now/);
+    fireEvent.change(screen.getByLabelText("Commit message"), { target: { value: "Mine" } });
+    expect(button("Commit, push & PR").disabled).toBe(true);
+    fireEvent.click(button("Look again"));
+    expect(onSeen).toHaveBeenCalledWith(now);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("keeps the last known changes after a push whose status could not be read", async () => {
+    const EMPTY_SET = { count: 0, paths: [], truncated: false };
+    push.mockImplementation(() => {
+      const { head_commit: _, ...unread } = AT;
+      return {
+        status_unavailable: true,
+        status: { ...unread, staged: EMPTY_SET, unstaged: EMPTY_SET, untracked: EMPTY_SET },
+      };
+    });
+    await shown();
+    let readable = false;
+    const answer = request.getMockImplementation() as (body: unknown) => Promise<unknown>;
+    request.mockImplementation(async (body: { type: string }) => {
+      if (body.type === "git_status" && !readable) throw new Error("git timed out");
+      return answer(body);
+    });
+    fireEvent.click(button("Push"));
+    await screen.findByText(/This is from before the push/);
+    expect(screen.getByText("src/widget.ts")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ variant: "success" }));
+    // It landed: it cannot be sent a second time from here.
+    expect(button("Push").disabled).toBe(true);
+
+    readable = true;
+    fireEvent.click(button("Refresh git status"));
+    await waitFor(() => expect(screen.queryByText(/This is from before the push/)).toBeNull());
+    expect(button("Push").disabled).toBe(false);
+    expect(sent("git_push")).toHaveLength(1);
+  });
+
+  it.each([
+    [
+      "an amended commit",
+      { head_commit: LATER },
+      "feature/widget · aaaaaaa → origin",
+      "feature/widget · ccccccc → origin",
+    ],
+    [
+      "another push address",
+      { push_target: { ...(AT.push_target as object), url: "git@public:acme/widget.git" } },
+      "→ origin (https://github.com/acme/widget.git)",
+      "→ origin (git@public:acme/widget.git)",
+    ],
+  ])("shows %s beside what it was until the next press", async (_what, change, was, is) => {
+    await shown();
+    now = { ...AT, ...change } as GitThreadStatus;
+    await changed();
+    fireEvent.click(await screen.findByRole("button", { name: "Look again" }));
+    await waitFor(() => expect(button("Push").disabled).toBe(false));
+    // The counts and files are the same: only this says what is different.
+    expect(screen.getByText(/^Before:/).textContent).toContain(was);
+    expect(screen.getByText(/^Now:/).textContent).toContain(is);
+    fireEvent.click(button("Push"));
+    await waitFor(() => expect(screen.queryByText(/^Before:/)).toBeNull());
+  });
+
+  it("says that a remote with several addresses is not confirmed, never that there is none", async () => {
+    const { push_target: _, ...nowhere } = AT;
+    now = { ...nowhere, remote_count: 1 };
+    await shown();
+    expect(screen.getByText(/could not confirm the one address/)).toBeTruthy();
+    expect(screen.queryByText(/has no remote/)).toBeNull();
+    expect(button("Push").disabled).toBe(true);
+  });
+
+  it("keeps long addresses, before and now, in a room of their own", async () => {
+    await shown();
+    const url = `https://git.example.com/${"a-very-long-group/".repeat(12)}widget.git`;
+    now = { ...AT, push_target: { ...(AT.push_target as GitPushTarget), url } };
+    await changed();
+    const note = (await screen.findByText(/^Now:/)).closest(".q-git-notes");
+    expect(note?.querySelector("button")?.textContent).toBe("Look again");
+    // Beside the files, which are still there, and limited in height.
+    expect(note?.contains(screen.getByText("src/widget.ts"))).toBe(false);
+    const css = readFileSync("src/styles/projectDialogs.css", "utf8");
+    const rule = /\.q-git-notes \{([^}]*)\}/.exec(css)?.[1];
+    expect(rule).toMatch(/max-height: \d+px/);
+    expect(rule).toMatch(/overflow: auto/);
+  });
+
+  it("pushes and opens nothing while the daemon cannot say where to", async () => {
+    const { push_target: _, ...nowhere } = AT;
+    now = { ...nowhere, remote_count: 2 };
+    await shown();
+    expect(screen.getByText(/rein does not guess where a push goes/)).toBeTruthy();
+    expect(screen.getByText("git config remote.pushDefault <remote>")).toBeTruthy();
+    for (const name of ["Push", "Commit & push", "Create pull request…"]) {
+      expect(button(name).disabled).toBe(true);
+    }
+    // A commit goes nowhere.
+    fireEvent.click(button("Commit"));
+    await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
+    expect(sent("git_push")).toEqual([]);
+  });
+
+  it("leaves a file out only on the branch where it was unchecked", async () => {
+    const list = (...paths: string[]) => ({ count: paths.length, paths, truncated: false });
+    now = { ...AT, staged: list("a.ts", "b.ts"), unstaged: list(), staged_renames: [] };
+    renderActions();
+    await screen.findByText("a.ts");
+    fireEvent.click(box("Staged", "a.ts"));
+    expect(box("Staged", "a.ts").checked).toBe(false);
+
+    // A read that fails, and one with no branch checked out, say nothing about it.
+    request.mockRejectedValueOnce(new Error("git timed out"));
+    fireEvent.click(button("Refresh git status"));
+    await screen.findByText("git timed out");
+    const main = now;
+    now = { ...main, branch: null };
+    fireEvent.click(button("Refresh git status"));
+    await screen.findByText(/detached HEAD/);
+    now = main;
+    fireEvent.click(button("Refresh git status"));
+    await waitFor(() => expect(button("Push").disabled).toBe(false));
+    expect(box("Staged", "a.ts").checked).toBe(false);
+
+    // Another branch, switched outside rein: the same path is another change.
+    now = { ...main, branch: "other", head_commit: LATER };
+    await changed();
+    await screen.findByText(/on another branch now/);
+    expect(box("Staged", "a.ts").checked).toBe(false);
+    fireEvent.click(button("Look again"));
+    await waitFor(() => expect(box("Staged", "a.ts").checked).toBe(true));
+    fireEvent.change(screen.getByLabelText("Commit message"), { target: { value: "Mine" } });
+    await waitFor(() => expect(button("Commit").disabled).toBe(false));
+    fireEvent.click(button("Commit"));
+    await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
+    expect(sent("git_commit")[0].paths).toBeNull();
+  });
+
+  it("keeps a message written while the commit before it ran", async () => {
+    let land: () => void = () => undefined;
+    const landed = new Promise<void>((resolve) => {
+      land = resolve;
+    });
+    const answer = request.getMockImplementation() as (body: unknown) => Promise<unknown>;
+    request.mockImplementation(async (body: { type: string }) => {
+      if (body.type === "git_commit") await landed;
+      return answer(body);
+    });
+    await shown();
+    const field = screen.getByLabelText("Commit message") as HTMLTextAreaElement;
+    fireEvent.click(button("Commit"));
+    await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
+    fireEvent.change(field, { target: { value: "The next one" } });
+    await act(async () => land());
+    await waitFor(() => expect(pushToast).toHaveBeenCalled());
+    expect(field.value).toBe("The next one");
+  });
+
+  it("pins nothing it was not told by an older daemon", async () => {
+    now = STATUS;
+    await shown();
+    fireEvent.click(button("Push"));
+    await waitFor(() => expect(sent("git_push")).toHaveLength(1));
+    expect(sent("git_push")[0].expect).toEqual({
+      branch: "feature/widget",
+      push_remote: null,
+      push_url: null,
+    });
+  });
+});
+
 describe("CreatePullRequestDialog", () => {
   const written = ["pull-request", "host_a", "th_1"];
 
@@ -796,6 +1096,73 @@ describe("CreatePullRequestDialog", () => {
     expect(
       (screen.getByRole("button", { name: "Open pull request" }) as HTMLButtonElement).disabled,
     ).toBe(true);
+  });
+
+  it("takes no detected remote for a branch the daemon knows no destination for", async () => {
+    respond((body) => {
+      if (body.type === "forge_detect_repo") {
+        return { type: "forge_repos", repos: [{ remote: "origin", repo: REPO, url: "u" }] };
+      }
+      throw new Error(`unexpected ${body.type}`);
+    });
+    render(
+      <CreatePullRequestDialog
+        summary={THREAD}
+        status={{ ...STATUS, head_commit: "a".repeat(40), remote_count: 2 }}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+    await screen.findByText(/rein does not guess where a push goes/);
+    const open = screen.getByRole("button", { name: "Open pull request" });
+    expect((open as HTMLButtonElement).disabled).toBe(true);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("opens nothing once what it was written for has moved, and keeps the text", async () => {
+    const onLookAgain = vi.fn();
+    const dialog = (moved: "commit" | null) => (
+      <CreatePullRequestDialog
+        summary={THREAD}
+        status={{
+          ...STATUS,
+          head_commit: "a".repeat(40),
+          push_target: {
+            remote: "origin",
+            url: "https://github.com/acme/widget.git",
+            repo: REPO as GitPushTarget["repo"],
+            branch: "feature/widget",
+            remote_branch_exists: true,
+            ahead: 2,
+            behind: 0,
+            default_branch: "main",
+            ahead_of_default: 2,
+          },
+        }}
+        moved={moved}
+        onLookAgain={onLookAgain}
+        open
+        onOpenChange={vi.fn()}
+      />
+    );
+    respond((body) => {
+      if (body.type === "forge_detect_repo") {
+        return { type: "forge_repos", repos: [{ remote: "origin", repo: REPO, url: "u" }] };
+      }
+      throw new Error(`unexpected ${body.type}`);
+    });
+    const view = render(dialog(null));
+    const open = () => screen.getByRole("button", { name: "Open pull request" });
+    await waitFor(() => expect((open() as HTMLButtonElement).disabled).toBe(false));
+    view.rerender(dialog("commit"));
+    await screen.findByText(/another latest commit now/);
+    fireEvent.click(open());
+    expect(request.mock.calls.some(([body]) => body.type === "forge_open_pr")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Look again" }));
+    expect(onLookAgain).toHaveBeenCalled();
+    expect((screen.getByLabelText("Pull request title") as HTMLInputElement).value).toBe(
+      "Add the widget",
+    );
   });
 
   it("disables the submit while the request is in flight and opens one request", async () => {

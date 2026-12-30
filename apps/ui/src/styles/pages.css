@@ -467,6 +467,12 @@
 .q-pr-acts .q-pr-why {
   margin: 0;
 }
+/* What a new pull request takes along and where that goes: the room of two
+   lines, whatever it says. */
+.q-pr-why.q-pr-from {
+  min-height: 32px;
+  overflow-wrap: anywhere;
+}
 /* Over the page, when what it shows could not be read again. */
 .q-pr-stale {
   max-width: 1040px;

@@ -7,12 +7,14 @@ import type {
   GitTarget,
   GitThreadStatus,
 } from "@/gen";
+import { ReinRequestError } from "@/lib/client/errors";
 
 import {
   CHAIN_STEPS,
   type ForgeContext,
   type GitChainAction,
   type GitStep,
+  lacksDestination,
   pullRequestBase,
 } from "./logic";
 
@@ -25,10 +27,11 @@ import {
  * (a commit is not undone because the push after it failed), and the outcome
  * names them, so nothing is left half-done without saying so.
  *
- * Every write carries the chain's pinned target: the branch and push remote
- * the chain was decided from. The daemon refuses a write once the workspace
- * no longer matches (a branch switched while the message was being written,
- * an upstream moved to another remote), so a chain decided for `feature`
+ * Every write carries the chain's pinned target: the branch, its latest commit
+ * and the push remote the chain was decided from; once the chain has committed,
+ * the commit it made. The daemon refuses a write once the workspace no longer
+ * matches (a branch switched while the message was being written, someone
+ * else's commit, an upstream moved to another remote), so a chain decided for `feature`
  * never commits or pushes `main`, and its pull request opens on the
  * repository it pushed to, or, from a fork, on the main project the forge
  * confirmed when it was decided.
@@ -122,14 +125,21 @@ export type ChainOutcome =
   /** Every step finished. */
   | { kind: "done"; done: ChainDone }
   /** `step` failed with `error`; `done` lists what finished before it. */
-  | { kind: "failed"; step: GitStep; error: string; done: ChainDone }
+  | {
+      kind: "failed";
+      step: GitStep;
+      error: string;
+      done: ChainDone;
+      /** The pin the daemon refused the step for; absent for any other failure. */
+      refused?: GitTarget;
+    }
   /** No commit message came back (an older daemon with generation off). */
   | { kind: "needs_message"; done: ChainDone }
   /**
    * The pull request needs words, a repository or a base the chain could
    * not supply: the push remote names no forge repository or no default
    * branch, or an older daemon wrote no text. `status` is the chain's own,
-   * so the dialog keeps its pin.
+   * at the commit the chain made, so the dialog keeps its pin.
    */
   | { kind: "needs_pr_details"; done: ChainDone; status: GitThreadStatus };
 
@@ -149,20 +159,46 @@ export function describeError(cause: unknown): string {
   return NO_MESSAGE;
 }
 
+/** Whether the daemon refused because the workspace is not as it was. */
+export function isConflict(cause: unknown): boolean {
+  return cause instanceof ReinRequestError && cause.proto.code === "conflict";
+}
+
 /**
- * The pin for a chain, from the status it was chosen from: the branch, and,
- * only when the chain pushes, the push remote and its push URL. A commit-only
- * chain is not refused over a remote it never uses.
+ * The pin for a chain, from the status it was chosen from: the branch, its
+ * latest commit, and, only when the chain pushes, the push remote and its push
+ * URL. A commit-only chain is not refused over a remote it never uses. An older
+ * daemon names no commit, and then neither does the pin; "" is a branch with no
+ * commit yet, which is something to hold on to like any other.
+ *
+ * Null when there is nothing to pin: no branch, or a push whose place the daemon
+ * could not decide. It would refuse or choose by itself, so nothing is sent.
  */
 export function chainTarget(status: GitThreadStatus, action: GitChainAction): GitTarget | null {
   if (status.branch === null) return null;
   const target = status.push_target ?? null;
   const pushes = CHAIN_STEPS[action].some((step) => step !== "commit");
+  if (pushes && lacksDestination(status)) return null;
   return {
+    ...(status.head_commit === undefined ? {} : { head_commit: status.head_commit }),
     branch: status.branch,
     push_remote: pushes ? (target?.remote ?? null) : null,
     push_url: pushes ? (target?.url ?? null) : null,
   };
+}
+
+/**
+ * The pin once `made` has landed: what comes next is about that commit, not
+ * about whatever is the latest by then (a hook can add another one). A commit
+ * whose id could not be read matches nothing, so the next step is refused.
+ */
+export function pinAfterCommit(target: GitTarget, made: GitCommitResult): GitTarget {
+  return target.head_commit === undefined ? target : { ...target, head_commit: made.commit };
+}
+
+/** `status` at the commit `target` names: what a dialog that goes on from there decides from. */
+export function atPin(status: GitThreadStatus, target: GitTarget): GitThreadStatus {
+  return target.head_commit === undefined ? status : { ...status, head_commit: target.head_commit };
 }
 
 /**
@@ -182,13 +218,20 @@ export async function runGitChain(
   const steps = CHAIN_STEPS[input.action];
   const includeUnstaged = input.includeUnstaged ?? true;
   const done: ChainDone = {};
-  const target = chainTarget(input.status, input.action);
+  let target = chainTarget(input.status, input.action);
   const pushTarget = input.status.push_target ?? null;
   if (!target) {
     // resolveQuickAction never offers a chain on a detached HEAD; a stale
     // caller still gets the reason instead of a write against no branch.
     return { kind: "failed", step: steps[0] ?? "commit", error: NO_MESSAGE, done };
   }
+  const failed = (step: GitStep, cause: unknown, pin?: GitTarget): ChainOutcome => ({
+    kind: "failed",
+    step,
+    error: describeError(cause),
+    done,
+    ...(pin && isConflict(cause) ? { refused: pin } : {}),
+  });
 
   if (steps.includes("commit")) {
     let message = input.message?.trim() ?? "";
@@ -199,7 +242,7 @@ export async function runGitChain(
         message = written.message.trim();
         if (written.fallback) done.plainText = { ...done.plainText, message: true };
       } catch (cause) {
-        return { kind: "failed", step: "commit", error: describeError(cause), done };
+        return failed("commit", cause);
       }
       if (!message) return { kind: "needs_message", done };
     }
@@ -209,8 +252,9 @@ export async function runGitChain(
         ? await deps.commit(input.threadId, message, includeUnstaged, target, input.paths)
         : await deps.commit(input.threadId, message, includeUnstaged, target);
     } catch (cause) {
-      return { kind: "failed", step: "commit", error: describeError(cause), done };
+      return failed("commit", cause, target);
     }
+    target = pinAfterCommit(target, done.commit);
   }
 
   if (steps.includes("push")) {
@@ -218,7 +262,7 @@ export async function runGitChain(
     try {
       done.push = await deps.push(input.threadId, true, target);
     } catch (cause) {
-      return { kind: "failed", step: "push", error: describeError(cause), done };
+      return failed("push", cause, target);
     }
   }
 
@@ -234,15 +278,16 @@ export async function runGitChain(
     // Without a repository or base branch the request's target is the
     // person's call, not a guess: hand over to the dialog, which keeps this
     // chain's pin.
-    if (!repo || !base) return { kind: "needs_pr_details", done, status: input.status };
+    const status = atPin(input.status, target);
+    if (!repo || !base) return { kind: "needs_pr_details", done, status };
     onPhase("generating_pr");
     let text: { title: string; body: string; fallback?: boolean };
     try {
       text = await deps.generatePullRequest(input.threadId, base, prBase?.remote ?? null);
     } catch (cause) {
-      return { kind: "failed", step: "pr", error: describeError(cause), done };
+      return failed("pr", cause);
     }
-    if (!text.title.trim()) return { kind: "needs_pr_details", done, status: input.status };
+    if (!text.title.trim()) return { kind: "needs_pr_details", done, status };
     if (text.fallback) done.plainText = { ...done.plainText, pr: true };
     // Generating the text takes a while; a request opened meanwhile (in a
     // browser, by an agent) is viewed, not opened twice. Asked right before
@@ -256,7 +301,7 @@ export async function runGitChain(
         return { kind: "done", done };
       }
     } catch (cause) {
-      return { kind: "failed", step: "pr", error: describeError(cause), done };
+      return failed("pr", cause);
     }
     onPhase("opening_pr");
     try {
@@ -274,7 +319,7 @@ export async function runGitChain(
         done.existingPr = existing;
         return { kind: "done", done };
       }
-      return { kind: "failed", step: "pr", error: describeError(cause), done };
+      return failed("pr", cause, pullRequestPin(target, repo));
     }
   }
 
