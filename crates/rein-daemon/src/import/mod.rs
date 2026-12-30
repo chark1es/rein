@@ -1945,6 +1945,8 @@ pub(crate) fn record_limit(records: usize) -> Result<(), SkipReason> {
 
 #[cfg(test)]
 mod tests {
+    mod legacy;
+
     use super::*;
     use crate::journal::{ImportedOrigin, ImportedSourceRecord, SqliteJournal};
 
@@ -2427,24 +2429,25 @@ mod tests {
         .execute(&pool)
         .await
         .expect("old claims table");
-        if !threads.is_empty() {
+        // Even the first journal stored harness and resume_id. A two-column
+        // stand-in cannot exercise the indexes and triggers created on open.
+        legacy::create_import_threads(&pool).await;
+        for (thread_id, imported_json) in threads {
+            let origin: ImportedOrigin = serde_json::from_str(imported_json).unwrap();
             sqlx::query(
-                "CREATE TABLE daemon_threads (
-                    thread_id     TEXT PRIMARY KEY,
-                    imported_json TEXT
-                )",
+                "INSERT INTO daemon_threads
+                 (thread_id, host, harness, title, workspace_path, model, created_at,
+                  usage_json, resume_id, imported_json)
+                 VALUES (?, 'host_local', ?, 'Imported', '/tmp/work', 'm',
+                         '2026-11-20T10:00:00Z', '{}', ?, ?)",
             )
+            .bind(thread_id)
+            .bind(origin.source.as_str())
+            .bind(origin.session_id)
+            .bind(imported_json)
             .execute(&pool)
             .await
-            .expect("old threads table");
-            for (thread_id, imported_json) in threads {
-                sqlx::query("INSERT INTO daemon_threads (thread_id, imported_json) VALUES (?, ?)")
-                    .bind(thread_id)
-                    .bind(imported_json)
-                    .execute(&pool)
-                    .await
-                    .expect("old thread");
-            }
+            .expect("old thread");
         }
         for (key, thread_id, path) in claims {
             sqlx::query(
