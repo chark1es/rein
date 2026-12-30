@@ -27,6 +27,8 @@ use crate::journal::WireEvent;
 thread_local! {
     /// Test-only: make the next this-many durability flushes fail.
     static FAIL_SYNC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg(unix)]
+    static IGNORE_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_PARTIAL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only: every folder `sync_dir` has flushed, in order.
     static DIR_SYNCS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -449,7 +451,7 @@ impl PendingRestore {
 }
 
 /// The on-disk restore journal.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct RestoreRecord {
     restore_id: String,
     thread_id: ThreadId,
@@ -475,7 +477,7 @@ impl RestoreRecord {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct RestoreRecordEntry {
     path: String,
     /// One random name for each direction, durable before either write.
@@ -489,7 +491,7 @@ struct RestoreRecordEntry {
     applied: Option<BackupRecord>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum BackupRecord {
     Absent,
@@ -1005,11 +1007,19 @@ pub(crate) fn recover_while_open(
                 pending.workspace().display()
             ));
         }
-        for entry in &pending.record.entries {
+        let mut record = std::borrow::Cow::Borrowed(&pending.record);
+        for (index, entry) in pending.record.entries.iter().enumerate() {
             check()?;
-            clean_stages(&pending.record, entry)?;
+            if clean_stages(&pending.record, entry)? {
+                record.to_mut().entries[index].stage = Some(uuid::Uuid::now_v7());
+            }
         }
-        rollback_record(store, &pending.record, &check)?;
+        // A second crash must still leave the next staging name on disk.
+        if matches!(record, std::borrow::Cow::Owned(_)) {
+            check()?;
+            persist_record(&pending.path, &record)?;
+        }
+        rollback_record(store, &record, &check)?;
     }
     check()?;
     remove_file_durable(&pending.path)
@@ -1095,17 +1105,21 @@ fn write_record(
         root: root.display().to_string(),
         entries,
     };
+    persist_record(path, &record)?;
+    Ok(record.entries)
+}
+
+fn persist_record(path: &Path, record: &RestoreRecord) -> Result<(), String> {
     let json =
-        serde_json::to_vec_pretty(&record).map_err(|error| format!("restore journal: {error}"))?;
+        serde_json::to_vec_pretty(record).map_err(|error| format!("restore journal: {error}"))?;
     let Some(parent) = path.parent() else {
         return Err(format!("{} has no parent folder", path.display()));
     };
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension("json.tmp");
+    let temporary = path.with_extension(format!("{}.json.tmp", uuid::Uuid::now_v7()));
     write_durable(&temporary, &json)?;
     fs::rename(&temporary, path).map_err(|error| error.to_string())?;
-    sync_dir(parent)?;
-    Ok(record.entries)
+    sync_dir(parent)
 }
 
 /// An interrupted write can leave a mixture of original and applied files.
@@ -1444,9 +1458,10 @@ fn stage_path(path: &Path, id: uuid::Uuid, rollback: bool) -> PathBuf {
 
 /// Never glob a checkout for temporary files. Only the exact journaled
 /// sibling with the recorded contents or symlink target can be ours.
-fn clean_stages(record: &RestoreRecord, entry: &RestoreRecordEntry) -> Result<(), String> {
+/// Return true if a rollback needs a new name.
+fn clean_stages(record: &RestoreRecord, entry: &RestoreRecordEntry) -> Result<bool, String> {
     let Some(id) = entry.stage else {
-        return Ok(());
+        return Ok(entry.applied.is_some());
     };
     let target = record
         .base()
@@ -1472,9 +1487,14 @@ fn clean_stages(record: &RestoreRecord, entry: &RestoreRecordEntry) -> Result<()
             (true, Ok(None)) | (false, Ok(Some(_)))
         ) {
             remove_file_durable(&staged)?;
+        } else {
+            tracing::warn!(path = %staged.display(), "left an unverified restore file untouched");
+            if rollback {
+                return Ok(true);
+            }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Both directions of a restore must leave either the original or applied
@@ -1522,10 +1542,24 @@ fn replace(
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(fs::Permissions::from_mode(mode))
+                    #[cfg(test)]
+                    let requested = if IGNORE_MODE.with(|flag| flag.replace(false)) {
+                        mode ^ 0o100
+                    } else {
+                        mode
+                    };
+                    #[cfg(not(test))]
+                    let requested = mode;
+                    file.set_permissions(fs::Permissions::from_mode(requested))
                         .map_err(|e| {
                             format!("could not restore the mode of {}: {e}", path.display())
                         })?;
+                    // A mount can accept chmod without changing the mode.
+                    // Refuse before replacing anything we could not verify.
+                    let actual = file.metadata().map_err(|e| e.to_string())?;
+                    if mode_of(&actual) != mode {
+                        return Err(format!("could not verify the mode of {}", path.display()));
+                    }
                 }
                 #[cfg(not(unix))]
                 let _ = mode;
@@ -2545,6 +2579,43 @@ mod tests {
             assert_eq!(fs::read_to_string(edited).unwrap(), "unrelated edit");
             assert_eq!(read(&fixture.repo, "a.txt"), "after");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_that_ignores_mode_changes_cannot_leave_an_unverifiable_restore() {
+        let fixture = Fixture::new(&[("a.txt", "before")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        IGNORE_MODE.with(|flag| flag.set(true));
+        let error = apply_restore(&prepared).unwrap_err();
+        assert!(error.contains("verify the mode"), "{error}");
+        assert_eq!(read(&fixture.repo, "a.txt"), "after");
+        assert!(!prepared.unresolved());
+    }
+
+    #[test]
+    fn an_incomplete_rollback_stage_is_preserved_and_replaced_in_the_journal() {
+        let fixture = Fixture::new(&[("a.txt", "before")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        apply_restore(&prepared).unwrap();
+        let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        let id = pending.record.entries[0].stage.unwrap();
+        let occupied = stage_path(&fixture.repo.join("a.txt"), id, true);
+        fs::write(&occupied, "aft").unwrap();
+        // Stop during the replacement. Its new name must already be durable.
+        FAIL_PARTIAL_WRITE.with(|flag| flag.set(true));
+        let error = recover_restore(&fixture.store, &pending, false).unwrap_err();
+        FAIL_PARTIAL_WRITE.with(|flag| flag.set(false));
+        assert!(error.contains("partial write"), "{error}");
+        let retry = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        assert_ne!(retry.record.entries[0].stage, Some(id));
+        recover_restore(&fixture.store, &retry, false).unwrap();
+        assert_eq!(fs::read_to_string(occupied).unwrap(), "aft");
+        assert_eq!(read(&fixture.repo, "a.txt"), "after");
     }
 
     #[test]

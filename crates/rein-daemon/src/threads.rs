@@ -4977,8 +4977,13 @@ impl Inner {
                 "Rein is checking an interrupted file restore in {folder} in the background. Check that the drive is connected and try again.{journal}"
             ))
         } else if held.interrupted {
+            let abandon = if held.journal.is_some() {
+                " To abandon the restore and keep the current files, stop rein, append .aside to the journal name, then restart rein."
+            } else {
+                ""
+            };
             Some(format!(
-                "An interrupted file restore could not finish in {folder}. Back up your edits, check the restore error in the thread or daemon log, then restart rein after fixing it.{journal}"
+                "An interrupted file restore could not finish in {folder}. Back up your edits, check the restore error in the thread or daemon log, then restart rein after fixing it.{journal}{abandon}"
             ))
         } else {
             Some(format!(
@@ -71460,6 +71465,7 @@ mod tests {
             .await
             .unwrap();
         assert!(message.contains("interrupted") && message.contains("restart rein"));
+        assert!(message.contains(".aside"));
         assert!(message.contains(&path.display().to_string()));
         assert!(manager.inner.restore_conflict(data.path()).await.is_none());
         assert!(manager.recovery_holds_folder(workspace.path()).await);
