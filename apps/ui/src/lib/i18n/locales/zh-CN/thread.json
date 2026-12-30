@@ -182,6 +182,8 @@
     "agent": "智能体",
     "fromSubagent": "由子智能体“{{name}}”请求",
     "fromSubagentUnnamed": "由子智能体请求",
+    "answered": "已回答",
+    "noAnswer": "没有回答",
     "fromSubagentOn": "由 {{computer}} 上的子智能体“{{name}}”请求",
     "fromSubagentUnnamedOn": "由 {{computer}} 上的子智能体请求",
     "wants": {

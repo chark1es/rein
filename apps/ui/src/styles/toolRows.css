@@ -80,6 +80,33 @@
 .q-tool[aria-expanded="true"] .q-icon.chev {
   transform: rotate(90deg);
 }
+/* An answered question: what was answered, then what was asked, in the
+   thread's own type. The question gives way first. */
+.q-answered .verb {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: none;
+}
+.q-answered .tgt {
+  flex: 0 1000 auto;
+  min-width: 0;
+  font-family: inherit;
+}
+.q-answered-all {
+  margin: 2px 0 8px 24px;
+  display: grid;
+  gap: 8px;
+  color: var(--fg);
+}
+.q-answered-all dt {
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-answered-all :is(dt, dd) {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 /* A folded run of calls: the count, then what kinds ran, in the quieter
    text colour so the agent's own words stay the loudest thing in the turn. */
 .q-tool-group .cnt {

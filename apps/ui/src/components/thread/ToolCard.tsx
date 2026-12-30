@@ -86,8 +86,16 @@ export function resetOpenRows() {
 
 const callKey = (scope: string, call: ToolCall) => `${scope}|call|${call.tool_call_id}`;
 
-/** A row's open state: what the person last chose, else `fallback`. */
-function useOpenRow(key: string, fallback: () => boolean = () => false) {
+/**
+ * A row's open state: what the person last chose, else `fallback`. Find in
+ * thread also opens a row while its match is there (`hasMatch`). That is not
+ * the person's choice, so it is not remembered, and closing the row closes it
+ * under the match too (ADR-315).
+ */
+export function useOpenRow(
+  key: string,
+  { fallback, hasMatch = false }: { fallback?: () => boolean; hasMatch?: boolean } = {},
+) {
   const [, rerender] = useReducer((count: number) => count + 1, 0);
   let open = openRows.get(key);
   if (open === undefined) {

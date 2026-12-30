@@ -192,6 +192,8 @@
     "agent": "Agente",
     "fromSubagent": "Lo pide el subagente «{{name}}»",
     "fromSubagentUnnamed": "Lo pide un subagente",
+    "answered": "Respondida",
+    "noAnswer": "Sin respuesta",
     "fromSubagentOn": "Lo pide el subagente «{{name}}» en {{computer}}",
     "fromSubagentUnnamedOn": "Lo pide un subagente en {{computer}}",
     "wants": {

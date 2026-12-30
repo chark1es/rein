@@ -187,6 +187,8 @@
     "agent": "Agent",
     "fromSubagent": "Asked by subagent “{{name}}”",
     "fromSubagentUnnamed": "Asked by a subagent",
+    "answered": "Answered",
+    "noAnswer": "No answer",
     "fromSubagentOn": "Asked by subagent “{{name}}” on {{computer}}",
     "fromSubagentUnnamedOn": "Asked by a subagent on {{computer}}",
     "wants": {
