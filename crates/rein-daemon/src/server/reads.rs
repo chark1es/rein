@@ -190,7 +190,7 @@ pub(super) struct Work {
     generation: watch::Sender<()>,
     // The last admitted write completes after every earlier write. Readers
     // outside the file queue need only this edge, never the next file read.
-    last_write: Option<watch::Receiver<()>>,
+    pub(super) last_write: Option<watch::Receiver<()>>,
 }
 
 impl Default for Work {
@@ -276,7 +276,166 @@ pub(super) fn busy(id: u64) -> String {
     )
 }
 
+// All requests which can wait on file order enter here or through Job.
+// Thread moves have extra scope requirements and never enter this queue.
+pub(super) struct Gate {
+    state: AppState,
+    origin: SessionOrigin,
+    scope: rein_protocol::PairScope,
+    thread: Option<rein_protocol::ThreadId>,
+    generation: watch::Receiver<()>,
+    tx: ReplySender,
+    account: Option<rein_protocol::ForgeAccount>,
+}
+
+impl Gate {
+    pub(super) fn new(conn: &Connection, body: &ClientRequest) -> Result<Self, ProtoError> {
+        use ClientRequest::*;
+        let thread = match body {
+            GitStatus { thread_id, .. }
+            | GitCommit { thread_id, .. }
+            | GitPush { thread_id, .. }
+            | GitFetch { thread_id }
+            | GitPull { thread_id, .. }
+            | GitCreateBranch { thread_id, .. }
+            | RestoreWorktree { thread_id, .. }
+            | SetUpWorktree { thread_id }
+            | GenerateGitCommitMessage { thread_id, .. }
+            | GeneratePullRequestText { thread_id, .. }
+            | ForgeOpenPr { thread_id, .. }
+            | GetThread { thread_id, .. }
+            | FsTurnChanges { thread_id, .. }
+            | FsDiff {
+                against: rein_protocol::DiffAgainst::AgentTurn { thread_id, .. },
+                ..
+            } => Some(thread_id.clone()),
+            _ => None,
+        };
+        Ok(Self {
+            state: conn.state.clone(),
+            origin: conn.origin.clone(),
+            scope: body.required_scope(),
+            thread,
+            generation: conn.reads.generation.subscribe(),
+            tx: conn.replies(),
+            account: handlers::forge::account(&conn.state, body)?,
+        })
+    }
+
+    pub(super) fn check(&self) -> Result<(), ProtoError> {
+        if !matches!(self.generation.has_changed(), Ok(false))
+            || self
+                .tx
+                .paired
+                .as_ref()
+                .is_some_and(|s| s.check_engine().is_err())
+        {
+            return Err(ProtoError::plain(
+                ProtoErrorCode::Forbidden,
+                "this session has ended",
+            ));
+        }
+        crate::remote::authorize_scope(&self.state.devices, &self.origin, self.scope)?;
+        if let Some(a) = &self.account {
+            drop(
+                self.state
+                    .forge
+                    .current_account(a)
+                    .map_err(|e| e.into_proto())?,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn ready(&self) -> Result<(), ProtoError> {
+        if let Some(id) = &self.thread
+            && self.state.manager.thread_meta(id).await.is_none()
+        {
+            return Err(ProtoError::plain(
+                ProtoErrorCode::NotFound,
+                "this thread is no longer available",
+            ));
+        }
+        self.check()
+    }
+
+    pub(super) async fn answer(&self, id: u64, text: String) -> Result<(), ()> {
+        let room = self.tx.tx.reserve().await.map_err(|_| ())?;
+        if let Err(e) = self.ready().await {
+            room.send(self.tx.reply(error_frame(id, e)));
+            return Err(());
+        }
+        room.send(self.tx.reply(text));
+        Ok(())
+    }
+}
+
+pub(super) fn waits_for_saves(body: &ClientRequest) -> bool {
+    handlers::git_actions::defers_reply(body)
+        || handlers::worktrees::defers_reply(body)
+        || handlers::forge::defers_reply(body)
+        || handlers::pr_stacks::defers_reply(body)
+        || matches!(
+            body,
+            ClientRequest::CreateThread {
+                start_id: Some(_),
+                ..
+            } | ClientRequest::StartOnPullRequest { .. }
+        )
+}
+
 impl Connection {
+    pub(super) fn after_saves(&self, id: u64, size: usize, body: ClientRequest) -> Option<String> {
+        let gate = match Gate::new(self, &body) {
+            Ok(g) => g,
+            Err(e) => return Some(error_frame(id, e)),
+        };
+        let saved = match self.reads.after_saves(id, size) {
+            Ok(saved) => saved,
+            Err(frame) => return Some(frame),
+        };
+        let state = self.state.clone();
+        let origin = self.origin.clone();
+        let viewer = self.viewer_id;
+        let view = self.git_view.clone();
+        let limit = self.frame_limit();
+        // Reserve a settings ticket at admission, before any asynchronous work.
+        let task = if handlers::worktrees::defers_reply(&body) {
+            Err(handlers::worktrees::Deferred::arrive(&state, body))
+        } else {
+            Ok(body)
+        };
+        tokio::spawn(async move {
+            saved.await;
+            let result = async {
+                gate.ready().await?;
+                match task {
+                    Err(deferred) => handlers::worktrees::handle_deferred(&state, deferred).await,
+                    Ok(body) if handlers::git_actions::defers_reply(&body) => {
+                        let change = view.arrive(&state, &body, &gate.tx).await;
+                        gate.ready().await?;
+                        let result =
+                            handlers::git_actions::handle_deferred(&state, &origin, body).await?;
+                        if let Some(path) = change {
+                            let _ = state.fs.git_changes.send((viewer, path));
+                        }
+                        Ok(result)
+                    }
+                    Ok(body) if handlers::forge::defers_reply(&body) => {
+                        handlers::forge::handle_deferred(&state, &origin, body).await
+                    }
+                    Ok(body) if handlers::pr_stacks::defers_reply(&body) => {
+                        handlers::pr_stacks::handle_deferred(&state, &origin, body).await
+                    }
+                    Ok(body) => create_thread_for_client(&state, &origin, body).await,
+                }
+            }
+            .await;
+            let _ = gate.answer(id, outcome_frame(id, result, limit)).await;
+        });
+        None
+    }
+
     pub(super) fn start_read(
         &mut self,
         id: u64,
@@ -284,7 +443,7 @@ impl Connection {
         body: ClientRequest,
         size: usize,
     ) -> Option<String> {
-        let account = match handlers::forge::account(&self.state, &body) {
+        let gate = match Gate::new(self, &body) {
             Ok(account) => account,
             Err(error) => return Some(error_frame(id, error)),
         };
@@ -319,7 +478,7 @@ impl Connection {
         let viewer = self.viewer_id;
         let device = self.device_id().map(|id| id.as_str().to_owned());
         let limit = self.frame_limit();
-        let scope = body.required_scope();
+
         tokio::spawn(async move {
             let _slot = slot;
             if let Some(previous) = previous {
@@ -343,19 +502,11 @@ impl Connection {
             if exclusive.is_some() || shared.is_some() {
                 drop(done.take());
             }
-            let generation = cancel.clone();
-            let current = || {
-                matches!(generation.has_changed(), Ok(false))
-                    && crate::remote::authorize_scope(&state.devices, &origin, scope).is_ok()
-                    && tx
-                        .paired
-                        .as_ref()
-                        .is_none_or(|sender| sender.check_engine().is_ok())
-            };
+            let current = || gate.check().is_ok();
             // Accepted saves still finish and are audited if the socket goes away.
             let mut pending = None;
             let execute = async {
-                crate::remote::authorize_scopes(&state.devices, &origin, &body)?;
+                gate.ready().await?;
                 match kind {
                     Kind::Read | Kind::Write => file(&state, &origin, device, limit, body).await,
                     Kind::Browse => {
@@ -395,6 +546,7 @@ impl Connection {
                         } else {
                             None
                         };
+                        gate.ready().await?;
                         git_backed_fs(state.fs.clone(), body).await
                     }
                     Kind::Tools => {
@@ -403,20 +555,7 @@ impl Connection {
                         };
                         state.mcp.handle(request).await
                     }
-                    Kind::Forge => {
-                        handlers::forge::read(
-                            &state,
-                            viewer,
-                            || {
-                                current()
-                                    && account
-                                        .as_ref()
-                                        .is_none_or(|a| state.forge.current_account(a).is_ok())
-                            },
-                            body,
-                        )
-                        .await
-                    }
+                    Kind::Forge => handlers::forge::read(&state, viewer, current, body).await,
                     Kind::History => {
                         let ClientRequest::GetThread {
                             ref thread_id,
@@ -439,7 +578,7 @@ impl Connection {
                                 skip_summaries,
                             )
                             .await;
-                        crate::remote::authorize_scopes(&state.devices, &origin, &body)?;
+                        gate.ready().await?;
                         thread_response(page)
                     }
                 }
@@ -451,9 +590,6 @@ impl Connection {
             };
             drop(written);
             drop(input);
-            if !current() {
-                return;
-            }
             let mut text = outcome_frame(id, outcome, limit);
             let charge = text.len();
             if charge > BYTES {
@@ -486,7 +622,12 @@ impl Connection {
                 room = tx.tx.reserve() => match room {Ok(room)=>room,Err(_)=>return},
             };
             {
-                let _account = match account
+                if let Err(error) = gate.ready().await {
+                    room.send(tx.reply(error_frame(id, error)));
+                    return;
+                }
+                let _account = match gate
+                    .account
                     .as_ref()
                     .map(|a| state.forge.current_account(a))
                     .transpose()
@@ -497,9 +638,6 @@ impl Connection {
                         return;
                     }
                 };
-                if !current() {
-                    return;
-                }
                 room.send(Outbound::Reply {
                     text,
                     paired: tx.paired.clone().map(Box::new),

@@ -206,7 +206,22 @@ pub(crate) fn account(
 ) -> Result<Option<rein_protocol::ForgeAccount>, ProtoError> {
     use ClientRequest::*;
     match request {
-        ForgePrActions {
+        ForgeGetPrStack {
+            account_id, repo, ..
+        }
+        | ForgeMergePrStack {
+            account_id, repo, ..
+        }
+        | ForgeRestackPrs {
+            account_id, repo, ..
+        }
+        | ForgeActOnPr {
+            account_id, repo, ..
+        }
+        | StartOnPullRequest {
+            account_id, repo, ..
+        }
+        | ForgePrActions {
             account_id, repo, ..
         }
         | ForgeListPrs {

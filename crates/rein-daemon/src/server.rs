@@ -2758,67 +2758,8 @@ impl Connection {
             return None;
         }
 
-        // A commit hook, a remote or a model can take a while. Answer git
-        // actions from their own task so this socket keeps serving frames.
-        if handlers::Service::of(&body) == Some(handlers::Service::GitActions)
-            && handlers::git_actions::defers_reply(&body)
-        {
-            let state = self.state.clone();
-            let origin = self.origin.clone();
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            let view = self.git_view.clone();
-            let viewer = self.viewer_id;
-            let saved = match self.reads.after_saves(id, text.len()) {
-                Ok(saved) => saved,
-                Err(frame) => return Some(frame),
-            };
-            tokio::spawn(async move {
-                saved.await;
-                if let Err(error) = crate::remote::authorize_scopes(&state.devices, &origin, &body)
-                {
-                    let _ = tx.send(error_frame(id, error)).await;
-                    return;
-                }
-                let change = view.arrive(&state, &body, &tx).await;
-                let frame =
-                    match handlers::git_actions::handle_deferred(&state, &origin, body).await {
-                        Ok(body) => {
-                            if let Some(path) = change {
-                                let _ = state.fs.git_changes.send((viewer, path));
-                            }
-                            response_frame(id, body, frame_limit)
-                        }
-                        Err(error) => error_frame(id, error),
-                    };
-                let _ = tx.send(frame).await;
-            });
-            return None;
-        }
-
-        if handlers::forge::defers_reply(&body) {
-            let state = self.state.clone();
-            let origin = self.origin.clone();
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            let saved = match self.reads.after_saves(id, text.len()) {
-                Ok(saved) => saved,
-                Err(frame) => return Some(frame),
-            };
-            tokio::spawn(async move {
-                saved.await;
-                if let Err(error) = crate::remote::authorize_scopes(&state.devices, &origin, &body)
-                {
-                    let _ = tx.send(error_frame(id, error)).await;
-                    return;
-                }
-                let frame = match handlers::forge::handle_deferred(&state, &origin, body).await {
-                    Ok(body) => response_frame(id, body, frame_limit),
-                    Err(error) => error_frame(id, error),
-                };
-                let _ = tx.send(frame).await;
-            });
-            return None;
+        if reads::waits_for_saves(&body) {
+            return self.after_saves(id, text.len(), body);
         }
 
         // A dev-server watch waits for a scan, and a tunnel for a dial
@@ -2908,12 +2849,16 @@ impl Connection {
         // A file's bytes take as long as the link needs; they go out from
         // their own task, behind everything else (ADR-256).
         if let ClientRequest::FsDownload {
-            host,
-            workspace,
-            path,
+            ref host,
+            ref workspace,
+            ref path,
         } = body
         {
-            if let Some(error) = self.local_host_error(&host) {
+            let gate = match reads::Gate::new(self, &body) {
+                Ok(gate) => gate,
+                Err(e) => return Some(error_frame(id, e)),
+            };
+            if let Some(error) = self.local_host_error(host) {
                 return Some(error_frame(id, error));
             }
             while self.downloads.try_join_next().is_some() {}
@@ -2930,43 +2875,14 @@ impl Connection {
             self.downloads.spawn(send_download(
                 id,
                 Arc::clone(&self.state.fs),
-                workspace,
-                path,
+                workspace.clone(),
+                path.clone(),
                 self.state.blobs.next_stream_id(),
                 self.tx.clone(),
                 self.page_queue.clone(),
                 self.reads.download_turn(),
+                gate,
             ));
-            return None;
-        }
-
-        // A start with a client start id answers from its own task: it may wait
-        // minutes for a fetch, or join a start that is already running, and
-        // the connection keeps serving frames meanwhile. A start on a pull
-        // request always fetches.
-        if matches!(
-            &body,
-            ClientRequest::CreateThread {
-                start_id: Some(_),
-                ..
-            } | ClientRequest::StartOnPullRequest { .. }
-        ) {
-            let state = self.state.clone();
-            let origin = self.origin.clone();
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            let saved = match self.reads.after_saves(id, text.len()) {
-                Ok(saved) => saved,
-                Err(frame) => return Some(frame),
-            };
-            tokio::spawn(async move {
-                saved.await;
-                let frame = match create_thread_for_client(&state, &origin, body).await {
-                    Ok(body) => response_frame(id, body, frame_limit),
-                    Err(error) => error_frame(id, error),
-                };
-                let _ = tx.send(frame).await;
-            });
             return None;
         }
 
@@ -2983,28 +2899,6 @@ impl Connection {
                 tokio::spawn(async move {
                     let frame = match handlers::account_limits::handle_deferred(&state, body).await
                     {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // A worktree listing, clear or settings save runs git in every
-            // tracked checkout or project; the thread list and everything
-            // else on this socket must not wait for it (ADR-099).
-            Some(_) if handlers::worktrees::defers_reply(&body) => {
-                let state = self.state.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                let deferred = handlers::worktrees::Deferred::arrive(&state, body);
-                let saved = match self.reads.after_saves(id, text.len()) {
-                    Ok(saved) => saved,
-                    Err(frame) => return Some(frame),
-                };
-                tokio::spawn(async move {
-                    saved.await;
-                    let frame = match handlers::worktrees::handle_deferred(&state, deferred).await {
                         Ok(body) => response_frame(id, body, frame_limit),
                         Err(error) => error_frame(id, error),
                     };
@@ -3037,28 +2931,6 @@ impl Connection {
                 tokio::spawn(async move {
                     let frame =
                         match handlers::pr_actions::handle_deferred(&state, &origin, body).await {
-                            Ok(body) => response_frame(id, body, frame_limit),
-                            Err(error) => error_frame(id, error),
-                        };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // A restack fetches, rebases and pushes; a stack merge is one
-            // guarded merge after the other.
-            Some(_) if handlers::pr_stacks::defers_reply(&body) => {
-                let state = self.state.clone();
-                let origin = self.origin.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                let saved = match self.reads.after_saves(id, text.len()) {
-                    Ok(saved) => saved,
-                    Err(frame) => return Some(frame),
-                };
-                tokio::spawn(async move {
-                    saved.await;
-                    let frame =
-                        match handlers::pr_stacks::handle_deferred(&state, &origin, body).await {
                             Ok(body) => response_frame(id, body, frame_limit),
                             Err(error) => error_frame(id, error),
                         };
@@ -3812,6 +3684,19 @@ impl Connection {
                     if let Some(error) = self.local_host_error(&host) {
                         return Some(refused(timer, id, error));
                     }
+                    let request = ClientRequest::FsSearch {
+                        host,
+                        workspace,
+                        query,
+                        regex,
+                        case_sensitive,
+                        glob,
+                        max_results,
+                    };
+                    let gate = match reads::Gate::new(self, &request) {
+                        Ok(gate) => gate,
+                        Err(e) => return Some(error_frame(id, e)),
+                    };
                     let saved = match self.reads.after_saves(id, text.len()) {
                         Ok(saved) => saved,
                         Err(frame) => return Some(frame),
@@ -3822,26 +3707,13 @@ impl Connection {
                     let tx = self.replies();
                     let seq = self.last_seq.load(Ordering::Relaxed);
                     let limit = self.frame_limit();
-                    let origin = self.origin.clone();
-                    let devices = self.state.devices.clone();
                     self.searches.retain(|_, handle| !handle.is_finished());
                     if self.searches.len() >= 32 {
                         return Some(reads::busy(id));
                     }
                     let forwarder = tokio::spawn(async move {
                         saved.await;
-                        let request = ClientRequest::FsSearch {
-                            host,
-                            workspace,
-                            query,
-                            regex,
-                            case_sensitive,
-                            glob,
-                            max_results,
-                        };
-                        if let Err(error) =
-                            crate::remote::authorize_scopes(&devices, &origin, &request)
-                        {
+                        if let Err(error) = gate.ready().await {
                             let _ = tx.send(error_frame(id, error)).await;
                             return;
                         }
@@ -3877,18 +3749,21 @@ impl Connection {
                                 return;
                             }
                         };
-                        if tx
-                            .send(response_frame(
+                        if gate
+                            .answer(
                                 id,
-                                ResponseBody::FsSearchStarted {
-                                    search_id: response_id.clone(),
-                                },
-                                limit,
-                            ))
+                                response_frame(
+                                    id,
+                                    ResponseBody::FsSearchStarted {
+                                        search_id: response_id.clone(),
+                                    },
+                                    limit,
+                                ),
+                            )
                             .await
                             .is_ok()
                         {
-                            forward_search(response_id, rx, tx.tx, seq).await;
+                            forward_search(response_id, rx, tx.tx, seq, Some(gate)).await;
                         }
                     });
                     self.searches.insert(search_id, forwarder);
@@ -4657,6 +4532,7 @@ impl DownloadQueue {
 
 /// A deferred reply belongs to the engine that requested it, even if a
 /// replacement reuses the same request id before the work completes.
+#[derive(Clone)]
 struct ReplySender {
     tx: mpsc::Sender<Outbound>,
     paired: Option<SessionSender>,
@@ -5019,6 +4895,7 @@ async fn forward_search(
     mut batches: mpsc::Receiver<rein_protocol::FsSearchBatch>,
     tx: mpsc::Sender<Outbound>,
     seq: u64,
+    gate: Option<reads::Gate>,
 ) {
     let mut done = false;
     while !done {
@@ -5044,9 +4921,11 @@ async fn forward_search(
         let Ok(text) = serde_json::to_string(&frame) else {
             continue;
         };
-        if tx.send(Outbound::Text(text)).await.is_err() {
+        let Ok(room) = tx.reserve().await else { return };
+        if gate.as_ref().is_some_and(|g| g.check().is_err()) {
             return;
         }
+        room.send(Outbound::Text(text));
     }
 }
 
@@ -5070,8 +4949,19 @@ async fn send_download(
     tx: mpsc::Sender<Outbound>,
     queue: DownloadQueue,
     turn: JoinHandle<tokio::sync::OwnedRwLockReadGuard<()>>,
+    gate: reads::Gate,
 ) {
     let Ok(turn) = turn.await else { return };
+    if let Err(error) = gate.ready().await {
+        let _ = tx
+            .send(ReplySender::message(
+                queue.paired(),
+                error_frame(id, error),
+                false,
+            ))
+            .await;
+        return;
+    }
     let opened = fs_block(fs, move |fs| fs.open_download(&workspace, &path)).await;
     drop(turn);
     let download = match opened {
@@ -5090,7 +4980,17 @@ async fn send_download(
     // One name and two numbers: no frame limit applies.
     let text = response_frame(id, reply, None);
     let (written, announced) = oneshot::channel();
-    if tx.send(queue.announcement(text, written)).await.is_err() || announced.await.is_err() {
+    let Ok(room) = tx.reserve().await else { return };
+    if let Err(error) = gate.ready().await {
+        room.send(ReplySender::message(
+            queue.paired(),
+            error_frame(id, error),
+            false,
+        ));
+        return;
+    }
+    room.send(queue.announcement(text, written));
+    if announced.await.is_err() || gate.check().is_err() {
         return;
     }
     send_chunks(
@@ -8552,6 +8452,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_worktree_request_waiting_on_save_loses_its_device_rights() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let key = [78u8; 32];
+        let body = ClientRequest::ClearWorktrees {
+            paths: Some(vec![]),
+            force: false,
+            bulk: false,
+            seen: Default::default(),
+        };
+        state
+            .devices
+            .insert_scoped("dev_wait", key, vec![body.required_scope()])
+            .unwrap();
+        connection.origin = SessionOrigin::secure(key);
+        let (held, wait) = watch::channel(());
+        connection.reads.last_write = Some(wait);
+        let request = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
+        assert!(connection.handle_text(&request).await.is_none());
+        state
+            .devices
+            .insert_scoped("dev_wait", key, vec![rein_protocol::PairScope::View])
+            .unwrap();
+        drop(held);
+        let Some(Outbound::Text(text)) = rx.recv().await else {
+            panic!("missing refusal")
+        };
+        assert!(
+            matches!(serde_json::from_str::<ServerFrame>(&text).unwrap(),ServerFrame::Response{result:Err(error),..} if error.code==ProtoErrorCode::Forbidden),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn git_and_search_wait_for_an_accepted_save_without_holding_the_socket() {
         let (_data, state, thread_id) = replay_fixture().await;
         let root = tempfile::tempdir().unwrap();
@@ -8970,7 +8904,7 @@ mod tests {
             .await
             .expect("a batch");
         drop(batches);
-        forward_search("search-7".into(), rx, tx, 0).await;
+        forward_search("search-7".into(), rx, tx, 0, None).await;
         let mut ends = Vec::new();
         while let Some(Outbound::Text(text)) = out.recv().await {
             let frame: ServerFrame = serde_json::from_str(&text).expect("a server frame");
