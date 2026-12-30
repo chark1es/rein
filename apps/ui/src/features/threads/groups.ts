@@ -518,6 +518,16 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
     const listed = sliceIn(key, getState())?.threads[threadId]?.group;
     return listed?.id === group.id && !isSameJoin(listed, before) ? listed.joined_at : null;
   };
+  /** By when, on each computer's clock, the joins before this press had been answered. */
+  const answeredBy = new Map<MachineKey, string>();
+  const byNow = (key: MachineKey): string => {
+    const known = answeredBy.get(key);
+    if (known) return known;
+    const now = clientFor(key)?.toDaemonClock?.(Date.now()) ?? Date.now();
+    const at = new Date(now + CLOCK_SLACK_MS).toISOString();
+    answeredBy.set(key, at);
+    return at;
+  };
   /** The members that turned out to be in the group, by computer. */
   const arrived = new Map<MachineKey, UngroupMember[]>();
   return eachComputer(
@@ -527,11 +537,12 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
     (machine) => {
       const joinedBefore = cutoffs.get(machine);
       const members = [...(arrived.get(machine) ?? [])];
-      // One that was not asked for yet, and whose own row shows that it arrived.
+      // One that was not asked for yet: by its own join where its row says it by now,
+      // else by the time its join was answered. Not in this group, it is left alone.
       for (const member of arriving.get(machine) ?? []) {
-        const at = listedSince(machine, member);
-        if (at === null || members.some((one) => one.threadId === member.threadId)) continue;
-        members.push({ threadId: member.threadId, joinedBefore: at });
+        if (members.some((one) => one.threadId === member.threadId)) continue;
+        const joinedBefore = listedSince(machine, member) ?? byNow(machine);
+        members.push({ threadId: member.threadId, joinedBefore });
       }
       if (!joinedBefore && members.length === 0) return null;
       return {
@@ -544,6 +555,8 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
     },
     async (key) => {
       const client = clientFor(key);
+      // Now, before a request that may take long: nothing that joins later is meant.
+      byNow(key);
       const joinedBefore = cutoffs.get(key);
       if (joinedBefore) {
         await client?.request({
@@ -931,6 +944,8 @@ type UngroupMember = { threadId: ThreadId; joinedBefore: string };
  * sends the cutoff alone, which must then take out nobody.
  */
 const NOBODY_YET = "1970-01-01T00:00:00.000Z";
+/** How far off a computer's clock may be read, by the time its hello took to come. */
+const CLOCK_SLACK_MS = 5_000;
 
 /**
  * `behind`: queued while an earlier write in its slot was on its way, so it
