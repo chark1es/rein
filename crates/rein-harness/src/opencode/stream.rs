@@ -564,7 +564,9 @@ async fn reconcile_once(
         }
     }
 
-    let mut listed = Vec::new();
+    // Start both lists for every live session together. A stalled list
+    // cannot spend another session's time or prevent a question appearing.
+    let mut reads = Vec::new();
     for session in std::iter::once(&own).chain(
         children
             .iter()
@@ -573,31 +575,23 @@ async fn reconcile_once(
         if tokio::time::Instant::now() >= lists_until {
             break;
         }
+        reads.push(async move {
+            let (permissions, questions) = tokio::join!(
+                ctx.requests_until(session, "permission", lists_until),
+                ctx.requests_until(session, "form", lists_until),
+            );
+            (session, permissions, questions)
+        });
+    }
+
+    let mut events = Vec::new();
+    for (session, permissions, questions) in futures::future::join_all(reads).await {
         let mut asks = Vec::new();
         let mut ids = HashSet::new();
-        for (event_type, list, forms) in [
-            ("permission.asked", "permission", false),
-            ("form.created", "form", true),
+        for (event_type, list, result) in [
+            ("permission.asked", "permission", permissions),
+            ("form.created", "form", questions),
         ] {
-            // The stream may send only heartbeats until the person answers.
-            // Expiry means this list is unknown. Keep the other list's
-            // result and never withdraw cards for the one that timed out.
-            let read = async {
-                let mut result = ctx.requests(session, list).await;
-                for backoff in [1, 2] {
-                    if result.is_ok() {
-                        break;
-                    }
-                    tokio::time::sleep(ctx.timing.retry.saturating_mul(backoff)).await;
-                    result = ctx.requests(session, list).await;
-                }
-                result
-            };
-            let result = tokio::select! {
-                biased;
-                _ = tokio::time::sleep_until(lists_until) => Err("list deadline reached".to_owned()),
-                result = read => result,
-            };
             match result {
                 Ok(requests) => {
                     ids.extend(
@@ -620,17 +614,12 @@ async fn reconcile_once(
                             .iter()
                             .chain(child_before.iter().map(|(id, _)| id))
                             .chain(&declining_before)
-                            .filter(|id| is_form_id(id) == forms)
+                            .filter(|id| is_form_id(id) == (list == "form"))
                             .cloned(),
                     );
                 }
             }
         }
-        listed.push((session.clone(), asks, ids));
-    }
-
-    let mut events = Vec::new();
-    for (session, asks, ids) in listed {
         for (event_type, request) in asks {
             let Some(id) = request["id"].as_str() else {
                 continue;
@@ -654,15 +643,15 @@ async fn reconcile_once(
                 },
             ));
         }
-        lock(&ctx.parser).note_declined_missing(&session, &declining_before, &ids);
-        if session == own {
+        lock(&ctx.parser).note_declined_missing(session, &declining_before, &ids);
+        if session == &own {
             events.extend(lock(&ctx.parser).withdraw_missing(&own_before, &ids));
         } else {
             let mut withdrawn = Vec::new();
             let mut tracker = lock(&ctx.subagents);
             let mut gone: Vec<&String> = child_before
                 .iter()
-                .filter(|(id, asker)| *asker == session && !ids.contains(id))
+                .filter(|(id, asker)| asker == session && !ids.contains(id))
                 .map(|(id, _)| id)
                 .collect();
             gone.sort();
@@ -737,6 +726,32 @@ impl StreamContext {
             return Err("GET /api/session/active had no data".into());
         };
         Ok(active.keys().cloned().collect())
+    }
+
+    // The stream may send only heartbeats until the person answers.
+    // Retry a missing list independently within the shared time budget.
+    async fn requests_until(
+        &self,
+        session: &str,
+        list: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<Value>, String> {
+        let read = async {
+            let mut result = self.requests(session, list).await;
+            for backoff in [1, 2] {
+                if result.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(self.timing.retry.saturating_mul(backoff)).await;
+                result = self.requests(session, list).await;
+            }
+            result
+        };
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => Err("list deadline reached".to_owned()),
+            result = read => result,
+        }
     }
 
     /// What a session waits for the person on: its pending permission
@@ -2142,6 +2157,45 @@ mod tests {
         assert!(events.iter().any(|event| matches!(event,
             HarnessEvent::ApprovalRequested { approval_id, .. } if approval_id == "per_new"
         )));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_permission_does_not_hide_parent_or_child_questions() {
+        let server = fake(Arc::new(|path, _| match path {
+            "/api/session/active" => Reply::Json(200, json!({"data":{OWN:{}, "ses_child":{}}})),
+            "/api/session/ses_own/permission" => Reply::Hang,
+            "/api/session/ses_own/form" => page(vec![question("frm_own", false)]),
+            "/api/session/ses_child/form" => {
+                let mut form = question("frm_child", false);
+                form["sessionID"] = json!("ses_child");
+                page(vec![form])
+            }
+            _ => page(vec![]),
+        }))
+        .await;
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let ctx = history_context(parser, &server);
+        route_value(
+            &ctx.parser,
+            &ctx.subagents,
+            &ev(
+                "session.created",
+                json!({"sessionID":"ses_child","parentID":OWN}),
+            ),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let events = reconcile_once(&ctx, deadline).await.unwrap();
+        assert_eq!(server.count("/api/session/ses_own/permission"), 1);
+        let questions: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalRequested { approval_id, .. } => Some(approval_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(questions, ["frm_own", "frm_child"]);
     }
 
     #[tokio::test]
