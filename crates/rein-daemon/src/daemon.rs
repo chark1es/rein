@@ -551,6 +551,7 @@ impl DaemonBuilder {
         let mut startup =
             crate::fs::startup::StartupPaths::with_projects(&projects, project_folders.clone())
                 .await;
+        let pending_clones = projects.check_unfinished(&mut startup);
         let manager = Arc::new(
             ThreadManager::open_checked(
                 &mut startup,
@@ -573,6 +574,7 @@ impl DaemonBuilder {
         );
 
         let _ = terminals.threads.set(Arc::downgrade(&manager));
+        pending_clones.finish(&projects);
         // Settling winds a thread's idle shells down, and a command running
         // in one keeps the thread from settling on its own (ADR-258).
         manager.set_settle_hook(Arc::clone(&terminals) as Arc<dyn crate::threads::SettleHook>);

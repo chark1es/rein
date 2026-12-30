@@ -15,6 +15,7 @@ const WORKERS: usize = 8;
 const MAX_STUCK: usize = 32;
 
 type Facts = (Option<String>, bool);
+type ExtraCheck = Box<dyn FnOnce(Option<&Path>, Instant) + Send + Sync>;
 struct Answer {
     root: PathBuf,
     facts: Option<Facts>,
@@ -26,12 +27,14 @@ pub(crate) struct StartupPaths {
     // opened on its own needs just the thread workspaces.
     pub(crate) folders: Option<Arc<crate::project_folders::ProjectFolderService>>,
     pub(crate) roots: HashSet<String>,
+    extra: HashMap<String, Vec<ExtraCheck>>,
     workspaces: HashSet<String>,
     ready: HashMap<String, Answer>,
     running: HashMap<String, tokio::sync::oneshot::Receiver<Option<Answer>>>,
     // A sender dropped before the worker began does not mean the
     // filesystem answered. Startup cleanup must skip those paths too.
     unprobed: bool,
+    deadline: Option<Instant>,
 }
 
 fn configured() -> impl Iterator<Item = String> {
@@ -63,12 +66,24 @@ impl StartupPaths {
         }
     }
 
+    /// An interrupted import or clone checks its project under the same
+    /// deadline as the workspace. Only registered paths survive finish.
+    pub(crate) fn also_check(&mut self, path: String, check: ExtraCheck) {
+        self.roots.insert(path.clone());
+        self.extra.entry(path).or_default().push(check);
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline.unwrap_or_else(Instant::now)
+    }
+
     pub(crate) async fn probe(
         &mut self,
         workspaces: impl Iterator<Item = String>,
     ) -> HashMap<String, Facts> {
         self.workspaces.extend(workspaces.filter(|p| !p.is_empty()));
         self.roots.extend(self.workspaces.iter().cloned());
+        self.deadline = Some(Instant::now() + BUDGET);
         self.check(BUDGET, Self::inspect).await;
         self.ready
             .iter()
@@ -118,7 +133,12 @@ impl StartupPaths {
             }
             let (send, rx) = tokio::sync::oneshot::channel();
             self.running.insert(path.clone(), rx);
-            work.push_back((path.clone(), self.workspaces.contains(path), send));
+            work.push_back((
+                path.clone(),
+                self.workspaces.contains(path),
+                send,
+                self.extra.remove(path),
+            ));
         }
         let workers = slots.min(WORKERS).min(work.len());
         if workers == 0 {
@@ -135,13 +155,20 @@ impl StartupPaths {
                 .name("workspace-startup".into())
                 .spawn(move || {
                     while Instant::now() < deadline {
-                        let Some((path, git, send)) =
+                        let Some((path, git, send, extra)) =
                             work.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
                         else {
                             break;
                         };
                         if !send.is_closed() {
-                            let _ = send.send(inspect(Path::new(&path), git));
+                            let answer = inspect(Path::new(&path), git);
+                            for check in extra.into_iter().flatten() {
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                check(answer.as_ref().map(|a| a.root.as_path()), deadline);
+                            }
+                            let _ = send.send(answer);
                         }
                     }
                     let _ = done.try_send(());
