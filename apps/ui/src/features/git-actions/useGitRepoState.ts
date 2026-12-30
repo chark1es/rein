@@ -13,13 +13,15 @@ import { type GitActionsApi, readAgain, unreadPush, useUnreadPush } from "./stor
 /**
  * The open (or draft) pull request on `repo` whose head is `branch`; from a
  * fork, the branch in `headOwner`'s namespace (`alice:feature`), so a
- * same-named branch in the main project is never taken for it.
+ * same-named branch in the main project is never taken for it. With `base` only
+ * one that merges into it: the same branch can have another one open elsewhere.
  */
 export async function findOpenPullRequest(
   forge: ForgeApi,
   repo: ForgeRepoRef,
   branch: string,
   headOwner: string | null = null,
+  base: string | null = null,
 ): Promise<ForgePrSummary | null> {
   const { prs } = await forge.listPrs(repo, {
     type: "by_branch",
@@ -27,8 +29,12 @@ export async function findOpenPullRequest(
     ...(headOwner ? { owner: headOwner } : {}),
   });
   return (
-    prs.find((pr) => pr.head_branch === branch && (pr.state === "open" || pr.state === "draft")) ??
-    null
+    prs.find(
+      (pr) =>
+        pr.head_branch === branch &&
+        (base === null || pr.base_branch === base) &&
+        (pr.state === "open" || pr.state === "draft"),
+    ) ?? null
   );
 }
 

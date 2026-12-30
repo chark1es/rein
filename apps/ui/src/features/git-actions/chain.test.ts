@@ -9,9 +9,9 @@ import type {
   GitThreadStatus,
 } from "@/gen";
 
-import { ReinRequestError } from "@/lib/client/errors";
+import { clientProto, ReinRequestError } from "@/lib/client/errors";
 
-import { type ChainDeps, type ChainPhase, NO_MESSAGE, runGitChain } from "./chain";
+import { type ChainDeps, type ChainPhase, NO_MESSAGE, runGitChain, unconfirmedPush } from "./chain";
 import type { ForgeContext } from "./logic";
 
 const EMPTY = { count: 0, paths: [], truncated: false };
@@ -268,6 +268,43 @@ describe("runGitChain", () => {
       status: withTarget({ remote_branch_exists: true, ahead_of_default: 1 }),
     });
     expect(outcome).toEqual({ kind: "done", done: { existingPr: EXISTING } });
+  });
+
+  it("says why the open failed when what is open now is of another commit", async () => {
+    const other = { ...EXISTING, head_sha: "f".repeat(40) };
+    let lookups = 0;
+    const api = deps({
+      findOpenPr: async () => (++lookups === 1 ? null : other),
+      openPr: async () => {
+        throw new Error("The branch changed.");
+      },
+    });
+    const status = {
+      ...withTarget({ remote_branch_exists: true, ahead_of_default: 1 }),
+      head_commit: "a".repeat(40),
+    };
+    const outcome = await runGitChain(api, { threadId: "th_1", action: "pr", status });
+    expect(outcome).toMatchObject({ kind: "failed", step: "pr", error: "The branch changed." });
+  });
+
+  it("does not know what became of a commit without an answer, and does of one never sent", async () => {
+    const commit = async (cause: Error) =>
+      runGitChain(
+        deps({
+          commit: async () => {
+            throw cause;
+          },
+        }),
+        { threadId: "th_1", action: "commit", status: STATUS },
+      );
+    const lost = new ReinRequestError(clientProto("internal", "requestTimeout"));
+    expect(await commit(lost)).toMatchObject({ kind: "failed", step: "commit", uncertain: true });
+    const unsent = new ReinRequestError(clientProto("internal", "notConnected"));
+    for (const cause of [unsent, new Error("the hook timed out")]) {
+      expect(await commit(cause)).not.toHaveProperty("uncertain");
+    }
+    expect(unconfirmedPush(lost)).toBe(true);
+    expect(unconfirmedPush(unsent)).toBe(false);
   });
 
   it("pins only the branch for a commit-only chain", async () => {

@@ -38,7 +38,7 @@ vi.mock("@/lib/platform/openExternal", () => ({ openExternalUrl }));
 
 import { CreatePullRequestDialog } from "@/components/thread/GitActionsDialog";
 import { noteMissingWorktree } from "@/features/worktrees/missingWorktree";
-import { ReinRequestError } from "@/lib/client/errors";
+import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 
 import { GitActions } from "./GitActions";
@@ -559,6 +559,40 @@ describe("GitActions button", () => {
     );
     // The check runs after the text was written, right before the open.
     expect(writes()).toEqual(["git_push", "generate_pull_request_text"]);
+  });
+
+  it("opens its own PR beside one that merges the same branch into another", async () => {
+    let lookups = 0;
+    daemon({
+      status: COMMITTED_STATUS,
+      prs: () => (++lookups === 1 ? [] : [{ ...OPEN_PR, number: 13, base_branch: "release" }]),
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Push & create PR" }));
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    expect(pushToast).not.toHaveBeenCalledWith(
+      expect.objectContaining({ title: "acme/widget#13 is already open." }),
+    );
+  });
+
+  it("does not say that a commit failed when its answer was lost", async () => {
+    daemon({ status: DIRTY });
+    const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
+    request.mockImplementation(async (body: Body) => {
+      if (body.type !== "git_commit") return answer(body);
+      throw new ReinRequestError(clientProto("internal", "requestTimeout"));
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Could not confirm the result",
+          description: expect.stringContaining("The commit may have been made."),
+        }),
+      ),
+    );
+    expect(writes()).not.toContain("git_push");
   });
 
   it("asks the forge again when the window regains focus", async () => {

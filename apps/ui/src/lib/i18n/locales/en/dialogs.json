@@ -211,6 +211,7 @@
     "indexLocked": "Git status is read-only. Wait for Git to finish. If a crash left {{path}} behind, remove it only after checking that no Git process is running, then refresh.",
     "unconfirmed": "Could not confirm the result",
     "pushUnconfirmed": "The push may have landed. Check the remote branch before trying again.",
+    "commitUnconfirmed": "The commit may have been made. Look at the branch's latest commit before you try again.",
     "pushed": "Pushed {{branch}} to {{upstream}}.",
     "partlyStaged": "partly staged",
     "tooManyToChoose": "Too many changes to choose single files here.",
@@ -238,6 +239,8 @@
     "leftOut": "You left out {{paths}}, but the changes cannot be chosen one by one here, so rein cannot keep that out. Nothing is committed until you decide. Refresh once there are fewer changes, or:",
     "onlyStaged": "Only staged files",
     "takeEverything": "Take every file",
+    "leftOutUnnamed": "You left out {{paths}}, but rein cannot name the other files for this commit, so it could come along if it is staged by then. Nothing is committed while it is left out.",
+    "leaveNothingOut": "Leave nothing out",
     "tickedAgain": "Left out on another branch, and in the commit again on this one: {{paths}}."
   },
   "pullRequest": {
