@@ -940,13 +940,15 @@ pub struct StoredQueuedMessage {
     pub scheduled: Option<ScheduledRun>,
 }
 
-/// A restored queue must not simply count back up to a version another
-/// device saw after the backup. Epoch microseconds fit in a JS integer.
-/// Keep advancing even if the clock repeats or goes backwards.
-pub(crate) fn next_queue_row_revision(previous: u64, now: DateTime<Utc>) -> u64 {
-    previous
-        .saturating_add(1)
-        .max(now.timestamp_micros().try_into().unwrap_or(0))
+/// An opaque, nonzero token that survives a JavaScript round trip. After
+/// restoring a backup even the clock and the previous token can both repeat.
+pub(crate) fn next_queue_row_revision(previous: u64) -> u64 {
+    loop {
+        let token = rand::random::<u64>() >> 11;
+        if token != 0 && token != previous {
+            return token;
+        }
+    }
 }
 
 impl StoredQueuedMessage {
@@ -955,7 +957,7 @@ impl StoredQueuedMessage {
     pub(crate) fn set_delivery_unknown(&mut self, unknown: bool) {
         if self.message.delivery_unknown != unknown {
             self.message.delivery_unknown = unknown;
-            self.message.revision = next_queue_row_revision(self.message.revision, Utc::now());
+            self.message.revision = next_queue_row_revision(self.message.revision);
         }
     }
 }

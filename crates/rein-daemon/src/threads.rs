@@ -6196,8 +6196,7 @@ impl ThreadRecord {
             Some(position) => {
                 let place = &mut self.meta.queued[position];
                 row.message.message_id.clone_from(&place.message.message_id);
-                row.message.revision =
-                    next_queue_row_revision(place.message.revision, row.message.queued_at);
+                row.message.revision = next_queue_row_revision(place.message.revision);
                 *place = row;
                 place.message.message_id.clone()
             }
@@ -13964,7 +13963,7 @@ impl ThreadManager {
                             pr_news: Vec::new(),
                             message: QueuedMessage {
                                 client_message_id: queued_client_id.clone(),
-                                revision: next_queue_row_revision(0, now),
+                                revision: next_queue_row_revision(0),
                                 message_id: message_id.clone(),
                                 text: text.clone(),
                                 attachments: resolved_attachments.clone(),
@@ -14478,7 +14477,7 @@ impl ThreadManager {
                     .release_armed_limit(&mut record, release_pending, &mut domain);
             let mut queued = QueuedMessage {
                 client_message_id: queued_client_id.clone(),
-                revision: next_queue_row_revision(0, now),
+                revision: next_queue_row_revision(0),
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text,
                 attachments: resolved_attachments,
@@ -14758,8 +14757,7 @@ impl ThreadManager {
                         || row.grant != grant
                         || row.scheduled != scheduled
                     {
-                        row.message.revision =
-                            next_queue_row_revision(row.message.revision, self.now());
+                        row.message.revision = next_queue_row_revision(row.message.revision);
                     }
                     row.pr_news = pr_news;
                     row.message.text = text;
@@ -14775,7 +14773,7 @@ impl ThreadManager {
                         pr_news,
                         message: QueuedMessage {
                             client_message_id: queued_client_id.clone(),
-                            revision: next_queue_row_revision(0, now),
+                            revision: next_queue_row_revision(0),
                             message_id: message_id.clone(),
                             text,
                             attachments: resolved_attachments,
@@ -14834,7 +14832,7 @@ impl ThreadManager {
         {
             let mut queued = QueuedMessage {
                 client_message_id: queued_client_id.clone(),
-                revision: next_queue_row_revision(0, now),
+                revision: next_queue_row_revision(0),
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text,
                 attachments: resolved_attachments,
@@ -15050,7 +15048,7 @@ impl ThreadManager {
                 pr_news,
                 message: QueuedMessage {
                     client_message_id: queued_client_id.clone(),
-                    revision: next_queue_row_revision(0, now),
+                    revision: next_queue_row_revision(0),
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: text.clone(),
                     attachments: resolved_attachments.clone(),
@@ -15328,7 +15326,7 @@ impl ThreadManager {
         {
             let row = &mut record.meta.queued[index];
             let item = &mut row.message;
-            item.revision = next_queue_row_revision(item.revision, self.now());
+            item.revision = next_queue_row_revision(item.revision);
             row.pr_news.clear();
             item.text = text;
             item.attachments = attachments;
@@ -23479,7 +23477,7 @@ impl Inner {
         row: &mut StoredQueuedMessage,
     ) -> Result<(), ManagerError> {
         if self.check_news(thread, &mut row.message.text, &mut row.pr_news)? {
-            row.message.revision = next_queue_row_revision(row.message.revision, self.now());
+            row.message.revision = next_queue_row_revision(row.message.revision);
         }
         Ok(())
     }
@@ -23745,7 +23743,7 @@ impl Inner {
                 .chain(meta.claimed.iter_mut().map(|claim| &mut claim.message))
             {
                 if row.message.revision == 0 {
-                    assigned = next_queue_row_revision(assigned, Utc::now());
+                    assigned = next_queue_row_revision(assigned);
                     row.message.revision = assigned;
                 }
             }
@@ -31811,7 +31809,7 @@ impl Inner {
                     pr_news: Vec::new(),
                     message: QueuedMessage {
                         client_message_id: None,
-                        revision: next_queue_row_revision(0, now),
+                        revision: next_queue_row_revision(0),
                         message_id: QueuedMessageId::new_uuid_v7(),
                         text: prompt.clone(),
                         attachments: Vec::new(),
@@ -58507,7 +58505,7 @@ mod tests {
             let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
             assert_eq!(queued_texts(&page), ["go left"]);
             assert!(page.queued[0].delivery_unknown && !page.queued[0].steerable);
-            assert!(page.queued[0].revision > before);
+            assert_ne!(page.queued[0].revision, before);
             assert!(matches!(
                 manager
                     .queue_message_at(
@@ -58767,7 +58765,7 @@ mod tests {
         let page = manager.thread_queue(thread, 0).await.unwrap();
         assert_eq!(queued_texts(&page), ["two\n\nthree"]);
         let shorter = page.queued[0].revision;
-        assert!(shorter > initial);
+        assert_ne!(shorter, initial);
         // Rechecking the same news admits the new version. A declined
         // delivery must restore that same version.
         let declined = manager
@@ -58801,7 +58799,7 @@ mod tests {
             .unwrap();
         assert_eq!(stored.queued[0].message.text, "three");
         let last = stored.queued[0].message.revision;
-        assert!(last > shorter);
+        assert_ne!(last, shorter);
         watch.0.store(3, Ordering::SeqCst);
         assert!(matches!(
             manager
@@ -62309,19 +62307,18 @@ mod tests {
             .unwrap();
         let handle = manager.inner.handle(thread).await.unwrap();
         let mut backup = handle.lock().await.meta.queued[0].clone();
-        assert_eq!(
-            backup.message.revision,
-            clock.now().timestamp_micros() as u64
-        );
-        // A backup from a daemon with small per-message counters.
-        backup.message.revision = 1;
+        assert!((1..(1_u64 << 53)).contains(&backup.message.revision));
+        // A backup made by an older daemon before a clock correction.
+        let saved = clock.now().timestamp_micros() as u64;
+        backup.message.revision = saved;
+        clock.shift_wall(chrono::Duration::seconds(-10));
         let edit = |text: &str| QueueAction::Edit {
             text: text.into(),
             attachments: vec![],
         };
         handle.lock().await.meta.queued[0] = backup.clone();
         let first = manager
-            .queue_message_at(thread, &id, edit("A"), Some(1))
+            .queue_message_at(thread, &id, edit("A"), Some(saved))
             .await
             .unwrap();
         let seen = first.queued[0].revision;
@@ -62329,11 +62326,12 @@ mod tests {
         handle.lock().await.meta.queued[0] = backup;
         clock.advance(chrono::Duration::seconds(1));
         let second = manager
-            .queue_message_at(thread, &id, edit("B"), Some(1))
+            .queue_message_at(thread, &id, edit("B"), Some(saved))
             .await
             .unwrap();
         let current = second.queued[0].revision;
-        assert!(current > seen && current < (1_u64 << 53));
+        assert_ne!(current, seen);
+        assert!((1..(1_u64 << 53)).contains(&current));
         assert!(matches!(
             manager
                 .queue_message_at(thread, &id, edit("stale"), Some(seen))
@@ -62349,7 +62347,7 @@ mod tests {
             .queue_message_at(thread, &id, edit("C"), Some(current))
             .await
             .unwrap();
-        assert_eq!(later.queued[0].revision, current + 1);
+        assert_ne!(later.queued[0].revision, current);
         manager.shutdown().await;
     }
 
@@ -62406,7 +62404,7 @@ mod tests {
             .expect("edit");
         let rows = manager.thread_queue(&created.thread_id, 0).await.unwrap();
         assert_eq!(rows.queued[1].client_message_id.as_deref(), Some("beta"));
-        assert!(rows.queued[1].revision > initial);
+        assert_ne!(rows.queued[1].revision, initial);
         for action in [
             QueueAction::Remove,
             QueueAction::Edit {
