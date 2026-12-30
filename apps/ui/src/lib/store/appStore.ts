@@ -8897,10 +8897,13 @@ function persistHeld(
   // over, and a copy that cannot be read stays as it is.
   const isAsked = entry.known && !entry.marked;
   const there = isAsked ? copyOf(entry) : "over";
-  if (there === "unread") return false;
+  // One that stops is written all the same: left as waiting, it would go by itself after
+  // a restart. As nobody can say what another window noted, it may have arrived.
+  const isBlind = there === "unread";
+  if (isBlind && status === "waiting") return false;
   // Another window is done with it: written again, it would come back and go twice.
   if (isAsked && entry.stored && there === "over") return false;
-  if (there !== "over") takeNoted(entry, there);
+  if (there !== "over" && there !== "unread") takeNoted(entry, there);
   const stored = saveHeldReply(entry.host, entry.threadId, {
     clientMessageId: entry.clientMessageId,
     text: entry.text,
@@ -8911,7 +8914,7 @@ function persistHeld(
     daemonMachineId: entry.daemonMachineId,
     ...(entry.machine !== null ? { machine: entry.machine } : {}),
     identity: entry.identity,
-    maybeSent: entry.maybeSent || inFlight !== undefined,
+    maybeSent: entry.maybeSent || inFlight !== undefined || isBlind,
     maybeSentUnkeyed: entry.maybeSentUnkeyed || (inFlight !== undefined && !inFlight.deduplicates),
     ...(entry.sentTo === undefined ? {} : { sentTo: entry.sentTo }),
     status,
