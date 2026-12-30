@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { ClientRequest, ForgeAccount, ResponseBody } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 
@@ -47,6 +48,7 @@ vi.mock("@/lib/store/appStore", async () => {
   };
 });
 
+import { prMemory } from "../pageMemory";
 import { WriteUnconfirmedError } from "../writeOnce";
 import { ACCOUNTS_KEY, accountChoiceKey, resolveAccount } from "./account";
 import { chooseRoute, parseChoices, ROUTES_KEY, reloadChoices } from "./choice";
@@ -319,6 +321,34 @@ describe("choosing the computer", () => {
     expect(screen.getByRole("status").textContent).toContain("Office is not connected");
     setOffice(null);
     expect(shown()).toMatch(/^Office\|true/);
+  });
+
+  it("remembers nothing of a computer that refuses its accounts, also after the page was left", async () => {
+    const memory = prMemory(office as unknown as ReinClient);
+    const keep = () => memory.keepList("a list", { prs: [], pages: 1, hasMore: false });
+    let refuse: () => void = () => {};
+    const refused = new Promise<void>((resolve) => {
+      refuse = resolve;
+    });
+    office.request.mockImplementation(async () => {
+      await refused;
+      throw new ReinRequestError(protoError("forbidden", "This device may not"));
+    });
+    const again = vi.fn();
+    memory.onLateEra.add(again);
+    keep();
+    const view = render(<Harness access={NO_ACCOUNTS} />);
+    await waitFor(() => expect(sent(office, "forge_list_accounts")).toBe(1));
+    view.unmount();
+    await act(async () => refuse());
+    expect(memory.lists.get("a list")).toBeUndefined();
+    expect(again).toHaveBeenCalledTimes(1);
+
+    // On screen the page hears it itself: told as well, it would ask for ever.
+    keep();
+    render(<Harness access={NO_ACCOUNTS} />);
+    await waitFor(() => expect(memory.lists.get("a list")).toBeUndefined());
+    expect(again).toHaveBeenCalledTimes(1);
   });
 
   it("shows no picker when no other computer has access", async () => {

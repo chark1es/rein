@@ -207,9 +207,14 @@ export class PrMemory {
   /** The same for the accounts themselves: this device may not read them any more. */
   forgetLateAccess(era: number): void {
     if (this.forgottenAt > era) return;
+    this.forgetAccess();
+    this.tellLateEra();
+  }
+
+  /** The accounts are not to be read any more, so neither what they read. */
+  forgetAccess(): void {
     this.forgetRead();
     this.access = null;
-    this.tellLateEra();
   }
 
   private tellLateEra(): void {

@@ -133,10 +133,12 @@ function List({
   account = "acct_1",
   guard,
   onUnconfirmed = () => undefined,
+  onReadFailed = () => undefined,
 }: {
   rows: ForgePrSummary[];
   account?: string | null;
   onUnconfirmed?: (prs: readonly ForgePrSummary[]) => void;
+  onReadFailed?: (pr: ForgePrSummary, accountId: string, cause: unknown) => void;
   guard?: () => () => { api: ForgeApi } | null;
 }) {
   const [shown, setShown] = useState(rows);
@@ -145,6 +147,7 @@ function List({
     accountId: account,
     ...(guard ? { guard } : {}),
     onUnconfirmed,
+    onReadFailed,
     onChanged: (changed: ForgePrSummary, state: ForgePrState) =>
       setShown((current) =>
         current.map((row) => (row.number === changed.number ? { ...row, state } : row)),
@@ -260,6 +263,21 @@ describe("closing from the list", () => {
     expect(mock.toast).toHaveBeenLastCalledWith(
       expect.objectContaining({ title: "1 pull request was not changed." }),
     );
+  });
+
+  it.each([
+    ["reading it back", HEAD],
+    ["looking up its commit", null],
+  ])("tells the page when %s is refused after a close", async (_what, head) => {
+    const refusal = new ReinRequestError(protoError("forbidden", "no access"));
+    mock.request.mockRejectedValue(refusal);
+    const readFailed = vi.fn();
+    render(<List rows={[pr(1, { head_sha: head })]} onReadFailed={readFailed} />);
+    fireEvent.click(handle(1));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Close/ }));
+    await screen.findByRole("alert");
+    expect(readFailed).toHaveBeenCalledWith(pr(1, { head_sha: head }), "acct_1", refusal);
   });
 
   it("closes with the account the question was asked for", async () => {

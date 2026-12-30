@@ -171,8 +171,12 @@ export function JiraIssueDetail({
     if (!isHere) throw new OtherSiteError(t("jira.otherSite"));
     return result;
   };
-  const read = (cursor: string | null) =>
-    memory ? memory.reading(detailKey, readHere(cursor), isNotOurs) : readHere(cursor);
+  const reading = useIssueReading(memory, detailKey, isNotOurs, () => {
+    setIssue(null);
+    setAnswers(false);
+    setRetries((value) => value + 1);
+  });
+  const read = (cursor: string | null) => reading(readHere(cursor));
   // biome-ignore lint/correctness/useExhaustiveDependencies: the issue is read again when it is another one, or when another pane saved it
   useEffect(() => {
     let cancelled = false;

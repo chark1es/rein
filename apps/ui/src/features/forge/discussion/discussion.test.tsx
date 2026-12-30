@@ -150,6 +150,7 @@ function serve({
 }
 
 const onWritten = vi.fn();
+const onReadFailed = vi.fn();
 const api = new ForgeApi((request) => mock.request(request));
 
 function Page({
@@ -172,6 +173,7 @@ function Page({
     can: () => shows,
     press: () => (may ? { api } : null),
     onWritten,
+    onReadFailed,
   });
   const draft = useDraftReview("acme#7", "acct_1");
   const unfinished = useKeptLines(discussion.scope);
@@ -236,6 +238,7 @@ afterEach(() => {
   mock.request.mockReset();
   mock.toast.mockReset();
   onWritten.mockReset();
+  onReadFailed.mockReset();
 });
 
 describe("editing", () => {
@@ -277,6 +280,24 @@ describe("editing", () => {
     await press("Replace their text");
     await waitFor(() => expect(edits).toHaveLength(2));
     expect(edits[1]).toMatchObject({ text: { before: "Theirs", after: "Better" } });
+  });
+
+  it("tells the page when the newer text may not be read any more", async () => {
+    serve({
+      write: () => Promise.reject(new ReinRequestError(protoError("conflict", "changed"))),
+    });
+    const served = mock.request.getMockImplementation();
+    const refusal = new ReinRequestError(protoError("forbidden", "no access"));
+    mock.request.mockImplementation(async (request) => {
+      if (request.type === "forge_list_pr_comments") throw refusal;
+      if (!served) throw new Error("not served");
+      return served(request);
+    });
+    render(<Page />);
+    await press("Edit comment");
+    type("Comment", "Better");
+    await press("Save");
+    await waitFor(() => expect(onReadFailed).toHaveBeenCalledWith(refusal));
   });
 
   it("sends nothing for an unchanged text", async () => {

@@ -133,6 +133,12 @@ export class IssuesMemory {
   /** The issue on screen, for a layout that mounts the page again. */
   open: { row: IssueRow; capabilities: ForgeIssueCapabilities; reading: boolean } | null = null;
   readonly details = new Recent<IssueMemory>(MAX_DETAILS);
+  /**
+   * What is on screen, told of what was refused to a read of a page or a pane that was
+   * left: it can be from the copy that goes now. A null source is all of them.
+   */
+  readonly onLateSource = new Set<(source: Source | null) => void>();
+  readonly onLateIssue = new Set<(key: string) => void>();
 
   constructor(public owner: Owner) {}
 
@@ -163,11 +169,15 @@ export class IssuesMemory {
     key: string,
     read: Promise<T>,
     isRefused: (cause: unknown) => boolean = mayNotRead,
+    isLeft: () => boolean = () => false,
   ): Promise<T> {
     try {
       return await read;
     } catch (cause) {
-      if (isRefused(cause)) this.details.delete(key);
+      if (isRefused(cause)) {
+        this.details.delete(key);
+        if (isLeft()) for (const tell of [...this.onLateIssue]) tell(key);
+      }
       throw cause;
     }
   }
