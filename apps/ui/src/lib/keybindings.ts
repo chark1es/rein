@@ -755,13 +755,16 @@ function known(saved: Record<string, unknown>): Overrides {
 
 /** Chords chosen here that another command had by the time they could be stored, and that command. */
 const dropped = new Map<CommandId, { binding: string; by: CommandId }>();
+/** Commands reset in this window by a change that still waits to be stored. */
+const resetHere = new Set<CommandId>();
 
 /**
  * A chord chosen while storage did not take it was checked against the bindings of
  * then. Those stored by now decide: one that another command has runs that command,
  * never both, so the one chosen here goes back to what is stored for it. What another
  * command has is judged without the one chosen here, which would else take its default
- * from it: another window may have given that default back meanwhile.
+ * from it: another window may have given that default back meanwhile. A command that
+ * was reset here is another matter: the person saw it move to its next free chord.
  */
 function withoutClashes(
   value: Record<string, unknown>,
@@ -775,7 +778,8 @@ function withoutClashes(
       if (binding === undefined || made[id] === stored[id]) return [];
       const { [id]: _chosen, ...others } = now;
       const other = COMMANDS.find(
-        (each) => each.id !== id && bindingIn(others, each.id) === binding,
+        (each) =>
+          each.id !== id && bindingIn(resetHere.has(each.id) ? now : others, each.id) === binding,
       );
       return other ? [{ id, binding, by: other.id }] : [];
     })[0];
@@ -810,6 +814,19 @@ overrides = known(storedOverrides.get());
 /** Changes the saved bindings from the stored ones; a refused write still applies. */
 function commit(change: (latest: Record<string, unknown>) => Record<string, unknown>): void {
   storedOverrides.update(change);
+}
+
+/** Gives `id` a binding of its own, or takes it back with `null`. */
+function commitOwn(id: CommandId, binding: string | null): void {
+  // Nothing waits, so what was reset before is stored: from here on it is as any other.
+  if (storedOverrides.isStored()) resetHere.clear();
+  if (binding === null) resetHere.add(id);
+  else resetHere.delete(id);
+  dropped.delete(id);
+  commit((latest) => {
+    const { [id]: _own, ...rest } = latest;
+    return binding === null ? rest : { ...rest, [id]: binding };
+  });
 }
 
 /** Reads the saved bindings again (tests). */
@@ -971,27 +988,17 @@ export function applyRebind(id: CommandId, binding: string): ApplyRebindResult {
   if (taken) {
     return { ok: false, code: "alreadyUsed", taken };
   }
-  dropped.delete(id);
-  commit((latest) => {
-    const next = { ...latest };
-    if (normalized === defaultBinding(commandSpec(id))) delete next[id];
-    else next[id] = normalized;
-    return next;
-  });
+  commitOwn(id, normalized === defaultBinding(commandSpec(id)) ? null : normalized);
   return { ok: true };
 }
 
 export function resetBinding(id: CommandId): void {
-  dropped.delete(id);
-  commit((latest) => {
-    const next = { ...latest };
-    delete next[id];
-    return next;
-  });
+  commitOwn(id, null);
 }
 
 export function resetAllBindings(): void {
   dropped.clear();
+  resetHere.clear();
   commit(() => ({}));
 }
 
