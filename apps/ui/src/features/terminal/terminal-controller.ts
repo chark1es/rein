@@ -780,7 +780,7 @@ export class TerminalController {
           // Not prevented: the browser's paste event follows, and xterm's own
           // listener pastes it once, bracketed when the program asked.
           if (platform !== "apple" && term.textarea && navigator.clipboard) {
-            this.clipboard.start(term.textarea, term.textarea);
+            this.clipboard.start(term.element ?? term.textarea, term.textarea);
           }
           return false;
         case "find":

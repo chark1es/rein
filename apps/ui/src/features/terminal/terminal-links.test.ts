@@ -84,6 +84,8 @@ describe("file positions in output", () => {
   it.each([
     "Local: http://localhost:5173/",
     '"https://example.com/src/dir/a.ts:12"',
+    "https://example.com/path?next=src/a.ts:12",
+    '"\\\\server\\my dir\\file.ts:2"',
     "12:34:56 started",
     "listening on 127.0.0.1:8080",
     "example.com:443",

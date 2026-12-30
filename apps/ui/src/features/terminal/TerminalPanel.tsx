@@ -778,7 +778,7 @@ export function TerminalPanel({
                       })
                     }
                     onTitle={(osc) => updateTab(tab.key, { osc })}
-                    onTerminal={(terminal) => updateTab(tab.key, { terminal })}
+                    onTerminal={(terminal) => updateTab(tab.key, { terminal, ended: false })}
                     onFind={isPhone ? undefined : openFind}
                     onFindResults={(results) => {
                       if (active) setFound(results);

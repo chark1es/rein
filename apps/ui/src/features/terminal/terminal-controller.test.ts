@@ -644,10 +644,11 @@ describe("terminal controller query replies", () => {
     }
   });
 
-  it.each(["native", "fallback", "denied"])(
+  it.each(["native", "fallback", "denied", "release"])(
     "pastes one bracketed command when the clipboard race ends with %s first",
     async (first) => {
       vi.useFakeTimers();
+      toasts.pushed.length = 0;
       const read = Promise.withResolvers<string>();
       vi.stubGlobal("navigator", {
         platform: "Win32",
@@ -673,7 +674,7 @@ describe("terminal controller query replies", () => {
         if (first === "denied") read.reject(new Error("denied"));
         else read.resolve(text);
         await vi.advanceTimersByTimeAsync(0);
-        if (first !== "native") native();
+        if (first !== "native" && first !== "release") native();
         expect(sent.map(payload)).toEqual([bracketed]);
         window.dispatchEvent(Object.assign(new Event("keyup"), { key: "v" }));
         native();
@@ -690,6 +691,7 @@ describe("terminal controller query replies", () => {
     "invalidates a slow paste on %s even if the terminal comes back",
     async (reason) => {
       vi.useFakeTimers();
+      toasts.pushed.length = 0;
       const read = Promise.withResolvers<string>();
       vi.stubGlobal("navigator", {
         platform: "Win32",

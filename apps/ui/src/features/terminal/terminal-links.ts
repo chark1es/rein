@@ -40,7 +40,7 @@ export type FileMention = {
  * whole bare word. A suffix inside a path with spaces is never a candidate.
  */
 export function fileTokens(text: string) {
-  return text.matchAll(/"[^"]*"|'[^']*'|`[^`]*`|[^\s"'`<>|*?]+/g);
+  return text.matchAll(/"[^"]*"|'[^']*'|`[^`]*`|[^\s"'`<>|]+/g);
 }
 
 // Search for the *delimiter*, never a greedy path at each possible start.
@@ -50,7 +50,8 @@ const AFTER_QUOTE = /:(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\)|, line (\d+)/y;
 function localPath(path: string) {
   // A quoted relative filename with spaces is unambiguous here. Markdown
   // needs a slash to tell it apart from prose.
-  return parseLocalRef(/\s/.test(path) && !/[/:]/.test(path) ? `./${path}` : path);
+  const bare = /\s/.test(path) && !/[/:]/.test(path) && !/^[\\~?#]/.test(path);
+  return parseLocalRef(bare ? `./${path}` : path);
 }
 
 /** The file positions `text` names, whether or not the files exist. */
@@ -61,11 +62,13 @@ export function fileMentions(text: string): FileMention[] {
     let end = start + token[0].length;
     const quoted = /^["'`]/.test(token[0]);
     const word = quoted ? token[0].slice(1, -1) : token[0];
+    if (/:\/\//.test(word)) continue;
     AFTER_QUOTE.lastIndex = end;
     const after = quoted ? AFTER_QUOTE.exec(text) : null;
     const position = after ?? POSITION.exec(word);
     if (!position) continue;
     let path = after ? word : word.slice(0, position.index);
+    if (!quoted && /[?*]/.test(path)) continue;
     if (after) {
       end += after[0].length;
       if (after[3] && text.slice(start - 5, start) === "File ") start -= 5;

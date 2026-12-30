@@ -70,8 +70,8 @@ vi.mock("./TerminalView", () => ({
         focus: call("focus"),
         findNext: call("findNext"),
       });
-      props.onTerminal?.(terminal);
       if (fakes.silent) return;
+      props.onTerminal?.(terminal);
       if (fakes.failOpen) {
         props.onPhase?.("error");
         return;
@@ -522,6 +522,23 @@ describe("TerminalPanel", () => {
     renderPanel();
     const tab = await screen.findByRole("tab");
     expect(tab.getAttribute("title")).toMatch(/^Terminal/);
+  });
+
+  it("asks before ending an opening shell and keeps the panel close immediate", async () => {
+    fakes.silent = true;
+    fakes.shells = null;
+    const hide = vi.fn();
+    render(<TerminalPanel threadId="thread_1" host="host_1" cwd="/src" onClose={hide} />);
+    await screen.findByRole("tab");
+    fireEvent.click(screen.getByRole("button", { name: "Close terminal panel" }));
+    expect(hide).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close Terminal" }));
+    await screen.findByRole("alertdialog", { name: "End Terminal?" });
+    expect(fakes.calls.filter(([name]) => name === "close")).toEqual([]);
+    act(() => fakes.views.at(-1)?.onTerminal?.("term_opening"));
+    fireEvent.click(screen.getByRole("button", { name: "End terminal" }));
+    expect(fakes.calls.filter(([name]) => name === "close")).toHaveLength(1);
   });
 
   it("marks a closed shell on its named tab and clears the live indicator", async () => {

@@ -25,7 +25,7 @@ export class TerminalClipboard {
       if (this.finish !== finish) return;
       this.finish = null;
       clearTimeout(timer);
-      input?.removeEventListener("paste", native, true);
+      area.removeEventListener("paste", native, true);
       window.removeEventListener("keyup", release, true);
       window.removeEventListener("blur", cancel);
       document.removeEventListener("visibilitychange", visibility);
@@ -51,8 +51,10 @@ export class TerminalClipboard {
       if (sent !== null) finish();
     };
     const native = (event: ClipboardEvent) => {
+      if (this.finish !== finish) return;
       // xterm owns the native paste unless the fallback already sent this gesture.
-      if (sent !== null && event.clipboardData?.getData("text/plain") === sent) {
+      const text = event.clipboardData?.getData("text/plain");
+      if (sent !== null && text?.replaceAll("\r\n", "\n") === sent.replaceAll("\r\n", "\n")) {
         event.preventDefault();
         event.stopImmediatePropagation();
       }
@@ -75,7 +77,13 @@ export class TerminalClipboard {
         return;
       }
       if (this.finish !== finish) return;
-      if (document.hidden) return cancel();
+      if (
+        document.hidden ||
+        area.isConnected === false ||
+        (input && document.activeElement && document.activeElement !== input)
+      ) {
+        return cancel();
+      }
       sent = text;
       if (!input || released || !text) finish();
       if (text) this.paste(text);
@@ -86,7 +94,7 @@ export class TerminalClipboard {
     document.addEventListener("focusin", focus, true);
     area.addEventListener("blur", blur, true);
     if (input) {
-      input.addEventListener("paste", native, true);
+      area.addEventListener("paste", native, true);
       window.addEventListener("keyup", release, true);
       timer = setTimeout(read, PASTE_EVENT_WAIT_MS);
     } else void read();

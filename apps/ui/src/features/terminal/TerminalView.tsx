@@ -222,11 +222,13 @@ export function TerminalView({
     if (ctrlArmed) armCtrl(false);
   };
 
-  // Cancel before a hidden tab can become active again, even within one frame.
+  // Cancel on the commit that hides or replaces the view. The old
+  // controller's passive cleanup can be later than a clipboard promise.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: mirror the controller lifetime above
   useLayoutEffect(() => {
     if (!active) return;
     return () => controllerRef.current?.clipboard.cancel();
-  }, [active]);
+  }, [active, client, threadId, host, attachTo, attempt]);
 
   const paste = () => {
     if (active && viewRef.current) controllerRef.current?.clipboard.start(viewRef.current);
