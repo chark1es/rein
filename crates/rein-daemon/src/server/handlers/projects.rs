@@ -35,71 +35,86 @@ pub(super) async fn handle(
     conn: &Connection,
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
-    let projects = &conn.state.projects;
+    if let Some(error) = host(&request).and_then(|host| conn.local_host_error(host)) {
+        return Err(error);
+    }
+    deferred(conn.state.projects.clone(), request).await
+}
+
+pub(in crate::server) fn host(request: &ClientRequest) -> Option<&rein_protocol::HostId> {
+    use ClientRequest::*;
     match request {
-        ClientRequest::ListProjects { host } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
+        ListProjects { host }
+        | AddProject { host, .. }
+        | RenameProject { host, .. }
+        | RemoveProject { host, .. }
+        | StartProjectClone { host, .. }
+        | CancelProjectClone { host, .. }
+        | ListProjectClones { host }
+        | GetProjectSettings { host }
+        | SetProjectSettings { host, .. } => Some(host),
+        _ => None,
+    }
+}
+
+/// The existing service performs synchronous path, Git metadata and
+/// registry I/O. Run that entire operation on a bounded worker.
+pub(in crate::server) async fn deferred(
+    projects: std::sync::Arc<crate::projects::ProjectService>,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let runtime = tokio::runtime::Handle::current();
+    crate::server::reads::bounded_read(&JOBS, move || runtime.block_on(execute(projects, request)))
+        .await
+}
+
+async fn execute(
+    projects: std::sync::Arc<crate::projects::ProjectService>,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    match request {
+        ClientRequest::ListProjects { .. } => {
             // Each names its repository, so a client can group the same
             // repository on several computers (ADR-134).
             let list = projects.list().await;
-            let projects = tokio::task::spawn_blocking(move || {
-                list.into_iter()
-                    .map(crate::projects::repo::described)
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .map_err(|error| {
-                ProtoError::plain(
-                    rein_protocol::ProtoErrorCode::Internal,
-                    format!("could not list projects: {error}"),
-                )
-            })?;
+            let projects = list
+                .into_iter()
+                .map(crate::projects::repo::described)
+                .collect();
             Ok(ResponseBody::Projects { projects })
         }
-        ClientRequest::AddProject { host, source, name } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
-            projects
-                .add(source, name)
-                .await
-                .map(|project| ResponseBody::Project { project })
-        }
+        ClientRequest::AddProject {
+            host: _,
+            source,
+            name,
+        } => projects
+            .add(source, name)
+            .await
+            .map(|project| ResponseBody::Project { project }),
         ClientRequest::RenameProject {
-            host,
+            host: _,
             project_id,
             name,
-        } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
-            projects
-                .rename(&project_id, &name)
-                .await
-                .map(|project| ResponseBody::Project { project })
-        }
-        ClientRequest::RemoveProject { host, project_id } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
-            projects
-                .remove(&project_id)
-                .await
-                .map(|()| ResponseBody::Ack)
-        }
+        } => projects
+            .rename(&project_id, &name)
+            .await
+            .map(|project| ResponseBody::Project { project }),
+        ClientRequest::RemoveProject {
+            host: _,
+            project_id,
+        } => projects
+            .remove(&project_id)
+            .await
+            .map(|()| ResponseBody::Ack),
         ClientRequest::StartProjectClone {
-            host,
+            host: _,
             url,
             parent,
             folder,
             name,
             submission_id,
         } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
             let submission_id = super::submission_id(submission_id)?;
             projects
                 .start_clone(
@@ -112,40 +127,23 @@ pub(super) async fn handle(
                 .await
                 .map(|clone| ResponseBody::ProjectClone { clone })
         }
-        ClientRequest::CancelProjectClone { host, clone_id } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
-            projects
-                .cancel_clone(&clone_id)
-                .await
-                .map(|clone| ResponseBody::ProjectClone { clone })
-        }
-        ClientRequest::ListProjectClones { host } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
-            Ok(ResponseBody::ProjectClones {
-                clones: projects.clones(),
-            })
-        }
-        ClientRequest::GetProjectSettings { host } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
-            Ok(ResponseBody::ProjectSettings {
-                settings: projects.settings(),
-            })
-        }
-        ClientRequest::SetProjectSettings { host, managed_root } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
-            projects
-                .set_managed_root(managed_root.as_deref())
-                .await
-                .map(|settings| ResponseBody::ProjectSettings { settings })
-        }
+        ClientRequest::CancelProjectClone { host: _, clone_id } => projects
+            .cancel_clone(&clone_id)
+            .await
+            .map(|clone| ResponseBody::ProjectClone { clone }),
+        ClientRequest::ListProjectClones { .. } => Ok(ResponseBody::ProjectClones {
+            clones: projects.clones(),
+        }),
+        ClientRequest::GetProjectSettings { .. } => Ok(ResponseBody::ProjectSettings {
+            settings: projects.settings(),
+        }),
+        ClientRequest::SetProjectSettings {
+            host: _,
+            managed_root,
+        } => projects
+            .set_managed_root(managed_root.as_deref())
+            .await
+            .map(|settings| ResponseBody::ProjectSettings { settings }),
         other => Err(crate::server::not_implemented(&other)),
     }
 }
@@ -167,4 +165,52 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             }))
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::{Permission, checked_task};
+    use rein_protocol::{HostId, ProjectSource, ProtoErrorCode};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[tokio::test]
+    async fn a_project_worker_keeps_the_grant_after_the_first_check() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = HostId::new("h");
+        let projects = Arc::new(
+            crate::projects::ProjectService::open_with_home(
+                data.path(),
+                host.clone(),
+                home.path().into(),
+            )
+            .unwrap(),
+        );
+        let request = ClientRequest::AddProject {
+            host,
+            source: ProjectSource::NewFolder {
+                parent: "~".into(),
+                name: "forbidden".into(),
+                git_init: true,
+            },
+            name: None,
+        };
+        assert!(crate::server::reads::Job::of(&request).is_some());
+        let initial = AtomicBool::new(true);
+        let grant = Permission::new(move || {
+            if initial.swap(false, Ordering::AcqRel) {
+                Ok(())
+            } else {
+                Err(ProtoError::plain(ProtoErrorCode::Forbidden, "revoked"))
+            }
+        });
+        let result = checked_task(Some(grant), deferred(projects.clone(), request)).await;
+        assert_eq!(result.unwrap_err().code, ProtoErrorCode::Forbidden);
+        assert!(!home.path().join("forbidden").exists());
+        assert!(projects.list().await.is_empty());
+    }
 }

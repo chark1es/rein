@@ -23573,6 +23573,220 @@ it or takes it over like any other.
 - **Which folders are closed in the sidebar, and their own order, still go by host name and path.** That is how the
   list looks, not words, and a name shared by two computers only folds a folder on both.
 
+## ADR-312: Pull request watches follow the checked commit through delivery
+
+**Status** Accepted. Extends ADR-056, ADR-262, ADR-301 and ADR-302.
+
+### Context
+
+GitHub can test the proposed merge while reporting different checks for the
+head. A workflow can also wait for a runner before there is a job to list.
+Meanwhile a thread can stop watching, change accounts or receive a push
+while a message waits behind the person's work.
+
+### Decision
+
+Use GitHub's checked test merge when its parents match the PR and it has a
+rollup. Keep the head as the PR identity. Resolve the target again after
+paging checks, since the first rollup can appear without a push. Recheck
+the pairing before each suite request. A watch also uses its existing
+Actions read to count unfinished runs without jobs. Drop those temporary
+rows when the runs disappear. Only the advisory pass needs that evidence. A missing
+activity page preserves the watcher's comment history. Terminal detail
+suffices on its own. A recent pending observation can bridge an unread start
+only for the same account, PR and head.
+
+Combine ready messages for one thread under the same grant family, client and
+ceiling. Wait at most 200 ms for other reads. Poll independent PRs while a
+delivery waits, including on the next tick. Apply a throttle to all watches
+of that account before releasing its read lock.
+
+Stage the previous baseline, the latest activity and a dispatch identifier
+before sending. The same SQLite transaction that accepts a turn or queue
+row consumes that identifier and advances every participating watch. On
+rollback the previous baseline remains for a retry. A committed receipt
+also takes precedence over any earlier snapshot still being written. Save
+the identifiers of reported approvals across a restart. A queued final
+notice gets a separate receipt until the queue releases it. Older daemons
+never see these receipts as live watches.
+
+Before delivery check each part under the thread lock against its watch
+and account, including the account creation time for final notices. Check
+CI against the latest observed head, base, checked commit and revision of
+the jobs and approvals. A push leaves remarks in the queue. A person's edit
+removes the automatic guards.
+
+With Keep Awake enabled, a watched build counts as work for four minutes
+after its jobs last changed. Cap one continuous build at thirty minutes
+on mains power or five minutes on battery or an unknown supply. Completion
+and unwatch release it sooner. ADR-262's one-minute grace still applies.
+
+### Consequences
+
+A token without Actions access can miss an advisory pass. An unread test
+merge prevents a confident check result. A laptop may run longer on battery
+during CI. No client protocol changes are required. Older queue rows lack
+watch identity and retain their previous delivery behaviour.
+
+## ADR-313: A scheduled prompt and its receipt reach disk together
+
+A task's clock cannot tell whether a message arrived. SQLite records a launch
+on the task before dispatch and changes it in the same transaction that accepts
+the thread, message or queue entry. Each clock launch names the task, revision,
+schedule, zone and UTC slot. Each manual request or webhook has its own id.
+A task keeps its last started thread even after the last hundred runs are skips.
+
+| Step | Durable state | After a crash |
+| --- | --- | --- |
+| Waiting for a place | Original task and due time | The clock still owes that slot. No manual request has been accepted yet. |
+| Admitted | Launch id and intent, including the webhook prompt when applicable, and any Once reservation in one transaction | Give back a matching unaccepted clock slot and derive the same key again. Resume a current manual request or webhook with its saved key. |
+| Edited, paused or deleted before acceptance | The edit cancels the outstanding admission or deletion removes it | The old append cannot claim the launch. Only the current task can run. |
+| Prompt append in progress | Until commit, only admission survives | SQLite rolls back the whole append and recovery follows admission. |
+| Prompt accepted, including while queued | The append, thread, turn, optional queue id, first binding and successor clock slot commit together | An older daemon sees the new due time. Finish history from the receipt. The normal thread delivery rules govern the message, including uncertain delivery. |
+| Recording history | The receipt stays until history, previous thread, compatible binding and next clock commit together | Retry only bookkeeping. Preserve newer settings. Compute the next time after at least the original slot, even if the clock went back. |
+| Finished | The receipt is retired in that transaction | The next clock slot or another explicit request can run. |
+
+Unreadable receipts and missing thread records hold dispatch. An older spent
+marker with no launch record stays spent. The guarantee ends at acceptance by
+rein. A provider can lose the connection after taking a message. If an older
+daemon already recorded a later start, its history takes precedence over an
+unfinished receipt. A skip or a failure never binds a thread to a task.
+
+A recovered queue row owns its prompt. Continue cannot also replay its
+pending transcript item. Every continuation takes its permission ceiling
+and grant from the matching turn, falling back to Approval required for a
+legacy turn without a matching record.
+
+An interrupted question uses the same principle. The interruption names the
+original journaled question while withdrawing the old request. Only the main
+agent's own question qualifies. With `hello.restart_questions`, an app sends
+`answer_interrupted_question` with the thread, turn and approval ids and an
+ordered list of pairs of picked keys and typed text. An empty list dismisses.
+The ordinary message append consumes the mark under the thread lock. Racing
+answers cannot both succeed. The app waits for the question card before
+offering Continue. A Codex steer, including one held during a capacity
+retry, waits for the matching user item to confirm delivery.
+
+For `hello.schedule_revision`, send the exact `updated_at` the editor merged
+against in `update_schedule.expected_updated_at`. For
+`hello.project_override_fields`, send the changed keys in
+`set_project_config_overrides.fields` and the previous values in
+`expected_overrides`. A selected key omitted from `overrides` inherits again.
+The daemon compares only the selected values under the write lock. Older apps
+can omit these fields and older daemons still receive a complete merged edit.
+
+## ADR-314: Search hits identify their source and pickers can answer during a scan
+
+**Status:** accepted. Extends ADR-110, ADR-209, ADR-256 and ADR-301.
+
+### Context
+
+Two replies can contain the same words. A quote alone cannot identify which one the person chose.
+A fresh path index can take a whole walk, a comparison can list thousands of branches and one
+linked folder can lead to a drive that is offline. Moving work off the command loop leaves the
+person waiting for the last operation.
+
+### Decision
+
+The daemon advertises `search_details` in hello. Each capability below is optional. Older apps
+still receive complete file and branch answers within the existing result limits.
+
+- A message hit includes the turn and item when known. Find should load earlier pages until it
+  reaches that item in that turn of that thread, select the occurrence in the quote and abandon
+  the jump on an edit to the query, a rewind or a change of thread. Use text alone on older hosts.
+- With `progressive` set, a file query waits up to 75 ms for the shared walk. While `scanning`
+  is true, show the previous list's matches or a prefix of the first walk. Repeat the latest
+  visible query with backoff even if the text stays the same. Only `truncated` describes a cap.
+  A path offered during a refresh may have disappeared. Opening it always checks access and
+  resolves it again. Keep three lists. An early copy holds at most 16,384 paths and 2 MiB.
+- The comparison picker can ask on opening for a `query` and `limit`. The daemon filters before
+  paging, up to 200 names, and returns the current and default branches separately. At most
+  three sorted snapshots are reused for 30 seconds, each built from up to 100,000 refs and 8 MiB
+  of names. A `next_cursor` belongs to one snapshot and filter. On conflict, start at page one.
+- A cached directory has both a canonical path and an open file identity. The daemon checks both
+  after waiting. Clients must discard answers for a previous connection, computer, workspace,
+  query or page. Without the hello flag, omit the new request fields.
+- Folder browsing gives links and Git badges separate budgets. The worker holds its permit until
+  the operating system returns, even if a deadline passes or a client disconnects. Callers can
+  retry. An offline drive can still occupy a worker. It cannot create an unlimited backlog.
+
+### Consequences
+
+A slow link or badge can be absent until the folder is opened again. The picker must pass the
+original path through on selection, drop, Enter and blur. An empty input still opens home.
+The daemon refuses a selected or canonical folder ending in whitespace while clients trim
+workspace keys. That keeps two differently named folders from sharing a project or draft.
+
+### Requests and replies for the app
+
+These examples show request and response bodies in order. Read the hello again on each
+connection. With `{"type":"hello","thread_search":true,"search_details":true}` (other
+fields omitted), use the following exchanges. If `search_details` is false or absent, use
+the original requests, complete lists and text-based Find. Never send `search_threads`
+without `thread_search`. Associate each response id with its connection, host, workspace,
+query and picker opening. Ignore a late reply after any of those change, including a return
+to the same text after editing it. Abort pending navigation when its thread changes.
+
+**A quoted reply.** Search for `deploy`, then continue from the cursor only when more
+results are requested. Both messages might contain that word.
+
+```jsonl
+{"type":"search_threads","query":"deploy","limit":1}
+{"type":"thread_search","hits":[{"thread_id":"t1","kind":"message","role":"assistant","snippet":"deploy now","seq":44,"turn_id":"u4","item_id":"m6"}],"next_before_seq":44}
+{"type":"search_threads","query":"deploy","limit":1,"before_seq":44}
+{"type":"thread_search","hits":[{"thread_id":"t2","kind":"message","role":"user","snippet":"deploy later","seq":12,"turn_id":"u1","item_id":"m2"}]}
+```
+
+For the first result, page back in `t1` until `u4/m6` is loaded. Skip earlier occurrences in
+tools and other replies. A rewind or missing item ends the jump. Do not substitute a
+different matching message. PR hits have no message identity.
+
+**Files.** A previous snapshot can include a file deleted in the meantime. Replace the
+visible results on each accepted reply. The second example response is final even though
+the result limit was reached.
+
+```jsonl
+{"type":"fs_find_files","host":"h","workspace":"/code","query":"main","limit":1,"progressive":true}
+{"type":"fs_files","paths":["old/main.rs"],"truncated":false,"scanning":true}
+{"type":"fs_find_files","host":"h","workspace":"/code","query":"main","limit":1,"progressive":true}
+{"type":"fs_files","paths":["src/main.rs"],"truncated":true,"scanning":false}
+```
+
+Stop polling on dismissal, an error or a final answer. A conflict on opening a path means
+the file or workspace changed. Refresh the active query and let the person choose again.
+
+**Comparison branches.** Start with an empty query on opening. Typing a filter starts
+another first page. Append a page only for the exact cursor requested. The cursor examples
+stand for opaque daemon values.
+
+```jsonl
+{"type":"fs_branches","host":"h","workspace":"/code","query":"","limit":1}
+{"type":"fs_branches","branches":{"branches":["main"],"default_base":"main","current":"work","next_cursor":"c1"}}
+{"type":"fs_branches","host":"h","workspace":"/code","query":"fix","limit":1}
+{"type":"fs_branches","branches":{"branches":["fix/a"],"default_base":"main","current":"work","next_cursor":"c2"}}
+{"type":"fs_branches","host":"h","workspace":"/code","query":"fix","limit":1,"cursor":"c2"}
+{"type":"fs_branches","branches":{"branches":["fix/b"],"default_base":"main","current":"work"}}
+```
+
+Keep `current` and `default_base` accessible without duplicating names. A missing cursor
+ends the list. On a cursor conflict discard the old pages and repeat the first request
+for the current filter without the cursor. Never append an old page to a new snapshot.
+
+### Folder safety and admission
+
+Compare the resolved parents of proposed and reserved folders even before the first chat
+exists. A background clone writes its id in temporary local Git configuration. Remove
+the marker on success and keep the entire checkout even if registration fails. A failed
+clone may remove its own marked Git metadata and an empty folder it created. Leave
+unmarked older partial clones and any folder with other entries for manual inspection.
+Recheck Files access after waits and before creating, initializing or registering a project.
+
+Simultaneous identical editor reads and directory listings share only the running operation.
+At most half of each pool can serve one path group. Determine that group without waiting on
+a filesystem call, using a Windows volume or share, or the first two Unix path components.
+Different aliases of one drive may fall in separate groups. Every caller still needs access
+when its own reply is sent.
+
 ## ADR-324: The daemon compares what the app saw
 
 **Status** Accepted. Extends ADR-062, ADR-094 and ADR-322.

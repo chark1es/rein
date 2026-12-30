@@ -416,6 +416,7 @@ struct WatchState {
     read_at: Instant,
     /// Checks were still running at the last read or poll.
     pending: bool,
+    pending_head: Option<(String, Instant)>,
     /// The PR was merged or closed when last read: its checks no longer
     /// change, so it is not polled. A later read that finds it open again
     /// (a reopened PR) clears it.
@@ -437,6 +438,7 @@ impl WatchState {
             signature: None,
             read_at: now,
             pending: false,
+            pending_head: None,
             ended: false,
             failures: 0,
             next_poll: now,
@@ -470,12 +472,28 @@ impl WatchState {
                 .is_none_or(|last| now.saturating_duration_since(last) >= LISTENED_POLL)
     }
 
+    fn observed(&mut self, checks: &ForgeChecks, now: Instant) {
+        self.pending = checks.pending > 0;
+        self.pending_head = (checks.state == rein_protocol::ForgeChecksState::Pending
+            && checks.failed == 0
+            && !checks.head_sha.is_empty()
+            && checks.checks.iter().any(|job| {
+                job.expected != Some(true)
+                    && matches!(
+                        job.status,
+                        rein_protocol::ForgeCheckStatus::Queued
+                            | rein_protocol::ForgeCheckStatus::InProgress
+                    )
+            }))
+        .then(|| (checks.head_sha.clone(), now));
+    }
+
     /// Records a successful poll; returns whether the checks changed.
     fn polled(&mut self, now: Instant, base: Duration, checks: &ForgeChecks) -> bool {
         let signature = checks_signature(checks);
         let changed = self.signature.as_deref() != Some(signature.as_str());
         self.signature = Some(signature);
-        self.pending = checks.pending > 0;
+        self.observed(checks, now);
         self.failures = 0;
         self.next_poll = now + base;
         self.last_poll = Some(now);
@@ -1194,14 +1212,20 @@ impl ForgeService {
         let generation = self.account_for(account_id, repo)?;
         let account = generation.account_id.clone();
         let client = self.client(&generation)?;
-        let result = call(client).await;
+        let result =
+            crate::server::checked_task(Some(self.open_permission(&generation)), call(client))
+                .await;
         drop(self.current_account(&generation)?);
         match result {
             Err(ForgeError::Unauthorized { forge, message }) => {
                 let message = match self.reimport_cli_token(&account).await {
                     CliRefresh::Replaced => {
                         let client = self.client(&generation)?;
-                        let value = call(client).await?;
+                        let value = crate::server::checked_task(
+                            Some(self.open_permission(&generation)),
+                            call(client),
+                        )
+                        .await?;
                         drop(self.current_account(&generation)?);
                         return Ok((account, value));
                     }
@@ -1617,6 +1641,19 @@ impl ForgeService {
             self.remember_checks(&account, repo, number, &checks);
         }
         Ok(checks)
+    }
+
+    pub(crate) async fn checked_commit_quiet(
+        &self,
+        account: &str,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<(ForgeChecks, String), ForgeServiceError> {
+        self.with_client(Some(account), repo, |client| async move {
+            client.checked_commit(repo, number).await
+        })
+        .await
+        .map(|(_, read)| read)
     }
 
     /// Reads what only a pull-request watch reports (held approvals, a branch
@@ -2405,7 +2442,7 @@ impl ForgeService {
     // An agent may have no connection, and older clients can ask Git
     // to choose the repo. Carry the resolved account through the blocking
     // push and the forge's own rate-limit waits in both cases.
-    fn open_permission(&self, account: &ForgeAccount) -> crate::server::Permission {
+    pub(crate) fn open_permission(&self, account: &ForgeAccount) -> crate::server::Permission {
         let caller = crate::server::current_permission();
         let generation = account.clone();
         let accounts = Arc::clone(&self.accounts);
@@ -2647,6 +2684,9 @@ impl ForgeService {
             .get_mut(&(account_id.to_owned(), repo.clone(), number))
         {
             watch.ended = ended;
+            if ended {
+                watch.pending_head = None;
+            }
         }
     }
 
@@ -2679,7 +2719,20 @@ impl ForgeService {
             .or_insert_with(|| WatchState::new(now));
         watch.read_at = now;
         watch.signature = Some(checks_signature(checks));
-        watch.pending = checks.pending > 0;
+        watch.observed(checks, now);
+    }
+
+    /// Only a checks read can renew this evidence, never opening a comments page.
+    pub(crate) fn recent_pending(
+        &self,
+        account: &str,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Option<String> {
+        let watches = self.watches.read().unwrap_or_else(|e| e.into_inner());
+        let watch = watches.get(&(account.to_owned(), repo.clone(), number))?;
+        let (head, at) = watch.pending_head.as_ref()?;
+        (!watch.ended && at.elapsed() < Duration::from_secs(120)).then(|| head.clone())
     }
 
     fn start_poller(self: &Arc<Self>) {
@@ -3508,9 +3561,15 @@ pub(crate) mod tests {
                 expected: Some(true),
             }],
         );
+        let now = Instant::now();
+        let mut watch = WatchState::new(now);
+        watch.observed(&checks, now);
+        assert!(watch.pending_head.is_none());
         let expected = checks_signature(&checks);
         checks.checks[0].expected = None;
         assert_ne!(expected, checks_signature(&checks));
+        watch.observed(&checks, now);
+        assert_eq!(watch.pending_head, Some(("sha".into(), now)));
     }
 
     #[test]

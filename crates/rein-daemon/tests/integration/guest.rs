@@ -3578,8 +3578,9 @@ impl rein_daemon::journal::Journal for PoolLessJournal {
         run: &mut rein_protocol::ScheduleRun,
         task: &rein_protocol::ScheduleTask,
         keep: usize,
+        launch: Option<&str>,
     ) -> Result<(), rein_daemon::journal::JournalError> {
-        self.0.commit_schedule_run(run, task, keep).await
+        self.0.commit_schedule_run(run, task, keep, launch).await
     }
 
     async fn schedule_runs(

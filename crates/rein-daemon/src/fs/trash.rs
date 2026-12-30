@@ -83,7 +83,7 @@ impl TrashStore {
             }
         }
 
-        super::check_write()?;
+        super::check_permission()?;
         let id = Uuid::now_v7().to_string();
         let folder = self.root.join(&id);
         fs::create_dir_all(&folder).map_err(|error| FsError::Io(error.to_string()))?;
@@ -111,7 +111,7 @@ impl TrashStore {
             return Err(FsError::Io(error.to_string()));
         }
 
-        if let Err(error) = super::check_write() {
+        if let Err(error) = super::check_permission() {
             discard();
             return Err(error);
         }
@@ -176,7 +176,7 @@ impl TrashStore {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
         }
-        super::check_write()?;
+        super::check_permission()?;
         fs::rename(folder.join("payload"), &target)
             .map_err(|error| FsError::Io(error.to_string()))?;
         let _ = fs::remove_file(folder.join("meta.json"));

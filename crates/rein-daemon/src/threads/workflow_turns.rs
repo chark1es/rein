@@ -67,11 +67,26 @@ impl ThreadManager {
         ceiling: Option<RuntimeMode>,
         grant: Option<WorkGrant>,
     ) -> Result<AcceptedMessage, ManagerError> {
+        self.send_guarded_wake(thread_id, kind, text, ceiling, grant, Vec::new())
+            .await
+    }
+
+    pub(crate) async fn send_guarded_wake(
+        &self,
+        thread_id: &ThreadId,
+        kind: WakeKind,
+        text: String,
+        ceiling: Option<RuntimeMode>,
+        grant: Option<WorkGrant>,
+        pr_news: Vec<crate::pr_links::PrNews>,
+    ) -> Result<AcceptedMessage, ManagerError> {
         self.send_message_with_work(
             thread_id,
             text,
             Vec::new(),
             SendWork {
+                client_message_id: pr_news.first().and_then(|part| part.ticket.clone()),
+                pr_news,
                 ceiling,
                 grant,
                 item_id: Some(kind.new_item_id()),

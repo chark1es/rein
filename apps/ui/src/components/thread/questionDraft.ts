@@ -183,16 +183,21 @@ export function useTypedAnswersBack(
   onWords: (words: string) => void,
 ): void {
   const approvals = useApp((state) => state.logs[threadId]?.approvals);
+  const recovering = useApp((state) => state.threads[threadId]?.restart_interrupted?.question_id);
+  const sending = useApp((state) => state.pendingActions?.[threadId] === "continue");
   const latest = useLatest(onWords);
   useEffect(() => {
-    if (!approvals) return;
+    if (!approvals || sending) return;
     for (const { rest, value } of approvalDrafts.list([host, threadId])) {
       const approvalId = rest[0] ?? "";
+      // The dead request was withdrawn, but its replacement still uses
+      // the same draft, including every selected option.
+      if (approvalId === recovering) continue;
       const state = approvals[approvalId];
       if (state?.status !== "resolved") continue;
       approvalDrafts.write([host, threadId, approvalId], null);
       const words = wordsLeftOut(value, state.withdrawn === true);
       if (words) latest.current(words);
     }
-  }, [approvals, host, threadId]);
+  }, [approvals, host, threadId, recovering, sending]);
 }

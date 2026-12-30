@@ -74,7 +74,7 @@ pub(super) enum Raised {
     /// read as if Codex had sent it.
     Frame(Value),
     /// Codex answered a held steer's `turn/steer`.
-    SteerAnswered { tag: String, accepted: bool },
+    SteerAnswered { tag: String, refused: bool },
 }
 
 /// What the retry and steer tasks share with the session's reader.
@@ -138,38 +138,33 @@ impl HeldSteers {
             .collect()
     }
 
-    /// The reader stops: every held steer is declined, the one being
-    /// written too, since its answer can no longer be read.
+    /// Closing before the reply leaves the steer being written uncertain.
+    /// Only the untouched tail is safe to send again.
     pub fn close(&mut self) -> Vec<HarnessEvent> {
         self.closed = true;
+        let events = self.decline_unsent();
+        self.queue.clear();
         self.sending = false;
-        self.queue
-            .drain(..)
-            .map(|steer| declined(steer.tag))
-            .collect()
+        events
     }
 
-    /// Codex answered the steer being written. `Some` is its receipt; `None`
-    /// keeps it first, for the next replacement, when Codex declined it
-    /// because the turn failed at capacity again and another retry waits.
+    /// Advance on either an RPC answer or timeout. Only a refusal is a
+    /// negative receipt. The matching userMessage echo is the positive one.
     pub fn answered(
         &mut self,
         tag: &str,
-        accepted: bool,
+        refused: bool,
         retry_waits: bool,
     ) -> Option<HarnessEvent> {
         if !self.sending || self.queue.front().is_none_or(|steer| steer.tag != tag) {
             return None;
         }
         self.sending = false;
-        if !accepted && retry_waits {
+        if refused && retry_waits {
             return None;
         }
         let steer = self.queue.pop_front()?;
-        Some(HarnessEvent::SteerReceipt {
-            steer_id: steer.tag,
-            accepted,
-        })
+        refused.then(|| declined(steer.tag))
     }
 }
 
@@ -184,7 +179,7 @@ fn declined(tag: String) -> HarnessEvent {
 /// is one and nothing else is being written. Its answer comes back through
 /// the reader as [`Raised::SteerAnswered`], which writes the next.
 pub(super) fn deliver_next(links: &Links) {
-    let (tag, input, thread, turn) = {
+    let (tag, input, thread, turn, echoed) = {
         let mut state = lock(&links.shared);
         // A Stop is ending the replacement: what is held is declined at its end.
         if state.held_steers.sending
@@ -202,16 +197,18 @@ pub(super) fn deliver_next(links: &Links) {
         };
         let held = (front.tag.clone(), front.input.clone());
         state.held_steers.sending = true;
-        (held.0, held.1, thread, turn)
+        let echoed = Arc::new(AtomicBool::new(false));
+        state
+            .steer_echoes
+            .insert(held.0.clone(), (turn.clone(), echoed.clone()));
+        (held.0, held.1, thread, turn, echoed)
     };
     let links = links.clone();
     tokio::spawn(async move {
-        let (method, params) = steer_request(&thread, &turn, &input.text, &input.attachments);
-        // A steer that cannot be shown to have been read is declined, so the
-        // daemon puts it back at the queue front.
-        let accepted = match request(&links, method, params, STEER_TIMEOUT, false).await {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
+        let (method, mut params) = steer_request(&thread, &turn, &input.text, &input.attachments);
+        params["clientUserMessageId"] = Value::String(tag.clone());
+        let refused = match request(&links, method, params, STEER_TIMEOUT, false).await {
+            Ok(_) => false,
             Err(code) => {
                 tracing::debug!(
                     target: "rein_harness::codex",
@@ -219,12 +216,13 @@ pub(super) fn deliver_next(links: &Links) {
                     code = ?code,
                     "Codex declined a steer held for a capacity retry"
                 );
-                false
+                lock(&links.shared).steer_echoes.remove(&tag);
+                !echoed.load(Ordering::Acquire)
             }
         };
         let _ = links
             .raised
-            .send(Raised::SteerAnswered { tag, accepted })
+            .send(Raised::SteerAnswered { tag, refused })
             .await;
     });
 }
@@ -502,10 +500,7 @@ mod tests {
             vec![receipt("qm_2", false), receipt("qm_3", false)]
         );
         assert!(steers.sending());
-        assert_eq!(
-            steers.answered("qm_1", true, false),
-            Some(receipt("qm_1", true))
-        );
+        assert_eq!(steers.answered("qm_1", false, false), None);
         assert!(steers.is_empty());
         assert!(!steers.sending());
     }
@@ -517,21 +512,21 @@ mod tests {
         let mut steers = HeldSteers::default();
         steers.push(held("qm_1"));
         steers.sending = true;
-        assert_eq!(steers.answered("qm_1", false, true), None);
+        assert_eq!(steers.answered("qm_1", true, true), None);
         assert!(!steers.sending());
         assert!(!steers.is_empty());
         steers.sending = true;
         assert_eq!(
-            steers.answered("qm_1", false, false),
+            steers.answered("qm_1", true, false),
             Some(receipt("qm_1", false))
         );
         assert!(steers.is_empty());
     }
 
     /// An answer for a steer that is not the one being written changes
-    /// nothing; closing declines every held steer.
+    /// nothing. Closing declines only unsent steers.
     #[test]
-    fn closing_declines_every_held_steer() {
+    fn closing_declines_only_the_unsent_steers() {
         let mut steers = HeldSteers::default();
         steers.push(held("qm_1"));
         steers.push(held("qm_2"));
@@ -541,10 +536,7 @@ mod tests {
             "not being written"
         );
         steers.sending = true;
-        assert_eq!(
-            steers.close(),
-            vec![receipt("qm_1", false), receipt("qm_2", false)]
-        );
+        assert_eq!(steers.close(), vec![receipt("qm_2", false)]);
         assert!(steers.is_closed());
         assert!(!steers.sending());
     }

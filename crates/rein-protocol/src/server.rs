@@ -777,6 +777,18 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         schedule_filters: bool,
+        /// Schedule edits can require the last observed updated_at.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        schedule_revision: bool,
+        /// A question interrupted by a restart can be answered by message.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        restart_questions: bool,
+        /// Project override writes can name and compare individual fields.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        project_override_fields: bool,
         /// The daemon answers [`crate::ClientRequest::Ping`] ahead of
         /// running requests (ADR-204). An older daemon omits it, and a
         /// client keeps probing with `list_hosts`.
@@ -816,6 +828,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         workspace_updates: bool,
+        /// Message identities, progressive file lists and branch pages (ADR-314).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        search_details: bool,
         /// Push and PR requests can opt into long pre-push hooks.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
@@ -1184,6 +1200,10 @@ pub enum ResponseBody {
         /// More files match than `paths` holds, or the workspace has more
         /// files than the daemon looks at.
         truncated: bool,
+        /// A scan is in progress. Repeat the current query until this clears.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        scanning: Option<bool>,
     },
     /// A file's bytes follow as binary `blob_chunk` frames (ADR-256).
     ///
@@ -3241,6 +3261,8 @@ mod tests {
                 fs_download,
                 journal_space,
                 schedule_filters,
+                schedule_revision,
+                project_override_fields,
                 daemon_now,
                 mcp_edits,
                 idempotent_actions,
@@ -3268,6 +3290,8 @@ mod tests {
                 assert!(!journal_space);
                 // ... and drops a webhook task's filters (ADR-268).
                 assert!(!schedule_filters);
+                assert!(!schedule_revision);
+                assert!(!project_override_fields);
                 // ... and ignores a delete's `base_etag` (ADR-222).
                 assert!(!guarded_delete);
                 assert!(!guarded_revert);

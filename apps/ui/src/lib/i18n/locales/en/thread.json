@@ -516,6 +516,9 @@
     "send": "Send"
   },
   "restart": {
+    "question": "rein restarted. Your answer will be sent as a new message.",
+    "sendAnswer": "Send answer",
+    "dismiss": "Dismiss",
     "cutShort": "rein restarted while this turn was running.",
     "noResume": "This agent can’t resume its conversation, so Continue sends it the thread so far.",
     "continue": "Continue",

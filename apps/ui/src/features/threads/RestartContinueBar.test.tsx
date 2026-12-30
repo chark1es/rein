@@ -19,8 +19,9 @@ vi.mock("@/lib/store/appStore", () => ({
     return true;
   },
   restartContinueSupported: () => mock.supported,
+  threadTarget: () => ({ client: { restartQuestions: true } }),
   useApp: (selector: (state: unknown) => unknown) =>
-    selector({ pendingActions: { th_cut: mock.pending } }),
+    selector({ logs: {}, pendingActions: { th_cut: mock.pending } }),
 }));
 
 import { RestartContinueBar } from "./RestartContinueBar";
@@ -88,6 +89,22 @@ describe("RestartContinueBar", () => {
     mock.supported = false;
     rerender(<RestartContinueBar summary={thread()} />);
     expect(container.textContent).toBe("");
+  });
+
+  it("waits for the question card before offering Continue", () => {
+    render(
+      <RestartContinueBar
+        summary={thread({
+          restart_interrupted: {
+            turn_id: "turn_cut",
+            at: "2026-12-08T10:00:00Z",
+            native_resume: true,
+            question_id: "q1",
+          },
+        })}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
   });
 
   it("disables Continue while it is being sent", () => {

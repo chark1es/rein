@@ -11,6 +11,7 @@
 //! timeout. Repositories go into one rein-managed folder, `~/rein` unless the
 //! person picks another ([`ProjectService::managed_root`]).
 
+mod browse;
 mod clone;
 pub mod repo;
 
@@ -19,10 +20,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::server::check_effect;
 use chrono::Utc;
 use rein_protocol::{
-    CloneStage, CloneState, DirectoryEntry, DirectoryListing, HostId, ProjectClone,
-    ProjectCloneEvent, ProjectSettings, ProjectSource, ProtoError, ProtoErrorCode,
+    CloneStage, CloneState, DirectoryListing, HostId, ProjectClone, ProjectCloneEvent,
+    ProjectSettings, ProjectSource, ProtoError, ProtoErrorCode,
 };
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -65,6 +67,9 @@ struct ProjectsFile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Unfinished {
     path: PathBuf,
+    /// Older records have no proof in the matching Git config. Leave them alone.
+    #[serde(default)]
+    owner: String,
     /// The clone made the folder (it was not there, empty, before).
     fresh: bool,
 }
@@ -221,10 +226,11 @@ impl ProjectService {
                 let folder = segment(&folder)?;
                 let path = parent.join(folder);
                 self.refuse_chats_root(&path)?;
+                check_effect()?;
                 match std::fs::create_dir(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if !is_empty_dir(&path) {
+                        if path.is_symlink() || !is_empty_dir(&path) {
                             return Err(invalid(
                                 format!("{} already exists and is not empty", path.display()),
                                 "Choose another name, or use Open folder for an existing project.",
@@ -237,6 +243,11 @@ impl ProjectService {
                             path.display()
                         )));
                     }
+                }
+                if canonical(&path).ok().as_ref() != Some(&path) {
+                    return Err(internal(
+                        "The project folder changed before it could be opened.",
+                    ));
                 }
                 if git_init {
                     git(&path, &["init", "--quiet"], Duration::from_secs(30)).await?;
@@ -264,7 +275,7 @@ impl ProjectService {
                 };
                 let path = parent.join(&folder);
                 self.refuse_chats_root(&path)?;
-                if path.exists() && !is_empty_dir(&path) {
+                if path.is_symlink() || path.exists() && !is_empty_dir(&path) {
                     return Err(invalid(
                         format!("{} already exists", path.display()),
                         "Choose another folder name, or open the existing folder instead.",
@@ -273,9 +284,17 @@ impl ProjectService {
                 // No total deadline: only a clone that stops making progress
                 // is stopped. Background clones report the same progress.
                 let (_cancel, never) = watch::channel(false);
-                clone::run(&parent, &url, &path, self.stall_timeout, never, |_| {})
-                    .await
-                    .map_err(clone::CloneFailure::into_error)?;
+                clone::run(
+                    &parent,
+                    &url,
+                    &path,
+                    None,
+                    self.stall_timeout,
+                    never,
+                    |_| {},
+                )
+                .await
+                .map_err(clone::CloneFailure::into_error)?;
                 path
             }
         };
@@ -285,9 +304,28 @@ impl ProjectService {
     }
 
     async fn register(&self, path: PathBuf, name: Option<String>) -> Result<Project, ProtoError> {
+        picker_path(&path)?;
         self.refuse_chats_root(&path)?;
         let path_text = path.display().to_string();
-        let mut projects = self.projects.lock().await;
+        let git = path.join(".git").exists();
+        let opened = same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?;
+        // Do the common case's lookups before taking the registry lock.
+        // A wait for a competing edit can outlive the selected folder.
+        let mut projects = match self.projects.try_lock() {
+            Ok(projects) => projects,
+            Err(_) => {
+                let projects = self.projects.lock().await;
+                check_effect()?;
+                if canonical(&path).ok().as_ref() != Some(&path)
+                    || same_file::Handle::from_path(&path).ok().as_ref() != Some(&opened)
+                {
+                    return Err(internal("The project folder changed before registration."));
+                }
+                self.refuse_chats_root(&path)?;
+                projects
+            }
+        };
+        check_effect()?;
         // A project added before paths were simplified on Windows is stored as
         // `\\?\C:\...`; re-adding the same folder must still find it.
         if let Some(existing) = projects.iter().find(|project| {
@@ -307,14 +345,16 @@ impl ProjectService {
                 .unwrap_or_else(|| folder_name(&path)),
             path: path_text,
             created_at: Utc::now(),
-            git: path.join(".git").exists(),
+            git,
             repo: None,
         };
-        projects.push(project.clone());
-        self.save(&projects)?;
+        let mut next = projects.clone();
+        next.push(project.clone());
+        self.save(&next)?;
+        *projects = next;
         drop(projects);
         if let Some(fs) = &self.fs
-            && let Err(error) = fs.allow_root(&project.path)
+            && let Err(error) = fs.allow_project(&path)
         {
             tracing::warn!(path = %project.path, %error, "the IDE cannot browse the new project");
         }
@@ -379,7 +419,7 @@ impl ProjectService {
         &self,
         root: Option<&str>,
     ) -> Result<ProjectSettings, ProtoError> {
-        let root = match root.map(str::trim).filter(|root| !root.is_empty()) {
+        let root = match root.filter(|root| !root.trim().is_empty()) {
             Some(root) => Some(self.expand(root)?),
             None => None,
         };
@@ -394,6 +434,7 @@ impl ProjectService {
         }
         let root = root.filter(|root| *root != self.default_managed_root());
         let projects = self.projects.lock().await;
+        check_effect()?;
         let previous = std::mem::replace(&mut *lock(&self.managed_root), root);
         if let Err(error) = self.save(&projects) {
             *lock(&self.managed_root) = previous;
@@ -435,10 +476,12 @@ impl ProjectService {
         submission_id: Option<String>,
     ) -> Result<ProjectClone, ProtoError> {
         let url = clone_url(url)?;
-        let parent = match parent.map(str::trim).filter(|parent| !parent.is_empty()) {
+        let parent = match parent.filter(|parent| !parent.trim().is_empty()) {
             Some(parent) => self.existing_parent(parent)?,
             None => {
                 let root = self.managed_root();
+                picker_path(&root)?;
+                check_effect()?;
                 std::fs::create_dir_all(&root).map_err(|error| {
                     ProtoError::new(
                         ProtoErrorCode::Internal,
@@ -446,11 +489,12 @@ impl ProjectService {
                         "Choose another folder for cloned repositories in Settings.",
                     )
                 })?;
+                let root = canonical(&root).map_err(|error| internal(error.to_string()))?;
+                picker_path(&root)?;
                 root
             }
         };
         let folder = folder
-            .map(str::trim)
             .filter(|folder| !folder.is_empty())
             .map(|folder| segment(folder).map(str::to_owned))
             .transpose()?;
@@ -537,6 +581,15 @@ impl ProjectService {
             finished_at: None,
             submission_id,
         };
+        // A hung mount must not keep runtime shutdown waiting for a
+        // blocking task. Bound detached clone workers across connections.
+        static CLONES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+        let slot = CLONES.try_acquire().map_err(|_| {
+            ProtoError::plain(
+                ProtoErrorCode::RateLimited,
+                "Too many clones in progress. Try again.",
+            )
+        })?;
         let (cancel, cancel_rx) = watch::channel(false);
         let (ended_tx, ended) = watch::channel(false);
         {
@@ -549,6 +602,7 @@ impl ProjectService {
             {
                 return Err(already_cloning(&path));
             }
+            check_effect()?;
             jobs.insert(
                 clone_id.clone(),
                 CloneJob {
@@ -559,22 +613,33 @@ impl ProjectService {
                     ended_at: None,
                 },
             );
-            self.note_unfinished(Unfinished {
-                path: path.clone(),
-                fresh,
-            });
         }
+        let service = Arc::clone(self);
+        let permission = crate::server::current_permission();
+        let runtime = tokio::runtime::Handle::current();
+        let (begin, ready) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("rein-clone".into())
+            .spawn(move || {
+                let _slot = slot;
+                if ready.recv().is_err() {
+                    return;
+                }
+                runtime.block_on(crate::server::checked_task(permission, async move {
+                    service
+                        .run_clone(clone_id, parent, url, path, fresh, name, cancel_rx)
+                        .await;
+                    let _ = ended_tx.send(true);
+                }))
+            })
+            .map_err(|e| {
+                lock(&self.clones).remove(&clone.clone_id);
+                internal(e.to_string())
+            })?;
         let _ = self.clone_events.send(ProjectCloneEvent {
             clone: clone.clone(),
         });
-
-        let service = Arc::clone(self);
-        tokio::spawn(async move {
-            service
-                .run_clone(clone_id, parent, url, path, fresh, name, cancel_rx)
-                .await;
-            let _ = ended_tx.send(true);
-        });
+        let _ = begin.send(());
         Ok(clone)
     }
 
@@ -594,6 +659,7 @@ impl ProjectService {
             if job.clone.state != CloneState::Running {
                 return Ok(job.clone.clone());
             }
+            check_effect()?;
             let _ = job.cancel.send(true);
             job.ended.clone()
         };
@@ -647,7 +713,10 @@ impl ProjectService {
         }) {
             return false;
         }
-        discard_partial(&leftover.path, leftover.fresh)
+        if self.refuse_chats_root(&leftover.path).is_err() {
+            return false;
+        }
+        discard_partial(leftover)
     }
 
     /// Records a clone as started; it stays recorded until its folder is a
@@ -692,63 +761,117 @@ impl ProjectService {
         name: Option<String>,
         cancel: watch::Receiver<bool>,
     ) {
+        let record = Unfinished {
+            path: path.clone(),
+            fresh,
+            owner: clone_id.clone(),
+        };
         let mut last_frame: Option<Instant> = None;
-        let result = clone::run(&parent, &url, &path, self.stall_timeout, cancel, |tick| {
-            let mut jobs = lock(&self.clones);
-            let Some(job) = jobs.get_mut(&clone_id) else {
-                return;
-            };
-            let clone = &mut job.clone;
-            let urgent = match tick {
-                clone::Tick::Progress(line) => {
-                    let changed = clone.stage != line.stage;
-                    clone.stage = line.stage;
-                    clone.stage_percent = line.percent;
-                    if let Some(overall) = clone::overall_percent(line.stage, line.percent) {
-                        clone.percent = Some(clone.percent.map_or(overall, |old| old.max(overall)));
+        let outcome = async {
+            if *cancel.borrow() {
+                return Err(None);
+            }
+            self.refuse_chats_root(&path).map_err(Some)?;
+            check_effect().map_err(Some)?;
+            if fresh {
+                std::fs::create_dir(&path).map_err(|e| {
+                    Some(internal(format!(
+                        "could not reserve {}: {e}",
+                        path.display()
+                    )))
+                })?;
+            }
+            if canonical(&path).ok().as_ref() != Some(&path) || !is_empty_dir(&path) {
+                return Err(Some(internal("The clone destination changed.")));
+            }
+            let opened =
+                same_file::Handle::from_path(&path).map_err(|e| Some(internal(e.to_string())))?;
+            check_effect().map_err(Some)?;
+            self.note_unfinished(record.clone());
+            let result = clone::run(
+                &parent,
+                &url,
+                &path,
+                Some(&clone_id),
+                self.stall_timeout,
+                cancel,
+                |tick| {
+                    let mut jobs = lock(&self.clones);
+                    let Some(job) = jobs.get_mut(&clone_id) else {
+                        return;
+                    };
+                    let clone = &mut job.clone;
+                    let urgent = match tick {
+                        clone::Tick::Progress(line) => {
+                            let changed = clone.stage != line.stage;
+                            clone.stage = line.stage;
+                            clone.stage_percent = line.percent;
+                            if let Some(overall) = clone::overall_percent(line.stage, line.percent)
+                            {
+                                clone.percent =
+                                    Some(clone.percent.map_or(overall, |old| old.max(overall)));
+                            }
+                            if line.bytes.is_some() {
+                                clone.received_bytes = line.bytes;
+                            }
+                            if line.stage == CloneStage::Receiving {
+                                clone.bytes_per_second = line.speed.or(clone.bytes_per_second);
+                            } else {
+                                clone.bytes_per_second = None;
+                            }
+                            clone.stalled = false;
+                            changed
+                        }
+                        clone::Tick::Stalled(stalled) => {
+                            clone.stalled = stalled;
+                            true
+                        }
+                    };
+                    let due = last_frame.is_none_or(|at| at.elapsed() >= FRAME_INTERVAL);
+                    if urgent || due {
+                        last_frame = Some(Instant::now());
+                        let _ = self.clone_events.send(ProjectCloneEvent {
+                            clone: clone.clone(),
+                        });
                     }
-                    if line.bytes.is_some() {
-                        clone.received_bytes = line.bytes;
+                },
+            )
+            .await;
+
+            let unchanged = canonical(&path).ok().as_ref() == Some(&path)
+                && same_file::Handle::from_path(&path).ok().as_ref() == Some(&opened);
+            if !unchanged || self.refuse_chats_root(&path).is_err() {
+                self.forget_unfinished(&path);
+                return Err(Some(internal("The clone destination changed.")));
+            }
+            check_effect().map_err(Some)?;
+            if let Err(failure) = result {
+                if is_empty_dir(&path) {
+                    if fresh {
+                        let _ = std::fs::remove_dir(&path);
                     }
-                    if line.stage == CloneStage::Receiving {
-                        clone.bytes_per_second = line.speed.or(clone.bytes_per_second);
-                    } else {
-                        clone.bytes_per_second = None;
-                    }
-                    clone.stalled = false;
-                    changed
+                    self.forget_unfinished(&path);
+                } else if discard_partial(&record) {
+                    self.forget_unfinished(&path);
                 }
-                clone::Tick::Stalled(stalled) => {
-                    clone.stalled = stalled;
-                    true
-                }
-            };
-            let due = last_frame.is_none_or(|at| at.elapsed() >= FRAME_INTERVAL);
-            if urgent || due {
-                last_frame = Some(Instant::now());
-                let _ = self.clone_events.send(ProjectCloneEvent {
-                    clone: clone.clone(),
+                return Err(match failure {
+                    clone::CloneFailure::Cancelled => None,
+                    failure => Some(failure.into_error()),
                 });
             }
-        })
-        .await;
-
-        let outcome = match result {
-            Ok(()) => match canonical(&path) {
-                Ok(canonical) => self.register(canonical, name).await.map_err(Some),
-                Err(error) => Err(Some(internal(format!(
-                    "could not open {}: {error}",
-                    path.display()
-                )))),
-            },
-            Err(clone::CloneFailure::Cancelled) => Err(None),
-            Err(failure) => Err(Some(failure.into_error())),
-        };
-        // A folder that could not be removed stays recorded, so the next
-        // clone into it knows it is rein's own leftover.
-        if outcome.is_ok() || discard_partial(&path, fresh) {
+            // Git finished. Even if registration fails, this checkout may
+            // already contain the person's work and must never be removed.
             self.forget_unfinished(&path);
+            git(
+                &path,
+                &["config", "--local", "--unset", "rein.incomplete", &clone_id],
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(Some)?;
+            self.register_folder(&path, name).await.map_err(Some)
         }
+        .await;
         let mut jobs = lock(&self.clones);
         let Some(job) = jobs.get_mut(&clone_id) else {
             return;
@@ -794,13 +917,15 @@ impl ProjectService {
             return Err(invalid("a project needs a name", "Type a name."));
         }
         let mut projects = self.projects.lock().await;
-        let project = projects
+        let mut next = projects.clone();
+        let project = next
             .iter_mut()
             .find(|project| project.id == project_id)
             .ok_or_else(|| not_found(project_id))?;
         project.name = name.to_owned();
         let project = project.clone();
-        self.save(&projects)?;
+        self.save(&next)?;
+        *projects = next;
         drop(projects);
         Ok(repo::described(project))
     }
@@ -809,61 +934,63 @@ impl ProjectService {
     pub async fn remove(&self, project_id: &str) -> Result<(), ProtoError> {
         let mut projects = self.projects.lock().await;
         let before = projects.len();
-        projects.retain(|project| project.id != project_id);
-        if projects.len() == before {
+        let mut next = projects.clone();
+        next.retain(|project| project.id != project_id);
+        if next.len() == before {
             return Err(not_found(project_id));
         }
-        self.save(&projects)
+        self.save(&next)?;
+        *projects = next;
+        Ok(())
+    }
+
+    /// Lexical only. Use the same key before admitting a possibly blocking lookup.
+    pub(crate) fn browse_path(&self, path: Option<&str>) -> Result<PathBuf, ProtoError> {
+        match path.filter(|path| !path.trim().is_empty()) {
+            Some(path) => self.expand(path),
+            None => Ok(self.home.clone()),
+        }
     }
 
     /// Lists the folders inside one directory.
     pub fn browse(&self, path: Option<&str>) -> Result<DirectoryListing, ProtoError> {
-        let path = match path.map(str::trim).filter(|path| !path.is_empty()) {
-            Some(path) => self.expand(path)?,
-            None => self.home.clone(),
-        };
+        let path = self.browse_path(path)?;
         let path = canonical(&path).map_err(|error| {
             invalid(
                 format!("cannot open {}: {error}", path.display()),
                 "Check the path, or start from your home folder.",
             )
         })?;
+        picker_path(&path)?;
         if !path.is_dir() {
             return Err(invalid(
                 format!("{} is not a folder", path.display()),
                 "Pick a folder.",
             ));
         }
-        let mut entries = Vec::new();
+        let opened = same_file::Handle::from_path(&path).map_err(|error| {
+            invalid(
+                format!("cannot open {}: {error}", path.display()),
+                "Choose a readable folder.",
+            )
+        })?;
         let reader = std::fs::read_dir(&path).map_err(|error| {
             invalid(
                 format!("cannot read {}: {error}", path.display()),
                 "rein needs read access to this folder.",
             )
         })?;
-        for entry in reader.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            // Follow symlinks so a linked code folder still shows up.
-            let child = entry.path();
-            if !child.is_dir() {
-                continue;
-            }
-            entries.push(DirectoryEntry {
-                git: child.join(".git").exists(),
-                path: child.display().to_string(),
-                name,
-            });
+        let (entries, git) = browse::entries(&path, reader);
+        if canonical(&path).ok().as_ref() != Some(&path)
+            || same_file::Handle::from_path(&path).ok().as_ref() != Some(&opened)
+        {
+            return Err(invalid(
+                "This folder changed during browsing.",
+                "Open it again.",
+            ));
         }
-        entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
-        entries.truncate(MAX_ENTRIES);
         Ok(DirectoryListing {
-            git: path.join(".git").exists(),
+            git,
             parent: path.parent().map(|parent| parent.display().to_string()),
             home: self.home.display().to_string(),
             path: path.display().to_string(),
@@ -879,12 +1006,18 @@ impl ProjectService {
                 "Pick an existing folder to create the project in.",
             ));
         }
+        let parent = canonical(&parent).map_err(|error| {
+            invalid(
+                format!("cannot resolve {}: {error}", parent.display()),
+                "Pick an existing folder.",
+            )
+        })?;
+        picker_path(&parent)?;
         Ok(parent)
     }
 
     /// Expands `~` and requires an absolute result.
     fn expand(&self, path: &str) -> Result<PathBuf, ProtoError> {
-        let path = path.trim();
         let expanded = if path == "~" {
             self.home.clone()
         } else if let Some(rest) = path.strip_prefix("~/") {
@@ -901,6 +1034,7 @@ impl ProjectService {
                 "Start the path with / or ~.",
             ));
         }
+        picker_path(&expanded)?;
         Ok(expanded)
     }
 
@@ -913,9 +1047,37 @@ impl ProjectService {
             managed_root,
         })
         .map_err(|error| internal(format!("could not encode projects: {error}")))?;
+        check_effect()?;
         crate::atomic_file::write_atomic(&self.path, &body)
             .map_err(|error| internal(format!("could not save projects: {error}")))
     }
+}
+
+/// Older clients trim workspace keys. Refuse ambiguous roots before
+/// browsing or registering them, including aliases and trailing separators.
+fn picker_path(path: &Path) -> Result<(), ProtoError> {
+    let Some(raw) = path.to_str() else {
+        return Err(invalid(
+            "The folder name is not valid UTF-8.",
+            "Choose another folder.",
+        ));
+    };
+    let trimmed = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.trim_end() != name);
+    // Windows may normalize intermediate segments as well. A space inside
+    // a POSIX path does not change the key of a nested project.
+    let windows_alias = cfg!(windows) && path.components().any(|c| {
+        matches!(c,Component::Normal(name) if name.to_str().is_some_and(|name|name.ends_with([' ','.'])))
+    });
+    if raw.trim_start() != raw || trimmed || windows_alias {
+        return Err(invalid(
+            "This path contains a folder name that could open a different folder.",
+            "Choose a folder without trailing spaces or a Windows trailing dot.",
+        ));
+    }
+    Ok(())
 }
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -937,21 +1099,59 @@ fn already_cloning(path: &Path) -> ProtoError {
     )
 }
 
-/// Removes what a failed or cancelled clone left. A folder that existed
-/// (empty) before the clone is kept, empty.
-/// Removes a partial clone (restoring the empty folder that was there when
-/// `fresh` is false); false when the partial folder could not be removed.
-fn discard_partial(path: &Path, fresh: bool) -> bool {
-    if let Err(error) = std::fs::remove_dir_all(path)
-        && error.kind() != std::io::ErrorKind::NotFound
+/// Only remove Git metadata carrying this clone's marker, never the
+/// checkout recursively. A concurrent chat or a person's files survive.
+fn discard_partial(record: &Unfinished) -> bool {
+    let path = &record.path;
+    let git = path.join(".git");
+    if check_effect().is_err()
+        || record.owner.is_empty()
+        || canonical(path).ok().as_ref() != Some(path)
+        || !holds_only_git(path)
+        || git.is_symlink()
     {
-        tracing::warn!(path = %path.display(), %error, "could not remove a partial clone");
         return false;
     }
-    if !fresh && let Err(error) = std::fs::create_dir(path) {
-        tracing::warn!(path = %path.display(), %error, "could not restore an empty folder");
+    let Some(config) = crate::worktrees::git::read_bounded(&git.join("config")) else {
+        return false;
+    };
+    let expected = format!("incomplete = {}", record.owner);
+    if !config
+        .split(|b| *b == b'\n')
+        .any(|line| line.trim_ascii() == expected.as_bytes())
+    {
+        return false;
     }
-    true
+    // Move just this metadata aside. Never recurse over the destination.
+    // A late replacement must still have the same identity before removal.
+    let Ok(opened) = same_file::Handle::from_path(&git) else {
+        return false;
+    };
+    if check_effect().is_err() {
+        return false;
+    }
+    let Ok(temp) = tempfile::Builder::new()
+        .prefix(".rein-cleanup-")
+        .tempdir_in(path)
+    else {
+        return false;
+    };
+    let quarantine = temp.keep();
+    let moved = quarantine.join("partial");
+    if check_effect().is_err() || std::fs::rename(&git, &moved).is_err() {
+        let _ = std::fs::remove_dir(&quarantine);
+        return false;
+    }
+    if moved.is_symlink()
+        || same_file::Handle::from_path(&moved).ok().as_ref() != Some(&opened)
+        || crate::worktrees::git::read_bounded(&moved.join("config")).as_ref() != Some(&config)
+        || check_effect().is_err()
+        || std::fs::remove_dir_all(&moved).is_err()
+    {
+        return false;
+    }
+    let _ = std::fs::remove_dir(&quarantine);
+    !record.fresh || std::fs::remove_dir(path).is_ok()
 }
 
 /// Where a clone goes.
@@ -975,14 +1175,33 @@ enum Occupant {
     Other,
 }
 
-/// Whether two paths name one folder, resolving links where they exist (a
-/// folder that does not exist yet compares as written).
+/// Compare folders through links, including the parent of a missing child.
 fn same_folder(left: &Path, right: &Path) -> bool {
-    let resolve = |path: &Path| canonical(path).unwrap_or_else(|_| path.to_path_buf());
-    left == right || resolve(left) == resolve(right)
+    // A reserved child (especially chats) need not exist yet. Compare
+    // the actual parent even when one spelling passes through a link.
+    let resolve = |path: &Path| {
+        canonical(path)
+            .ok()
+            .or_else(|| Some(canonical(path.parent()?).ok()?.join(path.file_name()?)))
+            .unwrap_or_else(|| path.to_path_buf())
+    };
+    if left == right {
+        return true;
+    }
+    let (left, right) = (resolve(left), resolve(right));
+    left == right
+        || (cfg!(windows)
+            && left.parent() == right.parent()
+            && left
+                .file_name()
+                .zip(right.file_name())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
 async fn occupant(path: &Path, url: &str) -> Occupant {
+    if path.is_symlink() {
+        return Occupant::Other;
+    }
     if !path.exists() {
         return Occupant::Free { existed: false };
     }
@@ -1194,13 +1413,17 @@ fn is_empty_dir(path: &Path) -> bool {
 /// One plain folder name every platform accepts: no separators, no
 /// `.`/`..`, no leading dash, and nothing Windows refuses.
 fn segment(name: &str) -> Result<&str, ProtoError> {
-    let name = name.trim();
     let mut components = Path::new(name).components();
     let single = matches!(
         (components.next(), components.next()),
         (Some(Component::Normal(_)), None)
     );
-    if name.is_empty() || !single || name.starts_with('-') || name.contains(['/', '\\']) {
+    if name.trim() != name
+        || name.is_empty()
+        || !single
+        || name.starts_with('-')
+        || name.contains(['/', '\\'])
+    {
         return Err(invalid(
             format!("“{name}” is not a folder name"),
             "Use one folder name without slashes.",
@@ -1307,6 +1530,7 @@ async fn git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<(), ProtoEr
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    check_effect()?;
     let output = tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| internal(format!("git {} took too long and was stopped", args[0])))?
@@ -1344,6 +1568,7 @@ async fn git_output(cwd: &Path, args: &[&str], timeout: Duration) -> Result<Stri
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    check_effect()?;
     let output = tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| internal(format!("git {} took too long and was stopped", args[0])))?
@@ -1458,6 +1683,64 @@ mod tests {
             home.path().join("api").is_dir(),
             "removing keeps the folder"
         );
+    }
+
+    #[tokio::test]
+    async fn losing_files_before_creation_or_registration_stops_the_change() {
+        use crate::server::{Permission, checked_task};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let projects = service(data.path(), home.path());
+        let allowed = Arc::new(AtomicBool::new(false));
+        let permission = Permission::new({
+            let allowed = allowed.clone();
+            move || {
+                if allowed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(ProtoError::plain(ProtoErrorCode::Forbidden, "revoked"))
+                }
+            }
+        });
+        let source = ProjectSource::NewFolder {
+            parent: "~".into(),
+            name: "fresh".into(),
+            git_init: false,
+        };
+        let result = checked_task(Some(permission.clone()), projects.add(source, None)).await;
+        assert_eq!(result.unwrap_err().code, ProtoErrorCode::Forbidden);
+        assert!(!home.path().join("fresh").exists());
+        let created = home.path().join("only-folder");
+        let revoke_before_init = Permission::new(move || {
+            if created.exists() {
+                Err(ProtoError::plain(ProtoErrorCode::Forbidden, "revoked"))
+            } else {
+                Ok(())
+            }
+        });
+        let source = ProjectSource::NewFolder {
+            parent: "~".into(),
+            name: "only-folder".into(),
+            git_init: true,
+        };
+        let result = checked_task(Some(revoke_before_init), projects.add(source, None)).await;
+        assert_eq!(result.unwrap_err().code, ProtoErrorCode::Forbidden);
+        assert!(home.path().join("only-folder").exists());
+        assert!(!home.path().join("only-folder/.git").exists());
+        let held = projects.projects.lock().await;
+        allowed.store(true, Ordering::Release);
+        let add = checked_task(
+            Some(permission),
+            projects.add(ProjectSource::Existing { path: "~".into() }, None),
+        );
+        tokio::pin!(add);
+        tokio::select! {biased; _=&mut add=>panic!("registration passed its lock"), _=tokio::task::yield_now()=>{}}
+        allowed.store(false, Ordering::Release);
+        drop(held);
+        assert_eq!(add.await.unwrap_err().code, ProtoErrorCode::Forbidden);
+        assert!(projects.list().await.is_empty());
+        assert!(!data.path().join(FILE).exists());
     }
 
     #[tokio::test]
@@ -1805,6 +2088,7 @@ mod tests {
         std::fs::create_dir_all(path).unwrap();
         for args in [
             &["init", "--quiet"][..],
+            &["config", "rein.incomplete", "cln_fixture"][..],
             &["remote", "add", "origin", url][..],
         ] {
             assert!(
@@ -1832,6 +2116,7 @@ mod tests {
         half_clone(&partial, &url);
         // The daemon that started it recorded it, then was killed.
         service(data.path(), home.path()).note_unfinished(Unfinished {
+            owner: "cln_fixture".into(),
             path: partial.clone(),
             fresh: true,
         });
@@ -1898,6 +2183,7 @@ mod tests {
         half_clone(&partial, &url);
         std::fs::write(partial.join("notes.md"), "mine").unwrap();
         service(data.path(), home.path()).note_unfinished(Unfinished {
+            owner: "cln_fixture".into(),
             path: partial.clone(),
             fresh: true,
         });
@@ -1925,7 +2211,11 @@ mod tests {
         std::fs::create_dir_all(&kept).unwrap();
         let first = service(data.path(), home.path());
         for path in [kept.clone(), home.path().join("rein/gone")] {
-            first.note_unfinished(Unfinished { path, fresh: true });
+            first.note_unfinished(Unfinished {
+                path,
+                fresh: true,
+                owner: "cln_fixture".into(),
+            });
         }
         drop(first);
 
@@ -1933,6 +2223,7 @@ mod tests {
         assert_eq!(
             *lock(&reopened.unfinished),
             vec![Unfinished {
+                owner: "cln_fixture".into(),
                 path: kept.clone(),
                 fresh: true
             }]
@@ -1960,6 +2251,7 @@ mod tests {
         half_clone(&partial, url);
         let projects = service(data.path(), home.path());
         let leftover = Unfinished {
+            owner: "cln_fixture".into(),
             path: partial.clone(),
             fresh: true,
         };
@@ -2064,6 +2356,57 @@ mod tests {
             "nothing is left over"
         );
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_managed_link_reserves_chats_before_the_first_chat() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let real = home.path().join("actual");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, home.path().join("rein")).unwrap();
+        let projects = service(data.path(), home.path());
+        let parent = canonical(&real).unwrap();
+        let chosen = clone_destination(
+            &parent,
+            "https://example.org/acme/chats",
+            None,
+            &[],
+            &[],
+            &projects.chats_root(),
+            &|_| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            chosen,
+            Destination::Clone {
+                path: parent.join("chats-acme"),
+                existed: false
+            }
+        );
+        assert!(projects.refuse_chats_root(&parent.join("chats")).is_err());
+    }
+
+    #[test]
+    fn cleanup_leaves_a_replacement_repository_and_new_files_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let path = canonical(home.path()).unwrap().join("target");
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        let record = Unfinished {
+            path: path.clone(),
+            fresh: true,
+            owner: "cln_a".into(),
+        };
+        let config = path.join(".git/config");
+        std::fs::write(&config, "[rein]\n incomplete = cln_b\n").unwrap();
+        assert!(!discard_partial(&record));
+        assert!(config.exists());
+        std::fs::write(&config, "[rein]\n incomplete = cln_a\n").unwrap();
+        std::fs::create_dir(path.join("first-chat")).unwrap();
+        assert!(!discard_partial(&record));
+        assert!(path.join("first-chat").is_dir());
     }
 
     #[tokio::test]
@@ -2379,6 +2722,62 @@ mod tests {
             repo_owner("git@github.com:acme/api.git").as_deref(),
             Some("acme")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_picked_folder_cannot_be_trimmed_to_its_sibling() {
+        use std::os::unix::ffi::OsStrExt;
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let projects = service(data.path(), home.path());
+        for name in ["app", "app "] {
+            std::fs::create_dir(home.path().join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(home.path().join("app "), home.path().join("alias")).unwrap();
+        std::fs::create_dir(
+            home.path()
+                .join(std::ffi::OsStr::from_bytes(b"invalid\xff")),
+        )
+        .unwrap();
+        let listing = projects.browse(Some("  ")).unwrap();
+        assert!(!listing.entries.iter().any(|e| e.name.contains('�')));
+        let spaced = listing.entries.iter().find(|e| e.name == "app ").unwrap();
+        for path in [
+            spaced.path.as_str(),
+            "~/app ",
+            "~/app /",
+            "~/app /.",
+            "~/alias",
+        ] {
+            assert!(projects.browse(Some(path)).is_err(), "{path}");
+            assert!(
+                projects
+                    .add(ProjectSource::Existing { path: path.into() }, None)
+                    .await
+                    .is_err()
+            );
+            assert!(projects.existing_parent(path).is_err());
+        }
+        assert!(
+            projects
+                .add(
+                    ProjectSource::NewFolder {
+                        parent: "~/alias".into(),
+                        name: "new".into(),
+                        git_init: false
+                    },
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert!(!home.path().join("app /new").exists());
+        assert!(projects.list().await.is_empty());
+        assert!(projects.browse(Some("~/app")).is_ok());
+        std::fs::create_dir(home.path().join("app /child")).unwrap();
+        let child = projects.browse(Some("~/app /child")).unwrap();
+        assert!(child.parent.unwrap().ends_with("app "));
     }
 
     #[test]

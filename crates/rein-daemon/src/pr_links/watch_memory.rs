@@ -50,6 +50,8 @@ pub(super) struct WatchMemory {
     removal: Option<String>,
     comments: HashMap<String, KnownText>,
     reviews: HashMap<String, String>,
+    #[serde(default)]
+    awaiting_activity: bool,
 }
 
 /// The last version of a comment that was more than a progress notice.
@@ -67,6 +69,25 @@ struct Hold {
 }
 
 impl WatchMemory {
+    /// The small set of notices that can fire without a transition.
+    /// Comments and reviews take a fresh baseline on an ordinary restart.
+    pub(super) fn reminders(&self) -> Self {
+        Self {
+            holds: self.holds.clone(),
+            behind: self.behind,
+            no_checks_told: self.no_checks_told,
+            no_checks_told_before: self.no_checks_told_before,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn restore_reminders(&mut self, saved: Self) {
+        self.holds = saved.holds;
+        self.behind = saved.behind;
+        self.no_checks_told = saved.no_checks_told;
+        self.no_checks_told_before = saved.no_checks_told_before;
+    }
+
     /// The memory a new watcher starts with: everything in `snapshot` is old
     /// news. Unless the answer to the watch request told it to the agent
     /// (`told`), that leaves out an outstanding approval and a required base
@@ -80,6 +101,7 @@ impl WatchMemory {
             memory.holds.clear();
             memory.behind = false;
         }
+        memory.awaiting_activity = snapshot.comments.is_none();
         memory.since = Some(now);
         memory
     }
@@ -268,9 +290,18 @@ impl WatchMemory {
         viewer: Option<&str>,
         events: &mut Vec<WatchEvent>,
     ) {
+        let Some(page) = &next.comments else {
+            return;
+        };
+        // A first successful page after an unread baseline is history.
+        let viewer = if std::mem::take(&mut self.awaiting_activity) {
+            None
+        } else {
+            viewer
+        };
         let someone_else = |author: &str| viewer.is_some_and(|viewer| !same_login(author, viewer));
         let mut listed = HashMap::new();
-        let general = next.comments.comments.iter().map(|comment| {
+        let general = page.comments.iter().map(|comment| {
             (
                 &comment.comment_id,
                 &comment.author,
@@ -280,8 +311,7 @@ impl WatchMemory {
                 true,
             )
         });
-        let inline = next
-            .comments
+        let inline = page
             .threads
             .iter()
             .flat_map(|thread| &thread.comments)
@@ -344,7 +374,7 @@ impl WatchMemory {
             }
         }
 
-        for review in &next.comments.reviews {
+        for review in &page.reviews {
             let text = meaningful_text(review.body.as_deref().unwrap_or_default());
             let before = self
                 .reviews
@@ -448,7 +478,7 @@ fn labelled(name: &str, url: Option<&str>) -> String {
 }
 
 /// The workflow run in a GitHub Actions job URL.
-fn actions_run(url: &str) -> Option<&str> {
+pub(super) fn actions_run(url: &str) -> Option<&str> {
     let (_, run) = url.split_once("/actions/runs/")?;
     let end = run.find(|c: char| !c.is_ascii_digit()).unwrap_or(run.len());
     (end > 0).then(|| &run[..end])

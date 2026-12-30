@@ -459,6 +459,10 @@ impl Default for ThreadLifecycleSettings {
 /// message they send.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RestartInterruption {
+    /// The interrupted question that can be answered in a new message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub question_id: Option<String>,
     /// The turn that was cut short.
     pub turn_id: crate::ids::TurnId,
     /// When rein stopped it (for a crash, when the restarted daemon found it).
@@ -1904,6 +1908,14 @@ pub struct ThreadSearchHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub seq: Option<u64>,
+    /// Turn containing the quoted message, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_id: Option<TurnId>,
+    /// Message within that turn, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub item_id: Option<String>,
 }
 
 /// Percent (0-100) of a context `window` that `used` tokens fill, rounded

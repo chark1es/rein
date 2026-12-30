@@ -38,7 +38,8 @@ pub const MAX_FINISHED: usize = 512;
 /// A start id the daemon accepts: non-blank, at most [`START_ID_MAX_LEN`]
 /// bytes, and printable ASCII, so it can never smuggle anything into a log.
 pub fn valid_start_id(start_id: &str) -> bool {
-    !start_id.trim().is_empty()
+    !start_id.starts_with(crate::schedules::LAUNCH_PREFIX)
+        && !start_id.trim().is_empty()
         && start_id.len() <= START_ID_MAX_LEN
         && start_id.bytes().all(|byte| byte.is_ascii_graphic())
 }

@@ -450,7 +450,9 @@ and **Navigate** (pull requests, MCP servers and skills, usage, memory, hosts, p
 settings, reconnect). Every row shows its shortcut, and the footer names the hosts being searched.
 One Escape closes it, even with a query typed, and focus returns to where it was. Typing searches every thread by title, branch, project, host and
 model, and, on a daemon that reports `thread_search`, message text and linked pull requests;
-`"exact phrase"` keeps words together, and accents on Latin letters are ignored. Message search
+`"exact phrase"` keeps words together, and accents on Latin letters are ignored. With ADR-314, straight and curly
+apostrophes match each other, as do the two lowercase forms of Greek sigma. Excerpts keep
+the original spelling. Message search
 reads the newest messages first; when older ones remain, **Search older messages** continues.
 While messages are still searched the palette says so rather than that nothing matches, and when
 they could not all be read, **Search messages again** goes on from where it failed.
@@ -571,6 +573,9 @@ controls are one row that scrolls sideways so Start stays in reach.
 **Rules**
 
 - New thread asks where first. A project's own New thread action (its sidebar row, or the composer's New thread command inside a thread) skips the chooser. "No project" starts a chat: the daemon gives it its own new, empty folder in the `chats` folder of the rein-managed folder (`~/rein/chats/<slug>` by default; it follows Settings → Cloned repositories, and chats already started keep their folders). Chats have no worktree or branch and sit together in the sidebar's and the phone inbox's **Chats** group. "Add project…" opens Add project and continues into the new thread in the project that add made, once Add project closes: the folder it opened or created, or the clone that finished while Add project still showed it. A project another device adds meanwhile is never opened. A clone sent to the background ends the wait: it does not open a draft when it finishes later, and its completion notification offers **Start a thread** instead. A worktree start waits for the host's fetch (up to five minutes); if even that runs out, the start is not reported as failed: the draft stays busy, a notification says it is still starting, and the thread opens when the host announces it, so starting again never makes a second worktree.
+- Add project lists numbered folders in numeric order before limiting the list to 500.
+  A slow link or Git badge may appear only on a later visit. A folder whose name ends
+  in whitespace cannot be registered because the app could confuse it with its sibling.
 - The empty inbox is a way into this flow, not a second composer: its four most recent projects open the draft there in one click, then **No project**, **Add project…**, and **New thread…** (`⌘⇧N`, the full chooser).
 - The draft's composer footer has the same compact controls as a thread's composer: harness (detected harnesses, then configured ACP agents), model (grouped under the harness, with search and "Use “…”" for an id the list lacks), thinking level with the fast tier, and permission mode.
 - The draft's box is the thread's composer (ADR-119, [composer.md](composer.md#the-new-thread-draft)), with **Start in background** (`⌘⌥↵`) to start a thread and draft the next one.
@@ -611,6 +616,11 @@ the per-machine policy is Settings → Auto-resume.
   waited on the person, no usage limit holds the thread, it is not snoozed or settled, and fewer than
   four restarts in a row cut the same work short. The continuation is a short message from rein in
   the transcript, never a repeat of the person's prompt.
+- **A question can still be answered.** When the interrupted turn was waiting
+  for its agent's own question, the card keeps this device's choices and notes.
+  **Send answer** starts a new message with the questions and answers. **Dismiss**
+  leaves Continue available. A new turn retires the card on every device.
+  Permission requests, secret requests and questions from child agents stay closed.
 - **Otherwise it waits for Continue.** A strip above the composer says rein restarted while the turn
   ran, with **Continue**. For an agent that cannot resume, it says Continue sends the thread so far.
 - **Once.** Whoever continues first (rein, any device) wins; every other ask answers with that

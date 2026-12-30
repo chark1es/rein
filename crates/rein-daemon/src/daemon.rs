@@ -843,7 +843,6 @@ impl DaemonBuilder {
         // the poll loop starts, so a restart neither drops them nor loses the
         // grants they were created under.
         pr_links.restore_watches().await;
-        pr_links.start();
         // Settling stops a thread's watches, and the auto-settle sweep reads
         // its links (a watch holds settlement; "keep threads with a pull
         // request" holds any linked thread).
@@ -851,6 +850,9 @@ impl DaemonBuilder {
         manager.set_link_facts_source(
             Arc::clone(&pr_links) as Arc<dyn crate::threads::LinkFactsSource>
         );
+        // The first tick can send queued news immediately. Install the
+        // watch and account checks before starting it.
+        pr_links.start();
         let app_appearance = crate::app_appearance::AppAppearanceService::new();
         let home_widgets = Arc::new(crate::home_widgets::HomeWidgetStore::open(
             &self.config.data_dir,
@@ -2151,7 +2153,11 @@ impl Daemon {
         // Aborting the task at shutdown releases it.
         if let Some(inhibitor) = crate::keep_awake::system_inhibitor().filter(|_| !cfg!(test)) {
             remote_tasks.push(tokio::spawn(crate::keep_awake::run(
-                Arc::new(AgentWork(Arc::clone(&self.manager))),
+                Arc::new(AgentWork {
+                    manager: Arc::clone(&self.manager),
+                    watches: Arc::clone(&self.pr_links),
+                    power: Default::default(),
+                }),
                 inhibitor,
             )));
         }
@@ -3234,17 +3240,23 @@ impl crate::host_load::AgentSource for ManagerAgents {
     }
 }
 
-/// The thread manager as what this computer is kept awake for (ADR-262).
-struct AgentWork(Arc<ThreadManager>);
+/// Work that needs this computer to stay awake (ADR-262, ADR-312).
+struct AgentWork {
+    manager: Arc<ThreadManager>,
+    watches: Arc<crate::pr_links::PrLinkService>,
+    power: crate::keep_awake::Power,
+}
 
 #[async_trait::async_trait]
 impl crate::keep_awake::Work for AgentWork {
     async fn enabled(&self) -> bool {
-        self.0.thread_lifecycle_settings().await.keeps_awake()
+        self.manager.thread_lifecycle_settings().await.keeps_awake()
     }
 
     async fn working(&self) -> bool {
-        self.0.agents_working().await
+        self.manager.agents_working().await
+            || self.watches.running_ci(true)
+            || (self.watches.running_ci(false) && self.power.plugged_in().await)
     }
 }
 
@@ -3632,6 +3644,7 @@ mod tests {
         journal.upsert_thread(&older).await.expect("row");
         journal
             .replace_pr_watches(&[StoredPrWatch {
+                dispatch: None,
                 thread_id: thread_id.clone(),
                 account_id: "acct_1".into(),
                 repo: pull_request.clone(),

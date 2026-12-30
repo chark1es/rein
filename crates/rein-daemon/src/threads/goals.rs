@@ -136,6 +136,7 @@ impl ThreadManager {
                     .and_then(|goal| goal.id.clone())
                     .unwrap_or_else(goals::new_goal_id);
                 StoredQueuedMessage {
+                    pr_news: Vec::new(),
                     message: QueuedMessage {
                         client_message_id: None,
                         revision: 0,
@@ -533,6 +534,7 @@ impl Inner {
             .any(|entry| !entry.message.delivery_unknown);
         if !waiting {
             record.meta.queued.push(StoredQueuedMessage {
+                pr_news: Vec::new(),
                 message: QueuedMessage {
                     client_message_id: None,
                     revision: 0,

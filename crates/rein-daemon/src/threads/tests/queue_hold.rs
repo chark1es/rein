@@ -250,6 +250,7 @@ async fn a_held_queue_keeps_one_run_per_task() {
                 text.to_owned(),
                 None,
                 scheduled_run(task, "task-model"),
+                None,
             )
             .await
             .expect("scheduled run")

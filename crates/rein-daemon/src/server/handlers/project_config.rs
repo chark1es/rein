@@ -116,6 +116,8 @@ pub(super) async fn handle(
             host,
             path,
             overrides,
+            fields,
+            expected_overrides,
         } => {
             if let Some(error) = conn.local_host_error(&host) {
                 return Err(error);
@@ -123,10 +125,23 @@ pub(super) async fn handle(
             let folder = folder(conn, path).await?;
             let store = std::sync::Arc::clone(actions.store());
             let target = folder.clone();
-            tokio::task::spawn_blocking(move || store.set_overrides(&target, overrides))
-                .await
-                .map_err(|error| ProtoError::plain(ProtoErrorCode::Internal, error.to_string()))?
-                .map_err(saved)?;
+            let written = tokio::task::spawn_blocking(move || {
+                store.edit_overrides(
+                    &target,
+                    overrides,
+                    fields.as_deref(),
+                    expected_overrides.as_ref(),
+                )
+            })
+            .await
+            .map_err(|error| ProtoError::plain(ProtoErrorCode::Internal, error.to_string()))?
+            .map_err(saved)?;
+            if !written {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::Conflict,
+                    "The project setting changed. Review the latest value and save again.",
+                ));
+            }
             Ok(ResponseBody::ProjectConfig {
                 view: actions.view(folder).await?,
             })

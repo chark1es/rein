@@ -628,9 +628,25 @@ pub struct ThreadMeta {
     pub instructions: crate::instructions::InstructionDelivery,
 }
 
+/// Saved in the append that starts a turn. The tuple always includes the
+/// ceiling, even when explicitly uncapped. An older record has no tuple.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnAuthority(
+    pub rein_protocol::TurnId,
+    pub Option<rein_protocol::RuntimeMode>,
+    pub Option<rein_protocol::WorkGrant>,
+);
+
 /// What restarts of rein left on a thread (ADR-117).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestartRecord {
+    /// Whose work a continuation of the last start still is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<TurnAuthority>,
+    /// A recovered queue row owns delivery of this turn. Even a restart
+    /// during recovery must never offer its pending transcript item too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_to_queue: Option<rein_protocol::TurnId>,
     /// Stop keeps the queue paused across daemon restarts (ADR-182), and so
     /// does a second turn in a row that failed without working (ADR-251).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -662,6 +678,9 @@ pub struct RestartRecord {
 /// A turn a restart cut short (ADR-117).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterruptedTurn {
+    /// The interrupted question that can be answered in a new message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
     /// The turn.
     pub turn_id: rein_protocol::TurnId,
     /// When the daemon stopped it, or found it after a crash.
@@ -874,6 +893,9 @@ pub struct ForkOrigin {
 /// shaped like the wire message.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoredQueuedMessage {
+    /// Guards for unedited automatic PR notifications (ADR-312).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pr_news: Vec<crate::pr_links::PrNews>,
     /// The message as a client sees it.
     #[serde(flatten)]
     pub message: rein_protocol::QueuedMessage,
@@ -1342,6 +1364,8 @@ pub struct JournaledMessage {
     /// The turn it belongs to, which a rewind may have removed since
     /// ([`Journal::removed_turns`]).
     pub turn_id: TurnId,
+    /// Message within that turn, when recorded.
+    pub item_id: Option<String>,
     /// Who wrote it.
     pub role: rein_protocol::MessageRole,
     /// The message text.
@@ -2515,9 +2539,16 @@ pub trait Journal: Send + Sync {
             .filter_map(|entry| match entry.event {
                 Event::ItemCompleted {
                     turn_id,
-                    item: Item::Message { role, text, .. },
+                    item:
+                        Item::Message {
+                            item_id,
+                            role,
+                            text,
+                            ..
+                        },
                     ..
                 } => Some(JournaledMessage {
+                    item_id: Some(item_id),
                     seq: entry.seq,
                     thread_id: entry.thread_id,
                     turn_id,
@@ -2779,6 +2810,7 @@ pub trait Journal: Send + Sync {
         run: &mut ScheduleRun,
         task: &ScheduleTask,
         keep: usize,
+        launch: Option<&str>,
     ) -> Result<(), JournalError>;
 
     /// A task's runs, newest first, at most `limit`.
@@ -3430,8 +3462,23 @@ impl SqliteJournal {
         .execute(&self.pool)
         .await?;
         // What the watcher was told, while news waits for its thread.
-        self.ensure_columns("daemon_pr_watches", &[("told", "TEXT")])
+        self.ensure_columns(
+            "daemon_pr_watches",
+            &[
+                ("told", "TEXT"),
+                ("dispatch", "TEXT"),
+                ("after_told", "TEXT"),
+            ],
+        )
+        .await?;
+
+        // An older daemon must never turn a queued final notice into a
+        // live watch. Only the new reader looks at this table.
+        sqlx::query("CREATE TABLE IF NOT EXISTS daemon_pr_finals (payload TEXT NOT NULL)")
+            .execute(&self.pool)
             .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS daemon_pr_receipts (ticket TEXT PRIMARY KEY, queued INTEGER NOT NULL)")
+            .execute(&self.pool).await?;
 
         // Issue links keep the scope as JSON so a future tracker does not need
         // a schema change; `scope_key` is the stable identity for conflicts.
@@ -3512,9 +3559,16 @@ impl SqliteJournal {
                 ("once_slot", "TEXT"),
                 ("tuning_json", "TEXT"),
                 ("webhook_filters", "TEXT"),
+                ("launch", "TEXT"),
+                ("launch_state", "TEXT"),
+                ("launch_json", "TEXT"),
+                ("launch_receipt", "TEXT"),
+                ("previous_thread_id", "TEXT"),
             ],
         )
         .await?;
+
+        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_daemon_schedule_launch ON daemon_schedules(launch) WHERE launch IS NOT NULL").execute(&self.pool).await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS daemon_schedule_runs (
@@ -3884,6 +3938,77 @@ async fn insert_send_receipt_on(
     thread_id: &ThreadId,
     receipt: &SendReceipt,
 ) -> Result<(), JournalError> {
+    if let Some(rest) = receipt
+        .client_message_id
+        .strip_prefix(crate::pr_links::RECEIPT_PREFIX)
+    {
+        let expected = rest
+            .split_once(':')
+            .and_then(|(n, _)| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        let ticket = &receipt.client_message_id;
+        let rows = sqlx::query(
+            "SELECT thread_id, account_id, forge, base_url, owner, repo, number,
+                    client_id, family, ceiling, watched_at, told, after_told
+             FROM daemon_pr_watches WHERE thread_id=? AND dispatch=?",
+        )
+        .bind(thread_id.as_str())
+        .bind(ticket)
+        .fetch_all(&mut *conn)
+        .await?;
+        if expected == 0 || rows.len() != expected {
+            return Err(JournalError::Migration(
+                "The pull request watch changed before delivery.".into(),
+            ));
+        }
+        let queued = receipt.queued_message_id.is_some();
+        sqlx::query("INSERT INTO daemon_pr_receipts(ticket,queued) VALUES(?,?)")
+            .bind(ticket)
+            .bind(queued)
+            .execute(&mut *conn)
+            .await?;
+        if queued {
+            for row in rows {
+                if row.try_get::<Option<String>, _>("after_told")?.is_none() {
+                    save_final_on(conn, pr_watch_from_row(row)?).await?;
+                }
+            }
+        }
+        sqlx::query(
+            "DELETE FROM daemon_pr_watches WHERE thread_id=? AND dispatch=? AND after_told IS NULL",
+        )
+        .bind(thread_id.as_str())
+        .bind(ticket)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("UPDATE daemon_pr_watches SET told=after_told, after_told=NULL, dispatch=NULL WHERE thread_id=? AND dispatch=?")
+            .bind(thread_id.as_str()).bind(ticket).execute(&mut *conn).await?;
+        return Ok(());
+    }
+    if receipt
+        .client_message_id
+        .starts_with(crate::schedules::LAUNCH_PREFIX)
+    {
+        // Compare and claim inside the append. A concurrent edit, delete or
+        // earlier acceptance rolls the entire prompt back.
+        // An older daemon cannot see the receipt. Take the accepted
+        // slot off its clock too, and bind the first continuing thread.
+        let claimed = sqlx::query(
+            "UPDATE daemon_schedules SET launch_receipt=?, launch_state='accepted',
+             next_run_at=CASE WHEN json_extract(launch_json,'$.trigger')='Scheduled'
+                              THEN json_extract(launch_json,'$.next') ELSE next_run_at END,
+             thread_id=CASE WHEN destination='new_thread' THEN thread_id ELSE COALESCE(thread_id,?) END
+             WHERE launch=? AND launch_state='admitted' AND launch_receipt IS NULL")
+            .bind(serde_json::to_string(&(thread_id,&receipt.turn_id,&receipt.queued_message_id))?)
+            .bind(thread_id.as_str())
+            .bind(&receipt.client_message_id).execute(&mut *conn).await?;
+        if claimed.rows_affected() != 1 {
+            return Err(JournalError::Migration(
+                "This scheduled launch is no longer current.".into(),
+            ));
+        }
+        return Ok(());
+    }
     let now = receipt.recorded_at;
     sqlx::query("DELETE FROM daemon_send_receipts WHERE recorded_at < ?")
         .bind(receipt_time(now - SEND_RECEIPT_TTL))
@@ -6516,6 +6641,7 @@ impl Journal for SqliteJournal {
             "SELECT seq, thread_id,
                     json_extract(event_json, '$.turn_id') AS turn_id,
                     json_extract(event_json, '$.item.role') AS role,
+                    json_extract(event_json, '$.item.item_id') AS item_id,
                     json_extract(event_json, '$.item.text') AS text
              FROM daemon_wire_events
              WHERE json_extract(event_json, '$.type') = 'item_completed'
@@ -6545,6 +6671,7 @@ impl Journal for SqliteJournal {
                 _ => continue,
             };
             messages.push(JournaledMessage {
+                item_id: row.try_get("item_id")?,
                 seq: seq as u64,
                 thread_id: ThreadId::new(thread_id),
                 turn_id: TurnId::new(turn_id.unwrap_or_default()),
@@ -6579,7 +6706,51 @@ impl Journal for SqliteJournal {
         .bind(serde_json::to_string(&keep)?)
         .execute(&mut *transaction)
         .await?;
+        // An older snapshot can have been taken while a send was in flight.
+        // A committed receipt always wins over that snapshot. Keep the
+        // receipt until no snapshot can still contain the pending ticket.
+        let accepted: std::collections::HashMap<String, bool> =
+            sqlx::query_as::<_, (String, bool)>("SELECT ticket,queued FROM daemon_pr_receipts")
+                .fetch_all(&mut *transaction)
+                .await?
+                .into_iter()
+                .collect();
+        let pending: Vec<_> = watches
+            .iter()
+            .filter_map(|w| w.dispatch.as_ref().map(|(ticket, _)| ticket))
+            .collect();
+        sqlx::query(
+            "DELETE FROM daemon_pr_receipts WHERE ticket NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&pending)?)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("DELETE FROM daemon_pr_finals")
+            .execute(&mut *transaction)
+            .await?;
         for watch in watches {
+            if watch.told.as_deref() == Some(crate::pr_links::FINAL_NOTICE) {
+                save_final_on(&mut transaction, watch.clone()).await?;
+                continue;
+            }
+            let mut told = watch.told.as_deref();
+            let mut dispatch = None;
+            let mut after = None;
+            if let Some((ticket, cursor)) = &watch.dispatch {
+                match accepted.get(ticket) {
+                    Some(queued) if cursor.is_none() => {
+                        if *queued {
+                            save_final_on(&mut transaction, watch.clone()).await?;
+                        }
+                        continue;
+                    }
+                    Some(_) => told = cursor.as_deref(),
+                    None => {
+                        dispatch = Some(ticket.as_str());
+                        after = cursor.as_deref();
+                    }
+                }
+            }
             let ceiling = match watch.grant.as_ref().and_then(|grant| grant.ceiling) {
                 Some(ceiling) => Some(serde_json::to_string(&ceiling).map_err(|error| {
                     JournalError::Database(sqlx::Error::Protocol(error.to_string()))
@@ -6589,8 +6760,8 @@ impl Journal for SqliteJournal {
             sqlx::query(
                 "INSERT INTO daemon_pr_watches
                     (thread_id, account_id, forge, base_url, owner, repo, number,
-                     client_id, family, ceiling, watched_at, told)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     client_id, family, ceiling, watched_at, told, dispatch, after_told)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(watch.thread_id.as_str())
             .bind(&watch.account_id)
@@ -6603,7 +6774,9 @@ impl Journal for SqliteJournal {
             .bind(watch.grant.as_ref().map(|grant| grant.family.as_str()))
             .bind(ceiling)
             .bind(watch.watched_at.to_rfc3339())
-            .bind(watch.told.as_deref())
+            .bind(told)
+            .bind(dispatch)
+            .bind(after)
             .execute(&mut *transaction)
             .await?;
         }
@@ -6612,14 +6785,15 @@ impl Journal for SqliteJournal {
     }
 
     async fn pr_watches(&self) -> Result<Vec<StoredPrWatch>, JournalError> {
+        let mut read = self.reader.begin().await?;
         let rows = sqlx::query(
             "SELECT thread_id, account_id, forge, base_url, owner, repo, number,
                     client_id, family, ceiling, watched_at, told
              FROM daemon_pr_watches ORDER BY watched_at ASC, rowid ASC",
         )
-        .fetch_all(&self.reader)
+        .fetch_all(&mut *read)
         .await?;
-        Ok(rows
+        let mut watches: Vec<_> = rows
             .into_iter()
             .filter_map(|row| match pr_watch_from_row(row) {
                 Ok(watch) => Some(watch),
@@ -6628,7 +6802,21 @@ impl Journal for SqliteJournal {
                     None
                 }
             })
-            .collect())
+            .collect();
+        for payload in sqlx::query_scalar::<_, String>("SELECT payload FROM daemon_pr_finals")
+            .fetch_all(&mut *read)
+            .await?
+        {
+            let watch: StoredPrWatch = serde_json::from_str(&payload)?;
+            if watch.told.as_deref() != Some(crate::pr_links::FINAL_NOTICE) {
+                return Err(JournalError::Migration(
+                    "Invalid final pull request receipt".into(),
+                ));
+            }
+            watches.push(watch);
+        }
+        read.commit().await?;
+        Ok(watches)
     }
 
     async fn upsert_issue_link(&self, link: &IssueLinkRecord) -> Result<(), JournalError> {
@@ -6737,6 +6925,7 @@ impl Journal for SqliteJournal {
 
     async fn upsert_schedule(&self, task: &ScheduleTask) -> Result<(), JournalError> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE daemon_schedules SET launch_state='cancelled' WHERE task_id=? AND launch_state='admitted' AND launch_receipt IS NULL").bind(task.task_id.as_str()).execute(&mut *tx).await?;
         upsert_schedule_row(&mut tx, task).await?;
         tx.commit().await?;
         Ok(())
@@ -6775,8 +6964,18 @@ impl Journal for SqliteJournal {
         run: &mut ScheduleRun,
         task: &ScheduleTask,
         keep: usize,
+        launch: Option<&str>,
     ) -> Result<(), JournalError> {
         let mut tx = self.pool.begin().await?;
+        if let Some(launch) = launch {
+            let retired=sqlx::query("UPDATE daemon_schedules SET launch=NULL,launch_json=NULL,launch_state=NULL,launch_receipt=NULL WHERE task_id=? AND launch=? AND (launch_receipt IS NOT NULL)=?")
+                .bind(task.task_id.as_str()).bind(launch).bind(run.outcome==ScheduleRunOutcome::Started).execute(&mut *tx).await?;
+            if retired.rows_affected() != 1 {
+                return Err(JournalError::Migration(
+                    "The scheduled launch receipt changed.".into(),
+                ));
+            }
+        }
         insert_schedule_run(&mut tx, run).await?;
         trim_schedule_runs(&mut tx, &run.task_id, keep).await?;
         upsert_schedule_row(&mut tx, task).await?;
@@ -7469,6 +7668,11 @@ async fn trim_schedule_runs(
     task_id: &ScheduleTaskId,
     keep: usize,
 ) -> Result<(), JournalError> {
+    // Seed from an older journal before its last Started row falls out of
+    // the bounded history. Later skips never clear the previous thread.
+    sqlx::query("UPDATE daemon_schedules SET previous_thread_id=COALESCE((
+        SELECT thread_id FROM daemon_schedule_runs WHERE task_id=daemon_schedules.task_id AND outcome='started' AND thread_id IS NOT NULL ORDER BY run_id DESC LIMIT 1),previous_thread_id) WHERE task_id=?")
+        .bind(task_id.as_str()).execute(&mut **tx).await?;
     let keep = i64::try_from(keep.max(1)).unwrap_or(i64::MAX);
     sqlx::query(
         "DELETE FROM daemon_schedule_runs
@@ -7491,7 +7695,7 @@ async fn trim_schedule_runs(
 /// and another model may not take them, so they count only while it is the
 /// same (ADR-250).
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-struct ScheduleTuning {
+pub(crate) struct ScheduleTuning {
     harness: HarnessKind,
     agent_id: Option<String>,
     model: String,
@@ -7526,7 +7730,7 @@ impl ScheduleTuning {
 }
 
 /// Inserts or replaces one task row inside a transaction.
-async fn upsert_schedule_row(
+pub(crate) async fn upsert_schedule_row(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     task: &ScheduleTask,
 ) -> Result<(), JournalError> {
@@ -7567,7 +7771,10 @@ async fn upsert_schedule_row(
             webhook_secret = excluded.webhook_secret,
             once_consumed = excluded.once_consumed,
             once_slot = excluded.once_slot,
-            next_run_at = excluded.next_run_at,
+            next_run_at = CASE WHEN launch_state='accepted'
+                AND json_extract(launch_json,'$.trigger')='Scheduled'
+                AND julianday(excluded.next_run_at)=julianday(json_extract(launch_json,'$.task.next_run_at'))
+                THEN next_run_at ELSE excluded.next_run_at END,
             updated_at = excluded.updated_at,
             tuning_json = excluded.tuning_json,
             webhook_filters = excluded.webhook_filters",
@@ -7806,6 +8013,18 @@ fn pr_link_from_row(row: sqlx::sqlite::SqliteRow) -> Result<PrLinkRecord, Journa
     })
 }
 
+async fn save_final_on(
+    conn: &mut sqlx::SqliteConnection,
+    mut watch: StoredPrWatch,
+) -> Result<(), JournalError> {
+    watch.told = Some(crate::pr_links::FINAL_NOTICE.into());
+    sqlx::query("INSERT INTO daemon_pr_finals(payload) VALUES(?)")
+        .bind(serde_json::to_string(&watch)?)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 fn pr_watch_from_row(row: sqlx::sqlite::SqliteRow) -> Result<StoredPrWatch, JournalError> {
     let forge: String = row.try_get("forge")?;
     let number: i64 = row.try_get("number")?;
@@ -7831,6 +8050,7 @@ fn pr_watch_from_row(row: sqlx::sqlite::SqliteRow) -> Result<StoredPrWatch, Jour
     };
     let watched_at: String = row.try_get("watched_at")?;
     Ok(StoredPrWatch {
+        dispatch: None,
         thread_id: ThreadId::new(row.try_get::<String, _>("thread_id")?),
         account_id: row.try_get("account_id")?,
         repo: ForgeRepoRef {
@@ -7963,6 +8183,83 @@ mod tests {
         assert!(!plan().await.contains("idx_daemon_receipts_expiry"));
         reopened.ensure_receipt_index().await.unwrap();
         assert!(plan().await.contains("idx_daemon_receipts_expiry"));
+    }
+
+    #[tokio::test]
+    async fn a_pr_receipt_commits_with_the_send_and_survives_an_older_snapshot() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_pr_receipt");
+        let ticket = format!("{}2:batch", crate::pr_links::RECEIPT_PREFIX);
+        let receipt = SendReceipt {
+            client_message_id: ticket.clone(),
+            turn_id: TurnId::new("turn_1"),
+            seq: 7,
+            queued_message_id: Some(rein_protocol::QueuedMessageId::new("qm_1")),
+            unrecorded: false,
+            recorded_at: Utc::now(),
+        };
+        let watch = |number, after| StoredPrWatch {
+            thread_id: thread.clone(),
+            account_id: "account".into(),
+            number,
+            grant: None,
+            repo: ForgeRepoRef {
+                forge: ForgeKind::GitHub,
+                base_url: "https://github.com".into(),
+                owner: "owner".into(),
+                repo: "repo".into(),
+            },
+            watched_at: Utc::now(),
+            told: Some("before".into()),
+            dispatch: Some((ticket.clone(), after)),
+        };
+        let snapshot = [watch(7, None), watch(8, Some("after".into()))];
+        journal.replace_pr_watches(&snapshot).await.unwrap();
+        let mut tx = journal.pool.begin().await.unwrap();
+        insert_send_receipt_on(&mut tx, &thread, &receipt)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let before = journal.pr_watches().await.unwrap();
+        assert_eq!(before.len(), 2);
+        assert!(
+            before
+                .iter()
+                .all(|row| row.told.as_deref() == Some("before"))
+        );
+        journal
+            .record_send_receipt(&thread, &receipt)
+            .await
+            .unwrap();
+        for replay in [false, true] {
+            if replay {
+                journal.replace_pr_watches(&snapshot).await.unwrap();
+            }
+            let rows = journal.pr_watches().await.unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter().any(|row| row.number == 7
+                    && row.told.as_deref() == Some(crate::pr_links::FINAL_NOTICE))
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row.number == 8 && row.told.as_deref() == Some("after"))
+            );
+            // A downgraded reader sees only the live watch.
+            let active: Vec<i64> = sqlx::query_scalar("SELECT number FROM daemon_pr_watches")
+                .fetch_all(&journal.reader)
+                .await
+                .unwrap();
+            assert_eq!(active, vec![8]);
+            assert!(
+                journal
+                    .record_send_receipt(&thread, &receipt)
+                    .await
+                    .is_err()
+            );
+        }
+        journal.replace_pr_watches(&[]).await.unwrap();
+        assert!(journal.pr_watches().await.unwrap().is_empty());
     }
 
     /// A send receipt answers for a day on the daemon's clock, then expires

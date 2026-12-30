@@ -12,6 +12,10 @@ import type { TurnId } from "./TurnId";
  */
 export type RestartInterruption = { 
 /**
+ * The interrupted question that can be answered in a new message.
+ */
+question_id?: string, 
+/**
  * The turn that was cut short.
  */
 turn_id: TurnId, 

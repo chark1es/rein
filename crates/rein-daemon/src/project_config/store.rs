@@ -48,7 +48,16 @@ struct Entry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     worktree_command_hashes: Vec<String>,
     #[serde(default)]
-    overrides: ProjectConfigOverrides,
+    overrides: StoredOverrides,
+}
+
+// A newer daemon may have saved overrides this one cannot edit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredOverrides {
+    #[serde(flatten)]
+    known: ProjectConfigOverrides,
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
 }
 
 /// Puts `hash` first in `kept`, at most [`KEEP_APPROVED`] long.
@@ -278,23 +287,65 @@ impl ProjectConfigStore {
     pub fn set_overrides(
         &self,
         folder: &Path,
-        mut overrides: ProjectConfigOverrides,
+        overrides: ProjectConfigOverrides,
     ) -> Result<(), String> {
-        overrides.base_branch = match overrides.base_branch.as_deref().map(str::trim) {
-            None | Some("") => None,
-            Some(branch) if crate::worktrees::create::is_valid_branch_name(branch) => {
-                Some(branch.to_owned())
-            }
-            Some(branch) => return Err(format!("`{branch}` is not a valid git branch name")),
-        };
-        let project = project_key(folder);
-        self.update(|state| {
-            let entry = state.projects.entry(key(&project)).or_default();
-            entry.overrides = overrides;
-            if *entry == Entry::default() {
-                state.projects.remove(&key(&project));
-            }
-        })
+        self.edit_overrides(folder, overrides, None, None)
+            .map(|_| ())
+    }
+
+    /// Compares and changes the selected fields while holding the same
+    /// lock. A stale writer returns false without writing anything.
+    pub(crate) fn edit_overrides(
+        &self,
+        folder: &Path,
+        mut overrides: ProjectConfigOverrides,
+        fields: Option<&[String]>,
+        expected: Option<&ProjectConfigOverrides>,
+    ) -> Result<bool, String> {
+        if fields.is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|f| !matches!(f.as_str(), "base_branch" | "submodules"))
+        }) {
+            return Err("Unknown project override field".to_owned());
+        }
+        let selected = |field: &str| fields.is_none_or(|fields| fields.iter().any(|f| f == field));
+        if selected("base_branch") {
+            overrides.base_branch = match overrides.base_branch.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(branch) if crate::worktrees::create::is_valid_branch_name(branch) => {
+                    Some(branch.to_owned())
+                }
+                Some(branch) => return Err(format!("`{branch}` is not a valid git branch name")),
+            };
+        }
+        let project = key(&project_key(folder));
+        let mut state = self.lock();
+        let mut next = state.clone();
+        let entry = next.projects.entry(project.clone()).or_default();
+        let current = &mut entry.overrides.known;
+        if let Some(seen) = expected
+            && ((selected("base_branch")
+                && current.base_branch != seen.base_branch
+                && current.base_branch != overrides.base_branch)
+                || (selected("submodules")
+                    && current.submodules != seen.submodules
+                    && current.submodules != overrides.submodules))
+        {
+            return Ok(false);
+        }
+        if selected("base_branch") {
+            current.base_branch = overrides.base_branch;
+        }
+        if selected("submodules") {
+            current.submodules = overrides.submodules;
+        }
+        if *entry == Entry::default() {
+            next.projects.remove(&project);
+        }
+        self.save(&next)?;
+        *state = next;
+        Ok(true)
     }
 
     /// The settings a new worktree of `folder` uses: project override, then
@@ -306,14 +357,15 @@ impl ProjectConfigStore {
             Some(Ok(parsed)) => Some(&parsed.config),
             _ => None,
         };
-        let (base_branch, base_branch_source) = if let Some(branch) = entry.overrides.base_branch {
-            (Some(branch), ProjectSettingSource::Project)
-        } else if let Some(branch) = file.and_then(|file| file.base_branch.clone()) {
-            (Some(branch), ProjectSettingSource::File)
-        } else {
-            (None, ProjectSettingSource::Default)
-        };
-        let (submodules, submodules_source) = if let Some(mode) = entry.overrides.submodules {
+        let (base_branch, base_branch_source) =
+            if let Some(branch) = entry.overrides.known.base_branch {
+                (Some(branch), ProjectSettingSource::Project)
+            } else if let Some(branch) = file.and_then(|file| file.base_branch.clone()) {
+                (Some(branch), ProjectSettingSource::File)
+            } else {
+                (None, ProjectSettingSource::Default)
+            };
+        let (submodules, submodules_source) = if let Some(mode) = entry.overrides.known.submodules {
             (mode, ProjectSettingSource::Project)
         } else if let Some(mode) = defaults.submodules {
             (mode, ProjectSettingSource::Computer)
@@ -388,7 +440,7 @@ impl ProjectConfigStore {
                 .hash
                 .as_deref()
                 .is_some_and(|hash| self.worktree_commands_approved(&folder.project, hash)),
-            overrides: entry.overrides,
+            overrides: entry.overrides.known,
             defaults: self.defaults(),
             resolved: self.resolve(folder),
             icon,
@@ -624,6 +676,41 @@ mod tests {
         assert_eq!(
             reopened.trust(&project_key(dir.path()), &hash),
             ProjectConfigTrust::Trusted
+        );
+    }
+
+    #[test]
+    fn field_edits_preserve_a_concurrent_setting_and_reject_a_stale_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectConfigStore::in_memory();
+        let old = ProjectConfigOverrides::default();
+        let names = ["base_branch".to_owned()];
+        let mut current = old.clone();
+        current.submodules = Some(WorktreeSubmodules::Recursive);
+        store.set_overrides(dir.path(), current.clone()).unwrap();
+        let mut branch = old.clone();
+        branch.base_branch = Some("release".into());
+        assert!(
+            store
+                .edit_overrides(dir.path(), branch, Some(&names), Some(&old))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .edit_overrides(dir.path(), old.clone(), Some(&names), Some(&old))
+                .unwrap()
+        );
+        let found = store.entry(&project_key(dir.path())).overrides.known;
+        assert_eq!(found.base_branch.as_deref(), Some("release"));
+        assert_eq!(found.submodules, current.submodules);
+        assert!(
+            store
+                .edit_overrides(dir.path(), old, Some(&names), Some(&found))
+                .unwrap()
+        );
+        assert_eq!(
+            store.entry(&project_key(dir.path())).overrides.known,
+            current
         );
     }
 
