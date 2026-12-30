@@ -4265,7 +4265,11 @@ function moveStartedDraft(
   const way = key ?? getState().focus ?? frontKey();
   const owner = ownerOf(way);
   if (owner !== null) meetThread(way, host, threadId, owner);
-  moveLocalThreadDraft(host, tempId, threadId);
+  // Another computer can have come to the front since the words were typed, and a plain id
+  // is one of its threads.
+  const isInFront = way === (getState().focus ?? frontKey());
+  const to = isInFront || owner === null ? threadId : scopedThreadId(way, threadId);
+  moveLocalThreadDraft(host, tempId, to);
 }
 
 /** The owners whose words can be reached now: on a computer that is connected and accepts this device. */

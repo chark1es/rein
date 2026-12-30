@@ -3226,6 +3226,21 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
       return { tempId, upsert, answer };
     }
 
+    it.each(["its summary", "the answer"])(
+      "keeps words typed while it started on its own computer, though %s comes with another in front",
+      async (first) => {
+        const { drafts } = await import("@/lib/drafts");
+        const { tempId, upsert, answer } = await startThenLeave();
+        drafts.writeThreadDraft("host_desk", tempId, "typed while it started");
+        if (first === "its summary") upsert();
+        else await answer();
+        await settle();
+        store.focusMachine("local");
+        await settle();
+        expect(drafts.readThreadDraft("host_desk", "t_new")).toBe("typed while it started");
+      },
+    );
+
     it("reads a start its summary adopted in the back on its own computer, once in front", async () => {
       const { upsert, answer } = await startThenLeave();
       upsert();
