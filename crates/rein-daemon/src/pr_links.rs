@@ -2179,6 +2179,18 @@ impl PrLinkService {
 
     /// Reads one watched PR and wakes the threads it has news for.
     async fn poll_pr(&self, key: &PrKey, generations: &HashMap<String, u64>, now: DateTime<Utc>) {
+        // A held-news poll and the scheduled one can meet. The first
+        // owns the key through delivery, even if the watch is replaced.
+        struct Poll<'a>(&'a PrLinkService, &'a PrKey);
+        impl Drop for Poll<'_> {
+            fn drop(&mut self) {
+                self.0.lock_watches().polling.remove(self.1);
+            }
+        }
+        if !self.lock_watches().polling.insert(key.clone()) {
+            return;
+        }
+        let _poll = Poll(self, key);
         let viewer = self.source.account_login(&key.account_id);
 
         // The scheduled poll is a background read; a link, a list and a
@@ -2465,18 +2477,26 @@ impl PrLinkService {
         message: &str,
     ) -> Vec<Wake> {
         let mut watches = self.lock_watches();
-        let Some(watched) = watches.prs.get_mut(key) else {
+        let WatchRegistry {
+            prs,
+            next_generation,
+            ..
+        } = &mut *watches;
+        let Some(watched) = prs.get_mut(key) else {
             return Vec::new();
         };
         watched
             .watchers
             .iter_mut()
             .filter_map(|(thread, watch)| {
-                if generations.get(thread) != Some(&watch.generation) {
+                if watch.delivering.is_some() || generations.get(thread) != Some(&watch.generation) {
                     return None;
                 }
                 watch.failed_reads = watch.failed_reads.saturating_add(1);
-                (watch.failed_reads >= MAX_FAILED_READS).then(|| Wake {
+                if watch.failed_reads < MAX_FAILED_READS { return None; }
+                watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
+                watch.delivering = Some((watch.generation, watch.seen.clone()));
+                Some(Wake {
                     thread_id: ThreadId::new(thread.clone()),
                     message: format!(
                         "Stopped watching PR #{} in {}: {message}. {} To watch it again, call watch_pull_request once it can be read.",
@@ -2551,6 +2571,7 @@ impl PrKey {
 struct WatchRegistry {
     prs: HashMap<PrKey, WatchedPr>,
     quarantined: Vec<StoredPrWatch>,
+    polling: HashSet<PrKey>,
     /// Every watcher generation, and every bump to one, is drawn from this one
     /// service-wide counter. A generation therefore identifies one watcher's
     /// state at one moment and is never handed to another watcher: an
@@ -5422,6 +5443,26 @@ pub(crate) mod tests {
     }
 
     /// A refused read stays refused, so the watch ends, and says why.
+    #[tokio::test]
+    async fn overlapping_polls_deliver_one_final_refusal() {
+        let (service, source, sink) = service().await;
+        watched(&service, &sink, &thread("refused")).await;
+        source.set(|state| state.error = Some(PrSourceError::Permanent("denied".into())));
+        for _ in 1..MAX_FAILED_READS {
+            service.poll_once().await;
+        }
+        let (started, release) = sink.gate_next_wake();
+        let other = service.clone();
+        let poll = tokio::spawn(async move { other.poll_once().await });
+        started.await.unwrap();
+        source.reset_calls();
+        service.poll_once().await;
+        assert_eq!(source.get_pr_calls(), 0);
+        release.send(()).unwrap();
+        poll.await.unwrap();
+        assert_eq!(sink.wakes().len(), 1);
+    }
+
     #[tokio::test]
     async fn eight_refused_reads_end_the_watch_with_a_word() {
         let (service, source, sink) = service().await;
