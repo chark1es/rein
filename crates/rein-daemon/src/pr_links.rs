@@ -582,7 +582,7 @@ pub trait PrWakeSink: Send + Sync {
         self.wake(thread_id, message, grant).await.map(|()| false)
     }
 
-    /// A final notice needs its identity only until it leaves the queue.
+    /// Keep a finished watch's identity until its last message leaves the queue.
     async fn waiting(&self, _thread: &ThreadId, _instance: DateTime<Utc>) -> bool {
         false
     }
@@ -2004,11 +2004,9 @@ impl PrLinkService {
         let pending = self.source.recent_pending(&record.account_id, repo, number);
         let (generation, known) = {
             let mut watches = self.lock_watches();
-            watches.finished.retain(|row| {
-                &row.thread_id != thread_id || &row.repo != repo || row.number != number
-            });
             let fresh = watches.allocate_generation();
-            let watched = watches.prs.entry(key.clone()).or_default();
+            let WatchRegistry { prs, finished, .. } = &mut *watches;
+            let watched = prs.entry(key.clone()).or_default();
             let watch = watched
                 .watchers
                 .entry(thread_id.as_str().to_owned())
@@ -2036,6 +2034,13 @@ impl PrLinkService {
             // a caller with none (the person) leaves the existing grant in
             // place, so a wake turn that lost the triple cannot clear it.
             watch.grant = grant.or_else(|| watch.grant.clone());
+            // An earlier watch can still have messages in this thread's queue.
+            finished.retain(|row| {
+                &row.thread_id != thread_id
+                    || &row.repo != repo
+                    || row.number != number
+                    || (row.account_id == record.account_id && row.grant == watch.grant)
+            });
             (
                 watch.generation,
                 watch.seen.baseline.is_some() || watch.seen.pending_head.is_some(),
@@ -4780,10 +4785,8 @@ impl crate::threads::LinkFactsSource for PrLinkService {
             .prs
             .get_mut(&part.key)
             .and_then(|pr| pr.watchers.get_mut(thread.as_str()))
+            .filter(|watch| watch.instance == part.instance)
         {
-            if watch.instance != part.instance {
-                return false;
-            }
             if part.remark {
                 return true;
             }
@@ -4828,7 +4831,7 @@ impl crate::threads::LinkFactsSource for PrLinkService {
             }
             return false;
         }
-        part.terminal
+        (part.terminal || part.remark)
             && watches.finished.iter().any(|row| {
                 row.thread_id == *thread
                     && row.watched_at == part.instance
@@ -5336,6 +5339,7 @@ pub(crate) mod tests {
         titles: Mutex<HashMap<String, String>>,
         wakes: Mutex<Vec<(String, String)>>,
         last_news: Mutex<Vec<PrNews>>,
+        queue_news: Mutex<bool>,
         /// The grant each delivered wake carried.
         wake_grants: Mutex<Vec<Option<WatchGrant>>>,
         fail_wakes: Mutex<usize>,
@@ -5512,7 +5516,7 @@ pub(crate) mod tests {
         ) -> Result<bool, WakeError> {
             self.wake(thread_id, message, grant).await?;
             *self.last_news.lock().unwrap() = news;
-            Ok(false)
+            Ok(*self.queue_news.lock().unwrap())
         }
 
         async fn wake(
@@ -7114,10 +7118,34 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn queued_remarks_survive_merge_or_close_until_explicit_unwatch() {
+        use crate::threads::LinkFactsSource;
+        for state in [ForgePrState::Merged, ForgePrState::Closed] {
+            let (service, source, sink) = service().await;
+            let id = thread("th_queued_merge");
+            watched(&service, &sink, &id).await;
+            *sink.queue_news.lock().unwrap() = true;
+            alice_commented(&source);
+            service.poll_once().await;
+            let remark = sink.last_news.lock().unwrap()[0].clone();
+            assert!(remark.remark && !remark.terminal);
+            source.set(|s| s.pr.summary.state = state);
+            service.poll_once().await;
+            assert!(!service.is_watched(&id));
+            assert!(service.current_news(&id, &remark));
+            service.unwatch(&id, &repo(), 7).await.unwrap();
+            assert!(!service.current_news(&id, &remark));
+        }
+    }
+
+    #[tokio::test]
     async fn ten_comment_only_wakes_end_the_watch() {
+        use crate::threads::LinkFactsSource;
         let (service, source, sink) = service().await;
         let thread_id = thread("th_comments_end");
         watched(&service, &sink, &thread_id).await;
+        *sink.queue_news.lock().unwrap() = true;
+        let mut queued = Vec::new();
 
         for index in 0..MAX_COMMENT_ONLY_WAKES {
             source.set(|state| {
@@ -7131,9 +7159,16 @@ pub(crate) mod tests {
                 );
             });
             service.poll_once().await;
+            queued.extend(sink.last_news.lock().unwrap().clone());
         }
         assert_eq!(sink.wakes().len(), MAX_COMMENT_ONLY_WAKES as usize);
         assert!(service.watching_threads(&repo(), 7).is_empty());
+        assert_eq!(queued.len(), MAX_COMMENT_ONLY_WAKES as usize);
+        let current = |part: &PrNews| service.current_news(&thread_id, part);
+        assert!(queued.iter().all(current));
+        service.watch(&thread_id, &repo(), 7).await.unwrap();
+        assert!(service.is_watched(&thread_id));
+        assert!(queued.iter().all(current));
     }
 
     #[tokio::test]
