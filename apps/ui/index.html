@@ -11,7 +11,25 @@
     <script src="%BASE_URL%theme-boot.js"></script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <!-- What the web app looks like before its scripts have run: the shell's
+           own shapes, from the rules the real ones use (quiet.css), so nothing
+           moves when React's first render takes their place. theme-boot.js
+           gives the sidebar its saved width, or leaves it out. -->
+      <div class="q-boot" aria-hidden="true">
+        <div class="q-boot-side">
+          <div class="q-boot-hd">
+            <div class="q-boot-top"><span class="q-word">rein</span></div>
+            <div class="q-boot-search"></div>
+          </div>
+          <div class="q-boot-list"></div>
+          <div class="q-boot-ft"></div>
+        </div>
+        <div class="q-boot-rail"></div>
+        <div class="q-boot-main"></div>
+        <div class="q-boot-tabs"></div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

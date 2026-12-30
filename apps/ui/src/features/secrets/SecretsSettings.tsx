@@ -1,3 +1,4 @@
+import { SwapLabel } from "@/components/common/SwapLabel";
 import "@/styles/secrets.css";
 
 import { CircleAlertIcon, CircleCheckIcon, ExternalLinkIcon } from "lucide-react";
@@ -273,7 +274,7 @@ function ReferenceTest({ client, disabled }: { client: ReinClient; disabled: boo
           className="q-btn secondary"
           disabled={disabled || busy || !reference.trim()}
         >
-          {busy ? t("settings.testing") : t("settings.testButton")}
+          <SwapLabel labels={[t("settings.testButton"), t("settings.testing")]} on={busy} />
         </button>
       </div>
       {result ? (

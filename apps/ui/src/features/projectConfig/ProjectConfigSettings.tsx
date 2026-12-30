@@ -1,3 +1,4 @@
+import { isImeKey } from "@/lib/softwareKeyboard";
 import "./projectConfig.css";
 
 import { ChevronRightIcon, FolderIcon } from "lucide-react";
@@ -307,7 +308,7 @@ function ProjectGroup({
                       disabled={saving}
                       onChange={(event) => setBranch(event.target.value)}
                       onKeyDown={(event) => {
-                        if (event.key === "Enter" && branchDirty) {
+                        if (event.key === "Enter" && !isImeKey(event) && branchDirty) {
                           void save({ base_branch: branch.trim() });
                         }
                       }}

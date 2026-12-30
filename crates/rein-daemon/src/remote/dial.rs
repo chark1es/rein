@@ -107,7 +107,9 @@ mod tests {
                 .expect("bind");
             closed.local_addr().expect("address")
         };
-        let stream = race(VecDeque::from([refused, live])).await.expect("connect");
+        let stream = race(VecDeque::from([refused, live]))
+            .await
+            .expect("connect");
         assert_eq!(stream.peer_addr().expect("peer"), live);
     }
 

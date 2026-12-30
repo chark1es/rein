@@ -292,6 +292,9 @@ export function ModelSelector({
     effort !== null && !efforts.some((level) => level.toLowerCase() === effort.toLowerCase())
       ? [...efforts, effort]
       : efforts;
+  /** The defaults footer speaks of the chosen model, so only where it is listed. */
+  const defaultsApply =
+    shownTab === provider || (shownTab === FAVORITES && isFavorite(starred, provider, value));
   const showFast = fast !== undefined && (fast.offered || fast.value);
   const summary = [
     current?.label,
@@ -580,9 +583,13 @@ export function ModelSelector({
           </div>
         </div>
 
-        {shownTab === provider || (shownTab === FAVORITES && isFavorite(starred, provider, value))
-          ? defaultActions
-          : null}
+        {/* Its room is kept on the other tabs, or the panel, which grows from its
+            foot, would move the rail under the pointer that is on it. */}
+        {defaultActions ? (
+          <div className={cn(!defaultsApply && "invisible")} inert={!defaultsApply}>
+            {defaultActions}
+          </div>
+        ) : null}
         {showFast ? (
           <div className="flex shrink-0 items-center gap-2 border-t border-border px-2 py-1.5">
             <SegmentedControl

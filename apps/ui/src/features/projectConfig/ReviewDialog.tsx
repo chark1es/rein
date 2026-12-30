@@ -222,6 +222,9 @@ export function ProjectConfigReviewDialog() {
   const runAfter = reviewing?.runAfter
     ? view?.config?.actions.find((action) => action.name === reviewing.runAfter)
     : undefined;
+  const approveLabel = runAfter
+    ? t("projectActions.reviewDialog.approveAndRun", { name: runAfter.name })
+    : t("projectActions.reviewDialog.approve");
 
   const approve = async () => {
     if (!view || !reviewing) return;
@@ -319,9 +322,7 @@ export function ProjectConfigReviewDialog() {
               disabled={busy || !view?.hash || !!view.error || !view.present}
               onClick={() => void approve()}
             >
-              {runAfter
-                ? t("projectActions.reviewDialog.approveAndRun", { name: runAfter.name })
-                : t("projectActions.reviewDialog.approve")}
+              {approveLabel}
             </Button>
           )}
         </DialogFooter>

@@ -1,8 +1,8 @@
 import { Layers2Icon, PlusIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -175,11 +175,14 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
               {t("common:cancel")}
             </Button>
             <Button type="submit" disabled={busy || !name}>
-              {exact
-                ? moving
-                  ? t("groups.dialog.move")
-                  : t("groups.dialog.add")
-                : t("groups.dialog.createShort")}
+              <SwapLabel
+                labels={[
+                  t("groups.dialog.createShort"),
+                  t("groups.dialog.move"),
+                  t("groups.dialog.add"),
+                ]}
+                on={exact ? (moving ? 1 : 2) : 0}
+              />
             </Button>
           </DialogFooter>
         </form>

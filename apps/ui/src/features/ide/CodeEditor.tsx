@@ -82,6 +82,13 @@ type CodeEditorProps = {
   readOnly: boolean;
   revealLine: number | null;
   revealNonce: number;
+  /** Changes each time the person opens a file, the one already shown included. */
+  openNonce?: number;
+  /**
+   * Whether the person just opened this file and waits for its editor. Asked
+   * once a buffer is on screen, which for a file that loads is a while later.
+   */
+  takesFocus?: (path: string) => boolean;
   /** The editor's text. Line breaks are always `\n`; the tab restores the file's own. */
   onChange: (content: string) => void;
   onSave: () => void;
@@ -164,6 +171,8 @@ export function CodeEditor({
   readOnly,
   revealLine,
   revealNonce,
+  openNonce = 0,
+  takesFocus,
   onChange,
   onSave,
   onCursor,
@@ -200,8 +209,8 @@ export function CodeEditor({
   );
   const phrasesCompartment = useRef(new Compartment());
   const phrasesRef = useRef(phrases);
-  const callbacks = useRef({ onChange, onSave, onCursor });
-  callbacks.current = { onChange, onSave, onCursor };
+  const callbacks = useRef({ onChange, onSave, onCursor, takesFocus });
+  callbacks.current = { onChange, onSave, onCursor, takesFocus };
   const contentRef = useRef(content);
   contentRef.current = content;
   const revisionRef = useRef(revision);
@@ -445,8 +454,14 @@ export function CodeEditor({
       selection: { anchor: position },
       effects: EditorView.scrollIntoView(position, { y: "center" }),
     });
-    instance.focus();
   }, [revealLine, revealNonce]);
+
+  // The one place that takes the focus. A line revealed late, after the person
+  // moved on, only scrolls.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another buffer or another opening is the trigger.
+  useEffect(() => {
+    if (callbacks.current.takesFocus?.(pathRef.current)) view.current?.focus();
+  }, [key, openNonce]);
 
   return <div ref={host} className="h-full min-h-0 overflow-hidden" data-ide-editor="" />;
 }

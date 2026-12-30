@@ -72,6 +72,21 @@ function toastClearance(node: HTMLElement | null): (() => void) | undefined {
   };
 }
 
+/**
+ * Escape on a toast folds the stack (Sonner's), and only that: marked as
+ * handled, or the app's own Escape would leave Settings with it.
+ */
+function useEscapeStaysInToasts(): void {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && toasterOf(document.activeElement)) event.preventDefault();
+    };
+    // On the document: Sonner listens here too, the app's shortcuts on the window.
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
+}
+
 function toasterOf(node: EventTarget | null): HTMLElement | null {
   return node instanceof Element ? node.closest<HTMLElement>("[data-sonner-toaster]") : null;
 }
@@ -152,6 +167,7 @@ function Toaster(props: ToasterProps) {
   const theme = useDocumentTheme();
   const phone = useIsPhone();
   useTabThroughToasts();
+  useEscapeStaysInToasts();
   return (
     <Sonner
       theme={theme}

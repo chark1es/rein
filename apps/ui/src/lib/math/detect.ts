@@ -17,7 +17,9 @@ import { type ClipboardEvent, useSyncExternalStore } from "react";
  */
 export function mayContainMath(text: string): boolean {
   if (text.includes("\\(") || text.includes("\\[")) return true;
-  if (/(?:`{3,}|~{3,})[ \t]*math\b/.test(text)) return true;
+  // Only from a run's first mark: tried again from each one, a long run costs
+  // its length squared (t3code #63432).
+  if (/(?:(?<!`)`{3,}|(?<!~)~{3,})[ \t]*math\b/.test(text)) return true;
   let opened = false;
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index];

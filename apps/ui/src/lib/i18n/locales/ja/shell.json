@@ -86,6 +86,9 @@
     "open": "開く"
   },
   "mcp": {
+    "later": "あとで",
+    "approvalArrived": "共有ツールの承認: {{machine}} が {{tool}} の実行を求めています",
+    "approvalsAway_other": "ツールの承認待ちが {{count, number}} 件",
     "saveFailed": "{{name}} を保存できませんでした。",
     "nothingChanged": "このマシンでは何も変更されていません。",
     "removeFailed": "{{name}} を削除できませんでした。",

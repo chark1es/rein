@@ -1,6 +1,7 @@
 import { PlusIcon, Trash2Icon, UploadIcon } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -447,7 +448,10 @@ export function McpServerDialog({
             {t("common:cancel")}
           </Button>
           <Button onClick={() => void submit()} disabled={saving || blocked}>
-            {saving ? t("common:saving") : server ? t("common:saveChanges") : t("mcp.server.add")}
+            <SwapLabel
+              labels={[t("mcp.server.add"), t("common:saving"), t("common:saveChanges")]}
+              on={saving ? 1 : server ? 2 : 0}
+            />
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -989,7 +993,10 @@ export function McpImportDialog({
             {t("common:cancel")}
           </Button>
           <Button onClick={() => void apply()} disabled={busy || count === 0 || blocked}>
-            {phase === "importing" ? t("mcp.import.importing") : t("mcp.import.submit", { count })}
+            <SwapLabel
+              labels={[t("mcp.import.submit", { count }), t("mcp.import.importing")]}
+              on={phase === "importing"}
+            />
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -1136,7 +1143,7 @@ export function McpShareDialog({
             {t("common:cancel")}
           </Button>
           <Button onClick={() => void submit()} disabled={busy || choices.length === 0}>
-            {busy ? t("mcp.share.sharing") : t("mcp.share.share")}
+            <SwapLabel labels={[t("mcp.share.share"), t("mcp.share.sharing")]} on={busy} />
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -1269,7 +1276,7 @@ export function McpTools({
               onClick={() => void call()}
               disabled={busy || !tool || !tools?.some((entry) => entry.tool === tool)}
             >
-              {busy ? t("mcp.tools.calling") : t("mcp.tools.testCall")}
+              <SwapLabel labels={[t("mcp.tools.testCall"), t("mcp.tools.calling")]} on={busy} />
             </Button>
           </div>
         </>
@@ -1335,7 +1342,7 @@ export function McpRemoveDialog({
             {t("common:cancel")}
           </Button>
           <Button variant="destructive" onClick={() => void remove()} disabled={busy || !server}>
-            {busy ? t("removing") : t("mcp.remove.button")}
+            <SwapLabel labels={[t("mcp.remove.button"), t("removing")]} on={busy} />
           </Button>
         </DialogFooter>
       </DialogContent>

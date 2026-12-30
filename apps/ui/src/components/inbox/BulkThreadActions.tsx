@@ -45,6 +45,7 @@ import {
   threadLifecycleFor,
   useApp,
 } from "@/lib/store/appStore";
+import { mergedRows } from "@/lib/store/machines";
 import { type BulkPlan, type BulkTarget, type BulkThreadAction, planBulk } from "@/lib/threadBulk";
 import { snoozeWhen, useSnoozeLabel } from "./snoozeText";
 
@@ -93,12 +94,11 @@ function usePickedPlan(): { count: number; plan: BulkPlan } {
   // Read from the latest list, so a row that changed on another device since
   // it was picked is planned as it is now; the computer in front and each
   // computer's daemon version decide where each request goes and its shape.
-  const threads = useApp((state) => state.threads);
-  const elsewhere = useApp((state) => state.elsewhere);
+  const rows = useApp(mergedRows);
   const focus = useApp((state) => state.focus);
   const lifecycle = useApp((state) => state.threadLifecycle);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the lists are the trigger; summaries are read through `summaryOf`.
-  const targets = useMemo(() => pickedTargets(), [selection, threads, elsewhere, focus, lifecycle]);
+  const targets = useMemo(() => pickedTargets(), [selection, rows, focus, lifecycle]);
   // Each thread's windows are measured on its own daemon's clock.
   const timed = targets.map((target) => ({
     ...target,

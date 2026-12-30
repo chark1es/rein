@@ -842,7 +842,10 @@ impl SessionLayer {
             .iter()
             .take(self.server_window(relay_bytes))
             .filter_map(|slot| due_at(&slot.record))
-            .chain(self.ack_due.then(|| self.last_ack_at_ms.saturating_add(ack_delay_ms)))
+            .chain(
+                self.ack_due
+                    .then(|| self.last_ack_at_ms.saturating_add(ack_delay_ms)),
+            )
             .min()
     }
 }
@@ -869,7 +872,11 @@ impl SessionLayer {
         self.has_room_for_download_with_limit(payload_len, DOWNLOAD_WINDOW_BYTES)
     }
 
-    pub(crate) fn has_room_for_download_with_limit(&self, payload_len: usize, limit: usize) -> bool {
+    pub(crate) fn has_room_for_download_with_limit(
+        &self,
+        payload_len: usize,
+        limit: usize,
+    ) -> bool {
         let fragments = payload_len.div_ceil(MAX_FRAGMENT_BYTES).max(1);
         self.has_room_for(payload_len)
             && self.send.len() + fragments <= DOWNLOAD_WINDOW_RECORDS

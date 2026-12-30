@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { useHarnessStoreOf } from "@/features/harnesses/harnessStore";
 import { type ScopedResource, useComputerSetting } from "@/features/settingsScope/resource";
@@ -323,7 +323,7 @@ export function ComputerModelChoice({
         disabled={!changes || blocked || setting.saving}
         onClick={save}
       >
-        {setting.saving ? t("common:saving") : t("common:save")}
+        <SwapLabel labels={[t("common:save"), t("common:saving")]} on={setting.saving} />
       </button>
     </>
   );
@@ -512,7 +512,10 @@ function GeneratorPick({
                 if (pick.generator_id) void store.testTextGenerator(pick.generator_id, model);
               }}
             >
-              {testing ? t("textGeneration.testing") : t("textGeneration.test")}
+              <SwapLabel
+                labels={[t("textGeneration.test"), t("textGeneration.testing")]}
+                on={testing}
+              />
             </button>
           ) : null}
         </div>

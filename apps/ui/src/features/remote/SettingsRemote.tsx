@@ -15,6 +15,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { SshComputersSection } from "@/components/shell/lazyPanes";
 import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
@@ -27,6 +28,7 @@ import { i18n } from "@/lib/i18n";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { sshAvailable } from "@/lib/platform/sshShell";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { connectedMachines, getClient, navigate, pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { visibleInterval } from "@/lib/visibleInterval";
@@ -211,7 +213,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
           }
         >
           <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {phoneApp ? t("sidebar:noComputer.add") : t("hosts.addHost")}
+          <SwapLabel labels={[t("hosts.addHost"), t("sidebar:noComputer.add")]} on={phoneApp} />
         </button>
         <button
           type="button"
@@ -480,6 +482,7 @@ export function DeviceRow({
                   ref={nameInput}
                   onChange={(event) => setDraft(event.target.value)}
                   onKeyDown={(event) => {
+                    if (isImeKey(event)) return;
                     if (event.key === "Enter") {
                       event.preventDefault();
                       save();
@@ -500,7 +503,7 @@ export function DeviceRow({
                   disabled={!canSave}
                   onClick={save}
                 >
-                  {saving ? t("common:saving") : t("common:save")}
+                  <SwapLabel labels={[t("common:save"), t("common:saving")]} on={saving} />
                 </button>
               </span>
               {error ? (
@@ -553,7 +556,7 @@ export function DeviceRow({
                   setConfirming(true);
                 }}
               >
-                {current ? t("devices.signOut") : t("common:revoke")}
+                <SwapLabel labels={[t("common:revoke"), t("devices.signOut")]} on={current} />
               </button>
               <button
                 type="button"
@@ -951,7 +954,10 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
                   ) : (
                     <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                   )}
-                  {copied ? t("common:copied") : t("devices.pairing.copyLink")}
+                  <SwapLabel
+                    labels={[t("devices.pairing.copyLink"), t("common:copied")]}
+                    on={copied}
+                  />
                 </button>
                 <button
                   type="button"
