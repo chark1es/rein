@@ -833,7 +833,9 @@ impl ForgeService {
             return Err(error);
         }
         // A server that does not say is still recognised by its web host.
-        match client.ssh_host().await {
+        let ssh = client.ssh_host().await;
+        let _current = self.current_account(&account)?;
+        match ssh {
             Ok(host) => self.ssh_hosts.set(&account.account_id, host),
             Err(error) => {
                 tracing::debug!(%error, account = account.account_id, "no SSH host learned");
@@ -1143,6 +1145,9 @@ impl ForgeService {
                 account: expected,
             };
         }
+        let Ok(_current) = self.current_account(&account) else {
+            return CliRefresh::NotRefreshed;
+        };
         if self.tokens.save(account_id, &token).is_err() {
             return CliRefresh::NotRefreshed;
         }
@@ -1179,13 +1184,19 @@ impl ForgeService {
         F: Fn(Arc<dyn Forge>) -> Fut,
         Fut: std::future::Future<Output = Result<T, ForgeError>>,
     {
-        let (account, client) = self.resolve_client(account_id, repo)?;
-        match call(client).await {
+        let generation = self.account_for(account_id, repo)?;
+        let account = generation.account_id.clone();
+        let client = self.client(&generation)?;
+        let result = call(client).await;
+        drop(self.current_account(&generation)?);
+        match result {
             Err(ForgeError::Unauthorized { forge, message }) => {
                 let message = match self.reimport_cli_token(&account).await {
                     CliRefresh::Replaced => {
-                        let (_, client) = self.resolve_client(Some(account.as_str()), repo)?;
-                        return Ok((account, call(client).await?));
+                        let client = self.client(&generation)?;
+                        let value = call(client).await?;
+                        drop(self.current_account(&generation)?);
+                        return Ok((account, value));
                     }
                     CliRefresh::OtherUser {
                         login,
@@ -1240,17 +1251,17 @@ impl ForgeService {
 
     /// Removes an account and its token.
     pub fn remove_account(&self, account_id: &str) -> Result<(), ForgeServiceError> {
+        let mut accounts = self.accounts.write().unwrap_or_else(|e| e.into_inner());
         let removed = {
-            let mut accounts = self
-                .accounts
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let position = accounts
                 .iter()
                 .position(|account| account.account_id == account_id)
                 .ok_or_else(|| ForgeError::NotFound(format!("no forge account {account_id}")))?;
             let removed = accounts.remove(position);
-            save_accounts(&self.accounts_path, &accounts)?;
+            if let Err(error) = save_accounts(&self.accounts_path, &accounts) {
+                accounts.insert(position, removed);
+                return Err(error);
+            }
             removed
         };
         self.clients
@@ -1266,6 +1277,15 @@ impl ForgeService {
             self.tokens.remove(account_id);
         }
         self.ssh_hosts.set(account_id, None);
+        self.repo_infos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.reimports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account_id);
+        drop(accounts);
         self.audit.record(
             "account.removed",
             account_id,
@@ -1376,7 +1396,9 @@ impl ForgeService {
         account_id: Option<&str>,
         repo: &ForgeRepoRef,
     ) -> Result<rein_protocol::ForgeRepoInfo, ForgeServiceError> {
+        let generation = self.account_for(account_id, repo)?;
         if let Some(known) = self.cached_repo_info(repo) {
+            drop(self.current_account(&generation)?);
             return Ok(known);
         }
         let (_account, info) = self
@@ -1384,6 +1406,7 @@ impl ForgeService {
                 client.repo_info(repo).await
             })
             .await?;
+        let _current = self.current_account(&generation)?;
         if let Ok(mut cache) = self.repo_infos.lock() {
             cache.insert(repo_info_key(repo), info.clone());
         }
@@ -1463,11 +1486,13 @@ impl ForgeService {
         // Quiet means "not enrolled in the checks poller", not "background":
         // a manual link and a watch's first read are someone's own request.
         // The scheduled callers mark themselves (`rein_forge::background`).
+        let generation = self.account_for(account_id, repo)?;
         let (account, pr) = self
             .with_client(account_id, repo, |client| async move {
                 client.get_pr(repo, number).await
             })
             .await?;
+        let _current = self.current_account(&generation)?;
         if register {
             self.watch(&account, repo, number);
             self.note_pr_state(&account, repo, number, pr.summary.state);
@@ -1532,11 +1557,13 @@ impl ForgeService {
         number: u32,
         register: bool,
     ) -> Result<ForgeCommentPage, ForgeServiceError> {
+        let generation = self.account_for(account_id, repo)?;
         let (account, page) = self
             .with_client(account_id, repo, |client| async move {
                 client.list_comments(repo, number).await
             })
             .await?;
+        let _current = self.current_account(&generation)?;
         if register {
             self.watch(&account, repo, number);
         }
@@ -1571,11 +1598,13 @@ impl ForgeService {
         number: u32,
         register: bool,
     ) -> Result<ForgeChecks, ForgeServiceError> {
+        let generation = self.account_for(account_id, repo)?;
         let (account, checks) = self
             .with_client(account_id, repo, |client| async move {
                 client.list_checks(repo, number).await
             })
             .await?;
+        let _current = self.current_account(&generation)?;
         if register {
             self.remember_checks(&account, repo, number, &checks);
         }
@@ -2260,6 +2289,35 @@ impl ForgeService {
         account_id: Option<&str>,
         repo: &ForgeRepoRef,
     ) -> Result<(String, Arc<dyn Forge>), ForgeServiceError> {
+        let account = self.account_for(account_id, repo)?;
+        let client = self.client(&account)?;
+        Ok((account.account_id, client))
+    }
+
+    // The daemon creates a new account id and creation time on each add.
+    // Hold this guard only across synchronous publication, never over network I/O.
+    pub(crate) fn current_account(
+        &self,
+        generation: &ForgeAccount,
+    ) -> Result<std::sync::RwLockReadGuard<'_, Vec<ForgeAccount>>, ForgeServiceError> {
+        let accounts = self.accounts.read().unwrap_or_else(|e| e.into_inner());
+        if !accounts
+            .iter()
+            .any(|a| a.account_id == generation.account_id && a.created_at == generation.created_at)
+        {
+            return Err(ForgeError::NotConfigured(
+                "The forge account was removed. Choose an account and try again.".into(),
+            )
+            .into());
+        }
+        Ok(accounts)
+    }
+
+    pub(crate) fn account_for(
+        &self,
+        account_id: Option<&str>,
+        repo: &ForgeRepoRef,
+    ) -> Result<ForgeAccount, ForgeServiceError> {
         let account = match account_id {
             Some(account_id) => {
                 let accounts = self
@@ -2311,12 +2369,12 @@ impl ForgeService {
             ))
             .into());
         }
-        let client = self.client(&account)?;
-        Ok((account.account_id, client))
+        Ok(account)
     }
 
     /// Returns the cached client, building it from the stored token if needed.
     fn client(&self, account: &ForgeAccount) -> Result<Arc<dyn Forge>, ForgeServiceError> {
+        let _current = self.current_account(account)?;
         if let Some(client) = self
             .clients
             .read()
@@ -4680,6 +4738,37 @@ pub(crate) mod tests {
         fn forget_throttle(&self) {
             self.service.reimports.lock().unwrap().clear();
         }
+    }
+
+    #[tokio::test]
+    async fn removing_an_account_during_cli_refresh_prevents_reinstalling_it() {
+        let fixture = CliFixture::new(ForgeCredentialSource::GhCli).await;
+        let pause = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let token = fixture.next.lock().unwrap().clone();
+        fixture.service.set_cli_importer({
+            let pause = pause.clone();
+            let started = started.clone();
+            Arc::new(move |_, _| {
+                let pause = pause.clone();
+                let token = token.clone();
+                started.notify_one();
+                Box::pin(async move {
+                    pause.notified().await;
+                    Ok(token)
+                })
+            })
+        });
+        let remove = async {
+            started.notified().await;
+            fixture.service.remove_account("acct_cli").unwrap();
+            pause.notify_one();
+        };
+        let (result, ()) = tokio::join!(fixture.list(), remove);
+        assert!(result.is_err());
+        assert_eq!(fixture.stored(), None);
+        assert!(fixture.service.clients.read().unwrap().is_empty());
+        assert!(fixture.service.watched_prs().is_empty());
     }
 
     /// A 401 on an account imported from `gh` reads the CLI once, checks the

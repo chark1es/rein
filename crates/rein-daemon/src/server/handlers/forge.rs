@@ -200,6 +200,53 @@ pub(crate) fn independent_read(request: &ClientRequest) -> bool {
     )
 }
 
+pub(crate) fn account(
+    state: &AppState,
+    request: &ClientRequest,
+) -> Result<Option<rein_protocol::ForgeAccount>, ProtoError> {
+    use ClientRequest::*;
+    match request {
+        ForgePrActions {
+            account_id, repo, ..
+        }
+        | ForgeListPrs {
+            account_id, repo, ..
+        }
+        | ForgeRepoInfo {
+            account_id, repo, ..
+        }
+        | ForgeGetPr {
+            account_id, repo, ..
+        }
+        | ForgeGetPrDiff {
+            account_id, repo, ..
+        }
+        | ForgeListPrComments {
+            account_id, repo, ..
+        }
+        | ForgeListChecks {
+            account_id, repo, ..
+        }
+        | ForgeListPrCommits {
+            account_id, repo, ..
+        }
+        | ForgeListIssues {
+            account_id, repo, ..
+        }
+        | ForgeGetIssue {
+            account_id, repo, ..
+        }
+        | ForgeListIssueComments {
+            account_id, repo, ..
+        } => state
+            .forge
+            .account_for(account_id.as_deref(), repo)
+            .map(Some)
+            .map_err(ForgeServiceError::into_proto),
+        _ => Ok(None),
+    }
+}
+
 pub(crate) async fn read(
     state: &AppState,
     viewer: u64,

@@ -280,6 +280,10 @@ impl Connection {
         body: ClientRequest,
         size: usize,
     ) -> Option<String> {
+        let account = match handlers::forge::account(&self.state, &body) {
+            Ok(account) => account,
+            Err(error) => return Some(error_frame(id, error)),
+        };
         let work = &mut self.reads;
         let Ok(slot) = work.slots.clone().try_acquire_owned() else {
             return Some(busy(id));
@@ -389,7 +393,20 @@ impl Connection {
                         };
                         git_backed_fs(state.fs.clone(), body).await
                     }
-                    Kind::Forge => handlers::forge::read(&state, viewer, current, body).await,
+                    Kind::Forge => {
+                        handlers::forge::read(
+                            &state,
+                            viewer,
+                            || {
+                                current()
+                                    && account
+                                        .as_ref()
+                                        .is_none_or(|a| state.forge.current_account(a).is_ok())
+                            },
+                            body,
+                        )
+                        .await
+                    }
                     Kind::History => {
                         let ClientRequest::GetThread {
                             ref thread_id,
@@ -454,15 +471,31 @@ impl Connection {
                 }
             };
             let (written, accepted) = oneshot::channel();
-            let reply = Outbound::Reply {
-                text,
-                paired: tx.paired.clone().map(Box::new),
-                bulk: matches!(kind, Kind::History),
-                written: Some(written),
-            };
-            tokio::select! {
+            let room = tokio::select! {
                 _ = cancel.changed() => return,
-                _ = tx.tx.send(reply) => {}
+                room = tx.tx.reserve() => match room {Ok(room)=>room,Err(_)=>return},
+            };
+            {
+                let _account = match account
+                    .as_ref()
+                    .map(|a| state.forge.current_account(a))
+                    .transpose()
+                {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        room.send(tx.reply(error_frame(id, error.into_proto())));
+                        return;
+                    }
+                };
+                if !current() {
+                    return;
+                }
+                room.send(Outbound::Reply {
+                    text,
+                    paired: tx.paired.clone().map(Box::new),
+                    bulk: matches!(kind, Kind::History),
+                    written: Some(written),
+                });
             }
             drop((exclusive, shared, done));
             // Hold the charge through the actual write, including a
