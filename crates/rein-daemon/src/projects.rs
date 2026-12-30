@@ -238,6 +238,11 @@ impl ProjectService {
                         )));
                     }
                 }
+                if canonical(&path).ok().as_ref() != Some(&path) {
+                    return Err(internal(
+                        "The project folder changed before it could be opened.",
+                    ));
+                }
                 if git_init {
                     git(&path, &["init", "--quiet"], Duration::from_secs(30)).await?;
                 }
@@ -297,7 +302,23 @@ impl ProjectService {
         self.refuse_chats_root(&path)?;
         let path_text = path.display().to_string();
         let git = path.join(".git").exists();
-        let mut projects = self.projects.lock().await;
+        let opened = same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?;
+        // Do the common case's lookups before taking the registry lock.
+        // A wait for a competing edit can outlive the selected folder.
+        let mut projects = match self.projects.try_lock() {
+            Ok(projects) => projects,
+            Err(_) => {
+                let projects = self.projects.lock().await;
+                check_effect()?;
+                if canonical(&path).ok().as_ref() != Some(&path)
+                    || same_file::Handle::from_path(&path).ok().as_ref() != Some(&opened)
+                {
+                    return Err(internal("The project folder changed before registration."));
+                }
+                self.refuse_chats_root(&path)?;
+                projects
+            }
+        };
         check_effect()?;
         // A project added before paths were simplified on Windows is stored as
         // `\\?\C:\...`; re-adding the same folder must still find it.
@@ -554,6 +575,15 @@ impl ProjectService {
             finished_at: None,
             submission_id,
         };
+        // A hung mount must not keep runtime shutdown waiting for a
+        // blocking task. Bound detached clone workers across connections.
+        static CLONES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+        let slot = CLONES.try_acquire().map_err(|_| {
+            ProtoError::plain(
+                ProtoErrorCode::RateLimited,
+                "Too many clones in progress. Try again.",
+            )
+        })?;
         let (cancel, cancel_rx) = watch::channel(false);
         let (ended_tx, ended) = watch::channel(false);
         {
@@ -578,21 +608,32 @@ impl ProjectService {
                 },
             );
         }
-        let _ = self.clone_events.send(ProjectCloneEvent {
-            clone: clone.clone(),
-        });
-
         let service = Arc::clone(self);
         let permission = crate::server::current_permission();
         let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            runtime.block_on(crate::server::checked_task(permission, async move {
-                service
-                    .run_clone(clone_id, parent, url, path, fresh, name, cancel_rx)
-                    .await;
-                let _ = ended_tx.send(true);
-            }))
+        let (begin, ready) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("rein-clone".into())
+            .spawn(move || {
+                let _slot = slot;
+                if ready.recv().is_err() {
+                    return;
+                }
+                runtime.block_on(crate::server::checked_task(permission, async move {
+                    service
+                        .run_clone(clone_id, parent, url, path, fresh, name, cancel_rx)
+                        .await;
+                    let _ = ended_tx.send(true);
+                }))
+            })
+            .map_err(|e| {
+                lock(&self.clones).remove(&clone.clone_id);
+                internal(e.to_string())
+            })?;
+        let _ = self.clone_events.send(ProjectCloneEvent {
+            clone: clone.clone(),
         });
+        let _ = begin.send(());
         Ok(clone)
     }
 
@@ -1128,8 +1169,7 @@ enum Occupant {
     Other,
 }
 
-/// Whether two paths name one folder, resolving links where they exist (a
-/// folder that does not exist yet compares as written).
+/// Compare folders through links, including the parent of a missing child.
 fn same_folder(left: &Path, right: &Path) -> bool {
     // A reserved child (especially chats) need not exist yet. Compare
     // the actual parent even when one spelling passes through a link.
@@ -1139,7 +1179,17 @@ fn same_folder(left: &Path, right: &Path) -> bool {
             .or_else(|| Some(canonical(path.parent()?).ok()?.join(path.file_name()?)))
             .unwrap_or_else(|| path.to_path_buf())
     };
-    left == right || resolve(left) == resolve(right)
+    if left == right {
+        return true;
+    }
+    let (left, right) = (resolve(left), resolve(right));
+    left == right
+        || (cfg!(windows)
+            && left.parent() == right.parent()
+            && left
+                .file_name()
+                .zip(right.file_name())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
 async fn occupant(path: &Path, url: &str) -> Occupant {
@@ -1655,6 +1705,23 @@ mod tests {
         let result = checked_task(Some(permission.clone()), projects.add(source, None)).await;
         assert_eq!(result.unwrap_err().code, ProtoErrorCode::Forbidden);
         assert!(!home.path().join("fresh").exists());
+        let created = home.path().join("only-folder");
+        let revoke_before_init = Permission::new(move || {
+            if created.exists() {
+                Err(ProtoError::plain(ProtoErrorCode::Forbidden, "revoked"))
+            } else {
+                Ok(())
+            }
+        });
+        let source = ProjectSource::NewFolder {
+            parent: "~".into(),
+            name: "only-folder".into(),
+            git_init: true,
+        };
+        let result = checked_task(Some(revoke_before_init), projects.add(source, None)).await;
+        assert_eq!(result.unwrap_err().code, ProtoErrorCode::Forbidden);
+        assert!(home.path().join("only-folder").exists());
+        assert!(!home.path().join("only-folder/.git").exists());
         let held = projects.projects.lock().await;
         allowed.store(true, Ordering::Release);
         let add = checked_task(

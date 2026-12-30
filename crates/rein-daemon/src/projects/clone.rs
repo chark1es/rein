@@ -185,7 +185,8 @@ pub async fn run(
             .arg("--config")
             .arg(format!("rein.incomplete={owner}"));
     }
-    command.args(["--",url,&target_text])
+    command
+        .args(["--", url, &target_text])
         .current_dir(parent)
         // No prompt can be answered: a credential or host-key question would
         // otherwise hang the clone until the stall timeout.
@@ -203,6 +204,9 @@ pub async fn run(
     // index-pack that git starts.
     #[cfg(unix)]
     command.process_group(0);
+    if *cancel.borrow() {
+        return Err(CloneFailure::Cancelled);
+    }
     crate::server::check_effect().map_err(CloneFailure::Git)?;
     let mut child = command.spawn().map_err(|error| {
         CloneFailure::Git(ProtoError::new(
