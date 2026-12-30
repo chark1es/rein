@@ -7011,6 +7011,7 @@ mod tests {
         };
         let daemon = crate::daemon::DaemonBuilder::new(config)
             .with_local_host(HostId::new("host_replay_test"), "replay test")
+            .with_harness_homes(data.path().join("claude"), data.path().join("codex"))
             .without_title_agents()
             .with_catalog(Arc::new(crate::harnesses::StaticHarnessCatalog::with(
                 Arc::new(rein_harness::FakeHarness::new()),
@@ -8883,6 +8884,75 @@ mod tests {
                 } => found |= !results.is_empty(),
                 _ => {}
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn import_scan_and_start_leave_the_connection_free_and_recheck_the_grant() {
+        let (data, state, _) = replay_fixture().await;
+        let root = std::fs::canonicalize(data.path()).unwrap();
+        let dir = root.join("claude/projects/app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let prompt = serde_json::json!({"type":"user","cwd":root,"sessionId":"s","message":{"content":"Hello"}});
+        std::fs::write(dir.join("s.jsonl"), format!("{prompt}\n")).unwrap();
+        let host = state.hosts.local_id().clone();
+        let viewer = [53; 32];
+        state
+            .devices
+            .insert_scoped(
+                "import-client",
+                viewer,
+                vec![PairScope::View, PairScope::Approve],
+            )
+            .unwrap();
+        let (mut conn, mut rx) = replay_connection(&state, 1);
+        conn.origin = SessionOrigin::secure(viewer);
+        let mut events = state.import.subscribe();
+        // Neither reply can enter the queue until the grant is gone.
+        let held = conn.tx.clone().reserve_owned().await.unwrap();
+        for (id, body) in [
+            (1, ClientRequest::ScanSessionImports { host: host.clone() }),
+            (
+                2,
+                ClientRequest::ImportSessions {
+                    host: host.clone(),
+                    projects: vec![format!("path:{}", root.display())],
+                    submission_id: None,
+                },
+            ),
+        ] {
+            let request = serde_json::to_string(&ClientFrame { id, body }).unwrap();
+            assert!(conn.handle_text(&request).await.is_none());
+        }
+        let status = ClientFrame {
+            id: 3,
+            body: ClientRequest::SessionImportStatus { host },
+        };
+        assert!(
+            conn.handle_text(&serde_json::to_string(&status).unwrap())
+                .await
+                .is_some()
+        );
+        within("the accepted import", events.recv()).await.unwrap();
+        state.devices.remove("import-client").1.unwrap();
+        drop(held);
+        for _ in 0..2 {
+            let Some(Outbound::Text(text)) = within("refused import reply", rx.recv()).await else {
+                panic!("expected a grant refusal");
+            };
+            assert!(
+                matches!(
+                    serde_json::from_str::<ServerFrame>(&text).unwrap(),
+                    ServerFrame::Response {
+                        result: Err(ProtoError {
+                            code: ProtoErrorCode::Forbidden,
+                            ..
+                        }),
+                        ..
+                    }
+                ),
+                "{text}"
+            );
         }
     }
 

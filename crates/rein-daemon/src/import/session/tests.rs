@@ -10,6 +10,7 @@ use crate::threads::ThreadManagerOptions;
 
 struct Fixture {
     import: ImportService,
+    journal: SqliteJournal,
     manager: Arc<ThreadManager>,
     projects: Arc<ProjectService>,
     home: PathBuf,
@@ -21,13 +22,21 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_database(None).await
+    }
+
+    async fn with_database(path: Option<&Path>) -> Self {
         let dir = tempfile::tempdir().expect("home");
         let home = std::fs::canonicalize(dir.path()).expect("canonical home");
         let workspace = home.join("code/api");
         std::fs::create_dir_all(&workspace).expect("workspace");
         let host = HostId::new("host_import");
-        let journal: Arc<dyn Journal> =
-            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let sqlite = match path {
+            Some(path) => SqliteJournal::connect(path).await,
+            None => SqliteJournal::in_memory().await,
+        }
+        .expect("journal");
+        let journal: Arc<dyn Journal> = Arc::new(sqlite.clone());
         let catalog = StaticHarnessCatalog::with(Arc::new(FakeHarness::new()))
             .and(Arc::new(FakeHarness::new().with_kind(HarnessKind::Codex)));
         let manager = Arc::new(
@@ -60,6 +69,7 @@ impl Fixture {
         );
         Self {
             import,
+            journal: sqlite,
             manager,
             projects,
             home,
@@ -168,12 +178,19 @@ impl Fixture {
 
     /// Imports the whole project the way the person does.
     async fn import_project(&self) {
+        self.import_projects(vec![self.key()]).await;
+    }
+
+    async fn import_projects(&self, keys: Vec<String>) {
         let mut events = self.import.subscribe();
-        self.import
-            .start(vec![self.key()], None)
-            .await
-            .expect("start");
-        while events.recv().await.expect("progress").progress.running {}
+        self.import.start(keys, None).await.expect("start");
+        loop {
+            match events.recv().await {
+                Ok(event) if !event.progress.running => break,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(error) => panic!("progress stopped: {error}"),
+            }
+        }
     }
 }
 
@@ -306,9 +323,132 @@ async fn overlapping_imports_of_one_conversation_make_one_thread() {
 }
 
 #[tokio::test]
+async fn a_refused_claim_leaves_the_project_unregistered() {
+    let fixture = Fixture::new().await;
+    fixture.claude("T", Some("T"), "Help", 10);
+    let found = fixture.find(Some("T")).await.unwrap();
+    let pause = fixture.manager.pause_next_import_commit();
+    let (result, ()) = tokio::join!(fixture.import.import_session(found), async {
+        tokio::time::timeout(Duration::from_secs(10), pause.arrived())
+            .await
+            .unwrap();
+        let mut owner = crate::journal::ThreadMeta::for_tests(
+            ThreadId::new("th_owner"),
+            HostId::new("host_import"),
+            HarnessKind::ClaudeCode,
+            Utc::now(),
+        );
+        owner.resume_id = Some("T".into());
+        fixture.journal.upsert_thread(&owner).await.unwrap();
+        pause.release();
+    });
+    assert_eq!(result.unwrap_err().code, ProtoErrorCode::Conflict);
+    assert!(fixture.projects.list().await.is_empty());
+    assert!(fixture.import.claims().await.unwrap().keys.is_empty());
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_claim_cannot_send_a_rewinds_prompt_to_a_different_project() {
+    let fixture = Fixture::new().await;
+    let original = fixture.codex(Some("T"), "Original", 200);
+    fixture.import(Some("T")).await;
+    let elsewhere = fixture.home.join("other");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let other_key = format!("path:{}", elsewhere.display());
+    let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl");
+    write(
+        &rewind,
+        &[
+            serde_json::json!({"type":"session_meta","payload":{"id":"T","cwd":elsewhere}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Other"}}),
+        ],
+        10,
+    );
+    let found = fixture
+        .import
+        .find_session(&other_key, Some("T"), &fixture.caller)
+        .await
+        .unwrap();
+    let error = fixture.import.import_session(found).await.unwrap_err();
+    assert_eq!(error.code, ProtoErrorCode::Conflict);
+    assert_eq!(fixture.threads().await, 1);
+    // With the newer rewind removed, the original is authoritative again.
+    std::fs::remove_file(rewind).unwrap();
+    // Even when the claim and head agree, verify the rest before reuse.
+    let found = fixture.find(Some("T")).await.unwrap();
+    let body = std::fs::read_to_string(&original).unwrap();
+    let last = serde_json::json!({"type":"turn_context","payload":{"cwd":elsewhere}});
+    std::fs::write(original, format!("{body}{last}\n")).unwrap();
+    let error = fixture.import.import_session(found).await.unwrap_err();
+    assert_eq!(error.code, ProtoErrorCode::Conflict);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_batch_rejects_other_projects_even_in_the_middle_of_a_transcript() {
+    let fixture = Fixture::new().await;
+    let elsewhere = fixture.home.join("other");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let folder = fixture.home.join(".claude/projects/api");
+    for id in ["ends-elsewhere", "returns"] {
+        let mut records = vec![
+            serde_json::json!({"type":"user","cwd":fixture.workspace,"sessionId":id,
+                "message":{"content":"Help"}}),
+            serde_json::json!({"type":"assistant","cwd":elsewhere,
+                "message":{"content":"Another project"}}),
+        ];
+        if id == "returns" {
+            records.push(serde_json::json!({"type":"progress","cwd":fixture.workspace}));
+        }
+        write(&folder.join(format!("{id}.jsonl")), &records, 10);
+    }
+    let rollout = fixture.codex(Some("moved"), "Help", 20);
+    let body = std::fs::read_to_string(&rollout).unwrap();
+    let last = serde_json::json!({"type":"turn_context","payload":{"cwd":elsewhere}});
+    std::fs::write(rollout, format!("{body}{last}\n")).unwrap();
+    let mut events = fixture.import.subscribe();
+    fixture.import_project().await;
+    let mut saw_warning = false;
+    while let Ok(event) = events.try_recv() {
+        let warnings = &event.progress.warnings;
+        let count = warnings
+            .iter()
+            .filter(|warning| warning.as_str() == SkipReason::DifferentProject.message())
+            .count();
+        assert!(count <= 1, "a progress update repeated a warning");
+        saw_warning |= event.progress.running && count == 1;
+    }
+    assert!(saw_warning);
+    assert_eq!(fixture.threads().await, 0);
+    assert!(fixture.import.claims().await.unwrap().keys.is_empty());
+    assert_eq!(fixture.import.status().await.unwrap().skipped, 3);
+    assert!(fixture.projects.list().await.is_empty());
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_named_import_cannot_be_redirected_to_another_session_or_project() {
+    let fixture = Fixture::new().await;
+    let other = fixture.home.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    for (id, cwd) in [("B", &fixture.workspace), ("A", &other)] {
+        fixture.claude("saved", Some("A"), "Original", 300);
+        let found = fixture.find(Some("A")).await.unwrap();
+        fixture.claude_in(cwd, "saved", Some(id), "Replacement", 10);
+        let error = fixture.import.import_session(found).await.unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert_eq!(fixture.threads().await, 0);
+        assert!(fixture.projects.list().await.is_empty());
+        assert!(fixture.import.claims().await.unwrap().keys.is_empty());
+    }
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_id_past_the_head_and_a_copy_still_import_once() {
     let fixture = Fixture::new().await;
-    // The head reads 200 records; the id comes after them.
+    // The id comes after the ordinary 200-record head.
     let cwd = fixture.workspace.display().to_string();
     let mut records = vec![serde_json::json!({
         "type": "user", "cwd": cwd, "timestamp": "2026-11-20T10:00:00Z",
@@ -323,18 +463,128 @@ async fn an_id_past_the_head_and_a_copy_still_import_once() {
     write(&folder.join("copy-a.jsonl"), &records, 300);
     write(&folder.join("copy-b.jsonl"), &records, 200);
 
-    let first = fixture.import(Some("copy-a")).await;
+    fixture.claude("newest", Some("newest"), "Unrelated", 20);
+    assert_eq!(ids(&fixture.page(0, 10).await), ["newest", "late"]);
+    assert_eq!(
+        fixture.find(Some("copy-a")).await.unwrap_err().code,
+        ProtoErrorCode::NotFound
+    );
+    assert_eq!(fixture.threads().await, 0);
+    let first = fixture.import(Some("late")).await;
     assert!(first.created);
-    let copy = fixture.import(Some("copy-b")).await;
+    written(&folder.join("copy-a.jsonl"), 10);
+    let copy = fixture.import(None).await;
     assert_eq!(copy.thread_id, first.thread_id);
     assert!(!copy.created);
-    // From now on it goes by the id it was imported under, and by its file.
-    for name in ["late", "copy-a"] {
-        let again = fixture.import(Some(name)).await;
-        assert_eq!(again.thread_id, first.thread_id, "{name}");
-        assert!(!again.created);
-    }
+    let again = fixture.import(Some("late")).await;
+    assert_eq!(again.thread_id, first.thread_id);
+    assert!(!again.created);
     assert_eq!(fixture.threads().await, 1);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn command_only_files_leave_room_for_older_requests_and_are_rechecked() {
+    let fixture = Fixture::new().await;
+    fixture.claude("older", Some("older"), "Write the parser", 300);
+    for n in 0..MAX_CONVERSATIONS_PER_PROJECT {
+        let id = format!("clear-{n}");
+        write(
+            &fixture
+                .home
+                .join(format!(".claude/projects/api/{id}.jsonl")),
+            &[serde_json::json!({
+                "type": "user", "cwd": fixture.workspace, "sessionId": id,
+                "message": {"content": "<command-name>/clear</command-name>"},
+            })],
+            100,
+        );
+    }
+    assert_eq!(fixture.import.scan().await.projects[0].importable, 1);
+    fixture.import_project().await;
+    assert!(!fixture.import(Some("older")).await.created);
+    fixture.claude("clear-0", Some("clear-0"), "Follow up", 10);
+    assert_eq!(fixture.import.scan().await.projects[0].importable, 1);
+    fixture.import_project().await;
+    assert_eq!(fixture.threads().await, 2);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn other_projects_cannot_evict_a_projects_place_in_the_retry_order() {
+    let fixture = Fixture::new().await;
+    fixture.claude("old", Some("old"), "Oldest", 300);
+    let root = fixture.home.join(".claude/projects");
+    let elsewhere = fixture.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let mut keys = vec![fixture.key()];
+    // Fill the former shared history with failures in other projects.
+    let batches = MAX_DEFERRED / MAX_CONVERSATIONS_PER_PROJECT as usize;
+    for n in 0..=batches {
+        let (folder, workspace) = if n == 0 {
+            (root.join("api"), fixture.workspace.clone())
+        } else {
+            let workspace = fixture.home.join(format!("other-{n}"));
+            std::fs::create_dir_all(&workspace).unwrap();
+            keys.push(format!("path:{}", workspace.display()));
+            (root.join(format!("other-{n}")), workspace)
+        };
+        for index in 0..MAX_CONVERSATIONS_PER_PROJECT {
+            let id = format!("failed-{n}-{index}");
+            write(
+                &folder.join(format!("{id}.jsonl")),
+                &[
+                    serde_json::json!({"type":"user","sessionId":id,"cwd":workspace,"message":{"content":"Help"}}),
+                    serde_json::json!({"type":"progress","cwd":elsewhere}),
+                ],
+                50,
+            );
+        }
+    }
+    fixture.import_projects(keys).await;
+    assert_eq!(fixture.threads().await, 0);
+    for n in 1..=batches {
+        std::fs::remove_dir_all(root.join(format!("other-{n}"))).unwrap();
+    }
+    let scan = fixture.import.scan_outcome().await;
+    assert!(
+        scan.groups[&fixture.key()].files[0]
+            .candidate
+            .path
+            .ends_with("old.jsonl")
+    );
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_retry_reaches_older_files_even_when_the_failure_is_past_the_head() {
+    let fixture = Fixture::new().await;
+    fixture.claude("older", Some("older"), "Bring me in", 300);
+    let folder = fixture.home.join(".claude/projects/api");
+    let forbidden = fixture.home.join("Downloads");
+    std::fs::create_dir_all(&forbidden).unwrap();
+    for n in 0..MAX_CONVERSATIONS_PER_PROJECT {
+        let id = format!("late-{n}");
+        let path = folder.join(format!("{id}.jsonl"));
+        let first = serde_json::json!({
+            "type": "user", "cwd": fixture.workspace, "sessionId": id,
+            "message": {"content": "Help"},
+        });
+        let last = serde_json::json!({"type":"progress", "cwd":forbidden});
+        std::fs::write(&path, format!("{first}\n{}{last}\n", "{}\n".repeat(200))).unwrap();
+        written(&path, 100);
+    }
+    fixture.import_project().await;
+    assert_eq!(fixture.threads().await, 0);
+    assert!(fixture.import.claims().await.unwrap().keys.is_empty());
+    fixture.claude("late-0", Some("late-0"), "Fixed", 10);
+    let scan = fixture.import.scan_outcome().await;
+    let files = &scan.groups[&fixture.key()].files;
+    assert_eq!(files.len(), MAX_CONVERSATIONS_PER_PROJECT as usize);
+    assert!(files[0].candidate.path.ends_with("late-0.jsonl"));
+    assert!(files[1].candidate.path.ends_with("older.jsonl"));
+    fixture.import_project().await;
+    assert_eq!(fixture.threads().await, 2);
     fixture.manager.shutdown().await;
 }
 
@@ -431,9 +681,59 @@ async fn the_project_imports_protections_hold_for_one_conversation() {
     let path = fixture.home.join(".claude/projects/api/clear.jsonl");
     let first = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("{}\n", first.lines().next().unwrap())).unwrap();
-    let found = fixture.find(Some("clear")).await.expect("its head");
-    let error = fixture.import.import_session(found).await.unwrap_err();
+    let error = fixture.find(Some("clear")).await.unwrap_err();
     assert!(error.message.contains("only commands"), "{error:?}");
+    assert_eq!(fixture.threads().await, 1);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_batch_reads_the_whole_ownership_list_once() {
+    for count in [1, MAX_CONVERSATIONS_PER_PROJECT] {
+        let fixture = Fixture::new().await;
+        for n in 0..count {
+            let id = format!("session-{n}");
+            fixture.claude(&id, Some(&id), "Help", 100);
+        }
+        let reads = || {
+            fixture
+                .journal
+                .ownership_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = reads();
+        fixture.import_project().await;
+        assert_eq!(reads() - before, 1);
+        assert_eq!(fixture.threads().await, count as usize);
+        fixture.manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn ownership_acquired_or_retired_after_discovery_uses_the_parsed_id() {
+    let fixture = Fixture::new().await;
+    fixture.claude("one", Some("one"), "Help", 100);
+    let first = fixture.import(Some("one")).await;
+    let mut meta = fixture.manager.thread_meta(&first.thread_id).await.unwrap();
+    fixture.claude("copy", Some("late"), "Continue", 20);
+    let found = fixture.find(None).await.unwrap();
+    for resume in [Some("late".to_owned()), None] {
+        meta.resume_id = resume;
+        fixture.journal.upsert_thread(&meta).await.unwrap();
+        let error = fixture
+            .import
+            .import_session(found.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert!(
+            !fixture
+                .journal
+                .owns_session(ImportSource::Codex, "late")
+                .await
+                .unwrap()
+        );
+    }
     assert_eq!(fixture.threads().await, 1);
     fixture.manager.shutdown().await;
 }
@@ -459,6 +759,53 @@ async fn a_rein_threads_own_session_is_not_imported() {
     assert_eq!(newest.session.session_id.as_deref(), Some("other"));
     let error = fixture.find(Some("live")).await.unwrap_err();
     assert_eq!(error.code, ProtoErrorCode::Conflict);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_codex_rename_is_used_for_discovery_and_both_import_paths() {
+    let fixture = Fixture::new().await;
+    fixture.codex(Some("a"), "First request", 50);
+    fixture.codex(Some("b"), "Second request", 100);
+    fixture.claude("a", Some("a"), "Claude request", 200);
+    let index = fixture.home.join(".codex/session_index.jsonl");
+    write(
+        &index,
+        &[
+            serde_json::json!({"id":"a","thread_name":"Saved A"}),
+            serde_json::json!({"id":"b","thread_name":"Saved B"}),
+        ],
+        10,
+    );
+    let page = fixture.page(0, 10).await;
+    let titles: Vec<_> = page
+        .sessions
+        .iter()
+        .map(|s| s.title.as_deref().unwrap())
+        .collect();
+    assert_eq!(titles, ["Saved A", "Saved B", "Claude request"]);
+    let first = fixture.import(Some("a")).await;
+    assert_eq!(
+        fixture
+            .manager
+            .thread_meta(&first.thread_id)
+            .await
+            .unwrap()
+            .title,
+        "Saved A"
+    );
+    fixture.import_project().await;
+    let second = fixture.import(Some("b")).await;
+    assert!(!second.created);
+    assert_eq!(
+        fixture
+            .manager
+            .thread_meta(&second.thread_id)
+            .await
+            .unwrap()
+            .title,
+        "Saved B"
+    );
     fixture.manager.shutdown().await;
 }
 
@@ -501,7 +848,7 @@ async fn a_lookup_reads_a_bounded_number_of_heads_and_says_so() {
     fixture.claude("b", Some("b"), "Port the importer", 300);
     fixture.claude("c", Some("c"), "Tune the cache", 200);
     let mut lookup = fixture.import.lookup().await.unwrap();
-    lookup.max_heads = 2;
+    lookup.window = 2;
     let page = lookup.page(&fixture.key(), 0, 10).unwrap();
     assert_eq!(ids(&page), ["c", "b"]);
     assert!(
@@ -509,7 +856,7 @@ async fn a_lookup_reads_a_bounded_number_of_heads_and_says_so() {
             .iter()
             .any(|warning| warning.contains("2 newest"))
     );
-    // A file named after the session is read first, however old it is.
+    // A file named after the session remains reachable beyond the window.
     assert!(
         lookup
             .find(&fixture.key(), Some("a"), &fixture.caller)
@@ -528,8 +875,133 @@ fn a_file_name_carries_the_whole_session_id() {
     assert!(named("/p/abc.jsonl", "abc"));
     assert!(named("/p/rollout-2026-11-20T10-00-00-abc.jsonl", "abc"));
     assert!(named("/p/base_abc.jsonl", "abc"));
+    assert!(named("/p/base_abc.jsonl.zst", "abc"));
+    assert!(named("/p/rollout-abc_rewound.jsonl.zst", "abc"));
+    assert!(!named("/p/rollout-xabc_rewound.jsonl", "abc"));
     assert!(!named("/p/xabc.jsonl", "abc"));
     assert!(!named("/p/abc-2.jsonl", "abc"));
+}
+
+#[tokio::test]
+async fn an_equal_time_rewind_wins_in_the_picker_and_both_import_paths() {
+    for batch in [false, true] {
+        let fixture = Fixture::new().await;
+        let original = fixture.codex(Some("T"), "Discarded", 10);
+        let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl");
+        let body = std::fs::read_to_string(&original).unwrap();
+        let prefix = body.find('\n').unwrap() + 1;
+        write(
+            &rewind,
+            &[
+                serde_json::json!({"type":"session_meta","payload":{
+                    "id":"T","cwd":fixture.workspace,
+                    "history_base":{"thread_id":"T","end_byte_offset":prefix}
+                }}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Rewound"}}),
+            ],
+            10,
+        );
+        let time = std::fs::metadata(&original).unwrap().modified().unwrap();
+        File::options()
+            .write(true)
+            .open(&rewind)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let page = fixture.page(0, 10).await;
+        assert_eq!(ids(&page), ["T"]);
+        assert_eq!(page.sessions[0].title.as_deref(), Some("Rewound"));
+        if batch {
+            fixture.import_project().await;
+        }
+        let imported = fixture.import(Some("T")).await;
+        assert_eq!(imported.created, !batch);
+        let meta = fixture
+            .manager
+            .thread_meta(&imported.thread_id)
+            .await
+            .unwrap();
+        assert_eq!(meta.title, "Rewound");
+        assert_eq!(fixture.threads().await, 1);
+        fixture.manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn importing_by_id_uses_the_rewind_shown_in_the_picker() {
+    for compressed in [false, true] {
+        let fixture = Fixture::new().await;
+        let original = fixture.codex(Some("T"), "After rewind", 10);
+        let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl");
+        std::fs::rename(&original, &rewind).unwrap();
+        if compressed {
+            let archive = input::compressed_copy(&rewind);
+            std::fs::remove_file(&rewind).unwrap();
+            if let Err(SkipReason::MissingDecoder) =
+                codex::peek(&archive, &Budget::new(MAX_FILE_BYTES))
+            {
+                fixture.manager.shutdown().await;
+                return;
+            }
+        }
+        fixture.codex(Some("T"), "Discarded", 300);
+        let page = fixture.page(0, 10).await;
+        assert_eq!(ids(&page), ["T"]);
+        assert_eq!(page.sessions[0].title.as_deref(), Some("After rewind"));
+        let imported = fixture.import(Some("T")).await;
+        let meta = fixture
+            .manager
+            .thread_meta(&imported.thread_id)
+            .await
+            .unwrap();
+        assert_eq!(meta.title, "After rewind");
+        fixture.manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn plain_and_compressed_copies_share_one_session_and_claim() {
+    let fixture = Fixture::new().await;
+    let path = fixture.codex(Some("older"), "Port the importer", 300);
+    let compressed = input::compressed_copy(&path);
+    if let Err(SkipReason::MissingDecoder) = codex::peek(&compressed, &Budget::new(MAX_FILE_BYTES))
+    {
+        fixture.manager.shutdown().await;
+        return;
+    }
+    let found = fixture.find(Some("older")).await.unwrap();
+    assert_eq!(found.file.candidate.path, compressed);
+    assert_eq!(ids(&fixture.page(0, 10).await), ["older"]);
+    fixture.import_project().await;
+    assert_eq!(fixture.threads().await, 1);
+    assert!(!fixture.import(Some("older")).await.created);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_bad_compressed_tail_cannot_claim_a_valid_head() {
+    let fixture = Fixture::new().await;
+    let path = fixture.codex(Some("damaged"), "Try again", 10);
+    let compressed = input::compressed_copy(&path);
+    std::fs::remove_file(&path).unwrap();
+    let found = match fixture.find(Some("damaged")).await {
+        Ok(found) => found,
+        Err(error) if error.message.contains("requires zstd") => {
+            fixture.manager.shutdown().await;
+            return;
+        }
+        Err(error) => panic!("{error:?}"),
+    };
+    let data = std::fs::read(&compressed).unwrap();
+    let mut broken = data.clone();
+    broken.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+    std::fs::write(&compressed, broken).unwrap();
+    assert!(fixture.import.import_session(found).await.is_err());
+    assert!(fixture.import.claims().await.unwrap().keys.is_empty());
+    assert_eq!(fixture.threads().await, 0);
+    std::fs::write(&compressed, data).unwrap();
+    assert!(fixture.import(Some("damaged")).await.created);
+    fixture.manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -578,4 +1050,282 @@ async fn a_cut_is_journaled_but_never_part_of_handoff_history() {
             .all(|message| !message.text.contains("Import skipped"))
     );
     fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn clones_of_the_same_remote_are_separate_for_lookup_and_import() {
+    let f = Fixture::new().await;
+    let other = f.home.join("clone");
+    for path in [&f.workspace, &other] {
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        std::fs::write(
+            path.join(".git/config"),
+            "[remote \"origin\"]\nurl = https://github.com/acme/api.git\n",
+        )
+        .unwrap();
+    }
+    f.claude("one", Some("one"), "First checkout", 200);
+    f.claude_in(&other, "two", Some("two"), "Other checkout", 10);
+    let scan = f.import.scan().await;
+    assert_eq!(scan.projects.len(), 2);
+    assert!(
+        scan.projects
+            .iter()
+            .all(|p| p.name == "acme/api" && p.importable == 1)
+    );
+    assert_eq!(ids(&f.page(0, 10).await), ["one"]);
+    assert_eq!(
+        f.find(None).await.unwrap().session.session_id.as_deref(),
+        Some("one")
+    );
+    assert!(f.find(Some("two")).await.is_err());
+    f.import_project().await;
+    assert_eq!(f.threads().await, 1);
+    let registered = f.projects.list().await;
+    assert_eq!(registered.len(), 1);
+    assert_eq!(normalise_path(Path::new(&registered[0].path)), f.workspace);
+    f.manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_non_git_folder_and_its_alias_are_one_project() {
+    let f = Fixture::new().await;
+    let alias = f.home.join("alias");
+    std::os::unix::fs::symlink(&f.workspace, &alias).unwrap();
+    let file = f.claude_in(&alias, "via-link", Some("via-link"), "Through alias", 10);
+    f.claude("direct", Some("direct"), "Direct", 200);
+    let body = std::fs::read_to_string(&file).unwrap();
+    let last = serde_json::json!({"type":"progress", "cwd":f.workspace});
+    std::fs::write(&file, format!("{body}{last}\n")).unwrap();
+    let scan = f.import.scan().await;
+    assert_eq!(scan.projects.len(), 1);
+    assert_eq!(scan.projects[0].key, f.key());
+    f.import_project().await;
+    assert_eq!(f.threads().await, 2);
+    assert_eq!(f.projects.list().await.len(), 1);
+    std::fs::remove_file(alias).unwrap();
+    assert!(
+        f.import
+            .scan()
+            .await
+            .warnings
+            .iter()
+            .any(|w| w.contains("could not be resolved"))
+    );
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_rewind_never_falls_back_to_discarded_turns() {
+    let f = Fixture::new().await;
+    let original = f.codex(Some("T"), "Discarded", 200);
+    let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl");
+    let other = f.home.join("elsewhere");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut rows = vec![
+        serde_json::json!({"type":"session_meta","payload":{"id":"T","cwd":f.workspace}}),
+        serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Repaired"}}),
+        serde_json::json!({"type":"turn_context","payload":{"cwd":other}}),
+    ];
+    write(&rewind, &rows, 10);
+    for _ in 0..2 {
+        assert_eq!(f.import.scan().await.projects[0].importable, 1);
+        f.import_project().await;
+        assert_eq!(f.threads().await, 0);
+        assert!(f.import.claims().await.unwrap().keys.is_empty());
+        assert!(!f.import.status().await.unwrap().warnings.is_empty());
+    }
+    rows.pop();
+    write(&rewind, &rows, 10);
+    f.import_project().await;
+    let done = f.import(Some("T")).await;
+    assert!(!done.created);
+    assert_eq!(
+        f.manager.thread_meta(&done.thread_id).await.unwrap().title,
+        "Repaired"
+    );
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_compressed_rewind_withholds_its_original() {
+    let f = Fixture::new().await;
+    let original = f.codex(Some("T"), "Discarded", 200);
+    let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl.zst");
+    std::fs::write(&rewind, b"broken").unwrap();
+    f.claude("other", Some("T"), "Same id in another harness", 20);
+    let scan = f.import.scan().await;
+    assert!(!scan.warnings.is_empty());
+    assert_eq!(scan.projects[0].importable, 1);
+    f.import_project().await;
+    assert_eq!(f.threads().await, 1);
+    assert!(
+        !f.journal
+            .owns_session(ImportSource::Codex, "T")
+            .await
+            .unwrap()
+    );
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unchanged_idless_preview_is_read_once_across_list_lookup_and_start() {
+    let f = Fixture::new().await;
+    let file = f.claude("copy", None, "Before", 200);
+    let old = std::fs::metadata(&file).unwrap().modified().unwrap();
+    assert_eq!(f.import.scan().await.projects.len(), 1);
+    assert_eq!(
+        f.page(0, 10).await.sessions[0].title.as_deref(),
+        Some("Before")
+    );
+    f.find(Some("copy")).await.unwrap();
+    assert_eq!(f.import.cache.reads(), 1);
+    f.claude("copy", None, "Longer prompt", 100);
+    File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(
+        f.page(0, 10).await.sessions[0].title.as_deref(),
+        Some("Longer prompt")
+    );
+    f.claude("copy", None, "Newest prompt", 10);
+    assert_eq!(
+        f.page(0, 10).await.sessions[0].title.as_deref(),
+        Some("Newest prompt")
+    );
+    f.import_project().await;
+    assert_eq!(f.import.cache.reads(), 3);
+    assert_eq!(f.threads().await, 1);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_cached_head_cannot_claim_another_session_at_the_same_size_and_time() {
+    let f = Fixture::new().await;
+    let path = f.claude("copy", Some("A"), "Help", 10);
+    let old = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(ids(&f.page(0, 10).await), ["A"]);
+    f.claude("copy", Some("B"), "Help", 10);
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    f.import_project().await;
+    assert!(f.import.claims().await.unwrap().keys.is_empty());
+    assert_eq!(f.threads().await, 0);
+    assert_eq!(ids(&f.page(0, 10).await), ["B"]);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_grant_revoked_during_discovery_cannot_start_a_batch() {
+    let f = Fixture::new().await;
+    f.claude("one", Some("one"), "Hello", 10);
+    let error = f
+        .import
+        .start_checked(vec![f.key()], None, || {
+            assert_eq!(f.import.cache.reads(), 1);
+            Err(ProtoError::plain(
+                ProtoErrorCode::Forbidden,
+                "grant revoked",
+            ))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ProtoErrorCode::Forbidden);
+    assert!(f.import.status().await.is_none());
+    assert_eq!(f.threads().await, 0);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn named_lookup_uses_the_newer_renamed_copy_shown_in_the_picker() {
+    let f = Fixture::new().await;
+    f.claude("T", Some("T"), "Original", 300);
+    let copy = f.claude("renamed", Some("T"), "Updated", 200);
+    f.claude("other", Some("other"), "Other", 10);
+    let mut lookup = f.import.lookup().await.unwrap();
+    lookup.window = 2;
+    let page = lookup.page(&f.key(), 0, 10).unwrap();
+    assert_eq!(page.sessions[1].title.as_deref(), Some("Updated"));
+    // Selection cannot depend on whether the preview is still cached.
+    lookup.cache = cache::HeadCache::default();
+    assert_eq!(
+        lookup
+            .find(&f.key(), Some("T"), &f.caller)
+            .unwrap()
+            .file
+            .candidate
+            .path,
+        copy
+    );
+    let imported = f.import(Some("T")).await;
+    let meta = f.manager.thread_meta(&imported.thread_id).await.unwrap();
+    assert_eq!(meta.title, "Updated");
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restart_finishes_the_registration_after_the_import_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("import.db");
+    let mut f = Fixture::with_database(Some(&db)).await;
+    std::fs::create_dir_all(f.workspace.join(".git")).unwrap();
+    let subfolder = f.workspace.join("src");
+    std::fs::create_dir_all(&subfolder).unwrap();
+    let path = f.claude_in(&subfolder, "one", Some("one"), "Help", 10);
+    let found = f.find(Some("one")).await.unwrap();
+    let mut remaining = MAX_PROJECT_BYTES;
+    let request = prepare(
+        &found.file,
+        &f.import.host,
+        &f.home,
+        &mut remaining,
+        &f.import.cache,
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap();
+    assert!(f.manager.import_thread(request).await.unwrap());
+    // Stop between the journal commit and the separate project-list write.
+    assert!(f.projects.list().await.is_empty());
+    f.manager.shutdown().await;
+    std::fs::remove_file(path).unwrap();
+    f.import.journal = Arc::new(SqliteJournal::connect(&db).await.unwrap());
+    f.import.recover_projects().await;
+    let projects = f.projects.list().await;
+    assert_eq!(projects.len(), 1);
+    assert_eq!(normalise_path(Path::new(&projects[0].path)), f.workspace);
+    assert_eq!(f.import.journal.list_threads().await.unwrap().len(), 1);
+    f.projects.remove(&projects[0].id).await.unwrap();
+    f.import.recover_projects().await;
+    assert!(
+        f.projects.list().await.is_empty(),
+        "the user removed this project"
+    );
+}
+
+#[tokio::test]
+async fn completed_imports_never_restore_a_removed_project_on_startup() {
+    for batch in [true, false] {
+        let f = Fixture::new().await;
+        f.claude("one", Some("one"), "Help", 10);
+        if batch {
+            f.import_project().await;
+        } else {
+            f.import(Some("one")).await;
+        }
+        let projects = f.projects.list().await;
+        f.projects.remove(&projects[0].id).await.unwrap();
+        f.import.recover_projects().await;
+        assert!(f.projects.list().await.is_empty());
+        f.manager.shutdown().await;
+    }
 }

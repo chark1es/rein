@@ -15,16 +15,30 @@ that holds the conversation. Ask a full-access agent to find it with
 `conversation_import_scan`. The first call lists projects. A second call
 with the chosen `project_key` lists individual sessions. Pass that key and
 the exact `session_id` to `conversation_import`. Omitting the ID picks the
-most recent session in the project.
+most recent session in the project. If the full transcript names another
+session or project, rein stops before creating a thread or sending the
+optional prompt. When a session was imported earlier, rein also checks
+that the existing thread still belongs to the selected checkout before
+returning it.
+
+The picker and named import check the same 1,999 newest transcript files
+in order. A named lookup can use the last slot in its 2,000-file allowance
+to check an older file that carries the requested ID in its name. A renamed
+copy shown in the picker still takes precedence over an older file.
 
 A new thread starts with approvals required. An optional `prompt` continues
 the conversation, so finish any work in the original app first. Repeating
 the import reuses the thread but sends the prompt again. Omit the prompt
-when checking whether the import succeeded.
+when checking whether the import succeeded. For a named session the imported
+history is a snapshot. A second import does not append messages written later
+in the original app.
 
 The agent import tool skips sessions already used by rein, including those retired by a
 worktree move, rewind or provider switch. This history begins when the updated daemon first
 opens the journal. It cannot recover session IDs that had already been discarded.
+A project scan reads the ownership list once. In the transaction that creates
+the thread, rein checks the provider and session ID from the full transcript
+against both active and retired sessions.
 
 ## Where conversations come from
 
@@ -33,18 +47,32 @@ opens the journal. It cannot recover session IDs that had already been discarded
   resolves it (a `~` is expanded; a relative value is taken from the process's
   working directory) and an override that cannot be resolved is reported in the
   import list instead of being ignored.
-- **Codex** reads `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl`, defaulting
-  to `~/.codex/sessions`. `CODEX_HOME` is resolved the same way.
+- **Codex** reads `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl` and
+  `.jsonl.zst` rollouts, defaulting to `~/.codex/sessions`. `CODEX_HOME` is
+  resolved the same way. Compressed history needs the `zstd` command on
+  the daemon's PATH. If it is missing, the scan warns. A compressed
+  rewind still takes precedence over the turns it discarded. To name a
+  conversation, rein looks up the latest nonblank name saved for that exact session ID in the last 4 MiB of
+  `<CODEX_HOME>/session_index.jsonl`. Without a match it uses the first
+  request. A later import leaves the existing thread's name alone.
 
-rein scans both folders together and sorts the combined results by last write
-time, newest first. Conversations are grouped by the folder they ran in. A git checkout groups all of
-its conversations, including those in linked worktrees, under the main checkout;
-a GitHub `origin` names the group `owner/name`. Folders that are not git
-repositories are listed under "Other folders". Conversations under
-`~/Downloads` are not offered, including when that folder is a symlink or the
-path is spelled with a Windows extended-length prefix. The working folder the
-full parse finds is checked against that rule too, not just the one its first
-record named.
+rein scans both folders together and uses the newest copy of each session
+before applying project limits or retry order. A Codex rewind takes
+precedence over the original when their write times are equal. If a rewind
+cannot be imported, rein leaves the session unclaimed. Repair the rewind
+and try again. This prevents discarded turns from returning.
+
+The project key identifies the main checkout by its canonical path.
+Linked worktrees and subdirectories share that key. Two clones of the same
+GitHub repository appear separately, even when both display the same
+`owner/name`. Folders outside Git appear under "Other folders". A folder
+and a symbolic link to it count as one project. The scan warns when it
+cannot resolve a folder.
+
+Conversations under `~/Downloads` are excluded, including when that folder
+is a symlink or the path has a Windows extended-length prefix. Both project
+and individual imports check the full transcript and skip conversations
+that switch between different checkouts.
 
 An imported conversation from a linked worktree keeps the worktree as its
 working folder, because that is where a native resume has to run. It is listed
@@ -64,8 +92,10 @@ Import is best effort and keeps the useful conversation without tool noise:
 - the conversation's title and working folder, and its model when the transcript
   records one.
 
-If a conversation exceeds 200 visible messages, a notice at each gap names
-the omitted message numbers and the original total. These notices remain in
+Leading Claude commands and context blocks do not take the first request’s
+place in a long conversation. If a conversation exceeds 200 visible
+messages, a notice at each gap names the omitted message numbers and the
+original total. These notices remain in
 the thread after a restart. Search and agent handoffs skip them.
 
 Tool calls, attachments, reasoning and harness setup context are left out. For
@@ -80,31 +110,65 @@ indentation and trailing newline included; only the comparison used for dedupe
 is trimmed. A rewound Codex rollout declares a byte prefix of the rollout it
 replaced, and that prefix streams before the rollout's own records, so the
 original request and reply stay in the imported conversation; when the prefix
-cannot be read the rollout is imported on its own. For Claude Code, a whole
-harness element is recognised by its
-content block — a command or notification must be complete, so a prompt that
+is missing the rollout is imported on its own. Offsets for compressed history
+count decoded bytes. A corrupt or truncated compressed stream, including a
+rewind base, stops that import before a thread is created. Both the decoded
+rollout and its inherited history count toward the project byte limit.
+
+For Claude Code, rein recognises a harness element by its content block.
+A command or notification must be complete, so a prompt that
 merely begins with `<task-notification` is still a prompt. Slash commands and
 `!` shell commands are kept exactly as typed, while their output, background
 task notices and interruption markers are not. A conversation that only ran
 commands is skipped; one whose person asked something is kept even when no reply
-arrived yet.
+arrived yet. A request queued while Claude was answering stays where it was
+written. Errors marked by Claude as synthetic stay out of the transcript
+and the handoff. A reply without model information is still kept. For a title,
+rein prefers a saved custom or AI title (up to 200 characters), then the
+first real request. It skips complete leading system reminders and IDE
+context when naming the thread and keeps them in the message.
 
 Malformed records are ignored, and unreadable or empty conversations are skipped.
 Records are streamed one at a time: a record larger than the text worth keeping
 is read past its attachment or tool output, so a short prompt is never lost to a
 screenshot beside it. Discovery reads the same streamed records, so a prompt
-sharing a record with a multi-megabyte attachment is still offered. A conversation is skipped with a warning when its
-transcript is over 4 GiB, when the kept text and metadata need more than 32 MiB,
-when any single record is longer than 48 MiB — the person's text, a tool result
-or an attachment alike, not only user text — or when it has more than 100,000
-records. Retention stops the moment that limit is crossed: the kept window and a
-turn's pending text are released at once, so one oversized conversation cannot
-grow memory toward the size of its file. Each import attempt reads at most 100
-conversations and 4 GiB per project, newest first, and only counts conversations
-that are not already imported and whose head showed a visible message. Once a
-project's quota is full, the rest of that project's Claude Code transcripts are
-not read at all; one already imported is still recognised and keeps its place in
-the project's count, including one that names no session id. A path-keyed
+sharing a record with a multi-megabyte attachment is still offered. A conversation
+is skipped with a warning when its transcript is over 4 GiB, when the kept text
+and metadata need more than 32 MiB, when any single record is longer than
+48 MiB (including a tool result or attachment), or when it has more than 100,000
+message records. Setup and accounting records do not use the message allowance.
+A separate ceiling of 1,000,000 lines bounds decoding work, including malformed
+lines and any inherited rollout history. Retention stops the moment the kept
+text limit is crossed. The kept window and a turn's pending text are released
+at once, so one oversized conversation cannot grow memory toward the size of
+its file.
+
+Each import attempt reads at most 100 conversations and 4 GiB per project,
+newest first. Only conversations with a visible request or reply that have
+yet to be imported count toward these limits. Discovery
+looks past the first 200 records when it has seen only setup or commands,
+or when a transcript has yet to name its session. A renamed copy
+therefore appears under its original session ID when one is available.
+
+Scans and starts run in the background so the connection can still handle
+other requests. The daemon keeps up to 4,096 small previews in memory and
+reuses them while each file's path, size and modification time match.
+Import reads the transcript again and checks its identity before creating
+a thread. The daemon rechecks a remote client's permissions before starting
+an import and before sending its reply.
+
+Command-only files leave room for older requests and are checked again on
+the next scan. If the full read or import fails, the daemon gives untried
+files priority on the next project import, then retries failures in order
+of their last attempt, oldest first. It remembers up to 2,000 failed
+file revisions per project until restart. A change in size or modification
+time makes a file eligible as a new revision.
+
+Once a project's quota is full, rein normally stops reading heads in that
+Claude Code folder. For a project with pending retries, rein checks the
+remaining previews to identify the newest copies before reordering files.
+The full import still has the same limits. Previously imported transcripts still count toward the project
+total, including those that name no session ID. A path-keyed
 transcript counts only while its size and content fingerprint still match what
 was imported, so one that grew or was rewritten is not counted as the old file;
 every claim stored for the path is checked, so a transcript imported, rewritten
@@ -123,9 +187,14 @@ reached.
 shows everything, with **Select all** and **Select none**. A project that is
 already in rein is not checked again.
 
-Starting an import adds any project that is new and creates one thread per
-conversation. Each source file's identity (its session id, or its path with size
-and content fingerprint when it names none) is recorded, so running the import
+An import creates one thread per conversation. A new project is added only
+after its first thread is created. The same transaction records the project
+folder until registration succeeds. If the daemon stops between those steps,
+it finishes registration at the next startup without rereading the transcript.
+Removing a project after registration keeps it out of the sidebar.
+
+Each source file's identity (its session ID, or its path with size and
+content fingerprint when it names none) is recorded, so running the import
 again only adds conversations rein has not seen. The stored identity names the
 kind of claim it is — `session:` before a session id, `path:` before a file — so
 a session id that is spelled exactly like a path key still counts as the session
@@ -133,11 +202,10 @@ it is. A database written before kinds were stored is upgraded once, inside one
 write transaction when the journal opens: every claim is read first and written
 back under its own key with its own thread and path, so two claims can never
 merge, and a session whose id is spelled like a path key takes its kind from the
-import metadata its thread already stores. The id used for the claim comes
-from the full parse, not the scan's head, so two differently named copies whose
-session id sits in a later record still import once. The scan also checks the
-identity stored for each transcript, not only the one its head revealed, so an
-already imported conversation is not listed again. A transcript that named no
+import metadata its thread already stores. The full parse must confirm the ID
+found during discovery, even when the file still has its previous size and
+modification time. The scan also checks each transcript against the journal
+so an imported conversation is not offered again. A transcript that named no
 id keeps its path, size and content fingerprint as its identity, so one that
 keeps growing is offered again as a new conversation. The stored identity hides
 a transcript by path only when the head names no session of its own, or names the

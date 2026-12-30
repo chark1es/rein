@@ -16,10 +16,9 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{ImportSource, MessageRole};
 use serde::Deserialize;
 
-use super::record::{Content, RawText, Record, RecordReader};
+use super::record::{Content, RawText, RecordBudget, RecordReader};
 use super::{
-    History, KeptMessage, ParsedConversation, Peek, SkipReason, derive_title, open_reader,
-    parse_time,
+    Budget, History, KeptMessage, ParsedConversation, Peek, SkipReason, derive_title, parse_time,
 };
 
 /// Reads just enough of a transcript to group it by folder.
@@ -27,24 +26,19 @@ use super::{
 /// Uses the same streaming record reader as the import, so a record with a
 /// multi-megabyte attachment beside a short prompt still shows its prompt; a
 /// fixed line cap would hide the conversation from discovery altogether.
-pub(crate) fn peek(path: &Path) -> Option<Peek> {
-    let mut records = RecordReader::new(open_reader(path).ok()?);
-    let mut count = 0;
+pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
+    let mut records = RecordReader::new(head.open(path)?);
+    let mut budget = RecordBudget::default();
     let mut cwd: Option<PathBuf> = None;
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
-    let mut first_prompt: Option<String> = None;
-    loop {
-        let outcome = records.next::<TranscriptRecord>();
-        count += 1;
-        if count > 200 {
+    let mut commands = false;
+    let mut titles = Titles::default();
+    // A copy's filename can be unrelated to its identity. Only use that
+    // fallback after a bounded read establishes that no record has an id.
+    while budget.need_head(has_visible) || session_id.is_none() {
+        let Some(record) = budget.next::<TranscriptRecord>(&mut records)? else {
             break;
-        }
-        let record = match outcome {
-            Ok(Record::Parsed(record)) => record,
-            Ok(Record::End) => break,
-            Ok(Record::Blank | Record::Malformed | Record::OverLimit) => continue,
-            Err(_) => break,
         };
         if cwd.is_none()
             && let Some(value) = record
@@ -63,21 +57,28 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
                 .filter(|session| !session.is_empty())
                 .map(str::to_owned);
         }
-        if !has_visible && record.is_visible_message() {
-            has_visible = true;
-        }
-        if first_prompt.is_none() {
-            first_prompt = record.prompt_title();
+        titles.observe(&record);
+        if (!has_visible || titles.request.is_none())
+            && let Some(turn) = record.turn()
+        {
+            titles.observe_request(&turn);
+            match turn {
+                Turn::User(user) if !user.is_prompt => commands = true,
+                _ => has_visible = true,
+            }
         }
     }
-    let cwd = cwd?;
+    let cwd = cwd.ok_or(SkipReason::NoWorkingDirectory)?;
+    if commands && !has_visible {
+        return Err(SkipReason::OnlyCommands);
+    }
     let named_session = session_id.is_some();
-    Some(Peek {
+    Ok(Peek {
         cwd,
         session_id: session_id.or_else(|| file_session(path)),
         named_session,
         has_visible,
-        first_prompt,
+        first_prompt: titles.finish(),
     })
 }
 
@@ -101,6 +102,18 @@ struct TranscriptRecord {
     #[serde(rename = "isCompactSummary")]
     is_compact_summary: Option<bool>,
     message: Option<TranscriptMessage>,
+    attachment: Option<Attachment>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Attachment {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    command_mode: Option<String>,
+    is_meta: Option<bool>,
+    #[serde(default, deserialize_with = "Content::deserialize")]
+    prompt: Option<Content>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -118,68 +131,142 @@ impl TranscriptRecord {
             || self.is_compact_summary == Some(true)
     }
 
-    /// The first line of what the person asked in this record.
-    fn prompt_title(&self) -> Option<String> {
-        if self.is_hidden() || self.kind.as_deref() != Some("user") {
+    /// Both discovery and import see a queued prompt where Claude wrote it,
+    /// even if it never appears as an ordinary user message.
+    fn turn(&self) -> Option<Turn<'_>> {
+        if self.is_hidden() {
             return None;
         }
-        let turn = claude_user_text(self.message.as_ref()?.content.as_ref()?)?;
-        Some(derive_title(&turn.text)).filter(|title| turn.is_prompt && !title.is_empty())
-    }
-
-    /// Whether this record carries a visible message, used to tell a real
-    /// conversation from a session that only wrote setup metadata.
-    fn is_visible_message(&self) -> bool {
-        if self.is_hidden() {
-            return false;
-        }
-        if !matches!(self.kind.as_deref(), Some("user" | "assistant")) {
-            return false;
-        }
-        self.message
-            .as_ref()
-            .and_then(|message| message.content.as_ref())
-            .is_some_and(|content| !content.visible_text().is_empty())
+        let content = match self.kind.as_deref()? {
+            "user" => self.message.as_ref()?.content.as_ref()?,
+            "attachment" => {
+                let attachment = self.attachment.as_ref()?;
+                if attachment.kind.as_deref() != Some("queued_command")
+                    || attachment.command_mode.as_deref() != Some("prompt")
+                    || attachment.is_meta == Some(true)
+                {
+                    return None;
+                }
+                attachment.prompt.as_ref()?
+            }
+            "assistant" => {
+                let message = self.message.as_ref()?;
+                let model = message
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty());
+                // Only an explicit marker identifies a CLI diagnostic.
+                // Older transcripts omit the model even on real replies.
+                if model == Some(SYNTHETIC_MODEL) {
+                    return None;
+                }
+                let text = message.content.as_ref()?.visible_text();
+                return (!text.is_empty()).then_some(Turn::Reply { text, model });
+            }
+            _ => return None,
+        };
+        claude_user_text(content)
+            .filter(|turn| !turn.text.trim().is_empty())
+            .map(Turn::User)
     }
 }
 
+enum Turn<'a> {
+    User(UserTurn),
+    Reply {
+        text: String,
+        model: Option<&'a str>,
+    },
+}
+
+#[derive(Default)]
+struct Titles {
+    custom: Option<String>,
+    ai: Option<String>,
+    request: Option<String>,
+}
+
+impl Titles {
+    fn observe(&mut self, record: &TranscriptRecord) {
+        if let Some(value) = record.ai_title.as_deref().map(str::trim)
+            && !value.is_empty()
+        {
+            self.ai = saved_title(value);
+        }
+        // Claude can flush an AI title after a rename. Only an empty rename
+        // clears a saved custom title.
+        if let Some(value) = record.custom_title.as_deref().map(str::trim) {
+            self.custom = saved_title(value);
+        }
+    }
+
+    fn observe_request(&mut self, turn: &Turn<'_>) {
+        if self.request.is_none()
+            && let Turn::User(user) = turn
+            && user.is_prompt
+        {
+            let title = derive_title(without_context(&user.text));
+            self.request = (!title.is_empty()).then_some(title);
+        }
+    }
+
+    fn finish(self) -> Option<String> {
+        self.custom.or(self.ai).or(self.request)
+    }
+}
+
+/// Identify the request for naming and retention. The message itself
+/// keeps every byte of context.
+fn without_context(mut text: &str) -> &str {
+    const BLOCKS: &[(&str, &str)] = &[
+        ("<system-reminder>", "</system-reminder>"),
+        ("<ide_opened_file>", "</ide_opened_file>"),
+        ("<ide_selection>", "</ide_selection>"),
+    ];
+    while let Some(rest) = BLOCKS.iter().find_map(|(open, close)| {
+        let body = text.trim_start().strip_prefix(open)?;
+        let (_, rest) = body.split_once(close)?;
+        Some(rest)
+    }) {
+        text = rest;
+    }
+    text.trim_start()
+}
+
 /// Parses one conversation, streaming its records one at a time.
-pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
-    let reader = open_reader(path)?;
+#[cfg(test)]
+fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
+    parse_with_budget(path, &Budget::new(super::MAX_FILE_BYTES))
+}
+
+pub(super) fn parse_with_budget(
+    path: &Path,
+    bytes: &Budget,
+) -> Result<ParsedConversation, SkipReason> {
+    let reader = bytes.open(path)?;
     let fallback = file_time(path);
     let mut records = RecordReader::new(reader);
-    let mut count = 0usize;
+    let mut budget = RecordBudget::default();
     let mut cwd: Option<PathBuf> = None;
     // The transcript's own records name the conversation; the file name is only
     // a fallback for one that records no id.
     let mut session_id: Option<String> = None;
     let mut model: Option<String> = None;
-    let mut custom_title: Option<Option<String>> = None;
-    let mut ai_title: Option<String> = None;
+    let mut titles = Titles::default();
     let mut last_seen: Option<DateTime<Utc>> = None;
     let mut history = History::new();
     let mut has_model_reply = false;
     let mut has_real_prompt = false;
 
-    loop {
-        let record = match records.next::<TranscriptRecord>() {
-            Ok(Record::Parsed(record)) => record,
-            Ok(Record::End) => break,
-            Ok(Record::Blank | Record::Malformed) => continue,
-            // A record too long to read cannot be kept whole; skipping the
-            // conversation with a warning beats silently dropping its turn.
-            Ok(Record::OverLimit) => return Err(SkipReason::TooMuchText),
-            Err(_) => return Err(SkipReason::Unreadable),
-        };
-        count += 1;
-        super::record_limit(count)?;
+    while let Some(record) = budget.next::<TranscriptRecord>(&mut records)? {
         if let Some(value) = record
             .cwd
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            cwd = Some(PathBuf::from(value));
+            super::observe_cwd(&mut cwd, value)?;
         }
         // The first id names the conversation. A transcript concatenated from
         // two sessions keeps the first, exactly as `peek` and the discovery
@@ -193,60 +280,34 @@ pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
         {
             session_id = Some(value.to_owned());
         }
-        if let Some(value) = record.ai_title.as_deref() {
-            let value = value.trim();
-            if !value.is_empty() {
-                ai_title = Some(value.to_owned()).filter(|title| title_is_visible(title));
-            }
-        }
-        if let Some(value) = record.custom_title.as_deref() {
-            let value = value.trim();
-            // Claude flushes the AI title after a rename; an empty rename clears
-            // the custom title.
-            custom_title = Some(if value.is_empty() || !title_is_visible(value) {
-                None
-            } else {
-                Some(value.to_owned())
-            });
-        }
+        titles.observe(&record);
         if let Some(at) = parse_time(record.timestamp.as_deref()) {
             last_seen = Some(last_seen.map_or(at, |seen| seen.max(at)));
         }
-        if record.is_hidden() {
-            continue;
-        }
-        let kind = record.kind.as_deref().unwrap_or_default();
-        if kind != "user" && kind != "assistant" {
-            continue;
-        }
-        let Some(message) = record.message else {
+        let Some(turn) = record.turn() else {
             continue;
         };
-        let Some(content) = message.content else {
-            continue;
-        };
-        let text = content.visible_text();
-        if text.is_empty() {
-            continue;
-        }
+        budget.message()?;
+        titles.observe_request(&turn);
         let at = parse_time(record.timestamp.as_deref()).unwrap_or(fallback);
-        let (role, text) = if kind == "user" {
-            let Some(turn) = claude_user_text(&content) else {
-                continue;
-            };
-            if turn.is_prompt {
-                has_real_prompt = true;
+        let (role, text, request) = match turn {
+            Turn::User(user) => {
+                has_real_prompt |= user.is_prompt;
+                let request = user.is_prompt && !without_context(&user.text).is_empty();
+                (MessageRole::User, user.text, request)
             }
-            (MessageRole::User, turn.text)
-        } else {
-            let recorded = message.model.as_deref().map(str::trim).unwrap_or_default();
-            if !recorded.is_empty() && recorded != SYNTHETIC_MODEL {
-                model = Some(recorded.to_owned());
+            Turn::Reply {
+                text,
+                model: recorded,
+            } => {
+                if let Some(recorded) = recorded {
+                    model = Some(recorded.to_owned());
+                }
                 has_model_reply = true;
+                (MessageRole::Assistant, text, false)
             }
-            (MessageRole::Assistant, text)
         };
-        history.push(KeptMessage { role, text, at });
+        history.push_message(KeptMessage { role, text, at }, request);
     }
 
     let Some(cwd) = cwd else {
@@ -258,12 +319,8 @@ pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
         return Err(SkipReason::OnlyCommands);
     }
     let first_message_at = history.first_at();
-    let first_user = history.first_text();
-    let title = custom_title
-        .flatten()
-        .or(ai_title)
-        .or_else(|| first_user.as_deref().map(derive_title))
-        .filter(|title| !title.trim().is_empty())
+    let title = titles
+        .finish()
         .unwrap_or_else(|| "Imported thread".to_owned());
     let gaps = history.gaps();
     let messages = history.finish()?;
@@ -420,18 +477,23 @@ fn is_visible_block(kind: &str) -> bool {
     matches!(kind, "" | "text" | "input_text" | "output_text")
 }
 
-/// A saved title that is really a user turn's markup is not shown as a title.
-fn title_is_visible(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed == "[Request interrupted by user]"
-        || trimmed == "[Request interrupted by user for tool use]"
+/// Apply the thread rename limit before a saved title can be held in a
+/// session list. Never use a command or interruption marker as a name.
+fn saved_title(value: &str) -> Option<String> {
+    if value.is_empty()
+        || value == "[Request interrupted by user]"
+        || value == "[Request interrupted by user for tool use]"
+        || parse_wrappers(value).is_some()
     {
-        return false;
+        return None;
     }
-    parse_wrappers(trimmed).is_none()
+    let mut chars = value.chars();
+    let mut title: String = chars.by_ref().take(200).collect();
+    if chars.next().is_some() {
+        title.pop();
+        title.push('…');
+    }
+    Some(title)
 }
 
 fn file_session(path: &Path) -> Option<String> {
@@ -481,6 +543,157 @@ mod tests {
             value["message"]["model"] = json!(model);
         }
         value
+    }
+
+    #[test]
+    fn queued_prompts_keep_their_place_and_can_start_a_conversation() {
+        let queued = |prompt: serde_json::Value| {
+            json!({
+                "type": "attachment", "cwd": "/home/user/code/api",
+                "timestamp": "2026-11-20T10:00:02Z",
+                "attachment": {"type":"queued_command", "commandMode":"prompt", "prompt": prompt}
+            })
+        };
+        let follow = queued(json!("  and the docs\n"));
+        let (_dir, path) = write_transcript(std::slice::from_ref(&follow));
+        let head = peek(&path, &Budget::new(super::super::MAX_FILE_BYTES)).unwrap();
+        assert!(head.has_visible);
+        assert_eq!(head.first_prompt.as_deref(), Some("and the docs"));
+        let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.title, "and the docs");
+        assert_eq!(
+            parsed.messages[0].at,
+            parse_time(Some("2026-11-20T10:00:02Z")).unwrap()
+        );
+
+        let mut lines = vec![
+            record("user", "Start", None),
+            follow,
+            queued(json!([{"type":"image"}, {"type":"text","text":"Then finish"}])),
+            queued(json!("<task-notification>done</task-notification>")),
+        ];
+        for flag in ["isSidechain", "isMeta", "isCompactSummary"] {
+            let mut hidden = queued(json!("hidden"));
+            hidden[flag] = json!(true);
+            lines.push(hidden);
+        }
+        for (key, value) in [
+            ("isMeta", json!(true)),
+            ("commandMode", json!("bash")),
+            ("type", json!("notification")),
+        ] {
+            let mut hidden = queued(json!("hidden"));
+            hidden["attachment"][key] = value;
+            lines.push(hidden);
+        }
+        lines.push(record("assistant", "done", None));
+        let (_dir, path) = write_transcript(&lines);
+        let parsed = parse(&path).unwrap();
+        let texts: Vec<_> = parsed.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["Start", "  and the docs\n", "Then finish", "done"]);
+    }
+
+    #[test]
+    fn only_the_title_skips_leading_context_and_commands() {
+        let request =
+            " <ide_selection>code</ide_selection>\n<ide_opened_file>lib</ide_opened_file> Fix it\n";
+        let mut lines = vec![
+            record("user", "<command-name>/clear</command-name>", None),
+            record("user", "<system-reminder>info</system-reminder>", None),
+            record("user", request, None),
+        ];
+        for expected in ["Fix it", "Saved", "Automatic"] {
+            let (_dir, path) = write_transcript(&lines);
+            let parsed = parse(&path).unwrap();
+            assert_eq!(parsed.title, expected);
+            assert_eq!(
+                peek(&path, &Budget::new(super::super::MAX_FILE_BYTES))
+                    .unwrap()
+                    .first_prompt
+                    .as_deref(),
+                Some(expected)
+            );
+            assert_eq!(parsed.messages[2].text, request);
+            if expected == "Fix it" {
+                lines.push(json!({"customTitle":"Saved"}));
+                lines.push(json!({"aiTitle":"Automatic"}));
+            } else {
+                lines.push(json!({"customTitle":""}));
+            }
+        }
+        for literal in [
+            "<system-reminder>unfinished",
+            "`<ide_selection>code</ide_selection>`",
+        ] {
+            assert_eq!(without_context(literal), literal);
+        }
+    }
+
+    #[test]
+    fn commands_and_context_do_not_displace_the_first_request_in_a_long_thread() {
+        let request = "<ide_selection>code</ide_selection>\n  Keep this request\n";
+        let mut lines = vec![
+            record("user", "<command-name>/clear</command-name>", None),
+            record("user", "<system-reminder>context</system-reminder>", None),
+            record("user", request, None),
+        ];
+        for n in 1..=202 {
+            lines.push(record("assistant", &format!("answer {n}"), None));
+        }
+        let (_dir, path) = write_transcript(&lines);
+        let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.title, "Keep this request");
+        assert_eq!(parsed.messages.len(), 200);
+        assert_eq!(parsed.messages[0].text, request);
+        assert_eq!(parsed.messages[1].text, "answer 4");
+        assert_eq!(parsed.messages[199].text, "answer 202");
+        let gaps: Vec<_> = parsed
+            .gaps
+            .iter()
+            .map(|g| (g.before, g.start, g.end))
+            .collect();
+        assert_eq!(gaps, [(0, 1, 2), (1, 4, 6)]);
+    }
+
+    #[test]
+    fn long_saved_names_are_bounded_in_both_the_picker_and_the_thread() {
+        let request = record("user", "Keep the request", None);
+        let name = "界".repeat(200);
+        assert_eq!(saved_title(&name).as_deref(), Some(name.as_str()));
+        let expected = format!("{}…", "界".repeat(199));
+        for key in ["customTitle", "aiTitle"] {
+            let mut title = json!({});
+            title[key] = json!(name.repeat(20));
+            let (_dir, path) = write_transcript(&[request.clone(), title]);
+            let head = peek(&path, &Budget::new(super::super::MAX_FILE_BYTES)).unwrap();
+            assert_eq!(head.first_prompt.as_deref(), Some(expected.as_str()));
+            let parsed = parse(&path).unwrap();
+            assert_eq!(parsed.title, expected);
+            assert_eq!(parsed.messages[0].text, "Keep the request");
+        }
+    }
+
+    #[test]
+    fn a_local_error_is_left_out_but_the_prompt_and_retry_survive() {
+        let mut lines = vec![
+            record("user", "Help", None),
+            record("assistant", "Invalid API key", Some("<synthetic>")),
+        ];
+        let (_dir, path) = write_transcript(&lines);
+        let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.messages[0].text, "Help");
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.model, None);
+        lines.push(record("assistant", "No model field", None));
+        lines.push(record("assistant", "done", Some("sonnet")));
+        let (_dir, path) = write_transcript(&lines);
+        let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.messages.len(), 3);
+        assert_eq!(parsed.messages[1].text, "No model field");
+        assert_eq!(parsed.messages[1].role, MessageRole::Assistant);
+        assert_eq!(parsed.messages[2].text, "done");
+        assert_eq!(parsed.messages[2].role, MessageRole::Assistant);
+        assert_eq!(parsed.model.as_deref(), Some("sonnet"));
     }
 
     #[test]
@@ -661,6 +874,26 @@ mod tests {
         );
         std::fs::write(&path, body).expect("transcript");
         assert_eq!(parse(&path).err(), Some(SkipReason::TooMuchText));
+    }
+
+    #[test]
+    fn progress_does_not_spend_the_message_allowance() {
+        let (_dir, path) = write_transcript(&[]);
+        let prompt = record("user", "Help", None);
+        let progress = "{\"type\":\"progress\"}\n".repeat(super::super::MAX_RECORDS + 1);
+        let reply = record("assistant", "OK", None);
+        std::fs::write(&path, format!("{progress}{prompt}\n{reply}\n")).unwrap();
+        assert!(
+            peek(&path, &Budget::new(super::super::MAX_FILE_BYTES))
+                .unwrap()
+                .has_visible
+        );
+        assert_eq!(parse(&path).unwrap().messages.len(), 2);
+
+        let extra = "{\"type\":\"user\",\"message\":{\"content\":\"go\"}}\n"
+            .repeat(super::super::MAX_RECORDS);
+        std::fs::write(&path, format!("{prompt}\n{extra}")).unwrap();
+        assert_eq!(parse(&path).unwrap_err(), SkipReason::TooManyRecords);
     }
 
     #[test]

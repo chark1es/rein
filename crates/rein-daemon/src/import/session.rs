@@ -53,7 +53,7 @@ pub(crate) struct SavedSession {
     pub(crate) source: ImportSource,
     /// The harness's own id. A transcript that records none cannot be named.
     pub(crate) session_id: Option<String>,
-    /// The first line of its first request.
+    /// Its saved name or the first line of its first request.
     pub(crate) title: Option<String>,
     /// When its transcript was last written.
     pub(crate) last_active: DateTime<Utc>,
@@ -79,7 +79,8 @@ pub(crate) struct FoundSession {
     file: ConversationFile,
     /// The identity the transcript's head gives it.
     head_key: String,
-    named_session: bool,
+    /// A file-name fallback is provisional unless explicitly selected.
+    check_id: bool,
 }
 
 /// The thread one conversation became.
@@ -97,26 +98,30 @@ struct Walk {
     project: Option<SessionProject>,
     /// Transcripts that cannot be imported, and why.
     unusable: Vec<(PathBuf, String)>,
-    /// It ended at [`MAX_HEADS`].
+    /// The picker window ended before all transcripts were seen.
     capped: bool,
 }
 
 /// Everything a lookup reads, so it can run off the async runtime.
 struct Lookup {
+    cache: cache::HeadCache,
+    cancel: Cancel,
     home: PathBuf,
     claude_home: PathBuf,
     codex_home: PathBuf,
     imported: ImportedSources,
     /// The conversations rein's threads run, by source key.
     owned: HashSet<String>,
-    max_heads: usize,
+    /// Both paths see this many newest files. One more head is reserved
+    /// for looking up an older transcript by filename.
+    window: usize,
 }
 
 impl Lookup {
     /// Visits the project's conversations, newest first, until `visit` breaks.
-    /// With `named`, transcripts whose file carries that id come first. The
-    /// second argument says whether a rein thread already runs the
-    /// conversation without having imported it.
+    /// A filename can locate a session beyond the preview limit, but it
+    /// cannot outrank a newer copy. The second argument says whether a
+    /// rein thread already runs the conversation without having imported it.
     fn walk(
         &self,
         project_key: &str,
@@ -124,20 +129,39 @@ impl Lookup {
         warnings: &mut Vec<String>,
         mut visit: impl FnMut(FoundSession, bool) -> ControlFlow<()>,
     ) -> Walk {
-        let mut candidates = discover_all(&self.claude_home, &self.codex_home, warnings);
-        if let Some(id) = named {
-            // Stable, so equal ones keep their order.
-            candidates.sort_by_key(|candidate| !file_names_session(&candidate.path, id));
-        }
+        let candidates = discover_all(&self.claude_home, &self.codex_home, warnings, &self.cancel);
         let mut walk = Walk {
-            capped: candidates.len() > self.max_heads,
+            capped: candidates.len() > self.window,
             ..Walk::default()
         };
-        let mut identities = HashMap::new();
-        for candidate in candidates.into_iter().take(self.max_heads) {
-            let located = match examine(&candidate, &self.home, &self.imported, &mut identities) {
+        let mut heads = Heads {
+            cache: self.cache.clone(),
+            cancel: self.cancel.clone(),
+            ..Heads::default()
+        };
+        let names = Arc::new(names::CodexNames::new(&self.codex_home));
+        let mut older = named;
+        for (index, candidate) in candidates.into_iter().enumerate() {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            if index >= self.window {
+                let Some(id) = older else { break };
+                if !file_names_session(&candidate.path, id) {
+                    continue;
+                }
+                older = None;
+            }
+            let located = match examine(&candidate, &self.home, &self.imported, &mut heads) {
                 Examined::Located(located) => *located,
                 Examined::Hidden => continue,
+                Examined::Commands => {
+                    if named.is_some_and(|id| file_names_session(&candidate.path, id)) {
+                        walk.unusable
+                            .push((candidate.path, SkipReason::OnlyCommands.message().into()));
+                    }
+                    continue;
+                }
                 Examined::Unusable(warning) => {
                     walk.unusable.push((candidate.path, warning));
                     continue;
@@ -146,24 +170,34 @@ impl Lookup {
             if located.key != project_key {
                 continue;
             }
-            let project = walk.project.get_or_insert_with(|| SessionProject {
+            let project = SessionProject {
                 key: located.key.clone(),
                 name: located.name.clone(),
                 path: located.path.display().to_string(),
-            });
+            };
+            walk.project.get_or_insert_with(|| project.clone());
             let owned = located.claim.is_none() && self.owned.contains(&located.head_key);
+            let codex_names = (candidate.source == ImportSource::Codex).then(|| Arc::clone(&names));
+            let session_id = located
+                .claim
+                .as_deref()
+                .and_then(|claim| claimed_session(candidate.source, claim))
+                .or(located.peek.session_id);
+            let title = codex_names
+                .as_ref()
+                .and_then(|names| names.get(session_id.as_deref()))
+                .map(str::to_owned)
+                .or_else(|| {
+                    located
+                        .peek
+                        .first_prompt
+                        .map(|title| rein_forge::redact(&title))
+                });
             let found = FoundSession {
                 session: SavedSession {
                     source: candidate.source,
-                    session_id: located
-                        .claim
-                        .as_deref()
-                        .and_then(|claim| claimed_session(candidate.source, claim))
-                        .or(located.peek.session_id),
-                    title: located
-                        .peek
-                        .first_prompt
-                        .map(|title| rein_forge::redact(&title)),
+                    session_id,
+                    title,
                     last_active: candidate.mtime,
                     thread_id: located
                         .claim
@@ -171,16 +205,16 @@ impl Lookup {
                         .and_then(|claim| self.imported.threads.get(claim))
                         .cloned(),
                 },
-                project: project.clone(),
+                project,
                 file: ConversationFile {
-                    source: candidate.source,
-                    path: candidate.path,
-                    size: candidate.size,
+                    identity: Some(blake3::hash(located.head_key.as_bytes())),
+                    candidate,
                     already_imported: located.claim.is_some(),
-                    project_path: located.project_path,
+                    codex_names,
+                    project: ProjectLocation { root: located.path },
                 },
                 head_key: located.head_key,
-                named_session: located.peek.named_session,
+                check_id: named.is_some() || located.peek.named_session,
             };
             if visit(found, owned).is_break() {
                 // What lies beyond was not needed.
@@ -216,7 +250,7 @@ impl Lookup {
         if walk.capped {
             warnings.push(format!(
                 "Only the {} newest transcripts on this computer were read; name an older conversation by its session id.",
-                self.max_heads
+                self.window
             ));
         }
         warnings.extend(walk.unusable.into_iter().map(|(_, warning)| warning));
@@ -241,7 +275,9 @@ impl Lookup {
         let mut result = None;
         let walk = self.walk(project_key, session_id, &mut Vec::new(), |found, owned| {
             match session_id {
-                Some(id) if !found.is_called(id) => return ControlFlow::Continue(()),
+                Some(id) if found.session.session_id.as_deref() != Some(id) => {
+                    return ControlFlow::Continue(());
+                }
                 Some(_) if owned => {
                     result = Some(Err(runs_in_rein()));
                     return ControlFlow::Break(());
@@ -281,7 +317,7 @@ impl Lookup {
         let hint = if walk.capped {
             format!(
                 "Only the {} newest transcripts on this computer were read.",
-                self.max_heads
+                self.window
             )
         } else {
             "Scan again; the transcript may have been removed.".to_owned()
@@ -291,17 +327,10 @@ impl Lookup {
 }
 
 impl FoundSession {
-    /// Whether `id` names this conversation, as its transcript's head or the
-    /// stored claim spells it.
-    fn is_called(&self, id: &str) -> bool {
-        self.session.session_id.as_deref() == Some(id)
-            || self.head_key == session_key(self.file.source, id)
-    }
-
     /// What copies of one conversation share.
     fn identity(&self) -> String {
         match &self.session.session_id {
-            Some(id) => session_key(self.file.source, id),
+            Some(id) => session_key(self.file.candidate.source, id),
             None => self.head_key.clone(),
         }
     }
@@ -322,12 +351,24 @@ fn claimed_session(source: ImportSource, claim: &str) -> Option<String> {
 }
 
 /// Whether a transcript's file name carries `id`: Claude Code names the file
-/// after the session, Codex ends the name with it.
+/// after the session. A Codex rewind adds a rollout id after the session
+/// id, so both the original and its rewinds must keep their mtime order.
 fn file_names_session(path: &Path, id: &str) -> bool {
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
-        .and_then(|stem| stem.strip_suffix(id))
-        .is_some_and(|rest| rest.is_empty() || rest.ends_with(['-', '_']))
+    let Some(stem) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(codex::rollout_stem)
+    else {
+        return false;
+    };
+    let names_id = |name: &str| {
+        name.strip_suffix(id)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with(['-', '_']))
+    };
+    names_id(stem)
+        || stem
+            .rsplit_once('_')
+            .is_some_and(|(base, rollout)| !rollout.is_empty() && names_id(base))
 }
 
 fn runs_in_rein() -> ProtoError {
@@ -335,6 +376,14 @@ fn runs_in_rein() -> ProtoError {
         ProtoErrorCode::Conflict,
         "That conversation is a rein thread's own, so there is nothing to import.",
         "Continue the thread instead.",
+    )
+}
+
+fn changed_session() -> ProtoError {
+    ProtoError::new(
+        ProtoErrorCode::Conflict,
+        "The saved conversation no longer matches the selected session or project.",
+        "Scan again before importing it.",
     )
 }
 
@@ -359,6 +408,7 @@ impl ImportService {
         limit: usize,
     ) -> Result<Option<SessionPage>, ProtoError> {
         let lookup = self.lookup().await?;
+        let _stop = StopOnDrop(lookup.cancel.clone());
         let key = project_key.to_owned();
         let mut page = tokio::task::spawn_blocking(move || lookup.page(&key, offset, limit))
             .await
@@ -381,6 +431,7 @@ impl ImportService {
         except: &ThreadId,
     ) -> Result<FoundSession, ProtoError> {
         let lookup = self.lookup().await?;
+        let _stop = StopOnDrop(lookup.cancel.clone());
         let key = project_key.to_owned();
         let session = session_id.map(str::to_owned);
         let except = except.clone();
@@ -399,44 +450,41 @@ impl ImportService {
         found: FoundSession,
     ) -> Result<ImportedSession, ProtoError> {
         let _one_at_a_time = self.single.lock().await;
-        let existing = |thread_id: &ThreadId| ImportedSession {
-            thread_id: thread_id.clone(),
-            created: false,
-            warnings: Vec::new(),
-        };
-        let imported = self.claims().await?;
-        if let Some(thread_id) = imported
-            .claim(&found.file.path, &found.head_key, found.named_session)
-            .and_then(|claim| imported.threads.get(claim))
-        {
-            return Ok(existing(thread_id));
+        let mut remaining = MAX_PROJECT_BYTES;
+        let request = prepare(
+            &found.file,
+            &self.host,
+            &self.home,
+            &mut remaining,
+            &self.cache,
+        )
+        .await
+        .map_err(|failure| match failure {
+            ImportFailure::Skipped(SkipReason::DifferentProject | SkipReason::DifferentSession) => {
+                changed_session()
+            }
+            ImportFailure::Skipped(reason) => nothing_to_import(reason.message()),
+            ImportFailure::Failed => nothing_to_import("its transcript could not be read"),
+        })?
+        .ok_or_else(|| nothing_to_import("there is nothing in it to import"))?;
+        if found.check_id && request.resume_id != found.session.session_id {
+            return Err(changed_session());
         }
-        let request = prepare(&found.file, &self.host, &self.home)
-            .await
-            .map_err(|failure| match failure {
-                ImportFailure::Skipped(reason) => nothing_to_import(reason.message()),
-                ImportFailure::Failed => nothing_to_import("its transcript could not be read"),
-            })?
-            .ok_or_else(|| nothing_to_import("there is nothing in it to import"))?;
-        // The full parse can find a session id the head did not show.
         let key = request.source_key.clone();
         let imported = self.claims().await?;
         if let Some(thread_id) = imported.threads.get(&key) {
-            return Ok(existing(thread_id));
+            return self
+                .reuse_import(thread_id.clone(), &found.file.project)
+                .await;
         }
-        if self.owned().await?.contains(&key) {
-            return Err(runs_in_rein());
-        }
-        let mut warnings = Vec::new();
-        let project = &found.project;
-        if !self
-            .projects
-            .list()
-            .await
-            .iter()
-            .any(|registered| registered.path == project.path)
+        if let Some(id) = request.resume_id.as_deref()
+            && self
+                .journal
+                .owns_session(request.source, id)
+                .await
+                .map_err(internal)?
         {
-            warnings.extend(add_project(&self.projects, project.path.clone(), &project.name).await);
+            return Err(runs_in_rein());
         }
         let start_id = format!(
             "{AGENT_LAUNCH_PREFIX}import:{}",
@@ -450,18 +498,72 @@ impl ImportService {
                 tracing::warn!(%error, "could not create an imported thread");
                 internal("That conversation could not be turned into a thread.")
             })?;
-        // `created` is false when the person's import took it in the meantime;
-        // the claim names the thread either way.
-        let thread_id = self
-            .claims()
-            .await?
-            .threads
-            .remove(&key)
-            .ok_or_else(|| internal("The imported thread could not be found."))?;
+        // A concurrent import leaves a claim. If a regular thread took the
+        // session instead, the transaction rejected our claim entirely.
+        let thread_id = self.claims().await?.threads.remove(&key).ok_or_else(|| {
+            if created {
+                internal("The imported thread could not be found.")
+            } else {
+                runs_in_rein()
+            }
+        })?;
+        if !created {
+            return self.reuse_import(thread_id, &found.file.project).await;
+        }
+        let mut warnings = Vec::new();
+        let project = &found.project;
+        if !self
+            .projects
+            .list()
+            .await
+            .iter()
+            .any(|registered| registered.path == project.path)
+        {
+            warnings.extend(add_project(&self.projects, project.path.clone(), &project.name).await);
+        }
+        if warnings.is_empty() {
+            registration::finished(self.journal.as_ref(), &project.path).await;
+        }
         Ok(ImportedSession {
             thread_id,
             created,
             warnings,
+        })
+    }
+
+    /// A rewind can carry the original id into a different checkout. The
+    /// caller may send a prompt to the returned thread, so verify its actual
+    /// workspace as well as the project recorded for the sidebar.
+    async fn reuse_import(
+        &self,
+        thread_id: ThreadId,
+        project: &ProjectLocation,
+    ) -> Result<ImportedSession, ProtoError> {
+        let meta = self
+            .threads
+            .thread_meta(&thread_id)
+            .await
+            .ok_or_else(changed_session)?;
+        let grouping = meta.project_path();
+        let project = project.clone();
+        let home = self.home.clone();
+        tokio::task::spawn_blocking(move || {
+            project
+                .verify(Path::new(&meta.workspace_path), &home)
+                .map_err(|_| changed_session())?;
+            if let Some(path) = grouping
+                && normalise_path(Path::new(&path)) != normalise_path(&project.root)
+            {
+                return Err(changed_session());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(internal)??;
+        Ok(ImportedSession {
+            thread_id,
+            created: false,
+            warnings: Vec::new(),
         })
     }
 
@@ -481,12 +583,14 @@ impl ImportService {
 
     async fn lookup(&self) -> Result<Lookup, ProtoError> {
         Ok(Lookup {
+            cache: self.cache.clone(),
+            cancel: Cancel::new(),
             home: self.home.clone(),
             claude_home: self.claude_home.clone(),
             codex_home: self.codex_home.clone(),
             imported: self.claims().await?,
             owned: self.owned().await?,
-            max_heads: MAX_HEADS,
+            window: MAX_HEADS - 1,
         })
     }
 }
