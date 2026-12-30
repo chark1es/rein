@@ -221,7 +221,6 @@ import {
   nextExpiry,
   noteAccepted,
   noteRefusal,
-  noteReplaced,
   onRefusalsChange,
   refusalOf,
   refuses,
@@ -5129,14 +5128,6 @@ function noteRefusedBy(key: MachineKey): void {
   noteRefusal(key, { name, host });
   sweepRefused();
   if (sshIdOf(key) === null) retryRefusedLater();
-}
-
-/** Another pairing is about to take the place of this device's own, kept under `target`. */
-export function notePairingReplaced(target: string): void {
-  const slice = sliceFor(LOCAL_MACHINE);
-  const host = slice?.localHostId ?? null;
-  const known = getState().machines[LOCAL_MACHINE]?.name;
-  noteReplaced(target, { name: known ?? (host ? slice?.hosts[host]?.name : null) ?? "", host });
 }
 
 /** One this tab is connected to accepts this device, whatever another tab was told. */

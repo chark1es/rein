@@ -14,7 +14,7 @@ import {
   peekSecret,
   setSecret,
 } from "@/lib/platform/secrets";
-import { forgetSavedTarget } from "@/lib/store/cache/instance";
+import { leaveReplacedPairing } from "@/lib/store/cache/instance";
 import { markColdStart, markFrame, markResume } from "./connectTiming";
 import { directEndpointUrl, normalizeSecureUrl } from "./endpoint";
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
@@ -364,7 +364,7 @@ export function pinnedDaemonKey(): string | null {
  */
 export function notePinReplaced(next: string): void {
   const previous = storedPinKey();
-  if (previous !== null && previous !== next) void forgetSavedTarget(`paired:${previous}`);
+  if (previous !== null && previous !== next) void leaveReplacedPairing(`paired:${previous}`);
 }
 
 /** A direct computer as this device knows it: where it is, its key and its name. */
@@ -427,9 +427,10 @@ function storedPinKey(): string | null {
  * identity key stays, so a later pairing reuses it.
  */
 export async function forgetDirectPairing(): Promise<void> {
-  // What was saved from that daemon goes with it (ADR-094).
+  // What was saved from that daemon goes with it (ADR-094). Another way in takes
+  // its place, so the person's words for it stay (ADR-323).
   const pinned = storedPinKey();
-  if (pinned !== null) await forgetSavedTarget(`paired:${pinned}`);
+  if (pinned !== null) await leaveReplacedPairing(`paired:${pinned}`);
   for (const key of [PIN_KEY, PENDING_KEY, SESSION_KEY, PAIRING_URI_KEY]) {
     await deleteSecret(key);
   }

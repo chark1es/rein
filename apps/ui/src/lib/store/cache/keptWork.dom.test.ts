@@ -290,6 +290,23 @@ describe("work kept on this device", () => {
     expect(rows()).toMatchObject([{ text: "words", origin: null }]);
   });
 
+  it("keeps the words for a computer whose pairing another one replaced", async () => {
+    const page = await openPage();
+    const { noteKeptComputer } = await import("../keptComputers");
+    const studio = { way: "local", name: "studio", hosts: ["host_studio"] };
+    noteKeptComputer("journal:a", { ...studio, pinned: "paired:key_a" });
+    const owner = await page.reach("journal:a", "paired:key_a");
+    page.kept.write(owner, ["a"], "words|theirs");
+    await page.kept.flush();
+    await page.leaveReplacedPairing("paired:key_a");
+    // The transport says it again as it dials and shakes hands.
+    await page.leaveReplacedPairing("paired:key_a");
+    expect(rows()).toMatchObject([{ text: "words", origin: null }]);
+    expect(page.refusalOf("paired:key_a")).toMatchObject({ name: "studio", replaced: true });
+    const { result } = renderHook(() => page.useUnsentWork("paired:key_a"));
+    await waitFor(() => expect(result.current.unsent).toMatchObject([{ text: "words" }]));
+  });
+
   it("is purged whichever window wrote it", async () => {
     const one = await openPage();
     const two = await openPage();

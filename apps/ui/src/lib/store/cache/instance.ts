@@ -9,7 +9,16 @@
  * same rule, each in a database of its own.
  */
 
-import { endRefusals, expiredTargets, forgetRefusal, noteLeft, targetExpired } from "../refusals";
+import { keptComputers, ownersOf } from "../keptComputers";
+import {
+  endRefusals,
+  expiredTargets,
+  forgetRefusal,
+  noteLeft,
+  noteReplaced,
+  refusalOf,
+  targetExpired,
+} from "../refusals";
 import { IMAGES, indexedDbBackend } from "./backend";
 import type { Pass } from "./fence";
 import { tellThreadsForgotten } from "./forgotten";
@@ -241,6 +250,27 @@ export async function forgetSavedTarget(target: string): Promise<void> {
   // The same daemon's work, whichever way it was reached.
   const others = (names ?? []).filter((name) => name !== target);
   await Promise.all([work, ...others.map((name) => forgetWorkOf(null, name))]);
+}
+
+/**
+ * Another pairing takes the place of `target`'s, or a daemon at an address does:
+ * the person did not remove that computer. What was saved of it goes, and what
+ * they wrote and did not send or save is kept, and offered under its name (ADR-323).
+ * The transport says so again with each handshake, which changes nothing.
+ */
+export async function leaveReplacedPairing(target: string): Promise<void> {
+  if (refusalOf(target)?.replaced !== true) {
+    const [owner = ""] = ownersOf(target);
+    const known = keptComputers()[owner];
+    noteReplaced(target, { name: known?.name ?? "", host: known?.hosts[0] ?? null });
+  }
+  const is = (other: string) => other === target;
+  const origins = dropWorkOrigins(is);
+  tellThreadsForgotten(is);
+  await savedThreads()
+    ?.clearTarget(target)
+    .catch(() => []);
+  await origins;
 }
 
 /**
