@@ -11,12 +11,15 @@ const mocks = vi.hoisted(() => ({
   app: { connection: { status: "offline" } },
 }));
 
-vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: mocks.request, keepsSpeechLocal: true }),
-  useApp: (selector: (state: typeof mocks.app) => unknown) => selector(mocks.app),
-  navigate: vi.fn(),
-  pushToast: mocks.toast,
-}));
+vi.mock("@/lib/store/appStore", () => {
+  const client = { request: mocks.request, keepsSpeechLocal: true };
+  return {
+    getClient: () => client,
+    useApp: (selector: (state: typeof mocks.app) => unknown) => selector(mocks.app),
+    navigate: vi.fn(),
+    pushToast: mocks.toast,
+  };
+});
 
 import { DICTATE_EVENT, DictationButton } from "./DictationButton";
 import { resetHostDictationForTests } from "./dictationStore";
@@ -117,6 +120,7 @@ afterEach(() => {
   delete (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition;
   vi.restoreAllMocks();
   mocks.toast.mockReset();
+  mocks.request.mockReset();
 });
 
 describe("dictation in the composer", () => {
@@ -242,12 +246,27 @@ describe("dictation in the composer", () => {
       settings: { generator_id: "gen-1", model: "speech", language: null },
     });
     try {
-      mocks.request.mockResolvedValueOnce({ view: { speech_epoch: "start" } });
+      let answer = () => {};
+      mocks.request.mockReturnValueOnce(
+        new Promise((resolve) => {
+          answer = () => resolve({ view: { speech_epoch: "start" } });
+        }),
+      );
       const view = render(<ThreadComposer thread="a" />);
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
-      });
-      expect(getUserMedia).toHaveBeenCalled();
+      const button = screen.getByRole("button", { name: "Dictate" });
+      fireEvent.pointerEnter(button);
+      fireEvent.focus(button);
+      expect(mocks.request).toHaveBeenCalledTimes(1);
+      expect(getUserMedia).not.toHaveBeenCalled();
+      fireEvent.click(button);
+      expect(screen.getByText("Starting").closest(".q-swap")).toBeTruthy();
+      expect(screen.queryByText("Listening")).toBeNull();
+      expect(getUserMedia).not.toHaveBeenCalled();
+      await act(async () => answer());
+      expect(mocks.request).toHaveBeenCalledTimes(1);
+      expect(getUserMedia).toHaveBeenCalledOnce();
+      expect(screen.getByText("Listening").closest(".q-swap")).toBeTruthy();
+      expect(screen.queryByText("Starting")).toBeNull();
 
       await act(async () => {
         view.rerender(<ThreadComposer thread="b" />);

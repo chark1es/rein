@@ -2,6 +2,7 @@ import { Loader2Icon, MicIcon, SquareIcon } from "lucide-react";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Tip } from "@/components/ui/tooltip";
 import {
   getLocalSpeech,
@@ -47,6 +48,7 @@ import {
   type DictationFailure,
   type DictationPhase,
   type DictationSession,
+  prepareHostDictation,
   retryTranscription,
   startDictation,
 } from "./session";
@@ -289,7 +291,14 @@ export function DictationButton({
   /** The callbacks every session of this button reports to. */
   const sessionCallbacks = useCallback(
     (startedScope: string): PolishCallbacks => ({
-      onPhase: setPhase,
+      onPhase: (next) => {
+        if (next === "listening") {
+          const started = Date.now();
+          setStartedAt(started);
+          setNow(started);
+        }
+        setPhase(next);
+      },
       onText: insert,
       onCleanupFailed: reportCleanupFailure,
       onCut: (why: DictationCut) =>
@@ -368,9 +377,6 @@ export function DictationButton({
       retry(scope);
       return;
     }
-    const started = Date.now();
-    setStartedAt(started);
-    setNow(started);
     setPhase("starting");
     const language =
       (typeof navigator !== "undefined" && navigator.language) || i18n.language || "en";
@@ -465,6 +471,9 @@ export function DictationButton({
 
   if (!choice.engine && !phase) return null;
 
+  const prepare = () => {
+    if (!disabled && !phase && !kept && choice.engine === "host") prepareHostDictation();
+  };
   const listening = phase === "listening" || phase === "starting";
   const transcribing = phase === "transcribing";
   const label = listening
@@ -490,6 +499,8 @@ export function DictationButton({
           type="button"
           className={cn("q-ibtn", listening && "text-accent-tx", className)}
           disabled={(disabled && !phase) || transcribing}
+          onPointerEnter={prepare}
+          onFocus={prepare}
           onClick={toggle}
           aria-label={label}
           aria-pressed={listening}
@@ -519,14 +530,21 @@ export function DictationButton({
           )}
         </button>
       </Tip>
+      <span className={listening ? "q-faint text-small" : "sr-only"} aria-live="polite">
+        {listening ? (
+          <SwapLabel
+            labels={[t("dictation.starting"), t("dictation.listening")]}
+            on={phase === "listening"}
+          />
+        ) : transcribing ? (
+          t("dictation.transcribing")
+        ) : null}
+      </span>
       {listening ? (
         <span className="q-num q-faint text-small" aria-live="off">
-          {elapsedLabel(Math.max(0, now - startedAt))}
+          {elapsedLabel(phase === "starting" ? 0 : Math.max(0, now - startedAt))}
         </span>
       ) : null}
-      <span className="sr-only" aria-live="polite">
-        {listening ? t("dictation.listening") : transcribing ? t("dictation.transcribing") : ""}
-      </span>
     </span>
   );
 }

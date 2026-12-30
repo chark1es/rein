@@ -199,7 +199,15 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
       .filter(Boolean)
       .join(" ");
 
+  let waitingForAudio = true;
+  const listening = () => {
+    if (!waitingForAudio) return;
+    waitingForAudio = false;
+    out.phase("listening");
+  };
+  recognition.onaudiostart = listening;
   recognition.onresult = (event) => {
+    listening();
     interim = "";
     for (let index = event.resultIndex; index < event.results.length; index += 1) {
       const result = event.results[index];
@@ -207,7 +215,6 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
       if (result.isFinal) finals.push(result[0].transcript);
       else interim += result[0].transcript;
     }
-    out.phase("listening");
   };
   /** The words that came before the failure are never lost with it. */
   const fail = (failure: DictationFailure) => {
@@ -238,19 +245,20 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
   };
   try {
     recognition.start();
-    out.phase("listening");
   } catch {
     queueMicrotask(() => out.fail({ kind: "service" }));
   }
   timer = setTimeout(() => {
     out.cut("limit");
     out.phase("transcribing");
+    waitingForAudio = false;
     recognition.stop();
   }, MAX_RECORDING_MS);
   return {
     finish() {
       if (out.over) return;
       out.phase("transcribing");
+      waitingForAudio = false;
       recognition.stop();
     },
     discard() {
@@ -430,6 +438,28 @@ export function retryTranscription(
 /** How long a recorder that failed gets to hand over its last data. */
 export const FINAL_DATA_MS = 2_000;
 
+type Host = ReturnType<typeof getClient>;
+
+function readSpeechChoice(client: Host) {
+  return client.request({ type: "local_speech", request: { type: "status" } });
+}
+
+const prepared = new WeakMap<Host, { until: number; read: ReturnType<typeof readSpeechChoice> }>();
+
+/** Hover and keyboard focus can start the read, never the microphone.
+ * Consume it once, only for the same host. The daemon checks the returned
+ * choice again when it takes the audio, including on every retry.
+ */
+export function prepareHostDictation() {
+  const client = getClient();
+  if (!client.keepsSpeechLocal || (prepared.get(client)?.until ?? 0) > Date.now()) return;
+  const read = readSpeechChoice(client);
+  prepared.set(client, { until: Date.now() + 2000, read });
+  void read.catch(() => {
+    if (prepared.get(client)?.read === read) prepared.delete(client);
+  });
+}
+
 function startHostSession(callbacks: DictationCallbacks, path: string | null): DictationSession {
   const out = guard(callbacks);
   let local = localOnly();
@@ -511,13 +541,13 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
       out.fail({ kind: "host", message, hint, recording: null });
       return;
     }
-    // Read before opening the mic. A cached generator choice can be stale,
-    // and checking only at Stop misses a switch to local and back.
+    // Consume a recent read once, before opening the microphone.
     try {
-      const { view } = await client.request({
-        type: "local_speech",
-        request: { type: "status" },
-      });
+      const ready = prepared.get(client);
+      prepared.delete(client);
+      const { view } = await (ready && ready.until > Date.now()
+        ? ready.read
+        : readSpeechChoice(client));
       local ||= Boolean(view.selected || view.choice_required);
       epoch = view.speech_epoch;
       if (!epoch) {

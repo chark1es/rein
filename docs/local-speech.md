@@ -40,6 +40,10 @@ the files. You can cancel during that wait.
   Removing an unfinished download never removes a model installed in the meantime.
 - **Stop using** keeps the model and goes back to the generator.
 
+Wait for **Listening** before speaking. **Starting** means the app is checking the settings or
+waiting for the microphone. Hovering over the microphone or focusing it starts only the settings
+check. It does not open the microphone.
+
 Before opening the microphone the app reads the host’s current choice. Selecting local speech,
 even briefly, keeps that recording local through upload and retry. A host restart also cancels
 permission to send an earlier recording to a generator. Changing the generator or its address

@@ -425,8 +425,9 @@ describe("a recording the host transcribes", () => {
       const failure = out.onFailure.mock.calls[0]?.[0];
       return failure?.kind === "host" ? failure.recording : "not a host failure";
     };
-    const daemon = (code: "internal" | "unauthorized" | "not_found" | "rate_limited" | "conflict") =>
-      new ReinRequestError({ code, message: "it failed", hint: null });
+    const daemon = (
+      code: "internal" | "unauthorized" | "not_found" | "rate_limited" | "conflict",
+    ) => new ReinRequestError({ code, message: "it failed", hint: null });
     // A provider or server error, a rate limit: kept.
     expect(await failWith(daemon("conflict"))).toBeInstanceOf(Blob);
     expect(await failWith(daemon("internal"))).toBeInstanceOf(Blob);
@@ -691,6 +692,7 @@ describe("a recording the host transcribes", () => {
 
 describe("the browser's speech engine", () => {
   type Recognition = {
+    onaudiostart: (() => void) | null;
     onresult: ((event: unknown) => void) | null;
     onerror: ((event: { error: string }) => void) | null;
     onend: (() => void) | null;
@@ -715,6 +717,15 @@ describe("the browser's speech engine", () => {
 
   afterEach(() => {
     delete (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition;
+  });
+
+  it("announces listening only once the browser starts taking audio", () => {
+    const out = callbacks();
+    startDictation("browser", "en", out);
+    expect(out.onPhase).not.toHaveBeenCalled();
+    last?.onaudiostart?.();
+    expect(out.onPhase).toHaveBeenCalledExactlyOnceWith("listening");
+    last?.onend?.();
   });
 
   it("reports a missing microphone, not an empty transcript", () => {
