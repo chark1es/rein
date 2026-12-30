@@ -8363,20 +8363,32 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
     .await;
     client.wait_for_turn_completed().await;
 
-    let commit_text = |fallback: bool| ClientRequest::GenerateGitCommitMessage {
+    let commit_text = |fallback: bool, expect| ClientRequest::GenerateGitCommitMessage {
         thread_id: summary.thread_id.clone(),
         include_unstaged: true,
         paths: None,
         fallback,
+        expect,
     };
-    match client.request(commit_text(true)).await.expect("fallback") {
+    let pr_text = |expect| ClientRequest::GeneratePullRequestText {
+        thread_id: summary.thread_id.clone(),
+        base: Some("main".into()),
+        base_remote: None,
+        fallback: true,
+        expect,
+    };
+    match client
+        .request(commit_text(true, None))
+        .await
+        .expect("fallback")
+    {
         ResponseBody::GeneratedCommitMessage { message, fallback } => {
             assert_eq!(message, "Update b.txt");
             assert!(fallback, "the reply says the words are plain");
         }
         other => panic!("unexpected response: {other:?}"),
     }
-    match client.request(commit_text(false)).await.expect("off") {
+    match client.request(commit_text(false, None)).await.expect("off") {
         ResponseBody::GeneratedCommitMessage { message, fallback } => {
             assert_eq!(message, "", "the panel's Generate still leaves it empty");
             assert!(!fallback);
@@ -8384,16 +8396,7 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         other => panic!("unexpected response: {other:?}"),
     }
 
-    match client
-        .request(ClientRequest::GeneratePullRequestText {
-            thread_id: summary.thread_id.clone(),
-            base: Some("main".into()),
-            base_remote: None,
-            fallback: true,
-        })
-        .await
-        .expect("fallback")
-    {
+    match client.request(pr_text(None)).await.expect("fallback") {
         ResponseBody::GeneratedPullRequestText {
             title,
             body,
@@ -8424,8 +8427,25 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         })
         .await
         .expect("use the generator");
+    // Even a branch at the same commit can have another working diff.
+    let pin = rein_protocol::GitTarget {
+        branch: "feature".into(),
+        head_commit: Some(git_in(repo.path(), &["rev-parse", "HEAD"])),
+        push_remote: None,
+        push_url: None,
+        fetch_url: None,
+        base_repo: None,
+    };
+    let before = server.received_requests().await.unwrap().len();
+    git_in(repo.path(), &["switch", "-c", "private"]);
+    for request in [commit_text(true, Some(pin.clone())), pr_text(Some(pin))] {
+        let error = client.request(request).await.unwrap_err();
+        assert_eq!(error.code, rein_protocol::ProtoErrorCode::Conflict);
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
+    git_in(repo.path(), &["switch", "feature"]);
     let refused = client
-        .request(commit_text(true))
+        .request(commit_text(true, None))
         .await
         .expect_err("the provider refused its key");
     assert!(
@@ -8434,12 +8454,7 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         refused.message
     );
     let refused = client
-        .request(ClientRequest::GeneratePullRequestText {
-            thread_id: summary.thread_id.clone(),
-            base: Some("main".into()),
-            base_remote: None,
-            fallback: true,
-        })
+        .request(pr_text(None))
         .await
         .expect_err("the provider refused its key");
     assert!(

@@ -289,7 +289,7 @@ describe("GitActions button", () => {
     const generate = request.mock.calls.find(
       ([body]) => body.type === "generate_git_commit_message",
     )?.[0];
-    expect(generate).toMatchObject({ include_unstaged: true, fallback: true });
+    expect(generate).toMatchObject({ include_unstaged: true, fallback: true, expect: pinned });
     const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
     expect(commit).toMatchObject({
       message: "Add the widget",

@@ -2605,7 +2605,11 @@ paths: Array<string> | null,
  * agent is not supported, or none is installed), write a plain one
  * from the change instead of answering empty. The reply says so.
  */
-fallback: boolean, } | { "type": "generate_pull_request_text", 
+fallback: boolean, 
+/**
+ * The target to check before and after collecting the input. Older apps omit it.
+ */
+expect?: GitTarget, } | { "type": "generate_pull_request_text", 
 /**
  * Thread whose branch is summarised.
  */
@@ -2626,7 +2630,11 @@ base_remote?: string,
  * agent is not supported, or none is installed), write a plain one
  * from the change instead of answering empty. The reply says so.
  */
-fallback: boolean, } | { "type": "forge_hand_pr_to_agent", 
+fallback: boolean, 
+/**
+ * The target to check before and after collecting the input. Older apps omit it.
+ */
+expect?: GitTarget, } | { "type": "forge_hand_pr_to_agent", 
 /**
  * Account to use.
  */

@@ -2779,6 +2779,28 @@ fn a_message_for_named_paths_works_before_the_first_commit() {
 }
 
 #[test]
+fn generation_discards_input_if_the_checkout_moves_during_collection() {
+    let repo = Repo::new();
+    let pin = GitTarget {
+        branch: "main".into(),
+        head_commit: Some(repo.head()),
+        push_remote: None,
+        push_url: None,
+        fetch_url: None,
+        base_repo: None,
+    };
+    let result = generation_input(repo.path(), Some(&pin), || {
+        repo.git(&["switch", "-c", "private"]);
+        Ok("other branch")
+    });
+    assert!(matches!(result, Err(GitActionError::Conflict(_))));
+    let result = generation_input(repo.path(), Some(&pin), || -> Result<(), GitActionError> {
+        panic!("a stale request must not collect anything")
+    });
+    assert!(matches!(result, Err(GitActionError::Conflict(_))));
+}
+
+#[test]
 fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
     let (repo, _bare) = repo_with_remote();
     repo.git(&["switch", "-c", "feature"]);

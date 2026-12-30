@@ -312,13 +312,13 @@ function ThreadGitActions({
       // The one-click chain always gets words: a model's, or plain ones from
       // the change when no model can write them (generation off, an agent
       // rein does not run for text). The toast says which.
-      generateCommitMessage: (id, includeUnstaged) =>
-        git.writeCommitMessage(id, includeUnstaged, null, true),
+      generateCommitMessage: (id, includeUnstaged, expect) =>
+        git.writeCommitMessage(id, includeUnstaged, null, true, expect),
       commit: (id, message, includeUnstaged, expect, paths) =>
         git.commit(id, message, includeUnstaged, paths ?? null, expect),
       push: (id, setUpstream, expect) => git.push(id, setUpstream, expect),
-      generatePullRequest: (id, base, baseRemote) =>
-        git.generatePullRequest(id, base, true, baseRemote),
+      generatePullRequest: (id, base, baseRemote, expect) =>
+        git.generatePullRequest(id, base, true, baseRemote, expect),
       findOpenPr: (repo, branch, headOwner, base) =>
         findOpenPullRequest(forgeApi(), repo, branch, headOwner, base),
       openPr: (id, repo, title, body, base, expect) =>
