@@ -1,6 +1,7 @@
 import { RefreshCwIcon, SearchIcon, TriangleAlertIcon } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -201,9 +202,13 @@ export function AcpRegistryDialog({
                   if (plan) void install(plan);
                 }}
               >
-                {installing
-                  ? t("harnesses.registry.installing")
-                  : t(updating ? "harnesses.registry.update" : "harnesses.registry.install")}
+                <SwapLabel
+                  labels={[
+                    t(updating ? "harnesses.registry.update" : "harnesses.registry.install"),
+                    t("harnesses.registry.installing"),
+                  ]}
+                  on={installing}
+                />
               </Button>
             </>
           )}

@@ -6,7 +6,7 @@ import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 
-import { cachedBlob, peekBlob } from "./blobCache";
+import { cachedBlob, deviceImage, peekBlob } from "./blobCache";
 import { whenBackOnline } from "./download";
 
 /**
@@ -28,6 +28,27 @@ export function rememberNoThumbnail(id: AttachmentId): void {
     const oldest = withoutThumbnail.values().next().value;
     if (oldest !== undefined) withoutThumbnail.delete(oldest);
   }
+}
+
+/** An object URL of an image this device has, revoked on unmount; null when it has none. */
+export function useDeviceImage(id: AttachmentId | null): string | null {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (id === null) return;
+    let made: string | null = null;
+    let disposed = false;
+    void deviceImage(getClient(), id).then((blob) => {
+      if (disposed || !blob) return;
+      made = URL.createObjectURL(blob);
+      setUrl(made);
+    });
+    return () => {
+      disposed = true;
+      if (made) URL.revokeObjectURL(made);
+      setUrl(null);
+    };
+  }, [id]);
+  return url;
 }
 
 /**

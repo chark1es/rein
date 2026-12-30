@@ -244,6 +244,8 @@ type Found = {
   complete: string | null;
   truncated: boolean;
   error: string | null;
+  /** The `revision` of the workspace the newest answer was asked at. */
+  revision: number;
 };
 
 function foundIn(key: string): Found {
@@ -254,6 +256,7 @@ function foundIn(key: string): Found {
     complete: null,
     truncated: false,
     error: null,
+    revision: 0,
   };
 }
 
@@ -282,11 +285,15 @@ export function daemonFindsFiles(): boolean {
  * Files whose path may match `query`, asked of the daemon as the person types.
  * The list also holds matches of earlier texts: rank it for the one on screen.
  * `truncated` says that more files match than were sent.
+ *
+ * A new `revision` says that files were made or deleted: the same text is asked
+ * for again, and what is on screen stays until the answer comes.
  */
 export function useFoundFiles(
   target: WorkspaceTarget,
   enabled: boolean,
   query: string,
+  revision = 0,
 ): WorkspaceFilesState {
   const { host, workspace } = target;
   const key = cacheKey(target);
@@ -298,6 +305,7 @@ export function useFoundFiles(
 
   const local = found.complete !== null && needle.startsWith(found.complete);
   const settled = local || found.answered === needle;
+  const current = settled && found.revision === revision;
   const first = found.answered === null;
 
   useEffect(() => {
@@ -308,13 +316,17 @@ export function useFoundFiles(
       );
       return;
     }
-    if (settled) return;
+    if (current) return;
     // An answer for text typed over since still brings files, so only the wait
     // before asking is cancelled; what it says of the text itself is dropped.
     const answer = (change: (current: Found, newest: boolean) => Found) => {
       if (latest.current.key !== key) return;
       const newest = latest.current.needle === needle;
-      setState((current) => change(current.key === key ? current : foundIn(key), newest));
+      setState((current) => {
+        const before = current.key === key ? current : foundIn(key);
+        // An older workspace's answer never undoes a newer one's.
+        return before.revision > revision ? before : change(before, newest);
+      });
     };
     const ask = async () => {
       try {
@@ -339,6 +351,7 @@ export function useFoundFiles(
             complete: response.truncated ? null : needle,
             truncated: response.truncated,
             error: null,
+            revision,
           };
         });
       } catch (cause) {
@@ -346,14 +359,14 @@ export function useFoundFiles(
           cause instanceof Error ? cause.message : i18n.t("composer:menu.errors.unreadable");
         answer((current, newest) =>
           newest
-            ? { ...current, answered: needle, complete: null, truncated: false, error }
+            ? { ...current, answered: needle, complete: null, truncated: false, error, revision }
             : current,
         );
       }
     };
     const timer = setTimeout(() => void ask(), first ? 0 : FIND_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [enabled, host, workspace, key, needle, settled, first]);
+  }, [enabled, host, workspace, key, needle, current, first, revision]);
 
   return {
     files: found.files,

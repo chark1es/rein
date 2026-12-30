@@ -22,11 +22,13 @@ import {
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { Tip } from "@/components/ui/tooltip";
 import { storeGeneration } from "@/features/settingsScope/perComputer";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import {
@@ -401,7 +403,7 @@ function ProbeRows({ profile }: { profile: ProxyProfile }) {
               aria-expanded={!hidden}
               onClick={() => setHidden(!hidden)}
             >
-              {hidden ? t("proxy.probe.show") : t("proxy.probe.hide")}
+              <SwapLabel labels={[t("proxy.probe.hide"), t("proxy.probe.show")]} on={hidden} />
             </button>
           ) : null}
           <button
@@ -722,7 +724,7 @@ function AddProfile({ onClose }: { onClose: () => void }) {
               });
           }}
         >
-          {saving ? t("common:saving") : t("proxy.add.save")}
+          <SwapLabel labels={[t("proxy.add.save"), t("common:saving")]} on={saving} />
         </button>
       </div>
     </div>
@@ -1266,7 +1268,7 @@ function ApplyBar({ profile }: { profile: ProxyProfile }) {
         disabled={!dirty || applying || !readOk}
         onClick={() => void proxy.applyProxyOverrides(profile.id)}
       >
-        {applying ? t("proxy.apply.restarting") : t("proxy.apply.button")}
+        <SwapLabel labels={[t("proxy.apply.button"), t("proxy.apply.restarting")]} on={applying} />
       </button>
     </div>
   );
@@ -1346,26 +1348,30 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
                   ? t("proxy.models.fromAliases", { count: models.length })
                   : t("proxy.models.fromResponses", { count: models.length })}
             </span>
-            <button
-              type="button"
-              className="q-btn ghost"
-              disabled={catalogLoading}
-              onClick={() =>
-                void proxy.loadProxyModels(profile.id, {
-                  refresh: true,
-                  ...(shownKey ? { accessKey: shownKey } : {}),
-                })
-              }
-              title={t("proxy.models.refreshTitle", { profile: profile.name })}
-              aria-label={t("proxy.models.refreshAria")}
+            <Tip
+              label={t("proxy.models.refreshTitle", { profile: profile.name })}
+              type="description"
             >
-              <RefreshCwIcon
-                className={cn("q-icon s14", catalogLoading && "q-spin")}
-                strokeWidth={1.5}
-                aria-hidden
-              />
-              {t("common:refresh")}
-            </button>
+              <button
+                type="button"
+                className="q-btn ghost"
+                disabled={catalogLoading}
+                onClick={() =>
+                  void proxy.loadProxyModels(profile.id, {
+                    refresh: true,
+                    ...(shownKey ? { accessKey: shownKey } : {}),
+                  })
+                }
+                aria-label={t("proxy.models.refreshAria")}
+              >
+                <RefreshCwIcon
+                  className={cn("q-icon s14", catalogLoading && "q-spin")}
+                  strokeWidth={1.5}
+                  aria-hidden
+                />
+                {t("common:refresh")}
+              </button>
+            </Tip>
           </div>
         </div>
         <ModelTable models={models} loading={catalogLoading} />

@@ -53,16 +53,20 @@ app starts, even when rein was opened from the Dock, Finder or a launcher. The s
 entries come first (unless your `PATH` already has them all, as in a terminal with a virtualenv)
 and nothing already set is replaced. On macOS every app gets a default SSH agent socket from the
 system; an agent your shell sets up (1Password, Secretive) takes its place. Whatever your profile
-prints (a banner, a terminal title) and options such as `set -e` don't get in the way. The first
-start waits up to about five seconds for a slow shell. A slower one, usual right after a boot, gets
-another 20 seconds in the background; meanwhile the daemon starts with what the shell said last
-time, which the app keeps in `login-env` in its data folder, readable by you only. If the late
-answer has another `PATH` and nothing is running (no turn, no install, no open terminal), the daemon
-starts again once with it. A launchd
+prints (a banner, a terminal title) and options such as `set -e` don't get in the way. The app keeps
+the last answer in `login-env` in its data folder, readable by you only. When the shell is the
+same, rein starts with that answer and refreshes it in the background (up to 20 seconds).
+Without one it waits up to about five seconds, then retries a slow shell in the background.
+AppImage mount paths are left out of the saved answer. Once the daemon is ready, rein compares
+what it started with to the refreshed answer. If they differ and the daemon is idle (no turn,
+install or open terminal), it starts again once. Otherwise the next start uses the new answer. A launchd
 service (`reind service install`) reads the shell at start too, and waits for the second try. Set
 `REIN_NO_SHELL_ENV=1` to turn it off.
 
-The window opens at once and says that rein is starting until the daemon answers.
+The window opens at once and says that rein is starting until the daemon answers. On Linux,
+registering the app's links runs separately so a stuck system helper cannot hold up the window.
+After sleep, a gap of more than ten seconds beyond a one-second clock tick tells the main window
+and each separate conversation window to check their connections, even without a network change.
 
 If the window's page crashes, it reloads after a second; if it keeps crashing, it waits up to a
 minute between reloads and shows a short note meanwhile.
@@ -148,6 +152,11 @@ memory or disk space or is overloaded, a notice at the bottom of the sidebar (a 
 phone) names it and the agents using the most, each with a Stop. See
 [load-warnings.md](load-warnings.md).
 
+**At launch.** Every computer the app kept connected last time is listed at once with the threads this
+device saved from it, also without a network, and is dialed straight away. A computer that has since
+left the account, been switched off or been removed here goes as soon as rein-connect says so. When the
+network comes back the list is read again at once.
+
 **Asleep.** Each computer keeps a record of when it is running. One that is usually off for part
 of the day (a laptop that sleeps) says so, and while another of your computers is up it reads
 **asleep** instead of offline. Nothing warns about it, and the app never waits for it: if it is
@@ -211,8 +220,9 @@ T3 Code (ADR-159). Under **All computers**, the default:
 - A computer that is not connected keeps its own values and is named under the menu.
 
 Choose one computer in the menu to see and change only its settings; the rest of the app keeps
-using the computer it was using. If that computer disconnects, the page says so and offers
-nothing to change until it is back. A computer that refuses a change is named, and the others keep
+using the computer it was using. If that computer disconnects, what you had open stays, with
+anything you typed, and the page reads its settings again when it is back; after 10 s the page
+says it can't be reached. Nothing is saved until then, and never on another computer. A computer that refuses a change is named, and the others keep
 it. The menu goes back to All computers when you leave Settings.
 
 A save never waits long on one computer. One that is asleep (often offline and not connected) is

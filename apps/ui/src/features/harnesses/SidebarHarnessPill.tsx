@@ -1,6 +1,8 @@
-import { CheckIcon, CircleAlertIcon, LoaderCircleIcon } from "lucide-react";
+import { CheckIcon, CircleAlertIcon } from "lucide-react";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { BusyIcon } from "@/components/common/BusyIcon";
+import { Tip } from "@/components/ui/tooltip";
 
 import { HARNESS_LABELS } from "@/lib/entities";
 
@@ -62,26 +64,27 @@ export function SidebarHarnessPill({ onOpen }: { onOpen: () => void }) {
   const text = t(pill.key, { harness: pill.harness });
   return (
     <div className="q-upd" role="status" aria-live="polite">
-      <button
-        type="button"
-        className="q-upd-tx q-upd-notes"
-        title={t("harnessPill.open")}
-        onClick={() => {
-          dismissHarnessActivity();
-          onOpen();
-        }}
-      >
-        <span className="q-upd-ic" style={{ marginRight: 6 }}>
-          {pill.tone === "running" ? (
-            <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-          ) : pill.tone === "done" ? (
-            <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          ) : (
-            <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          )}
-        </span>
-        {text}
-      </button>
+      <Tip label={t("harnessPill.open")} type="description">
+        <button
+          type="button"
+          className="q-upd-tx q-upd-notes"
+          onClick={() => {
+            dismissHarnessActivity();
+            onOpen();
+          }}
+        >
+          <span className="q-upd-ic" style={{ marginRight: 6 }}>
+            {pill.tone === "running" ? (
+              <BusyIcon />
+            ) : pill.tone === "done" ? (
+              <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            ) : (
+              <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            )}
+          </span>
+          {text}
+        </button>
+      </Tip>
     </div>
   );
 }

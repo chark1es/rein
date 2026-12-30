@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -14,6 +15,10 @@ import { buttonVariants } from "@/components/ui/button";
 /**
  * A small confirmation shared by Changes, Forges and the thread menus. It is
  * destructive by default; `tone="default"` is for a reversible step (Unpin).
+ *
+ * What it asks can change while it is open (another computer to restart, more
+ * turns running). The focus then goes back to Cancel: a press meant for the
+ * first question never answers the second.
  */
 export function ConfirmDialog({
   open,
@@ -33,6 +38,16 @@ export function ConfirmDialog({
   onConfirm: () => void;
 }) {
   const { t } = useTranslation("common");
+  const cancel = useRef<HTMLButtonElement | null>(null);
+  const confirm = useRef<HTMLButtonElement | null>(null);
+  const question = [title, description, confirmLabel].join("\u0000");
+  const asked = useRef(question);
+  // Before the paint: no key comes between the new words and the move.
+  useLayoutEffect(() => {
+    const changed = asked.current !== question;
+    asked.current = question;
+    if (open && changed && document.activeElement === confirm.current) cancel.current?.focus();
+  }, [open, question]);
   return (
     <AlertDialog
       open={open}
@@ -47,10 +62,14 @@ export function ConfirmDialog({
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogClose className={buttonVariants({ variant: "ghost" })}>
+          <AlertDialogClose ref={cancel} className={buttonVariants({ variant: "ghost" })}>
             {t("cancel")}
           </AlertDialogClose>
-          <AlertDialogClose value="confirm" className={buttonVariants({ variant: tone })}>
+          <AlertDialogClose
+            ref={confirm}
+            value="confirm"
+            className={buttonVariants({ variant: tone })}
+          >
             {confirmLabel}
           </AlertDialogClose>
         </AlertDialogFooter>

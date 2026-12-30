@@ -24,6 +24,7 @@ import { formatNumber, i18n } from "@/lib/i18n";
 import {
   type InboxPartition,
   inboxOrder,
+  isSnoozed,
   SETTLED_TAIL_PAGE,
   type ShelfSection,
   settledShown as settledRows,
@@ -154,7 +155,7 @@ function ThreadRowsView({
           selected={selectedId === thread.thread_id}
           tabStop={selectedId === thread.thread_id}
           resumeAt={thread.resume_at ?? thread.limit?.reset_at ?? null}
-          now={now}
+          snoozed={isSnoozed(thread, now)}
           context={withProject ? threadProject(thread, projectNames) : null}
           project={
             folderName !== undefined

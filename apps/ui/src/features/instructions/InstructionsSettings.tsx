@@ -1,3 +1,4 @@
+import { SwapLabel } from "@/components/common/SwapLabel";
 import "./instructions.css";
 
 import { type ReactNode, useEffect, useState } from "react";
@@ -290,7 +291,7 @@ function BlockRow({
             aria-expanded={open}
             onClick={() => setOpen(!open)}
           >
-            {open ? t("effective.hide") : t("effective.show")}
+            <SwapLabel labels={[t("effective.show"), t("effective.hide")]} on={open} />
           </button>
           {open ? <pre className="q-ins-text">{block.text}</pre> : null}
         </>

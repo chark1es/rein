@@ -441,6 +441,102 @@ describe("thread group writes across computers (ADR-145)", () => {
     ]);
   });
 
+  describe("while a join is still on its way", () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const beta = { id: "g1", name: "Beta", named_at: T0 };
+
+    beforeEach(() => {
+      store.upsertThreadOn(store.getState().focus, thread("t_new", "host_desk"));
+      fake.overrides.local = (body) =>
+        body.type === "set_thread_group" && body.group !== null
+          ? new Promise((resolve) => {
+              answer = resolve;
+            })
+          : undefined;
+    });
+
+    it("ungroups by the time the daemon gave, never this device's own", async () => {
+      // This device's clock is years ahead of the desktop's.
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.parse("2030-01-01T00:00:00Z"));
+      const joining = groups.setThreadsGroup(["t_new"], beta);
+      expect(group().members.map((row) => row.title)).toContain("t_new");
+      const leaving = groups.ungroupThreadGroup(group());
+      await settle();
+      // The ungroup was pressed after the join, and goes after it.
+      expect(sent("local", "ungroup_threads")).toEqual([]);
+      answer({ type: "ack" });
+      await Promise.all([joining, leaving]);
+      expect(sent("local", "ungroup_threads")).toEqual([
+        { type: "ungroup_threads", group_id: "g1", joined_before: T2 },
+      ]);
+      // The one that was joining has no daemon time to go by: it leaves by itself.
+      expect(sent("local", "set_thread_group").map((body) => [body.thread_id, body.group])).toEqual(
+        [
+          ["t_new", beta],
+          ["t_new", null],
+        ],
+      );
+    });
+
+    it("leaves a thread alone whose join was refused", async () => {
+      const joining = groups.setThreadsGroup(["t_new"], beta);
+      const leaving = groups.ungroupThreadGroup(group());
+      answer(Promise.reject(new Error("no such group")));
+      expect(await joining).toBe(false);
+      await leaving;
+      expect(sent("local", "set_thread_group")).toHaveLength(1);
+    });
+  });
+
+  it("takes a thread out of a group after putting it in, when that is the order pressed", async () => {
+    store.upsertThreadOn(store.getState().focus, thread("t_a", "host_desk"));
+    store.upsertThreadOn(store.getState().focus, thread("t_b", "host_desk"));
+    let answer: (value: unknown) => void = () => undefined;
+    fake.overrides.local = (body) =>
+      body.type === "set_thread_group" && body.thread_id === "t_a"
+        ? new Promise((resolve) => {
+            answer = resolve;
+          })
+        : undefined;
+    const joining = groups.setThreadsGroup(["t_a", "t_b"], {
+      id: "g1",
+      name: "Beta",
+      named_at: T0,
+    });
+    const leaving = groups.setThreadsGroup(["t_b"], null);
+    await settle();
+    expect(sent("local", "set_thread_group")).toHaveLength(1);
+    answer({ type: "ack" });
+    await Promise.all([joining, leaving]);
+    const forB = sent("local", "set_thread_group").filter((body) => body.thread_id === "t_b");
+    expect(forB.map((body) => (body.group as { id: string } | null)?.id ?? null)).toEqual([
+      "g1",
+      null,
+    ]);
+  });
+
+  it("never retries a group's failed pin over an unpin pressed after it", async () => {
+    let refuse: (error: Error) => void = () => undefined;
+    fake.overrides.local = (body) =>
+      body.type === "pin_thread"
+        ? new Promise((_resolve, reject) => {
+            refuse = reject;
+          })
+        : undefined;
+    const pinning = groups.pinThreadGroup(group(), group().members, true);
+    await settle();
+    // Pressed a moment later than the group's pin.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 5);
+    const unpinning = store.unpinThread("t_desk");
+    refuse(new Error("disk full"));
+    expect(await unpinning).toBe(true);
+    expect(await pinning).toBe(false);
+    expect(sent("local", "unpin_thread")).toHaveLength(1);
+    expect(groups.pendingGroupWrites()).toEqual([]);
+  });
+
   describe("an ungroup the laptop missed", () => {
     beforeEach(async () => {
       setStatus("laptop", "offline");

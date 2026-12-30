@@ -26,7 +26,7 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import {
   hasPreviewOrigin,
   MCP_APP_LOADER_PATH,
@@ -53,7 +53,6 @@ import {
   readAppResource,
 } from "./api";
 import {
-  APP_DEFAULT_HEIGHT,
   APP_MAX_HEIGHT,
   type AppBridge,
   type AppHostContext,
@@ -63,6 +62,7 @@ import {
 } from "./bridge";
 import { APP_SANDBOX, appAllowAttribute, buildAppDocument, newDocumentProof } from "./document";
 import { attachAppDocumentLink } from "./documentLink";
+import { appHeight, rememberAppHeight } from "./heights";
 import { pageTitle } from "./page";
 
 type AskRequest =
@@ -130,7 +130,7 @@ export default function McpAppFrame({
   const target = useMemo<AppTarget>(() => ({ threadId, toolCallId }), [threadId, toolCallId]);
   const theme = resolvedTheme(useApp((state) => state.ui.theme));
   const [state, setState] = useState<FrameState>({ kind: "loading" });
-  const [height, setHeight] = useState(APP_DEFAULT_HEIGHT);
+  const [height, setHeight] = useState(() => appHeight(threadId, toolCallId));
   const [ask, setAsk] = useState<Ask | null>(null);
   const [attempt, setAttempt] = useState(0);
   const frame = useRef<HTMLIFrameElement | null>(null);
@@ -320,7 +320,10 @@ export default function McpAppFrame({
         const sent = await sendMessage(threadId, text);
         if (sent === "failed") throw new AppRefusal("the message was not sent");
       },
-      onSize: setHeight,
+      onSize: (next) => {
+        rememberAppHeight(target.threadId, target.toolCallId, next);
+        setHeight(next);
+      },
     });
     bridge.current = appBridge;
     const halt = () => {
@@ -382,9 +385,11 @@ export default function McpAppFrame({
   let body: ReactNode;
   if (state.kind === "loading") {
     body = (
-      <p className="q-mcp-app-note">
-        {title === null ? t("mcpApp.loading", { server }) : t("page.loading", { title })}
-      </p>
+      <LoadingState
+        label={title === null ? t("mcpApp.loading", { server }) : t("page.loading", { title })}
+      >
+        <Skeleton shape="block" width="100%" height={height} style={{ borderRadius: 10 }} />
+      </LoadingState>
     );
   } else if (state.kind === "failed") {
     const error = state.error;
@@ -401,7 +406,8 @@ export default function McpAppFrame({
             ? t("mcpApp.failed", { server })
             : t("page.failed", { title });
     body = (
-      <div className="q-mcp-app-note" role="alert">
+      // Retry goes back through loading: its place stays as tall throughout.
+      <div className="q-mcp-app-note" role="alert" style={{ minHeight: height }}>
         <span>{text}</span>
         {error instanceof AppRequestError && error.kind === "refused" ? (
           <span className="q-mcp-app-detail">{error.message}</span>

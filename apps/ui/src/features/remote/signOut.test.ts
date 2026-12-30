@@ -35,6 +35,7 @@ import { machineSessionKeys } from "@/lib/client/secure";
 import { peekSecret, rememberSecret } from "@/lib/platform/secrets";
 import { type ActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
 import { deleteAccount, getRemoteState, onAccountTeardown, signOut } from "./remoteStore";
+import { savedMachineIds, saveMachines } from "./savedMachines";
 import { setConnectClient } from "./session";
 
 const ACTIVE: ActiveRemote = {
@@ -120,6 +121,24 @@ describe("signing out", () => {
     await signOut();
 
     for (const key of keys) expect(peekSecret(key)).toBeNull();
+  });
+});
+
+describe("signing out before the account was read", () => {
+  it("forgets the tickets of the computers dialed from the last launch", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(null, { status: 204 })));
+    setConnectClient({ revokeSession: async () => undefined } as never);
+    expect(getRemoteState().machines).toEqual([]);
+    saveMachines({ userId: "u_1", deviceId: "d_1", connectUrl: ACTIVE.connectUrl }, [
+      { descriptor: { ...ACTIVE, machineId: "mac_2" }, accountTrusted: true },
+    ]);
+    const keys = machineSessionKeys("mac_2");
+    for (const key of keys) rememberSecret(key, "{}");
+
+    await signOut();
+
+    for (const key of keys) expect(peekSecret(key)).toBeNull();
+    expect(savedMachineIds()).toEqual([]);
   });
 });
 

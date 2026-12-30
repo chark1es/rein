@@ -42,6 +42,7 @@ import { threadTrayKey } from "@/features/attachments/persistence";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useCaptureSlot } from "@/features/capture/target";
 import { compactThread, parseCompactCommand } from "@/features/compaction/compaction";
+import { focusOnOpen, typeInto } from "@/features/composer/autofocus";
 import {
   cachedGoalSupport,
   loadHarnessCommandList,
@@ -133,8 +134,10 @@ import {
   toastAddedToDraft,
   useApp,
 } from "@/lib/store/appStore";
+import { useLinkDown } from "@/lib/store/linkDown";
 import { scopedThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
+import { sizesItself } from "./AnswerField";
 import { composerMessage } from "./composerMessage";
 import {
   boxMetrics,
@@ -183,16 +186,39 @@ function boxCap(element: HTMLTextAreaElement, phone: boolean): number {
 }
 
 /**
+ * Whether the stylesheet sizes the desktop's box to its text (`field-sizing`),
+ * so a key press measures nothing. A height left by the phone's layout goes.
+ */
+function boxSizesItself(element: HTMLTextAreaElement, phone: boolean): boolean {
+  if (phone || !sizesItself()) return false;
+  if (element.style.height !== "") element.style.height = "";
+  return true;
+}
+
+/**
+ * Sets the box to the height `measure` reads from it at its natural one. The
+ * room it had stays taken meanwhile: a shorter box makes the thread above
+ * taller for a moment, and the browser would scroll it off its end.
+ */
+function resizeBox(element: HTMLTextAreaElement, measure: () => string): void {
+  element.style.marginBottom = `${element.offsetHeight}px`;
+  element.style.height = "auto";
+  element.style.height = measure();
+  element.style.marginBottom = "";
+}
+
+/**
  * Makes the box as tall as its text, up to its cap. Put away while a card over
  * it is answered, or for the terminal (quiet.css), it measures as nothing and
  * keeps the height it had.
  */
 function fitBox(element: HTMLTextAreaElement, phone: boolean): void {
+  if (boxSizesItself(element, phone)) return;
   const before = element.style.height;
-  element.style.height = "auto";
-  const { scrollHeight } = element;
-  element.style.height =
-    scrollHeight === 0 ? before : `${Math.min(scrollHeight, boxCap(element, phone))}px`;
+  resizeBox(element, () => {
+    const { scrollHeight } = element;
+    return scrollHeight === 0 ? before : `${Math.min(scrollHeight, boxCap(element, phone))}px`;
+  });
 }
 
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
@@ -275,7 +301,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     !stopping &&
     !!summary.active_turn_id &&
     (summary.turn_controls?.steer_ready ?? true);
-  // `defaultAction` is set below, once `writable` is known: a reply written
+  // `defaultAction` is set below, once `reachable` is known: a reply written
   // while the daemon is out of reach always waits in the queue (ADR-093).
   // Rows come from the queue cache, which the daemon serves separately from
   // the summary; a bounded page is all this composer needs to act on.
@@ -352,9 +378,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const stashes = useStashes(draftStashKey);
 
   const online = connection === "online";
-  // A dropped or degraded connection can't confirm a Stop (the header's rule).
-  const stale = connection === "offline" || connection === "degraded";
+  // A connection that stays down can't confirm a Stop (the header's rule).
+  const stale = useLinkDown();
+  /** A request reaches the daemon now: what uploads and a capture need. */
   const writable = online && hostOnline;
+  /**
+   * What the box shows and offers. A drop that may be over in a moment changes
+   * none of it (ADR-297): a Stop, a steer and an answer pressed meanwhile wait
+   * for the reconnect, and each names the turn or question it is for.
+   */
+  const reachable = writable || (connection === "degraded" && !stale && hostOnline);
   // Steering needs the running turn's daemon now, so the button shows Steer
   // only when a press would really steer; offline it queues and says so.
   const stopNotice = forceTarget ? (
@@ -363,7 +396,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       <button
         className="q-btn secondary"
         type="button"
-        disabled={!writable || pendingStop}
+        disabled={!reachable || pendingStop}
         onClick={() => void forceStopTurn(summary.thread_id, forceTarget)}
       >
         {t("queue.forceStop")}
@@ -376,12 +409,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       {t("thread:header.stopping")}
     </div>
   ) : null;
-  const defaultAction = running && canSteer && writable ? followUp : "queue";
+  const defaultAction = running && canSteer && reachable ? followUp : "queue";
   // A text reply to a thread the daemon already has can be written and sent
   // while its host reconnects: the outbox holds it and sends it when the host
   // is back (ADR-093). Sending files, mentions, steering and queue edits still
-  // need a live daemon, so they stay behind `writable`.
-  const typable = writable || !summary.thread_id.startsWith("local-");
+  // need a live daemon, so they stay behind `reachable`.
+  const typable = reachable || !summary.thread_id.startsWith("local-");
   /**
    * Why files cannot be added right now. Out of reach they can: they wait in
    * the tray and upload once the host is back, and Send waits with them. The
@@ -394,7 +427,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ? null
       : t("disabled.attachOffline", { host: hostName });
   const canAttach = attachReason === null;
-  const disabledReason = !online
+  // Nothing is said while the first connect is still under way either.
+  const disabledReason = stale
     ? t("disabled.offline", { host: hostName })
     : !hostOnline
       ? t("disabled.unreachable", { host: hostName })
@@ -442,7 +476,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     },
     inputRef: ref,
     prompts: () => sentPrompts(getState().logs[summary.thread_id]),
-    menusEnabled: writable,
+    menusEnabled: reachable,
     isPhone,
     listId: menuListId,
     workspace: workspaceTarget,
@@ -457,6 +491,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     onReferencesChange: setReferences,
     attachments,
     enterAlwaysSends: editing !== null,
+    nothingToSend: () => editing === null && !blocked && !sendable,
     // While a turn runs the other chord is the opposite of queue or steer;
     // with nothing running there is no opposite, so it sends and goes to the
     // next thread (T3's "Send and go to next", ADR-110).
@@ -497,7 +532,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     dropRoot: rootRef,
   });
 
-  useEffect(() => {
+  // Before paint: the thread left must not show its words in this one.
+  useLayoutEffect(() => {
     shownThread.current = { host: summary.host, threadId: summary.thread_id };
     const entry = readThreadDraftEntry(summary.host, summary.thread_id);
     box.show(entry.text);
@@ -519,6 +555,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => {
     if (focusNonce > 0) ref.current?.focus();
   }, [focusNonce]);
+
+  // Whoever opens a thread, or types with the focus nowhere, is writing to it.
+  // Not on a thread that waits for an answer: they came to read what it asks.
+  const waitsForAnswer = useLatest(summary.agent_state === "awaiting_approval");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
+  useEffect(() => {
+    if (waitsForAnswer.current) return;
+    return focusOnOpen(() => ref.current);
+  }, [summary.host, summary.thread_id]);
+  useEffect(() => typeInto(() => ref.current), []);
 
   // Another tab may edit this thread's draft. Adopt its text only while this
   // composer has no unsaved edit of its own: an active queue edit owns the box,
@@ -620,7 +666,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // for editing, a daemon in reach.
   const suggestion = useOfferedSuggestion(summary, {
     empty: text.length === 0 && attachments.attachments.length === 0 && references.length === 0,
-    blocked: editing !== null || running || !writable || sending || newThreadOpen,
+    blocked: editing !== null || running || !reachable || sending || newThreadOpen,
   });
   /**
    * Why Send (or an edit's Save) is off although there is something to send,
@@ -630,7 +676,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    */
   const heldReason =
     editing !== null
-      ? writable
+      ? reachable
         ? null
         : t("edit.offline", { host: hostName })
       : attachments.tasks.length > 0 &&
@@ -708,11 +754,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     setPhoneExpanded(next);
   };
 
-  const autosize = () => {
-    const element = ref.current;
-    if (!element) return;
-    const before = element.style.height;
-    element.style.height = "auto";
+  /** The height its words ask for, read at its natural one; null when not laid out. */
+  const naturalHeight = (element: HTMLTextAreaElement): string | null => {
     // An empty box showing a suggestion is as tall as the suggestion's words.
     // On a phone an empty box with a plain placeholder is one line, however
     // a browser measures a placeholder that would wrap (it is cut with an
@@ -725,9 +768,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           ? phoneBoxLine(element)
           : element.scrollHeight;
     if (isPhone) layoutPhoneRow(element);
-    // Not laid out, like `fitBox`.
-    element.style.height =
-      element.scrollHeight === 0 ? before : `${Math.min(shown, boxCap(element, isPhone))}px`;
+    return element.scrollHeight === 0 ? null : `${Math.min(shown, boxCap(element, isPhone))}px`;
+  };
+
+  const autosize = () => {
+    const element = ref.current;
+    if (!element || boxSizesItself(element, isPhone)) return;
+    const before = element.style.height;
+    resizeBox(element, () => naturalHeight(element) ?? before);
   };
 
   // On a phone the box's text decides its layout, however the text arrived
@@ -932,7 +980,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     ? queued?.find((item) => item.message_id === editing.messageId)
     : undefined;
   const sendable = hasSendable({
-    writable,
+    writable: reachable,
     editing: editing !== null,
     text,
     // Every file in the tray counts: one still uploading goes with the send
@@ -1074,7 +1122,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // mid-turn input now gets Steer when the client's default says so; the
     // opposite shortcut always means the other action.
     let steer = false;
-    if (running && writable) {
+    if (running && reachable) {
       const action = opposite ? (defaultAction === "steer" ? "queue" : "steer") : defaultAction;
       steer = action === "steer" && canSteer;
     }
@@ -1453,6 +1501,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ref={ref}
       value={text}
       rows={1}
+      dir="auto"
       aria-label={replyTo}
       placeholder={boxReason ?? (isPhone ? phoneGhost : null) ?? suggestion.text ?? replyTo}
       data-suggestion={suggestion.text !== null ? "" : undefined}
@@ -1583,7 +1632,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       }
       text={text}
       target={ref}
-      disabled={!writable || sending || newThreadOpen}
+      disabled={!reachable || sending || newThreadOpen}
       onChange={(value) => {
         editor.reset();
         // On a phone the rewrite and its Undo sit in the toolbar row: a
@@ -1618,7 +1667,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // On a phone a long press (or the context-menu key) on Send offers the
   // other of queue and steer, the way the opposite chord does on a keyboard.
   const offersChoice =
-    isPhone && running && canSteer && writable && canSend && !editing && goalAction === null;
+    isPhone && running && canSteer && reachable && canSend && !editing && goalAction === null;
   const sendButton = (
     <button
       type="button"
@@ -1663,7 +1712,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       key={trayKey}
       threadId={summary.thread_id}
       goal={summary.goal}
-      disabled={!writable}
+      disabled={!reachable}
       running={running}
     />
   ) : null;
@@ -1732,7 +1781,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // drop it from view. Enter never presses it: an empty box sends nothing.
   const hasContent =
     text.trim().length > 0 || attachments.tasks.length > 0 || references.length > 0;
-  const showStop = !hasContent && !editing && canStopTurn(summary, { stale, hostOnline });
+  // Without a turn to name, a Stop held for the reconnect could end another one.
+  const stopNow = online || !!summary.active_turn_id;
+  const showStop =
+    !hasContent && !editing && stopNow && canStopTurn(summary, { stale, hostOnline });
   const stopLabel = stopping ? t("thread:header.stopping") : t("thread:header.stop");
   const stopButton = showStop ? (
     <button
@@ -1885,7 +1937,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
                     update(value);
                     requestAnimationFrame(autosize);
                   }}
-                  disabled={!writable}
+                  disabled={!reachable}
                   active={!newThreadOpen}
                   size={20}
                 />
@@ -1956,7 +2008,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           )}
           <button
             type="button"
-            disabled={!writable}
+            disabled={!reachable}
             onClick={editor.insertMention}
             aria-label={t("mention")}
             title={t("mention")}
@@ -1973,7 +2025,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               update(value);
               requestAnimationFrame(autosize);
             }}
-            disabled={!writable}
+            disabled={!reachable}
             active={!newThreadOpen}
           />
           {enhanceButton}

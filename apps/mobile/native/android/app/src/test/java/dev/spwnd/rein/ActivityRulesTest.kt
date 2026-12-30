@@ -7,6 +7,13 @@ import org.junit.Test
 
 class ActivityRulesTest {
   @Test
+  fun theSplashLeavesAtFirstDrawOrAfterOneAndAHalfSecondsWithoutThePage() {
+    assertTrue(ActivityRules.keepSplash(drawn = false, elapsedMs = 1_499L))
+    assertFalse(ActivityRules.keepSplash(drawn = false, elapsedMs = 1_500L))
+    assertFalse(ActivityRules.keepSplash(drawn = true, elapsedMs = 12L))
+  }
+
+  @Test
   fun aLaunchFromRecentsIsAnOldIntentReplayed() {
     assertTrue(ActivityRules.replaysOldIntent(ActivityRules.FLAG_LAUNCHED_FROM_HISTORY))
     assertTrue(ActivityRules.replaysOldIntent(ActivityRules.FLAG_LAUNCHED_FROM_HISTORY or 0x10000000))

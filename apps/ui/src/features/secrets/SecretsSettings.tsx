@@ -1,11 +1,13 @@
+import { SwapLabel } from "@/components/common/SwapLabel";
 import "@/styles/secrets.css";
 
 import { CircleAlertIcon, CircleCheckIcon, ExternalLinkIcon } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { EachComputer } from "@/features/settingsScope/ScopedPage";
+import { useReadWhileOnline } from "@/features/settingsScope/sectionLink";
 import type { OnePasswordStatus, SecretReferenceCheck, SecretsStatus } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords, ReinRequestError } from "@/lib/client/errors";
@@ -74,9 +76,7 @@ function ComputerSecrets({ client }: { client: ReinClient }) {
     }
   }, [client]);
 
-  useEffect(() => {
-    void load();
-  }, [load]);
+  useReadWhileOnline(load);
 
   return (
     <>
@@ -273,7 +273,7 @@ function ReferenceTest({ client, disabled }: { client: ReinClient; disabled: boo
           className="q-btn secondary"
           disabled={disabled || busy || !reference.trim()}
         >
-          {busy ? t("settings.testing") : t("settings.testButton")}
+          <SwapLabel labels={[t("settings.testButton"), t("settings.testing")]} on={busy} />
         </button>
       </div>
       {result ? (

@@ -86,6 +86,9 @@
     "open": "打开"
   },
   "mcp": {
+    "later": "稍后处理",
+    "approvalArrived": "共享工具审批：{{machine}} 想运行 {{tool}}",
+    "approvalsAway_other": "{{count, number}} 个工具审批待处理",
     "saveFailed": "无法保存 {{name}}。",
     "nothingChanged": "这台机器上没有任何更改。",
     "removeFailed": "无法移除 {{name}}。",
@@ -720,6 +723,10 @@
   },
   "composerToasts": {
     "steerFallback": "代理拒绝了引导，消息已放在队首",
+    "steerOver": {
+      "title": "你要引导的回合已经结束。",
+      "description": "你的消息会留在对话中并标记为“未发送”。重试会把它作为新消息发送。"
+    },
     "unrecorded": {
       "title": "已送达，但此对话未能记录。",
       "description": "{{host}} 已收到你的消息，但对话记录中缺少这一行。",

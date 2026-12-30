@@ -1,9 +1,13 @@
+/** Text with no accent to drop and nothing to compose, as most of a thread's is. */
+const PLAIN = /^\p{ASCII}*$/u;
+
 /**
  * Lowercase, with accents dropped from Latin letters, so "configuracion"
  * finds "Configuración". Other scripts keep their marks: Japanese voiced
  * kana (が) must not match their plain form (か).
  */
 export function fold(text: string): string {
+  if (PLAIN.test(text)) return text.toLowerCase();
   return text
     .toLowerCase()
     .normalize("NFD")

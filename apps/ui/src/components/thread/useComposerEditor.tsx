@@ -110,6 +110,8 @@ export function caretAnchor(
   ]) {
     mirror.style.setProperty(property, computed.getPropertyValue(property));
   }
+  // `auto` reads the same words, so the caret is measured from their own side.
+  mirror.dir = element.dir;
   mirror.style.position = "absolute";
   mirror.style.visibility = "hidden";
   mirror.style.top = "0";
@@ -235,6 +237,12 @@ export type ComposerEditorOptions = {
   /** Editing a queued message: Enter saves whatever the setting says. */
   enterAlwaysSends?: boolean;
   onSubmit: (opposite: boolean) => void;
+  /**
+   * Whether there is nothing here to send or save. Only then, and only in a
+   * box nothing was written in, do the approve and deny shortcuts work from
+   * it: focus may be here without the person having put it (`autofocus.ts`).
+   */
+  nothingToSend?: () => boolean;
   /**
    * Runs first on every key the menu does not own; return true when it took
    * the key (editing the newest queued message, a send-and-go-next).
@@ -366,9 +374,11 @@ export function useComposerEditor(options: ComposerEditorOptions) {
 
   // Rank the latest token synchronously. Debouncing the query left the menu
   // showing (and accepting) rows from the previous query for ~120 ms.
+  // By the trigger, not the menu: moving the highlight keeps every row.
+  const trigger = menu?.trigger ?? null;
   const entries: ComposerRow[] = useMemo(
-    () => (menu ? composerRows(menu.trigger, sources, labels) : []),
-    [menu, sources, labels],
+    () => (trigger ? composerRows(trigger, sources, labels) : []),
+    [trigger, sources, labels],
   );
   const rows = useMemo(() => entries.map((entry) => entry.row), [entries]);
   const activeIndex = menu && rows.length > 0 ? Math.min(menu.activeIndex, rows.length - 1) : 0;
@@ -399,6 +409,30 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       window.removeEventListener(KEYBOARD_CHANGE_EVENT, later);
     };
   }, [menu, isPhone, inputRef]);
+
+  /**
+   * Whether the box has held words, or a queued message, since its thread was
+   * opened. Emptied again it still counts: whoever deletes the last word with
+   * Cmd/Ctrl+Backspace, or empties an edit, is not answering an approval.
+   */
+  const written = useRef(false);
+  // A box that kept the focus from the thread before is one somebody writes
+  // in: "Send and go to next" pressed twice must not approve the next thread's
+  // command.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
+  useLayoutEffect(() => {
+    written.current = inputRef.current !== null && inputRef.current === document.activeElement;
+  }, [currentThreadId]);
+  const editingQueued = options.enterAlwaysSends ?? false;
+  useLayoutEffect(() => {
+    if (text !== "" || editingQueued) written.current = true;
+  }, [text, editingQueued]);
+  const untouched = (): boolean =>
+    !written.current &&
+    !latest.current.enterAlwaysSends &&
+    latest.current.box.text === "" &&
+    (inputRef.current?.value ?? "") === "" &&
+    (latest.current.nothingToSend?.() ?? false);
 
   const closeRecall = box.closeRecall;
 
@@ -432,7 +466,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
         current.trigger.query === trigger.query &&
         current.trigger.end === trigger.end
       ) {
-        return { ...current, trigger };
+        return current;
       }
       return { trigger, activeIndex: 0 };
     });
@@ -595,6 +629,12 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const element = event.currentTarget;
     const current = latest.current;
+    // A held key goes on typing, deleting and moving, but a send, a stash or a
+    // pick answers one press: its repeats are taken and do nothing.
+    const submit = (opposite: boolean) => {
+      event.preventDefault();
+      if (!event.repeat) current.onSubmit(opposite);
+    };
     // While the picker is open its arrows and accept keys belong to it,
     // not to history recall or send.
     if (menu) {
@@ -613,7 +653,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       const accepts = rows.length > 0 || menu.trigger.kind !== "pr";
       if (accepts && (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))) {
         event.preventDefault();
-        if (rows.length > 0) choose(activeIndex);
+        if (rows.length > 0 && !event.repeat) choose(activeIndex);
         return;
       }
       // Shift+↵ is a newline even with the menu open; it falls through to
@@ -632,24 +672,22 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     const command = chord ? matchCommand(chord) : null;
     if (command === "composer.stash" && current.onStash) {
       event.preventDefault();
-      current.onStash();
+      if (!event.repeat) current.onStash();
       return;
     }
     // Only the new-thread draft starts in the background. A thread's composer
     // swallows the chord too: falling through would send it as Cmd+Enter.
     if (command === "composer.startInBackground") {
       event.preventDefault();
-      current.onBackground?.();
+      if (!event.repeat) current.onBackground?.();
       return;
     }
     if (current.onKeyDown?.(event)) return;
     if (event.key === "Enter") {
       const mod = event.metaKey || event.ctrlKey;
+      if (command === "approval.approve" && untouched()) return;
       if (current.enterAlwaysSends) {
-        if (!event.shiftKey) {
-          event.preventDefault();
-          current.onSubmit(false);
-        }
+        if (!event.shiftKey) submit(false);
         return;
       }
       if (multiline) {
@@ -658,20 +696,12 @@ export function useComposerEditor(options: ComposerEditorOptions) {
           // the opposite action. With nothing typed, let the global "steer
           // the oldest queued message" shortcut have it.
           if (event.shiftKey && !element.value.trim()) return;
-          event.preventDefault();
-          current.onSubmit(event.shiftKey);
+          submit(event.shiftKey);
         }
         return;
       }
-      if (mod && !event.shiftKey) {
-        event.preventDefault();
-        current.onSubmit(true);
-        return;
-      }
-      if (!mod && !event.shiftKey) {
-        event.preventDefault();
-        current.onSubmit(false);
-      }
+      // Shift+↵ is a newline, and Cmd/Ctrl+Shift+↵ a shortcut of the page.
+      if (!event.shiftKey) submit(mod);
       return;
     }
     if (
@@ -706,6 +736,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       menu && rows.length > 0 ? `${listId}-option-${activeIndex}` : undefined,
     onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => {
       const next = event.target.value;
+      written.current = true;
       change(next);
       if (!composing.current) syncMenu(next, event.target.selectionStart);
     },
@@ -821,6 +852,17 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const dropTargetProps = {
     "data-composer-drop": options.menusEnabled ? "" : undefined,
     "data-composer-thread": currentThreadId ?? undefined,
+    /**
+     * The approve and deny shortcuts stop here unless the box is untouched,
+     * whichever of its keys or buttons they were pressed on. The key itself is
+     * left alone, so Cmd/Ctrl+Backspace still deletes a word.
+     */
+    onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+      const chord = chordFromEvent(event);
+      const command = chord ? matchCommand(chord) : null;
+      if (command !== "approval.approve" && command !== "approval.deny") return;
+      if (!untouched()) event.stopPropagation();
+    },
   };
 
   return {

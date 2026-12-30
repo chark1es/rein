@@ -15,7 +15,7 @@ function Switch({ className, ...props }: SwitchProps) {
         "transition-[background-color,box-shadow] duration-micro ease-enter",
         "data-unchecked:bg-input data-checked:bg-primary",
         "outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
-        "data-disabled:opacity-45 data-readonly:cursor-not-allowed",
+        "data-disabled:opacity-(--disabled-opacity) data-readonly:cursor-not-allowed",
         "data-invalid:shadow-[0_0_0_1px_var(--danger)]",
         className,
       )}
