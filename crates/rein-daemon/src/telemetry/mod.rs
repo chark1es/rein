@@ -292,6 +292,7 @@ fn error_class(code: ProtoErrorCode) -> &'static str {
         ProtoErrorCode::RateLimited => "rate_limited",
         ProtoErrorCode::DeliveryUnclear => "delivery_unclear",
         ProtoErrorCode::OriginUnavailable => "origin_unavailable",
+        ProtoErrorCode::PrWatchesUnavailable => "pr_watches_unavailable",
         ProtoErrorCode::Internal => "internal",
     }
 }

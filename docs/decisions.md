@@ -24154,8 +24154,9 @@ the target branch named in a rebase instruction. A push
 leaves remarks in the queue. If the registry could not load, preserve
 guarded rows until the daemon can validate them. Retry on each scheduled
 poll and before changing a watch. A relink or settlement invalidates a
-load in progress. A person's edit
-removes the automatic guards.
+load in progress. If the load fails, the daemon answers a requested
+change with `pr_watches_unavailable` so the app can explain how to retry
+in the person's language. A person's edit removes the automatic guards.
 
 With Keep Awake enabled, a watched build counts as work for four minutes
 after its jobs last changed. Cap one continuous build at thirty minutes

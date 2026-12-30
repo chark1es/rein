@@ -219,6 +219,9 @@ pub enum PrLinkError {
     /// The journal failed.
     #[error("{0}")]
     Journal(String),
+    /// Saved watches could not be loaded consistently. A retry reads them again.
+    #[error("Could not load saved pull request watches. Try again.")]
+    WatchesUnavailable,
     /// The thread is Settled, and a settled thread watches nothing.
     #[error("{0}")]
     Settled(String),
@@ -248,6 +251,9 @@ impl PrLinkError {
                 message,
                 "Check the daemon log for journal details",
             ),
+            Self::WatchesUnavailable => {
+                ProtoError::plain(ProtoErrorCode::PrWatchesUnavailable, self.to_string())
+            }
             Self::Settled(message) => ProtoError::new(
                 ProtoErrorCode::Conflict,
                 message,
@@ -1163,7 +1169,7 @@ impl PrLinkService {
         };
         let rows = self.journal.pr_watches().await.map_err(|error| {
             tracing::warn!(%error, "could not read persisted PR watches");
-            PrLinkError::Journal("Could not read saved pull request watches. Try again.".into())
+            PrLinkError::WatchesUnavailable
         })?;
         let mut active = Vec::new();
         let mut quarantined = Vec::new();
@@ -1182,9 +1188,7 @@ impl PrLinkService {
                 return Ok(());
             }
             if watches.load_revision != revision {
-                return Err(PrLinkError::Journal(
-                    "Pull request watches changed during recovery. Try again.".into(),
-                ));
+                return Err(PrLinkError::WatchesUnavailable);
             }
             watches.loaded = true;
             watches.quarantined = quarantined;
@@ -1272,9 +1276,7 @@ impl PrLinkService {
         let rows: Vec<StoredPrWatch> = {
             let watches = self.lock_watches();
             if !watches.loaded {
-                return Err(PrLinkError::Journal(
-                    "Pull request watches are still loading. Try again.".into(),
-                ));
+                return Err(PrLinkError::WatchesUnavailable);
             }
             watches
                 .prs
@@ -5797,10 +5799,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         later.restore_watches().await;
-        assert!(matches!(
-            later.watch(&new, &repo(), 7).await,
-            Err(PrLinkError::Journal(message)) if message.contains("Try again")
-        ));
+        let error = later
+            .watch(&new, &repo(), 7)
+            .await
+            .unwrap_err()
+            .into_proto();
+        assert_eq!(error.code, ProtoErrorCode::PrWatchesUnavailable);
         assert!(!later.is_watched(&new));
         sqlx::query("ALTER TABLE unavailable RENAME TO daemon_pr_watches")
             .execute(pool)

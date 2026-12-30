@@ -483,7 +483,8 @@
     "linearIssue": "Issue de Linear",
     "jiraIssue": "Issue de Jira",
     "issueUnavailable": "Issue no disponible",
-    "changeFailed": "El elemento vinculado no cambió."
+    "changeFailed": "El elemento vinculado no cambió.",
+    "watchesUnavailable": "No se pudieron cargar las pull requests que sigues. Vuelve a intentarlo."
   },
   "linkDialog": {
     "title": "Vincular pull request",
