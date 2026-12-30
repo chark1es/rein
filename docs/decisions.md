@@ -23187,17 +23187,21 @@ gives itself. That is made from the host's name. Two computers named alike had o
 
 ### Decision
 
-- **The host part of every key names the computer too:** `host_studio@@journal:<id>`. One module (`keptHost.ts`)
+- **The host part of every key names the computer too:** `host_studio@@machine:<id>`. One module (`keptHost.ts`)
   knows every key kept by host, and all stores ask it.
-- **The name is the journal, and pinned keys decide what is one computer.** A computer paired directly and also on
-  the account has two pinned keys. A phone uses one at home and the other elsewhere, so words kept by key would
-  come and go with the network. The journal's id is random and the same either way, and unsaved work and saved
-  threads go by it already. `rein.kept.computers` holds the pinned keys beside each journal, with the
-  computer's name. They say which refusal is about it. They also say that a computer whose journal has another
-  name is the same one, and then its words move with it.
-- **A daemon that names no journal goes by its pinned key.** One that has neither can only be reached at an address,
-  and any computer can answer there. Its words are kept under a random name for that one connection, which nothing
-  else ever gets. After a restart they are offered.
+- **What a computer says of itself decides nothing.** A restored backup or a cloned disk names the same journal as
+  the first one, and would be shown its drafts and files. Only what this device pinned counts: the entry of the
+  account's list, the direct pairing, an SSH computer or a WSL distribution this desktop added, the desktop's own
+  daemon, and the daemon key every encrypted connection is checked against. `rein.kept.computers` holds these beside
+  each owner (`keptComputers.ts`). The first of them that is seen names the owner, and it stays that name. So the
+  owner is known before a computer answers, and a new journal changes nothing.
+- **Two ways in are one computer when they share one of these**, in practice the daemon key. A phone that uses the
+  pairing at home and the account elsewhere has one set of drafts. If the key becomes known later, the two sets
+  become one then. Where both have words for one folder, the others are offered. Two entries of the account's list
+  are always two computers, also with one key.
+- **A daemon at a plain address has nothing pinned.** There its journal tells it apart, for that address alone. One
+  that names no journal gets a random name for that one connection, which nothing else ever gets. After a restart
+  its words are offered.
 - **A thread says whose its words are.** Its id is on one computer, so which one is in front does not matter. For the
   next thread, the box asks once which computer it is on, when it opens. What was pressed there stays that one's.
 - **Old entries move when it is certain.** That is when their thread is on a computer, or when only one computer
@@ -23205,8 +23209,16 @@ gives itself. That is made from the host's name. Two computers named alike had o
   computers, nobody can say.
 - **What is not certain is offered** under **n unsent**, as written for a computer of that name. So is an old entry
   that finds other words in its place. Files and chips stay beside the words they are about.
-- **Copies are written before the first old entry goes.** After a crash both are there, and the next look removes the
-  old one. A second window finds nothing left to do. If storage has no room, the old entry is used where it is.
+- **A move is written down before its first copy** (`rein.kept.move.*`), one slot at a time. Until every copy is there,
+  it can be undone. From then on there is only forward: an old entry that storage does not remove counts as gone, and
+  its removal is tried again, also at the next start. So a crash neither loses words nor brings back a sent message.
+- **What was just typed takes part.** Waiting writes are stored before anything is compared. If the new place has
+  words, files or chips by then, all of the old draft stays and is offered.
+- **An open box moves with its words.** Every store asks where a key is now, so a box, or a start on its way, that
+  still has the old one reads, writes and clears the same draft. A box that is open on the new place shows the whole
+  draft that comes in. The other windows follow by the written note. Where one of them was typing, the old draft goes
+  back and is offered.
+- If storage has no room, the old entry is used where it is, and moves once there is some.
 - **Another pairing in a computer's place deletes none of the person's words.** Unsaved edits and review comments
   are offered like those of a computer that left the account. What came from the computer goes with its threads.
 
@@ -23221,8 +23233,16 @@ offers it if the new place is taken. Neither has the same words twice.
 - If nobody has the name and somebody signed out on this device since, the old words are not offered. They could be
   another person's. They stay unseen, as before, and go after 30 days.
 - Only text can be offered. Files of a draft that is not certain stay stored with it until it is moved or goes.
-- Two computers from one copied disk have one journal and one key, and nothing here tells them apart.
-- The table in ADR-321 now reads "computer (its journal)" wherever it says host name. The folder that new threads
-  start in, and the last project drafted in, follow the same rule.
+- **Some computers cannot be recognised when they are reached in two ways.** Each way then has drafts of its own.
+  Nothing is lost: a draft shows again when the computer is reached the way it was written. That is so
+  - for a daemon at a plain address and the same one paired or on the account;
+  - for a direct pairing whose key two entries of the account's list have;
+  - for a computer on the account until this device knows its key, which comes with the account's list.
+- A copied disk that also has the daemon's key cannot be told from the first one where both are reached by a direct
+  pairing, as the pairing is with that key.
+- A computer without words is forgotten after a month without a hello, at the app's start or within the hour. A chosen
+  folder is no words, and goes with it.
+- The table in ADR-321 now reads "computer (what this device pinned)" wherever it says host name. The folder that new
+  threads start in, and the last project drafted in, follow the same rule.
 - **Which folders are closed in the sidebar, and their own order, still go by host name and path.** That is how the
   list looks, not words, and a name shared by two computers only folds a folder on both.

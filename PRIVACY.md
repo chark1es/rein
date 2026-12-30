@@ -333,9 +333,11 @@ are deleted with its saved threads, and your own text stays for those 30 days. T
 for you to copy or discard, with the drafts, replies, answers and other text you did not send there.
 No work from the IDE is kept for a computer you added over SSH.
 
-To know which computer your drafts and other unsent text are for, the device remembers the name, the
-public key or account id, and a random id of each computer it connected to. It forgets a computer
-that it has not reached for 30 days, unless text for it is still there.
+To know which computer your drafts and other unsent text are for, the device remembers the name of
+each computer it connected to, with its public key, its id in your account, or the id of the SSH or
+WSL connection. For one at a plain address it is a random id that computer gives itself. It forgets
+a computer that it has not reached for 30 days, unless text, files or chips for it are still there.
+It looks for such computers when the app starts, and once an hour while it is open.
 
 Signing out does not delete message drafts, prompts you stashed, replies that were not sent, and
 comments you have not posted. They stay on that device until you send or discard them; all but
