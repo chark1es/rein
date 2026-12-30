@@ -27,6 +27,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::Duration;
 
 use rein_protocol::{HostId, PairScope, PairingConfirmation};
 use rein_transport::keys::{KEY_LEN, read_secret_file, write_secret_file};
@@ -402,14 +403,18 @@ impl Revocations {
         Ok(notes)
     }
 
+    fn revision_time(id: Uuid) -> Option<Duration> {
+        let (seconds, nanos) = id.get_timestamp()?.to_unix();
+        Some(Duration::new(seconds, nanos))
+    }
+
     /// UUIDv7 timestamps can reveal a rollback, but cannot prove that a
     /// backup includes removals which never reached the registry. Compare
     /// only the time, not the random bits of IDs from the same millisecond.
     fn predates(&self, applied: Option<Uuid>) -> bool {
-        let timestamp = |id: Uuid| id.get_timestamp().map(|t| t.to_unix());
         self.revision
-            .and_then(timestamp)
-            .zip(applied.and_then(timestamp))
+            .and_then(Self::revision_time)
+            .zip(applied.and_then(Self::revision_time))
             .is_some_and(|(file, registry)| file < registry)
     }
 
@@ -445,7 +450,24 @@ impl Revocations {
     fn save(&mut self, path: &Path) -> Result<(), PersistError> {
         // A new revision even for another removal of the very same key.
         // Legacy readers still see the individual hex lines.
-        let revision = Uuid::now_v7();
+        let mut revision = Uuid::now_v7();
+        // A clock adjustment or two writes in one millisecond must not make
+        // our own next removal look like a restored backup on restart.
+        if let Some(last) = self.revision.or(self.applied).and_then(Self::revision_time)
+            && Self::revision_time(revision) <= Some(last)
+        {
+            let next = last + Duration::from_millis(1);
+            if next.as_millis() >= 1 << 48 {
+                return Err(PersistError::new(
+                    "device revocation timestamp out of range",
+                ));
+            }
+            revision = Uuid::new_v7(uuid::Timestamp::from_unix(
+                uuid::NoContext,
+                next.as_secs(),
+                next.subsec_nanos(),
+            ));
+        }
         let mut body = format!("revision:{revision}");
         for key in &self.keys {
             body.push('\n');
@@ -2382,6 +2404,38 @@ mod tests {
             .insert_direct(kept, vec![PairScope::View])
             .unwrap_err();
         assert_eq!(read_secret_file(&sidecar).unwrap().unwrap().as_slice(), old);
+    }
+
+    #[test]
+    fn a_clock_rollback_cannot_make_a_new_removal_look_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let sidecar = dir.path().join("devices.revoked");
+        let registry = open_registry(&path);
+        for n in 1..=3 {
+            registry
+                .insert_direct([n; KEY_LEN], vec![PairScope::View])
+                .unwrap();
+        }
+        // The original clock was far ahead. The next two removals must
+        // advance past the stored time and then past each other.
+        let future = Uuid::parse_str("f0000000-0000-7000-8000-000000000001").unwrap();
+        let body = format!("revision:{future}\n{}", hex::encode([1; KEY_LEN]));
+        write_secret_file(&sidecar, body.as_bytes()).unwrap();
+        let registry = open_registry(&path);
+        assert!(!sidecar.exists());
+        let mut previous = future;
+        for n in 2..=3 {
+            registry.fail_persist_once();
+            registry.remove_direct(&[n; KEY_LEN]).1.unwrap_err();
+            let current = Revocations::load(&sidecar).unwrap().revision.unwrap();
+            assert!(Revocations::revision_time(current) > Revocations::revision_time(previous));
+            previous = current;
+        }
+        let registry = open_registry(&path);
+        assert!(registry.is_empty());
+        assert!(registry.revocation_error.is_none());
+        assert!(!sidecar.exists());
     }
 
     #[test]

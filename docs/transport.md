@@ -1072,7 +1072,9 @@ records removals, including which grant was removed from a key paired both
 directly and through Connect. The daemon applies it before admitting anyone
 on restart. A registry replacement acknowledges the sidecar revision before
 deleting it. Every later save retains that revision, even with no devices
-left. A copy of the same file cannot undo a later pairing. Older daemons
+left. Each new sidecar advances its timestamp by at least one millisecond
+even when the clock moves backwards. A copy of the same file cannot undo
+a later pairing. Older daemons
 can still read all live grants, but a rewrite by one that lacks the revision
 field loses the marker. Without a marker the daemon applies all removals.
 
