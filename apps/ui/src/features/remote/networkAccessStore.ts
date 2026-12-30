@@ -202,17 +202,21 @@ export async function createDirectPairing(scopes: PairScope[]): Promise<DirectPa
   }
 }
 
+// An older list request must not put back a device that has since been removed.
+let deviceListVersion = 0;
+
 /** Reads the devices paired directly with this computer. */
-export async function loadDirectDevices(): Promise<void> {
+export async function loadDirectDevices(removalError: string | null = null): Promise<void> {
   const client = localClient();
   if (!client) return;
+  const version = ++deviceListVersion;
   try {
     const response = await client.request({ type: "list_direct_devices" });
-    if (response.type === "direct_devices") {
-      update({ devices: response.devices, devicesError: null });
+    if (version === deviceListVersion && response.type === "direct_devices") {
+      update({ devices: response.devices, devicesError: removalError });
     }
   } catch (error) {
-    update({ devicesError: describe(error) });
+    if (version === deviceListVersion) update({ devicesError: removalError ?? describe(error) });
   }
 }
 
@@ -226,6 +230,7 @@ export async function revokeDirectDevice(key: string): Promise<boolean> {
   update({ revoking: key, devicesError: null });
   try {
     const response = await client.request({ type: "revoke_direct_device", key });
+    deviceListVersion++;
     update({
       revoking: null,
       devices:
@@ -235,8 +240,13 @@ export async function revokeDirectDevice(key: string): Promise<boolean> {
     });
     return true;
   } catch (error) {
-    update({ revoking: null, devicesError: describe(error) });
-    void loadNetworkAccess(); // A pending removal also belongs in the computer's warning.
+    // A save can fail after the daemon already removed the device in memory.
+    // Keep the original error even if the list refresh itself fails.
+    const message = describe(error);
+    update({ devicesError: message });
+    void loadNetworkAccess();
+    await loadDirectDevices(message);
+    if (state.revoking === key) update({ revoking: null });
     return false;
   }
 }
