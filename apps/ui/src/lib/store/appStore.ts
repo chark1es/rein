@@ -8765,6 +8765,8 @@ type OutboxEntry = {
   pressed?: boolean;
   /** The person sent it again under the id it had: another window may have it as well. */
   byHand?: boolean;
+  /** The person pressed Retry or Send again: it goes at that press, under whichever id. */
+  asked?: boolean;
   /**
    * The composer waiting on this send's first answer. A refusal it hears
    * leaves the draft in the composer; one heard later keeps the row instead.
@@ -9422,7 +9424,7 @@ async function pumpOutbox(
         keepUnsent(entry, "uncertain", why);
         continue;
       }
-      if (entry.waited && !entry.byHand && isUnnamed(machine)) {
+      if (entry.waited && !entry.asked && isUnnamed(machine)) {
         // The connection was away meanwhile, and nobody can say that it is the same one.
         const host = hostLabel(machine, threadId) || entry.host;
         report(entry, "queued");
@@ -9500,7 +9502,7 @@ async function pumpOutbox(
       patchPending(machine, threadId, entry.localId, { waiting: false, legacy: !deduplicates });
       if (!entry.maybeSent) entry.sentTo = outboxClient(machine)?.history;
       const isNoted = persistHeld(entry, "waiting", { deduplicates });
-      if (!isNoted && !deduplicates && entry.known && !entry.byHand) {
+      if (!isNoted && !deduplicates && entry.known && !entry.asked) {
         // Its copy still says that it never left. An older build asks nothing else, and
         // would send it to such a daemon once more.
         report(entry, "queued");
@@ -9828,6 +9830,7 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     marked: false,
     known: fresh ? false : (entry.known ?? false),
     byHand: !fresh,
+    asked: true,
     restored: false,
     steer: false,
     observedTurn: undefined,

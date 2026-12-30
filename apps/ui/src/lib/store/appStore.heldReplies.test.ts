@@ -252,6 +252,18 @@ describe("the computer a waiting reply is for", () => {
     await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
   });
 
+  it("is the one in front at the first press of Send again, also where the daemon is that old", async () => {
+    fake.pinned.current = null;
+    const identity = { target: null, hostKey: null };
+    keep({ identity, maybeSent: true, maybeSentUnkeyed: true });
+    const page = await openWindow();
+    page.connect(null);
+    await settled();
+    expect(page.rows()).toMatchObject([{ unsent: true, uncertain: true }]);
+    page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
+  });
+
   it("is not guessed for a reply an older build kept without it", async () => {
     keep({ identity: undefined });
     const page = await openWindow();
