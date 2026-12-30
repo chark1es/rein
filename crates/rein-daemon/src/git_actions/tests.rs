@@ -2440,6 +2440,7 @@ fn a_fetch_redirect_or_a_second_writer_invalidates_an_open_pr() {
         "main",
         Deadline::after(OPEN_PR_BUDGET),
         None,
+        None,
     )
     .unwrap();
     assert!(Writer::claim(repo.path()).is_err());
@@ -5036,7 +5037,8 @@ fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
             "origin",
             "main",
             Deadline::after(OPEN_PR_BUDGET),
-            Some(&pin)
+            Some(&pin),
+            Some(RemotePin::read(repo.path(), "origin").unwrap()),
         ),
         Err(GitActionError::Conflict(_))
     ));
