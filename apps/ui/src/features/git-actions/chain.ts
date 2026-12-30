@@ -55,6 +55,7 @@ export type ChainDeps = {
   generateCommitMessage(
     threadId: string,
     includeUnstaged: boolean,
+    expect: GitTarget,
   ): Promise<{ message: string; fallback: boolean }>;
   commit(
     threadId: string,
@@ -70,6 +71,7 @@ export type ChainDeps = {
     threadId: string,
     base: string,
     baseRemote: string | null,
+    expect: GitTarget,
   ): Promise<{ title: string; body: string; fallback?: boolean }>;
   /**
    * The pull request already open on `repo` for `branch`, asked right before
@@ -197,10 +199,19 @@ export function isConflict(cause: unknown): boolean {
  * could not decide. It would refuse or choose by itself, so nothing is sent.
  */
 export function chainTarget(status: GitThreadStatus, action: GitChainAction): GitTarget | null {
-  if (status.branch === null || status.index_lock) return null;
-  const target = status.push_target ?? null;
+  if (status.index_lock) return null;
   const pushes = CHAIN_STEPS[action].some((step) => step !== "commit");
   if (pushes && lacksDestination(status)) return null;
+  return generationTarget(status, pushes);
+}
+
+/** Even when a write is unavailable, Generate must still name the branch on screen. */
+export function generationTarget(
+  status: GitThreadStatus | null,
+  pushes: boolean,
+): GitTarget | null {
+  if (!status || status.branch === null) return null;
+  const target = status.push_target ?? null;
   return {
     ...(status.head_commit === undefined ? {} : { head_commit: status.head_commit }),
     branch: status.branch,
@@ -273,7 +284,7 @@ export async function runGitChain(
     if (!message) {
       onPhase("generating_message");
       try {
-        const written = await deps.generateCommitMessage(input.threadId, includeUnstaged);
+        const written = await deps.generateCommitMessage(input.threadId, includeUnstaged, target);
         message = written.message.trim();
         if (written.fallback) done.plainText = { ...done.plainText, message: true };
       } catch (cause) {
@@ -318,7 +329,7 @@ export async function runGitChain(
     onPhase("generating_pr");
     let text: { title: string; body: string; fallback?: boolean };
     try {
-      text = await deps.generatePullRequest(input.threadId, base, prBase?.remote ?? null);
+      text = await deps.generatePullRequest(input.threadId, base, prBase?.remote ?? null, target);
     } catch (cause) {
       return failed("pr", cause);
     }

@@ -117,6 +117,7 @@ describe("GitActionsDialog", () => {
     respond((body) => {
       if (body.type === "git_status") return { type: "git_status", status: STATUS };
       if (body.type === "generate_git_commit_message") {
+        expect(body.expect).toMatchObject({ branch: STATUS.branch });
         return { type: "generated_commit_message", message: "Add the widget\n\nIt helps." };
       }
       throw new Error(`unexpected ${body.type}`);
@@ -996,6 +997,7 @@ describe("CreatePullRequestDialog", () => {
         return { type: "forge_repos", repos: [{ remote: "origin", repo: REPO }] };
       }
       if (body.type === "generate_pull_request_text") {
+        expect(body.expect).toMatchObject({ branch: STATUS.branch });
         return {
           type: "generated_pull_request_text",
           title: "Add the widget",

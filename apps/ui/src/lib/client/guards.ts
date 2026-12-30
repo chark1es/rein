@@ -54,6 +54,8 @@ export const GUARDS: { readonly [K in ClientRequest["type"]]?: readonly Guard[] 
   ],
   ungroup_threads: [guard("thread_ids", (hello) => hello.ungroup_members === true)],
   set_hidden_usage_models: [guard("seen_rows", (hello) => hello.usage_model_merges === true)],
+  generate_git_commit_message: [pinned("expect")],
+  generate_pull_request_text: [pinned("expect")],
   git_commit: [pinned("expect")],
   git_push: [pinned("expect")],
   git_pull: [pinned("expect")],

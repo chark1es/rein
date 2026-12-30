@@ -173,7 +173,16 @@ fn an_older_git_request_has_no_pinned_target_or_fallback() {
     match request(
         r#"{"id":1,"body":{"type":"generate_git_commit_message","thread_id":"th_1","include_unstaged":true}}"#,
     ) {
-        ClientRequest::GenerateGitCommitMessage { fallback, .. } => assert!(!fallback),
+        ClientRequest::GenerateGitCommitMessage {
+            fallback, expect, ..
+        } => {
+            assert!(!fallback);
+            assert_eq!(expect, None);
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+    match request(r#"{"id":1,"body":{"type":"generate_pull_request_text","thread_id":"th_1"}}"#) {
+        ClientRequest::GeneratePullRequestText { expect, .. } => assert_eq!(expect, None),
         other => panic!("unexpected request: {other:?}"),
     }
 }

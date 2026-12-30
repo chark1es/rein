@@ -2771,6 +2771,10 @@ pub enum ClientRequest {
         /// from the change instead of answering empty. The reply says so.
         #[serde(default)]
         fallback: bool,
+        /// The target to check before and after collecting the input. Older apps omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expect: Option<crate::git_actions::GitTarget>,
     },
     /// Write a pull request title and body from a thread's commits and diff.
     ///
@@ -2793,6 +2797,10 @@ pub enum ClientRequest {
         /// from the change instead of answering empty. The reply says so.
         #[serde(default)]
         fallback: bool,
+        /// The target to check before and after collecting the input. Older apps omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expect: Option<crate::git_actions::GitTarget>,
     },
     /// Hand a pull request's unresolved threads and failing checks to an agent.
     ///

@@ -222,8 +222,9 @@ export class GitActionsApi {
     threadId: string,
     includeUnstaged: boolean,
     paths: string[] | null = null,
+    expect: GitTarget | null = null,
   ): Promise<string> {
-    return (await this.writeCommitMessage(threadId, includeUnstaged, paths, false)).message;
+    return (await this.writeCommitMessage(threadId, includeUnstaged, paths, false, expect)).message;
   }
 
   /**
@@ -235,6 +236,7 @@ export class GitActionsApi {
     includeUnstaged: boolean,
     paths: string[] | null,
     fallback: boolean,
+    expect: GitTarget | null = null,
   ): Promise<CommitText> {
     const response = await this.call(
       {
@@ -243,6 +245,7 @@ export class GitActionsApi {
         include_unstaged: includeUnstaged,
         paths,
         fallback,
+        ...(expect ? { expect } : {}),
       },
       "generated_commit_message",
       { timeoutMs: GENERATE_TIMEOUT_MS },
@@ -255,6 +258,7 @@ export class GitActionsApi {
     base: string | null,
     fallback = false,
     baseRemote: string | null = null,
+    expect: GitTarget | null = null,
   ): Promise<PullRequestText> {
     const response = await this.call(
       {
@@ -262,6 +266,7 @@ export class GitActionsApi {
         thread_id: threadId,
         base,
         fallback,
+        ...(expect ? { expect } : {}),
         ...(baseRemote ? { base_remote: baseRemote } : {}),
       },
       "generated_pull_request_text",

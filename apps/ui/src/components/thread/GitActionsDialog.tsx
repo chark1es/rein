@@ -40,6 +40,7 @@ import {
   atPin,
   chainTarget,
   describeError,
+  generationTarget,
   isConflict,
   NO_MESSAGE,
   pinAfterCommit,
@@ -466,7 +467,12 @@ export function GitActionsDialog({
     setError(null);
     setGenerationOff(false);
     try {
-      const generated = await api.generateCommitMessage(threadId, includeUnstaged, paths);
+      const generated = await api.generateCommitMessage(
+        threadId,
+        includeUnstaged,
+        paths,
+        generationTarget(status, false),
+      );
       if (generated) write(generated);
       // Off never touches what the person typed; it only says why nothing
       // was written.
@@ -1175,6 +1181,7 @@ export function CreatePullRequestDialog({
         base.trim() || null,
         false,
         prBase?.remote ?? null,
+        generationTarget(status, true),
       );
       if (!text.title && !text.body) {
         setGenerationOff(true);

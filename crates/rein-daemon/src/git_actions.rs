@@ -760,16 +760,35 @@ fn check_captured(
     Ok(())
 }
 
+// The checkout can move between the Git commands that supply a model.
+// Never return the collected text for a target that no longer matches.
+fn generation_input<T>(
+    workspace: &Path,
+    expect: Option<&GitTarget>,
+    collect: impl FnOnce() -> Result<T, GitActionError>,
+) -> Result<T, GitActionError> {
+    let Some(expect) = expect else {
+        return collect();
+    };
+    check_target(workspace, expect, "generated")?;
+    let input = collect()?;
+    check_target(workspace, expect, "generated")?;
+    Ok(input)
+}
+
 /// Builds the model input for a commit message.
 pub async fn commit_input(
     manager: &Arc<ThreadManager>,
     thread_id: &ThreadId,
     include_unstaged: bool,
     paths: Option<Vec<String>>,
+    expect: Option<GitTarget>,
 ) -> Result<CommitInput, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     reads::read(false, move || {
-        commit_input_blocking(&workspace, include_unstaged, paths.as_deref())
+        generation_input(&workspace, expect.as_ref(), || {
+            commit_input_blocking(&workspace, include_unstaged, paths.as_deref())
+        })
     })
     .await
 }
@@ -781,11 +800,14 @@ pub async fn fallback_commit_message(
     thread_id: &ThreadId,
     include_unstaged: bool,
     paths: Option<Vec<String>>,
+    expect: Option<GitTarget>,
 ) -> Result<Option<String>, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     reads::read(false, move || {
-        let changes = commit_changes_blocking(&workspace, include_unstaged, paths.as_deref())?;
-        Ok(fallback::commit_message(&changes))
+        generation_input(&workspace, expect.as_ref(), || {
+            let changes = commit_changes_blocking(&workspace, include_unstaged, paths.as_deref())?;
+            Ok(fallback::commit_message(&changes))
+        })
     })
     .await
 }
@@ -907,10 +929,13 @@ pub async fn pull_request_input(
     thread_id: &ThreadId,
     base: Option<String>,
     base_remote: Option<String>,
+    expect: Option<GitTarget>,
 ) -> Result<PullRequestInput, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     reads::read(false, move || {
-        pull_request_input_with(&workspace, base.as_deref(), base_remote.as_deref())
+        generation_input(&workspace, expect.as_ref(), || {
+            pull_request_input_with(&workspace, base.as_deref(), base_remote.as_deref())
+        })
     })
     .await
 }
