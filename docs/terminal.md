@@ -55,7 +55,8 @@ From the moment you request a paste, rein holds what you type next, including En
 clipboard releases those keys immediately. Otherwise an updated app waits for the daemon to accept
 the paste. If the clipboard takes over ten seconds to respond, the paste is cancelled or refused,
 or the connection ends before confirmation, rein drops those waiting keys and shows a notice.
-Ctrl+C cancels the wait and sends the interrupt. It cannot undo a paste already sent.
+Ctrl+C cancels the wait, discards any unfinished paste and sends the interrupt as soon as the
+connection has room. It cannot undo a paste already sent.
 The clipboard stays as it was. Check the line before trying again, since the shell might have
 received a paste whose confirmation was lost.
 
