@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { renderHook } from "@testing-library/react";
 import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,8 +18,9 @@ import type {
 } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
-import { forgetSavedThreads } from "@/lib/store/cache/instance";
-import { noteWorkOwner, resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
+import { forgetLongRefused, forgetSavedThreads } from "@/lib/store/cache/instance";
+import { noteWorkOwner, resetKeptWorkForTests, useUnsentWork } from "@/lib/store/cache/keptWork";
+import { endRefusals, noteAccepted, noteRefusal, REFUSED_KEEP_MS } from "@/lib/store/refusals";
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import { reachDaemon } from "@/test/workOwner";
 
@@ -2776,6 +2778,7 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
   });
 
   afterEach(() => {
+    endRefusals(() => true);
     delete workspace.computer;
     vi.unstubAllGlobals();
   });
@@ -2835,7 +2838,7 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     await edit("a.ts", "one\n", "mine\n");
     window.dispatchEvent(new Event("pagehide"));
     await settled();
-    act(() => noteWorkOwner(null, null));
+    act(() => void noteWorkOwner(null, null, () => false));
     await reload();
     await waitFor(() => tab("a.ts")?.loading === false);
     expect(tab("a.ts")?.content).toBe("one\n");
@@ -2857,6 +2860,42 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     await waitFor(() => tab("a.ts")?.loading === false);
     expect(tab("a.ts")?.content).toBe("one\n");
     expect(rows()).toHaveLength(1);
+  });
+
+  it("treats an edit whose original was dropped as a conflict, on any file", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    await edit("b.ts", "two\n", "\n");
+    await act(async () => latest?.setTabContent("b.ts", ""));
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    act(() => noteRefusal("local", { name: "", host: null }, Date.now() - REFUSED_KEEP_MS));
+    await act(async () => forgetLongRefused());
+    await settled();
+    // Neither shown nor in memory while it refuses.
+    expect(ideCacheForTests().holdsEdits()).toBe(false);
+    act(() => noteAccepted("local"));
+    await reload();
+    await waitFor(() => latest?.state.external["a.ts"] === "modified");
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    expect(tab("b.ts")?.content).toBe("");
+    expect(isDirtyTab(tab("b.ts") ?? null)).toBe(true);
+    await act(async () => expect(await latest?.saveTab("a.ts")).toBe(false));
+    expect(latest?.state.conflict).toMatchObject({ mine: "mine\n", theirs: "one\n" });
+    expect(state.files["a.ts"]).toBe("one\n");
+  });
+
+  it("closes an edit the person threw away while its computer refused", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    act(() => noteRefusal("local", { name: "", host: null }));
+    const { result } = renderHook(() => useUnsentWork("local"));
+    await settled();
+    expect(result.current.unsent).toMatchObject([{ about: "a.ts", text: "mine\n" }]);
+    act(() => result.current.discard(result.current.unsent[0]?.id ?? ""));
+    await settled();
+    expect(rows()).toEqual([]);
+    expect(tab("a.ts")).toBeUndefined();
   });
 
   it("forgets them at sign-out, and writes none of them back", async () => {

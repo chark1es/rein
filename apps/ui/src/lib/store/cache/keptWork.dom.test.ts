@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DRAFT_MAX_AGE_MS } from "@/lib/drafts";
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
@@ -13,16 +13,22 @@ async function openPage(maxChars = 10_000) {
   vi.resetModules();
   const work = await import("./keptWork");
   const instance = await import("./instance");
-  const modules = { ...work, ...instance };
+  const refusals = await import("../refusals");
+  const modules = { ...work, ...instance, ...refusals };
   const elsewhere = vi.fn((_hostKey: string, _parts: string[], _value: string | null) => false);
   const kept = work.createKeptWork<string>("test", {
     maxChars,
     sizeOf: (value) => value.length,
-    parse: (value) => (typeof value === "string" ? value : null),
+    // "words|what came from the computer"
+    split: (value) => {
+      const [text = "", origin = ""] = value.split("|");
+      return { about: "a.ts", text, more: null, origin };
+    },
+    join: ({ text, origin }) => (origin ? `${text}|${origin}` : text),
     onElsewhere: elsewhere,
   });
   /** The computer's hello; settles once this window knows its generations. */
-  const reach = async (hostKey: string, target: string | null = null, key?: string) => {
+  const reach = async (hostKey: string, target?: string, key?: string) => {
     const owner = reachDaemon(hostKey, target, key, modules);
     await kept.list(owner, []);
     return owner;
@@ -30,9 +36,9 @@ async function openPage(maxChars = 10_000) {
   return { ...modules, kept, elsewhere, reach };
 }
 
-/** The values stored, whoever's they are. */
-const stored = () =>
-  [...(idb.rows("rein-kept-work", "work")?.values() ?? [])].map((row) => row.value);
+const rows = () => [...(idb.rows("rein-kept-work", "work")?.values() ?? [])];
+/** The words stored, whoever's they are. */
+const stored = () => rows().map((row) => row.text);
 
 beforeEach(() => {
   localStorage.clear();
@@ -114,15 +120,9 @@ describe("work kept on this device", () => {
     expect(two.kept.holds(gone, ["b"])).toBe(false);
     // Nothing says it is kept, so the person is asked.
     await vi.waitFor(() => expect(two.kept.holds(gone, ["a"])).toBe(false));
-
-    // The account's list no longer has the second one either.
-    await one.forgetWorkOfRemoved(new Set(["m_3"]));
-    two.kept.write(stays, ["b"], "late");
-    await two.kept.flush();
-    expect(stored()).toEqual([]);
   });
 
-  it("goes with a daemon known only by address that revoked this device", async () => {
+  it("goes with a daemon known only by its journal, once the person removed it", async () => {
     const page = await openPage();
     const owner = await page.reach("journal:a");
     page.kept.write(owner, ["a"], "one");
@@ -131,6 +131,62 @@ describe("work kept on this device", () => {
     await page.forgetSavedHost("journal:a");
     await page.kept.flush();
     expect(stored()).toEqual([]);
+  });
+
+  it("is hidden while a computer refuses this device, and stays as it is", async () => {
+    const page = await openPage();
+    const owner = await page.reach("journal:a", "machine:m_1");
+    page.kept.write(owner, ["a"], "words|theirs");
+    page.noteRefusal("machine:m_1", { name: "orion", host: null });
+    // Typed just before: stored, though nothing of it is shown.
+    await page.kept.flush();
+    const { result } = renderHook(() => page.useWorkOwner("machine:m_1"));
+    expect(result.current).toBeNull();
+    await page.forgetLongRefused();
+    expect(rows()).toMatchObject([{ text: "words", origin: "theirs" }]);
+    act(() => page.noteAccepted("machine:m_1"));
+    expect(result.current).toBe(owner);
+  });
+
+  it("keeps the words and drops what came from a computer that refused for a week", async () => {
+    const page = await openPage();
+    const old = await page.reach("journal:a", "machine:m_1");
+    const other = await page.reach("journal:b", "machine:m_2");
+    page.kept.write(old, ["a"], "words|theirs");
+    page.kept.write(other, ["a"], "others|theirs");
+    await page.kept.flush();
+    const heard = vi.fn();
+    page.onWorkForgotten((how, which) => heard(how, which(old), which(other)));
+    page.noteRefusal(
+      "machine:m_1",
+      { name: "orion", host: null },
+      Date.now() - page.REFUSED_KEEP_MS,
+    );
+    await page.forgetLongRefused();
+    expect(rows()).toMatchObject([
+      { text: "words", origin: null },
+      { text: "others", origin: "theirs" },
+    ]);
+    expect(heard).toHaveBeenCalledWith("stripped", true, false);
+
+    // Offered to the person, who may throw it away.
+    const { result } = renderHook(() => page.useUnsentWork("machine:m_1"));
+    await waitFor(() =>
+      expect(result.current.unsent).toMatchObject([{ about: "a.ts", text: "words" }]),
+    );
+    act(() => result.current.discard(result.current.unsent[0]?.id ?? ""));
+    await waitFor(() => expect(result.current.unsent).toEqual([]));
+    expect(stored()).toEqual(["others"]);
+  });
+
+  it("keeps the words for a computer that left the account by somebody else's hand", async () => {
+    const page = await openPage();
+    const owner = await page.reach("journal:a", "machine:m_1");
+    page.kept.write(owner, ["a"], "words|theirs");
+    await page.kept.flush();
+    page.forgetRemovedMachines(["m_2"]);
+    await page.kept.list(owner, []);
+    expect(rows()).toMatchObject([{ text: "words", origin: null }]);
   });
 
   it("is kept again for a computer added back, once a hello named it", async () => {
@@ -147,7 +203,7 @@ describe("work kept on this device", () => {
     const page = await openPage();
     await page.reach("journal:a");
     await page.reach("journal:b", "machine:m_1");
-    await page.reach("journal:c", null, "ssh:box");
+    await page.reach("journal:c", "ssh:box", "ssh:box");
     const ownerOf = (key: string | null) =>
       renderHook(() => page.useWorkOwner(key)).result.current?.hostKey ?? null;
     expect(ownerOf(null)).toBe("journal:a");

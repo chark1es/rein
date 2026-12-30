@@ -947,6 +947,8 @@
     "empty": "Aquí ya no queda nada.",
     "reply": "Respuesta",
     "draft": "Borrador",
+    "edit": "Edición sin guardar",
+    "comment": "Comentario de revisión",
     "discard": "Descartar"
   }
 }

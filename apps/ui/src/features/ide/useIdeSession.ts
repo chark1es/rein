@@ -43,9 +43,9 @@ import {
 import {
   bindEdits,
   editsAreKept,
+  followKeptEdits,
   keepEdits,
   noteOldName,
-  onEditsLeft,
   tabFromKept,
 } from "./keptEdits";
 import { leaveGuard } from "./leaveGuard";
@@ -342,14 +342,22 @@ function remember(key: string, state: IdeState): void {
   askBeforeLeaving(IDE_CACHE.holdsEdits());
 }
 
-// A computer this device left takes its edits with it, also from an open view.
-onEditsLeft((key) => {
-  for (const view of VIEWS) {
-    if (view.key() === key) view.apply(() => ({ ...initialState(), workspaceKey: key }));
-  }
-  IDE_CACHE.drop(key);
-  askBeforeLeaving(IDE_CACHE.holdsEdits());
-});
+/** Changes a remembered workspace, on screen or not. */
+function applyTo(key: string, next: (current: IdeState) => IdeState): void {
+  const now = IDE_CACHE.get(key);
+  if (now) remember(key, next(now));
+  for (const view of VIEWS) if (view.key() === key) view.apply(next);
+}
+
+followKeptEdits(
+  (key) => IDE_CACHE.get(key)?.tabs.tabs.filter(isDirty) ?? [],
+  (key) => {
+    applyTo(key, () => ({ ...initialState(), workspaceKey: key }));
+    IDE_CACHE.drop(key);
+    askBeforeLeaving(IDE_CACHE.holdsEdits());
+  },
+  (key, path) => applyTo(key, (now) => ({ ...now, tabs: closeTab(now.tabs, path) })),
+);
 
 /**
  * Puts tabs kept from before a restart into a workspace. What was typed in this

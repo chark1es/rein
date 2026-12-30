@@ -915,6 +915,8 @@
     "empty": "Nothing is left here.",
     "reply": "Reply",
     "draft": "Draft",
+    "edit": "Unsaved edit",
+    "comment": "Review comment",
     "discard": "Discard"
   }
 }

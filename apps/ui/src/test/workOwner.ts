@@ -1,4 +1,4 @@
-import { noteLiveIdentity, savedThreadsEpoch } from "@/lib/store/cache/instance";
+import { noteLiveIdentity, signedOutElsewhere } from "@/lib/store/cache/instance";
 import { noteWorkOwner, type WorkOwner } from "@/lib/store/cache/keptWork";
 
 /**
@@ -7,14 +7,12 @@ import { noteWorkOwner, type WorkOwner } from "@/lib/store/cache/keptWork";
  */
 export function reachDaemon(
   hostKey: string,
-  target: string | null = null,
-  key: string = target?.startsWith("machine:") ? target : "local",
-  modules = { noteLiveIdentity, savedThreadsEpoch, noteWorkOwner },
+  target = "local",
+  key: string = target.startsWith("machine:") ? target : "local",
+  modules = { noteLiveIdentity, signedOutElsewhere, noteWorkOwner },
 ): WorkOwner {
-  const scope = { target, hostKey };
-  modules.noteLiveIdentity(scope);
-  const epoch = modules.savedThreadsEpoch(scope);
-  const owner = { ...scope, stillWanted: () => epoch === modules.savedThreadsEpoch(scope) };
-  modules.noteWorkOwner(key, owner);
-  return owner;
+  modules.noteLiveIdentity({ hostKey, target });
+  const owner = modules.noteWorkOwner(key, { hostKey, target }, modules.signedOutElsewhere);
+  // Nothing is kept for a computer over SSH; its view has no owner.
+  return owner ?? { hostKey, target, stillWanted: () => false };
 }

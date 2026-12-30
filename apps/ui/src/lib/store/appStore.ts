@@ -149,6 +149,7 @@ import {
   savedThreads,
   savedThreadsEpoch,
   setImageHost,
+  signedOutElsewhere,
 } from "./cache/instance";
 import { noteWorkOwner } from "./cache/keptWork";
 import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
@@ -3621,7 +3622,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   const scope = { target: cacheTargetFor(key), hostKey };
   if (hostKey !== null) noteLiveIdentity({ target: scope.target, hostKey });
   entry.savedEpoch = savedThreadsEpoch(scope);
-  noteWorkOf(key, scope, entry.savedEpoch);
+  noteWorkOf(key, scope.target, hostKey);
   if (!keepList) {
     entry.listed = false;
     entry.listedBoot = null;
@@ -4872,15 +4873,11 @@ function catchUpLog(threadId: ThreadId, log: ThreadLog): Promise<void> {
     : loadThread(threadId, log.nextSeq);
 }
 
-/** Unsaved IDE work of `key` is kept from this hello on, as long as its threads would be. */
-function noteWorkOf(
-  key: MachineKey | null,
-  scope: { target: string | null; hostKey: string | null },
-  epoch: number,
-): void {
-  const { target, hostKey } = scope;
-  const stillWanted = () => epoch === savedThreadsEpoch(scope);
-  noteWorkOwner(key, hostKey === null ? null : { hostKey, target, stillWanted });
+/** Unsaved IDE work of `key` is kept from this hello on (`keptWork.ts`). */
+function noteWorkOf(key: MachineKey | null, target: string | null, hostKey: string | null): void {
+  // Under the name a refusal of it goes by (`setKeptDataTarget`).
+  const at = target ?? key ?? LOCAL_MACHINE;
+  noteWorkOwner(key, hostKey === null ? null : { hostKey, target: at }, signedOutElsewhere);
 }
 
 /**
@@ -4905,7 +4902,7 @@ function adoptLiveHost(info: ReadyInfo): void {
   liveMachineId = info.daemonMachineId ?? (activeMachineId() || null);
   liveEpoch = savedThreadsEpoch({ target: liveTarget, hostKey });
   const key = (client && clientKeys.get(client)) ?? getState().focus;
-  noteWorkOf(key, { target: liveTarget, hostKey }, liveEpoch);
+  noteWorkOf(key, liveTarget, hostKey);
   // The list on screen is this connection's only once it sends one.
   listedHostKey = null;
   listedBootId = null;

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadId } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import { forgetSavedThreads } from "@/lib/store/cache/instance";
-import { resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
+import { dropWorkOrigins, resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import { reachDaemon } from "@/test/workOwner";
 import {
@@ -13,6 +13,7 @@ import {
   claimReviewComments,
   deleteReviewComment,
   editReviewComment,
+  followQuote,
   listReviewComments,
   type ReviewCommentInput,
   type ReviewPlace,
@@ -52,7 +53,7 @@ const rows = () =>
   [...(idb.rows("rein-kept-work", "work")?.keys() ?? [])].map((key) => String(key));
 
 /** The thread's view opens on a live connection to the daemon. */
-const open = (hostKey = HOST, target: string | null = null): Promise<void> =>
+const open = (hostKey = HOST, target = "local"): Promise<void> =>
   restoreReviewComments(reachDaemon(hostKey, target), thread);
 
 /** Everything in the page's memory goes; what was kept comes back. */
@@ -239,6 +240,21 @@ describe("review comments kept on this device", () => {
     expect(leave()).toBe(false);
   });
 
+  it("come back without the lines they quote once those were dropped", async () => {
+    await open(HOST, "machine:m_1");
+    addReviewComment(input);
+    await settled();
+    await dropWorkOrigins((target) => target === "machine:m_1");
+    // Out of this page too: the words are safe on disk.
+    expect(words()).toEqual([]);
+    await open(HOST, "machine:m_1");
+    expect(words()).toEqual(["Keep it const."]);
+    const [comment] = listReviewComments(thread, HOST);
+    expect(comment?.lines).toEqual([{ number: 2, sign: "+", text: "" }]);
+    // So it is put under no line that it may not be about.
+    expect(comment && followQuote(comment, ["a", "let x = 1;"])).toBeNull();
+  });
+
   it("are sent from one window only", async () => {
     await open();
     addReviewComment(input);
@@ -252,7 +268,7 @@ describe("review comments kept on this device", () => {
       ...(await import("@/lib/store/cache/keptWork")),
       ...(await import("@/lib/store/cache/instance")),
     };
-    await other.restoreReviewComments(reachDaemon(HOST, null, "local", modules), thread);
+    await other.restoreReviewComments(reachDaemon(HOST, "local", "local", modules), thread);
     const there = () => other.listReviewComments(thread, HOST);
     expect(there()).toHaveLength(2);
 

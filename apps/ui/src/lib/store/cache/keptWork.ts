@@ -2,13 +2,16 @@
  * What a person made in the IDE and has not saved or sent yet, kept on this
  * device: file edits and review comments (ADR-309).
  *
- * It holds a computer's code, so it follows the rules of saved threads
- * (ADR-094, ADR-297): bound to the daemon a `hello` named, never to a host name
- * or an address, and forgotten with them (`instance.ts`). A write is asked for
- * twice: here, whether the threads of that daemon would still be saved
- * ({@link WorkOwner.stillWanted}), and inside its own transaction, whether any
- * tab signed out or forgot that computer since this one reached it
- * (`fence.ts`).
+ * These are the person's words. A computer that refuses this device only hides
+ * them (`keptDataAccess`): they are offered for copying or discarding
+ * (`HiddenComputers.tsx`), and go only when the person signs out, removes that
+ * computer here, or discards them, or after a month. What came from the computer
+ * with them, the text an edit is based on and the lines a comment quotes, is
+ * kept apart as their {@link Stored.origin} and goes when the saved threads go.
+ *
+ * Work is bound to the daemon a `hello` named, never to a host name or an address
+ * (ADR-094). Every write asks inside its own transaction whether any tab signed
+ * out or forgot that computer since this one reached it (`fence.ts`, ADR-297).
  *
  * Two windows can work on one file. Each knows the revision of the row it read
  * or wrote, and never writes over or removes another one. Its own work is then
@@ -18,16 +21,18 @@
  * It has a database of its own, for the reason the images have one.
  */
 
-import { useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "@/lib/drafts";
 import { LOCAL_MACHINE, type MachineKey, sshIdOf } from "../machines";
+import { keptDataAccess, onRefusalsChange } from "../refusals";
 import { type CacheBackend, type CacheRow, indexedDbBackend, WORK } from "./backend";
 import { Fence, isGeneration } from "./fence";
 
-/** The daemon work belongs to, the target it was reached through, and until when it may be kept. */
+/** The daemon work belongs to, and until when it may be kept. */
 export type WorkOwner = {
   readonly hostKey: string;
-  readonly target: string | null;
+  /** What its data is kept under, as a refusal names it: `machine:<id>`, `paired:<key>`, `local`. */
+  readonly target: string;
   /** False once this tab forgot that computer, or any tab signed out. */
   readonly stillWanted: () => boolean;
 };
@@ -47,15 +52,27 @@ const READ_RETRY_MS = [1_000, 4_000, 15_000] as const;
 type IndexRow = CacheRow & {
   kind: string;
   hostKey: string;
-  target: string | null;
+  target: string;
   revision: string;
   size: number;
+  /** What came from the computer was dropped. */
+  stripped?: boolean;
   updatedAt: number;
   /** The window sending it, and since when ({@link KeptWork.claim}). */
   takenBy?: string;
   takenAt?: number;
 };
-type WorkRow = CacheRow & { value: unknown };
+/** One piece of work, the person's words apart from what came from the computer. */
+export type Stored = {
+  /** The file it is about, for a person to know it by. */
+  about: string;
+  text: string;
+  /** What else it takes to bring it back. */
+  more: unknown;
+  /** What came from the computer; null once that was dropped. */
+  origin: unknown;
+};
+type WorkRow = CacheRow & Stored;
 
 const work = (rows: readonly CacheRow[]) => rows.filter((row) => !isGeneration(row)) as IndexRow[];
 
@@ -65,7 +82,7 @@ const bothRows = ({ key }: CacheRow) => [
 ];
 
 /** Every name of a computer whose generation stops a write for it. */
-const namesOf = ({ hostKey, target }: Whose) => (target === null ? [hostKey] : [hostKey, target]);
+const namesOf = ({ hostKey, target }: Whose) => [hostKey, target];
 
 const isExpired = (row: IndexRow) => Date.now() - row.updatedAt > DRAFT_MAX_AGE_MS;
 
@@ -81,8 +98,15 @@ let queue: Promise<unknown> = Promise.resolve();
 /** Every kind of work this page keeps, told when rows change under it. */
 const stores = new Set<{
   forgotten: (gone: (owner: Whose) => boolean) => void;
+  discarded: (key: string) => void;
   changed: (keys: readonly string[]) => void;
 }>();
+/** Told when any row changed, in this window or another. */
+const rowListeners = new Set<() => void>();
+
+function rowsChanged(): void {
+  for (const listener of [...rowListeners]) listener();
+}
 
 function openDatabase(): Database | null {
   if (database !== undefined) return database;
@@ -123,13 +147,16 @@ function windows(): BroadcastChannel | null {
       if (!Array.isArray(data?.keys)) return;
       const keys = data.keys.filter((key) => typeof key === "string");
       for (const store of stores) store.changed(keys);
+      rowsChanged();
     };
   }
   return channel;
 }
 
 function tellWindows(keys: readonly string[]): void {
-  if (keys.length > 0) windows()?.postMessage({ keys });
+  if (keys.length === 0) return;
+  windows()?.postMessage({ keys });
+  rowsChanged();
 }
 
 /** Work nobody changed for a month goes, as an unsent draft does. */
@@ -153,44 +180,74 @@ async function dropExpired(): Promise<void> {
 
 /** The daemon each connected computer's last hello named. */
 const owners = new Map<MachineKey, WorkOwner>();
+/** Owners forgotten in this tab: nothing more is written for them. */
+const retired = new WeakSet<WorkOwner>();
 const ownerListeners = new Set<() => void>();
-type ForgetListener = (left: (owner: Whose) => boolean) => void;
-const forgetListeners = new Set<ForgetListener>();
+
+function ownersChanged(): void {
+  for (const listener of [...ownerListeners]) listener();
+}
 
 /**
  * Notes the daemon a computer's hello named; null for one too old to name
  * itself. Nothing of a computer added over SSH is written here (ADR-142).
+ * `signedOut` says whether another tab signed this device out.
  */
-export function noteWorkOwner(key: MachineKey | null, owner: WorkOwner | null): void {
+export function noteWorkOwner(
+  key: MachineKey | null,
+  daemon: Whose | null,
+  signedOut: () => boolean,
+): WorkOwner | null {
   const at = key ?? LOCAL_MACHINE;
   const before = owners.get(at);
-  if (owner === null || sshIdOf(at) !== null) {
-    if (!owners.delete(at)) return;
-  } else {
-    // The same daemon again: whatever is bound to it stays bound.
-    const isSame = before?.hostKey === owner.hostKey && before.target === owner.target;
-    if (isSame && before?.stillWanted()) return;
-    owners.set(at, owner);
-    // Read now: a computer forgotten from here on must stop what comes later.
-    void inTurn(({ fence }) => fence.openScopes(namesOf(owner))).catch(() => undefined);
+  if (daemon === null || sshIdOf(at) !== null) {
+    if (owners.delete(at)) ownersChanged();
+    return null;
   }
-  for (const listener of [...ownerListeners]) listener();
+  // The same daemon again: whatever is bound to it stays bound.
+  const isSame = before?.hostKey === daemon.hostKey && before.target === daemon.target;
+  if (isSame && before?.stillWanted()) return before;
+  const { hostKey, target } = daemon;
+  const owner: WorkOwner = {
+    hostKey,
+    target,
+    stillWanted: () => !retired.has(owner) && !signedOut(),
+  };
+  owners.set(at, owner);
+  // Read now: a computer forgotten from here on must stop what comes later.
+  void inTurn(({ fence }) => fence.openScopes(namesOf(owner))).catch(() => undefined);
+  ownersChanged();
+  return owner;
 }
 
 function subscribeOwners(listener: () => void): () => void {
   ownerListeners.add(listener);
+  const offRefusals = onRefusalsChange(listener);
   return () => {
     ownerListeners.delete(listener);
+    offRefusals();
   };
 }
 
-/** Whose work a view of the computer `key` keeps; null while no daemon was named. */
+/**
+ * Whose work a view of the computer `key` shows and keeps. Null while no daemon
+ * was named, and for a computer that refuses this device: what is kept for it
+ * is not shown, and stays as it is.
+ */
 export function useWorkOwner(key: MachineKey | null): WorkOwner | null {
-  const read = () => owners.get(key ?? LOCAL_MACHINE) ?? null;
+  const at = key ?? LOCAL_MACHINE;
+  const read = () => (keptDataAccess(at) === "use" ? (owners.get(at) ?? null) : null);
   return useSyncExternalStore(subscribeOwners, read, read);
 }
 
-/** Tells `listener` which computers this device left, so that a page drops their work too. */
+/**
+ * - `left`: this device left the computer. A page drops its work too.
+ * - `stripped`: what came from the computer goes. A page drops that from its
+ *   memory as well, and reads the words back if the computer is used again.
+ */
+type ForgetListener = (how: "left" | "stripped", which: (owner: Whose) => boolean) => void;
+const forgetListeners = new Set<ForgetListener>();
+
 export function onWorkForgotten(listener: ForgetListener): () => void {
   forgetListeners.add(listener);
   return () => {
@@ -200,9 +257,12 @@ export function onWorkForgotten(listener: ForgetListener): () => void {
 
 function tellForgotten(gone: (owner: Whose) => boolean, left: (owner: Whose) => boolean): void {
   for (const store of stores) store.forgotten(gone);
-  for (const [key, owner] of [...owners]) if (left(owner)) owners.delete(key);
-  for (const listener of [...forgetListeners]) listener(left);
-  for (const listener of [...ownerListeners]) listener();
+  for (const [key, owner] of [...owners]) {
+    if (gone(owner)) retired.add(owner);
+    if (left(owner)) owners.delete(key);
+  }
+  for (const listener of [...forgetListeners]) listener("left", left);
+  ownersChanged();
 }
 
 /**
@@ -213,46 +273,112 @@ function tellForgotten(gone: (owner: Whose) => boolean, left: (owner: Whose) => 
 export async function forgetAllWork(): Promise<void> {
   tellForgotten(
     () => true,
-    (owner) => owner.target?.startsWith("machine:") === true,
+    (owner) => owner.target.startsWith("machine:"),
   );
   await inTurn(({ fence }) => fence.reset()).catch(() => undefined);
 }
 
-/** Deletes what `gone` names, and refuses what other tabs still write for `names`. */
-async function forgetIn(
-  gone: (owner: Whose) => boolean,
-  names: (rows: readonly IndexRow[]) => readonly string[],
-): Promise<void> {
+/**
+ * Forgets the work of one target and of one daemon: the person removed that
+ * computer here. Deletes it, and refuses what other tabs still write for it.
+ */
+export async function forgetWorkOf(target: string | null, hostKey: string | null): Promise<void> {
+  const gone = (owner: Whose) => owner.target === target || owner.hostKey === hostKey;
+  tellForgotten(gone, gone);
   let deleted: string[] = [];
   await inTurn(({ fence }) =>
     fence.forget((rows) => {
-      const all = work(rows);
-      const going = all.filter(gone);
+      const going = work(rows).filter(gone);
       deleted = going.map((row) => row.key);
-      return { names: names(all), drop: going.flatMap(bothRows) };
+      const names = [target, hostKey].filter((name) => name !== null);
+      return { names, drop: going.flatMap(bothRows) };
     }),
   ).catch(() => undefined);
   tellWindows(deleted);
 }
 
-/** Forgets the work of one target, and of the daemon last reached through it. */
-export async function forgetWorkOf(target: string | null, hostKey: string | null): Promise<void> {
-  const gone = (owner: Whose) =>
-    (target !== null && owner.target === target) || (hostKey !== null && owner.hostKey === hostKey);
-  tellForgotten(gone, gone);
-  await forgetIn(gone, () => [target, hostKey].filter((name) => name !== null));
+/**
+ * Drops what came from the computers `gone` picks by target, and keeps the
+ * person's words. For whenever their saved threads go without the person having
+ * asked for it (`keptDataAccess`, and a computer that left the account).
+ */
+export async function dropWorkOrigins(gone: (target: string) => boolean): Promise<void> {
+  for (const listener of [...forgetListeners]) listener("stripped", ({ target }) => gone(target));
+  await inTurn(async ({ backend }) => {
+    const rows = work(await backend.getAll("workIndex")).filter(
+      (row) => gone(row.target) && !row.stripped,
+    );
+    for (const { key, revision } of rows) {
+      const stored = await backend.get<WorkRow>("work", key);
+      if (!stored) continue;
+      await backend.change("workIndex", (all) => {
+        // Written meanwhile, or the computer just accepted this device again.
+        const row = work(all).find((other) => other.key === key);
+        if (row?.revision !== revision || !gone(row.target)) return null;
+        const size = stored.text.length;
+        const index: IndexRow = { ...row, size, stripped: true };
+        const words: WorkRow = { ...stored, origin: null };
+        return {
+          put: [
+            { store: "workIndex", row: index },
+            { store: "work", row: words },
+          ],
+        };
+      });
+    }
+  }).catch(() => undefined);
 }
 
-/** Forgets the work of rein-connect machines not in `keep` (ids). */
-export async function forgetWorkOfRemoved(keep: ReadonlySet<string>): Promise<void> {
-  const gone = ({ target }: Whose) =>
-    target?.startsWith("machine:") === true && !keep.has(target.slice("machine:".length));
-  const reached = [...owners.values()].filter(gone).map(({ target }) => target);
-  if (reached.length > 0) tellForgotten(gone, gone);
-  await forgetIn(gone, (rows) => {
-    const kept = rows.filter(gone).map(({ target }) => target);
-    return [...new Set([...reached, ...kept])].filter((name) => name !== null);
-  });
+/** A piece of work for a computer that refuses this device, as a person is offered it. */
+export type UnsentWork = { id: string; kind: string; about: string; text: string };
+
+/** Every piece kept under `target`, for copying or discarding. */
+export function useUnsentWork(target: string): {
+  unsent: UnsentWork[];
+  discard: (id: string) => void;
+} {
+  const [unsent, setUnsent] = useState<UnsentWork[]>([]);
+  useEffect(() => {
+    let live = true;
+    const load = () => {
+      void inTurn(async ({ backend }) => {
+        const rows = work(await backend.getAll("workIndex")).filter(
+          (row) => row.target === target && !isExpired(row),
+        );
+        return Promise.all(
+          rows.map(async ({ key, kind }) => {
+            const stored = await backend.get<WorkRow>("work", key);
+            return { id: key, kind, about: stored?.about ?? "", text: stored?.text ?? "" };
+          }),
+        );
+      }).then(
+        (found) => {
+          if (live) setUnsent(found.filter(({ text }) => text.trim() !== ""));
+        },
+        () => undefined,
+      );
+    };
+    windows();
+    load();
+    rowListeners.add(load);
+    return () => {
+      live = false;
+      rowListeners.delete(load);
+    };
+  }, [target]);
+  const discard = useCallback((id: string) => {
+    for (const store of stores) store.discarded(id);
+    void inTurn(({ backend }) =>
+      backend.change("workIndex", (rows) => {
+        const row = work(rows).find((other) => other.key === id);
+        return row ? { drop: bothRows(row) } : null;
+      }),
+    ).then(
+      () => tellWindows([id]),
+      () => undefined,
+    );
+  }, []);
+  return { unsent, discard };
 }
 
 // ---------------------------------------------------------------------------
@@ -298,13 +424,17 @@ type Options<T> = {
   sizeOf: (value: T) => number;
   /** False for a value that must not be written here; what was kept of it goes. */
   mayKeep?: (value: T, parts: readonly string[]) => boolean;
-  /** Refuses a stored value it cannot use. */
-  parse: (value: unknown) => T | null;
+  /** The person's words apart from what came from the computer, and back. */
+  split: (value: T, parts: readonly string[]) => Stored;
+  /** Refuses what it cannot use. Must do with an `origin` that is null. */
+  join: (stored: Stored) => T | null;
   /**
    * Another window stored or removed (null) an entry. Answering true takes it,
    * as {@link KeptEntry.take} does.
    */
   onElsewhere?: (hostKey: string, parts: string[], value: T | null) => boolean;
+  /** The person threw an entry away from the list of what was not sent. */
+  onDiscard?: (hostKey: string, parts: string[]) => void;
 };
 
 /**
@@ -313,7 +443,7 @@ type Options<T> = {
  */
 export function createKeptWork<T>(
   kind: string,
-  { maxChars, sizeOf, mayKeep = () => true, parse, onElsewhere }: Options<T>,
+  { maxChars, sizeOf, mayKeep = () => true, split, join, onElsewhere, onDiscard }: Options<T>,
 ): KeptWork<T> {
   type Pending = { owner: WorkOwner; value: T | null };
   /** Values not stored yet, and entries not removed yet (null). */
@@ -371,7 +501,7 @@ export function createKeptWork<T>(
         settled = true;
         const { hostKey, target } = owner;
         const row = { key, kind, hostKey, target, revision, size, updatedAt: Date.now() };
-        const stored: WorkRow = { key, value };
+        const stored: WorkRow = { key, ...split(value, partsOf(key)?.parts ?? []) };
         return {
           put: [
             { store: "workIndex", row },
@@ -427,7 +557,7 @@ export function createKeptWork<T>(
       return Promise.all(
         found.map(async ({ row, rest }) => {
           const stored = await backend.get<WorkRow>("work", row.key);
-          return { row, rest, value: stored ? parse(stored.value) : null };
+          return { row, rest, value: stored ? join(stored) : null };
         }),
       );
     });
@@ -462,7 +592,7 @@ export function createKeptWork<T>(
     }
     if (row?.revision === seen.get(key)?.revision) return;
     seen.delete(key);
-    const value = stored ? parse(stored.value) : null;
+    const value = stored ? join(stored) : null;
     if (onElsewhere?.(at.hostKey, at.parts, value) && row) {
       seen.set(key, { revision: row.revision, owner: row });
     }
@@ -472,6 +602,15 @@ export function createKeptWork<T>(
     forgotten(gone) {
       for (const [key, { owner }] of [...pending]) if (gone(owner)) pending.delete(key);
       for (const [key, { owner }] of [...seen]) if (gone(owner)) seen.delete(key);
+    },
+    discarded(key) {
+      const at = partsOf(key);
+      if (!at) return;
+      clock += 1;
+      touched.set(key, clock);
+      pending.delete(key);
+      seen.delete(key);
+      onDiscard?.(at.hostKey, at.parts);
     },
     changed(keys) {
       for (const key of keys) void changedElsewhere(key).catch(() => undefined);

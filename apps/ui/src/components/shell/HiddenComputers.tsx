@@ -20,12 +20,20 @@ import {
   undeliveredReplies,
   useApp,
 } from "@/lib/store/appStore";
+import { useUnsentWork } from "@/lib/store/cache/keptWork";
 import { keptDataAccess, type Refusal, useRefusals } from "@/lib/store/refusals";
 
 /** Words the person wrote for a computer that never got them. */
-type Unsent = { id: string; kind: "reply" | "draft"; text: string; discard: () => void };
+type Unsent = {
+  id: string;
+  kind: "reply" | "draft" | "edit" | "comment";
+  /** The file it is about. */
+  about?: string;
+  text: string;
+  discard: () => void;
+};
 
-function useUnsent(refusal: Refusal): { unsent: Unsent[]; changed: () => void } {
+function useUnsent(target: string, refusal: Refusal): { unsent: Unsent[]; changed: () => void } {
   const { computer, host } = refusal;
   const [changes, changed] = useReducer((count: number) => count + 1, 0);
   useEffect(() => subscribeDraftChanges(changed), []);
@@ -38,6 +46,7 @@ function useUnsent(refusal: Refusal): { unsent: Unsent[]; changed: () => void } 
       (key) => keptDataAccess(key) === "use" && sliceFor(key, state)?.localHostId === host,
     ),
   );
+  const { unsent: work, discard } = useUnsentWork(target);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `changes` says the words are others now.
   const unsent = useMemo(() => {
     const kept = JSON.parse(replies) as ReturnType<typeof undeliveredReplies>;
@@ -61,8 +70,17 @@ function useUnsent(refusal: Refusal): { unsent: Unsent[]; changed: () => void } 
             discard: () => void drafts.slots.clearIfRevision(draft, draft.revision),
           }),
         ),
+      ...work.map(
+        ({ id, kind, about, text }): Unsent => ({
+          id,
+          kind: kind === "ide-edit" ? "edit" : "comment",
+          about,
+          text,
+          discard: () => discard(id),
+        }),
+      ),
     ];
-  }, [replies, shared, host, computer, changes]);
+  }, [replies, shared, host, computer, changes, work, discard]);
   return { unsent, changed };
 }
 
@@ -78,15 +96,15 @@ export function HiddenComputers() {
   return (
     <>
       {Object.entries(refusals).map(([target, refusal]) => (
-        <HiddenComputer key={target} refusal={refusal} />
+        <HiddenComputer key={target} target={target} refusal={refusal} />
       ))}
     </>
   );
 }
 
-function HiddenComputer({ refusal }: { refusal: Refusal }) {
+function HiddenComputer({ target, refusal }: { target: string; refusal: Refusal }) {
   const { t } = useTranslation("shell");
-  const { unsent, changed } = useUnsent(refusal);
+  const { unsent, changed } = useUnsent(target, refusal);
   const [open, setOpen] = useState(false);
   const front = useApp((state) => state.focus === refusal.computer);
   const kept = useApp((state) => connectedMachines(state).includes(refusal.computer));
@@ -156,7 +174,10 @@ function UnsentRow({ words, onDiscard }: { words: Unsent; onDiscard: () => void 
   };
   return (
     <li className="flex flex-col gap-1.5 rounded-lg border border-line p-3">
-      <span className="text-small text-fg-2">{t(`hiddenComputer.${words.kind}`)}</span>
+      <span className="text-small break-words text-fg-2">
+        {t(`hiddenComputer.${words.kind}`)}
+        {words.about ? <bdi className="font-mono"> · {words.about}</bdi> : null}
+      </span>
       <p className="max-h-48 overflow-y-auto text-sm break-words whitespace-pre-wrap" dir="auto">
         {words.text}
       </p>

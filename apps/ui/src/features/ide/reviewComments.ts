@@ -123,7 +123,7 @@ const MAX_KEPT_REVIEW_CHARS = 2_000_000;
 type KeptReview =
   | { kind: "comment"; comment: ReviewComment }
   | { kind: "draft"; draft: ReviewDraft }
-  | { kind: "edit"; text: string };
+  | { kind: "edit"; text: string; path: string };
 
 const isText = (value: unknown): value is string => typeof value === "string";
 
@@ -155,19 +155,50 @@ function isComment(value: unknown): value is ReviewComment {
   );
 }
 
+/** A quote without its text, which came from the computer. */
+const bare = <T extends ReviewQuote>(quote: T): T => ({
+  ...quote,
+  lines: quote.lines.map((line) => ({ ...line, text: "" })),
+});
+
+const textsOf = (quote: ReviewQuote): string[] => quote.lines.map((line) => line.text);
+
+function withTexts(quote: unknown, origin: unknown): unknown {
+  if (!Array.isArray(origin) || !isQuote(quote)) return quote;
+  return { ...quote, lines: quote.lines.map((line, at) => ({ ...line, text: origin[at] ?? "" })) };
+}
+
 const kept = createKeptWork<KeptReview>("ide-review", {
   maxChars: MAX_KEPT_REVIEW_CHARS,
   sizeOf: (value) => JSON.stringify(value).length,
   onElsewhere: changedElsewhere,
-  parse(value) {
-    const entry = value as Partial<Record<string, unknown>> | null;
-    if (entry?.kind === "comment" && isComment(entry.comment)) {
-      return { kind: "comment", comment: entry.comment };
+  onDiscard: (hostKey, parts) => void changedElsewhere(hostKey, parts, null, true),
+  split(value, [, , at = ""]) {
+    if (value.kind === "comment") {
+      const { text, path } = value.comment;
+      const more = { kind: value.kind, comment: { ...bare(value.comment), text: "" } };
+      return { about: path, text, more, origin: textsOf(value.comment) };
     }
-    if (entry?.kind === "edit" && isText(entry.text)) return { kind: "edit", text: entry.text };
-    const draft = entry?.draft as Partial<ReviewDraft> | null | undefined;
-    return entry?.kind === "draft" && isText(draft?.text) && isQuote(draft.quote)
-      ? { kind: "draft", draft: { quote: draft.quote, text: draft.text } }
+    if (value.kind === "edit") {
+      const { kind, path, text } = value;
+      return { about: path, text, more: { kind, path }, origin: null };
+    }
+    const { quote, text } = value.draft;
+    const more = { kind: value.kind, quote: bare(quote) };
+    return { about: at, text, more, origin: textsOf(quote) };
+  },
+  join({ text, more, origin }) {
+    const entry = more as Partial<Record<string, unknown>> | null;
+    if (entry?.kind === "edit" && isText(entry.path)) {
+      return { kind: "edit", text, path: entry.path };
+    }
+    if (entry?.kind === "comment") {
+      const comment = withTexts({ ...(entry.comment as object), text }, origin);
+      return isComment(comment) ? { kind: "comment", comment } : null;
+    }
+    const quote = withTexts(entry?.quote, origin);
+    return entry?.kind === "draft" && isQuote(quote)
+      ? { kind: "draft", draft: { quote, text } }
       : null;
   },
 });
@@ -264,7 +295,7 @@ function keepEdit(id: string): void {
   const thread = threadOf(id);
   const comment = byThread.get(thread ?? "")?.find((other) => other.id === id);
   const mayKeep = text !== undefined && !comment?.secret && !mayHoldSecret([comment?.path], [text]);
-  keep(thread, ["edit", id], mayKeep ? { kind: "edit", text } : null);
+  keep(thread, ["edit", id], mayKeep ? { kind: "edit", text, path: comment?.path ?? "" } : null);
 }
 
 function holdsWork(): boolean {
@@ -367,9 +398,13 @@ function dropThread(thread: string): void {
   for (const key of [...drafts.keys()]) if (parsePlace(key).thread === thread) drafts.delete(key);
 }
 
-onWorkForgotten((left) => {
+onWorkForgotten((how, which) => {
   for (const [thread, owner] of [...owners]) {
-    if (!left(owner)) continue;
+    if (!which(owner)) continue;
+    // The lines they quote go from memory once the words are safe on disk.
+    if (how === "stripped" && work().some((entry) => entry.thread === thread && !isKept(entry))) {
+      continue;
+    }
     owners.delete(thread);
     dropThread(thread);
     for (const [id, [entry]] of [...leaving]) if (entry?.thread === thread) leaving.delete(id);
@@ -379,17 +414,41 @@ onWorkForgotten((left) => {
 
 /**
  * Two windows on one thread show the same comments: one sent or deleted in the
- * other must not be sent from here again.
+ * other must not be sent from here again. `discarded` in this one by the person,
+ * it goes whatever is open.
  */
-function changedElsewhere(hostKey: string, parts: string[], value: KeptReview | null): boolean {
+function changedElsewhere(
+  hostKey: string,
+  parts: string[],
+  value: KeptReview | null,
+  discarded = false,
+): boolean {
   const [threadId = "", kind, id = ""] = parts;
   const thread = threadKey(hostKey, threadId);
-  if (!owners.has(thread) || kind !== "comment") return false;
+  if (!owners.has(thread)) return false;
+  if (discarded && kind === "edit") {
+    const { [id]: _edit, ...rest } = edits;
+    edits = rest;
+    emit();
+  }
+  if (discarded && kind === "draft") {
+    const [, , path = "", scope = ""] = parts;
+    drafts.delete(
+      placeKey({
+        computer: hostKey,
+        threadId: threadId as ThreadId,
+        path: path || null,
+        scope,
+      }),
+    );
+    emit();
+  }
+  if (kind !== "comment") return false;
   if (leaving.has(id) || (value && value.kind !== "comment")) return false;
   const comments = byThread.get(thread) ?? [];
   if (!value) {
     // Open for editing here: the words typed are not the other window's to drop.
-    if (id in edits) return false;
+    if (id in edits && !discarded) return false;
     byThread.set(
       thread,
       comments.filter((comment) => comment.id !== id),

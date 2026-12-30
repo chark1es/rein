@@ -18,7 +18,7 @@ import {
   PHONE_IMAGE_LIMITS,
   type SavedImage,
 } from "./imageCache";
-import { forgetAllWork, forgetWorkOf, forgetWorkOfRemoved } from "./keptWork";
+import { dropWorkOrigins, forgetAllWork, forgetWorkOf } from "./keptWork";
 import { ThreadCache } from "./threadCache";
 
 /** The store; `undefined` until first asked for, `null` where there is none. */
@@ -251,6 +251,8 @@ export async function forgetLongRefused(): Promise<void> {
   const expired = expiredTargets();
   if (expired.length === 0) return;
   for (const target of expired) forget(targetEpochs, target);
+  // Asked again for each row, like the threads below.
+  const origins = dropWorkOrigins((target) => targetExpired(target));
   await savedThreads()
     // Asked again as it runs: another tab may just have been accepted.
     ?.leaveTargets(
@@ -260,6 +262,7 @@ export async function forgetLongRefused(): Promise<void> {
       },
     )
     .catch(() => undefined);
+  await origins;
 }
 
 /** Forgets one daemon's saved threads by its host key, whatever target reached it. */
@@ -281,7 +284,10 @@ export function forgetRemovedMachines(machineIds: Iterable<string>): void {
   endRefusals(
     (target) => target.startsWith("machine:") && !keep.has(target.slice("machine:".length)),
   );
-  void forgetWorkOfRemoved(keep);
+  // The account's answer, not the person's: unsaved words stay (`keptWork.ts`).
+  void dropWorkOrigins(
+    (target) => target.startsWith("machine:") && !keep.has(target.slice("machine:".length)),
+  );
   const cache = savedThreads();
   if (!cache) return;
   // A connected computer left the account: nothing it shows may be written

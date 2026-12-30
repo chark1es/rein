@@ -23,6 +23,13 @@ type KeptEdit = Pick<IdeTab, "content" | "savedContent" | "etag" | "encoding" | 
 /** Characters of kept edits with the text they are based on, over all computers. */
 export const MAX_KEPT_EDIT_CHARS = 20_000_000;
 
+/**
+ * Stands for the version an edit was based on once that was dropped. No file has
+ * this etag, so the daemon refuses the save over any file, or over none, and the
+ * person is asked. The base text then is one nobody can type.
+ */
+const UNKNOWN_BASE = "unknown";
+
 const LINE_ENDINGS: readonly LineEnding[] = ["\n", "\r\n", "\r"];
 
 const edits = createKeptWork<KeptEdit>("ide-edit", {
@@ -34,15 +41,28 @@ const edits = createKeptWork<KeptEdit>("ide-edit", {
     !secretFiles.has(fileOf(parts)) &&
     !mayHoldSecret([parts.at(-1)], [content]) &&
     !baseIsSecret(savedContent),
-  parse(value) {
-    const edit = value as Partial<KeptEdit> | null;
-    return typeof edit?.content === "string" &&
-      typeof edit.savedContent === "string" &&
+  split: ({ content, savedContent, etag, encoding, lineEnding }, parts) => ({
+    about: parts.at(-1) ?? "",
+    text: content,
+    more: { encoding, lineEnding },
+    origin: etag === UNKNOWN_BASE ? null : { savedContent, etag },
+  }),
+  join({ text, more, origin }) {
+    const base = origin ?? { savedContent: `${text}\0`, etag: UNKNOWN_BASE };
+    const edit = { content: text, ...(more as object), ...base } as Partial<KeptEdit>;
+    return typeof edit.savedContent === "string" &&
       (edit.etag === null || typeof edit.etag === "string") &&
       typeof edit.encoding === "string" &&
       LINE_ENDINGS.includes(edit.lineEnding as LineEnding)
       ? (edit as KeptEdit)
       : null;
+  },
+  onDiscard: (hostKey, [host = "", path = "", file = ""]) => {
+    for (const [key, { owner, place }] of bound) {
+      if (owner.hostKey === hostKey && place.host === host && place.path === path) {
+        dropTab(key, file);
+      }
+    }
   },
 });
 
@@ -159,11 +179,23 @@ export function noteOldName(key: string, path: string, oldPath: string | null | 
   }
 }
 
-/** Tells `drop` the workspaces of computers this device left. */
-export function onEditsLeft(drop: (key: string) => void): void {
-  onWorkForgotten((left) => {
+let dropTab: (key: string, path: string) => void = () => undefined;
+
+/**
+ * Lets the IDE follow what happens to kept edits elsewhere: `drop` for a
+ * workspace whose computer this device left, or whose files must not stay in
+ * memory while the edits are safe on disk, and `discard` for one edit the person
+ * threw away.
+ */
+export function followKeptEdits(
+  unsaved: (key: string) => readonly IdeTab[],
+  drop: (key: string) => void,
+  discard: (key: string, path: string) => void,
+): void {
+  dropTab = discard;
+  onWorkForgotten((how, which) => {
     for (const [key, { owner }] of [...bound]) {
-      if (!left(owner)) continue;
+      if (!which(owner) || (how === "stripped" && !editsAreKept(key, unsaved(key)))) continue;
       bound.delete(key);
       drop(key);
     }
