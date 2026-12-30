@@ -2,7 +2,16 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { HarnessKind, RuntimeMode, ThreadSummary } from "@/gen";
 import { scopedThreadId } from "./machines";
 import type { ThreadLog } from "./projection";
-import { heldTurnMode, noteTurnMode, resetTurnModesForTests, watchTurnModes } from "./turnModes";
+import {
+  heldTurnMode,
+  loosestBeyond,
+  noteTurnEdge,
+  noteTurnGap,
+  noteTurnMode,
+  resetTurnModesForTests,
+  turnModeUnknown,
+  watchTurnModes,
+} from "./turnModes";
 
 const summary = (
   harness: HarnessKind,
@@ -100,5 +109,52 @@ describe("the mode a running turn may still have", () => {
     );
     expect(held).toEqual(["full_access", "full_access"]);
     stop();
+  });
+
+  it("is unknown after a gap in the turn, until the turn ends", () => {
+    noteTurnMode("t", summary("codex", "approval_required"), working);
+    expect(turnModeUnknown("t")).toBe(false);
+    noteTurnGap(null, { t: working });
+    // The snapshot says the same as before, whatever happened in between.
+    noteTurnMode("t", summary("codex", "approval_required"), working);
+    expect(turnModeUnknown("t")).toBe(true);
+    noteTurnMode("t", summary("codex", "approval_required", "turn_2"), working);
+    expect(turnModeUnknown("t")).toBe(false);
+    expect(loosestBeyond("approval_required", ["plan", "full_access"])).toBe("full_access");
+    expect(loosestBeyond("full_access", ["plan", "full_access"])).toBeNull();
+  });
+
+  it("is known after a gap where the harness takes the last mode up at once", () => {
+    noteTurnMode("t", summary("claude_code", "approval_required"), working);
+    noteTurnGap(null, { t: working });
+    expect(turnModeUnknown("t")).toBe(false);
+    // Not while the session may still have been starting, nor on another computer's word.
+    noteTurnGap(null, { t: starting });
+    expect(turnModeUnknown("t")).toBe(true);
+    resetTurnModesForTests();
+    noteTurnMode("t", summary("codex", "plan"), working);
+    noteTurnGap("machine:b", {});
+    expect(turnModeUnknown("t")).toBe(false);
+  });
+
+  it("begins anew with a turn that an older daemon does not name", () => {
+    const unnamed = (mode: RuntimeMode) =>
+      ({
+        ...summary("codex", mode),
+        active_turn_id: undefined,
+        agent_state: "thinking",
+      }) as unknown as ThreadSummary;
+    noteTurnMode("t", unnamed("full_access"));
+    noteTurnMode("t", unnamed("approval_required"));
+    expect(heldTurnMode("t")).toBe("full_access");
+    // The queued one starts at once: the summaries alone look like one long turn.
+    noteTurnEdge("t");
+    noteTurnMode("t", unnamed("approval_required"));
+    expect(heldTurnMode("t")).toBeNull();
+    // With names the summary tells turns apart, and a late event of one ends nothing.
+    noteTurnMode("t", summary("codex", "full_access"));
+    noteTurnMode("t", summary("codex", "approval_required"));
+    noteTurnEdge("t");
+    expect(heldTurnMode("t")).toBe("full_access");
   });
 });

@@ -22,6 +22,15 @@ const AUTONOMY: Record<RuntimeMode, number> = {
 };
 const looser = (a: RuntimeMode, b: RuntimeMode) => (AUTONOMY[a] >= AUTONOMY[b] ? a : b);
 
+/** The loosest of `modes` that lets an agent do more than `mode`; null when none does. */
+export function loosestBeyond(
+  mode: RuntimeMode,
+  modes: readonly RuntimeMode[],
+): RuntimeMode | null {
+  const loosest = modes.reduce(looser, mode);
+  return AUTONOMY[loosest] > AUTONOMY[mode] ? loosest : null;
+}
+
 /**
  * Whether a session that runs takes a mode up at once, as far as anybody can
  * say (`set_runtime_mode` in `crates/rein-harness`). Only Claude Code confirms
@@ -42,7 +51,18 @@ export function takenAtOnce(harness: HarnessKind, mode: RuntimeMode): boolean {
 }
 
 /** A running turn: the mode the thread has, and the one the turn may still have. */
-type Turn = { readonly id: string; readonly mode: RuntimeMode; readonly may: RuntimeMode };
+type Turn = {
+  /** Empty with a daemon that does not name its turns. */
+  readonly id: string;
+  readonly harness: HarnessKind;
+  readonly mode: RuntimeMode;
+  readonly may: RuntimeMode;
+  /**
+   * What the thread said was missed for a while during this turn: any mode may
+   * have been set and taken back. With it, whether the agent was at work by then.
+   */
+  readonly gap?: { readonly worked: boolean };
+};
 
 const turns = new Map<string, Turn>();
 const listeners = new Set<() => void>();
@@ -64,20 +84,65 @@ export function noteTurnMode(id: string, summary: ThreadSummary, log?: ThreadLog
   if (isTurnRunning(summary)) {
     const mode = summary.runtime_mode ?? "approval_required";
     const turnId = summary.active_turn_id ?? "";
-    if (known?.id !== turnId) next = { id: turnId, mode, may: mode };
+    const { harness } = summary;
+    if (known?.id !== turnId) next = { id: turnId, harness, mode, may: mode };
     else if (known.mode === mode) return;
     else {
       // A session that is still starting has the settings it was started with.
-      const taken = takenAtOnce(summary.harness, mode) && sessionRuns(log, turnId);
+      const taken = takenAtOnce(harness, mode) && sessionRuns(log, turnId);
       // Otherwise the looser one, for as long as this turn runs (ADR-322).
       const may = taken ? mode : looser(known.may, mode);
-      next = { id: turnId, mode, may };
+      next = { id: turnId, harness, mode, may, ...(known.gap && !taken ? { gap: known.gap } : {}) };
     }
   }
   if (!known && !next) return;
   if (next) turns.set(id, next);
   else turns.delete(id);
+  changed();
+}
+
+function changed(): void {
   for (const listener of [...listeners]) listener();
+}
+
+/**
+ * A turn of `id` began or ended. A daemon that names its turns says so in the
+ * summary as well; with an older one, a queued turn that starts at once is told
+ * from the one before by this alone, and has nothing of its mode.
+ */
+export function noteTurnEdge(id: string): void {
+  if (turns.get(id)?.id !== "") return;
+  turns.delete(id);
+  changed();
+}
+
+/**
+ * What `key`'s threads said since the connection dropped is lost: the daemon has
+ * too much to replay and sends a snapshot. For the turns that were running nobody
+ * can say which modes they went through meanwhile.
+ */
+export function noteTurnGap(
+  key: MachineKey | null,
+  logs: Readonly<Record<string, ThreadLog>>,
+): void {
+  let any = false;
+  for (const [id, turn] of turns) {
+    const { machine, threadId } = splitThreadId(id);
+    if (machine !== key) continue;
+    turns.set(id, { ...turn, gap: { worked: sessionRuns(logs[threadId], turn.id) } });
+    any = true;
+  }
+  if (any) changed();
+}
+
+/**
+ * Whether a running turn may have any mode at all, because a part of what
+ * happened to it was missed. A mode its harness takes up at once is the turn's
+ * own again, whatever came before.
+ */
+export function turnModeUnknown(id: string): boolean {
+  const turn = turns.get(id);
+  return turn?.gap !== undefined && !(turn.gap.worked && takenAtOnce(turn.harness, turn.mode));
 }
 
 /** The mode the running turn of a thread may still have, or null when it is the thread's own. */

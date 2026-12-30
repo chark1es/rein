@@ -160,4 +160,36 @@ describe("folding live events", () => {
     store.flushEvents();
     expect(held()).toBe("full_access");
   });
+
+  it("begins anew with a turn that an older daemon only announces", async () => {
+    const { heldTurnMode } = await import("./turnModes");
+    let seq = 0;
+    const event = (body: Record<string, unknown>) => {
+      seq += 1;
+      for (const listener of fake.events) {
+        listener({ seq, event: { thread_id: "t", ...body } } as unknown as EventEnvelope);
+      }
+    };
+    const says = (runtime_mode: string) =>
+      event({
+        type: "thread_upserted",
+        host: "atlas",
+        harness: "codex",
+        title: "T",
+        runtime_mode,
+        agent_state: "thinking",
+        queued_count: 0,
+        queue_revision: 0,
+      });
+    const held = () => heldTurnMode(store.fixedThreadId("t"));
+    says("full_access");
+    says("approval_required");
+    store.flushEvents();
+    expect(held()).toBe("full_access");
+    // The queued message's turn starts at once: the thread never looks idle.
+    event({ type: "turn_started", turn_id: "u2", started_at: "2026-01-01T00:00:00Z" });
+    says("approval_required");
+    store.flushEvents();
+    expect(held()).toBeNull();
+  });
 });

@@ -222,7 +222,7 @@ import { forgetRefusedSend, noteRefusedSend, resetRefusedSendsForTests } from ".
 import { forgetStreamPlaces } from "./streamPlaces";
 import { mergeThreadList } from "./threadList";
 import { inTurn } from "./threadTurns";
-import { noteTurnMode, watchTurnModes } from "./turnModes";
+import { noteTurnEdge, noteTurnGap, noteTurnMode, watchTurnModes } from "./turnModes";
 
 export type Theme = "light" | "dark" | "system";
 
@@ -2496,10 +2496,19 @@ export function flushEvents(): void {
    * point: a mode the thread had for a moment only may be the running turn's.
    */
   const noteMode = ({ event }: EventEnvelope, key: MachineKey | null, folded: AppState) => {
+    const merged = (id: ThreadId) => (key === null ? id : scopedThreadId(key, id));
+    if (event.type === "turn_started" || event.type === "turn_completed") {
+      noteTurnEdge(merged(event.thread_id));
+      const now = folded.threads[event.thread_id];
+      if (now && event.type === "turn_started") {
+        noteTurnMode(merged(event.thread_id), now, folded.logs[event.thread_id]);
+      }
+      return;
+    }
     if (event.type !== "thread_upserted") return;
     const { type: _type, ...summary } = event;
     const id = summary.thread_id;
-    noteTurnMode(key === null ? id : scopedThreadId(key, id), summary, folded.logs[id]);
+    noteTurnMode(merged(id), summary, folded.logs[id]);
   };
   for (const { envelope, app } of batch) {
     // An event belongs to the computer whose connection sent it, whichever
@@ -3678,6 +3687,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     entry.listed = false;
     entry.listedBoot = null;
   }
+  if (info.snapshotRequired) noteTurnGap(key, sliceFor(key)?.logs ?? {});
   if (otherJournal) {
     entry.opened = [];
     entry.warm = [];
@@ -4965,6 +4975,7 @@ function adoptLiveHost(info: ReadyInfo): void {
   liveBootId = info.daemonBootId;
   if (info.snapshotRequired) {
     const state = getState();
+    noteTurnGap(state.focus, state.logs);
     setState({ ...state, logs: outdatedLogs(getClient(), state.logs), threadSeqs: {} });
   }
   // A daemon reached by address had no trusted identity at boot; now that
@@ -5480,6 +5491,8 @@ export async function loadThread(
   const app = getClient();
   const generation = viewGeneration;
   const outdated = readsOutdated.get(app);
+  const shownBefore = state.threads[threadId];
+  const seqBefore = state.threadSeqs[threadId] ?? 0;
   // A load that builds the log from nothing replaces its older side too: an
   // older page read for the log it replaces is not used (ADR-229).
   if (options.fresh === true || sinceSeq === 0) bumpTailEpoch(threadId);
@@ -5551,8 +5564,18 @@ export async function loadThread(
       if (page.next_seq > log.nextSeq) log = { ...log, nextSeq: page.next_seq };
       pages += 1;
       if (!page.more || pages > 10_000) {
+        // What waits for its frame came before this answer: it is folded, and
+        // held, first, or an older summary would land after the page's.
+        flushEvents();
         const current = getState();
         const onScreen = current.logs[threadId];
+        // A summary that came while this was read is newer than the page's, unless
+        // the page reaches past it: a finished turn does not run again, nor is a
+        // mode forgotten that the thread has by now (ADR-322).
+        const shown = current.threads[threadId];
+        const shownSeq = current.threadSeqs[threadId] ?? 0;
+        const reaches = shownSeq > seqBefore && shownSeq <= page.next_seq;
+        const summary = shown && shown !== shownBefore && !reaches ? shown : page.summary;
         // The sends this device has in flight are the ones on screen now: one
         // may have been sent, refused or queued since this read began. One its
         // pages already carried is left out: that would show it twice.
@@ -5583,10 +5606,11 @@ export async function loadThread(
         };
         setState({
           ...current,
-          threads: { ...current.threads, [threadId]: page.summary },
+          threads: { ...current.threads, [threadId]: summary },
+          // How far the summary goes, not the log: held events are none of it.
           threadSeqs: {
             ...current.threadSeqs,
-            [threadId]: Math.max(current.threadSeqs[threadId] ?? 0, log.nextSeq),
+            [threadId]: Math.max(shownSeq, summary === page.summary ? page.next_seq : 0),
           },
           logs: { ...current.logs, [threadId]: log },
           threadErrors: omitKey(current.threadErrors, threadId),
@@ -5597,7 +5621,7 @@ export async function loadThread(
         else if (overflowed) void loadThread(threadId, log.nextSeq);
         // The summary only counts the queue; a thread opened while messages
         // wait needs its rows even before another event arrives.
-        if (page.summary.queued_count > 0) void loadThreadQueue(threadId);
+        if (summary.queued_count > 0) void loadThreadQueue(threadId);
         return;
       }
     }

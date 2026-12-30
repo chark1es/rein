@@ -604,6 +604,24 @@ describe("catching up once connected", () => {
     ]);
   });
 
+  it("no longer vouches for the mode of a turn that ran through the gap", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    const { turnModeUnknown } = await import("./turnModes");
+    connect(ready());
+    await flush();
+    const running = { ...summary("t1"), harness: "codex", active_turn_id: "u1" } as ThreadSummary;
+    app.store.setState({ ...app.getState(), threads: { t1: running } });
+    const id = app.fixedThreadId("t1");
+    expect(turnModeUnknown(id)).toBe(false);
+    fake.answers.set("list_threads", () =>
+      Promise.resolve({ type: "threads", threads: [running] }),
+    );
+    connect(ready({ reconnected: true, resumedFrom: null, snapshotRequired: true }));
+    await flush();
+    // The list says what it said before, and nothing of what was in between.
+    expect(turnModeUnknown(id)).toBe(true);
+  });
+
   it("merges a live event that arrives during the load instead of losing it", async () => {
     const app = await boot(new ThreadCache(memoryBackend()));
     connect(ready());

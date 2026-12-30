@@ -128,6 +128,35 @@ describe("a read that overtakes live events", () => {
   });
 });
 
+describe("a summary that came while the thread was being read", () => {
+  /** Reads t1 slowly; what it answers and what arrives meanwhile are the test's. */
+  async function overtaken(seq: number, answer: { seq: number }[]) {
+    let land: (value: unknown) => void = () => undefined;
+    fake.holder.answer = (body) =>
+      body.type === "get_thread"
+        ? new Promise((resolve) => {
+            land = resolve;
+          })
+        : Promise.resolve({ type: "ok" });
+    const reading = app.loadThread("t1");
+    const news = { ...summary, type: "thread_upserted", title: "newer" };
+    for (const listener of fake.events) listener({ seq, event: news });
+    land(page(answer));
+    await reading;
+    return app.getState().threads.t1?.title;
+  }
+
+  it("is not replaced by the page's older one", async () => {
+    expect(await overtaken(9, [started, delta(2, "one ")])).toBe("newer");
+    // A later list from before it does not bring the old one back either.
+    expect(app.getState().threadSeqs.t1).toBe(9);
+  });
+
+  it("gives way to a page that reaches past it", async () => {
+    expect(await overtaken(2, [started, delta(3, "one ")])).toBe("x");
+  });
+});
+
 describe("a message sent while the thread is being read", () => {
   it("is still there when the read lands", async () => {
     let land: (value: unknown) => void = () => undefined;
