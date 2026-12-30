@@ -209,6 +209,7 @@ import {
   setKeptDataTarget,
   setKnownComputers,
 } from "./refusals";
+import { forgetRefusedSend, noteRefusedSend, resetRefusedSendsForTests } from "./refusedSends";
 import { forgetStreamPlaces } from "./streamPlaces";
 import { mergeThreadList } from "./threadList";
 import { inTurn } from "./threadTurns";
@@ -8082,6 +8083,13 @@ export type SendOptions = {
    * store at the call when left out.
    */
   observedTurnId?: string | null;
+  /**
+   * Whether the box still has all that was sent, asked when the message is
+   * refused. If it does, the box is the copy that stays; if not (the person
+   * wrote something else meanwhile), the message is kept in the thread as Not
+   * sent (ADR-315). Without it the caller keeps the words itself.
+   */
+  inBox?: () => boolean;
 };
 
 /**
@@ -8092,9 +8100,11 @@ export type SendOptions = {
  * it while the person decides. `queued` means the outbox holds the message
  * (its row shows it) and sends it when the host is reachable (ADR-093), so
  * the composer clears as for a sent message: the outbox keeps the words, on
- * this device across a reload too (`heldReplies`).
+ * this device across a reload too (`heldReplies`). `kept` means it was refused
+ * when the box had other words already (`SendOptions.inBox`), so the thread
+ * keeps it as Not sent.
  */
-export type SendResult = "sent" | "queued" | "unclear" | "failed";
+export type SendResult = "sent" | "queued" | "unclear" | "failed" | "kept";
 
 /**
  * How long a message waits in the outbox for its host before it is kept as
@@ -8193,6 +8203,9 @@ function mayResend(entry: OutboxEntry, deduplicates: boolean): boolean {
   return !entry.maybeSent || (deduplicates && !entry.maybeSentUnkeyed);
 }
 
+/** A message kept as a row; `why` is what the computer said when it refused it. */
+type UnsentEntry = OutboxEntry & { reason: UnsentReason; why?: string | undefined };
+
 /** Messages waiting for an answer, oldest first, across threads. */
 const outbox: OutboxEntry[] = [];
 /** Threads whose outbox is being worked through now (`pumpKey`). */
@@ -8210,7 +8223,7 @@ function sameThread(entry: OutboxEntry, machine: MachineKey | null, threadId: Th
 /** Bumped by a reset, so a pump from before it stops. */
 let outboxGeneration = 0;
 /** Messages kept as Not sent (or May have been delivered), by row id. */
-const unsent = new Map<string, OutboxEntry & { reason: UnsentReason }>();
+const unsent = new Map<string, UnsentEntry>();
 
 /**
  * The transcript item id a message sent with `clientMessageId` is journaled
@@ -8256,8 +8269,18 @@ function hold(entry: OutboxEntry): void {
   persistHeld(entry, "waiting");
 }
 
+  if (stored || memoryOnlySaid) return;
+  memoryOnlySaid = true;
+  pushToast({
+    variant: "info",
+    title: i18n.t("shell:composerToasts.memoryOnly.title"),
+    description: i18n.t("shell:composerToasts.memoryOnly.description"),
+  });
 /** Forgets a reply's stored copy once nothing more can happen to it. */
 function release(entry: OutboxEntry): void {
+/** Whether the person was told that this device refuses to store replies; once is enough. */
+let memoryOnlySaid = false;
+
   removeHeldReply(entry.host, entry.threadId, entry.clientMessageId);
   entry.held = false;
 }
@@ -8269,17 +8292,7 @@ function release(entry: OutboxEntry): void {
 function delivered(entry: OutboxEntry): boolean {
   const log = entry.maybeSent ? sliceFor(entry.machine)?.logs[entry.threadId] : undefined;
   return log !== undefined && messageExists(log, entry.localId);
-  if (stored || memoryOnlySaid) return;
-  memoryOnlySaid = true;
-  pushToast({
-    variant: "info",
-    title: i18n.t("shell:composerToasts.memoryOnly.title"),
-    description: i18n.t("shell:composerToasts.memoryOnly.description"),
-  });
 }
-
-/** Whether the person was told that this device refuses to store replies; once is enough. */
-let memoryOnlySaid = false;
 
 /** It arrived after all: nothing of it is waiting, shown or stored any more. */
 function settleDelivered(entry: OutboxEntry): void {
@@ -8417,9 +8430,10 @@ async function attemptSend(entry: OutboxEntry): Promise<SendAttempt> {
 
 /**
  * Keeps a message as a row with its text: Not sent, or May have been
- * delivered when it may already be in the thread.
+ * delivered when it may already be in the thread. `why` is said with a row the
+ * computer refused.
  */
-function keepUnsent(entry: OutboxEntry, reason: UnsentReason): void {
+function keepUnsent(entry: OutboxEntry, reason: UnsentReason, why?: string): void {
   if (delivered(entry)) {
     settleDelivered(entry);
     return;
@@ -8427,8 +8441,8 @@ function keepUnsent(entry: OutboxEntry, reason: UnsentReason): void {
   dequeue(entry);
   entry.held = true;
   persistHeld(entry, reason);
-  const { report: _waiting, ...kept } = entry;
-  unsent.set(entry.localId, { ...kept, reason });
+  const { report: _waiting, inBox: _box, ...kept } = entry;
+  unsent.set(entry.localId, { ...kept, reason, why });
   patchPending(entry.machine, entry.threadId, entry.localId, {
     sending: false,
     waiting: false,
@@ -8461,6 +8475,7 @@ function untilState(reached: () => boolean, ms: number): Promise<void> {
     const finish = () => {
       clearTimeout(timer);
       unsubscribe();
+    why,
       resolve();
     };
     const timer = setTimeout(finish, ms);
@@ -8565,10 +8580,12 @@ async function pumpOutbox(
         const running = sliceFor(machine)?.threads[threadId]?.active_turn_id ?? null;
         if (!entry.observedTurn || running !== entry.observedTurn) {
           report(entry, "queued");
-          keepUnsent(entry, entry.maybeSent ? "uncertain" : "refused");
+          const title = i18n.t("shell:composerToasts.steerOver.title");
+          if (entry.maybeSent) keepUnsent(entry, "uncertain");
+          else keepUnsent(entry, "refused", title);
           pushToast({
             variant: "info",
-            title: i18n.t("shell:composerToasts.steerOver.title"),
+            title,
             description: i18n.t("shell:composerToasts.steerOver.description"),
           });
           continue;
@@ -8659,15 +8676,18 @@ async function pumpOutbox(
           break;
         }
         case "refused": {
-          if (report(entry, "failed")) {
+          const why = attempt.proto.message;
+          if (entry.report && entry.inBox?.() !== false) {
             // The composer still has the draft, so the row goes.
             dequeue(entry);
             patchPending(machine, threadId, entry.localId, null);
             refusalToast(machine, threadId, attempt.proto, true);
           } else {
-            // The composer cleared when the message was queued, so the row
-            // is the copy on screen: it stays, marked Not sent.
-            keepUnsent(entry, "refused");
+            // The composer cleared when the message was queued, or has other
+            // words by now, so the row is the only copy: it stays, marked Not
+            // sent.
+            keepUnsent(entry, "refused", why);
+            report(entry, "kept");
             refusalToast(machine, threadId, attempt.proto, false);
           }
           break;
@@ -8692,6 +8712,8 @@ async function pumpOutbox(
   } finally {
     if (generation === outboxGeneration) pumping.delete(pump);
   }
+            if (entry.inBox) noteRefusedSend(machine, threadId, { id: entry.localId, why });
+            report(entry, "failed");
 }
 
 /** Puts one message in its thread's outbox and starts working through it. */
@@ -8787,6 +8809,8 @@ export async function sendMessage(
     : undefined;
   const entry: OutboxEntry = {
     machine,
+  // What the box sends now takes the place of what was refused before.
+  if (options.inBox) forgetRefusedSend(machine, threadId);
     threadId,
     localId,
     clientMessageId,
@@ -8830,6 +8854,7 @@ export async function sendMessage(
  */
 export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean {
   const kept = unsent.get(localId);
+    inBox: options.inBox,
   if (!kept || !sameThreadId(kept, threadId)) return false;
   const machine = kept.machine;
   threadId = kept.threadId;
@@ -8838,7 +8863,7 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     return false;
   }
   unsent.delete(localId);
-  const { reason, ...entry } = kept;
+  const { reason, why: _said, ...entry } = kept;
   const fresh = reason !== "gaveUp";
   // A new id is a new message: the old stored copy goes, the new one is held.
   if (fresh) release(entry);
@@ -8878,6 +8903,7 @@ export function undeliveredReplies(computer: MachineKey): UndeliveredReply[] {
 }
 
 /** Throws away one of {@link undeliveredReplies}: the person asked. */
+    why: undefined,
 export function discardUndeliveredReply(computer: MachineKey, id: string): void {
   const entry = heldFor(computer).find((each) => each.localId === id);
   if (!entry) return;
@@ -8915,7 +8941,8 @@ function sameThreadId(entry: OutboxEntry, id: string): boolean {
 }
 
 /** The row an outbox entry shows: waiting to be sent, or kept as Not sent. */
-function heldRow(entry: OutboxEntry, reason: UnsentReason | null): PendingMessage {
+function heldRow(entry: OutboxEntry | UnsentEntry): PendingMessage {
+  const reason = "reason" in entry ? entry.reason : null;
   return {
     id: entry.localId,
     text: entry.text,
@@ -8923,7 +8950,9 @@ function heldRow(entry: OutboxEntry, reason: UnsentReason | null): PendingMessag
     at: entry.at,
     sending: reason === null,
     waiting: reason === null,
-    ...(reason === null ? {} : { unsent: true, uncertain: reason === "uncertain" }),
+    ...("reason" in entry
+      ? { unsent: true, uncertain: reason === "uncertain", why: entry.why }
+      : {}),
   };
 }
 
@@ -8936,20 +8965,16 @@ function withHeldRows(
   machine: MachineKey | null,
   logs: Record<ThreadId, ThreadLog>,
 ): Record<ThreadId, ThreadLog> {
-  const held: Array<{ entry: OutboxEntry; reason: UnsentReason | null }> = [];
-  for (const entry of outbox) if (entry.machine === machine) held.push({ entry, reason: null });
-  for (const entry of unsent.values()) {
-    if (entry.machine === machine) held.push({ entry, reason: entry.reason });
-  }
+  const held = [...outbox, ...unsent.values()].filter((entry) => entry.machine === machine);
   if (held.length === 0) return logs;
   // Oldest first, in the order the replies were written.
-  held.sort((a, b) => a.entry.since - b.entry.since);
+  held.sort((a, b) => a.since - b.since);
   let next = logs;
-  for (const { entry, reason } of held) {
+  for (const entry of held) {
     const log = next[entry.threadId] ?? createThreadLog();
     if (log.pending.some((message) => message.id === entry.localId)) continue;
     if (next === logs) next = { ...logs };
-    next[entry.threadId] = { ...log, pending: [...log.pending, heldRow(entry, reason)] };
+    next[entry.threadId] = { ...log, pending: [...log.pending, heldRow(entry)] };
   }
   return next;
 }
@@ -8984,6 +9009,8 @@ function takeBackHeld(tries: number): void {
   // window already ran out gets a fresh one from now, so it is still sent
   // on its own once the computer is reachable.
   const now = Date.now();
+/** When replies the browser refused to read are asked for again, in ms. */
+const HELD_READ_RETRY_MS = [500, 5_000, 30_000];
   const state = getState();
   // A reply kept before computers were told apart was written for the one
   // in front then, which the start brings to the front again; the hello
@@ -9022,8 +9049,6 @@ function takeBackHeld(tries: number): void {
         observedTurn: reply.steer ? reply.observedTurn : undefined,
         waited: true,
         since:
-/** When replies the browser refused to read are asked for again, in ms. */
-const HELD_READ_RETRY_MS = [500, 5_000, 30_000];
           reply.status === "waiting" && reply.since + OUTBOX_GIVE_UP_MS <= now ? now : reply.since,
         daemonMachineId: reply.daemonMachineId,
         maybeSent: reply.maybeSent,
@@ -9088,6 +9113,8 @@ async function runQueueAction(
       type: "queue_message",
       thread_id: own,
       message_id: messageId,
+  memoryOnlySaid = false;
+  resetRefusedSendsForTests();
       action,
     });
     if (response.type === "queue_updated") {

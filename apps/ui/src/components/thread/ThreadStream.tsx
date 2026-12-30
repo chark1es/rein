@@ -92,6 +92,11 @@ export function PendingTurn({ threadId, message }: { threadId: string; message: 
         <MessageAttachments attachments={message.attachments} align="end" />
         <div className="q-you-meta">
           <span className={uncertain ? undefined : "q-unsent"}>
+        {message.why ? (
+          <div className="q-you-why" dir="auto">
+            {message.why}
+          </div>
+        ) : null}
             {uncertain ? tc("queue.maybeDelivered") : t("stream.notSent")}
           </span>
           <button

@@ -226,6 +226,8 @@ export type PendingMessage = {
    * recognise a repeat, so only an explicit Send again sends it (ADR-093).
    */
   uncertain?: boolean;
+  /** With `unsent`: what the computer said when it refused it, for this session. */
+  why?: string | undefined;
   /**
    * Sent to a daemon that names its own item ids: equal text is the only way
    * to match its transcript row. Every other row matches by its id alone.
