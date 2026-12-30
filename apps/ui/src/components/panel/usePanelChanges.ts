@@ -17,6 +17,7 @@ import {
 import type { FsDiff, FsTurnChanges, FsTurnFile, ThreadSummary, TurnId } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
 import { toProtoError } from "@/lib/client/errors";
+import { useWorkspaceUpdates } from "@/lib/client/useWorkspaceUpdates";
 import { formatNumber, i18n, useActiveLocale } from "@/lib/i18n";
 import {
   frontMachine,
@@ -336,6 +337,21 @@ export function usePanelChanges(
     showed.current = showing;
   }, [showing]);
 
+  // A commit moves every diff against HEAD, and no file.
+  useWorkspaceUpdates(
+    null,
+    workspace ?? "",
+    live && wantedKey !== "none" && mode === "head",
+    (update) => {
+      if (update.kind === "git_status_changed") setRecheck((value) => value + 1);
+    },
+    // The connection that is back has asked for all of it already.
+    () => undefined,
+  );
+
+  // What is on screen stays while the next answer is on its way: a list, and
+  // what went wrong instead of one.
+  const hasAnswer = listed !== null || error !== null;
   const hasList = listed !== null;
   useEffect(() => {
     // One read at a time, diffs included: a refresh never cuts off the last
@@ -347,9 +363,9 @@ export function usePanelChanges(
     // Hidden, one list is enough for the tab's count.
     if (!live && (hasList || !returned)) return;
     const wait = isRunning(work) ? Math.max(0, before.at + REFRESH_MS - Date.now()) : 0;
-    const timer = setTimeout(() => read(hasList ? "refresh" : "load"), wait);
+    const timer = setTimeout(() => read(hasAnswer ? "refresh" : "load"), wait);
     return () => clearTimeout(timer);
-  }, [reading, diffsLoading, place, turnId, work, recheck, live, hasList, read]);
+  }, [reading, diffsLoading, place, turnId, work, recheck, live, hasList, hasAnswer, read]);
 
   // A turn that ends reports its files itself, which keeps a hidden tab's
   // count right without a request. The tab still reads them when it opens.

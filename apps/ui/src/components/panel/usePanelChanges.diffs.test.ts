@@ -4,7 +4,9 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetTurnDiffs } from "@/features/changes/diffCache";
 import type { ClientRequest, FsTurnChanges, ThreadSummary } from "@/gen";
+import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 import { ensureNamespaces } from "@/lib/i18n";
+import { getClient } from "@/lib/store/appStore";
 import { type DiffsWanted, REFRESH_MS, usePanelChanges } from "./usePanelChanges";
 
 await ensureNamespaces(["thread"]);
@@ -100,6 +102,9 @@ vi.mock("@/lib/store/appStore", () => {
     frontMachine: () => "A",
     machineRef: () => ({ machine: "A", client }),
     sliceFor: () => mock.state,
+    getClient: () => client,
+    onClientChange: () => () => undefined,
+    onMachineReady: () => () => undefined,
     onConnectionReady: (listener: () => void) => {
       mock.ready.add(listener);
       return () => mock.ready.delete(listener);
@@ -473,5 +478,52 @@ describe("Revert and the version of the diff on screen", () => {
     expect(result.current.planRevert("b.ts")).toBeNull();
     rerender({ wanted: "none", live: true });
     expect(result.current.planRevert("b.ts")?.files[0]?.after_etag).toBe("2");
+  });
+});
+
+describe("a list that is behind", () => {
+  const committed = () =>
+    act(() => deliverWorkspaceUpdate(getClient(), { kind: "git_status_changed", workspace: "/w" }));
+
+  it("reads the diffs against HEAD again after a commit, with no agent at work", async () => {
+    const { result } = await shown();
+    committed();
+    await settle();
+    // Against the turn's own start, a commit changes nothing.
+    expect(mock.seen).toEqual([]);
+    act(() => result.current.setMode("head"));
+    await waitFor(() => expect(Object.keys(result.current.diffs)).toHaveLength(3));
+    await waitFor(() => expect(result.current.diffsLoading).toBe(false));
+    mock.seen = [];
+    committed();
+    await waitFor(() => expect(diffRequests()).toEqual(["a.ts", "b.ts", "c.ts"]));
+  });
+
+  it("keeps saying why the first read failed while it tries again beside a working agent", async () => {
+    turn().status = "running";
+    mock.fail = "fs_turn_changes";
+    const { result, rerender } = renderHook(() => usePanelChanges(thread, "all"));
+    await waitFor(() => expect(result.current.error).not.toBeNull());
+    const { error } = result.current;
+    vi.useFakeTimers();
+    mock.fail = null;
+    let answer: () => void = () => undefined;
+    mock.holdList = new Promise((resolve) => {
+      answer = resolve;
+    });
+    mock.seen = [];
+    turn().items = [tool("completed")];
+    rerender();
+    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS));
+    expect(listRequests()).toBe(1);
+    // No skeleton in place of the error until there is an answer.
+    expect(result.current.loading).toBe(false);
+    expect(result.current.error).toBe(error);
+    await act(async () => {
+      answer();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.error).toBeNull();
+    expect(result.current.changes?.files).toHaveLength(3);
   });
 });

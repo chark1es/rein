@@ -22058,7 +22058,9 @@ That accident was also the only thing that kept the tab current.
    its count and then takes the list the daemon sends with the end of the turn.
 3. **What is shown stays until its replacement lands.** The etags in the list say which files moved, and only
    those diffs are read. "vs HEAD" reads all of them, because a commit moves every diff and no etag. A
-   refresh that fails leaves the screen as it is, and the next one retries. A diff does not say which
+   refresh that fails leaves the screen as it is, and the next one retries. That goes for a first read that
+   failed too: what went wrong stays until there is an answer. A commit changes no file, so with "vs HEAD" on
+   screen the daemon's word that git's state changed refreshes as well. A diff does not say which
    bytes it read, so a file changed after its list and changed back before the next would keep the wrong
    diff. One read while a turn runs is therefore read once more after the turn ends. A diff that carried
    the etags it was read at would need no such second read.
