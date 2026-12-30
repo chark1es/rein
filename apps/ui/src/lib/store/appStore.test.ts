@@ -2358,9 +2358,19 @@ describe("queued messages", () => {
         .mockRejectedValueOnce(new ReinRequestError(protoError("conflict", "changed"), null))
         .mockResolvedValueOnce(queueNow(versioned("mine", 1)));
       const before = shownToasts().length;
-      const answer = await editQueuedMessage("queue_thread", "qm_one", "mine ", [], 0);
+      const answer = await editQueuedMessage("queue_thread", "qm_one", "mine", [], 0);
       expect(answer).toMatchObject({ text: "mine", revision: 1 });
       expect(shownToasts()).toHaveLength(before);
+    });
+
+    it("says so where another device's words differ in their indentation alone", async () => {
+      fake.request
+        .mockRejectedValueOnce(new ReinRequestError(protoError("conflict", "changed"), null))
+        .mockResolvedValueOnce(queueNow(versioned("go()", 1)));
+      const before = shownToasts().length;
+      await editQueuedMessage("queue_thread", "qm_one", "  go()", [], 0);
+      expect(shownToasts()).toHaveLength(before + 1);
+      expect(lastToast()?.title).toBe("This message was changed somewhere else.");
     });
 
     it("is read first for a row from before the computer named versions", async () => {

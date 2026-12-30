@@ -23225,7 +23225,8 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   Code's owner per target needs a place to show words for a text that is closed.
 - **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
   leaving and coming back cannot save twice. Newer words stay in the box. Two windows share one place for an unsaved
-  edit: one of another message that is there is stashed, never written over or deleted. What became of the edit is read from
+  edit: one of another message that is there is stashed, never written over or deleted. Of the same message the
+  later words count, and Cancel deletes only what its own box wrote or read there. What became of the edit is read from
   what is kept of it, under the place named at the press, never from the box: that can be closed by the time of the
   answer, and whichever box shows the thread then is told.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through

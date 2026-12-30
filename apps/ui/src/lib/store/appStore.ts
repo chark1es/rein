@@ -10097,7 +10097,7 @@ async function runQueueAction(
     JSON.stringify([text, attachments.map(({ id }) => id)]);
   const refuse = (now: QueuedMessage): QueuedMessage => {
     // One's own words, whose first Save was not answered, are no news.
-    if (action.type !== "edit" || trimMessage(action.text) !== trimMessage(now.text)) {
+    if (action.type !== "edit" || action.text !== now.text) {
       pushToast({
         variant: "info",
         title: i18n.t("shell:composerToasts.queueChanged.title"),
