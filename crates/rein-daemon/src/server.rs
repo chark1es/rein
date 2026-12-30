@@ -9033,6 +9033,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_write_that_never_passed_the_save_queue_is_cancelled_with_the_session() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let mut settings = state.worktree_settings.get();
+        let before = settings.branch_prefix.clone();
+        settings.branch_prefix = "unstarted/".into();
+        let held = connection.reads.turn(true);
+        assert!(
+            connection
+                .after_saves(1, 1, ClientRequest::SetWorktreeSettings { settings })
+                .is_none()
+        );
+        connection.reads.cancel();
+        drop(held);
+        drop(connection);
+        assert!(rx.recv().await.is_none());
+        assert_eq!(state.worktree_settings.get().branch_prefix, before);
+    }
+
+    #[tokio::test]
     async fn a_worktree_request_waiting_on_save_loses_its_device_rights() {
         let (_data, state, _) = replay_fixture().await;
         let (mut connection, mut rx) = replay_connection(&state, 4);

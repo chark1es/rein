@@ -653,12 +653,19 @@ impl Gate {
     }
 
     pub(super) async fn answer(&self, id: u64, text: String) -> Result<(), ()> {
-        self.enqueue(id, text, None).await
+        self.enqueue(id, text, false, None).await
     }
 
     // Keep the byte charge through the last fragment or until the queued
     // reply is dropped. A full queue can refuse a read, never a landed write.
-    async fn answer_deferred(&self, id: u64, mut text: String, replies: &Semaphore, write: bool) {
+    async fn charged_reply<'a>(
+        &self,
+        id: u64,
+        mut text: String,
+        replies: &'a Semaphore,
+        write: bool,
+        bulk: bool,
+    ) -> Option<(tokio::sync::SemaphorePermit<'a>, oneshot::Receiver<()>)> {
         if text.len() > BYTES {
             text = error_frame(
                 id,
@@ -676,22 +683,21 @@ impl Gate {
                     text = busy(id);
                 }
                 tokio::select! {
-                    _=session.changed()=>return,
-                    permit=replies.acquire_many(text.len() as u32)=>permit.expect("connection budget"),
+                    _ = session.changed() => return None,
+                    permit = replies.acquire_many(text.len() as u32) => permit.expect("connection budget"),
                 }
             }
         };
         let (written, accepted) = oneshot::channel();
-        if self.enqueue(id, text, Some(written)).await.is_ok() {
-            let _ = accepted.await;
-        }
-        drop(budget);
+        self.enqueue(id, text, bulk, Some(written)).await.ok()?;
+        Some((budget, accepted))
     }
 
     async fn enqueue(
         &self,
         id: u64,
         text: String,
+        bulk: bool,
         written: Option<oneshot::Sender<()>>,
     ) -> Result<(), ()> {
         let mut session = self.generation.clone();
@@ -714,7 +720,7 @@ impl Gate {
                         permission: self.permission(),
                         text,
                         paired: self.tx.paired.clone().map(Box::new),
-                        bulk: false,
+                        bulk,
                         written,
                     }
                 } else {
@@ -939,8 +945,12 @@ impl Connection {
                 }
             })
             .await;
-            gate.answer_deferred(id, outcome_frame(id, result, limit), &replies, write)
-                .await;
+            if let Some((_budget, accepted)) = gate
+                .charged_reply(id, outcome_frame(id, result, limit), &replies, write, false)
+                .await
+            {
+                let _ = accepted.await;
+            }
         });
         None
     }
@@ -1122,56 +1132,13 @@ impl Connection {
             };
 
             drop(input);
-            let mut text = outcome_frame(id, outcome, limit);
-            let charge = text.len();
-            if charge > BYTES {
-                text = error_frame(
-                    id,
-                    ProtoError::plain(
-                        ProtoErrorCode::InvalidRequest,
-                        "response exceeds the connection byte budget",
-                    ),
-                );
-            }
-            // Never queue a large answer behind the byte limit. The one
-            // ordered write may wait for room so a save that landed is never
-            // reported as refused. Other readers can retry on overload.
-            let budget = match replies.try_acquire_many(text.len() as u32) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    if !write {
-                        text = busy(id);
-                    }
-                    tokio::select! {
-                        _ = cancel.changed() => return,
-                        bytes = replies.acquire_many(text.len() as u32) => bytes.expect("connection budget"),
-                    }
-                }
+            let text = outcome_frame(id, outcome, limit);
+            let Some((budget, accepted)) = gate
+                .charged_reply(id, text, &replies, write, matches!(kind, Kind::History))
+                .await
+            else {
+                return;
             };
-            let (written, accepted) = oneshot::channel();
-            let room = tokio::select! {
-                _ = cancel.changed() => return,
-                room = tx.tx.reserve() => match room {Ok(room)=>room,Err(_)=>return},
-            };
-            {
-                if let Err(error) = gate.ready().await {
-                    room.send(tx.reply(error_frame(id, error)));
-                    return;
-                }
-                gate.account.publish(&state, |result| {
-                    if let Err(error) = result {
-                        room.send(tx.reply(error_frame(id, error)));
-                        return;
-                    }
-                    room.send(Outbound::Reply {
-                        permission: gate.permission(),
-                        text,
-                        paired: tx.paired.clone().map(Box::new),
-                        bulk: matches!(kind, Kind::History),
-                        written: Some(written),
-                    });
-                });
-            }
             drop((access, done));
             // Hold the charge through the actual write, including a
             // fragmented reply. A replacement drops the old writer.
