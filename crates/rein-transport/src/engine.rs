@@ -262,6 +262,9 @@ struct PathRuntime {
     wake_deadline: Option<u64>,
     /// `Open` was sent on the current channel and its `Welcome` has not come.
     awaiting_welcome: bool,
+    /// This Open was sent after a silent close, so losing it too can
+    /// confirm an older daemon's refusal of the ticket.
+    open_after_refusal: bool,
     /// That `Open` presented the resume ticket. Only such an `Open` can be
     /// refused as a stale resume; a ticketless one that loses a race to the
     /// session's first `Welcome` is dropped for a different reason.
@@ -314,9 +317,8 @@ pub struct TransportEngine {
     last_authenticated_ms: u64,
     /// Jitter source, seeded from the session id.
     rng: u64,
-    /// Paths that completed Noise, sent `Open` with a ticket, and were closed
-    /// before any `Welcome`: how an older daemon refuses a stale ticket.
-    silent_refusals: u32,
+    /// A ticketed Open went unanswered since the last Welcome.
+    saw_silent_refusal: bool,
     /// Random identifier for this engine instance so the daemon can
     /// distinguish a fresh restart from a continuing multipath engine (ADR-178).
     engine_id: u64,
@@ -375,7 +377,7 @@ impl TransportEngine {
             last_status_key: String::new(),
             last_authenticated_ms: 0,
             rng: seed_from(&config.session_id),
-            silent_refusals: 0,
+            saw_silent_refusal: false,
             engine_id,
             config,
         })
@@ -424,6 +426,7 @@ impl TransportEngine {
                 redial_attempts: 0,
                 wake_deadline: None,
                 awaiting_welcome: false,
+                open_after_refusal: false,
                 open_token: None,
                 open_positions: (1, 1),
                 redial_pinned: false,
@@ -618,22 +621,13 @@ impl TransportEngine {
                 .get(&path)
                 .is_some_and(|runtime| runtime.awaiting_welcome && runtime.open_token.is_some());
         if silently_refused {
-            self.silent_refusals += 1;
-            // Before any `Welcome`, a refusal on the last path standing is
-            // as good as two: the attempt is over either way, and only an
-            // expiry makes the next one stop presenting the stale ticket.
-            let last_path = !self.established
-                && self.paths.iter().all(|(id, runtime)| {
-                    *id == path
-                        || matches!(
-                            runtime.state,
-                            TransportPathState::Failed | TransportPathState::Disabled
-                        )
-                });
-            if self.silent_refusals >= 2 || last_path {
+            // One outage can drop all the Opens already in flight. Only
+            // an Open sent after that outage can count as a second try.
+            if self.paths[&path].open_after_refusal {
                 self.end(&mut effects, SESSION_EXPIRED_REASON);
                 return effects;
             }
+            self.saw_silent_refusal = true;
         }
         if let Some(runtime) = self.paths.get_mut(&path) {
             if runtime.state == TransportPathState::Disabled {
@@ -657,6 +651,23 @@ impl TransportEngine {
             runtime.dialing_since = None;
             runtime.wake_deadline = None;
             runtime.failure = Some("socket closed".into());
+        }
+        // Before the first Welcome the caller normally retries with a new
+        // engine. Give a saved ticket one more try here so a single dropped
+        // socket keeps it, and an old daemon can still refuse it twice.
+        if silently_refused
+            && !self.established
+            && self.session_state() == TransportSessionState::Offline
+        {
+            let runtime = self
+                .paths
+                .get_mut(&path)
+                .expect("the path presented a ticket");
+            runtime.state = TransportPathState::Probing;
+            runtime.dialing_since = Some(now_ms);
+            runtime.last_redial_ms = Some(now_ms);
+            runtime.failure = None;
+            effects.push(Effect::Redial { path });
         }
         self.recover(now_ms, &mut effects);
         if !restarting {
@@ -1125,6 +1136,7 @@ impl TransportEngine {
         // off a working standby.
         runtime.state = TransportPathState::Probing;
         runtime.awaiting_welcome = true;
+        runtime.open_after_refusal = self.saw_silent_refusal;
         let token = self.ticket.map(|ticket| ticket.token);
         let (recv_next, send_next) = self.session.resume_state();
         runtime.open_token = token;
@@ -1321,7 +1333,14 @@ impl TransportEngine {
                     runtime.open_token = Some(token);
                     runtime.awaiting_welcome = false;
                 }
-                self.silent_refusals = 0;
+                if self.saw_silent_refusal {
+                    self.saw_silent_refusal = false;
+                    // A sibling still waiting for its Welcome is no longer
+                    // retrying a refused ticket either.
+                    for path in self.paths.values_mut() {
+                        path.open_after_refusal = false;
+                    }
+                }
                 self.last_authenticated_ms = now_ms;
                 if first {
                     effects.push(Effect::Established(ticket));
@@ -2445,7 +2464,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_re_dialed_before_the_first_welcome() {
+    fn a_ticketless_path_is_not_re_dialed_before_the_first_welcome() {
         // Before a session exists the caller owns the retry (with its own
         // backoff and status), so the engine reports offline instead.
         let daemon = DeviceIdentity::generate().unwrap();

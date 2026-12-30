@@ -1381,8 +1381,8 @@ export class SecureTransport implements Transport {
       // The engine may already be closed.
     }
     this.syncEngineTick();
-    // Before a session exists nothing re-dials: when every socket is gone
-    // the attempt is over and `ReinClient` retries it.
+    // A saved ticket can get one more dial inside path_closed. Once all
+    // paths are gone and no retry was requested, ReinClient takes over.
     const live = this.livePaths();
     if (
       !this.established &&
@@ -1455,6 +1455,7 @@ export class SecureTransport implements Transport {
    * wasm from here would re-enter it.
    */
   private onRedial(index: number): void {
+    if (!this.established) this.closedPaths.delete(index); // Reserve the retry before pathLost returns.
     // The engine and the real-time bound may request the same path on
     // the same tick. Only one socket should be opened for that attempt.
     const retry = this.standbyRetries.get(index);

@@ -744,6 +744,24 @@ impl Folders {
     }
 }
 
+/// A disconnected mount can block a filesystem call indefinitely. The
+/// start may give up, but the worker must keep the folder exclusively
+/// until it has stopped inspecting it, including on cancellation.
+async fn inspect_folder(
+    folder: FolderHold,
+    inspect: impl FnOnce() -> Result<Look, RestoreError> + Send + 'static,
+) -> Result<(Look, FolderHold), RestoreError> {
+    let worker = tokio::task::spawn_blocking(move || inspect().map(|look| (look, folder)));
+    tokio::time::timeout(Duration::from_secs(15), worker)
+        .await
+        .map_err(|_| {
+            RestoreError::early(
+                "checking the worktree timed out. Check that the folder is connected.".into(),
+            )
+        })?
+        .map_err(|error| RestoreError::early(format!("the worktree check failed: {error}")))?
+}
+
 impl WorktreeCreator {
     /// Waits until nobody is checking `path` out again, and is the one who may
     /// until the answer is dropped. The automatic cleanup holds it too: a
@@ -822,9 +840,10 @@ impl WorktreeCreator {
         &self,
         target: Target,
         choice: RestoreChoice,
-    ) -> Result<Look, RestoreError> {
+        folder: FolderHold,
+    ) -> Result<(Look, FolderHold), RestoreError> {
         let data_dir = self.data_dir.clone();
-        tokio::task::spawn_blocking(move || {
+        inspect_folder(folder, move || {
             let commit = choice.commit.as_deref();
             if let Some(shown) = &choice.as_it_is {
                 return target.use_as_it_is(shown).map_err(RestoreError::early);
@@ -851,7 +870,6 @@ impl WorktreeCreator {
             }))
         })
         .await
-        .map_err(|error| RestoreError::early(format!("the worktree check failed: {error}")))?
     }
 
     /// Does what [`Self::look`] said has to begin, for a `target` that is
@@ -868,7 +886,7 @@ impl WorktreeCreator {
         let data_dir = self.data_dir.clone();
         let submodules = self.submodules();
         let create_command = self.create_command();
-        let restored = tokio::task::spawn_blocking(move || {
+        let restored = tokio::task::spawn_blocking(crate::server::checked_worker(move || {
             // Held to the end even when nobody waits for the answer any more:
             // a shutdown and the next restore wait for the rollback.
             let (folder, _admission) = (folder, admission);
@@ -923,7 +941,7 @@ impl WorktreeCreator {
                 identity,
             };
             Ok((restored, folder))
-        })
+        }))
         .await
         .map_err(|error| RestoreError::early(format!("the checkout task failed: {error}")))??;
         drop(running);
@@ -1163,6 +1181,7 @@ fn restore_blocking(
     let Some(branch) = now.branch.clone() else {
         return Err(refused(now));
     };
+    crate::server::check_effect().map_err(|e| RestoreError::early(e.message))?;
     if target.restoring.is_some() {
         // The plan took an empty folder for an earlier restore's.
         let _ = std::fs::remove_dir(&dest);

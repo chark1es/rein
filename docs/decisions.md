@@ -7066,6 +7066,14 @@ audio blob at once: a recording discarded after its upload committed but before 
 went out would otherwise sit on the host until the sweep. It refuses anything that is not audio, so
 it is not a general delete.
 
+**Recording destination.** The app binds each recording and retry to the host’s speech choice,
+generator and endpoint. A host advertising `speech_destinations` checks that binding when the
+HTTP client takes the audio. On older hosts the app compares the visible settings before opening
+the microphone, before every upload and again before asking for transcription. An unreadable
+setting matches only one that was equally unreadable when recording began. The app cannot see
+changes hidden on both reads or a change between the last read and the old daemon’s own read.
+An older host that cannot enforce local transcription cannot take a local recording.
+
 **Shortcut.** `mod+alt+v` (V for voice), because rein binds `mod+shift+d` to the Changes panel and
 moving an existing chord would break muscle memory. It is free in every browser and OS rein runs
 on, rebindable, and shown in the shortcuts dialog.
@@ -14677,9 +14685,8 @@ idle while admitting a follow-up. ACP does not promise concurrent prompt handlin
     result's usage carries into the steer's own result, and only that result ends the turn.
     A steer Claude starts after the held result continues rein's turn.
   - **Declined.** Claude reports `cancelled`, `discarded` or `refused`, or OpenCode
-    reports `session.inbox.cancelled`. The turn can also end interrupted or failed with
-    the steer still unread, which includes a Stop. A Stop after the held result declines
-    the steer at once. In each case `SteerReceipt { accepted: false }` comes before the
+    reports `session.inbox.cancelled`. For Claude, interruption or failure also declines
+    an unread steer. A Stop after Claude's held result declines the steer at once. In each case `SteerReceipt { accepted: false }` comes before the
     end it releases. The daemon puts the message back at the queue front as an ordinary
     row, never as **May have been delivered**: the model never read it. Under a Stop's
     hold it waits there.
@@ -14693,10 +14700,11 @@ idle while admitting a follow-up. ACP does not promise concurrent prompt handlin
   - Until the receipt, the claim stays durably `sending` and is shown as the steering row
     in the queue. `MessageAccepted.steer_pending` marks it, so a client does not read it as
     a fallback.
-- **No receipt and no end.** If the provider process dies, the adapter declines every
-  unread steer when its stream closes. Whatever settles the turn also requeues any steer
-  still waiting, at the queue front. Neither provider persists an unread queued steer, so a
-  new session would not have it. Claude reports `started` before the model reads the
+- **No receipt and no end.** OpenCode can still take a POST after an interrupt, even
+  when rein already saw the execution end. An unanswered steer becomes **May have been
+  delivered** at settlement and never starts automatically. Claude's adapter declines
+  unread steers when its stream closes, and settlement returns any still waiting to the
+  queue front. Claude reports `started` before the model reads the
   message, so the only window where it could have been read is a crash between those two
   steps, which the next turn would show. A steer whose turn settled during its write, and
   which the transport then took, has no such answer: it becomes **May have been delivered** and
@@ -22447,6 +22455,8 @@ Record the provider's acceptance before saving its rewind boundary. If the bound
 fails, retry that write while the attempt owns the turn. Continue can then tell that the
 provider already has the prompt. Stop can finish from a completion waiting on this write,
 even if the provider has retired the turn and will never send another completion.
+A session that rejects saved history loses its right to record a boundary or clear a handoff.
+Keep the thread locked through the fallback write, even when the replacement uses the same provider.
 
 Compare summary inputs, including time-dependent fields, against the last published summary
 before copying the model catalogue and other large fields. Update that snapshot only after
@@ -22506,6 +22516,16 @@ Replies for unrelated requests can arrive out of order. Request ids identify
 them. Overload can return a retryable refusal. Workspace hints are best effort,
 so focus and manual refresh remain available. The daemon need not poll idle
 workspaces to keep this feature running.
+
+A push names the checked object ID and the original Git remote. Restacks
+also require the expected previous ID for every branch. After preparing SSH,
+rein checks the effective push address immediately before launching Git and
+checks it again afterwards. A simultaneous edit to Git configuration between
+that last lookup and Git reading its configuration can still redirect a push.
+An edit undone before the second check can go undetected. The named remote
+keeps Git's own URL rewriting, credentials, hooks, LFS and tracking updates.
+Replacing those with a temporary remote and a hook wrapper would affect
+every push, including on Windows. Hooks see the ID as the source ref.
 
 ## ADR-303: Share reconnect work without carrying access across sessions
 

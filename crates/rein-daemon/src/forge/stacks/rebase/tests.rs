@@ -403,3 +403,30 @@ fn restack_rechecks_the_destination_before_publishing_and_respects_other_writers
     let error = runner.publish(&plan, heads).unwrap_err().to_string();
     assert!(error.contains("single push destination"), "{error}");
 }
+
+#[tokio::test]
+async fn a_revocation_after_rebase_stops_the_atomic_push() {
+    let fixture = Fixture::two_layers();
+    fixture.advance_main("main.txt", "new\n");
+    let plan = fixture.plan(&["a", "b"]);
+    let runner = Git {
+        dir: &fixture.work,
+        remote: "origin",
+        pin: &crate::git_actions::RemotePin::read(&fixture.work, "origin").unwrap(),
+        deadline: Deadline::after(Duration::from_secs(120)),
+    };
+    let base = runner.fetch(&plan).unwrap();
+    let heads = runner.rebase(&plan, &base).unwrap();
+    let revoked = crate::server::Permission::new(|| {
+        Err(rein_protocol::ProtoError::plain(
+            rein_protocol::ProtoErrorCode::Forbidden,
+            "device removed",
+        ))
+    });
+    let result =
+        crate::server::checked_task(Some(revoked), async { runner.publish(&plan, heads) }).await;
+    assert!(result.unwrap_err().to_string().contains("device removed"));
+    for branch in plan.branches {
+        assert_eq!(fixture.on_remote(&branch.name), branch.head);
+    }
+}

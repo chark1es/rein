@@ -150,7 +150,15 @@ pub(crate) fn spawn(conn: &Connection) -> JoinHandle<()> {
             if let Ok(text) =
                 serde_json::to_string(&rein_protocol::ServerFrame::GitStatusChanged { workspace })
             {
-                let _ = tx.try_send(crate::server::ReplySender::message(paired, text, false));
+                let devices = state.devices.clone();
+                let origin = origin.clone();
+                let permission = crate::server::Permission::new(move || {
+                    crate::remote::authorize_scopes(&devices, &origin, &request)
+                });
+                let _ = tx.try_send(
+                    crate::server::ReplySender::message(paired, text, false)
+                        .guarded(Some(permission)),
+                );
             }
         }
     })

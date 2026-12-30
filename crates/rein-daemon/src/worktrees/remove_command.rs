@@ -117,6 +117,7 @@ pub(super) fn remove_first(
         new_branch: false,
         force,
     };
+    crate::server::check_effect().map_err(|e| e.message)?;
     let ran = command.run(&target, &Cancel::new(), REMOVE_LIMIT);
     let gone = is_gone(&path);
     match ran {

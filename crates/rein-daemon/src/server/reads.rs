@@ -266,7 +266,7 @@ pub(super) struct Work {
     requests: Arc<Semaphore>,
     replies: Arc<Semaphore>,
     reviews: Arc<Semaphore>,
-    generation: watch::Sender<()>,
+    pub(super) generation: watch::Sender<()>,
 }
 
 impl Default for Work {
@@ -284,6 +284,11 @@ impl Default for Work {
         }
     }
 }
+
+type Permits = (
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+);
 
 impl Work {
     pub(super) fn turn(&mut self, write: bool) -> Turn {
@@ -312,32 +317,31 @@ impl Work {
         size: usize,
         body: &ClientRequest,
         gate: &Gate,
-    ) -> Result<impl Future<Output = ()> + Send + 'static + use<>, String> {
+    ) -> Result<impl Future<Output = Permits> + Send + 'static + use<>, String> {
         let pending: Vec<_> = self
             .active
             .iter()
+            .filter(|_| waits_for_saves(body) || matches!(body, ClientRequest::FsSearch { .. }))
             .filter(|a| a.write && a.root.has_changed().is_ok())
             .cloned()
             .collect();
-        let permits = if !pending.is_empty() {
-            Some((
-                self.slots
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| busy(id))?,
-                self.requests
-                    .clone()
-                    .try_acquire_many_owned(size.try_into().unwrap_or(u32::MAX))
-                    .map_err(|_| busy(id))?,
-            ))
-        } else {
-            None
-        };
+        // Admission covers both the wait and the handler, including the
+        // common case where there is no outstanding save to wait for.
+        let permits = (
+            self.slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| busy(id))?,
+            self.requests
+                .clone()
+                .try_acquire_many_owned(size.try_into().unwrap_or(u32::MAX))
+                .map_err(|_| busy(id))?,
+        );
         let folder = workspace(body).map(str::to_owned);
         let thread = gate.thread.clone();
         let manager = gate.state.manager.clone();
         Ok(async move {
-            if permits.is_some() {
+            if !pending.is_empty() {
                 let folder = match thread {
                     Some(id) => manager.thread_meta(&id).await.map(|m| m.workspace_path),
                     None => folder,
@@ -348,7 +352,7 @@ impl Work {
                 };
                 wait_for(pending, &root).await;
             }
-            drop(permits);
+            permits
         })
     }
 
@@ -370,11 +374,12 @@ pub(super) fn busy(id: u64) -> String {
 }
 
 // All requests which can wait on file order enter here or through Job.
-// Thread moves have extra scope requirements and never enter this queue.
+// Thread moves additionally require an account app or administrator.
 pub(super) struct Gate {
     state: AppState,
     origin: SessionOrigin,
     scope: rein_protocol::PairScope,
+    account_or_admin: bool,
     thread: Option<rein_protocol::ThreadId>,
     generation: watch::Receiver<()>,
     tx: ReplySender,
@@ -408,11 +413,110 @@ impl Gate {
             state: conn.state.clone(),
             origin: conn.origin.clone(),
             scope: body.required_scope(),
+            account_or_admin: matches!(
+                body,
+                ThreadMoveOptions { .. } | MoveThreadToComputer { .. } | CancelThreadMove { .. }
+            ),
             thread,
             generation: conn.reads.generation.subscribe(),
             tx: conn.replies(),
             account: handlers::forge::account(&conn.state, body)?,
         })
+    }
+
+    // A viewer can live for hours. Keep only the registry and the session
+    // token here: retaining AppState would keep the viewer itself alive.
+    pub(super) fn stream_permission(&self) -> Option<Permission> {
+        if !self.origin.is_remote() && self.tx.paired.is_none() {
+            return None;
+        }
+        let devices = self.state.devices.clone();
+        let changes = devices.grant_changes();
+        let version = changes.clone();
+        let seen = AtomicU64::new(u64::MAX);
+        let generation = self.generation.clone();
+        let paired = self.tx.paired.clone();
+        let origin = self.origin.clone();
+        let scope = self.scope;
+        let permission = Permission::stream(changes, move || {
+            if !matches!(generation.has_changed(), Ok(false))
+                || paired.as_ref().is_some_and(|s| s.check_engine().is_err())
+            {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::Forbidden,
+                    "this session has ended",
+                ));
+            }
+            // Drop the watch read lock before looking up scopes. The registry
+            // bumps the version while holding its entries write lock.
+            let current = *version.borrow();
+            if seen.load(Ordering::Acquire) != current {
+                crate::remote::authorize_scope(&devices, &origin, scope)?;
+                seen.store(current, Ordering::Release);
+            }
+            Ok(())
+        });
+        Some(permission)
+    }
+
+    // Local requests without an account have no revocable credentials.
+    pub(super) fn permission(&self) -> Option<Permission> {
+        self.permission_for(false)
+    }
+
+    // An idempotent start runs once for all its callers (ADR-062). A new
+    // engine can join the start, but cannot receive the old engine's reply.
+    pub(super) fn work_permission(&self, body: &ClientRequest) -> Option<Permission> {
+        let create = match body {
+            ClientRequest::StartOnPullRequest { thread, .. } => thread.as_ref(),
+            other => other,
+        };
+        self.permission_for(matches!(
+            create,
+            ClientRequest::CreateThread {
+                start_id: Some(_),
+                ..
+            }
+        ))
+    }
+
+    fn permission_for(&self, durable_start: bool) -> Option<Permission> {
+        if !self.origin.is_remote()
+            && self.tx.paired.is_none()
+            && matches!(self.account, handlers::forge::Account::None)
+        {
+            return None;
+        }
+        let state = self.state.clone();
+        let generation = self.generation.clone();
+        let origin = self.origin.clone();
+        let scope = self.scope;
+        let account_or_admin = self.account_or_admin;
+        let account = self.account.clone();
+        let paired = self.tx.paired.clone();
+        Some(Permission::new(move || {
+            if !durable_start
+                && (!matches!(generation.has_changed(), Ok(false))
+                    || paired.as_ref().is_some_and(|s| s.check_engine().is_err()))
+            {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::Forbidden,
+                    "this session has ended",
+                ));
+            }
+            crate::remote::authorize_scope(&state.devices, &origin, scope)?;
+            if account_or_admin && !crate::remote::account_or_admin(&state.devices, &origin) {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::Forbidden,
+                    "moving threads requires an account app or administrator",
+                ));
+            }
+            account.publish(&state, |result| result)
+        }))
+    }
+
+    pub(super) fn reply(&self, text: String) -> Outbound {
+        self.tx.reply(text).guarded(self.permission())
     }
 
     pub(super) fn check(&self) -> Result<(), ProtoError> {
@@ -426,6 +530,14 @@ impl Gate {
             return Err(ProtoError::plain(
                 ProtoErrorCode::Forbidden,
                 "this session has ended",
+            ));
+        }
+        if self.account_or_admin
+            && !crate::remote::account_or_admin(&self.state.devices, &self.origin)
+        {
+            return Err(ProtoError::plain(
+                ProtoErrorCode::Forbidden,
+                "moving threads requires an account app or administrator",
             ));
         }
         crate::remote::authorize_scope(&self.state.devices, &self.origin, self.scope)?;
@@ -462,7 +574,7 @@ impl Gate {
         }
         self.account.publish(&self.state, |result| match result {
             Ok(()) => {
-                room.send(self.tx.reply(text));
+                room.send(self.reply(text));
                 Ok(())
             }
             Err(error) => {
@@ -480,11 +592,72 @@ pub(super) fn waits_for_saves(body: &ClientRequest) -> bool {
         || handlers::pr_stacks::defers_reply(body)
         || matches!(
             body,
-            ClientRequest::CreateThread {
-                start_id: Some(_),
-                ..
-            } | ClientRequest::StartOnPullRequest { .. }
+            ClientRequest::CreateThread { .. }
+                | ClientRequest::StartOnPullRequest { .. }
+                | ClientRequest::MoveThreadToComputer { .. }
         )
+}
+
+// All deferred jobs share admission and publication. Only checkout-dependent
+// ones wait for saves. Stream setup and ordered input stay on their own paths.
+pub(super) fn deferred(body: &ClientRequest) -> bool {
+    waits_for_saves(body)
+        || handlers::pr_actions::defers_reply(body)
+        || handlers::pr_artifacts::defers_reply(body)
+        || handlers::pr_review::defers_reply(body)
+        || handlers::account_limits::defers_reply(body)
+        || handlers::secrets::defers_reply(body)
+        || handlers::acp_agents::defers_reply(body)
+        || handlers::text_generation::runs_off_loop(body)
+        || handlers::skills::defers_reply(body).is_some()
+        || matches!(
+            body,
+            ClientRequest::TerminalShells { .. }
+                | ClientRequest::RegenerateThreadTitle { .. }
+                | ClientRequest::ThreadMoveOptions { .. }
+                | ClientRequest::CancelThreadMove { .. }
+        )
+}
+
+async fn dispatch(
+    state: &AppState,
+    origin: &SessionOrigin,
+    body: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    use handlers::*;
+    match body {
+        ClientRequest::TerminalShells { host } => state
+            .terminals
+            .shells(&host)
+            .await
+            .map(|shells| ResponseBody::TerminalShells { shells })
+            .map_err(|e| e.into_proto()),
+        ClientRequest::RegenerateThreadTitle { .. }
+        | ClientRequest::ThreadMoveOptions { .. }
+        | ClientRequest::MoveThreadToComputer { .. }
+        | ClientRequest::CancelThreadMove { .. } => {
+            thread_extras::thread_off_loop(state, origin, body).await
+        }
+        _ if text_generation::runs_off_loop(&body) => {
+            text_generation::off_loop(state, origin, body).await
+        }
+        _ if skills::defers_reply(&body).is_some() => {
+            skills::handle_deferred(state.skills.clone(), body).await
+        }
+        _ if account_limits::defers_reply(&body) => {
+            account_limits::handle_deferred(state, body).await
+        }
+        _ if secrets::defers_reply(&body) => secrets::handle_deferred(state, body).await,
+        _ if pr_actions::defers_reply(&body) => {
+            pr_actions::handle_deferred(state, origin, body).await
+        }
+        _ if pr_artifacts::defers_reply(&body) => pr_artifacts::handle_deferred(state, body).await,
+        _ if pr_review::defers_reply(&body) => {
+            pr_review::handle_deferred(state, origin, body).await
+        }
+        _ if acp_agents::defers_reply(&body) => acp_agents::handle_deferred(state, body).await,
+        _ => create_thread_for_client(state, origin, body).await,
+    }
 }
 
 impl Connection {
@@ -502,6 +675,7 @@ impl Connection {
         let viewer = self.viewer_id;
         let view = self.git_view.clone();
         let limit = self.frame_limit();
+        let permission = gate.work_permission(&body);
         // Reserve a settings ticket at admission, before any asynchronous work.
         enum Task {
             Worktree(handlers::worktrees::Deferred),
@@ -514,12 +688,12 @@ impl Connection {
         };
         let mut cancel = gate.generation.clone();
         tokio::spawn(async move {
-            tokio::select! {
+            let _permits = tokio::select! {
                 biased;
                 _ = cancel.changed() => return,
-                _ = saved => {}
-            }
-            let result = async {
+                permits = saved => permits,
+            };
+            let result = checked_task(permission, async {
                 let workspace = gate.ready_workspace().await?;
                 match task {
                     Task::Worktree(deferred) => {
@@ -535,14 +709,21 @@ impl Connection {
                         Ok(result)
                     }
                     Task::Request(body) if handlers::forge::defers_reply(&body) => {
-                        handlers::forge::handle_deferred(&state, &origin, body).await
+                        let work = handlers::forge::handle_deferred(&state, &origin, body);
+                        if let handlers::forge::Account::Inferred(selected) = &gate.account {
+                            crate::forge::OPEN_ACCOUNT
+                                .scope(selected.clone(), work)
+                                .await
+                        } else {
+                            work.await
+                        }
                     }
                     Task::Request(body) if handlers::pr_stacks::defers_reply(&body) => {
                         handlers::pr_stacks::handle_deferred(&state, &origin, body).await
                     }
-                    Task::Request(body) => create_thread_for_client(&state, &origin, body).await,
+                    Task::Request(body) => dispatch(&state, &origin, body).await,
                 }
-            }
+            })
             .await;
             let _ = gate.answer(id, outcome_frame(id, result, limit)).await;
         });
@@ -690,7 +871,7 @@ impl Connection {
             let outcome = tokio::select! {
                 biased;
                 _ = cancel.changed(), if !write => return,
-                result = execute => result,
+                result = checked_task(gate.permission(), execute) => result,
             };
 
             drop(input);
@@ -736,6 +917,7 @@ impl Connection {
                         return;
                     }
                     room.send(Outbound::Reply {
+                        permission: gate.permission(),
                         text,
                         paired: tx.paired.clone().map(Box::new),
                         bulk: matches!(kind, Kind::History),
@@ -790,6 +972,7 @@ impl Connection {
                     if tx
                         .tx
                         .try_send(Outbound::Reply {
+                            permission: gate.permission(),
                             text,
                             paired: tx.paired.clone().map(Box::new),
                             bulk: false,

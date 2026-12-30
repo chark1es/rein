@@ -116,6 +116,7 @@ impl ForwardContext {
 
 /// One mapped frame plus, for the durable journal, the sequence to remember.
 pub(super) struct ForwardFrame {
+    pub(super) permission: Option<super::Permission>,
     /// Frame sent to the client.
     pub(super) frame: ServerFrame,
     /// New durable sequence this connection has reached, if any.
@@ -131,6 +132,7 @@ impl ForwardFrame {
     pub(super) fn durable(frame: ServerFrame, seq: u64) -> Self {
         Self {
             frame,
+            permission: None,
             advance_to: Some(seq),
             watermark: false,
         }
@@ -141,6 +143,7 @@ impl ForwardFrame {
     pub(super) fn watermark(seq: u64) -> Self {
         Self {
             frame: ServerFrame::Watermark { seq },
+            permission: None,
             advance_to: Some(seq),
             watermark: true,
         }
@@ -150,6 +153,7 @@ impl ForwardFrame {
     pub(super) fn transient(frame: ServerFrame) -> Self {
         Self {
             frame,
+            permission: None,
             advance_to: None,
             watermark: false,
         }
@@ -176,6 +180,7 @@ enum Step {
 
 /// A frame mapped and serialized, waiting to be sent.
 struct Prepared {
+    permission: Option<super::Permission>,
     text: String,
     /// The durable sequence it carries, if any.
     advance_to: Option<u64>,
@@ -307,6 +312,7 @@ where
     let text = serde_json::to_string(&forwarded.frame).ok()?;
     Some(Prepared {
         text,
+        permission: forwarded.permission,
         advance_to: forwarded.advance_to,
         watermark: forwarded.watermark,
     })
@@ -368,7 +374,10 @@ async fn deliver(
             return Step::Continue;
         }
     }
-    let queued = match context.tx.try_send(Outbound::Text(prepared.text)) {
+    let queued = match context
+        .tx
+        .try_send(Outbound::Text(prepared.text).guarded(prepared.permission))
+    {
         Ok(()) => Step::Continue,
         Err(mpsc::error::TrySendError::Full(message)) => match config.full {
             FullPolicy::Disconnect => {
@@ -415,6 +424,7 @@ mod tests {
     fn prepared(forwarded: ForwardFrame) -> Prepared {
         Prepared {
             text: serde_json::to_string(&forwarded.frame).unwrap(),
+            permission: forwarded.permission,
             advance_to: forwarded.advance_to,
             watermark: forwarded.watermark,
         }
