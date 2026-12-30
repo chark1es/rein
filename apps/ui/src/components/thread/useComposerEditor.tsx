@@ -186,25 +186,46 @@ const RECALL_CLOSED: HistoryState = { index: -1, draft: "" };
  * steps go through `showRecalled`. The raw state setter never leaves here.
  */
 export function useComposerBox(initial: string | (() => string)) {
-  const [text, setText] = useState(initial);
+  const [{ text, draft }, setBox] = useState(() => ({
+    text: typeof initial === "function" ? initial() : initial,
+    draft: 0,
+  }));
+  const put = useCallback(
+    (value: string, typed: boolean) =>
+      setBox((was) =>
+        was.text === value ? was : { text: value, draft: typed ? was.draft : was.draft + 1 },
+      ),
+    [],
+  );
   const history = useRef<HistoryState>(RECALL_CLOSED);
   const closeRecall = useCallback(() => {
     history.current = RECALL_CLOSED;
   }, []);
-  const show = useCallback((value: string) => {
-    history.current = RECALL_CLOSED;
-    setText(value);
-  }, []);
-  const showRecalled = useCallback((value: string, place: HistoryState) => {
-    history.current = place;
-    setText(value);
-  }, []);
+  const show = useCallback(
+    (value: string, typed = false) => {
+      history.current = RECALL_CLOSED;
+      put(value, typed);
+    },
+    [put],
+  );
+  const showRecalled = useCallback(
+    (value: string, place: HistoryState) => {
+      history.current = place;
+      put(value, false);
+    },
+    [put],
+  );
   const keepDraft = useCallback((draft: string) => {
     history.current = { ...history.current, draft };
   }, []);
   return useMemo(
     () => ({
       text,
+      /**
+       * Which draft the words are: another number once they were replaced by
+       * something else than typing, which goes on the same one.
+       */
+      draft,
       /** Where recall stands; read it, change it only through this box. */
       history: history as Readonly<MutableRefObject<HistoryState>>,
       show,
@@ -213,7 +234,7 @@ export function useComposerBox(initial: string | (() => string)) {
       /** The draft that comes back after an open recall is this one now. */
       keepDraft,
     }),
-    [text, show, showRecalled, closeRecall, keepDraft],
+    [text, draft, show, showRecalled, closeRecall, keepDraft],
   );
 }
 
