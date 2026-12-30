@@ -24185,7 +24185,8 @@ may remove its own marked Git metadata only in the initial unborn layout with no
 refs, logs or index, and an empty folder it created. Leave unmarked older partial
 clones and any folder with other entries for manual inspection. Compare remotes
 as the project list does (including non-default ports and case-sensitive paths).
-File URLs refer to distinct directories even when only a `.git` suffix differs.
+For local file URLs accept an optional `.git` suffix unless the two paths
+name different directories or the comparison fails.
 Recheck Files access after waits and before creating, initializing or registering a project.
 
 Registry changes keep their arrival order. Clone cancellation has reserved capacity
