@@ -4559,6 +4559,25 @@ done
     }
 
     #[tokio::test]
+    async fn recorded_codex_user_items_confirm_an_ordinary_steer_once() {
+        let started = user_item("item/started", "turn-1", Some("qm_1"));
+        let completed = user_item("item/completed", "turn-1", Some("qm_1"));
+        let steer = format!(r#"printf '%s\n' '{started}' '{completed}'; completed turn-1"#);
+        let mut fake = Fake::with_first(
+            "start turn-1",
+            RETRY_RUNS,
+            &steer,
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(fake.steer("follow-up", "qm_1").await, SteerWrite::Pending);
+        assert_eq!(
+            receipts(&fake.until_completed().await),
+            vec![("qm_1".to_owned(), true, true)]
+        );
+    }
+
+    #[tokio::test]
     async fn an_ordinary_rpc_success_without_a_user_item_keeps_the_steer_pending() {
         let mut fake = Fake::with_first(
             "start turn-1",
@@ -4748,9 +4767,9 @@ done
     /// replacement turn in order, each answered ahead of the turn's end.
     #[tokio::test]
     async fn steers_during_the_backoff_reach_the_replacement_in_order() {
-        let echo = user_item("item/started", "turn-%s", Some("qm_%s"));
+        let echo = user_item("item/started", "turn-2", Some("qm_%s"));
         let steer = format!(
-            r#"printf '{echo}\n' "$n" "$s"
+            r#"printf '{echo}\n' "$s"
               if [ "$s" -ge 2 ]; then finish "turn-$n"; fi"#
         );
         let mut fake = Fake::start(RETRY_RUNS, &steer, Duration::from_millis(300)).await;
