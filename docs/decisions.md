@@ -22327,6 +22327,9 @@ the loaded pages and the scroll position. Turning a phone started the page again
   clears everything of that repository and account, whichever of the two reads it was, and what was asked for before
   it lands nowhere. A refused comment, check, commit or diff read clears that part only: a token can lack the scope
   for one of them. A refused later page counts as a refused first one, in both pages: what was read before it goes too.
+  A refused part goes from the kept copy at once, also before the pull request was read, whichever read said so, and an
+  answer asked for before that is not shown after it (`refusePart`). On the Issues page a refused listing also takes the
+  remembered issues it had.
 - **Every part has a stamp, and one function decides** (`features/forge/reads.ts`). The header, the account's actions,
   the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
   account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a
@@ -22357,6 +22360,14 @@ the loaded pages and the scroll position. Turning a phone started the page again
 - **A new issue goes where the person saw it go.** Linear and Jira are asked for a project, and the daemon picks the
   team or project mapped by then. The dialog accepts only a mapping read on this visit, reads it once more when it
   sends, and asks when it is another one. It never changes the target by itself.
+- **A lost answer is not a refusal, on either page.** One rule tells them apart (`wasRefused` in `route/request.ts`):
+  only an answer that turns the change down, or a request that never left, says that nothing changed. After anything
+  else the page says that it is not confirmed and reads again. A new issue says that it may already be filed, also when
+  the page or the app was left meanwhile. Its text is a form draft of the computer (ADR-260).
+- **A listing counts for the account and project it was read from.** The computer reads a project by the mapping it has
+  at that moment, and says which one that was. Rows from another one are not taken: the mapping is read again, and the
+  list with it. An older daemon does not say, and its rows are taken as before; an issue of another Jira site than its
+  row's is not shown from any daemon, since every site has an issue of the same number.
 - **Typed words belong to their exact place, or to a list** (`features/forge/discussion/keptText.ts`). An unfinished line
   comment, a change to a drafted one, and an edit of the title, description or a comment are form drafts (ADR-260), keyed
   by account, repository, pull request, commit, path, side and line, or by what is edited. A checksum of the line is kept
@@ -22388,6 +22399,9 @@ the loaded pages and the scroll position. Turning a phone started the page again
 - A refresh to newer commits holds Merge and Approve until the diff has arrived, where before they were offered as soon
   as the pull request had been read.
 - Issues are not read ahead: the row fills the pane's header, and the read starts with the press.
+
+- A write to an issue is given 90 seconds, as an action on a pull request is, since the computer may ask the tracker
+  several times for it. The person waits longer for one that fails, and is told less often that nobody knows.
 
 **Rejected.** Saving the copy on the device (private code would outlive the session, and rows would be older); showing
 actions on remembered rows and relying on the daemon's head check (it protects a merge, not a close or a comment
@@ -23558,7 +23572,7 @@ means listed under **n unsent** there. "A month" is 30 days unchanged.
 | Drafts, their files and chips (`draft.v2`, `attachments`, `composer-refs`) | host name, then thread or folder | out of reach; the text is offered | sending, clearing, a month (not during a refusal). Sign-out drops the files' bytes |
 | Stashed prompts (`prompt-stash`) | host name, then thread or folder | out of reach; offered | bringing one back, Discard |
 | Answers and queued edits (`approval-draft`, `queued-edit`) | host name and thread | out of reach; offered | the answer or save, Discard, a month (not during a refusal) |
-| Forms about a thread (`form-draft`) | host name and thread; a new name, the thread alone | out of reach; offered, but for a new name | sending, Discard, a month (not during a refusal) |
+| Forms about a thread, and a new issue (`form-draft`) | host name and thread; a new name, the thread alone | out of reach; offered, but for a new name | sending, Discard, a month (not during a refusal) |
 | A start without an answer (`pendingStart`) | host name and folder | its draft closed | the answer; when read after a day |
 | Group changes that wait (`threadGroups.pending`) | computer and pinned identity | another pairing; an older build's for a direct pairing, always | the computer's answer, a month |
 | Forge comments, started reviews (`forge-comment`, `forge-sent`, `pr-reviews`, `form-draft`) | forge account | another account | posting, Discard, removing the account, a month (reviews: the newest 50) |

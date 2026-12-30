@@ -5,6 +5,7 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { ForgeMarkdown } from "@/components/thread/ForgeMarkdown";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { mayNotRead } from "@/features/forge/pageMemory";
+import { wasRefused } from "@/features/forge/route/request";
 import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import type {
   ForgeIssueCapabilities,
@@ -14,6 +15,7 @@ import type {
   JiraIssue,
   JiraIssueComment,
 } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import { toProtoError } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
 import type { FormDraft } from "@/lib/sideDrafts";
@@ -57,6 +59,12 @@ function changed(now: JiraIssue | null, answer: JiraIssue): JiraIssue {
   const { comments, comments_next_cursor } = withComments(now, answer.comments);
   return { ...answer, comments, comments_next_cursor };
 }
+
+/** The account answered with an issue of another site than the row's. */
+class OtherSiteError extends Error {}
+
+/** Nothing of the issue may be shown: it was refused, or is another one. */
+const isNotOurs = (cause: unknown): boolean => cause instanceof OtherSiteError || mayNotRead(cause);
 
 /**
  * One Jira issue: its fields, its workflow's moves and its comments.
@@ -125,6 +133,7 @@ export function JiraIssueDetail({
   const pages = useCommentPages();
   const [commentError, setCommentError] = useState<string | null>(null);
   const hintId = useId();
+  const hold = usePress();
   const pressed = useIssuePress(fresh);
   const press = (): Pick<IssuePress, "jira"> | null => {
     const go = pressed();
@@ -151,12 +160,22 @@ export function JiraIssueDetail({
     setVisibility(null);
   }
 
+  /**
+   * The issue through this row's account. An id is a number that every site has
+   * its own issue for: when the project was mapped to another site meanwhile, this
+   * account has another issue under it.
+   */
+  const read = async (cursor: string | null) => {
+    const result = await reader.read(row.accountId, row.id, cursor);
+    const isHere = row.scope.tracker !== "jira" || result.issue.summary.site === row.scope.site;
+    if (!isHere) throw new OtherSiteError(t("jira.otherSite"));
+    return result;
+  };
   // biome-ignore lint/correctness/useExhaustiveDependencies: the issue is read again when it is another one, or when another pane saved it
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setAnswers(false);
-    const read = (cursor: string | null) => reader.read(row.accountId, row.id, cursor);
     const commentPage = async (from: ReturnType<typeof read>) => {
       const page = (await from).issue;
       return { comments: page.comments, next: page.comments_next_cursor };
@@ -175,7 +194,7 @@ export function JiraIssueDetail({
       .catch((cause: unknown) => {
         if (cancelled) return;
         interrupted?.();
-        if (mayNotRead(cause)) {
+        if (isNotOurs(cause)) {
           memory?.details.delete(detailKey);
           setIssue(null);
         }
@@ -215,21 +234,34 @@ export function JiraIssueDetail({
   const canComment = opened && !readOnly && capabilities.comments;
   const needsAudience = summary.service_desk;
 
-  const run = async (action: () => Promise<void>) => {
-    setBusy(true);
-    try {
-      await action();
-    } catch (cause) {
-      pushToast({ title: t("detail.rejected"), description: issueError(cause), variant: "error" });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const reread = () => setRetries((value) => value + 1);
 
-  /** Sends one change, unless the issue is being read again by now. */
-  const act = async (action: (go: Pick<IssuePress, "jira">) => Promise<void>) => {
+  /**
+   * Sends one change, unless the issue is being read again by now. When nobody
+   * knows whether it was made, `lost` reads what Jira has (see `IssueDetail`).
+   */
+  const act = async (
+    action: (go: Pick<IssuePress, "jira">) => Promise<void>,
+    lost: () => void = reread,
+  ) => {
     const go = press();
-    if (go) return run(() => action(go));
+    if (go) {
+      setBusy(true);
+      try {
+        await action(go);
+      } catch (cause) {
+        const refused = wasRefused(cause);
+        pushToast({
+          title: t(refused ? "detail.rejected" : "detail.unconfirmed"),
+          description: issueError(cause),
+          variant: "error",
+        });
+        if (!refused) lost();
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     pushToast({
       title: t("detail.rejected"),
       description: t("detail.notReadYet"),
@@ -239,53 +271,74 @@ export function JiraIssueDetail({
 
   // A field shows what Jira saved, unless it holds an edit that was not sent.
   const update = (change: Partial<ForgeIssueUpdate>, sent: FormDraft) =>
-    act(async (go) => {
-      const updated = await go.jira
-        .update(row.accountId, row.id, change)
-        .catch((cause: unknown) => {
-          if (toProtoError(cause).code === "conflict") edits.refused();
-          throw cause;
-        });
-      setIssue((now) => changed(now, updated));
-      edits.saved(sent);
-      onChanged();
-    });
+    act(
+      async (go) => {
+        const updated = await go.jira
+          .update(row.accountId, row.id, change)
+          .catch((cause: unknown) => {
+            if (toProtoError(cause).code === "conflict") edits.refused();
+            throw cause;
+          });
+        setIssue((now) => changed(now, updated));
+        edits.saved(sent);
+        onChanged();
+      },
+      () => {
+        edits.refused();
+        onChanged();
+      },
+    );
   const save = (edit: IssueSave | null) => {
     if (edit) void update(edit.change, edit.sent);
   };
 
   const move = (transitionId: string) =>
-    act(async (go) => {
-      const moved = await go.jira.transition(row.accountId, row.id, transitionId);
-      setIssue((now) => changed(now, moved));
-      edits.saved({});
-      onChanged();
-    });
-
-  const loadMore = () =>
-    run(() =>
-      pages
-        .more(
-          () => reader.read(row.accountId, row.id, issue.comments_next_cursor),
-          (result) =>
-            setIssue((current) =>
-              current
-                ? {
-                    ...withComments(current, result.issue.comments),
-                    comments_next_cursor: result.issue.comments_next_cursor,
-                  }
-                : current,
-            ),
-        )
-        .catch((cause: unknown) => {
-          if (!mayNotRead(cause)) throw cause;
-          // As when the issue itself is refused: nothing read before stays.
-          memory?.details.delete(detailKey);
-          setIssue(null);
-          setAnswers(false);
-          setError(issueError(cause));
-        }),
+    act(
+      async (go) => {
+        const moved = await go.jira.transition(row.accountId, row.id, transitionId);
+        setIssue((now) => changed(now, moved));
+        edits.saved({});
+        onChanged();
+      },
+      () => {
+        reread();
+        onChanged();
+      },
     );
+
+  const loadMore = async () => {
+    setBusy(true);
+    try {
+      await pages.more(
+        () => read(issue.comments_next_cursor),
+        (result) =>
+          setIssue((current) =>
+            current
+              ? {
+                  ...withComments(current, result.issue.comments),
+                  comments_next_cursor: result.issue.comments_next_cursor,
+                }
+              : current,
+          ),
+      );
+    } catch (cause) {
+      if (isNotOurs(cause)) {
+        // As when the issue itself is refused: nothing read before stays.
+        memory?.details.delete(detailKey);
+        setIssue(null);
+        setAnswers(false);
+        setError(issueError(cause));
+      } else {
+        pushToast({
+          title: t("detail.commentsNotLoaded"),
+          description: issueError(cause),
+          variant: "error",
+        });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const audienceMissing = needsAudience && visibility === null;
 
@@ -313,6 +366,7 @@ export function JiraIssueDetail({
       // The draft and its audience stay. The reason stays on the page as well:
       // it can say that the comment did arrive.
       setCommentError(issueError(cause));
+      if (!wasRefused(cause)) reread();
     } finally {
       setBusy(false);
     }
@@ -324,7 +378,7 @@ export function JiraIssueDetail({
       if (linked) await go.jira.unlinkIssue(threadId, row.scope, row.id);
       else await go.jira.linkIssue(threadId, row.accountId, row.scope, row.id);
       onLinkChange();
-    });
+    }, onLinkChange);
 
   const sendLabel =
     visibility === "internal" && needsAudience
@@ -361,7 +415,7 @@ export function JiraIssueDetail({
           className="q-btn ghost"
           disabled={!threadId || busy || !fresh}
           title={threadId ? undefined : t("detail.linkNeedsThread")}
-          onClick={() => void toggleLink()}
+          {...hold.button(JSON.stringify([linked, threadId]), { onClick: () => void toggleLink() })}
         >
           {linked ? (
             <UnlinkIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -549,7 +603,9 @@ export function JiraIssueDetail({
               className="q-btn secondary"
               busy={busy}
               disabled={!fresh || !comment.trim() || audienceMissing}
-              onClick={() => void post()}
+              {...hold.button(JSON.stringify([visibility, comment]), {
+                onClick: () => void post(),
+              })}
             >
               <SwapLabel on={busy ? 1 : 0} labels={[sendLabel, t("detail.sending")]} />
             </ActButton>

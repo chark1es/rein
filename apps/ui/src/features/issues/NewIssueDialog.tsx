@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
@@ -12,16 +12,23 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { WriteUnconfirmedError, wasRefused } from "@/features/forge/route/request";
 import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import type {
   ForgeIssueCapabilities,
   ForgeRepoRef,
+  HostId,
   JiraIssueType,
   JiraProjectChoice,
   LinearTeamChoice,
 } from "@/gen";
+import { useFormDraft } from "@/hooks/use-form-draft";
+import { usePress } from "@/hooks/use-press";
 import { toProtoError } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
+import { joinSentences } from "@/lib/i18n/sentences";
+import { newThreadHost } from "@/lib/keptHost";
+import { formDrafts } from "@/lib/sideDrafts";
 import { pushToast } from "@/lib/store/appStore";
 
 import { jiraIssueRow } from "./jira";
@@ -49,18 +56,30 @@ export type IssueTarget = {
   | { kind: "jira"; projectId: string; expected: JiraProjectChoice }
 );
 
+/** What is typed for a new issue; a field left empty is not kept. */
+const FIELDS = ["title", "body", "labels", "assignees"] as const;
+type Field = (typeof FIELDS)[number];
+
 /**
  * Files an issue on the tracker. The draft stays when the tracker refuses it,
- * and while the dialog is closed, so nothing typed is lost to a mistake.
+ * while the dialog is closed and when the page is left, so nothing typed is lost
+ * to a mistake (ADR-260). It belongs to one computer, as the projects do.
+ *
+ * An issue that was sent and not answered may be filed. The draft remembers that
+ * (`asked`), and says so until it was filed, refused or emptied.
  */
 export function NewIssueDialog({
+  host,
   open,
   onOpenChange,
   targets,
   press,
   recheck,
   onCreated,
+  onUnconfirmed,
 }: {
+  /** The computer the issue is filed from; null until its handshake named it. */
+  host: HostId | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   targets: IssueTarget[];
@@ -73,16 +92,25 @@ export function NewIssueDialog({
    */
   recheck: (target: IssueTarget, go: IssuePress) => Promise<boolean>;
   onCreated: (row: IssueRow, capabilities: ForgeIssueCapabilities) => void;
+  /** Nobody knows whether it was filed: the list is read again, and may show it. */
+  onUnconfirmed: () => void;
 }) {
   const { t } = useTranslation(["issues", "common"]);
   // The target on screen when the dialog opened, or picked since. Another one never
   // takes its place without being asked for.
   const [seen, setSeen] = useState<IssueTarget | null>(null);
   const [wasOpen, setWasOpen] = useState(false);
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const [labels, setLabels] = useState("");
-  const [assignees, setAssignees] = useState("");
+  const place = useMemo(() => ["new-issue", newThreadHost(host ?? ""), "draft"], [host]);
+  const draft = useFormDraft(place);
+  const { title = "", body = "", labels = "", assignees = "", asked } = draft.typed;
+  const type = (field: Field, text: string) => {
+    // Kept under no computer it could be offered on another one.
+    if (host === null) return;
+    draft.type({ [field]: text === "" ? undefined : text });
+    const now = draft.read();
+    if (FIELDS.every((each) => now[each] === undefined)) draft.clear();
+  };
+  const hold = usePress();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const errorId = useId();
@@ -117,7 +145,7 @@ export function NewIssueDialog({
     shownTypes.find((kind) => kind.id === typeId) ??
     shownTypes.find((kind) => kind.name.toLowerCase() === "task") ??
     shownTypes[0];
-  const ready = target?.current === true && title.trim() !== "" && !busy;
+  const ready = target?.current === true && title.trim() !== "" && !busy && host !== null;
 
   useEffect(() => {
     if (jiraProject === null) return;
@@ -151,6 +179,14 @@ export function NewIssueDialog({
       labels: nameList(labels),
       assignees: nameList(assignees),
     };
+    let isSent = false;
+    /** The draft goes on its way; the answer may never come, also when the app is closed. */
+    const sending = () => {
+      isSent = true;
+      draft.type({ asked: "1" });
+      formDrafts.flush();
+      return draft.read();
+    };
     try {
       if (!(await recheck(target, go))) {
         setError(t("create.targetChanged"));
@@ -160,6 +196,7 @@ export function NewIssueDialog({
       // daemon compares it once more as it files, where it can (ADR-324).
       const compares = go.expects && target.capabilities.expected_destination === true;
       let row: IssueRow;
+      const sent = sending();
       if (target.kind === "forge") {
         const created = await go.issues.createForgeIssue(target.accountId, target.repo, issue);
         row = forgeIssueRow(target.accountId, created.summary);
@@ -188,13 +225,23 @@ export function NewIssueDialog({
         );
         row = linearIssueRow(target.accountId, created.summary);
       }
-      setTitle("");
-      setBody("");
-      setLabels("");
-      setAssignees("");
+      // Typed on another visit meanwhile, it is another issue's.
+      draft.clear(sent);
+      if (draft.read().asked !== undefined) draft.type({ asked: undefined });
       onOpenChange(false);
       onCreated(row, target.capabilities);
     } catch (cause) {
+      if (isSent && !wasRefused(cause)) {
+        setError(
+          joinSentences([
+            cause instanceof WriteUnconfirmedError ? null : issueError(cause),
+            t("create.unconfirmed"),
+          ]),
+        );
+        onUnconfirmed();
+        return;
+      }
+      if (isSent) draft.type({ asked: undefined });
       // Refused for its destination: say where it goes now. Nothing is sent again.
       const moved =
         target.kind !== "forge" &&
@@ -244,8 +291,8 @@ export function NewIssueDialog({
               className="q-input"
               data-autofocus
               value={title}
-              readOnly={busy}
-              onChange={(event) => setTitle(event.target.value)}
+              readOnly={busy || host === null}
+              onChange={(event) => type("title", event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.nativeEvent.isComposing) {
                   event.preventDefault();
@@ -260,8 +307,8 @@ export function NewIssueDialog({
               className="q-input"
               rows={6}
               value={body}
-              readOnly={busy}
-              onChange={(event) => setBody(event.target.value)}
+              readOnly={busy || host === null}
+              onChange={(event) => type("body", event.target.value)}
             />
           </label>
           <label className="q-field" style={{ display: "block" }}>
@@ -269,9 +316,9 @@ export function NewIssueDialog({
             <input
               className="q-input"
               value={labels}
-              readOnly={busy}
+              readOnly={busy || host === null}
               placeholder={t("detail.labelsPlaceholder")}
-              onChange={(event) => setLabels(event.target.value)}
+              onChange={(event) => type("labels", event.target.value)}
             />
           </label>
           <label className="q-field" style={{ display: "block" }}>
@@ -281,13 +328,13 @@ export function NewIssueDialog({
             <input
               className="q-input"
               value={assignees}
-              readOnly={busy}
+              readOnly={busy || host === null}
               placeholder={
                 kind !== "forge"
                   ? t("create.assigneePlaceholder")
                   : t("detail.assigneesPlaceholder")
               }
-              onChange={(event) => setAssignees(event.target.value)}
+              onChange={(event) => type("assignees", event.target.value)}
             />
           </label>
           {changed ? (
@@ -315,6 +362,10 @@ export function NewIssueDialog({
             <p id={errorId} className="m-0 text-xs text-danger" role="alert">
               {error}
             </p>
+          ) : asked !== undefined && !busy && !changed ? (
+            <p id={errorId} className="m-0 text-xs text-danger" role="alert">
+              {t("create.unconfirmed")}
+            </p>
           ) : null}
         </DialogBody>
         <DialogFooter>
@@ -325,8 +376,10 @@ export function NewIssueDialog({
             className={buttonVariants()}
             busy={busy}
             disabled={!ready}
-            aria-describedby={error ? errorId : undefined}
-            onClick={() => void submit()}
+            aria-describedby={error || asked !== undefined ? errorId : undefined}
+            {...hold.button(JSON.stringify([target?.key, issueType?.id]), {
+              onClick: () => void submit(),
+            })}
           >
             <SwapLabel on={busy ? 1 : 0} labels={[t("create.submit"), t("create.submitting")]} />
           </ActButton>

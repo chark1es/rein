@@ -472,7 +472,10 @@ so **Load more** can try the same page again; hiding a project or changing an
 account starts a new listing, and a page that arrives late for the old one is
 dropped instead of adding rows from a project that is no longer shown. So is one
 asked for before the list was read again, and a page that is refused takes the
-tracker's rows before it along. The
+tracker's rows before it along. A Linear or Jira page also says which account and
+team or project it was read from (`from`): when a project was mapped anew on another
+device, its rows are not taken under the old account's name. The page reads the mapping
+again, and then the list. The
 listing is identified by its accounts and its Linear teams or Jira projects, so
 switching an account cannot page the old account's rows. A
 project whose repository no connected account serves is named in the page
@@ -491,7 +494,8 @@ that differ from the tracker show **Unsaved changes**. Choose **Save** to apply
 them or **Reset** to use the tracker's values. Leaving a restored field alone
 never sends it. Posting a comment still takes a separate action. Choose the
 audience again for a restored Jira Service Management comment. Check the
-tracker before reposting if the connection dropped while posting.
+tracker before reposting if the connection dropped while posting. The page says
+**Not confirmed** for such a change, never that it was refused, and reads the issue again.
 
 These drafts, including internal Jira notes, use the device's local storage
 without additional encryption. Removing the account in Settings clears its
@@ -589,7 +593,9 @@ issues, saved filters and links need `approve`; connecting Linear or Jira needs 
 assignees (`ForgeCreateIssue`, `LinearCreateIssue`, `JiraCreateIssue`). It offers each visible
 project's own repository, its Linear team and its Jira project, and the same ownership rule as
 every other write applies. The button needs the tracker's `create` capability,
-which an older daemon does not send. The draft stays when the tracker refuses it.
+which an older daemon does not send. The draft stays when the tracker refuses it, and on the
+device when the page is left. When no answer came back, the dialog says that the issue may already be
+filed, also the next time it opens.
 
 Linear and Jira issue pages name the account and team or project they came from in `from`.
 Keep the page's `next_cursor` intact. If the project mapping changes, refresh the list from the

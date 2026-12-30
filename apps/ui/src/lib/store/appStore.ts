@@ -3293,6 +3293,21 @@ function noteDamagedCount(app: ReinClient, count: number): void {
   if (held !== null && count < held) void retryThreadList(key);
 }
 
+/**
+ * What a list leaves out by what was asked, and is no less there: starts still in
+ * flight, and subagents' threads, which it never names, while their history is open.
+ */
+function rowsBesideList(slice: MachineSlice): ThreadId[] {
+  const children = Object.values(slice.threads).filter(({ thread_id: id, parent_thread_id }) => {
+    const log = slice.logs[id];
+    return parent_thread_id != null && log !== undefined && (log.loaded || log.loading);
+  });
+  return [
+    ...slice.pendingCreates.map((pending) => pending.tempId),
+    ...children.map((child) => child.thread_id),
+  ];
+}
+
 function shouldPrefetchList(app: ReinClient): boolean {
   if (app === client) {
     return listedHostKey === null || listedBootId === null || getState().savedData !== null;
@@ -3932,7 +3947,7 @@ function applyBackgroundList(app: ReinClient, answer: ListAnswer, forBoot: strin
       slice.threadSeqs,
       response.threads,
       response.head_seq,
-      slice.pendingCreates.map((pending) => pending.tempId),
+      rowsBesideList(slice),
     ),
     damagedThreads: damagedIn(app, answer, slice.damagedThreads),
     loadingThreads: false,
@@ -5757,7 +5772,7 @@ function applyFrontList(answer: ListAnswer, forHost: string | null, forBoot: str
     current.threadSeqs,
     response.threads,
     response.head_seq,
-    current.pendingCreates.map((pending) => pending.tempId),
+    rowsBesideList(current),
   );
   setState({
     ...current,

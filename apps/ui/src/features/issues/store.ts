@@ -276,6 +276,8 @@ export class IssueApi {
     issues: LinearIssueSummary[];
     nextCursor: string | null;
     readOnly: boolean;
+    /** Where the page was read; null from an older daemon. */
+    from: LinearTeamChoice | null;
   }> {
     const response = await this.call(
       { type: "linear_list_issues", project_id: projectId, filter, cursor, query },
@@ -285,6 +287,7 @@ export class IssueApi {
       issues: response.issues,
       nextCursor: response.next_cursor,
       readOnly: response.read_only,
+      from: response.from ?? null,
     };
   }
 

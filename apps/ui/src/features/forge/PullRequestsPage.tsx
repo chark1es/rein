@@ -100,7 +100,13 @@ import {
   PrActionsPanel,
   ReviewButtons,
 } from "@/features/forge/PrActions";
-import { mayNotRead, type PrMemory, type PrTab, prMemory } from "@/features/forge/pageMemory";
+import {
+  mayNotRead,
+  type PrKeptPart,
+  type PrMemory,
+  type PrTab,
+  prMemory,
+} from "@/features/forge/pageMemory";
 import { type PrThread, usePrThreads } from "@/features/forge/prThreads";
 import {
   beginPrWrite,
@@ -142,7 +148,7 @@ import {
   RouteOffer,
   RoutePicker,
 } from "@/features/forge/route/RouteControls";
-import { frontApi, NotSentError, WriteUnconfirmedError } from "@/features/forge/route/request";
+import { frontApi, wasRefused } from "@/features/forge/route/request";
 import {
   PrApiProvider,
   type PrRoute,
@@ -199,7 +205,6 @@ import type {
   ForgeReviewThread,
   PrLinkedThread,
   Project,
-  ProtoErrorCode,
 } from "@/gen";
 import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
 import { useLatest } from "@/hooks/use-latest";
@@ -256,22 +261,6 @@ function repoFromQuery(): ForgeRepoRef | null {
     return null;
   }
   return { forge, base_url: base.replace(/\/$/, ""), owner, repo };
-}
-
-/** The errors that say an action was turned down, so nothing changed. */
-const REFUSALS: ReadonlySet<ProtoErrorCode> = new Set([
-  "conflict",
-  "forbidden",
-  "invalid_request",
-  "not_found",
-  "rate_limited",
-  "unauthorized",
-  "unsupported",
-]);
-
-/** Whether an action or a write was turned down, so nothing changed. */
-function wasRefused(cause: unknown): boolean {
-  return cause instanceof NotSentError || REFUSALS.has(toProtoError(cause).code);
 }
 
 /** Header actions that can leave the pull request open, closed, merged or a draft. */
@@ -2065,6 +2054,35 @@ function PrDetail({
       !read || (codeNow.current !== null && !sameCommit(read.head, codeNow.current.head)),
     [],
   );
+  /** How often each part was refused: an answer asked for before that is not shown after it. */
+  const partRefusals = useRef<Record<PrKeptPart, number>>({
+    comments: 0,
+    checks: 0,
+    commits: 0,
+    diff: 0,
+  });
+  /** Whether the answer to a read of `part` that starts now, with `from`, still belongs here. */
+  const landsPart = useCallback(
+    (part: PrKeptPart, from: ReadSource) => {
+      const at = partRefusals.current[part];
+      return () => at === partRefusals.current[part] && lands(from);
+    },
+    [lands],
+  );
+  /**
+   * The one way a part goes that the forge refuses now, by a token without the
+   * scope for it. It goes from the screen and at once from the copy another visit
+   * starts with, which else is only written once the pull request itself was read.
+   */
+  const refusePart = useCallback(
+    (part: PrKeptPart) => {
+      partRefusals.current[part] += 1;
+      store.current?.forgetPart(place, part);
+      const clear = { comments: setTalk, checks: setRun, commits: setHistory, diff: setChange };
+      clear[part](NOTHING);
+    },
+    [place],
+  );
   const refusedHere = useRef(false);
   /** This read, or the list's, was refused: nothing here stays. */
   const drop = useCallback(() => {
@@ -2188,26 +2206,26 @@ function PrDetail({
     if (!ready) return;
     let cancelled = false;
     const from = stamp();
+    const belongs = landsPart("comments", from);
     setCommentsLoading(true);
     api()
       .comments(repo, number, accountId)
       .then((page) => {
-        if (cancelled || !lands(from)) return;
+        if (cancelled || !belongs()) return;
         setTalk({ value: page, read: from });
         setCommentsError(null);
         setCommentsLoading(false);
       })
       .catch((cause: unknown) => {
-        if (cancelled || !lands(from)) return;
-        // Refused for this part alone, by a token without the scope for it.
-        if (mayNotRead(cause)) setTalk(NOTHING);
+        if (cancelled || !belongs()) return;
+        if (mayNotRead(cause)) refusePart("comments");
         setCommentsError(errorMessage(cause));
         setCommentsLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, commentsNonce, ready, stamp, lands]);
+  }, [api, repo, number, accountId, commentsNonce, ready, stamp, landsPart, refusePart]);
 
   useEffect(() => {
     void checksNonce;
@@ -2215,7 +2233,8 @@ function PrDetail({
     let cancelled = false;
     const generation = checksGeneration.current;
     const from = stamp();
-    const current = () => !cancelled && generation === checksGeneration.current && lands(from);
+    const belongs = landsPart("checks", from);
+    const current = () => !cancelled && generation === checksGeneration.current && belongs();
     setChecksLoading(true);
     api()
       .checks(repo, number, accountId)
@@ -2227,14 +2246,15 @@ function PrDetail({
       })
       .catch((cause: unknown) => {
         if (!current()) return;
-        if (mayNotRead(cause) || isOther(shownRun.current.read)) setRun(NOTHING);
+        if (mayNotRead(cause)) refusePart("checks");
+        else if (isOther(shownRun.current.read)) setRun(NOTHING);
         setChecksError(errorMessage(cause));
         setChecksLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, checksNonce, ready, stamp, lands, isOther]);
+  }, [api, repo, number, accountId, checksNonce, ready, stamp, landsPart, refusePart, isOther]);
 
   /** Checks of another commit than the header's say nothing about it. */
   const otherChecks =
@@ -2269,7 +2289,8 @@ function PrDetail({
     diffAsked.current = { nonce: diffNonce, of: from, beside };
     diffRead.current += 1;
     const read = diffRead.current;
-    const current = () => read === diffRead.current && lands(from);
+    const belongs = landsPart("diff", from);
+    const current = () => read === diffRead.current && belongs();
     // The pull request may have named the base commit meanwhile.
     const asOf = () => diffAsked.current?.of ?? from;
     // As many pages as are on screen, so a refresh leaves nobody at the top.
@@ -2306,7 +2327,9 @@ function PrDetail({
         // Files stay only while they are known to be this commit's: from another
         // one, another base or an earlier visit they would pass for it.
         const { read: had } = shownDiff.current;
-        if (mayNotRead(cause) || !had || !sameSource(had, from) || !sameDiff(had, asOf())) {
+        if (mayNotRead(cause)) {
+          refusePart("diff");
+        } else if (!had || !sameSource(had, from) || !sameDiff(had, asOf())) {
           setChange(NOTHING);
         } else {
           // They are, so what is decided over them does not wait for a Retry.
@@ -2318,7 +2341,7 @@ function PrDetail({
       }
       setDiffReading(false);
     })();
-  }, [api, repo, number, accountId, diffNonce, ready, codeKey, stamp, lands]);
+  }, [api, repo, number, accountId, diffNonce, ready, codeKey, stamp, landsPart, refusePart]);
   useEffect(
     () => () => {
       diffRead.current += 1;
@@ -2332,25 +2355,26 @@ function PrDetail({
     if (!ready) return;
     let cancelled = false;
     const from = stamp();
+    const belongs = landsPart("commits", from);
     setCommitsLoading(true);
     api()
       .commits(repo, number, accountId)
       .then((commitList) => {
-        if (cancelled || !lands(from)) return;
+        if (cancelled || !belongs()) return;
         setHistory({ value: commitList, read: from });
         setCommitsError(null);
         setCommitsLoading(false);
       })
       .catch((cause: unknown) => {
-        if (cancelled || !lands(from)) return;
-        if (mayNotRead(cause)) setHistory(NOTHING);
+        if (cancelled || !belongs()) return;
+        if (mayNotRead(cause)) refusePart("commits");
         setCommitsError(errorMessage(cause));
         setCommitsLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, commitsNonce, ready, stamp, lands]);
+  }, [api, repo, number, accountId, commitsNonce, ready, stamp, landsPart, refusePart]);
 
   // What the account can do depends on the head, the checks and the rules, so
   // it is read again after anything that may change it.
@@ -2379,7 +2403,8 @@ function PrDetail({
       })
       .catch((cause: unknown) => {
         if (cancelled || !lands(from)) return;
-        if (isOther(shownOffer.current.read)) setOffer(NOTHING);
+        // It is in no kept copy. What the account could do is not what it can do now.
+        if (mayNotRead(cause) || isOther(shownOffer.current.read)) setOffer(NOTHING);
         if (hasNoActions(cause)) setActionless(true);
         else setActionsError(errorMessage(cause));
       });
@@ -2443,20 +2468,25 @@ function PrDetail({
       }
       const read = ++latestRead;
       const from = stamp();
+      const belongs = landsPart("checks", from);
       api()
         .checks(repo, number, accountId)
         .then((next) => {
-          if (!closed && read === latestRead) show(next, from);
+          if (!closed && read === latestRead && belongs()) show(next, from);
         })
-        .catch(() => {
-          // What is on screen stays; its own request reports a failure.
+        .catch((cause: unknown) => {
+          // What is on screen stays after any other failure: its own request reports it.
+          if (closed || read !== latestRead || !belongs() || !mayNotRead(cause)) return;
+          refusePart("checks");
+          setChecksError(errorMessage(cause));
+          setChecksLoading(false);
         });
     });
     return () => {
       closed = true;
       stop?.();
     };
-  }, [route.client, api, repo, number, accountId, ownUpdates, stamp, lands]);
+  }, [route.client, api, repo, number, accountId, ownUpdates, stamp, lands, landsPart, refusePart]);
 
   /** Reads what did not load, for a connection that is back. */
   const readMissing = useLatest(() => {
@@ -2771,9 +2801,10 @@ function PrDetail({
     if (!go || !beginPrWrite(place, "rerun")) return;
     const generation = checksGeneration.current;
     const { from } = go;
+    const belongs = landsPart("checks", from);
     try {
       const result = await go.api.rerunChecks(repo, number, accountId, shown.head);
-      if (generation !== checksGeneration.current || !lands(from)) return;
+      if (generation !== checksGeneration.current || !belongs()) return;
       setRun({ value: result, read: { ...from, head: result.head_sha } });
       pushToast({ title: t("toast.rerunStarted"), variant: "success" });
     } catch (cause) {
@@ -2797,10 +2828,11 @@ function PrDetail({
     if (!diffPage?.has_more || diffLoading || diffReading || behind()) return;
     const read = diffRead.current;
     const of = change.read;
+    const belongs = landsPart("diff", of ?? live());
     setDiffLoading(true);
     try {
       const next = await api().getDiff(repo, number, diffPage.page + 1, null, accountId);
-      if (read !== diffRead.current || (of && !lands(of))) return;
+      if (read !== diffRead.current || !belongs()) return;
       if (behind()) {
         setDiffLoading(false);
         return;
@@ -2812,11 +2844,12 @@ function PrDetail({
       );
     } catch (cause) {
       const gone = mayNotRead(cause);
-      if (gone) store.current?.forgetDiff(place);
-      if (read !== diffRead.current || (of && !lands(of))) return;
+      // Also when this page was left meanwhile.
+      if (gone) store.current?.forgetPart(place, "diff");
+      if (read !== diffRead.current || !belongs()) return;
       if (gone) {
         // As when the first page is refused: the pages before it do not stay either.
-        setChange(NOTHING);
+        refusePart("diff");
         setDiffError(errorMessage(cause));
       } else {
         pushToast({
@@ -3067,10 +3100,10 @@ function PrDetail({
       outcome = {
         comments: inThread((items) => removeComment(items, temporaryId)),
         // It may be there already: show the comments before it is posted again.
-        ...(cause instanceof WriteUnconfirmedError ? { read: ["comments"] } : {}),
+        ...(wasRefused(cause) ? {} : { read: ["comments"] }),
       };
       pushToast({
-        title: t("toast.replyFailed"),
+        title: t(wasRefused(cause) ? "toast.replyFailed" : "toast.replyUnknown"),
         description: errorMessage(cause),
         variant: "error",
       });
@@ -3109,10 +3142,10 @@ function PrDetail({
       outcome = {
         comments: (page) => ({ ...page, comments: removeComment(page.comments, temporaryId) }),
         // It may be there already: show the comments before it is posted again.
-        ...(cause instanceof WriteUnconfirmedError ? { read: ["comments"] } : {}),
+        ...(wasRefused(cause) ? {} : { read: ["comments"] }),
       };
       pushToast({
-        title: t("toast.commentFailed"),
+        title: t(wasRefused(cause) ? "toast.commentFailed" : "toast.commentUnknown"),
         description: errorMessage(cause),
         variant: "error",
       });
@@ -3724,79 +3757,80 @@ function PrDetail({
                         </ActButton>
                       </p>
                     ) : null}
-                    {/* Nothing is sent from what an earlier visit read. */}
-                    {header.read === null ? null : (
-                      <div className="mt-4">
-                        <div className="q-composer">
-                          <textarea
-                            aria-label={t("conversation.commentOn", { number })}
-                            placeholder={t("conversation.commentOn", { number })}
-                            value={commentDraft}
-                            onChange={(event) => drafts.write(event.target.value)}
-                            onKeyDown={(event) => {
-                              if (
-                                event.key === "Enter" &&
-                                (event.metaKey || event.ctrlKey) &&
-                                !event.shiftKey &&
-                                !event.altKey &&
-                                !isImeKey(event)
-                              ) {
-                                event.preventDefault();
-                                void submitComment();
-                              }
-                            }}
-                          />
-                          <div className="q-comp-f q-pr-comp-f">
-                            <span className="q-pr-comp-note">
-                              {account && candidates.length > 1
-                                ? t("conversation.postsToAs", {
-                                    forge: forgeLabel(repo.forge),
-                                    username: accountName(account),
-                                  })
-                                : t("conversation.postsTo", { forge: forgeLabel(repo.forge) })}
-                            </span>
-                            <span className="grow" />
-                            {offered ? (
-                              <ReviewButtons
-                                actions={offered}
-                                acting={acting}
-                                disabled={commentBusy || !deciding}
-                                head={summary?.head_sha ?? null}
-                                body={trimMessage(commentDraft)}
-                                why={reviewWhy}
-                                onAct={(action) => void act(action)}
-                              />
-                            ) : null}
-                            <ActButton
-                              className="q-btn primary"
-                              busy={commentBusy}
-                              disabled={
-                                !can("comment") || commentDraft.trim() === "" || acting !== null
-                              }
-                              onClick={() => void submitComment()}
-                            >
-                              <MessageSquareTextIcon className="q-icon s14" aria-hidden />
-                              <SwapLabel
-                                on={commentBusy ? 1 : 0}
-                                labels={[t("conversation.comment"), t("conversation.posting")]}
-                              />
-                            </ActButton>
-                          </div>
-                        </div>
-                        {offered && summary ? (
-                          <BlockReasons
-                            id={reviewWhy}
-                            pr={summary}
-                            blocks={[offered.approve.block, offered.request_changes.block]}
-                            hint={
-                              offered.request_changes.available && commentDraft.trim() === ""
-                                ? t("actions.requestNeedsBody")
-                                : null
+                    {/* There from the start, so nothing below it moves. What was typed is the
+                        person's own; nothing is sent from what an earlier visit read. */}
+                    <div className="mt-4">
+                      <div className="q-composer">
+                        <textarea
+                          aria-label={t("conversation.commentOn", { number })}
+                          placeholder={t("conversation.commentOn", { number })}
+                          // Words belong to an account, and none is known yet.
+                          readOnly={!ready}
+                          value={commentDraft}
+                          onChange={(event) => drafts.write(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (
+                              event.key === "Enter" &&
+                              (event.metaKey || event.ctrlKey) &&
+                              !event.shiftKey &&
+                              !event.altKey &&
+                              !isImeKey(event)
+                            ) {
+                              event.preventDefault();
+                              void submitComment();
                             }
-                          />
-                        ) : null}
+                          }}
+                        />
+                        <div className="q-comp-f q-pr-comp-f">
+                          <span className="q-pr-comp-note">
+                            {account && candidates.length > 1
+                              ? t("conversation.postsToAs", {
+                                  forge: forgeLabel(repo.forge),
+                                  username: accountName(account),
+                                })
+                              : t("conversation.postsTo", { forge: forgeLabel(repo.forge) })}
+                          </span>
+                          <span className="grow" />
+                          {offered ? (
+                            <ReviewButtons
+                              actions={offered}
+                              acting={acting}
+                              disabled={commentBusy || !deciding}
+                              head={summary?.head_sha ?? null}
+                              body={trimMessage(commentDraft)}
+                              why={reviewWhy}
+                              onAct={(action) => void act(action)}
+                            />
+                          ) : null}
+                          <ActButton
+                            className="q-btn primary"
+                            busy={commentBusy}
+                            disabled={
+                              !can("comment") || commentDraft.trim() === "" || acting !== null
+                            }
+                            onClick={() => void submitComment()}
+                          >
+                            <MessageSquareTextIcon className="q-icon s14" aria-hidden />
+                            <SwapLabel
+                              on={commentBusy ? 1 : 0}
+                              labels={[t("conversation.comment"), t("conversation.posting")]}
+                            />
+                          </ActButton>
+                        </div>
                       </div>
-                    )}
+                      {offered && summary ? (
+                        <BlockReasons
+                          id={reviewWhy}
+                          pr={summary}
+                          blocks={[offered.approve.block, offered.request_changes.block]}
+                          hint={
+                            offered.request_changes.available && commentDraft.trim() === ""
+                              ? t("actions.requestNeedsBody")
+                              : null
+                          }
+                        />
+                      ) : null}
+                    </div>
                   </>
                 )}
                 {keptTexts}

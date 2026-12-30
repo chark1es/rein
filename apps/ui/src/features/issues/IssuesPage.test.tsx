@@ -16,9 +16,10 @@ import type {
   ResponseBody,
   SavedIssueFilter,
 } from "@/gen";
-import { protoError, ReinRequestError } from "@/lib/client/errors";
+import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { goBack } from "@/lib/platform/goBack";
+import { formDrafts } from "@/lib/sideDrafts";
 
 const repo: ForgeRepoRef = {
   forge: "github",
@@ -616,6 +617,7 @@ import { pushToast } from "@/lib/store/appStore";
 import { IssuesPage } from "./IssuesPage";
 import { forgetIssueEdits } from "./issueEdits";
 import { resetIssuesMemory } from "./pageMemory";
+import { ISSUE_WRITE_TIMEOUT_MS } from "./press";
 import { issueCapabilitiesFor, linearIssueRow } from "./store";
 
 // The screen's own production preload list, not a hand-written superset.
@@ -698,7 +700,21 @@ afterEach(() => {
     forgetAccountDrafts(account);
     forgetIssueEdits(account);
   }
+  formDrafts.write(NEW_ISSUE, null);
 });
+
+/** Where the text of a new issue is kept. */
+const NEW_ISSUE = ["new-issue", "host_local", "draft"];
+
+/** `type` is sent and the app never hears how it went; the rest answers as before. */
+function loseAnswerTo(type: ClientRequest["type"]) {
+  mock.request.mockImplementation(async (request: ClientRequest) => {
+    if (request.type === type) {
+      throw new ReinRequestError(clientProto("internal", "requestTimeout"));
+    }
+    return mock.defaultRequest(request);
+  });
+}
 
 function requestsOfType(type: string): ClientRequest[] {
   return mock.request.mock.calls
@@ -1235,6 +1251,84 @@ describe("the Issues page", () => {
     expect(row.tagName).toBe("BUTTON");
     expect(screen.getByRole("radio", { name: "Open" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Projects" })).toBeTruthy();
+  });
+
+  describe("a change nobody knows the outcome of", () => {
+    const reads = () => requestsOfType("forge_get_issue").length;
+
+    it("is not called refused, and the comments are read before it can be posted again", async () => {
+      await openIssue();
+      loseAnswerTo("forge_comment_issue");
+      vi.mocked(pushToast).mockClear();
+      const before = reads();
+      const box = screen.getByLabelText<HTMLTextAreaElement>("New comment");
+      fireEvent.change(box, { target: { value: "Same here." } });
+      fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+      await waitFor(() =>
+        expect(pushToast).toHaveBeenCalledWith(
+          expect.objectContaining({
+            title: "Not confirmed",
+            description: expect.stringContaining("may have been made"),
+          }),
+        ),
+      );
+      await waitFor(() => expect(reads()).toBe(before + 1));
+      expect(box.value).toBe("Same here.");
+      expect(requestsOfType("forge_comment_issue")).toHaveLength(1);
+      // The tracker gets the time it needs, not an ordinary request's.
+      const call = mock.request.mock.calls.find(
+        ([request]) => request.type === "forge_comment_issue",
+      ) as unknown[];
+      expect(call[1]).toEqual({ timeoutMs: ISSUE_WRITE_TIMEOUT_MS });
+    });
+
+    it("is dropped from the unsaved text when the tracker turns out to have it", async () => {
+      await openIssue();
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        if (request.type === "forge_update_issue") {
+          throw new ReinRequestError(clientProto("internal", "requestTimeout"));
+        }
+        const answer = await mock.defaultRequest(request);
+        // It was made: the next read has the new title.
+        return answer.type === "forge_issue"
+          ? { ...answer, issue: mock.issue(repo, "Another title") }
+          : answer;
+      });
+      const before = reads();
+      const field = screen.getByLabelText<HTMLInputElement>("Issue title");
+      fireEvent.change(field, { target: { value: "Another title" } });
+      fireEvent.blur(field);
+      await waitFor(() => expect(reads()).toBe(before + 1));
+      await waitFor(() => expect(field.readOnly).toBe(false));
+      expect(field.value).toBe("Another title");
+      expect(screen.queryByText("Unsaved changes")).toBeNull();
+      expect(formDrafts.list(["issue", "acct_1"])).toEqual([]);
+    });
+  });
+
+  it("does not reopen an issue for a press that began on Close", async () => {
+    await openIssue();
+    const button = screen.getByRole("button", { name: "Close issue" });
+    fireEvent.pointerDown(button, { pointerId: 7 });
+    // Somebody closed it meanwhile, and the pane reads it again.
+    mock.state.closed = true;
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_comment_issue") {
+        throw new ReinRequestError(clientProto("internal", "requestTimeout"));
+      }
+      const answer = await mock.defaultRequest(request);
+      if (answer.type === "forge_issue") answer.issue.summary.state = "closed";
+      return answer;
+    });
+    fireEvent.change(screen.getByLabelText("New comment"), { target: { value: "Hm" } });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    const reopen = await screen.findByRole<HTMLButtonElement>("button", { name: "Reopen issue" });
+    await waitFor(() => expect(reopen.disabled).toBe(false));
+    fireEvent.click(reopen, { detail: 1 });
+    expect(requestsOfType("forge_update_issue")).toHaveLength(0);
+    // Pressed again, it does what it says.
+    fireEvent.click(reopen);
+    await waitFor(() => expect(requestsOfType("forge_update_issue")).toHaveLength(1));
   });
 
   it("loads the next page of comments through the provider continuation", async () => {
@@ -2693,6 +2787,74 @@ describe("filing an issue", () => {
     expect(title.value).toBe("Overlap");
   });
 
+  describe("whose answer never came", () => {
+    const title = (dialog: HTMLElement) =>
+      within(dialog).getByLabelText<HTMLInputElement>("Title").value;
+
+    it("may be filed already: it says so, also after the page was left, and reads the list", async () => {
+      loseAnswerTo("forge_create_issue");
+      let dialog = await openDialog();
+      const lists = requestsOfType("forge_list_issues").length;
+      fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Overlap" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Create issue" }));
+      expect((await within(dialog).findByRole("alert")).textContent).toContain(
+        "may already be filed",
+      );
+      await waitFor(() =>
+        expect(requestsOfType("forge_list_issues").length).toBeGreaterThan(lists),
+      );
+      cleanup();
+
+      mock.request.mockImplementation(mock.defaultRequest);
+      dialog = await openDialog();
+      expect(title(dialog)).toBe("Overlap");
+      expect(within(dialog).getByRole("alert").textContent).toContain("may already be filed");
+      // Emptied, it is another issue.
+      fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "" } });
+      expect(within(dialog).queryByRole("alert")).toBeNull();
+    });
+
+    it("is not said of one that never left, nor of one the tracker refused", async () => {
+      resetTracker({ ...ENG_TEAM, repos: {} });
+      const dialog = await openLinear();
+      await waitFor(() => expect(create(dialog).disabled).toBe(false));
+      loseAnswerTo("linear_project_teams");
+      fireEvent.click(create(dialog));
+      const alert = await within(dialog).findByRole("alert");
+      expect(alert.textContent).not.toContain("may already be filed");
+      expect(requestsOfType("linear_create_issue")).toHaveLength(0);
+
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        if (request.type === "linear_create_issue") {
+          throw new ReinRequestError(protoError("forbidden", "Not your team."));
+        }
+        return mock.defaultRequest(request);
+      });
+      fireEvent.click(create(dialog));
+      await waitFor(() =>
+        expect(within(dialog).getByRole("alert").textContent).toBe("Not your team."),
+      );
+      expect(formDrafts.read(NEW_ISSUE)).toEqual({ title: "Overlap" });
+    });
+  });
+
+  it("keeps what was typed when the page is left, and nothing once it was filed", async () => {
+    let dialog = await openDialog();
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Overlap" } });
+    fireEvent.change(within(dialog).getByLabelText("Description"), {
+      target: { value: "On a phone." },
+    });
+    cleanup();
+    dialog = await openDialog();
+    expect(within(dialog).getByLabelText<HTMLInputElement>("Title").value).toBe("Overlap");
+    expect(within(dialog).getByLabelText<HTMLTextAreaElement>("Description").value).toBe(
+      "On a phone.",
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create issue" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(formDrafts.read(NEW_ISSUE)).toBeNull();
+  });
+
   it("files in a Linear team when the project has no forge repository", async () => {
     resetTracker({ ...ENG_TEAM, repos: {} });
     render(<IssuesPage />);
@@ -2847,6 +3009,119 @@ describe("filing an issue", () => {
     render(<IssuesPage />);
     await screen.findByText("GitHub · alice");
     expect(screen.queryByRole("button", { name: "New issue" })).toBeNull();
+  });
+});
+
+describe("a project that is mapped anew on another device", () => {
+  const jiraAccount = (id: string, site: string) => ({
+    account_id: id,
+    site,
+    email: `${id}@example.test`,
+    name: id,
+    created_at: "2026-01-01T00:00:00Z",
+  });
+  /** What the computer has mapped by now, and whether it says where it read. */
+  let bound: { account: string; site: string; project: string };
+  let says: boolean;
+
+  beforeEach(() => {
+    resetTracker({ repos: {} });
+    mock.state.jira = true;
+    bound = { account: "jira_1", site: "https://acme.atlassian.net", project: "10000" };
+    says = true;
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      const answer = await mock.defaultRequest(request);
+      switch (answer.type) {
+        case "jira_accounts":
+          return {
+            ...answer,
+            accounts: [
+              jiraAccount("jira_1", "https://acme.atlassian.net"),
+              jiraAccount("jira_2", "https://other.atlassian.net"),
+            ],
+          };
+        case "jira_project_bindings":
+          return {
+            ...answer,
+            bindings: answer.bindings.map((binding) => ({
+              ...binding,
+              account_id: bound.account,
+              project: { ...binding.project, id: bound.project },
+            })),
+          };
+        case "jira_issues":
+          return {
+            ...answer,
+            issues: answer.issues.map((row) => ({
+              ...row,
+              title: `${row.title} of ${bound.account}`,
+              site: bound.site,
+              jira_project_id: bound.project,
+            })),
+            ...(says
+              ? { from: { account_id: bound.account, jira_project_id: bound.project } }
+              : {}),
+          };
+        default:
+          return answer;
+      }
+    });
+  });
+
+  const remap = () => {
+    bound = { account: "jira_2", site: "https://other.atlassian.net", project: "20000" };
+  };
+  const search = (term: string) => {
+    const input = screen.getByRole("textbox", { name: "Search issues" });
+    fireEvent.change(input, { target: { value: term } });
+    fireEvent.submit(input.closest("form") as HTMLFormElement);
+  };
+
+  it("lists the new one under its own account, and opens nothing of the old one's", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("Printer is on fire of jira_1");
+    remap();
+    search("printer");
+    const row = await screen.findByRole("button", { name: /Printer is on fire of jira_2/ });
+    expect(screen.getByText("Jira · other.atlassian.net")).toBeTruthy();
+    fireEvent.click(row);
+    await waitFor(() =>
+      expect(requestsOfType("jira_get_issue")[0]).toMatchObject({ account_id: "jira_2" }),
+    );
+  });
+
+  it("adds no page of the new one to the old one's rows", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("Printer is on fire of jira_1");
+    remap();
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await screen.findByText("Printer is on fire of jira_2");
+    expect(screen.queryByText(/of jira_1/)).toBeNull();
+    expect(screen.queryByText("Jira · acme.atlassian.net")).toBeNull();
+  });
+
+  it("says so, and does not ask on and on, when the mapping read again is the same", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("Printer is on fire of jira_1");
+    const answer = mock.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      const body = await answer(request);
+      return body.type === "jira_issues"
+        ? { ...body, from: { account_id: "jira_9", jira_project_id: "90000" } }
+        : body;
+    });
+    const lists = requestsOfType("jira_list_issues").length;
+    search("printer");
+    expect(await screen.findByText(/come from somewhere else now/)).toBeTruthy();
+    expect(screen.queryByText(/Printer is on fire/)).toBeNull();
+    await act(async () => undefined);
+    expect(requestsOfType("jira_list_issues")).toHaveLength(lists + 1);
+  });
+
+  it("is listed as before by a daemon that does not say where it read", async () => {
+    says = false;
+    render(<IssuesPage />);
+    expect(await screen.findByText("Printer is on fire of jira_1")).toBeTruthy();
   });
 });
 

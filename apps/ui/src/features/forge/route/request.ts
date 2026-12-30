@@ -6,8 +6,9 @@
  * decides. A computer that cannot be reached is an error: a request never moves
  * to another computer by itself, because that would act as someone else.
  */
-import type { ClientRequest, ResponseBody } from "@/gen";
+import type { ClientRequest, ProtoErrorCode, ResponseBody } from "@/gen";
 import { neverDispatched, outcomeUnknown, type ReinClient } from "@/lib/client/client";
+import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { clientFor, getClient, getState } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
@@ -61,6 +62,37 @@ export class RouteOfflineError extends NotSentError {}
 /** A write was sent and no answer came back, so it may have been made. */
 export class WriteUnconfirmedError extends Error {}
 
+/** The answers that say a change was turned down, so nothing was made. */
+const REFUSALS: ReadonlySet<ProtoErrorCode> = new Set([
+  "conflict",
+  "forbidden",
+  "invalid_request",
+  "not_found",
+  "rate_limited",
+  "unauthorized",
+  "unsupported",
+]);
+
+/**
+ * Whether a write was turned down, or never left, so nothing changed. Any other
+ * failure can be of a change that was made: a lost answer, and a forge that did
+ * not answer the computer.
+ */
+export function wasRefused(cause: unknown): boolean {
+  return (
+    cause instanceof NotSentError ||
+    neverDispatched(cause) ||
+    REFUSALS.has(toProtoError(cause).code)
+  );
+}
+
+/** What is said of a write that waits for another account's, and of a lost answer. */
+export type WriteWords = { pending: () => string; lost: () => string };
+const PULL_WORDS: WriteWords = {
+  pending: () => i18n.t("pullRequests:account.stillSending"),
+  lost: () => i18n.t("pullRequests:route.unconfirmed"),
+};
+
 // Account ids are local to a daemon. Even equal (or missing) ids on two
 // connections must never make one computer claim another computer's write.
 const sending = new Map<
@@ -81,22 +113,23 @@ function writeKey(request: ClientRequest): { account: unknown; key: string } {
  * refused meanwhile: joining would pass one account's change off as the
  * other's, and sending it would make the change twice.
  */
-function writeOnce(
+export function writeOnce(
   client: ReinClient,
   request: ClientRequest,
   send: () => Promise<ResponseBody>,
+  words: WriteWords = PULL_WORDS,
 ): Promise<ResponseBody> {
   const { account, key } = writeKey(request);
   const earlier = sending.get(key);
   if (earlier) {
     return earlier.client === client && earlier.account === account
       ? earlier.work
-      : Promise.reject(new NotSentError(i18n.t("pullRequests:account.stillSending")));
+      : Promise.reject(new NotSentError(words.pending()));
   }
   const work = send()
     .catch((cause: unknown) => {
       if (!outcomeUnknown(cause) || neverDispatched(cause)) throw cause;
-      throw new WriteUnconfirmedError(i18n.t("pullRequests:route.unconfirmed"), { cause });
+      throw new WriteUnconfirmedError(words.lost(), { cause });
     })
     .finally(() => sending.delete(key));
   sending.set(key, { client, account, work });

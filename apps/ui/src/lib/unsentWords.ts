@@ -21,9 +21,10 @@ const SIDE_FORMS = new Set(["side-question", "side-reply"]);
 const joined = (texts: readonly string[]): string =>
   texts.filter((text) => text.trim() !== "").join("\n\n");
 
-/** A branch to merge into is picked, not written. */
+/** A branch to merge into is picked, not written, and an issue that was sent only marked. */
+const NOT_WORDS = new Set(["base", "asked"]);
 const wordsIn = (form: FormDraft): string =>
-  joined(Object.entries(form).flatMap(([field, text]) => (field === "base" ? [] : [text])));
+  joined(Object.entries(form).flatMap(([field, text]) => (NOT_WORDS.has(field) ? [] : [text])));
 
 /** The key of an entry as it is stored, with its host at `at`. */
 const stored = (parts: readonly string[], at: number): string[] =>

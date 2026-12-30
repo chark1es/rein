@@ -456,7 +456,9 @@
     "reviewWithoutCommentBody": "The text is still in the box. Post it as a comment.",
     "actFailed": "Nothing changed on #{{number}}.",
     "actUnknown": "What happened to #{{number}} is not known. The page shows its state once it can read it.",
-    "openThread": "Open thread"
+    "openThread": "Open thread",
+    "replyUnknown": "Whether the reply was posted is not known.",
+    "commentUnknown": "Whether the comment was posted is not known."
   },
   "linked": {
     "items": "Linked items",

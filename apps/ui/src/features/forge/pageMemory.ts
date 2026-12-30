@@ -49,6 +49,9 @@ export type DetailMemory = {
   diff: DiffMemory | null;
 };
 
+/** What an account may be refused by itself, without the pull request. */
+export type PrKeptPart = "comments" | "checks" | "commits" | "diff";
+
 export type PrTab = "conversation" | "guide" | "commits" | "checks" | "artifacts" | "files";
 
 const MAX_LISTS = 12;
@@ -128,10 +131,10 @@ export class PrMemory {
     }
   }
 
-  /** The forge refused the changed files: the ones kept go, whichever page asked. */
-  forgetDiff(place: string): void {
+  /** The forge refused one part of it: what was kept of that goes, whichever page asked. */
+  forgetPart(place: string, part: PrKeptPart): void {
     const kept = this.details.get(place);
-    if (kept) kept.diff = null;
+    if (kept) kept[part] = null;
   }
 
   forgetDetail(place: string): void {

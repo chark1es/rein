@@ -1,5 +1,6 @@
 import { type Owner, sameOwner } from "@/features/forge/pageMemory";
 import { Recent } from "@/features/forge/recent";
+import { sameRepo } from "@/features/git-actions/logic";
 import type {
   ForgeAccount,
   ForgeCapabilities,
@@ -9,6 +10,7 @@ import type {
   ForgeIssueComment,
   ForgeIssueFilter,
   ForgeRepoRef,
+  IssueScope,
   JiraIssue,
   LinearAccount,
   LinearIssue,
@@ -49,6 +51,16 @@ export type Source =
       hasMore: boolean;
     };
 
+/** Whether an issue of `scope` is in the listing `source` reads. */
+export function isFrom(source: Source, scope: IssueScope): boolean {
+  if (scope.tracker === "forge") {
+    return source.kind === "forge" && sameRepo(source.repo, scope.repo);
+  }
+  return scope.tracker === "linear"
+    ? source.kind === "linear" && source.teamId === scope.team_id
+    : source.kind === "jira" && source.jiraProjectId === scope.jira_project_id;
+}
+
 export type Group = TrackerGroup & {
   sources: Source[];
   capabilities: ForgeIssueCapabilities;
@@ -80,6 +92,15 @@ export type IssueMemory = {
   comments: ForgeIssueComment[];
   readOnly: boolean;
 };
+
+/** Where a remembered issue lives. */
+function scopeOf({ forge, linear, jira }: IssueMemory): IssueScope | null {
+  if (forge) return { tracker: "forge", repo: forge.summary.repo };
+  if (linear) return { tracker: "linear", team_id: linear.summary.team_id };
+  if (!jira) return null;
+  const { site, jira_project_id } = jira.summary;
+  return { tracker: "jira", site, jira_project_id };
+}
 
 const MAX_DETAILS = 20;
 /** Rows kept per tracker; the pages past them are read again anyway. */
@@ -132,6 +153,16 @@ export class IssuesMemory {
       error: null,
       generation: REMEMBERED,
     }));
+  }
+
+  /** The tracker refused `source`: the issues read there go, as its rows do. */
+  forgetSource(source: Source): void {
+    for (const [key, kept] of this.details.newest()) {
+      const scope = scopeOf(kept);
+      if (key.endsWith(`:${source.accountId}`) && scope && isFrom(source, scope)) {
+        this.details.delete(key);
+      }
+    }
   }
 
   forgetRead(): void {
