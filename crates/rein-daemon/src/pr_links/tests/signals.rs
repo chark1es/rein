@@ -711,6 +711,39 @@ async fn queued_merge_instructions_follow_the_latest_condition_on_the_same_head(
     assert!(restored.current_news(&id, removal));
 }
 
+#[tokio::test]
+async fn a_block_that_returns_after_its_notice_was_pruned_while_busy_is_news() {
+    use crate::threads::LinkFactsSource;
+    for conflict in [true, false] {
+        let (service, source, sink) = watching(|_| {}).await;
+        let id = thread("th_signals");
+        let blocked = |state: &mut MockState| {
+            if conflict {
+                state.pr.mergeable = ForgeMergeable::Conflicting;
+            } else {
+                state.signals.rebase_required = Some(true);
+            }
+        };
+        source.set(blocked);
+        service.poll_once().await;
+        let queued = sink.last_news.lock().unwrap()[0].clone();
+        sink.set_busy(&id, true);
+        source.set(|s| {
+            s.pr.mergeable = ForgeMergeable::Mergeable;
+            s.signals.rebase_required = Some(false);
+        });
+        service.poll_once().await;
+        assert!(!service.current_news(&id, &queued));
+        source.set(blocked);
+        service.poll_once().await;
+        assert_eq!(messages(&sink).len(), 1);
+        sink.set_busy(&id, false);
+        service.poll_held(&id).await;
+        service.poll_once().await;
+        assert_eq!(messages(&sink), vec![queued.text.clone(), queued.text]);
+    }
+}
+
 // R015: removal from the merge queue.
 
 #[tokio::test]

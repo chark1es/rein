@@ -230,6 +230,13 @@ impl WatchMemory {
         });
     }
 
+    /// A queued instruction for this branch expired before delivery.
+    pub(super) fn retire_rebase(&mut self, base: &str) {
+        if self.behind_base.as_deref() == Some(base) {
+            self.behind_base = None;
+        }
+    }
+
     /// The branch must be brought up to date. A conflict is reported as one,
     /// and once it is solved the branch may still be behind.
     fn outdated(&mut self, next: &PrSnapshot, url: &str, events: &mut Vec<WatchEvent>) {

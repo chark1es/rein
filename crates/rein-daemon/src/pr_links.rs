@@ -4791,7 +4791,22 @@ impl crate::threads::LinkFactsSource for PrLinkService {
                 return false;
             }
             if let Some(block) = &part.block {
-                return watch.latest_ci.as_ref().and_then(|ci| ci.block.as_ref()) == Some(block);
+                if watch.latest_ci.as_ref().and_then(|ci| ci.block.as_ref()) == Some(block) {
+                    return true;
+                }
+                // Busy polls update the guard but keep the old baseline.
+                // Once this instruction is removed, a return of the same
+                // condition must be news at the end of the turn.
+                if watch.held
+                    && let Some(baseline) = &mut watch.seen.baseline
+                    && baseline.summary.head_sha == part.head
+                {
+                    match block {
+                        MergeBlock::Conflict => baseline.mergeable = ForgeMergeable::Unknown,
+                        MergeBlock::Rebase(base) => baseline.memory.retire_rebase(base),
+                    }
+                }
+                return false;
             }
             let Some(ci) = &part.ci else {
                 return true;
