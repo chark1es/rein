@@ -22651,3 +22651,45 @@ apostrophes are one character wherever rein searches, since they share one foldi
 A message, a new thread, recall and a review's summary go through `trimMessage`
 (`lib/messageText.ts`), which keeps the first line's indentation. A guest's message and the forges'
 own trimming of a review are the daemon's, and still trim whole.
+
+## ADR-317: Edits, shortcuts and searches outside the thread act on what the person has in front of them
+
+**Status:** accepted. Extends ADR-114, ADR-298, ADR-299 and ADR-310.
+
+### Context
+
+A review of T3 Code's fixes against rein found one shape in several places: something acted on a
+state that was no longer the one on screen, or no longer the one saved. A schedule's editor sent back
+the whole task as it was when it opened, so renaming a task switched it on again after another device
+had paused it. Settle reached the thread behind an open dialog. An edited issue put its list back on
+page one.
+
+### Decision
+
+- **An editor sends its changes, not its copy.** The daemon takes a schedule and a project's overrides
+  only whole, so the interface reads them once more and lays the person's changes over that. Fields
+  that mean something only together count as one (`DRAFT_PARTS` in `scheduleForm.ts`). What nobody
+  touched here follows the saved task while the form is open. When both sides changed the same thing,
+  nothing is sent until the person has been told and saves again, and a further change asks again.
+- **An answer belongs to the opening it was sent from.** Each opening of an editor is a session. A late
+  save closes only its own, and only if nothing was written since; otherwise the words stay as a
+  change to what was saved.
+- **A shortcut reaches what is in front.** Over a dialog, a sheet or a menu work only commands that act
+  on nothing behind it. The palette also lets through what leads to another page, since it closes
+  then. A draft hides the thread under it from thread commands. What counts as open is decided once,
+  in `hooks/approvalShortcut.ts`, and `runCommand` asks for every caller, the browser pane included.
+- **A refresh is as deep as what it replaces.** Lists and comments are read again to the page they had,
+  a page on its way included. A page asked for before the refresh is not added to it. The last file
+  matches stay, out of reach, until the new search has its first.
+- **Saved settings this version cannot read are kept.** They do nothing here and go back unchanged.
+- **Only a person's request reloads the page for missing code.** What is fetched ahead may fail
+  quietly. A start that fails has its own guard in `theme-boot.js`, a plain script, since nothing of
+  the app is there to help. The bundle stays the page's own module script: a loader before it would
+  cost every start a request.
+
+### Consequences
+
+- A schedule, or an override, changed in the moment between the last read and the daemon's write is
+  still replaced. Closing that needs the daemon to compare what the change was made to.
+- A refresh after an edit costs one request per loaded page. Linking an issue costs none any more.
+- The desktop app cannot take back an alert it has shown; a browser can.
