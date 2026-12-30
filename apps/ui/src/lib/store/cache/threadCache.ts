@@ -21,6 +21,7 @@ import type { Attachment, HostSummary, ThreadId, ThreadSummary } from "@/gen";
 
 import type { StreamTurn, ThreadLog, TurnItem } from "../projection";
 import type { CacheBackend, CacheRow } from "./backend";
+import { Fence, isGeneration } from "./fence";
 import { redactSecrets } from "./redact";
 
 export const CACHE_LIMITS = {
@@ -442,15 +443,23 @@ export class ThreadCache {
    * beside them goes too (`imageCache.ts`).
    */
   onHostGone: ((hostKey: string) => Promise<void>) | null = null;
+  /** Every row is written through it, so no tab writes over a sign-out. */
+  private readonly fence: Fence;
 
   constructor(
     private readonly backend: CacheBackend,
     private readonly now: () => number = Date.now,
     private readonly limits: CacheLimits = CACHE_LIMITS,
-  ) {}
+  ) {
+    this.fence = new Fence(backend, "targets");
+  }
 
   private serial<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(work, work);
+    const run = async () => {
+      await this.fence.open().catch(() => undefined);
+      return work();
+    };
+    const next = this.queue.then(run, run);
     this.queue = next.catch(() => undefined);
     return next;
   }
@@ -504,17 +513,21 @@ export class ThreadCache {
       if (this.now() - Math.max(entry.savedAt, entry.usedAt) > this.limits.maxAgeMs) {
         await this.backend.delete("logs", logKey(hostKey, threadId));
         const { [threadId]: _gone, ...logs } = row.logs;
-        await this.backend.put("hosts", { ...row, logs } satisfies HostRow);
+        await this.writeHost({ ...row, logs });
         return null;
       }
       const saved = await this.backend.get<LogRow>("logs", logKey(hostKey, threadId));
       if (!saved) return null;
-      await this.backend.put("hosts", {
+      await this.writeHost({
         ...row,
         logs: { ...row.logs, [threadId]: { ...entry, usedAt: this.now() } },
-      } satisfies HostRow);
+      });
       return saved.log;
     });
+  }
+
+  private writeHost(row: HostRow): Promise<boolean> {
+    return this.fence.write([{ store: "hosts", row }]);
   }
 
   /** Saves a host's thread list and cursor, and points `target` at it. */
@@ -530,8 +543,7 @@ export class ThreadCache {
       const { list, bytes: listBytes } = this.listWithin(snapshot);
       const existing = await this.backend.get<HostRow>("hosts", snapshot.hostKey);
       const now = this.now();
-      await this.backend.put("lists", list);
-      await this.backend.put("hosts", {
+      const host: HostRow = {
         key: snapshot.hostKey,
         journalId: snapshot.journalId,
         machineId: snapshot.machineId ?? existing?.machineId ?? null,
@@ -540,14 +552,14 @@ export class ThreadCache {
         cursor: snapshot.cursor,
         listBytes,
         logs: existing?.logs ?? {},
-      } satisfies HostRow);
-      if (target) {
-        await this.backend.put("targets", {
-          key: target,
-          hostKey: snapshot.hostKey,
-        } satisfies TargetRow);
-      }
-      await this.evict();
+      };
+      const pointer: TargetRow | null = target ? { key: target, hostKey: snapshot.hostKey } : null;
+      const wrote = await this.fence.write([
+        { store: "lists", row: list },
+        { store: "hosts", row: host },
+        ...(pointer ? [{ store: "targets" as const, row: pointer }] : []),
+      ]);
+      if (wrote) await this.evict();
     });
   }
 
@@ -565,12 +577,7 @@ export class ThreadCache {
       const row = await this.backend.get<HostRow>("hosts", hostKey);
       if (!row) return;
       const now = this.now();
-      await this.backend.put("hosts", {
-        ...row,
-        cursor,
-        savedAt: now,
-        usedAt: now,
-      } satisfies HostRow);
+      await this.writeHost({ ...row, cursor, savedAt: now, usedAt: now });
     });
   }
 
@@ -589,22 +596,25 @@ export class ThreadCache {
       if (!row) return;
       const now = this.now();
       const entries = { ...row.logs };
+      const rows: LogRow[] = [];
+      const gone: string[] = [];
       for (const { threadId, log } of logs) {
         const saved = savedLogFrom(log, this.limits.logBytes);
         if (!saved) {
           delete entries[threadId];
-          await this.backend.delete("logs", logKey(hostKey, threadId));
+          gone.push(logKey(hostKey, threadId));
           continue;
         }
-        await this.backend.put("logs", {
-          key: logKey(hostKey, threadId),
-          hostKey,
-          threadId,
-          log: saved.log,
-        } satisfies LogRow);
+        rows.push({ key: logKey(hostKey, threadId), hostKey, threadId, log: saved.log });
         entries[threadId] = { bytes: saved.bytes, savedAt: now, usedAt: now };
       }
-      await this.backend.put("hosts", { ...row, logs: entries } satisfies HostRow);
+      const host: HostRow = { ...row, logs: entries };
+      const wrote = await this.fence.write([
+        ...rows.map((each) => ({ store: "logs" as const, row: each })),
+        { store: "hosts", row: host },
+      ]);
+      if (!wrote) return;
+      for (const key of gone) await this.backend.delete("logs", key);
       await this.evict();
     });
   }
@@ -694,7 +704,7 @@ export class ThreadCache {
     onGone: (hostKeys: ReadonlySet<string>) => void = () => undefined,
   ): Promise<void> {
     return this.serial(async () => {
-      const pointers = await this.backend.getAll<TargetRow>("targets");
+      const pointers = await this.targets();
       const leaving = pointers.filter(
         (pointer) =>
           pointer.key.startsWith("machine:") && !keep.has(pointer.key.slice("machine:".length)),
@@ -719,12 +729,18 @@ export class ThreadCache {
     });
   }
 
-  /** Forgets everything saved. */
+  /** Forgets everything saved, whichever tab saved it, and refuses what other tabs still write. */
   clearAll(): Promise<void> {
     return this.serial(async () => {
-      for (const row of await this.backend.getAll<HostRow>("hosts")) await this.dropHost(row);
-      await this.dropTargets(() => true);
+      const hosts = await this.backend.getAll<HostRow>("hosts").catch(() => []);
+      await this.fence.reset();
+      for (const { key } of hosts) await this.onHostGone?.(key);
     });
+  }
+
+  private async targets(): Promise<TargetRow[]> {
+    const rows = await this.backend.getAll<TargetRow>("targets");
+    return rows.filter((row) => !isGeneration(row));
   }
 
   private async dropHost(row: HostRow): Promise<void> {
@@ -737,7 +753,7 @@ export class ThreadCache {
   }
 
   private async dropTargets(match: (pointer: TargetRow) => boolean): Promise<void> {
-    for (const pointer of await this.backend.getAll<TargetRow>("targets")) {
+    for (const pointer of await this.targets()) {
       if (match(pointer)) await this.backend.delete("targets", pointer.key);
     }
   }
@@ -772,7 +788,7 @@ export class ThreadCache {
           await this.backend.delete("logs", logKey(row.key, threadId));
           delete row.logs[threadId];
         }
-        await this.backend.put("hosts", row);
+        await this.writeHost(row);
       }
       for (const [threadId, entry] of keep) candidates.push({ row, threadId, entry });
     }
@@ -790,7 +806,7 @@ export class ThreadCache {
       touched.add(candidate.row);
       total -= candidate.entry.bytes;
     }
-    for (const row of touched) await this.backend.put("hosts", row);
+    for (const row of touched) await this.writeHost(row);
     if (total <= this.limits.totalBytes) return;
 
     // Lists alone are still over: whole hosts go, least recently used first.

@@ -9,14 +9,14 @@
  * used first.
  *
  * Every tab shares it, so nothing about it is remembered between calls but its
- * generation: signing out empties the whole store and starts a new one in the
- * same transaction, and a tab that still has the old one can write nothing more.
+ * generation (`fence.ts`).
  *
  * It has a database of its own. An older build opening a thread database it
  * does not know the version of could neither show nor delete saved threads.
  */
 
-import type { CacheBackend, GenerationRow, StoredRow } from "./backend";
+import type { CacheBackend } from "./backend";
+import { Fence, isGeneration } from "./fence";
 
 export type ImageCacheLimits = {
   /** Bytes kept in all. */
@@ -56,15 +56,6 @@ type IndexRow = {
 };
 type ImageRow = { key: string; mime: string; bytes: Uint8Array };
 
-/** The index row that names the store's generation; an image's key always has line breaks. */
-const GENERATION = "generation";
-
-function newGeneration(): string {
-  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID()
-    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-}
-
 function rowKey({ hostKey, id, thumbnail }: ImageKey): string {
   return `${hostKey}\n${id}\n${thumbnail ? "t" : "f"}`;
 }
@@ -72,21 +63,19 @@ function rowKey({ hostKey, id, thumbnail }: ImageKey): string {
 export class ImageCache {
   /** One at a time, so a forget never races the write before it. */
   private queue: Promise<unknown> = Promise.resolve();
-  /** The generation this tab writes to, once read; null before the first sign-out. */
-  private generation: string | null | undefined;
+  private readonly fence: Fence;
 
   constructor(
     private readonly backend: CacheBackend,
     private readonly limits: ImageCacheLimits,
     private readonly now: () => number = Date.now,
-  ) {}
+  ) {
+    this.fence = new Fence(backend, "imageIndex");
+  }
 
   private serial<T>(work: () => Promise<T>): Promise<T> {
     const run = async () => {
-      if (this.generation === undefined) {
-        const row = await this.backend.get<GenerationRow>("imageIndex", GENERATION);
-        this.generation = row?.id ?? null;
-      }
+      await this.fence.open().catch(() => undefined);
       return work();
     };
     const next = this.queue.then(run, run);
@@ -96,15 +85,7 @@ export class ImageCache {
 
   private async entries(): Promise<IndexRow[]> {
     const rows = await this.backend.getAll<IndexRow>("imageIndex");
-    return rows.filter((row) => row.key !== GENERATION);
-  }
-
-  /** Writes to this tab's generation; false when another tab emptied the store since. */
-  private write(rows: readonly StoredRow[]): Promise<boolean> {
-    return this.backend.putWhile(
-      { store: "imageIndex", key: GENERATION, id: this.generation ?? null },
-      rows,
-    );
+    return rows.filter((row) => !isGeneration(row));
   }
 
   /** The kept image, or null. Reading it counts as a use. */
@@ -120,7 +101,9 @@ export class ImageCache {
         return null;
       }
       if (now - entry.usedAt > USE_AGAIN_MS) {
-        await this.write([{ store: "imageIndex", row: { ...entry, usedAt: now } as IndexRow }]);
+        await this.fence.write([
+          { store: "imageIndex", row: { ...entry, usedAt: now } as IndexRow },
+        ]);
       }
       return { bytes: row.bytes, mime: row.mime };
     });
@@ -145,7 +128,7 @@ export class ImageCache {
       await this.makeRoom(entry.bytes);
       // A copy of its own: storing a view would store the whole buffer under it.
       const row: ImageRow = { key, mime: saved.mime, bytes: saved.bytes.slice() };
-      const wrote = await this.write([
+      const wrote = await this.fence.write([
         { store: "imageIndex", row: entry },
         { store: "images", row },
       ]);
@@ -169,11 +152,7 @@ export class ImageCache {
 
   /** Forgets everything, whichever tab saved it, and refuses what other tabs still write. */
   clearAll(): Promise<void> {
-    return this.serial(async () => {
-      const id = newGeneration();
-      await this.backend.reset("imageIndex", { key: GENERATION, id });
-      this.generation = id;
-    });
+    return this.serial(() => this.fence.reset());
   }
 
   private async drop(entries: readonly IndexRow[]): Promise<void> {
