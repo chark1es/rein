@@ -84,6 +84,14 @@ export class PrMemory {
    * on whichever page or layout it was made.
    */
   era = 0;
+  /** The era that began when all of it was forgotten, or what one account read in one repository. */
+  private forgottenAt = 0;
+  private readonly refusedAt = new Map<string, number>();
+  /**
+   * The pull request pages on screen: told of a part that was refused to a page that
+   * was left, since what they show may have come from the copy that goes now.
+   */
+  readonly onLatePart = new Set<(place: string, part: PrKeptPart) => void>();
   access: Access | null = null;
   remotes: WorkspaceRemotes = new Map();
   repo: ForgeRepoRef | null = null;
@@ -149,6 +157,12 @@ export class PrMemory {
     if (kept) kept[part] = null;
   }
 
+  /** The same for a page that was left by then. */
+  forgetLatePart(place: string, part: PrKeptPart): void {
+    this.forgetPart(place, part);
+    for (const tell of [...this.onLatePart]) tell(place, part);
+  }
+
   forgetDetail(place: string): void {
     this.details.delete(place);
     this.ahead.forget(place);
@@ -160,6 +174,7 @@ export class PrMemory {
    */
   forgetRepo(account: string | null, repo: ForgeRepoRef): void {
     this.era += 1;
+    this.refusedAt.set(JSON.stringify([account, repoKey(repo)]), this.era);
     const mine = JSON.stringify([account, repoKey(repo)]).slice(0, -1);
     this.lists.drop((key) => key.startsWith(`${mine},`));
     this.details.drop((key) => {
@@ -173,10 +188,12 @@ export class PrMemory {
   /**
    * A refusal that nobody waits for any more: the page was left, or asks for
    * something else by now. What another visit starts with goes all the same. False
-   * when another refusal said so since that read was asked for, in `era`.
+   * when that was forgotten since the read was asked for, in `era`; a refusal in
+   * another repository says nothing about this one.
    */
   forgetLate(era: number, account: string | null, repo: ForgeRepoRef): boolean {
-    if (era !== this.era) return false;
+    const refused = this.refusedAt.get(JSON.stringify([account, repoKey(repo)])) ?? 0;
+    if (Math.max(refused, this.forgottenAt) > era) return false;
     this.forgetRepo(account, repo);
     return true;
   }
@@ -184,6 +201,7 @@ export class PrMemory {
   /** Everything an account read: rows, pull requests and reads on their way. */
   forgetRead(): void {
     this.era += 1;
+    this.forgottenAt = this.era;
     this.lists.clear();
     this.details.clear();
     this.ahead.clear();

@@ -1780,6 +1780,21 @@ describe("issue paging", () => {
     });
   });
 
+  it("closes the open issue of a repository that is refused on Load more", async () => {
+    resetTracker({ hasMore: { widget: true } });
+    await openIssue();
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_list_issues" && request.page === 2) {
+        throw new ReinRequestError(protoError("forbidden", "No access."));
+      }
+      return mock.defaultRequest(request);
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("No access.")).toBeTruthy();
+    expect(screen.queryByText("#12")).toBeNull();
+    expect(screen.queryByLabelText("Issue title")).toBeNull();
+  });
+
   it("drops a page that arrives after the search changed", async () => {
     resetTracker({ hasMore: { widget: true } });
     let release = () => {};

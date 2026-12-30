@@ -1018,6 +1018,10 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     accountId: canAct && list.fresh ? accountId : null,
     openApi: route.api,
     guard: list.guard,
+    onUnconfirmed: (prs) => {
+      for (const pr of prs) store?.forgetDetail(placeOf(pr));
+      reload();
+    },
     onChanged: (changed, state) => {
       store?.forgetDetail(placeOf(changed));
       list.change((prs) =>
@@ -1036,7 +1040,18 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
       const connected = route.client?.getSnapshot();
       if (accountStatus !== "ready" || !store || !connected) return;
       if (connected.status !== "online" || limitThreadReads(connected)) return;
-      store.ahead.start(placeOf(pr), () => route.api().getPr(pr.repo, pr.number, accountId));
+      let { era } = store;
+      store.ahead.start(
+        placeOf(pr),
+        () => {
+          era = store.era;
+          return route.api().getPr(pr.repo, pr.number, accountId);
+        },
+        (cause) => {
+          if (!mayNotRead(cause)) return;
+          onRefused.current({ memory: store, era, account: accountId, repo: pr.repo });
+        },
+      );
     },
     () => store?.ahead.leave(),
   );
@@ -2062,14 +2077,15 @@ function PrDetail({
     diff: 0,
   });
   /**
-   * One read of `part`. Refused, the kept copy goes as the answer comes, also when
-   * this page was left by then: the next visit would start with it.
+   * One read of `part`. Refused after this page was left, it takes the kept copy
+   * along, which the next visit would start with. While it is on screen the page
+   * hears the refusal itself.
    */
   const readPart = useCallback(
     <T,>(part: PrKeptPart, read: Promise<T>): Promise<T> => {
       const memory = store.current;
       return read.catch((cause: unknown) => {
-        if (mayNotRead(cause)) memory?.forgetPart(place, part);
+        if (mayNotRead(cause) && !onScreen.current) memory?.forgetLatePart(place, part);
         throw cause;
       });
     },
@@ -2097,6 +2113,25 @@ function PrDetail({
     },
     [place],
   );
+  useEffect(() => {
+    if (!memory) return;
+    const again = {
+      comments: setCommentsNonce,
+      checks: setChecksNonce,
+      commits: setCommitsNonce,
+      diff: setDiffNonce,
+    };
+    const hear = (at: string, part: PrKeptPart) => {
+      if (at !== place) return;
+      // What is here can be from before that refusal: it is asked for once more.
+      refusePart(part);
+      again[part]((value) => value + 1);
+    };
+    memory.onLatePart.add(hear);
+    return () => {
+      memory.onLatePart.delete(hear);
+    };
+  }, [memory, place, refusePart]);
   const refusedHere = useRef(false);
   /** This read, or the list's, was refused: nothing here stays. */
   const drop = useCallback(() => {

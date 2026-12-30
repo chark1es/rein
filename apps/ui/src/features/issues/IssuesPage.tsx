@@ -635,7 +635,14 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   const forgetRefused = useCallback(
     (pages: readonly { source: Source; cause?: unknown }[]) => {
       for (const { source, cause } of pages) {
-        if (cause !== undefined && mayNotRead(cause)) memory.forgetSource(source);
+        if (cause === undefined || !mayNotRead(cause)) continue;
+        memory.forgetSource(source);
+        // The issue that is open from there goes as well, and its reads with it.
+        setSelected((now) =>
+          now && now.row.accountId === source.accountId && isFrom(source, now.row.scope)
+            ? null
+            : now,
+        );
       }
     },
     [memory],

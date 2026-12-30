@@ -22341,8 +22341,9 @@ the loaded pages and the scroll position. Turning a phone started the page again
   A refused part goes from the kept copy at once, also before the pull request was read, whichever read said so, and an
   answer asked for before that is not shown after it (`refusePart`). On the Issues page a refused listing also takes the
   remembered issues it had. A refusal counts when nobody waits for it any more, too: it takes what was remembered through
-  the client that was asked, since the next visit would start with it. Where a page is still open, that page then reads
-  again and says for itself what may stay.
+  the client that was asked, since the next visit would start with it. That goes for a read that only a press began, too.
+  Where a page is still open, that page then reads again and says for itself what may stay. Refusals are told apart by
+  repository and account. On the Issues page a refused listing closes the issue that is open from it.
 - **Every part has a stamp, and one function decides** (`features/forge/reads.ts`). The header, the account's actions,
   the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
   account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a

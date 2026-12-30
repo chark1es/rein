@@ -95,6 +95,30 @@ describe("what the page remembers", () => {
   });
 });
 
+describe("a refusal nobody waits for any more", () => {
+  const repo = (name: string) =>
+    ({ forge: "github", base_url: "https://github.com", owner: "acme", repo: name }) as const;
+  const at = (name: string) => listKey("a", repoKey(repo(name)), ["open"]);
+
+  it("takes its own repository along, though another one was refused meanwhile", () => {
+    const memory = prMemory(client());
+    for (const name of ["one", "two"]) {
+      memory.keepList(at(name), { prs: [], pages: 1, hasMore: false });
+    }
+    const asked = memory.era;
+    memory.forgetRepo("a", repo("two"));
+    expect(memory.lists.get(at("one"))).toBeDefined();
+    expect(memory.forgetLate(asked, "a", repo("one"))).toBe(true);
+    expect(memory.lists.get(at("one"))).toBeUndefined();
+    // Said twice of what was asked for once, and of what went with everything else.
+    expect(memory.forgetLate(asked, "a", repo("one"))).toBe(false);
+    expect(memory.forgetLate(asked, "a", repo("two"))).toBe(false);
+    const later = memory.era;
+    memory.forgetRead();
+    expect(memory.forgetLate(later, "a", repo("three"))).toBe(false);
+  });
+});
+
 describe("reading ahead", () => {
   const flush = async () => {
     for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
@@ -114,6 +138,26 @@ describe("reading ahead", () => {
     end("a");
     await flush();
     expect(reads.mock.calls).toEqual([["a"], ["c"]]);
+  });
+
+  it("says why a read ended that no page took over, and leaves the others to their page", async () => {
+    const ahead = new ReadAhead<string>();
+    const failed = vi.fn();
+    const start = (key: string) =>
+      ahead.start(key, () => Promise.reject(new Error(`${key} is refused`)), failed);
+    start("a");
+    const taken = ahead.take("a");
+    await expect(taken).rejects.toThrow("a is refused");
+    await flush();
+    expect(failed).not.toHaveBeenCalled();
+    start("b");
+    start("c");
+    await flush();
+    await flush();
+    expect(failed.mock.calls.map(([cause]) => cause.message)).toEqual([
+      "b is refused",
+      "c is refused",
+    ]);
   });
 
   it("gives a read once, while it is recent, and not after a change", async () => {

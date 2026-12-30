@@ -132,9 +132,11 @@ function List({
   rows,
   account = "acct_1",
   guard,
+  onUnconfirmed = () => undefined,
 }: {
   rows: ForgePrSummary[];
   account?: string | null;
+  onUnconfirmed?: (prs: readonly ForgePrSummary[]) => void;
   guard?: () => () => { api: ForgeApi } | null;
 }) {
   const [shown, setShown] = useState(rows);
@@ -142,6 +144,7 @@ function List({
     rows: shown,
     accountId: account,
     ...(guard ? { guard } : {}),
+    onUnconfirmed,
     onChanged: (changed: ForgePrSummary, state: ForgePrState) =>
       setShown((current) =>
         current.map((row) => (row.number === changed.number ? { ...row, state } : row)),
@@ -240,16 +243,20 @@ describe("closing from the list", () => {
       if (request.type === "forge_get_pr_lifecycle") throw new Error("the forge is busy");
       throw new ReinRequestError(clientProto("internal", "requestTimeout"));
     });
-    render(<List rows={[pr(1)]} />);
+    const reread = vi.fn();
+    render(<List rows={[pr(1)]} onUnconfirmed={reread} />);
     expect(await close()).toContain("Whether #1 was changed is not known.");
+    // What the forge has now is read, for the row that may be out of date.
+    expect(reread.mock.calls).toEqual([[[pr(1)]]]);
     expect(mock.toast).toHaveBeenLastCalledWith(
       expect.objectContaining({ title: "Whether 1 pull request was changed is not known." }),
     );
     cleanup();
 
     // Its commit has to be looked up first, so nothing was asked of the forge yet.
-    render(<List rows={[pr(1, { head_sha: null })]} />);
+    render(<List rows={[pr(1, { head_sha: null })]} onUnconfirmed={reread} />);
     expect(await close()).toContain("#1 was not changed. the forge is busy");
+    expect(reread).toHaveBeenCalledTimes(1);
     expect(mock.toast).toHaveBeenLastCalledWith(
       expect.objectContaining({ title: "1 pull request was not changed." }),
     );
