@@ -14,7 +14,11 @@ const mocks = vi.hoisted(() => ({
   honorsLocalOnly: false,
   speech: { selected: null as string | null, speech_epoch: "start", choice_required: false },
   toSpeechWav: vi.fn<(recording: Blob) => Promise<Blob>>(),
+  /** The computer in front, once it is another one than the test began with. */
+  front: null as unknown,
   uploads: [] as Array<{
+    client: unknown;
+    mayGoTo: ((client: unknown) => boolean) | undefined;
     file: File;
     cancelled: boolean;
     resolve: (blob: { id: string } | null) => void;
@@ -38,7 +42,7 @@ vi.mock("@/lib/store/appStore", () => {
     },
   };
   return {
-    getClient: () => client,
+    getClient: () => mocks.front ?? client,
     navigate: mocks.navigate,
     pushToast: mocks.toast,
     dismissToast: vi.fn(),
@@ -53,12 +57,17 @@ vi.mock("../attachments/upload", () => {
   class FakeUploader {
     private readonly record;
     private readonly done: Promise<{ id: string } | null>;
-    constructor(_client: unknown, file: File) {
+    constructor(
+      client: unknown,
+      file: File,
+      _prepare?: unknown,
+      mayGoTo?: (client: unknown) => boolean,
+    ) {
       let resolve: (blob: { id: string } | null) => void = () => undefined;
       this.done = new Promise((settle) => {
         resolve = settle;
       });
-      this.record = { file, cancelled: false, resolve };
+      this.record = { client, mayGoTo, file, cancelled: false, resolve };
       mocks.uploads.push(this.record);
     }
     start() {
@@ -75,6 +84,7 @@ vi.mock("../attachments/upload", () => {
 });
 
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
+import { type KeptHosts, setKeptHosts } from "@/lib/keptHost";
 import { resetLocalSpeechForTests } from "../localSpeech/store";
 import { DictationButton } from "./DictationButton";
 import { MAX_DICTATION_BYTES, resetHostDictationForTests } from "./dictationStore";
@@ -157,6 +167,7 @@ beforeEach(() => {
   mocks.request.mockResolvedValue({ type: "ack" });
   mocks.toSpeechWav.mockReset();
   mocks.uploads.length = 0;
+  mocks.front = null;
 });
 
 afterEach(() => {
@@ -525,6 +536,31 @@ describe("a recording the host transcribes", () => {
       { timeoutMs: 130_000 },
     );
     expect(out.onText).toHaveBeenCalledWith("ship it");
+  });
+
+  it("sends a recording to the computer it was made on, whichever is in front by its end", async () => {
+    let answering = "paired:a";
+    setKeptHosts({ ofClient: () => answering } as unknown as KeptHosts);
+    mocks.request.mockResolvedValue({ type: "transcription", text: "for the first" });
+    const out = callbacks();
+    const session = startDictation("host", "en", out);
+    await settle();
+    const other = vi.fn(async (_body: { type: string }) => ({ type: "ack" }));
+    mocks.front = { request: other, keepsSpeechLocal: true, hasSpeechStatus: true };
+    session.finish();
+    await settle();
+    const [upload] = mocks.uploads;
+    expect(upload?.client).not.toBe(mocks.front);
+    // Nor to one that took over its address meanwhile.
+    expect(upload?.mayGoTo?.(upload.client)).toBe(true);
+    answering = "paired:b";
+    expect(upload?.mayGoTo?.(upload.client)).toBe(false);
+    answering = "paired:a";
+    upload?.resolve({ id: "blob-recording" });
+    await settle();
+    expect(other.mock.calls.map(([body]) => body.type)).not.toContain("transcribe_audio");
+    expect(out.onText).toHaveBeenCalledWith("for the first");
+    setKeptHosts(null);
   });
 
   it("keeps a recording the host failed to transcribe, and Try again sends the same audio", async () => {

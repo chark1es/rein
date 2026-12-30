@@ -33,6 +33,7 @@ import {
   splitThreadId,
   stableThreadId,
 } from "@/lib/store/machines";
+import { type OfFront, ofFront, whileFront } from "@/lib/store/pageOwner";
 import { pushToast } from "@/lib/toast";
 
 /**
@@ -243,11 +244,11 @@ export async function startSideChat(
 // The Move to project picker, opened from menus and the palette.
 // ---------------------------------------------------------------------------
 
-let movingThread: ThreadId | null = null;
+let movingThread: OfFront<ThreadId> | null = null;
 const moveListeners = new Set<() => void>();
 
 export function openMoveThread(threadId: ThreadId): void {
-  movingThread = threadId;
+  movingThread = ofFront(threadId);
   for (const listener of moveListeners) listener();
 }
 
@@ -262,7 +263,7 @@ export function useMovingThread(): ThreadId | null {
       moveListeners.add(listener);
       return () => moveListeners.delete(listener);
     },
-    () => movingThread,
+    () => whileFront(movingThread),
     () => null,
   );
 }

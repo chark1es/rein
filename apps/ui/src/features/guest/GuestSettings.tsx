@@ -11,6 +11,7 @@ import { GroupByProjectSetting, ThreadMovesSetting } from "@/features/threads/Th
 import { WorkflowsLabsGroup } from "@/features/workflows/WorkflowsLabs";
 import { errorWords } from "@/lib/client/errors";
 import { useApp } from "@/lib/store/appStore";
+import { frontOwner } from "@/lib/store/pageOwner";
 import { loadOutsideAgentSettings, setOutsideAgentEnabled, useAccess } from "../access/store";
 import { loadGitLabs, setForkPrsEnabled, useGitLabs } from "../git-actions/labs";
 import { loadRewindSettings, setRewindFilesEnabled, useRewindSettings } from "../rewind/settings";
@@ -67,12 +68,14 @@ export function GuestSettingsForm() {
       : null,
   );
 
+  const owner = useApp(() => frontOwner());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer in front has its own
   useEffect(() => {
     void loadGuestSettings();
     void loadOutsideAgentSettings();
     void loadRewindSettings();
     void loadGitLabs();
-  }, []);
+  }, [owner]);
 
   // The skills switch lives in the daemon's skill registry, which answers
   // only once the daemon has reported its host; a deep link can mount this

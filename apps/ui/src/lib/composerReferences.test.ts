@@ -15,6 +15,7 @@ import {
   subscribeReferences,
   writeReferences,
 } from "@/lib/composerReferences";
+import { draftStorageKey, drafts } from "@/lib/drafts";
 import { isBusy } from "@/lib/platform/otaSafeApply";
 import type { ThreadLog } from "@/lib/store/projection";
 import { latestReply, serializeMessage, threadIdFromLink } from "./referenceText";
@@ -53,6 +54,51 @@ describe("chips that storage does not say", () => {
     expect(readReferences(key)).toEqual([threadRef, prRef]);
     resetReferenceMemory();
     expect(readReferences(key)).toEqual([threadRef, prRef]);
+  });
+});
+
+describe("a chip and the words typed before it", () => {
+  const chips = referencesKey("thread", "h", "t");
+  const text = draftStorageKey("thread", "h", "t");
+
+  beforeEach(() => {
+    drafts.clearThreadDraft("h", "t");
+    drafts.flush();
+    window.localStorage.clear();
+    resetReferenceMemory();
+    drafts.writeThreadDraft("h", "t", "look at this one");
+  });
+
+  it("reach storage in that order, for another window to read", () => {
+    // Typed, and waiting to be written.
+    expect(window.localStorage.getItem(text)).toBeNull();
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    writeReferences(chips, [threadRef]);
+    const written = setItem.mock.calls.map(([key]) => key);
+    setItem.mockRestore();
+    expect(written.indexOf(text)).toBeGreaterThanOrEqual(0);
+    expect(written.indexOf(chips)).toBeGreaterThan(written.indexOf(text));
+  });
+
+  it("wait together where storage does not take the words", () => {
+    const real = Storage.prototype.setItem;
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key === text) throw new Error("the disk is busy");
+      real.call(this, key, value);
+    });
+    writeReferences(chips, [threadRef]);
+    expect(window.localStorage.getItem(chips)).toBeNull();
+    // This window still has it, and is not reloaded over it.
+    expect(readReferences(chips)).toEqual([threadRef]);
+    expect(isBusy()).toBe(true);
+    setItem.mockRestore();
+    expect(isBusy()).toBe(false);
+    expect(window.localStorage.getItem(text)).toContain("look at this one");
+    expect(parseReferences(window.localStorage.getItem(chips))).toEqual([threadRef]);
   });
 });
 

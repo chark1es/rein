@@ -404,6 +404,38 @@ describe("the first frame (ADR-297)", () => {
     expect(reads).toHaveBeenCalledTimes(1);
   });
 
+  it("does not show them for another computer that was selected while they were read", async () => {
+    const cache = await savedCache();
+    const saved = await cache.loadTarget("machine:m_1", "machine:m_1");
+    let answer: (value: typeof saved) => void = () => undefined;
+    vi.spyOn(cache, "loadTarget").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const app = await import("./appStore");
+    app.setThreadCacheForTests(cache);
+    const primed = app.primeSavedThreads();
+    // Another tab picked it.
+    fake.active.current = { machineId: "m_2" };
+    answer(saved);
+    await primed;
+    expect(titles(app)).toEqual([]);
+  });
+
+  it("takes them off again where the app then connects to another computer", async () => {
+    const app = await import("./appStore");
+    app.setThreadCacheForTests(await savedCache());
+    await app.primeSavedThreads();
+    expect(titles(app)).toEqual(["Saved one", "Saved two"]);
+    fake.active.current = { machineId: "m_2" };
+    app.startConnection();
+    await flush();
+    expect(titles(app)).toEqual([]);
+    expect(app.getState().savedData).toBeNull();
+  });
+
   it("shows nothing saved for a computer with no identity yet", async () => {
     fake.config.remote = false;
     fake.active.current = null;

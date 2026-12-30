@@ -23577,7 +23577,13 @@ deletes reads it again and decides.
   hello named and the owner of that computer (ADR-323). Two computers restored from one disk name the same journal.
   They share nothing, and removing one leaves the other's. What a released version saved, by the journal alone, goes
   to its computer at the first start if no other one was reached under that journal. If two were, it can hold threads
-  of both. It is shown for neither and deleted, as both computers still have their threads. The record of the computer in use, which all tabs share, only says where a new tab starts.
+  of both. It is shown for neither and deleted, as both computers still have their threads. A tab of that version can
+  stay open and goes on writing under the old name, for whichever computer it reaches. So nothing is left there: the
+  list moves to the computer's own name in one transaction and the transcripts right after it in another. If that tab
+  wrote there in between, the transcripts are read from the daemon again. The database keeps its version, as an older
+  build could otherwise neither show nor delete what is saved. The record of the computer in use, which all tabs share,
+  only says where a new tab starts. The first screen is drawn from it, and that is asked again once the saved list was
+  read, and once the app connects.
 - **The account's list of computers counts for the account that was asked.** The question notes the generation of
   each database, and pruning compares it inside its own transaction.
 - **An account that ends takes only what is its own.** All windows share one storage. When another one signed the
@@ -23606,7 +23612,11 @@ deletes reads it again and decides.
   key of the computer paired directly, and the next one paired takes it over without a reload, often with the
   same host name and paths. The key is one name for each computer, by what is pinned of it. When the account or
   the computer goes, that name is retired: what is kept under it is dropped, and an answer that comes later is
-  not kept.
+  not kept. A thread's id is no identity either, as a restored copy has the same ones. `threadKey` names a thread with
+  its computer. `createFrontState` keeps what is only shown of the computer in front, once for each, so a late answer
+  goes to the one that was asked. The panes of a thread are mounted anew for another computer: what is typed, open or
+  being recorded there never goes along. A notice remembers the computer it is about, and its buttons act there or say
+  that it is not connected. `ownedState.sweep.test.ts` refuses new keys of a bare thread, host or folder.
 - **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
   start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
   written over is put back first, and its copy goes only once all of it is there.
@@ -23799,11 +23809,19 @@ gives itself. That is made from the host's name. Two computers named alike had o
   only one computer that this device knows may have the name: connected, on the account, or known from before. Until
   the account has listed its computers, nobody can say, and the box opens empty. The next time it opens, it looks again.
   If two connected computers have a thread, as a restored copy has the same ids, its old words are not certain either.
+  A place is taken over whole, so its oldest part decides: words written yesterday say nothing of a prompt that somebody
+  else stashed there last year. One part that does not say when it was written keeps all of it where it is.
 - **After a sign-out, old words from before it can be another person's.** They are neither offered nor taken over for a
   computer of an account, also not for one of the same name in the next account, nor for a thread that a restored
-  computer there has too. The notice of a computer that refuses this device leaves them out as well. A pairing, and a computer that this
+  computer there has too. What is offered is chosen entry by entry, and each stashed prompt on its own. The notice of a
+  computer that refuses this device leaves them out as well. A pairing, and a computer that this
   one added or is, belong to the device, whoever is signed in. Words written after the sign-out are as before, and the
   computers of the account that left do not count for them.
+- **Where a thread's words are is remembered with its computer**, not only with the way in, which another pairing takes
+  over. A box that opened before its computer was known keeps its place.
+- **A chip is stored after the words typed before it.** Another window sends what storage has, and would take a chip
+  without its words for a part of the message it sends. Where storage refuses the words, the chip waits with them.
+- **A recording goes to the computer it was begun for**, whichever is in front once it ends.
 - **A file only leaves for the computer its draft is for.** That is asked right where it is sent, as another computer
   of the same name can be in front before the box on screen has changed. An upload asks before each request, as a plain
   address can come back with another daemon. The file then waits for its own computer.

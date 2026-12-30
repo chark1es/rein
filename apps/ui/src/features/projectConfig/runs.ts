@@ -155,7 +155,7 @@ onProjectActionFrame((event, source) => {
   if (run.trigger === "manual" || !runFailed(run)) return;
   if (before && runFailed(before)) return;
   void loadNotices()
-    .then((notice) => notice(run))
+    .then((notice) => notice(run, source as ReinClient))
     .catch(() => undefined);
 });
 

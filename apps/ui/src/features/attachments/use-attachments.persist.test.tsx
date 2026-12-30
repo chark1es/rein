@@ -7,6 +7,7 @@ import type { Attachment, ClientRequest } from "@/gen";
 import {
   attachmentStorageKey,
   bytesToBase64,
+  MAX_STORED_FILE_BYTES,
   newThreadTrayKey,
   type StoredAttachment,
   threadTrayKey,
@@ -20,6 +21,8 @@ const daemon = vi.hoisted(() => ({
   swept: new Set<string>(),
   /** When set, uploads run to the end and commit under this id. */
   commitAs: null as string | null,
+  /** When set, the daemon refuses every upload. */
+  refuses: false,
   /** Binary listeners of every module copy's frame router. */
   binary: new Set<(data: ArrayBuffer) => void>(),
   /** How many clients `getClient` handed out, and which one took each request. */
@@ -57,6 +60,9 @@ function clientNumbered(number: number) {
     request: (request: Request) => {
       daemon.requests.push(request as { type: string });
       daemon.via.push({ type: request.type, client: number });
+      if (daemon.refuses && request.type === "begin_upload") {
+        return Promise.reject(new Error("no room"));
+      }
       if (daemon.commitAs && request.type === "begin_upload") {
         return Promise.resolve({
           type: "upload_started",
@@ -168,6 +174,7 @@ beforeEach(() => {
   daemon.requests = [];
   daemon.swept.clear();
   daemon.commitAs = null;
+  daemon.refuses = false;
   daemon.binary.clear();
   daemon.via = [];
   URL.createObjectURL = vi.fn(() => "blob:preview");
@@ -870,6 +877,21 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     view.rerender(<Probe tray={TRAY} enabled />);
     await waitFor(() => expect(latest?.attachments).toHaveLength(1), SLOW);
     expect(latest?.sendBlockedReason).toBeNull();
+  });
+
+  it("holds a reload for a file too large to store whose upload failed, until it is removed", async () => {
+    await load();
+    const { isBusy } = await import("@/lib/platform/otaSafeApply");
+    daemon.refuses = true;
+    render(<Probe tray={TRAY} />);
+    act(() => {
+      latest?.addFiles([new File([new Uint8Array(MAX_STORED_FILE_BYTES + 1)], "large.bin")]);
+    });
+    await waitFor(() => expect(latest?.failed).toBe(true), SLOW);
+    expect(isBusy()).toBe(true);
+    act(() => latest?.remove(latest.tasks[0]?.key ?? ""));
+    expect(latest?.tasks).toEqual([]);
+    expect(isBusy()).toBe(false);
   });
 
   it("uploads what waited on the connection there is by then", async () => {

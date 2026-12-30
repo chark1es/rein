@@ -416,6 +416,19 @@ describe("a daemon that takes a repeat as a second message", () => {
   });
 });
 
+describe("the list of waiting replies", () => {
+  it("is the same one until something in it changes, as each change of the state asks for it", async () => {
+    keep();
+    const { app } = await openWindow();
+    const offered = app.undeliveredReplies("local");
+    expect(offered).toMatchObject([{ text: "still to send" }]);
+    expect(app.undeliveredReplies("local")).toBe(offered);
+    expect(app.undeliveredReplies("machine:other")).toBe(app.undeliveredReplies("machine:other"));
+    app.discardUndeliveredReply("local", offered[0]?.id ?? "");
+    expect(app.undeliveredReplies("local")).toEqual([]);
+  });
+});
+
 describe("a waiting reply that was discarded in another window", () => {
   it.each([
     ["a newer daemon", true],

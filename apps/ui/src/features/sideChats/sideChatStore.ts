@@ -6,6 +6,7 @@ import { useSyncExternalStore } from "react";
 
 import { getState, useApp } from "@/lib/store/appStore";
 import { splitThreadId, stableThreadId } from "@/lib/store/machines";
+import { type OfFront, ofFront, whileFront } from "@/lib/store/pageOwner";
 
 /**
  * The choice per thread, keyed by host and thread (ADR-115): thread ids are
@@ -46,12 +47,12 @@ export function useSelectedSideChat(parentId: string): string | null | undefined
   );
 }
 
-let asking: string | null = null;
+let asking: OfFront<string> | null = null;
 const askListeners = new Set<() => void>();
 
 /** Opens the "Ask a side question" dialog for one thread. */
 export function openSideChatAsk(parentId: string): void {
-  asking = parentId;
+  asking = ofFront(parentId);
   for (const listener of askListeners) listener();
 }
 
@@ -66,7 +67,7 @@ export function useSideChatAsk(): string | null {
       askListeners.add(listener);
       return () => askListeners.delete(listener);
     },
-    () => asking,
+    () => whileFront(asking),
     () => null,
   );
 }

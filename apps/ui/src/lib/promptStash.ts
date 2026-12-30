@@ -15,7 +15,7 @@ import { useSyncExternalStore } from "react";
 import type { Attachment } from "@/gen";
 import { parseReferences } from "@/lib/composerReferences";
 import { installDraftFlushHandlers } from "@/lib/drafts";
-import { type KeptSlot, parseKeptKey } from "@/lib/keptHost";
+import { type IsAsked, parseKeptKey } from "@/lib/keptHost";
 import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import { parsePullStart } from "@/lib/pullStart";
 import { isRuntimeMode } from "@/lib/runtimeMode";
@@ -267,9 +267,7 @@ export function onStashes(listener: (key: string) => void): () => void {
 }
 
 /** Every prompt put aside for the threads and projects `isAsked` says yes to. */
-export function stashesOf(
-  isAsked: (slot: KeptSlot) => boolean,
-): { key: string; stash: PromptStash }[] {
+export function stashesOf(isAsked: IsAsked): { key: string; stash: PromptStash }[] {
   const keys = new Set(heldBack.keys());
   try {
     const store = storage();
@@ -277,13 +275,14 @@ export function stashesOf(
   } catch {
     // Unreadable: what this page holds.
   }
-  return [...keys]
-    .filter((key) => {
-      const slot = key.startsWith(STASH_KEY_PREFIX) ? parseKeptKey(key) : null;
-      return slot !== null && isAsked(slot);
-    })
-    .sort()
-    .flatMap((key) => readStashes(key).map((stash) => ({ key, stash })));
+  return [...keys].sort().flatMap((key) => {
+    const slot = key.startsWith(STASH_KEY_PREFIX) ? parseKeptKey(key) : null;
+    if (slot === null || !isAsked(slot)) return [];
+    // One list can hold prompts of two people: each is asked for by its own time.
+    return readStashes(key)
+      .filter((stash) => isAsked(slot, stash.at))
+      .map((stash) => ({ key, stash }));
+  });
 }
 
 /** Throws one of {@link stashesOf} away: the person asked. */

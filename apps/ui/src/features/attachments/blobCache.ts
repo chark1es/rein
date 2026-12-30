@@ -21,13 +21,13 @@ import type { AttachmentId } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { i18n } from "@/lib/i18n";
 import { MEMORY_PRESSURE_EVENT } from "@/lib/platform/memoryPressure";
+import { onThreadsForgotten } from "@/lib/store/cache/forgotten";
 import {
   loadSavedImage,
   savedImageHost,
   savedImagePass,
   saveImage,
 } from "@/lib/store/cache/instance";
-
 import { downloadBlob } from "./download";
 
 /** Bytes kept on a phone, where memory is tight. */
@@ -43,6 +43,8 @@ let budget = onPhone() ? PHONE_CACHE_BYTES : DESKTOP_CACHE_BYTES;
 /** Kept entries, least recently used first. */
 const kept = new Map<string, Blob>();
 let keptBytes = 0;
+/** Grows as all of it is let go: a download that began before that is shown, and not kept. */
+let cleared = 0;
 
 type Flight = {
   promise: Promise<Blob>;
@@ -179,9 +181,10 @@ export function cachedBlob(
         : downloadBlob(client, id, { thumbnail, signal: controller.signal }).then(
             ({ bytes, mime }) => new Blob([new Uint8Array(bytes).buffer], { type: mime }),
           );
+    const began = cleared;
     const promise = reading
       .then((blob) => {
-        keep(key, blob);
+        if (began === cleared) keep(key, blob);
         return blob;
       })
       .finally(() => {
@@ -227,8 +230,12 @@ export function cachedBlob(
   });
 }
 
-/** Lets go of every kept blob (sign-out, memory pressure). Downloads in flight go on. */
+/**
+ * Lets go of every kept blob: a sign-out, a computer that was removed or replaced,
+ * memory pressure. Downloads in flight go on, for who waits for them.
+ */
 export function clearBlobCache(): void {
+  cleared += 1;
   kept.clear();
   keptBytes = 0;
 }
@@ -255,3 +262,5 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 
 // Only a window that loaded this feature can have account data to forget.
 onAccountTeardown(clearBlobCache);
+// All of it, not only that computer's: the others' are downloaded again when needed.
+onThreadsForgotten(clearBlobCache);

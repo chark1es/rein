@@ -3,7 +3,18 @@ import { forgetTurnDiffs, recallTurnDiff, rememberTurnDiff } from "@/features/ch
 import type { FsDiff } from "@/gen";
 import { type KeptHosts, setKeptHosts } from "@/lib/keptHost";
 import { tellThreadsForgotten } from "./cache/forgotten";
-import { dropWithOwner, isRetired, onOwnerRetired, ownedKey, pageOwner } from "./pageOwner";
+import { createFrontState } from "./frontState";
+import {
+  dropWithOwner,
+  frontPane,
+  isRetired,
+  ofFront,
+  onOwnerRetired,
+  ownedKey,
+  pageOwner,
+  threadKey,
+  whileFront,
+} from "./pageOwner";
 import { keptDataTarget, setKeptDataTarget } from "./refusals";
 
 /** What the way in `local` leads to, as the app store says it. */
@@ -11,6 +22,7 @@ function reach(target: string, computer: string | null = null): void {
   setKeptDataTarget((key) => (key === "local" ? target : key));
   setKeptHosts({
     ofComputer: (way: string) => (way === "local" ? computer : null),
+    front: () => "local",
   } as unknown as KeptHosts);
 }
 
@@ -71,5 +83,54 @@ describe("whose a page's memory is", () => {
     tellThreadsForgotten((target) => target === "machine:never-reached");
     expect(heard).not.toHaveBeenCalled();
     stop();
+  });
+
+  it("names a thread with its computer, by whichever id it has", () => {
+    reach("paired:first", "paired:first");
+    const first = threadKey("t_1", "/a.png");
+    expect(threadKey("t_1@@local", "/a.png")).toBe(first);
+    expect(threadKey("t_1@@machine:m_1", "/a.png")).not.toBe(first);
+    // A restored copy has the same id, and can take over the same way in.
+    reach("paired:second", "paired:second");
+    expect(threadKey("t_1", "/a.png")).not.toBe(first);
+  });
+
+  it("lets something opened by a plain id be seen only at its own computer", () => {
+    reach("paired:first", "paired:first");
+    const opened = ofFront({ threadId: "t_1" });
+    expect(whileFront(opened)).toEqual({ threadId: "t_1" });
+    reach("paired:second", "paired:second");
+    expect(whileFront(opened)).toBeNull();
+  });
+
+  it("gives a late answer to the computer that was asked", () => {
+    const heard = vi.fn();
+    const setting = createFrontState({ value: null as string | null });
+    const stop = setting.subscribe(heard);
+    reach("paired:first", "paired:first");
+    const asked = setting.here();
+    reach("paired:second", "paired:second");
+    asked.update({ value: "the first computer's" });
+    expect(setting.read().value).toBeNull();
+    reach("paired:first", "paired:first");
+    expect(setting.read().value).toBe("the first computer's");
+    // Forgotten while a request was out: nothing comes back.
+    const late = setting.here();
+    tellThreadsForgotten(() => true);
+    late.update({ value: "again" });
+    expect(setting.read().value).toBeNull();
+    expect(heard).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("mounts a pane anew for another computer, and not as one first says who it is", () => {
+    reach("address");
+    const pane = frontPane();
+    reach("address", "journal:one");
+    expect(frontPane()).toBe(pane);
+    // The next one to answer there, met without a name first or not.
+    reach("address");
+    reach("address", "journal:two");
+    expect(frontPane()).not.toBe(pane);
   });
 });

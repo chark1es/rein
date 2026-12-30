@@ -147,6 +147,7 @@ import {
 } from "@/lib/store/appStore";
 import { useLinkDown } from "@/lib/store/linkDown";
 import { LOCAL_MACHINE, scopedThreadId } from "@/lib/store/machines";
+import { frontOwner } from "@/lib/store/pageOwner";
 import { forgetRefusedSend, useRefusedSend } from "@/lib/store/refusedSends";
 import { cn } from "@/lib/utils";
 import { sizesItself } from "./AnswerField";
@@ -988,7 +989,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => {
     const mine = composerRestores.filter(
       (restore) =>
-        restore.threadId === summary.thread_id && restore.token > consumedRestore.current,
+        restore.threadId === summary.thread_id &&
+        (restore.owner === undefined || restore.owner === frontOwner()) &&
+        restore.token > consumedRestore.current,
     );
     if (mine.length === 0) return;
     let inBox = true;
@@ -1754,7 +1757,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   };
   const enhanceButton = (
     <EnhancePromptButton
-      key={JSON.stringify([summary.host, summary.thread_id, editing?.messageId])}
+      key={JSON.stringify([trayKey, editing?.messageId])}
       threadId={summary.thread_id}
       harness={summary.harness}
       selection={summary.model}
@@ -2106,7 +2109,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               />
               <span ref={micRef} className="q-ph-mic">
                 <DictationButton
-                  scope={`${summary.host}/${summary.thread_id}`}
+                  scope={trayKey}
                   draft={editing?.messageId ?? null}
                   onElsewhere={dictatedElsewhere}
                   project={dictationProject}
@@ -2199,7 +2202,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             </button>
           </Tip>
           <DictationButton
-            scope={`${summary.host}/${summary.thread_id}`}
+            scope={trayKey}
             draft={editing?.messageId ?? null}
             onElsewhere={dictatedElsewhere}
             project={dictationProject}

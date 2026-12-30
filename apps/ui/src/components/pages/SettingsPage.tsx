@@ -147,6 +147,7 @@ import { desktopShellBridge, QUIT_BINDING, type ShellSettings } from "@/lib/plat
 import { deviceAlertsShell } from "@/lib/platform/push";
 import { secretShell } from "@/lib/platform/secrets";
 import { navigate, setTheme, setUi, type Theme, useApp } from "@/lib/store/appStore";
+import { frontOwner } from "@/lib/store/pageOwner";
 import {
   setTerminalMatchesApp,
   setTerminalScreenReader,
@@ -718,9 +719,11 @@ function NotificationsForm() {
     };
   }, [alertsShell]);
 
+  const owner = useApp(() => frontOwner());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer in front has its own
   useEffect(() => {
     void loadAgentAlertSettings();
-  }, []);
+  }, [owner]);
 
   useEffect(() => {
     if (!alertsShell) return;

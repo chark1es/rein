@@ -8,12 +8,12 @@ import { useLatest } from "@/hooks/use-latest";
 import { drafts, subscribeDraftChanges } from "@/lib/drafts";
 import {
   dropOldDraft,
-  type KeptSlot,
+  type IsAsked,
+  isAfter,
   oldEntries,
   onKeptTaken,
   splitHost,
   storedHost,
-  writtenAt,
 } from "@/lib/keptHost";
 import type { UnsureHost } from "@/lib/oldHosts";
 import {
@@ -21,6 +21,7 @@ import {
   discardUndeliveredReply,
   reachableOwners,
   sliceFor,
+  type UndeliveredReply,
   undeliveredReplies,
   useApp,
 } from "@/lib/store/appStore";
@@ -39,9 +40,9 @@ type Asked = {
   owners: string;
   /** The host an older build kept them under, by its name alone. */
   bare: string | null;
-  /** Only what was written there after this ({@link UnsureHost.since}). */
+  /** Only what was written there after this ({@link UnsureHost.since}), entry by entry. */
   since?: number;
-  replies: string;
+  replies: readonly UndeliveredReply[];
   discardReply: (id: string) => void;
 };
 
@@ -84,15 +85,14 @@ function useUnsent({ target, owners, bare, since = 0, replies, discardReply }: A
   const discardWaiting = useLatest(discardReply);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `changes` says the words are others now.
   const unsent = useMemo(() => {
-    const kept = JSON.parse(replies) as ReturnType<typeof undeliveredReplies>;
     const own = new Set(JSON.parse(owners) as string[]);
-    const isAsked = (slot: KeptSlot) => {
+    const isAsked: IsAsked = (slot, at) => {
       const { owner } = splitHost(slot.host);
       if (owner !== null) return own.has(owner);
-      return slot.host === bare && (since === 0 || (writtenAt(slot) ?? 0) > since);
+      return slot.host === bare && (at === undefined || isAfter(at, since));
     };
     return [
-      ...kept.map(
+      ...replies.map(
         ({ id, text }): Unsent => ({
           id,
           kind: "reply",
@@ -202,6 +202,7 @@ export function HiddenComputers() {
   );
 }
 
+const NO_REPLIES: readonly UndeliveredReply[] = [];
 const nothing = () => undefined;
 
 function UnsureWords({ host, name, since }: UnsureHost) {
@@ -212,7 +213,7 @@ function UnsureWords({ host, name, since }: UnsureHost) {
     owners: JSON.stringify(owner === null ? [] : [owner]),
     bare: owner === null ? host : null,
     since,
-    replies: "[]",
+    replies: NO_REPLIES,
     discardReply: nothing,
   });
   return (
@@ -240,8 +241,7 @@ function HiddenComputer({
 }) {
   const { t } = useTranslation("shell");
   const { computer, host } = refusal;
-  // One string, so the answer is stable between store updates.
-  const replies = useApp(() => JSON.stringify(undeliveredReplies(computer, target)));
+  const replies = useApp(() => undeliveredReplies(computer, target));
   // Reached another way, its words are where they were.
   const owners = useApp((state) => {
     const reachable = reachableOwners(state);

@@ -14,6 +14,7 @@ import type { ProtoError } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { getClient, pushToast } from "@/lib/store/appStore";
+import { createFrontState } from "@/lib/store/frontState";
 
 export type GitLabsState = {
   /** Whether fork pull requests open in the main project; `null` until loaded. */
@@ -26,37 +27,22 @@ export type GitLabsState = {
 
 const initialState: GitLabsState = { forkPrs: null, loading: false, saving: false, error: null };
 
-let state: GitLabsState = initialState;
-const listeners = new Set<() => void>();
-
-function update(patch: Partial<GitLabsState>): void {
-  state = { ...state, ...patch };
-  for (const listener of listeners) listener();
-}
-
-function getGitLabsState(): GitLabsState {
-  return state;
-}
-
-function subscribeGitLabs(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
+const front = createFrontState(initialState);
 
 /** Re-renders the caller when the switch changes. */
 export function useGitLabs(): GitLabsState {
-  return useSyncExternalStore(subscribeGitLabs, getGitLabsState, getGitLabsState);
+  return useSyncExternalStore(front.subscribe, front.read, front.read);
 }
 
 /** Clears the store between tests. */
 export function resetGitLabsForTests(): void {
-  state = initialState;
-  listeners.clear();
+  front.reset();
 }
 
 /** Reads the machine-wide switch once per mount. */
 export async function loadGitLabs(): Promise<void> {
-  if (state.loading) return;
+  const { read, update } = front.here();
+  if (read().loading) return;
   update({ loading: true });
   try {
     const response = await getClient().request({ type: "get_git_settings" });
@@ -72,6 +58,7 @@ export async function loadGitLabs(): Promise<void> {
 
 /** Turns fork pull requests in the main project on or off for this machine. */
 export async function setForkPrsEnabled(enabled: boolean): Promise<boolean> {
+  const { update } = front.here();
   update({ saving: true, error: null });
   try {
     const response = await getClient().request({ type: "set_git_fork_prs_enabled", enabled });

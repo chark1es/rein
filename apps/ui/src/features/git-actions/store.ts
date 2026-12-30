@@ -15,7 +15,7 @@ import { setBounded } from "@/lib/boundedMap";
 import { i18n } from "@/lib/i18n";
 import { clientFor, getClient } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
-
+import { threadKey } from "@/lib/store/pageOwner";
 import type { ChainPhase } from "./chain";
 import type { ForgeContext, GitChainAction } from "./logic";
 
@@ -309,10 +309,13 @@ function draftsChanged(): void {
   for (const listener of draftListeners) listener();
 }
 
-/** Changes one thread's draft. A new message is what counts, not one still being written. */
-export function editCommitDraft(threadId: string, patch: Partial<CommitDraft>): void {
-  if (patch.message !== undefined) writing.delete(threadId);
-  drafts.set(threadId, { ...(drafts.get(threadId) ?? NO_DRAFT), ...patch });
+/**
+ * Changes the draft of one thread, by its {@link gitThreadKey}. A new message is what
+ * counts, not one still being written.
+ */
+export function editCommitDraft(thread: string, patch: Partial<CommitDraft>): void {
+  if (patch.message !== undefined) writing.delete(thread);
+  drafts.set(thread, { ...(drafts.get(thread) ?? NO_DRAFT), ...patch });
   draftsChanged();
 }
 
@@ -333,27 +336,27 @@ export function excludedFor(
  * with a status that may be old.
  */
 export function dropStrayExclusions(
-  threadId: string,
+  thread: string,
   workspace: string,
   branch: string | null,
 ): readonly string[] {
-  const draft = drafts.get(threadId);
+  const draft = drafts.get(thread);
   if (!draft || excludedFor(draft, workspace, branch) === draft.excluded) return [];
-  editCommitDraft(threadId, { excluded: [], excludedOn: null });
+  editCommitDraft(thread, { excluded: [], excludedOn: null });
   return draft.excluded;
 }
 
 /** rein made `to` from `from` for the same changes, so what was left out of them stays out. */
-export function carryExclusions(threadId: string, from: string, to: string): void {
-  const on = drafts.get(threadId)?.excludedOn;
-  if (on?.branch === from) editCommitDraft(threadId, { excludedOn: { ...on, branch: to } });
+export function carryExclusions(thread: string, from: string, to: string): void {
+  const on = drafts.get(thread)?.excludedOn;
+  if (on?.branch === from) editCommitDraft(thread, { excludedOn: { ...on, branch: to } });
 }
 
 /** A thread's draft as it is when a commit is sent. */
 export type SentCommitDraft = { draft: CommitDraft | undefined; writing: symbol | undefined };
 
-export function sentCommitDraft(threadId: string): SentCommitDraft {
-  return { draft: drafts.get(threadId), writing: writing.get(threadId) };
+export function sentCommitDraft(thread: string): SentCommitDraft {
+  return { draft: drafts.get(thread), writing: writing.get(thread) };
 }
 
 /**
@@ -361,9 +364,9 @@ export function sentCommitDraft(threadId: string): SentCommitDraft {
  * not changed since the press: a message typed while git worked is the next
  * one's, though the files left out were still this one's.
  */
-export function clearCommitDraft(threadId: string, sent?: SentCommitDraft): void {
-  if (!sent || writing.get(threadId) === sent.writing) writing.delete(threadId);
-  const now = drafts.get(threadId);
+export function clearCommitDraft(thread: string, sent?: SentCommitDraft): void {
+  if (!sent || writing.get(thread) === sent.writing) writing.delete(thread);
+  const now = drafts.get(thread);
   if (!now) return;
   const was = sent ? (sent.draft ?? NO_DRAFT) : now;
   const next: CommitDraft = {
@@ -374,8 +377,8 @@ export function clearCommitDraft(threadId: string, sent?: SentCommitDraft): void
       : { excluded: now.excluded, excludedOn: now.excludedOn }),
   };
   if (next.message === "" && next.includeUnstaged === null && next.excluded.length === 0) {
-    drafts.delete(threadId);
-  } else drafts.set(threadId, next);
+    drafts.delete(thread);
+  } else drafts.set(thread, next);
   draftsChanged();
 }
 
@@ -384,22 +387,22 @@ export function clearCommitDraft(threadId: string, sent?: SentCommitDraft): void
  * while and outlive the panel, so what it returns puts the message in the
  * draft only while nobody typed, committed or asked for another one since.
  */
-export function startCommitMessage(threadId: string): (message: string) => void {
-  const mine = Symbol(threadId);
-  writing.set(threadId, mine);
+export function startCommitMessage(thread: string): (message: string) => void {
+  const mine = Symbol(thread);
+  writing.set(thread, mine);
   return (message) => {
-    if (writing.get(threadId) === mine) editCommitDraft(threadId, { message });
+    if (writing.get(thread) === mine) editCommitDraft(thread, { message });
   };
 }
 
 /** Calls off a message still being written: a commit took the draft as it is. */
-export function dropCommitMessage(threadId: string): void {
-  writing.delete(threadId);
+export function dropCommitMessage(thread: string): void {
+  writing.delete(thread);
 }
 
 /** One thread's draft, kept current. */
-export function useCommitDraft(threadId: string): CommitDraft {
-  const read = () => drafts.get(threadId) ?? NO_DRAFT;
+export function useCommitDraft(thread: string): CommitDraft {
+  const read = () => drafts.get(thread) ?? NO_DRAFT;
   return useSyncExternalStore(subscribeDrafts, read, read);
 }
 
@@ -421,9 +424,9 @@ export function gitActionsApi(machine: MachineKey | null): GitActionsApi {
   return new GitActionsApi(requestTo(machine));
 }
 
-/** A thread across every computer, for what is kept about its git actions. */
+/** A thread on its computer, for what is kept about its git actions and the next commit. */
 export function gitThreadKey(summary: Pick<ThreadSummary, "host" | "thread_id">): string {
-  return `${summary.host}/${summary.thread_id}`;
+  return threadKey(summary.thread_id, summary.host);
 }
 
 /** What a thread's git action is doing: a chain's step, or one of its own. */

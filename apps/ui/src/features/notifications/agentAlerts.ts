@@ -10,6 +10,7 @@ import { useSyncExternalStore } from "react";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { getClient, pushToast } from "@/lib/store/appStore";
+import { createFrontState } from "@/lib/store/frontState";
 
 export type AgentAlertState = {
   enabled: boolean | null;
@@ -25,41 +26,28 @@ const initialState: AgentAlertState = {
   error: null,
 };
 
-let state: AgentAlertState = initialState;
-const listeners = new Set<() => void>();
-
-function update(patch: Partial<AgentAlertState>): void {
-  state = { ...state, ...patch };
-  for (const listener of listeners) listener();
-}
+const front = createFrontState(initialState);
 
 function describe(error: unknown): string {
   return toProtoError(error).message;
 }
 
 export function getAgentAlertState(): AgentAlertState {
-  return state;
+  return front.read();
 }
 
 export function useAgentAlerts(): AgentAlertState {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    getAgentAlertState,
-    getAgentAlertState,
-  );
+  return useSyncExternalStore(front.subscribe, front.read, front.read);
 }
 
 export function resetAgentAlertStoreForTests(): void {
-  state = initialState;
-  listeners.clear();
+  front.reset();
 }
 
 /** Reads the machine's switch once per mount. */
 export async function loadAgentAlertSettings(): Promise<void> {
-  if (state.loading) return;
+  const { read, update } = front.here();
+  if (read().loading) return;
   update({ loading: true });
   try {
     const response = await getClient().request({ type: "get_agent_alert_settings" });
@@ -75,6 +63,7 @@ export async function loadAgentAlertSettings(): Promise<void> {
 
 /** Saves the switch and mirrors the daemon's answer. */
 export async function setAgentAlertsEnabled(enabled: boolean): Promise<boolean> {
+  const { update } = front.here();
   update({ saving: true, error: null });
   try {
     const response = await getClient().request({

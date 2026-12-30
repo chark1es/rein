@@ -6,12 +6,13 @@
 import { useSyncExternalStore } from "react";
 
 import type { ThreadId } from "@/gen";
+import { type OfFront, ofFront, whileFront } from "@/lib/store/pageOwner";
 
-let open: readonly ThreadId[] | null = null;
+let open: OfFront<readonly ThreadId[]> | null = null;
 const listeners = new Set<() => void>();
 
 function set(next: readonly ThreadId[] | null): void {
-  open = next;
+  open = next && ofFront(next);
   for (const listener of listeners) listener();
 }
 
@@ -31,7 +32,7 @@ export function useCustomSnooze(): readonly ThreadId[] | null {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    () => open,
-    () => open,
+    () => whileFront(open),
+    () => whileFront(open),
   );
 }

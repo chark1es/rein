@@ -9,6 +9,7 @@ import type { ProtoError } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { getClient, pushToast } from "@/lib/store/appStore";
+import { createFrontState } from "@/lib/store/frontState";
 
 export type CompactionSettingsState = {
   /** Whether checkpoints are on for this machine; `null` until loaded. */
@@ -25,37 +26,22 @@ const initialState: CompactionSettingsState = {
   error: null,
 };
 
-let state: CompactionSettingsState = initialState;
-const listeners = new Set<() => void>();
-
-function update(patch: Partial<CompactionSettingsState>): void {
-  state = { ...state, ...patch };
-  for (const listener of listeners) listener();
-}
-
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-function snapshot(): CompactionSettingsState {
-  return state;
-}
+const front = createFrontState(initialState);
 
 /** Re-renders the caller when the switch changes. */
 export function useCompactionSettings(): CompactionSettingsState {
-  return useSyncExternalStore(subscribe, snapshot, snapshot);
+  return useSyncExternalStore(front.subscribe, front.read, front.read);
 }
 
 /** Clears the store between tests. */
 export function resetCompactionSettingsForTests(): void {
-  state = initialState;
-  listeners.clear();
+  front.reset();
 }
 
 /** Reads the machine's switch. */
 export async function loadCompactionSettings(): Promise<void> {
-  if (state.loading) return;
+  const { read, update } = front.here();
+  if (read().loading) return;
   update({ loading: true });
   try {
     const response = await getClient().request({ type: "get_compaction_settings" });
@@ -71,6 +57,7 @@ export async function loadCompactionSettings(): Promise<void> {
 
 /** Turns compaction checkpoints on or off for this machine. */
 export async function setCompactionCheckpoints(enabled: boolean): Promise<boolean> {
+  const { update } = front.here();
   update({ saving: true, error: null });
   try {
     const response = await getClient().request({

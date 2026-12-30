@@ -12,6 +12,7 @@
 
 import { secretShell } from "@/lib/platform/secrets";
 import { getState, setPanelTab, showServerList } from "@/lib/store/appStore";
+import { threadKey } from "@/lib/store/pageOwner";
 
 /** Whether `href` is an `http(s)` address on this computer's loopback. */
 export function isLocalLink(href: string | undefined): boolean {
@@ -25,7 +26,8 @@ export function hasBuiltInBrowser(): boolean {
   return !/Linux/i.test(navigator.userAgent);
 }
 
-type Pending = { threadId: string; url: string };
+/** `thread` is the {@link threadKey} of the thread it was clicked in. */
+type Pending = { thread: string; url: string };
 let pending: Pending | null = null;
 const listeners = new Set<() => void>();
 
@@ -43,7 +45,7 @@ function threadInFront(): string | null {
 export function openLocalLink(href: string, threadId = threadInFront()): boolean {
   if (threadId === null) return false;
   if (hasBuiltInBrowser()) {
-    pending = { threadId, url: href.trim() };
+    pending = { thread: threadKey(threadId), url: href.trim() };
     setPanelTab("browser");
     for (const listener of [...listeners]) listener();
     return true;
@@ -51,7 +53,7 @@ export function openLocalLink(href: string, threadId = threadInFront()): boolean
   // Whatever the Preview tab showed gives way to the thread's servers, and
   // the server the link names opens there, at the link's own page.
   const link = serverLink(href);
-  serverPending = link ? { threadId, ...link, at: Date.now() } : null;
+  serverPending = link ? { thread: threadKey(threadId), ...link, at: Date.now() } : null;
   showServerList(threadId);
   // A list already on screen hears every click, not only its first mount.
   for (const listener of [...serverListeners]) listener();
@@ -74,7 +76,7 @@ export function serverLink(href: string): ServerLink | null {
   }
 }
 
-type ServerPending = ServerLink & { threadId: string; at: number };
+type ServerPending = ServerLink & { thread: string; at: number };
 const serverListeners = new Set<() => void>();
 
 /** A local link was clicked for the server list; its rows check `takeServerLink`. */
@@ -98,7 +100,7 @@ export function takeServerLink(
   port: number,
 ): { route: string; secure: boolean } | null {
   if (serverPending && Date.now() - serverPending.at > SERVER_LINK_WAIT_MS) serverPending = null;
-  if (serverPending?.threadId !== threadId || serverPending.port !== port) return null;
+  if (serverPending?.thread !== threadKey(threadId) || serverPending.port !== port) return null;
   const { route, secure } = serverPending;
   serverPending = null;
   return { route, secure };
@@ -106,7 +108,7 @@ export function takeServerLink(
 
 /** The link waiting for `threadId`'s Browser tab, if any; it is used up. */
 export function takeLocalLink(threadId: string): string | null {
-  if (pending?.threadId !== threadId) return null;
+  if (pending?.thread !== threadKey(threadId)) return null;
   const url = pending.url;
   pending = null;
   return url;
