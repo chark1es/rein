@@ -124,7 +124,8 @@ pub enum LocalSpeechRequest {
     /// Pick the model dictation uses.
     Configure {
         /// A model that is ready, or `None` to stop using one.
-        #[serde(default)]
+        // An incomplete request is not permission to send audio elsewhere.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
         model_id: Option<String>,
         /// The spoken language, or `None` to detect it.
         #[serde(default)]
@@ -149,6 +150,18 @@ impl LocalSpeechRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_language_alone_cannot_opt_out_of_local_dictation() {
+        assert!(
+            serde_json::from_str::<LocalSpeechRequest>(r#"{"type":"configure","language":"ja"}"#)
+                .is_err()
+        );
+        assert!(matches!(
+            serde_json::from_str::<LocalSpeechRequest>(r#"{"type":"configure","model_id":null}"#),
+            Ok(LocalSpeechRequest::Configure { model_id: None, .. })
+        ));
+    }
 
     #[test]
     fn reading_needs_view_and_every_change_needs_admin() {

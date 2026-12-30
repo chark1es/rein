@@ -254,6 +254,10 @@ async fn a_model_downloads_is_picked_and_goes_with_its_program() {
     std::fs::remove_file(fixture.root().join(SETTINGS)).unwrap();
     let missing = fixture.open();
     assert!(missing.is_selected() && missing.view().choice_required);
+    // Even clearing the whole folder of models must not opt into a generator.
+    std::fs::remove_dir_all(fixture.root()).unwrap();
+    let missing = fixture.open();
+    assert!(missing.is_selected() && missing.view().choice_required);
     missing.configure(None, None).unwrap();
     assert!(!fixture.open().is_selected());
     assert_eq!(state_of(&view, "one"), LocalSpeechModelState::Absent);

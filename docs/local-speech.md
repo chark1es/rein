@@ -84,12 +84,13 @@ own PyPI packages cover all six targets and are zip files, which the daemon can 
 
 ## Files
 
-Everything is in `<data_dir>/local-speech`:
+The empty file `<data_dir>/local-speech-chosen` tells rein to pause dictation if a saved
+choice goes missing, even if the whole model folder is removed. The other files live in
+`<data_dir>/local-speech`.
 
 | Path                 | What it holds                                               |
 | -------------------- | ----------------------------------------------------------- |
 | `settings.json`      | The model in use and the language.                          |
-| `local-chosen`       | Guards against a lost settings file after choosing a model. |
 | `models/<id>/`       | One model.                                                  |
 | `runtime/<version>/` | The program, its libraries and the voice detector.          |
 | `partial/<id>/`      | Files saved for a retry, cleared on installation or removal. |

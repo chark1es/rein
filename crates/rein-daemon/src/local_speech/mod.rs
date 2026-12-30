@@ -6,7 +6,7 @@
 //! without sending the audio anywhere. Nothing is bundled and nothing
 //! downloads until a person asks for it. See `docs/local-speech.md`.
 //!
-//! Everything lives in `<data_dir>/local-speech`:
+//! The marker for a previous choice lives beside `<data_dir>/local-speech`. Inside it:
 //!
 //! - `settings.json`: the picked model and language.
 //! - `models/<id>/`: one finished model.
@@ -47,7 +47,7 @@ const DIR: &str = "local-speech";
 /// The settings file inside it.
 const SETTINGS: &str = "settings.json";
 /// Distinguish a missing choice after local use from a fresh installation.
-const CHOSEN: &str = "local-chosen";
+const CHOSEN: &str = "local-speech-chosen";
 /// Finished models.
 const MODELS: &str = "models";
 /// The program, by version.
@@ -264,7 +264,7 @@ impl LocalSpeechService {
             }
         }
         let path = root.join(SETTINGS);
-        let marker = root.join(CHOSEN);
+        let marker = root.with_file_name(CHOSEN);
         let choice = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice::<Saved>(&bytes).map_err(std::io::Error::other),
             Err(error)
@@ -744,7 +744,8 @@ impl LocalSpeechService {
             .map_err(|error| LocalSpeechError::Local(error.to_string()))?;
         std::fs::create_dir_all(&self.root).map_err(disk)?;
         if saved.model.is_some() {
-            crate::text_generation::write_atomic(&self.root.join(CHOSEN), &[]).map_err(disk)?;
+            crate::text_generation::write_atomic(&self.root.with_file_name(CHOSEN), &[])
+                .map_err(disk)?;
         }
         crate::text_generation::write_atomic(&self.root.join(SETTINGS), &bytes).map_err(disk)
     }
