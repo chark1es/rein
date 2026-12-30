@@ -22897,6 +22897,9 @@ starts. A call still blocked after one second gives up its normal slot so
 a healthy folder can proceed. Cap all outstanding calls at sixteen, including
 stalled ones. Wait at most three seconds for a slot and fifteen seconds for
 each operation. Keep handshakes and retry waits outside these limits.
+A start waits for a shared folder's setup or checkout to finish. Only an
+inspection still holding the folder past its own deadline can time out
+another start. The worker keeps the folder until its read finishes.
 
 Pass the thread family to the worker. A worker takes a reference to the
 update permit just before it can launch a child, including for native forks.
