@@ -3063,6 +3063,7 @@ impl Connection {
                             local_speech: true,
                             local_speech_partials: true,
                             local_speech_guard: true,
+                            speech_epochs: true,
                             project_folders: true,
                             voice_words: true,
                             browser_agent: true,

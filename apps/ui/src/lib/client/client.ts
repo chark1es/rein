@@ -1520,6 +1520,7 @@ export class ReinClient {
   private localSpeechSupported = false;
   private localSpeechPartials = false;
   private localSpeechGuard = false;
+  private speechEpochs = false;
 
   /** Hosts predating local speech have no local choice to change. */
   get generatorOnlyHost(): boolean {
@@ -1528,7 +1529,7 @@ export class ReinClient {
 
   /** Check before uploading, and again at request time after a reconnect. */
   get keepsSpeechLocal(): boolean {
-    return this.localSpeechGuard;
+    return this.localSpeechGuard && this.speechEpochs;
   }
 
   private readonly homeWidgetsListeners = new Set<(view: HomeWidgetsView) => void>();
@@ -2341,7 +2342,12 @@ export class ReinClient {
     ) {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechUnsupported"));
     }
-    if (needsLocalSpeechGuard(body) && !this.localSpeechGuard) {
+    if (
+      (needsLocalSpeechGuard(body) && !this.localSpeechGuard) ||
+      (body.type === "transcribe_audio" &&
+        (this.localSpeechSupported || body.speech_epoch != null) &&
+        !this.keepsSpeechLocal)
+    ) {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechGuardUnsupported"));
     }
     if (body.type === "server_browser" && !this.serverBrowserSupported) {
@@ -2858,6 +2864,7 @@ export class ReinClient {
       this.localSpeechSupported = hello.local_speech ?? false;
       this.localSpeechPartials = hello.local_speech_partials ?? false;
       this.localSpeechGuard = hello.local_speech_guard ?? false;
+      this.speechEpochs = hello.speech_epochs ?? false;
       this.browserAgentSupported = hello.browser_agent ?? false;
       this.serverBrowserSupported = hello.server_browser ?? false;
       this.appAppearanceSupported = hello.app_appearance ?? false;
