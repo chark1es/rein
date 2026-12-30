@@ -2244,7 +2244,7 @@ struct ThreadRecord {
     /// (ADR-183). Each one's `sending` claim stays until its
     /// [`HarnessEvent::SteerReceipt`]: accepted journals it into the running
     /// turn, declined puts it back at the queue front, and a turn that settles
-    /// first puts it back too. Kept in memory: after a daemon restart the
+    /// first puts it back as uncertain for OpenCode. After a daemon restart the
     /// `sending` claim is a **May have been delivered** row, as for any write
     /// whose outcome is unknown.
     awaiting_steers: Vec<QueuedMessageId>,
@@ -6203,9 +6203,9 @@ impl ThreadRecord {
     }
 
     /// Every steer still waiting for a receipt when its turn settles goes
-    /// back to the queue front, oldest first (ADR-183). Nothing can read it
-    /// into that turn any more. A write still in flight is left to the call
-    /// that is making it.
+    /// back to the queue front, oldest first (ADR-183). OpenCode's inbox
+    /// outlives the turn, so its rows require a decision. A write still in
+    /// flight is left to the call that is making it.
     fn requeue_unread_steers(&mut self, in_flight: &HashSet<QueuedMessageId>) -> bool {
         let waiting: Vec<_> = self
             .awaiting_steers
@@ -13266,7 +13266,7 @@ impl ThreadManager {
                     // The claim is in flight from before its `sending` write
                     // until the adapter answers: a settlement or a rewind in
                     // that window must not surface it as an uncertain row.
-                    let _in_flight = InFlightClaim::new(&self.inner, &message_id);
+                    let in_flight = InFlightClaim::new(&self.inner, &message_id);
                     // The sender's grant and the thread's peer binding, both
                     // confirmed before the session lock, as a dispatch is.
                     let grants = SteerGrants::new(grant.clone(), bound);
@@ -13435,6 +13435,9 @@ impl ThreadManager {
                             // The provider answers later. Until then the claim
                             // is the steering row a client shows in the queue.
                             let mut record = handle.lock().await;
+                            // Transfer responsibility to settlement while the
+                            // record is locked, before it can skip this write.
+                            drop(in_flight);
                             self.inner
                                 .settle_unanswered_steer(&mut record, &steer_tag, &active_turn_id)
                                 .await?;
@@ -14698,7 +14701,7 @@ impl ThreadManager {
             // until the adapter answers, a settlement or a rewind in the window
             // between that write and the adapter call must see the claim as
             // still being written, never as an uncertain row to surface.
-            let _in_flight = InFlightClaim::new(&self.inner, message_id);
+            let in_flight = InFlightClaim::new(&self.inner, message_id);
             // Say durably that the adapter call is starting before it starts.
             // From here on delivery is unknown, so a restart must never put the
             // message back in the queue and send it a second time. If this
@@ -14824,6 +14827,7 @@ impl ThreadManager {
                     // The row stays in the queue page as the steering claim
                     // until the provider answers (ADR-183).
                     let mut record = handle.lock().await;
+                    drop(in_flight);
                     self.inner
                         .settle_unanswered_steer(&mut record, message_id, &active_turn_id)
                         .await?;
@@ -55922,6 +55926,16 @@ mod tests {
         let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
         assert_eq!(queued_texts(&page), ["go left"]);
         assert!(page.queued[0].delivery_unknown && !page.queued[0].steerable);
+
+        // A new message lifts the Stop hold. Only that message can run.
+        let next = manager
+            .send_message(&created.thread_id, "go right".into(), Vec::new())
+            .await
+            .unwrap();
+        assert!(next.queued_message_id.is_none());
+        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(queued_texts(&page), ["go left"]);
+        assert!(page.queued[0].delivery_unknown);
         manager.shutdown().await;
     }
 

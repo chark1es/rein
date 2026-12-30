@@ -14677,9 +14677,8 @@ idle while admitting a follow-up. ACP does not promise concurrent prompt handlin
     result's usage carries into the steer's own result, and only that result ends the turn.
     A steer Claude starts after the held result continues rein's turn.
   - **Declined.** Claude reports `cancelled`, `discarded` or `refused`, or OpenCode
-    reports `session.inbox.cancelled`. The turn can also end interrupted or failed with
-    the steer still unread, which includes a Stop. A Stop after the held result declines
-    the steer at once. In each case `SteerReceipt { accepted: false }` comes before the
+    reports `session.inbox.cancelled`. For Claude, interruption or failure also declines
+    an unread steer. A Stop after Claude's held result declines the steer at once. In each case `SteerReceipt { accepted: false }` comes before the
     end it releases. The daemon puts the message back at the queue front as an ordinary
     row, never as **May have been delivered**: the model never read it. Under a Stop's
     hold it waits there.
@@ -14693,10 +14692,11 @@ idle while admitting a follow-up. ACP does not promise concurrent prompt handlin
   - Until the receipt, the claim stays durably `sending` and is shown as the steering row
     in the queue. `MessageAccepted.steer_pending` marks it, so a client does not read it as
     a fallback.
-- **No receipt and no end.** If the provider process dies, the adapter declines every
-  unread steer when its stream closes. Whatever settles the turn also requeues any steer
-  still waiting, at the queue front. Neither provider persists an unread queued steer, so a
-  new session would not have it. Claude reports `started` before the model reads the
+- **No receipt and no end.** OpenCode can still take a POST after an interrupt, even
+  when rein already saw the execution end. An unanswered steer becomes **May have been
+  delivered** at settlement and never starts automatically. Claude's adapter declines
+  unread steers when its stream closes, and settlement returns any still waiting to the
+  queue front. Claude reports `started` before the model reads the
   message, so the only window where it could have been read is a crash between those two
   steps, which the next turn would show. A steer whose turn settled during its write, and
   which the transport then took, has no such answer: it becomes **May have been delivered** and
