@@ -3619,6 +3619,7 @@ mod tests {
             .prepare_in(&workspace, &["turn_1"])
             .expect("prepare");
         let restore_id = prepared.restore_id().to_owned();
+        apply_restore(&prepared).expect("apply");
         // A journal whose saved root is not the workspace's repo root would
         // write outside the worktree; recovery must refuse it.
         let mut record: serde_json::Value =
@@ -3626,7 +3627,6 @@ mod tests {
         record["root"] =
             serde_json::json!(fixture.dir.path().join("elsewhere").display().to_string());
         fs::write(&prepared.record_path, serde_json::to_vec(&record).unwrap()).unwrap();
-        apply_restore(&prepared).expect("apply");
 
         let pending = read_pending_restore(&fixture.store, &restore_id).expect("read");
         let error = recover_restore(&fixture.store, &pending, false).unwrap_err();
