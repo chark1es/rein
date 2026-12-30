@@ -3,6 +3,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useRef,
@@ -122,16 +123,17 @@ function pointerOf(event: Event): number | "some" | null {
  *
  * `asks`: this component is a request that comes by itself and may take another's
  * place under the pointer. Nobody has read it in its first moment, so a press that
- * begins then is not for it.
+ * begins then is not for it. In a list of them, say what stands above this one (as a
+ * string): when that changes, it has moved to where another one was.
  */
-export function usePress({ asks = false }: { asks?: boolean } = {}) {
+export function usePress({ asks = false }: { asks?: boolean | string } = {}) {
   const { t } = useTranslation("common");
   const pointers = useRef(new Map<number, Press>());
   const keys = useRef(new Map<string, Press>());
   /** When it was there to be read; events count from the same start. */
   const shownAt = useRef(Number.NEGATIVE_INFINITY);
   useEffect(() => {
-    if (asks) shownAt.current = performance.now();
+    if (asks !== false) shownAt.current = performance.now();
   }, [asks]);
 
   // On the window, so that a press that ends elsewhere, or that a scroll takes
@@ -335,4 +337,20 @@ export function usePress({ asks = false }: { asks?: boolean } = {}) {
       },
     }),
   };
+}
+
+/** One row of a list of requests, with a {@link usePress} of its own; `above` as in `asks`. */
+export function AskingRow({
+  above,
+  children,
+}: {
+  above: string;
+  children: (press: ReturnType<typeof usePress>) => ReactNode;
+}): ReactNode {
+  return children(usePress({ asks: above }));
+}
+
+/** What stands above each of `ids`, for {@link AskingRow}. */
+export function aboveIn(ids: readonly string[]): (id: string) => string {
+  return (id) => JSON.stringify(ids.slice(0, ids.indexOf(id)));
 }

@@ -22255,9 +22255,9 @@ early, through one overlay for the whole list.
 - **An ungroup goes by the daemon's join times only.** A join still on its way shows with this device's
   time, which must never be the cutoff. Once that join is answered, a second ungroup names that thread alone
   (`thread_ids`) and goes by the time its computer gave the join, read from there if the row does not say it
-  yet. A later cutoff for the whole group would take out what other devices added in between. If either request
-  fails, what is kept for the retry has the thread too, with the time of its join or, where that is not known, the
-  time by which the join had been answered, on that computer's clock. A daemon that does not read `thread_ids`
+  yet. That is asked before anything else, so that the retry of a failed request has the time of this very join.
+  Where it could not be asked, the thread stays in the group, in sight: by then another device may have put it back.
+  A later cutoff for the whole group would take out what other devices added in between. A daemon that does not read `thread_ids`
   (no `hello.ungroup_members`) is not asked: the thread stays in the group, in sight. An ungroup names the group,
   so a thread that another device moved to another group meanwhile stays there. Taking one thread out goes the
   same way: it names the group on screen at the press. An older daemon, which has no such request, is first asked
@@ -23941,7 +23941,9 @@ hold, buttons that did nothing.
   card, and lets nothing begun within 600 ms at that place act on another button.
 - **Nobody has read a request in its first moment.** Another device can answer one, or it can run out, just as it is
   pressed, and the next takes its place. A press that begins within 600 ms of a card's appearance is not for it and
-  says so (`usePress({ asks: true })`), and a chord does nothing for as long after one card replaced another.
+  says so (`usePress({ asks: true })`). In a list of requests the same goes for a row that moved, since what stands
+  above it changed: waiting devices, pairings, outside agents' sign-ins, guests' messages and workflows' questions.
+  A chord does nothing for as long after one card replaced another.
 - **An answer is decided when its press begins** (`usePress`, ADR-301), also when its card has given way to
   another by the release. The approval's card, a question's choices, a guest's message, a shared tool's card and
   the phone's sheet use it, and so do the other answers: a waiting device, an outside agent's sign-in, an app's

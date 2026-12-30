@@ -28,7 +28,7 @@ import {
   storeForComputer,
 } from "@/features/settingsScope/ScopedPage";
 import type { OutsideAgentLevel, OutsideAgentSignIn, OutsideAgentView } from "@/gen";
-import { usePress } from "@/hooks/use-press";
+import { aboveIn, usePress } from "@/hooks/use-press";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords } from "@/lib/client/errors";
 import { HARNESS_LABELS } from "@/lib/entities";
@@ -136,11 +136,19 @@ function AgentRow({
  * is the client's own choice, so it is labelled as unverified, and no level is
  * preselected: approving needs an explicit choice.
  */
-function SignInCard({ signIn, store }: { signIn: OutsideAgentSignIn; store: AccessStore }) {
+function SignInCard({
+  signIn,
+  store,
+  above,
+}: {
+  signIn: OutsideAgentSignIn;
+  store: AccessStore;
+  above: string;
+}) {
   const { t } = useTranslation(["settings", "common"]);
   const [level, setLevel] = useState<OutsideAgentLevel | null>(null);
   const busy = store.useAccess((state) => Boolean(state.pending[signIn.request_id]));
-  const press = usePress();
+  const press = usePress({ asks: above });
   const about = (what: string) =>
     JSON.stringify([signIn.request_id, signIn.client_name, signIn.redirect_origin, what]);
   return (
@@ -512,7 +520,12 @@ function ComputerOutsideAgents({ part }: { part: SettingsComputer }) {
             <div className="mt-4">
               <h3 className="mt-0 mx-0 mb-2 text-sm font-semibold">{t("access.waiting")}</h3>
               {signIns.map((signIn) => (
-                <SignInCard key={signIn.request_id} signIn={signIn} store={store} />
+                <SignInCard
+                  key={signIn.request_id}
+                  signIn={signIn}
+                  store={store}
+                  above={aboveIn(signIns.map((each) => each.request_id))(signIn.request_id)}
+                />
               ))}
             </div>
           ) : null}

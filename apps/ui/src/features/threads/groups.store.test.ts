@@ -625,32 +625,31 @@ describe("thread group writes across computers (ADR-145)", () => {
       expect(groups.pendingGroupWrites()).toEqual([]);
     });
 
-    it("keeps the one that was joining for the retry, also when nothing got through at all", async () => {
+    it.each([
+      // Asked at once, so another device's later join is not taken for it.
+      ["goes by the join itself", false, [T2, T3]],
+      ["leaves it where nobody could say when it joined", true, [T2]],
+    ])("%s in the retry, when no request got through", async (_what, unsaid, times) => {
       const others = fake.overrides.local;
       let isDown = true;
       fake.overrides.local = (body) => {
         if (isDown && body.type === "ungroup_threads") throw new Error("disk full");
+        if (isDown && unsaid && body.type === "get_thread") throw new Error("disk full");
         return others?.(body);
       };
-      const pressed = Date.now();
       const joining = groups.setThreadsGroup(["t_new"], beta);
       const leaving = groups.ungroupThreadGroup(group());
       await settle();
       answer({ type: "ack" });
       expect(await joining).toBe(true);
       expect(await leaving).toBe(false);
-      // Its row has not come and nobody could ask when it joined: by now, it had.
-      expect(sent("local", "get_thread")).toEqual([]);
       isDown = false;
+      const failed = ungroups().length;
       later(16_000);
       runSync();
       await settle();
       await settle();
-      const last = sent("local", "ungroup_threads").at(-1);
-      expect(last).toMatchObject({ group_id: "g1", thread_ids: ["t_new"] });
-      const by = Date.parse(String(last?.joined_before)) - pressed;
-      expect(by).toBeGreaterThanOrEqual(0);
-      expect(by).toBeLessThan(16_000);
+      expect(ungroups().slice(failed)).toEqual(times);
       expect(groups.pendingGroupWrites()).toEqual([]);
     });
 
