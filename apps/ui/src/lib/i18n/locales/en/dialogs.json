@@ -100,6 +100,7 @@
     "checkStart": "Check on the earlier start",
     "savedStart": "An earlier start here may still be running: “{{prompt}}”. Start checks on it before anything new is sent.",
     "reconnectToStart": "Reconnect to start a thread.",
+    "otherComputer": "Another computer answers here now, so nothing was started. Your draft stays with the first one.",
     "noHostAvailable": "No online host is available.",
     "describeFirst": "Describe the task first.",
     "chatTitle": "New chat",

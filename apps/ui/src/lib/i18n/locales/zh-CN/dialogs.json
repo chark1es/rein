@@ -99,6 +99,7 @@
     "checkStart": "查看之前的启动",
     "savedStart": "此处之前的一次启动可能仍在进行：“{{prompt}}”。点击开始会先查看它，再发送新的内容。",
     "reconnectToStart": "重新连接后才能开始对话。",
+    "otherComputer": "现在由另一台电脑响应，因此没有启动任何内容。你的草稿仍属于原来的电脑。",
     "noHostAvailable": "没有可用的在线主机。",
     "describeFirst": "请先描述任务。",
     "chatTitle": "新聊天",

@@ -101,6 +101,7 @@
     "checkStart": "Comprobar el inicio anterior",
     "savedStart": "Puede que un inicio anterior siga en marcha aquí: «{{prompt}}». Iniciar lo comprueba antes de enviar nada nuevo.",
     "reconnectToStart": "Vuelve a conectarte para iniciar un hilo.",
+    "otherComputer": "Ahora responde otro equipo, así que no se inició nada. Tu borrador se queda con el primero.",
     "noHostAvailable": "No hay ningún host en línea disponible.",
     "describeFirst": "Describe primero la tarea.",
     "chatTitle": "Nuevo chat",

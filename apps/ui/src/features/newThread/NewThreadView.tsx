@@ -136,7 +136,7 @@ import { DEFAULT_NEW_THREAD_WORKSPACE, drafts, normalizeWorkspace } from "@/lib/
 import { HARNESS_LABELS } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { hostEnabled } from "@/lib/host-switch";
-import { newThreadHost } from "@/lib/keptHost";
+import { mayGoTo, newThreadHost } from "@/lib/keptHost";
 import { shortcutText } from "@/lib/keybindings";
 import { trimMessage } from "@/lib/messageText";
 import {
@@ -1422,6 +1422,13 @@ export function NewThreadView() {
     // The person put another draft in its place meanwhile: the words from the
     // press and the files there now are of two.
     if (slotMoves(slotOf(draft)) !== moves) return;
+    // Nor may another computer have taken the place of the one it was written for: it can
+    // go by the same name, and the start would be bound to it from here on (ADR-323).
+    const computer = clientFor(preset.machine ?? getState().focus);
+    if (computer && !mayGoTo(slotHostOf(draft), computer)) {
+      pushToast({ variant: "info", title: t("newThread.otherComputer") });
+      return;
+    }
     // A pull request's words belong to its worktree. When another window
     // changed the draft, what is on screen may be about another one.
     if (pull && !isAsLoaded(slotOf(draft))) {
