@@ -69,6 +69,10 @@ A side chat is a quick question about a thread that does not add to it. It start
 latest finished turn, sees the conversation up to there, and runs on the same harness, model,
 folder and permissions. The thread keeps working meanwhile.
 
+With `side_chat_start_ids` in the hello, give each `StartSideChat` a fresh `start_id` and reuse it
+if the answer is lost. Retrying returns the side chat that took that question. A second question,
+even with the same words, needs a new id.
+
 - **Start one:** send `/btw <question>` or `/side <question>` from the thread's composer, choose
   **Ask a side question…** in the `/` menu, the thread menu or the palette. Asked from another
   thread's menu or the palette, it opens that thread first, so the new side chat is on screen.

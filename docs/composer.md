@@ -274,6 +274,12 @@ The picker chords open the composer's controls: model `⌘⌥M`, reasoning effor
 
 ## Follow-ups, the queue and the outbox
 
+With `turn_runtime_modes` in the hello, a summary names the running turn's `turn_runtime_mode`.
+The thread's `runtime_mode` can already be the choice for the next turn. With
+`queue_message_revisions`, a queued row includes its sender's `client_message_id` when supplied.
+Send its `revision` as `expected_revision` beside `action` in `QueueMessage`. On `conflict`, keep
+the person's words and show the changed queue before asking again.
+
 Settings → Chat chooses **Queue** (the default) or **Steer** while the agent works.
 Cmd/Ctrl+Enter uses the other action. Add Shift when Enter inserts a new line.
 

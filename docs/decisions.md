@@ -23478,3 +23478,41 @@ it or takes it over like any other.
   threads start in, and the last project drafted in, follow the same rule.
 - **Which folders are closed in the sidebar, and their own order, still go by host name and path.** That is how the
   list looks, not words, and a name shared by two computers only folds a folder on both.
+
+## ADR-324: The daemon compares what the app saw
+
+**Status** Accepted. Extends ADR-062, ADR-094 and ADR-322.
+
+### Context
+
+Two devices can act on the same queued message. By the time the second asks to send it, the first may
+have replaced the text. Refreshing before the send leaves the same gap. A Linear team or Jira project
+can change while an issue is being written. And restoring a backup can put different turns under the
+sequence numbers a device remembers, even with the same journal id.
+
+### Decision
+
+- A queue action can name the revision of that message. The daemon checks it under the lock that
+  edits, removes, moves or claims the row, including after waiting for a session or attachments.
+  An edit or a change in delivery certainty changes that revision. The sender's message id stays
+  with the row. Another message moving in the queue leaves this revision alone.
+- The account and destination of a new issue can travel with the request. The daemon compares
+  them with the mapping it uses to make the call. A changed or missing mapping and a stale queue
+  action both give `conflict`. The app can keep the draft while the person checks the new state.
+- A side question can carry a start id. Concurrent retries join one start. The question and the
+  id are saved together, so a lost answer finds the same conversation after a restart. A fork
+  alone proves nothing about whether its first question was sent.
+- At startup, before recovery writes, the journal records the last sequence still present for
+  the preceding boot and opens the new one in the same transaction. A cursor from that boot
+  counts only through that boundary. A cursor from an unknown boot asks for a snapshot too.
+  This costs a write at startup and no extra writes per event.
+- The running turn's permission mode comes from its session, within its ceiling. A launch uses
+  the mode in its launch request. Codex takes its policy with the prompt. Other sessions take
+  a live change when the adapter confirms it. A deferred choice belongs to a later session.
+
+### Consequences
+
+These checks are optional and advertised in the hello. Older peers keep their existing behaviour.
+Clients have to keep each cursor with the boot that issued it. Changing that id on receipt of a new
+hello would bless exactly the history that needs checking. A restored backup taken at 100 still
+refuses the old boot's 120 after different work has reached 125. A normal restart can replay the gap.
