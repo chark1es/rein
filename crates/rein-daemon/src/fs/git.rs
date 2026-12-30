@@ -39,9 +39,12 @@ impl StatusMap {
     pub fn for_directory(&self, rel: &str) -> Option<GitFileStatus> {
         let prefix = format!("{}/", rel.trim_end_matches('/'));
         let mut best: Option<GitFileStatus> = None;
-        for (path, status) in &self.statuses {
+        for (path, status) in self.statuses.range(prefix.clone()..) {
             if !path.starts_with(&prefix) {
-                continue;
+                break;
+            }
+            if *status == GitFileStatus::Conflicted {
+                return Some(*status);
             }
             if best.map(|current| priority(*status) > priority(current)) != Some(false) {
                 best = Some(*status);
@@ -458,6 +461,9 @@ mod tests {
         statuses.insert("src/a.ts".to_owned(), GitFileStatus::Untracked);
         statuses.insert("src/b.ts".to_owned(), GitFileStatus::Modified);
         statuses.insert("docs/readme.md".to_owned(), GitFileStatus::Added);
+        statuses.insert("apple/x".to_owned(), GitFileStatus::Conflicted);
+        statuses.insert("app/sub/x".to_owned(), GitFileStatus::Deleted);
+        statuses.insert("apple/a".to_owned(), GitFileStatus::Untracked);
         let map = StatusMap {
             statuses,
             repo_root: None,
@@ -465,5 +471,8 @@ mod tests {
         assert_eq!(map.for_directory("src"), Some(GitFileStatus::Modified));
         assert_eq!(map.for_directory("docs"), Some(GitFileStatus::Added));
         assert_eq!(map.for_directory("other"), None);
+        assert_eq!(map.for_directory("app"), Some(GitFileStatus::Deleted));
+        assert_eq!(map.for_directory("app/sub/"), Some(GitFileStatus::Deleted));
+        assert_eq!(map.for_directory("apple"), Some(GitFileStatus::Conflicted));
     }
 }
