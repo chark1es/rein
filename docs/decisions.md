@@ -22928,3 +22928,53 @@ startup code names one text in seven.
 - Some rules of the composer and the pages remain in `quiet.css` away from the rest of their block.
 - A screen that uses a shared class has to import its sheet. `styles/screenSheets.test.ts` says which.
 - A text that startup code needs goes in `threadShell`; `bundle:check` fails when it reads `thread`.
+
+## ADR-322: An answer goes to the request that was on screen, and no protection is claimed that is not in force
+
+**Status:** accepted. Extends ADR-266, ADR-296, ADR-299, ADR-310, ADR-318 and ADR-319.
+
+### Context
+
+A review of everything that lets an agent or a forge act found eight gaps of two kinds. An answer could reach
+a request nobody had read: the palette's Approve moved on to the next one, a held Enter pressed the Approve
+that had just got the focus back, a chord went past a floating card. And the interface could claim a safety
+that was not there: a stricter mode while the turn still ran in the looser one, a merge confirmed before a
+hold, buttons that did nothing.
+
+### Decision
+
+- **A command that answers is bound to its request when it is offered.** The palette notes the approval whose
+  card can be seen as it opens. Its Approve and Deny go when that one is settled, and never move to the next.
+- **The chords belong to the thread's card only.** They stand down while the focus is in any other request, a
+  floating notice or a toast, and under the composer's suggestions.
+- **A held key presses only what it was pressed on.** `keepFocus` drops the repeats of `Enter` and `Space` when
+  the focus has moved since. That covers every dialog and menu, the UI kit's own included, which no rule about
+  single places could.
+- **Code that returns the focus without knowing to what never picks a button** (`focusBack`, `focusAgain`). The
+  opener of a dialog does get it back, as people and screen readers expect, except from inside a request's
+  card. An editor that closes goes back to its own Edit button as before: that button answers nothing.
+- **A thread's mode and its running turn's are two things.** `turnModes.ts` follows the summaries of all threads
+  and remembers what each running turn may still have. Codex carries the mode with every turn it starts, so it
+  is the next turn's. Claude Code confirms the change on the running session; only Plan can wait for a fresh
+  one. For OpenCode, whose running turn may not read its rules again, and for ACP agents, some of which take a
+  mode only when they start, nobody can say. There, and while a session may still be starting, the looser of
+  the two modes is named. That can be too careful, never too reassuring.
+- **A re-run names its commit.** `ForgeRerunChecks.expected_head` is optional, and `ForgeChecks.rerun.at_head`
+  says that the daemon reads it. An older daemon is asked as before, and the page says that the newest commit
+  runs.
+- **Any hold takes the first press of a confirmation back,** also one that ends as it began.
+- **A saved copy says that it is one.** Its answers are held with the reason, on the card and on the phone.
+
+### Consequences
+
+- When a turn ends, the control can go from one mode's name to another's, and its width with it: the change is
+  real then. Nothing moves before.
+- Of a turn whose mode was changed before this app first heard of it, nothing is known, and the thread's mode is
+  shown. That needs the daemon: an optional `turn_runtime_mode` in `ThreadSummary`, the mode the session of the
+  running turn really has (`session_settings.runtime_mode`, clamped by the turn's ceiling), absent while no turn
+  runs. With it the guesses for OpenCode and ACP agents would go as well.
+- A project's issue tracker can still change between the last check and the creation of an issue. The daemon has
+  to compare: `LinearCreateIssue` would carry an optional `expected` with `account_id` and `team_id`,
+  `JiraCreateIssue` one with `account_id` and the project's id, each checked against the mapping that is used,
+  and refused with `conflict`. The tracker's capabilities would say that the field is read, since an older
+  daemon ignores it.
