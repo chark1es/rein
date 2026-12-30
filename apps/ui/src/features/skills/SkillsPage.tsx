@@ -38,6 +38,7 @@ import { SkillAddDialog, SkillDetailsDialog, SkillImportDialog } from "./SkillDi
 import {
   ensureSkillEvents,
   loadSkills,
+  reportKey,
   resolveSkillConflict,
   resolveSkillDuplicate,
   useSkills,
@@ -425,7 +426,9 @@ export function SkillsPage() {
   const isPhone = useIsPhone();
   const localHost = useApp((state) => state.localHostId);
   const inventory = useSkills((state) => (state.host === localHost ? state.inventory : null));
-  const report = useSkills((state) => (localHost ? state.bulkReports.get(localHost) : undefined));
+  const report = useSkills((state) =>
+    localHost ? state.bulkReports.get(reportKey(localHost)) : undefined,
+  );
   const loading = useSkills((state) => state.loading);
   const error = useSkills((state) => state.error);
   const errorAction = useSkills((state) => state.errorAction);
@@ -538,7 +541,8 @@ export function SkillsPage() {
                 </div>
               ) : (
                 <InstalledSkills
-                  key={localHost}
+                  // What is picked here is this computer's.
+                  key={localHost ? reportKey(localHost) : null}
                   skills={skills}
                   report={report}
                   isPhone={isPhone}

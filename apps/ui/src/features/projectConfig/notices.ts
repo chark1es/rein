@@ -9,8 +9,22 @@
  */
 
 import type { ProjectActionRun } from "@/gen";
+import { machineName } from "@/hooks/use-inbox-input";
+import type { ReinClient } from "@/lib/client/client";
 import { i18n } from "@/lib/i18n";
-import { closeNewThread, collapsePreview, getState, openThread, setUi } from "@/lib/store/appStore";
+import {
+  clientFor,
+  clientMachineKey,
+  closeNewThread,
+  collapsePreview,
+  frontMachine,
+  getState,
+  openThread,
+  setUi,
+  sliceFor,
+} from "@/lib/store/appStore";
+import { type MachineKey, scopedThreadId } from "@/lib/store/machines";
+import { ownedKey, pageOwner } from "@/lib/store/pageOwner";
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
 import { showTerminal } from "../terminal/attachQueue";
 import { openReview } from "./store";
@@ -39,12 +53,30 @@ function revealThreadPanel(threadId: string): void {
 }
 
 /**
- * Shows a run's terminal in its thread's terminal panel, revealing the panel
- * first; the panel opens and takes the terminal when it mounts.
+ * The computer a run is on: how it is reached, and which one that was. Hosts, folders
+ * and threads can be named alike on two.
  */
-export function showRunOutput(run: ProjectActionRun): void {
+type Place = { machine: MachineKey; owner: string };
+const placeOf = (machine: MachineKey): Place => ({ machine, owner: pageOwner(machine) });
+
+/** Whether that computer is still there. Says so when it is not, for a press on a notice. */
+function isThere({ machine, owner }: Place): boolean {
+  if (clientFor(machine) !== null && pageOwner(machine) === owner) return true;
+  pushToast({ variant: "error", title: i18n.t("shell:errors.notConnected.message") });
+  return false;
+}
+
+/**
+ * Shows a run's terminal in its thread's terminal panel, revealing the panel
+ * first; the panel opens and takes the terminal when it mounts. A run on a computer
+ * that is not in front brings that one there.
+ */
+export function showRunOutput(run: ProjectActionRun, on?: Place): void {
   if (!run.terminal_id || !run.thread_id) return;
-  revealThreadPanel(run.thread_id);
+  const isFront = !on || on.machine === frontMachine();
+  if (on && !isThere(on)) return;
+  revealThreadPanel(isFront ? run.thread_id : scopedThreadId(on.machine, run.thread_id));
+  if (on && on.machine !== frontMachine()) return;
   showTerminal({ threadId: run.thread_id, terminalId: run.terminal_id, label: run.action });
 }
 
@@ -65,6 +97,19 @@ export function failureTitle(run: ProjectActionRun): string {
   });
 }
 
+/** Opens the review of a run's file on its own computer, in front or not. */
+function review(run: ProjectActionRun, on: Place): void {
+  if (!isThere(on)) return;
+  const file = { host: run.host, path: run.cwd };
+  if (on.machine === frontMachine()) {
+    openReview(file, run.thread_id ?? null);
+    return;
+  }
+  const client = clientFor(on.machine);
+  const name = machineName(on.machine, getState().machines[on.machine]?.name || undefined);
+  if (client) openReview({ ...file, client, computer: name });
+}
+
 /** How long skips of one file's commands keep adding to one toast. */
 const SKIP_GROUP_MS = 60_000;
 
@@ -82,8 +127,8 @@ type SkipGroup = {
  */
 const skipGroups = new Map<string, SkipGroup>();
 
-function noticeSkip(run: ProjectActionRun): void {
-  const key = [run.host, run.project_path ?? run.cwd, run.config_hash ?? ""].join("\u0000");
+function noticeSkip(run: ProjectActionRun, on: Place): void {
+  const key = ownedKey(on.owner, run.host, run.project_path ?? run.cwd, run.config_hash);
   const now = Date.now();
   let group = skipGroups.get(key);
   if (!group || now - group.at > SKIP_GROUP_MS) {
@@ -95,7 +140,7 @@ function noticeSkip(run: ProjectActionRun): void {
   if (run.thread_id) group.threads.add(run.thread_id);
   const many = group.runs.size > 1;
   const onlyThread = group.threads.size === 1 ? [...group.threads][0] : undefined;
-  const threadTitle = onlyThread ? getState().threads[onlyThread]?.title : undefined;
+  const threadTitle = onlyThread ? sliceFor(on.machine)?.threads[onlyThread]?.title : undefined;
   const description =
     group.threads.size > 1
       ? i18n.t("thread:projectActions.toast.inThreads", { count: group.threads.size })
@@ -110,7 +155,7 @@ function noticeSkip(run: ProjectActionRun): void {
     ...(description ? { description } : {}),
     action: {
       label: i18n.t("thread:projectActions.review"),
-      onClick: () => openReview({ host: run.host, path: run.cwd }, run.thread_id ?? null),
+      onClick: () => review(run, on),
     },
   });
 }
@@ -118,14 +163,18 @@ function noticeSkip(run: ProjectActionRun): void {
 /**
  * One toast for an automatic run that just failed or was skipped, with the
  * way to its output or to the review; skips of one unapproved file share
- * one. The store decides when a run needs one.
+ * one. The store decides when a run needs one, and says whose it is.
  */
-export function noticeProjectActionRun(run: ProjectActionRun): void {
+export function noticeProjectActionRun(run: ProjectActionRun, client?: ReinClient): void {
+  const machine = client ? clientMachineKey(client) : frontMachine();
+  // A connection that is no longer anybody's.
+  if (machine === null) return;
+  const on = placeOf(machine);
   if (run.skipped === "untrusted") {
-    noticeSkip(run);
+    noticeSkip(run, on);
     return;
   }
-  const thread = run.thread_id ? getState().threads[run.thread_id] : undefined;
+  const thread = run.thread_id ? sliceFor(machine)?.threads[run.thread_id] : undefined;
   const description = thread?.title;
   pushToast({
     variant: "error",
@@ -135,7 +184,7 @@ export function noticeProjectActionRun(run: ProjectActionRun): void {
       ? {
           action: {
             label: i18n.t("thread:projectActions.showOutput"),
-            onClick: () => showRunOutput(run),
+            onClick: () => showRunOutput(run, on),
           },
         }
       : {}),

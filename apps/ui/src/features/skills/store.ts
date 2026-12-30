@@ -26,10 +26,12 @@ import {
   loadSkills,
   normalise,
   normaliseSkill,
+  reportKey,
   type SkillAction,
   type SkillChangeResult,
   send,
   set,
+  skillsHere,
   skillsHost,
   state,
 } from "./inventory";
@@ -40,6 +42,7 @@ export {
   getSkillsState,
   isSkillOn,
   loadSkills,
+  reportKey,
   resetSkillsStore,
   type SkillAction,
   type SkillChangeResult,
@@ -86,6 +89,7 @@ export async function addSkill(input: {
 }): Promise<SkillSummary | null> {
   const host = skillsHost();
   if (!host) return null;
+  const { set } = skillsHere(host);
   try {
     const response = await send({
       type: "skills_add",
@@ -119,6 +123,7 @@ export async function addSkill(input: {
 export async function updateSkill(skillId: string, source: SkillSource): Promise<boolean> {
   const host = skillsHost();
   if (!host) return false;
+  const { set } = skillsHere(host);
   try {
     const response = await send({ type: "skills_update", host, skill_id: skillId, source });
     if (response.type !== "skill_added") {
@@ -161,9 +166,9 @@ async function requestSkillSwitch(
 
 export function clearSkillReport(): void {
   const host = skillsHost();
-  if (!host || state.host !== host || !state.bulkReports.has(host)) return;
+  if (!host || state.host !== host || !state.bulkReports.has(reportKey(host))) return;
   const bulkReports = new Map(state.bulkReports);
-  bulkReports.delete(host);
+  bulkReports.delete(reportKey(host));
   set({ bulkReports });
 }
 
@@ -189,7 +194,7 @@ export async function changeSkills(
   const rows = state.inventory.skills.filter((skill) => selected.has(skill.id));
   if (!rows.length) return null;
 
-  const { current, latest, finish } = beginBulkChange(host);
+  const { place, current, latest, finish } = beginBulkChange(host);
   const changes = new Map<string, SkillSummary | null>();
   const failures: SkillChangeResult["failures"] = [];
   const queue = rows.values();
@@ -217,8 +222,8 @@ export async function changeSkills(
     if (!latest()) return null;
     const result = { action, succeeded: changes.size, failures };
     const bulkReports = new Map(state.bulkReports);
-    if (failures.length) bulkReports.set(host, result);
-    else bulkReports.delete(host);
+    if (failures.length) bulkReports.set(place, result);
+    else bulkReports.delete(place);
     if (!current() || !state.inventory) {
       set({ bulkReports });
       return null;
@@ -238,6 +243,7 @@ export async function changeSkills(
 export async function removeSkill(skillId: string): Promise<boolean> {
   const host = skillsHost();
   if (!host || state.host !== host || !state.inventory || state.bulkBusy) return false;
+  const { set, isHere } = skillsHere(host);
   const before = state.inventory;
   const key = `${skillId}:remove`;
   if (state.pending[key]) return false;
@@ -253,7 +259,7 @@ export async function removeSkill(skillId: string): Promise<boolean> {
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    if (state.host !== host) return false;
+    if (!isHere()) return false;
     set({ inventory: before });
     pushToast({
       title: i18n.t("library:skills.removeFailed"),
@@ -281,6 +287,7 @@ export async function setSkillEnabled(
 ): Promise<boolean> {
   const host = skillsHost();
   if (!host || state.host !== host || !state.inventory || state.bulkBusy) return false;
+  const { set, isHere } = skillsHere(host);
   const before = state.inventory;
   const optimism = state.inventory.skills.map((skill) => {
     if (skill.id !== skillId) return skill;
@@ -315,12 +322,12 @@ export async function setSkillEnabled(
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not the updated skill.`);
     }
-    if (state.host !== host) return false;
+    if (!isHere()) return false;
     set({ inventory: replaceSkill(response.skill), checkedAt: Date.now() });
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    if (state.host !== host) return false;
+    if (!isHere()) return false;
     set({ inventory: before });
     const skill = before.skills.find((entry) => entry.id === skillId);
     pushToast({
@@ -343,6 +350,7 @@ export async function setSkillEnabled(
 export async function setSkillOn(skillId: string, on: boolean): Promise<boolean> {
   const host = skillsHost();
   if (!host || state.host !== host || !state.inventory || state.bulkBusy) return false;
+  const { set, isHere } = skillsHere(host);
   const before = state.inventory;
   const available = new Set(
     before.harnesses.filter((entry) => entry.detected).map((entry) => entry.harness),
@@ -365,12 +373,12 @@ export async function setSkillOn(skillId: string, on: boolean): Promise<boolean>
   });
   try {
     const skill = await requestSkillSwitch(host, skillId, on);
-    if (state.host !== host) return false;
+    if (!isHere()) return false;
     set({ inventory: replaceSkill(skill), checkedAt: Date.now() });
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    if (state.host !== host) return false;
+    if (!isHere()) return false;
     set({ inventory: before });
     const name = before.skills.find((entry) => entry.id === skillId)?.name ?? skillId;
     pushToast({
@@ -390,6 +398,7 @@ export async function setSkillOn(skillId: string, on: boolean): Promise<boolean>
 export async function resolveSkillDuplicate(name: string, keepPath: string): Promise<boolean> {
   const host = skillsHost();
   if (!host) return false;
+  const { set } = skillsHere(host);
   const key = `duplicate:${name}`;
   set({ pending: { ...state.pending, [key]: true } });
   try {
@@ -473,6 +482,7 @@ export async function previewSkillImport(
     options.onError?.(clientProto("unsupported", "noHost"));
     return null;
   }
+  const { set } = skillsHere(host);
   set({ previewing: true });
   try {
     const response = await send({ type: "skills_import_preview", host });
@@ -512,6 +522,7 @@ export async function commitSkillImport(
 ): Promise<boolean> {
   const host = skillsHost();
   if (!host || candidateIds.length === 0) return false;
+  const { set } = skillsHere(host);
   try {
     await send({
       type: "skills_import_commit",
@@ -570,6 +581,7 @@ export async function setSkillsManaged(input: {
 }): Promise<boolean> {
   const host = skillsHost();
   if (!host) return false;
+  const { set } = skillsHere(host);
   try {
     const response = await send({
       type: "skills_set_managed",
@@ -612,6 +624,7 @@ export async function setSkillsManaged(input: {
 export async function setManagedSkillsLabs(enabled: boolean): Promise<boolean> {
   const host = skillsHost();
   if (!host) return false;
+  const { set } = skillsHere(host);
   set({ pending: { ...state.pending, labs: true } });
   try {
     const response = await send({ type: "skills_set_managed_labs", host, enabled });
@@ -645,6 +658,7 @@ export async function actOnDisabledSkill(
 ): Promise<boolean> {
   const host = skillsHost();
   if (!host) return false;
+  const { set } = skillsHere(host);
   const name = state.inventory?.disabled.find((entry) => entry.id === entryId)?.name ?? entryId;
   try {
     const response = await send({
@@ -681,6 +695,7 @@ export async function resolveSkillConflict(
 ): Promise<boolean> {
   const host = skillsHost();
   if (!host) return false;
+  const { set } = skillsHere(host);
   // The conflict leaves the list once settled; name it before that.
   const name = state.conflicts.find((conflict) => conflict.id === conflictId)?.name ?? conflictId;
   try {
@@ -707,6 +722,7 @@ export async function diffSkill(
 ): Promise<SkillDiff | null> {
   const host = skillsHost();
   if (!host) return null;
+  const { set } = skillsHere(host);
   try {
     const response = await send({
       type: "skills_diff",

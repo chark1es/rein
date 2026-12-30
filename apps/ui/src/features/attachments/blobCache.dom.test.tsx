@@ -6,6 +6,7 @@ import { runAccountTeardowns } from "@/features/remote/accountTeardown";
 import type { ReinClient } from "@/lib/client/client";
 import { ensureNamespaces } from "@/lib/i18n";
 import { memoryBackend } from "@/lib/store/cache/backend";
+import { tellThreadsForgotten } from "@/lib/store/cache/forgotten";
 import { ImageCache } from "@/lib/store/cache/imageCache";
 import {
   forgetSavedThreads,
@@ -158,6 +159,23 @@ describe("useBlobUrl with the session cache", () => {
 
     runAccountTeardowns();
     expect(blobCacheStats().entries).toBe(0);
+  });
+
+  it("lets go of all of it once a computer is removed, and keeps nothing that comes after", async () => {
+    const first = cachedBlob(daemon.client, "a");
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    daemon.finishAll();
+    await first;
+    const late = cachedBlob(daemon.client, "b");
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    expect(blobCacheStats()).toMatchObject({ entries: 1, inFlight: 1 });
+
+    tellThreadsForgotten((target) => target === "machine:m_gone");
+    expect(blobCacheStats().entries).toBe(0);
+    daemon.finishAll();
+    // Who waited for it still gets it.
+    expect((await late).size).toBe(4);
+    expect(blobCacheStats()).toEqual({ entries: 0, bytes: 0, inFlight: 0 });
   });
 
   it("shares one download between two images of the same blob", async () => {

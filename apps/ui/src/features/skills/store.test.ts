@@ -14,6 +14,7 @@ import {
   isSkillOn,
   loadSkills,
   removeSkill,
+  reportKey,
   resetSkillsStore,
   resolveSkillConflict,
   resolveSkillDuplicate,
@@ -584,7 +585,7 @@ describe("bulk changes", () => {
     await loadSkills();
     const result = await changeSkills("disable", ["0", "1"]);
     expect(result?.failures.map((f) => f.id)).toEqual(["1"]);
-    expect(getSkillsState().bulkReports.get("atlas")).toBe(result);
+    expect(getSkillsState().bulkReports.get(reportKey("atlas"))).toBe(result);
     expect(getSkillsState().inventory?.skills.map(isSkillOn)).toEqual([
       false,
       true,
@@ -608,10 +609,10 @@ describe("bulk changes", () => {
     });
     await loadSkills();
     await changeSkills("remove", ["1"]);
-    expect(getSkillsState().bulkReports.get("atlas")?.failures[0]?.id).toBe("1");
+    expect(getSkillsState().bulkReports.get(reportKey("atlas"))?.failures[0]?.id).toBe("1");
     refuse = false;
     await changeSkills("remove", ["1"]);
-    expect(getSkillsState().bulkReports.has("atlas")).toBe(false);
+    expect(getSkillsState().bulkReports.has(reportKey("atlas"))).toBe(false);
   });
 
   it("does not let an older refresh put a removed row back", async () => {
@@ -668,7 +669,7 @@ describe("bulk changes", () => {
     expect(writes.length).toBeLessThan(rows.length);
     expect(new Set(writes)).toEqual(new Set(["atlas"]));
     expect(getSkillsState().inventory?.skills.map((s) => s.name)).toEqual(["other"]);
-    expect(getSkillsState().bulkReports.has("orion")).toBe(false);
-    expect(getSkillsState().bulkReports.get("atlas")?.failures[0]?.id).toBe("1");
+    expect(getSkillsState().bulkReports.has(reportKey("orion"))).toBe(false);
+    expect(getSkillsState().bulkReports.get(reportKey("atlas"))?.failures[0]?.id).toBe("1");
   });
 });
