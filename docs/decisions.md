@@ -1797,7 +1797,9 @@ full parse streams one JSONL record at a time and names only the fields it keeps
 so a megabyte-sized attachment or tool result is read past instead of being
 loaded or deciding that the line is malformed. A Codex rollout that was rewound
 declares a byte prefix of the rollout it replaced; the prefix streams before the
-rollout's own records, under the same limits.
+rollout's own records, under the same limits. Each prefix must identify the
+referenced session in the stream being read. A chained rewind names a rollout
+of that session, so the trailing rollout id alone cannot identify the thread.
 
 An imported thread is an ordinary thread whose transcript is journaled as message
 items and whose `ThreadMeta` carries the imported origin. That origin holds only

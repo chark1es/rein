@@ -52,11 +52,19 @@ use super::{
 const MAX_HISTORY_CHAIN: usize = 32;
 
 /// A rewound rollout's inherited prefix.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct HistoryBase {
     thread_id: String,
     /// Bytes of the replaced rollout, from its start, to stream first.
     end_byte_offset: u64,
+}
+
+/// Compare the first session header again on the stream we actually import.
+/// A replaced file must not contribute messages or point at another base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RolloutHeader {
+    session_id: Option<String>,
+    base: Option<HistoryBase>,
 }
 
 /// Reads just enough of a rollout to group it by folder.
@@ -205,6 +213,13 @@ impl TranscriptRecord {
             .map(str::to_owned)
     }
 
+    fn header(&self) -> RolloutHeader {
+        RolloutHeader {
+            session_id: self.session_id(),
+            base: self.payload.as_ref().and_then(Payload::history_base),
+        }
+    }
+
     /// The first line of what the person asked, from a canonical user event:
     /// a response copy may hold setup context instead.
     fn prompt_title(&self) -> Option<String> {
@@ -277,12 +292,16 @@ pub(super) fn parse_with_budget(
     }
     drop(records);
     let Some(base) = base else {
-        stream_records(reader, &mut parser, true)?;
+        stream_records(reader, &mut parser, true, None)?;
         return parser.finish(path);
     };
     drop(reader);
+    let header = RolloutHeader {
+        session_id: parser.session_id.take(),
+        base: Some(base.clone()),
+    };
     parser = RolloutParser::new(fallback);
-    let prefixes = inherited_rollouts(path, base, bytes)?;
+    let prefixes = inherited_rollouts(path, header.session_id.as_deref(), base, bytes)?;
     for prefix in prefixes.iter().rev() {
         // An inherited record counts toward the same record and text limits as
         // the rollout's own records.
@@ -299,7 +318,7 @@ pub(super) fn parse_with_budget(
             Err(reason) => return Err(reason),
         }
     }
-    stream_records(bytes.open(path)?, &mut parser, true)?;
+    stream_records(bytes.open(path)?, &mut parser, true, Some(&header))?;
     parser.finish(path)
 }
 
@@ -316,7 +335,7 @@ fn read_prefix(
     }
     let mut reader = bytes.open(&prefix.path)?;
     let mut part = reader.by_ref().take(prefix.end_byte_offset);
-    stream_records(&mut part, parser, false)?;
+    stream_records(&mut part, parser, false, Some(&prefix.header))?;
     if part.limit() != 0 {
         return Err(SkipReason::Unreadable);
     }
@@ -331,10 +350,20 @@ fn stream_records(
     reader: impl std::io::BufRead,
     parser: &mut RolloutParser,
     take_session_id: bool,
+    mut expected: Option<&RolloutHeader>,
 ) -> Result<(), SkipReason> {
     let mut records = RecordReader::new(reader);
-    while let Some(record) = parser.budget.next(&mut records)? {
+    while let Some(record) = parser.budget.next::<TranscriptRecord>(&mut records)? {
+        if record.kind.as_deref() == Some("session_meta")
+            && let Some(header) = expected.take()
+            && &record.header() != header
+        {
+            return Err(SkipReason::DifferentSession);
+        }
         parser.consume(record, take_session_id)?;
+    }
+    if expected.is_some() {
+        return Err(SkipReason::DifferentSession);
     }
     Ok(())
 }
@@ -343,6 +372,7 @@ fn stream_records(
 #[derive(Clone, Debug)]
 struct InheritedRollout {
     path: PathBuf,
+    header: RolloutHeader,
     end_byte_offset: u64,
 }
 
@@ -352,13 +382,14 @@ struct InheritedRollout {
 /// prefixes it could resolve, which is the rollout's own history.
 fn inherited_rollouts(
     path: &Path,
+    session_id: Option<&str>,
     mut base: HistoryBase,
     bytes: &Budget,
 ) -> Result<Vec<InheritedRollout>, SkipReason> {
     let mut prefixes = Vec::new();
     let mut visited = HashSet::new();
     let mut paths = HashSet::from([path.to_path_buf()]);
-    while prefixes.len() < MAX_HISTORY_CHAIN {
+    while prefixes.len() < MAX_HISTORY_CHAIN && base.end_byte_offset > 0 {
         if !visited.insert(base.thread_id.clone()) {
             break;
         }
@@ -368,9 +399,28 @@ fn inherited_rollouts(
         if !paths.insert(predecessor.clone()) {
             break;
         }
-        let next = rollout_history_base(&predecessor, bytes)?;
+        let Some(header) = rollout_header(&predecessor, bytes)? else {
+            break;
+        };
+        // For a chained rewind the trailing id names a rollout. The
+        // preceding thread id must match both the child and the header.
+        let stem = predecessor
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(rollout_stem)
+            .ok_or(SkipReason::DifferentSession)?;
+        let expected = if let Some(prefix) = stem.strip_suffix(&format!("_{}", base.thread_id)) {
+            session_id.filter(|id| prefix == *id || prefix.ends_with(&format!("-{id}")))
+        } else {
+            Some(base.thread_id.as_str())
+        };
+        if expected.is_none() || header.session_id.as_deref() != expected {
+            return Err(SkipReason::DifferentSession);
+        }
+        let next = header.base.clone();
         prefixes.push(InheritedRollout {
             path: predecessor,
+            header,
             end_byte_offset: base.end_byte_offset,
         });
         let Some(next) = next else {
@@ -381,8 +431,8 @@ fn inherited_rollouts(
     Ok(prefixes)
 }
 
-/// Reads a rollout's own `history_base` from the `session_meta` near its start.
-fn rollout_history_base(path: &Path, bytes: &Budget) -> Result<Option<HistoryBase>, SkipReason> {
+/// A missing file ends the chain. An existing file must identify itself.
+fn rollout_header(path: &Path, bytes: &Budget) -> Result<Option<RolloutHeader>, SkipReason> {
     let reader = match bytes.open(path) {
         Ok(reader) => reader,
         // A missing predecessor is not this rollout's failure.
@@ -394,16 +444,16 @@ fn rollout_history_base(path: &Path, bytes: &Budget) -> Result<Option<HistoryBas
         match records.next::<TranscriptRecord>() {
             Ok(Record::Parsed(record)) => {
                 if record.kind.as_deref() == Some("session_meta") {
-                    return Ok(record.payload.as_ref().and_then(Payload::history_base));
+                    return Ok(Some(record.header()));
                 }
             }
-            Ok(Record::End) => return Ok(None),
+            Ok(Record::End) => break,
             Ok(Record::Blank | Record::Malformed) => continue,
             Ok(Record::OverLimit) => return Err(SkipReason::TooMuchText),
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(None)
+    Err(SkipReason::DifferentSession)
 }
 
 pub(super) fn rollout_stem(name: &str) -> Option<&str> {
@@ -1083,14 +1133,14 @@ mod tests {
         let kept = body_of(&[meta(), event_user("keep me")]);
         let (base, _) = write_named_rollout(
             dir.path(),
-            "rollout-base.jsonl",
+            "rollout-codex-session-1.jsonl",
             &[meta(), event_user("keep me"), assistant("rewound")],
         );
         super::super::input::compressed_copy(&base);
         std::fs::remove_file(base).unwrap();
         let mut header = meta();
         header["payload"]["history_base"] =
-            json!({"thread_id":"base","end_byte_offset":kept.len()});
+            json!({"thread_id":"codex-session-1","end_byte_offset":kept.len()});
         let (child, _) = write_named_rollout(
             dir.path(),
             "rollout-child.jsonl",
@@ -1099,6 +1149,83 @@ mod tests {
         let parsed = parse(&child).expect("compressed import tests require zstd");
         assert_eq!(user_texts(&parsed), ["keep me", "again"]);
         assert_eq!(parsed.messages.len(), 2);
+    }
+
+    #[test]
+    fn every_rewind_prefix_must_still_belong_to_the_referenced_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, id: &str, parent: Option<(&str, u64)>, text: &str| {
+            let mut header = meta();
+            header["payload"]["id"] = json!(id);
+            if let Some((base, offset)) = parent {
+                header["payload"]["history_base"] =
+                    json!({"thread_id":base,"end_byte_offset":offset});
+            }
+            write_named_rollout(dir.path(), name, &[header, event_user(text)])
+        };
+        let original = "rollout-2026-08-24T10-00-00-T.jsonl";
+        let middle = "rollout-2026-08-24T11-00-00-T_R.jsonl";
+        let (_, first) = write(original, "T", None, "one");
+        let (_, second) = write(middle, "T", Some(("T", first)), "two");
+        let (child, _) = write(
+            "rollout-2026-08-24T12-00-00-T_S.jsonl",
+            "T",
+            Some(("R", second)),
+            "three",
+        );
+        assert_eq!(user_texts(&parse(&child).unwrap()), ["one", "two", "three"]);
+
+        let bytes = Budget::new(MAX_FILE_BYTES);
+        let prefixes = inherited_rollouts(
+            &child,
+            Some("T"),
+            HistoryBase {
+                thread_id: "R".into(),
+                end_byte_offset: second,
+            },
+            &bytes,
+        )
+        .unwrap();
+        write(original, "X", None, "bad");
+        assert_eq!(parse(&child).unwrap_err(), SkipReason::DifferentSession);
+        let mut parser = RolloutParser::new(Utc::now());
+        assert_eq!(
+            read_prefix(&prefixes[1], &mut parser, &bytes),
+            Err(SkipReason::DifferentSession)
+        );
+        write(original, "T", None, "one");
+        write(middle, "X", Some(("T", first)), "bad");
+        assert_eq!(parse(&child).unwrap_err(), SkipReason::DifferentSession);
+    }
+
+    #[test]
+    fn a_removed_initial_folder_keeps_inherited_messages_but_cannot_hide_a_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("current");
+        std::fs::create_dir(&current).unwrap();
+        let mut old = meta();
+        old["payload"]["cwd"] = json!(dir.path().join("gone"));
+        let (_, end) = write_named_rollout(
+            dir.path(),
+            "rollout-codex-session-1.jsonl",
+            &[old, event_user("kept")],
+        );
+        let mut child = meta();
+        child["payload"]["cwd"] = json!(current);
+        child["payload"]["history_base"] =
+            json!({"thread_id":"codex-session-1","end_byte_offset":end});
+        let (path, _) = write_named_rollout(
+            dir.path(),
+            "rollout-codex-session-1_R.jsonl",
+            &[child.clone(), event_user("again")],
+        );
+        let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.cwd, current);
+        assert!(parsed.skipped_folder);
+        assert_eq!(user_texts(&parsed), ["kept", "again"]);
+        let other = json!({"type":"turn_context","payload":{"cwd":dir.path()}});
+        std::fs::write(&path, body_of(&[child, other, event_user("elsewhere")])).unwrap();
+        assert_eq!(parse(&path).unwrap_err(), SkipReason::DifferentProject);
     }
 
     #[test]
@@ -1408,7 +1535,7 @@ mod tests {
         }
         let line = body_of(&[assistant("one too many")]);
         assert_eq!(
-            stream_records(line.as_bytes(), &mut parser, false),
+            stream_records(line.as_bytes(), &mut parser, false, None),
             Err(SkipReason::TooManyRecords)
         );
     }

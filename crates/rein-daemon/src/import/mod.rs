@@ -691,6 +691,9 @@ const FOLDER_WARNING: &str = "A working folder was unavailable. Its messages wer
 #[derive(Default)]
 struct WorkingFolder {
     current: Option<PathBuf>,
+    // Once established, a checkout remains evidence even if a later
+    // visit finds its working directory gone.
+    verified_root: Option<PathBuf>,
     skipped: bool,
     // Adjacent records often repeat the same unavailable path.
     missing: Option<PathBuf>,
@@ -712,8 +715,20 @@ impl WorkingFolder {
                 self.missing = Some(next.to_owned());
                 return Ok(());
             };
-            if checkout(previous)?.path != folder.path {
-                return Err(SkipReason::DifferentProject);
+            if let Some(root) = &self.verified_root {
+                if *root != folder.path {
+                    return Err(SkipReason::DifferentProject);
+                }
+            } else {
+                match checkout(previous) {
+                    Ok(old) if old.path != folder.path => return Err(SkipReason::DifferentProject),
+                    Ok(_) => {}
+                    // A rewind can start with records from a deleted folder.
+                    // The first usable directory establishes the checkout.
+                    Err(SkipReason::UnresolvedFolder) => self.skipped = true,
+                    Err(error) => return Err(error),
+                }
+                self.verified_root = Some(folder.path);
             }
         }
         self.current = Some(next.to_owned());
