@@ -54,6 +54,7 @@
     {
       "id": "composer-actions",
       "modules": [
+        "src/features/attachments/persistence.ts",
         "src/lib/promptStash.ts",
         "src/lib/fork.ts",
         "src/features/sideChats/sideChats.ts",

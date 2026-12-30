@@ -4,7 +4,7 @@ import {
   newThreadTraySlots,
   parseAttachmentStorageKey,
   peekTray,
-} from "@/features/attachments/persistence";
+} from "@/features/attachments/trayIndex";
 import {
   isNewThreadReferencesKey,
   newThreadReferenceSlots,
