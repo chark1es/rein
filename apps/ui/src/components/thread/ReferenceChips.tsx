@@ -1,3 +1,5 @@
+import "@/styles/draftAttachments.css";
+
 import { GitPullRequestIcon, MessageSquareIcon, XIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 

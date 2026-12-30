@@ -1,3 +1,5 @@
+import "@/styles/ssh.css";
+
 import { PlusIcon, TerminalSquareIcon } from "lucide-react";
 import { type FormEvent, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";

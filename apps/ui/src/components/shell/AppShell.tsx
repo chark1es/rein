@@ -54,7 +54,7 @@ import { Toaster } from "@/components/ui/sonner";
 import { useWindowCapture } from "@/features/capture/listener";
 import { DemoBanner } from "@/features/demo/DemoBanner";
 import { closeGuestShare, useGuest } from "@/features/guest/guestStore";
-import { ensureMcpEvents } from "@/features/mcp/store";
+import { ensureMcpEvents } from "@/features/mcp/inventory";
 import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
@@ -266,6 +266,7 @@ function ShellLayout() {
     const warm = () => {
       void preloadPanes.thread().catch(() => undefined);
       if (!isPhone) void preloadPanes.newThread().catch(() => undefined);
+      void preloadPanes.threadExtras().catch(() => undefined);
       preloadDialogs.commandPalette();
       preloadDialogs.newThread();
       preloadDialogs.addProject();

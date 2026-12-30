@@ -14,7 +14,8 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { useProjects } from "@/features/projects/store";
-import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideChats/sideChatStore";
+import { showSideChat } from "@/features/sideChats/navigation";
+import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { sideChatStart, sideQuestion } from "@/features/sideChats/sideChats";
 import { RunSetupDialog } from "@/features/worktrees/RunSetup";
 import { useSetupAsked } from "@/features/worktrees/worktreeSetup";
