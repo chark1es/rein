@@ -294,8 +294,14 @@ function keepEdit(id: string): void {
   const text = edits[id];
   const thread = threadOf(id);
   const comment = byThread.get(thread ?? "")?.find((other) => other.id === id);
-  const mayKeep = text !== undefined && !comment?.secret && !mayHoldSecret([comment?.path], [text]);
-  keep(thread, ["edit", id], mayKeep ? { kind: "edit", text, path: comment?.path ?? "" } : null);
+  // What may not be kept of the comment may not be kept of its edit: its words
+  // are about the same lines, and nothing could bring them back without it.
+  const mayKeep =
+    text !== undefined &&
+    comment !== undefined &&
+    !comment.secret &&
+    !mayHoldSecret([comment.path], [text, says(comment.text, comment)]);
+  keep(thread, ["edit", id], mayKeep ? { kind: "edit", text, path: comment.path } : null);
 }
 
 function holdsWork(): boolean {

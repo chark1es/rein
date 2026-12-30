@@ -83,12 +83,13 @@ async function settled(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 30));
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  // What the last case left waiting never reaches this one's database.
+  resetReviewComments();
+  await resetKeptWorkForTests();
   localStorage.clear();
   idb = fakeIndexedDb();
   vi.stubGlobal("indexedDB", idb.factory);
-  resetKeptWorkForTests();
-  resetReviewComments();
 });
 afterEach(() => {
   vi.restoreAllMocks();
