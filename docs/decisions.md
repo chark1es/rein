@@ -22543,7 +22543,10 @@ A hello with `workspace_updates` lets a client request late Git badges with a
 listing id and opt into status invalidations. The client matches badges to
 the current listing in that workspace. A successful Git action sends other
 interested viewers a hint to read fresh status, with each thread's own setup
-state. Older clients continue to get the single listing and no extra frames.
+state. Commits include the initiating viewer so open HEAD diffs refresh.
+A replacement session on that viewer also needs the hint after a write.
+The checkout watcher follows the HEAD reflog where available to see terminal
+commits after a long hook. Older clients get the single listing and no extra frames.
 
 ### Consequences
 
@@ -22592,7 +22595,10 @@ every push, including on Windows. Hooks see the ID as the source ref.
    not rest on somebody else's approval. A missing GitHub review page
    leaves the verdict incomplete. The daemon withholds merge, auto-merge
    and queue entry while keeping the other permitted actions available.
-   Stack preflight checks the selected layers before the first merge.
+   Stack preflight checks the selected layers before the first merge,
+   including layers that are behind their temporary base. Incomplete
+   reviews pause the watch. A single thread notice explains why, without
+   starting an agent turn.
 6. **Where it goes is on screen, too.** The commit and the whole push address
    stand beside every button that pushes. A branch the daemon knows no
    destination for is not pushed, and no detected remote stands in for it. A
@@ -23366,6 +23372,9 @@ leaving it untouched can lose a person's earlier selection of hunks.
 ### Decision
 
 Compare the captured branch, tip and applicable remote with the confirmation.
+Status includes the redacted fetch address when it differs from the push
+address. Pull requires that separate confirmation before fetching, so an
+older client can only pull from a remote with one shared address.
 Check again at the write, including the first attempt. Push one explicit object
 to the named branch. Never repeat a real push after an uncertain result.
 Record the original commit with a transaction-specific reflog action. Enable
@@ -23376,7 +23385,10 @@ Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
 A forge request after a push retains its own time allowance. Closing the
 app after dispatch does not cancel either step. Revoking access still does.
 
-For a rejected commit, compare four versions of the index. Start with the
+Keep the original index before a staged-only commit too. A rejecting hook
+can reset it even when rein never ran add. Offer inspection if that index
+changed. A refusal before either write needs no recovery copy.
+For a rejected commit with staging, compare four versions of the index. Start with the
 original, predict what add would stage without hooks, then inspect the real
 post-add result and the latest index. With no staging or rejecting hooks,
 use the post-add result as the prediction. Each batch pays for a config

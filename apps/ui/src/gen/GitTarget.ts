@@ -34,6 +34,11 @@ push_remote: string | null,
  */
 push_url: string | null, 
 /**
+ * The remote's effective fetch URL (`insteadOf` applied),
+ * redacted like `push_url`, where it differs from the push URL.
+ */
+fetch_url?: string, 
+/**
  * The repository the chain's pull request opens on, as the chain saw
  * it: the forge-confirmed parent of the push repository in a fork, else
  * the push repository. A pinned open on a parent is refused unless the
@@ -42,9 +47,4 @@ push_url: string | null,
  * else. A client older than the field sends nothing and the request
  * opens on the push repository, as it always did.
  */
-base_repo?: ForgeRepoRef, 
-/**
- * The remote's effective fetch URL (`insteadOf` applied), redacted like
- * `push_url`, where it differs from the push URL.
- */
-fetch_url?: string, };
+base_repo?: ForgeRepoRef, };

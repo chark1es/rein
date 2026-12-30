@@ -3326,6 +3326,7 @@ impl Connection {
                             terminal_paste: true,
                             terminal_paste_ack: true,
                             workspace_updates: true,
+                            diff_etags: Some(true),
                             search_details: true,
                             long_push: true,
                             idempotent_actions: true,
@@ -9010,6 +9011,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linked_reads_recheck_accounts_before_publishing() {
+        let (_data, mut state, thread_id) = replay_fixture().await;
+        let (_server, _dir, forge, _repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let (conn, _rx) = replay_connection(&state, 4);
+        let gates = [
+            ClientRequest::ListThreadPullRequests {
+                thread_id: thread_id.clone(),
+            },
+            ClientRequest::ListThreadIssues { thread_id },
+        ]
+        .map(|request| reads::Gate::new(&conn, &request).unwrap());
+        for gate in &gates {
+            gate.ready().await.unwrap();
+        }
+        state.forge.remove_account("acct_pr").unwrap();
+        for gate in &gates {
+            assert!(gate.ready().await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn push_and_open_pr_keep_the_grant_but_lose_the_reply_on_disconnect() {
         let (_data, mut state, thread_id) = replay_fixture().await;
         let (_server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
@@ -9491,6 +9514,39 @@ mod tests {
         drop(connection);
         assert!(within("no obsolete answers", rx.recv()).await.is_none());
         drop(gate);
+    }
+
+    #[tokio::test]
+    async fn a_commit_or_a_push_from_a_previous_session_refreshes_the_same_viewer() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let commit = ClientRequest::GitCommit {
+            thread_id: thread_id.clone(),
+            message: "done".into(),
+            include_unstaged: false,
+            paths: None,
+            expect: None,
+        };
+        let push = ClientRequest::GitPush {
+            thread_id,
+            set_upstream: true,
+            long_push: true,
+            expect: None,
+        };
+        let viewer = conn.viewer_id;
+        let gate = reads::Gate::new(&conn, &commit).unwrap();
+        assert_eq!(
+            reads::GitNotice::for_request(&commit).source(viewer, &gate, false),
+            u64::MAX
+        );
+        let gate = reads::Gate::new(&conn, &push).unwrap();
+        assert_eq!(
+            reads::GitNotice::for_request(&push).source(viewer, &gate, false),
+            viewer
+        );
+        let pending = reads::GitNotice::for_request(&push);
+        conn.reads.cancel();
+        assert_eq!(pending.source(viewer, &gate, false), u64::MAX);
     }
 
     #[tokio::test]

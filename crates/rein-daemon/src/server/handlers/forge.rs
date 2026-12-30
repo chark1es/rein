@@ -266,6 +266,8 @@ pub(crate) fn independent_read(request: &ClientRequest) -> bool {
             | ClientRequest::JiraListIssueTypes { .. }
             | ClientRequest::JiraListIssues { .. }
             | ClientRequest::JiraGetIssue { .. }
+            | ClientRequest::ListThreadPullRequests { .. }
+            | ClientRequest::ListThreadIssues { .. }
             | ClientRequest::ForgeDetectRepo { .. }
             | ClientRequest::ForgePrActions { .. }
             | ClientRequest::ForgeListPrs { .. }
@@ -284,8 +286,30 @@ pub(crate) fn independent_read(request: &ClientRequest) -> bool {
     )
 }
 
+// Link records name accounts in the journal. Take a single generation
+// snapshot at admission, without queuing journal work on the connection.
+// A removed account can still be listed with its per-link error.
+#[derive(PartialEq, Eq)]
+pub(crate) struct LinkAccounts {
+    forge: Vec<rein_protocol::ForgeAccount>,
+    trackers: Option<(
+        Vec<rein_protocol::LinearAccount>,
+        Vec<rein_protocol::JiraAccount>,
+    )>,
+}
+
+impl LinkAccounts {
+    fn snapshot(state: &AppState, issues: bool) -> Self {
+        Self {
+            forge: state.forge.list_accounts().0,
+            trackers: issues.then(|| (state.linear.list_accounts(), state.jira.list_accounts())),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Account {
+    Links(std::sync::Arc<LinkAccounts>),
     None,
     Inferred(std::sync::Arc<std::sync::OnceLock<rein_protocol::ForgeAccount>>),
     Forge(rein_protocol::ForgeAccount),
@@ -323,6 +347,9 @@ impl Account {
         let valid = |ok: bool| ok.then_some(()).ok_or_else(changed);
         match self {
             Account::None => send(Ok(())),
+            Account::Links(accounts) => send(valid(
+                **accounts == LinkAccounts::snapshot(state, accounts.trackers.is_some()),
+            )),
             Account::Inferred(selected) => match selected.get() {
                 Some(account) => Account::Forge(account.clone()).publish(state, send),
                 None => send(Ok(())),
@@ -358,6 +385,12 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
             .ok_or_else(changed)
     };
     match request {
+        ListThreadPullRequests { .. } | ListThreadIssues { .. } => {
+            Ok(Account::Links(std::sync::Arc::new(LinkAccounts::snapshot(
+                state,
+                matches!(request, ListThreadIssues { .. }),
+            ))))
+        }
         ForgeOpenPr { repo: None, .. } => Ok(Account::Inferred(Default::default())),
         ForgeOpenPr {
             repo: Some(repo), ..
@@ -483,6 +516,18 @@ pub(crate) async fn read(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
+        ClientRequest::ListThreadPullRequests { thread_id } => state
+            .pr_links
+            .list(&thread_id)
+            .await
+            .map(|pulls| ResponseBody::ThreadPullRequests { thread_id, pulls })
+            .map_err(crate::pr_links::PrLinkError::into_proto),
+        ClientRequest::ListThreadIssues { thread_id } => state
+            .issue_links
+            .list(&thread_id)
+            .await
+            .map(|issues| ResponseBody::ThreadIssues { thread_id, issues })
+            .map_err(crate::issue_links::IssueLinkError::into_proto),
         ClientRequest::JiraListProjects { .. }
         | ClientRequest::JiraListIssueTypes { .. }
         | ClientRequest::JiraListIssues { .. }
@@ -822,13 +867,6 @@ pub(super) async fn handle(
             .await
             .map(|()| ResponseBody::Ack)
             .map_err(crate::pr_links::PrLinkError::into_proto),
-        ClientRequest::ListThreadPullRequests { thread_id } => conn
-            .state
-            .pr_links
-            .list(&thread_id)
-            .await
-            .map(|pulls| ResponseBody::ThreadPullRequests { thread_id, pulls })
-            .map_err(crate::pr_links::PrLinkError::into_proto),
         ClientRequest::ListPrThreads { repo, number } => conn
             .state
             .pr_links
@@ -1053,13 +1091,6 @@ pub(super) async fn handle(
             .await
             .map(|()| ResponseBody::Ack)
             .map_err(crate::issue_links::IssueLinkError::into_proto),
-        ClientRequest::ListThreadIssues { thread_id } => conn
-            .state
-            .issue_links
-            .list(&thread_id)
-            .await
-            .map(|issues| ResponseBody::ThreadIssues { thread_id, issues })
-            .map_err(crate::issue_links::IssueLinkError::into_proto),
         ClientRequest::ForgeHandPrToAgent {
             account_id,
             repo,
@@ -1089,6 +1120,11 @@ pub(super) async fn handle(
                     .map_err(ForgeServiceError::into_proto)
             }
         }
+        request @ (ClientRequest::ListThreadPullRequests { .. }
+        | ClientRequest::ListThreadIssues { .. }) => match account(&conn.state, &request) {
+            Ok(from) => read(&conn.state, &from, conn.viewer_id, || true, request).await,
+            Err(error) => Err(error),
+        },
         // The read loop defers these; handling one here is the same work.
         other => handle_deferred(&conn.state, &conn.origin, other).await,
     }

@@ -512,6 +512,8 @@ impl Gate {
             | GenerateGitCommitMessage { thread_id, .. }
             | GeneratePullRequestText { thread_id, .. }
             | ForgeOpenPr { thread_id, .. }
+            | ListThreadPullRequests { thread_id }
+            | ListThreadIssues { thread_id }
             | GetThread { thread_id, .. }
             | FsTurnChanges { thread_id, .. }
             | FsDiff {
@@ -896,6 +898,36 @@ async fn dispatch(
     }
 }
 
+// The initiating viewer usually consumes the status in the reply. A commit
+// also invalidates open diffs, which have no access to that reply. A new
+// session on the same viewer cannot use the old session's replies either.
+pub(super) enum GitNotice {
+    All,
+    Push(std::time::Instant),
+    Others,
+}
+
+impl GitNotice {
+    pub(super) fn for_request(request: &ClientRequest) -> Self {
+        match request {
+            ClientRequest::GitCommit { .. } => Self::All,
+            ClientRequest::GitPush { .. } => Self::Push(std::time::Instant::now()),
+            _ => Self::Others,
+        }
+    }
+
+    pub(super) fn source(self, viewer: u64, gate: &Gate, failed: bool) -> u64 {
+        match self {
+            Self::All => u64::MAX,
+            Self::Push(started) if failed || started.elapsed() >= Duration::from_secs(180) => {
+                u64::MAX
+            }
+            _ if gate.check().is_err() => u64::MAX,
+            _ => viewer,
+        }
+    }
+}
+
 impl Connection {
     pub(super) fn after_saves(&self, id: u64, size: usize, body: ClientRequest) -> Option<String> {
         let gate = match Gate::new(self, &body) {
@@ -939,22 +971,11 @@ impl Connection {
                     }
                     Task::Request(body) if handlers::git_actions::defers_reply(&body) => {
                         let change = view.arrive(&state.fs, workspace, &body, &gate.tx).await;
-                        let push = matches!(body, ClientRequest::GitPush { .. });
-                        let started = std::time::Instant::now();
+                        let notice = GitNotice::for_request(&body);
                         let result =
                             handlers::git_actions::handle_deferred(&state, &origin, body).await;
                         if let Some(path) = change {
-                            // An older dialog may no longer be awaiting the reply.
-                            // Notify its own status reader too after a late or
-                            // uncertain push, so the next choice uses fresh refs.
-                            let source = if push
-                                && (result.is_err()
-                                    || started.elapsed() >= Duration::from_secs(180))
-                            {
-                                u64::MAX
-                            } else {
-                                viewer
-                            };
+                            let source = notice.source(viewer, &gate, result.is_err());
                             let _ = state.fs.git_changes.send((source, path));
                         }
                         result
@@ -1321,4 +1342,21 @@ fn a_recovery_retry_does_not_join_the_ordered_connection_queue() {
         Job::of(&request).map(|job| job.kind),
         Some(Kind::Recovery)
     ));
+}
+
+#[test]
+fn linked_lists_use_the_bounded_forge_readers() {
+    let thread_id = rein_protocol::ThreadId::new("linked");
+    for request in [
+        ClientRequest::ListThreadPullRequests {
+            thread_id: thread_id.clone(),
+        },
+        ClientRequest::ListThreadIssues { thread_id },
+    ] {
+        assert!(matches!(
+            Job::of(&request).map(|job| job.kind),
+            Some(Kind::Forge)
+        ));
+        assert!(!durable_write(&request));
+    }
 }

@@ -267,7 +267,7 @@ fn forge_proto_error(error: ForgeError) -> ProtoError {
             "Check the daemon's network access and retry",
         ),
         ForgeError::Unanswered(_) => (
-            ProtoErrorCode::Internal,
+            ProtoErrorCode::DeliveryUnclear,
             "Look at it on the forge before you try again",
         ),
         ForgeError::Http { status, .. } if *status >= 500 => (
@@ -3973,6 +3973,11 @@ pub(crate) mod tests {
             message: "slow down".into(),
         });
         assert_eq!(error.into_proto().code, ProtoErrorCode::RateLimited);
+        let unanswered = ForgeServiceError::Forge(ForgeError::Unanswered("no reply".into()));
+        assert_eq!(
+            unanswered.into_proto().code,
+            ProtoErrorCode::DeliveryUnclear
+        );
     }
 
     #[tokio::test]

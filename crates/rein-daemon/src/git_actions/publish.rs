@@ -53,12 +53,9 @@ impl<'a> Publish<'a> {
         }
         self.pin.verify_push(self.dir, self.remote)?;
         crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
-        let output = git::run_long_write(&mut command, cancel, limit);
-        if output.is_err() {
-            return Err(GitActionError::PushUnconfirmed("Git stopped without confirming the push. It may have landed. Check the remote branch before trying again.".into()));
-        }
+        let output = launch(&mut command, cancel, limit)?;
         self.pin.after_push(self.dir, self.remote)?;
-        push_result(output)
+        push_result(Ok(output))
     }
 
     pub(super) fn run(self, limit: Duration, cancel: &Cancel) -> Result<(), GitActionError> {
@@ -82,4 +79,29 @@ impl<'a> Publish<'a> {
             }
         })
     }
+}
+
+fn launch(
+    command: &mut std::process::Command,
+    cancel: &Cancel,
+    limit: Duration,
+) -> Result<git::RawOutput, GitActionError> {
+    let mut started = false;
+    git::run_observed_write(command, None, cancel, limit, || started = true)
+        .map_err(|error| {
+            if started {
+                GitActionError::PushUnconfirmed("Git stopped without confirming the push. It may have landed. Check the remote branch before trying again.".into())
+            } else {
+                GitActionError::Local(format!("The push did not start. {error}"))
+            }
+        })
+}
+
+#[test]
+fn failure_to_start_git_leaves_no_uncertainty_about_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut missing = std::process::Command::new(dir.path().join("no-such-git"));
+    let error = launch(&mut missing, &Cancel::new(), PUSH_TIMEOUT).unwrap_err();
+    assert!(matches!(error, GitActionError::Local(_)), "{error}");
+    assert!(error.to_string().contains("did not start"));
 }

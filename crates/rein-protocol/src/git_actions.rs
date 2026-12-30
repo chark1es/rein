@@ -246,6 +246,11 @@ pub struct GitTarget {
     /// same remote name can name another repository.
     #[serde(default)]
     pub push_url: Option<String>,
+    /// The remote's effective fetch URL (`insteadOf` applied),
+    /// redacted like `push_url`, where it differs from the push URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fetch_url: Option<String>,
     /// The repository the chain's pull request opens on, as the chain saw
     /// it: the forge-confirmed parent of the push repository in a fork, else
     /// the push repository. A pinned open on a parent is refused unless the
@@ -294,6 +299,11 @@ pub struct GitPushTarget {
     /// The remote's effective push URL (`pushurl` and `insteadOf` applied),
     /// with any credentials redacted.
     pub url: String,
+    /// The remote's effective fetch URL (`insteadOf` applied),
+    /// redacted like `push_url`, where it differs from the push URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fetch_url: Option<String>,
     /// The forge repository that URL names, when it is a supported forge.
     /// The branch is published here and nowhere else; a pull request from a
     /// chain opens here too, unless the forge confirms that one of

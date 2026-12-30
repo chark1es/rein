@@ -180,7 +180,7 @@ mod github {
                 .mount(&server)
                 .await;
             let now = client.pr_lifecycle(&repo, 42).await.unwrap();
-            assert_eq!(now.merge_blocked, Some(ForgeMergeBlock::Reviews));
+            assert_eq!(now.merge_blocked, Some(ForgeMergeBlock::Checking));
             assert!(!now.actions.contains(&kind));
             assert!(now.actions.contains(&Kind::Close));
             assert!(

@@ -883,8 +883,24 @@ pub(crate) fn run_long_write_with_input(
     cancel: &crate::process_tree::Cancel,
     ceiling: Duration,
 ) -> Result<RawOutput, String> {
+    run_observed_write(command, input, cancel, ceiling, || {})
+}
+
+/// Record the actual child start. A wait or process registration failure
+/// afterwards cannot establish that a network write never happened.
+pub(crate) fn run_observed_write(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    cancel: &crate::process_tree::Cancel,
+    ceiling: Duration,
+    mut started: impl FnMut(),
+) -> Result<RawOutput, String> {
     use crate::process_tree::{RunError, run_cancellable};
-    match run_cancellable(command, input, ceiling, cancel, spawn) {
+    match run_cancellable(command, input, ceiling, cancel, |command| {
+        let child = spawn(command)?;
+        started();
+        Ok(child)
+    }) {
         Ok(finished) => Ok((finished.status, finished.stdout, finished.stderr)),
         Err(RunError::Spawn(error) | RunError::Wait(error)) => {
             Err(format!("could not run git: {error}"))

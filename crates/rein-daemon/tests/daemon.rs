@@ -8191,6 +8191,7 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
         branch: "feature".into(),
         push_remote: Some(target.remote.clone()),
         push_url: Some(target.url.clone()),
+        fetch_url: target.fetch_url.clone(),
         base_repo: None,
     };
 
