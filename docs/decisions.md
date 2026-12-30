@@ -22791,8 +22791,10 @@ content, and a broken interface update may never draw at all.
   incoming links stays in setup. A link opened very early may still reach a previous handler.
 - On desktop a saved environment for the same shell is usable immediately unless shell capture
   was disabled. Drop temporary AppImage paths before saving and when reading earlier files.
-  Refresh once with the longer deadline. Compare effective overrides for a ready, idle sidecar,
-  ignoring fnm's per-shell PATH entries and a change of SSH agent while the old socket exists.
+  Refresh once with the longer deadline. Compare effective overrides for a ready, idle sidecar.
+  Count each existing `fnm_multishells/<id>/bin` directory in its PATH position, ignoring only
+  the per-shell name. Skip dangling entries. Adding, losing, repairing or moving fnm matters.
+  Keep an existing SSH agent socket. A replacement path must name a socket to trigger a restart.
   Keep the fresh answer for the next start even when no restart is needed or the daemon is busy.
   Require explicit `restart_idle: true` from `/healthz` for an environment-only restart. Count
   session holds (ADR-228), pending subagents, workflow drivers, scheduled starts, clones,
