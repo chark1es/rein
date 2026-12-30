@@ -52,6 +52,17 @@
       "reason": "File tree belongs in the lazy RightPanel / WorkspaceFiles chunk"
     },
     {
+      "id": "worktree-confirmation",
+      "modules": [
+        "src/features/worktrees/RunSetup.tsx",
+        "src/features/git-actions/store.ts",
+        "src/components/common/ConfirmDialog.tsx",
+        "src/components/ui/alert-dialog.tsx",
+        "src/components/ui/dialog.tsx"
+      ],
+      "reason": "The thread menu offers Run setup immediately. Its confirmation and git requests load with ThreadExtrasDialogs"
+    },
+    {
       "id": "session-media",
       "modules": [
         "src/features/attachments/blobCache.ts",

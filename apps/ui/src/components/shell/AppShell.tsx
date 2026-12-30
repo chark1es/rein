@@ -266,6 +266,7 @@ function ShellLayout() {
     const warm = () => {
       void preloadPanes.thread().catch(() => undefined);
       if (!isPhone) void preloadPanes.newThread().catch(() => undefined);
+      void preloadPanes.threadExtras().catch(() => undefined);
       preloadDialogs.commandPalette();
       preloadDialogs.newThread();
       preloadDialogs.addProject();

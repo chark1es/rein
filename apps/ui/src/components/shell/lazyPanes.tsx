@@ -314,6 +314,7 @@ export const preloadPanes = {
   memory: memory.preload,
   rightPanel: rightPanel.preload,
   thread: threadPane.preload,
+  threadExtras: threadExtras.preload,
   newThread: newThreadView.preload,
 };
 
