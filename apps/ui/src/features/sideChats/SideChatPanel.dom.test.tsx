@@ -122,6 +122,8 @@ function seed(threads: ThreadSummary[], logs: Record<string, StreamTurn[]>) {
   const state = getState();
   store.setState({
     ...state,
+    // A visit waits for the connection (ADR-297).
+    connection: { ...state.connection, status: "online" },
     threads: Object.fromEntries(threads.map((thread) => [thread.thread_id, thread])),
     logs: Object.fromEntries(
       Object.entries(logs).map(([id, turns]) => [

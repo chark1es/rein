@@ -108,16 +108,28 @@ function TruncatedText({
 /**
  * A tooltip naming a control only while a narrow toolbar has collapsed its
  * text label (marked `.q-clabel`) away; with the label on screen it stays shut.
+ * With a `reason` (why the control does nothing now) it opens at any width and
+ * says that instead. One wrapper for both, so the control stays mounted, and
+ * keeps the focus, when it goes from one to the other.
  */
-function CollapsedLabelTip({ label, children }: { label: string; children: React.ReactElement }) {
+function CollapsedLabelTip({
+  label,
+  reason = null,
+  children,
+}: {
+  label: string;
+  reason?: string | null;
+  children: React.ReactElement;
+}) {
   const ref = React.useRef<HTMLElement | null>(null);
   // Mounted only while open: the label is already on the page, once.
   const [open, setOpen] = React.useState(false);
   return (
     <Tooltip
+      {...(reason ? { type: "description" as const } : {})}
       onOpenChange={(next, details) => {
         const text = ref.current?.querySelector(".q-clabel");
-        if (next && text && text.getBoundingClientRect().width > 1) {
+        if (!reason && next && text && text.getBoundingClientRect().width > 1) {
           details.cancel();
           return;
         }
@@ -125,7 +137,7 @@ function CollapsedLabelTip({ label, children }: { label: string; children: React
       }}
     >
       <TooltipTrigger ref={ref as React.Ref<HTMLButtonElement>} render={children} />
-      {open ? <TooltipContent side="bottom">{label}</TooltipContent> : null}
+      {open ? <TooltipContent side="bottom">{reason ?? label}</TooltipContent> : null}
     </Tooltip>
   );
 }

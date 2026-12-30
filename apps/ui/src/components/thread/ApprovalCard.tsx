@@ -1,5 +1,5 @@
 import { BotIcon, ShieldCheckIcon } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ShortcutCaps } from "@/components/ui/kbd";
@@ -11,10 +11,12 @@ import {
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
 import type { ApprovalDecision } from "@/gen";
+import { offerAnswer } from "@/hooks/approvalShortcut";
 import { answerApproval } from "@/lib/answerApproval";
 import { optionDecision } from "@/lib/approvalOptions";
 import { tildePath } from "@/lib/format";
 import { useApp } from "@/lib/store/appStore";
+import { useLinkDown } from "@/lib/store/linkDown";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { PlanBody, PlanFeedback, QuestionFields } from "./lazyAnswers";
@@ -71,7 +73,12 @@ function ApprovalCardBody({
   const log = useApp((state) => state.logs[threadId]);
   const summary = useApp((state) => state.threads[threadId]);
   const hosts = useApp((state) => state.hosts);
-  const connection = useApp((state) => state.connection.status);
+  const linkDown = useLinkDown();
+  // Before the first answer the card is this device's saved copy.
+  const firstConnect = useApp(
+    ({ connection }) =>
+      connection.status === "connecting" && (connection.downSince ?? null) === null,
+  );
   const asker = useApprovalAskerLine(threadId, first);
   const unreachable = useApprovalUnreachable(threadId, first);
   const draft = useQuestionDraft(first, threadId);
@@ -86,7 +93,7 @@ function ApprovalCardBody({
   // A copy saved on this device leaves the command out. Until the thread is
   // read, nobody can say what they would be approving.
   const unread = log?.cached === true && first.prompt.trim() === "";
-  const blocked = connection !== "online" || !hostOnline || unread;
+  const blocked = linkDown || firstConnect || !hostOnline || unread;
   const sending = status === "sending";
   const waiting = blocked || sending;
   // An answer that went out may have arrived: "Nothing runs until you do"
@@ -97,6 +104,12 @@ function ApprovalCardBody({
     if (waiting) return;
     void answerApproval(threadId, first.approvalId, kind, optionId);
   };
+  useLayoutEffect(() => {
+    if (!shortcuts || waiting) return;
+    return offerAnswer(first.approvalId, (decision) => {
+      void answerApproval(threadId, first.approvalId, decision);
+    });
+  }, [shortcuts, waiting, threadId, first.approvalId]);
   // It came while the caret was in the message box only because rein had put it
   // there: the shortcuts are for whoever reads this now.
   useEffect(() => {

@@ -565,7 +565,7 @@ enum Size {
 /// counts a CR change and the run that ignores it agree (so neither a CR nor a
 /// final-newline change is involved), and the total stays within the pane's
 /// edit budget for the file's size (`line_count::within_budget`), past which
-/// the pane counts every middle line. Any other text file is re-counted from
+/// the pane may count every middle line. Any other text file is re-counted from
 /// its two sides, read with one `git cat-file --batch` per listing, for at
 /// most `MAX_RECOUNTS` files; past that cap a file keeps git's count.
 fn tracked_changes(repo: &Path, range: &[&str], prefix: &str) -> Result<Vec<RawChange>, FsError> {

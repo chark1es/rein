@@ -340,6 +340,27 @@ describe("draft store", () => {
     expect(storage.data.size).toBe(0);
   });
 
+  it("never drops or leaves out what was written for a computer that refuses this device (ADR-297)", () => {
+    const day = 24 * 60 * 60 * 1000;
+    const old = (text: string) => JSON.stringify({ text, updatedAt: 0 });
+    const storage = memoryStorage({
+      [threadKey("host_a", "th")]: old("for a"),
+      [draftStorageKey("new-thread", "host_a", "~/code")]: old("start on a"),
+      [threadKey("host_b", "th")]: old("for b"),
+    });
+    const store = createDraftStore(storage, {
+      now: () => 90 * day,
+      outOfReach: (host) => host === "host_a",
+    });
+    expect(store.readThreadDraft("host_b", "th")).toBe("");
+    expect(
+      store.slots
+        .all(new Set(["host_a", "host_b"]))
+        .map((draft) => draft.text)
+        .sort(),
+    ).toEqual(["for a", "start on a"]);
+  });
+
   it("drops drafts older than 30 days at load, and keeps the rest", () => {
     const day = 24 * 60 * 60 * 1000;
     const storage = memoryStorage({

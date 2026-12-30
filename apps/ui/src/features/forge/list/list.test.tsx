@@ -16,6 +16,8 @@ vi.mock("@/lib/store/appStore", () => ({
   pushToast: mock.toast,
 }));
 
+import { frontApi } from "../route/request";
+import type { ForgeApi } from "../store";
 import {
   matchesRefine,
   NO_REFINE,
@@ -117,11 +119,20 @@ describe("filters and saved views", () => {
   });
 });
 
-function List({ rows, account = "acct_1" }: { rows: ForgePrSummary[]; account?: string | null }) {
+function List({
+  rows,
+  account = "acct_1",
+  guard,
+}: {
+  rows: ForgePrSummary[];
+  account?: string | null;
+  guard?: () => () => { api: ForgeApi } | null;
+}) {
   const [shown, setShown] = useState(rows);
   const actions = useRowActions({
     rows: shown,
     accountId: account,
+    ...(guard ? { guard } : {}),
     onChanged: (changed: ForgePrSummary, state: ForgePrState) =>
       setShown((current) =>
         current.map((row) => (row.number === changed.number ? { ...row, state } : row)),
@@ -216,6 +227,97 @@ describe("closing from the list", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: /^Close/ }));
     await waitFor(() => expect(closed()).toEqual([1]));
     expect(mock.request.mock.calls[0]?.[0]).toMatchObject({ account_id: "acct_1" });
+  });
+
+  it("asks again before each close, and stops once the rows are not this account's to act on", async () => {
+    let still = true;
+    serve();
+    const answer = mock.request.getMockImplementation();
+    mock.request.mockImplementation(async (request) => {
+      still = false;
+      if (!answer) throw new Error("not served");
+      return answer(request);
+    });
+    render(<List rows={[pr(1), pr(2)]} guard={() => () => (still ? { api: frontApi() } : null)} />);
+    fireEvent.keyDown(handle(1), { key: "ArrowDown", shiftKey: true });
+    fireEvent.click(handle(1));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close 2 pull requests" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("nothing was sent");
+    expect(closed()).toEqual([1]);
+  });
+
+  it("looks a missing commit up, and sends nothing when the row does not fit it any more", async () => {
+    const close = async () => {
+      fireEvent.click(handle(1));
+      const dialog = await screen.findByRole("alertdialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: /^Close/ }));
+    };
+    let still = true;
+    let head = HEAD;
+    let onLookup = () => {};
+    let gone = false;
+    serve();
+    const answer = mock.request.getMockImplementation();
+    mock.request.mockImplementation(async (request) => {
+      if (request.type === "forge_get_pr" && gone) {
+        return {
+          type: "forge_pr",
+          pr: { summary: pr(1, { state: "closed" }) },
+        } as unknown as ResponseBody;
+      }
+      if (request.type !== "forge_get_pr_lifecycle") {
+        if (!answer) throw new Error("not served");
+        return answer(request);
+      }
+      onLookup();
+      return {
+        type: "forge_pr_lifecycle",
+        lifecycle: { head_sha: head, actions: [gone ? "reopen" : "close"] },
+      } as unknown as ResponseBody;
+    });
+    const draw = (sha: string | null) =>
+      render(
+        <List
+          rows={[pr(1, { head_sha: sha })]}
+          guard={() => () => (still ? { api: frontApi() } : null)}
+        />,
+      );
+
+    // Another commit than the row's shortened one.
+    draw(HEAD.slice(0, 12));
+    head = "1".repeat(40);
+    await close();
+    expect((await screen.findByRole("alert")).textContent).toContain("has changed");
+    expect(closed()).toEqual([]);
+    cleanup();
+
+    // Somebody else closed it: that is what was asked for, and nothing is sent.
+    gone = true;
+    draw(null);
+    await close();
+    await screen.findByText("Change 1 closed");
+    expect(closed()).toEqual([]);
+    gone = false;
+    cleanup();
+
+    // Another client or account while it was looked up.
+    head = HEAD;
+    onLookup = () => {
+      still = false;
+    };
+    draw(null);
+    await close();
+    expect((await screen.findByRole("alert")).textContent).toContain("nothing was sent");
+    expect(closed()).toEqual([]);
+    cleanup();
+
+    still = true;
+    onLookup = () => {};
+    draw(HEAD.slice(0, 12));
+    await close();
+    await screen.findByText("Change 1 closed");
+    expect(closed()).toEqual([1]);
   });
 
   it("offers nothing without an account that can act", () => {

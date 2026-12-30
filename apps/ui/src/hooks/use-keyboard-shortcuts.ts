@@ -8,7 +8,6 @@ import {
   currentSnoozePresets,
   useLifecycleSettingsLoader,
 } from "@/features/threads/lifecycleSettings";
-import { answerApproval } from "@/lib/answerApproval";
 import { COMPOSER_PICKERS, requestComposerPicker } from "@/lib/composerPickers";
 import { cycleFocus } from "@/lib/focusAreas";
 import { i18n } from "@/lib/i18n";
@@ -25,6 +24,7 @@ import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { goUp } from "@/lib/platform/goBack";
 import { recentThreads } from "@/lib/recentThreads";
 import { isSettingsRoute } from "@/lib/router";
+import { askRowReveal } from "@/lib/rowReveal";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
   getState,
@@ -98,6 +98,7 @@ function stepThread(state: State, direction: 1 | -1): boolean {
       : Math.min(visible.length - 1, Math.max(0, index + direction));
   const next = visible[nextIndex];
   if (!next || next.thread_id === currentId) return true;
+  askRowReveal(next.thread_id);
   openThread(next.thread_id);
   return true;
 }
@@ -160,6 +161,7 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       const current = state.ui.route.kind === "ide" ? state.ui.selectedThreadId : openId;
       const last = recentThreads(mergedRows(state).threads, current, state.focus).last;
       if (!last) return false;
+      askRowReveal(last.thread_id);
       openThread(last.thread_id);
       return true;
     }
@@ -179,16 +181,16 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
     case "approval.approve":
     case "approval.deny": {
       if (!openId) return false;
-      const approvalId = approvalForShortcut(openId);
-      if (!approvalId) return false;
+      const waiting = approvalForShortcut(openId);
+      if (!waiting) return false;
       // A question is answered in its own fields (ADR-156); the approve
       // chord has nothing to send for it.
       if (
         id === "approval.approve" &&
-        pendingApprovalKind(state.logs[openId], approvalId) === "question"
+        pendingApprovalKind(state.logs[openId], waiting.approvalId) === "question"
       )
         return false;
-      void answerApproval(openId, approvalId, id === "approval.approve" ? "approve" : "deny");
+      waiting.answer(id === "approval.approve" ? "approve" : "deny");
       return true;
     }
     case "turn.interrupt":
@@ -312,6 +314,16 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
   }
 }
 
+/** The commands a held key keeps running: steps through a list, harmless to overshoot. */
+const REPEATS: ReadonlySet<CommandId> = new Set<CommandId>([
+  "thread.next",
+  "thread.previous",
+  "turn.next",
+  "turn.previous",
+  "focus.next",
+  "focus.previous",
+]);
+
 const MODIFIER_KEYS = new Set(["Meta", "Control", "Shift", "Alt"]);
 
 /** Global keyboard map. Every command is a Cmd/Ctrl chord (see `lib/keybindings`). */
@@ -383,8 +395,9 @@ export function useKeyboardShortcuts(): void {
       if (chord && claimsBrowserChord(formatChord(chord))) event.preventDefault();
       if (isTypingTarget(event.target) && !commandSpec(id).inInputs) return;
       if (id === "thread.undo" && isTypingTarget(event.target) && !undoClaimsShortcut()) return;
-      // A held key answers one request, never the ones that come after it.
-      if (event.repeat && (id === "approval.approve" || id === "approval.deny")) {
+      // A held key runs its command once: the next repeat would settle the
+      // thread that just opened, or answer the request that came after.
+      if (event.repeat && !REPEATS.has(id)) {
         event.preventDefault();
         return;
       }

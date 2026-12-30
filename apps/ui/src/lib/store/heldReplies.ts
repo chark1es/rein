@@ -1,4 +1,5 @@
 import type { Attachment, ThreadId } from "@/gen";
+import { hostRefused, keptDataAccess } from "./refusals";
 
 /**
  * Replies the outbox holds, kept on this device across reloads (ADR-093).
@@ -17,8 +18,10 @@ import type { Attachment, ThreadId } from "@/gen";
 export const HELD_REPLY_KEY_PREFIX = "rein.heldReplies.v1.";
 /** Most replies kept per thread, matching the outbox's own limit. */
 export const MAX_HELD_PER_THREAD = 20;
-/** A held reply older than this is dropped when the app loads. */
-export const HELD_REPLY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** A held reply older than this is dropped when the app loads, as a draft is. */
+export const HELD_REPLY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+/** One older than this is not sent by itself any more: it comes back as Not sent. */
+export const HELD_REPLY_RESEND_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Where a held reply stood when it was last written. */
 export type HeldStatus = "waiting" | "gaveUp" | "refused" | "uncertain";
@@ -43,6 +46,9 @@ export type HeldReply = {
   maybeSent: boolean;
   maybeSentUnkeyed: boolean;
   status: HeldStatus;
+  /** It was meant to steer the turn `observedTurn` names, not to follow it. */
+  steer?: boolean;
+  observedTurn?: string | null;
 };
 
 /** One thread's held replies, as `readAllHeldReplies` returns them. */
@@ -107,6 +113,10 @@ function isHeldReply(value: unknown): value is HeldReply {
     typeof reply.maybeSent === "boolean" &&
     typeof reply.maybeSentUnkeyed === "boolean" &&
     (reply.machine === undefined || typeof reply.machine === "string") &&
+    (reply.steer === undefined || typeof reply.steer === "boolean") &&
+    (reply.observedTurn === undefined ||
+      reply.observedTurn === null ||
+      typeof reply.observedTurn === "string") &&
     (reply.status === "waiting" ||
       reply.status === "gaveUp" ||
       reply.status === "refused" ||
@@ -161,7 +171,11 @@ export function removeHeldReply(host: string, threadId: ThreadId, clientMessageI
   if (left.length !== kept.length) writeKey(store, key, left);
 }
 
-/** Every held reply on this device, oldest first per thread; stale ones go. */
+/**
+ * Every held reply on this device, oldest first per thread; stale ones go. One
+ * for a computer that refuses this device stays however old it is: it could
+ * neither be sent nor seen meanwhile (ADR-297).
+ */
 export function readAllHeldReplies(now = Date.now()): HeldThread[] {
   const store = storage();
   if (!store) return [];
@@ -178,7 +192,18 @@ export function readAllHeldReplies(now = Date.now()): HeldThread[] {
   for (const key of keys) {
     const target = parseKey(key);
     const replies = readKey(store, key);
-    const fresh = replies.filter((reply) => now - reply.since < HELD_REPLY_MAX_AGE_MS);
+    const fresh = replies
+      .filter(
+        (reply) =>
+          now - reply.since < HELD_REPLY_MAX_AGE_MS ||
+          (target !== null && hostRefused(target.host)) ||
+          (reply.machine !== undefined && keptDataAccess(reply.machine) !== "use"),
+      )
+      .map((reply) =>
+        reply.status === "waiting" && now - reply.since >= HELD_REPLY_RESEND_MS
+          ? { ...reply, status: "gaveUp" as const }
+          : reply,
+      );
     if (fresh.length !== replies.length) writeKey(store, key, fresh);
     if (target && fresh.length > 0) threads.push({ ...target, replies: fresh });
   }

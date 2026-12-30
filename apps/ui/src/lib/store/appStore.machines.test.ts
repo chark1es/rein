@@ -822,7 +822,7 @@ describe("every computer at once (ADR-115)", () => {
       hosts: slice.hosts,
     }));
     const merged = mergeMachineRows({ threads: state.threads, hosts: state.hosts }, others);
-    const parts = inboxForState({ ...merged, dropOverlay: null, ui: state.ui }, Date.now(), {
+    const parts = inboxForState({ ...merged, ui: state.ui }, Date.now(), {
       workingSection: false,
       groupByProject: false,
     });
@@ -999,8 +999,8 @@ describe("every computer at once (ADR-115)", () => {
     const { ReinRequestError } = await import("@/lib/client/errors");
     const local = clientNamed("local");
     const laptop = clientNamed("laptop");
-    // The desktop holds its first answer: the laptop is asked meanwhile, and
-    // the desktop's second thread waits for its first.
+    // The desktop holds its first answer: the laptop and the desktop's second
+    // thread are asked meanwhile.
     let answerFirst: (value: unknown) => void = () => undefined;
     local.request = vi.fn((body: Body) => {
       local.requests.push(body);
@@ -1031,7 +1031,8 @@ describe("every computer at once (ADR-115)", () => {
     await settle();
     const settles = (client: FakeClient) =>
       client.requests.filter((body) => body.type === "settle_thread").map((body) => body.thread_id);
-    expect(settles(local)).toEqual(["t_1"]);
+    // Neither the desktop's slow first answer nor the laptop holds up the rest.
+    expect(settles(local)).toEqual(["t_1", "t_2"]);
     expect(settles(laptop)).toEqual(["t_1"]);
     answerFirst({ type: "ok" });
     const done = await settling;
@@ -1569,6 +1570,30 @@ describe("every computer at once (ADR-115)", () => {
     expect(laptop.background).toBe(true);
   });
 
+  it("stops every computer's redials while put away, except where a reply waits (ADR-297)", async () => {
+    const holds: Record<string, (() => boolean) | null> = {};
+    for (const name of ["local", "laptop"]) {
+      clientNamed(name).holdRetries = (needed: (() => boolean) | null) => {
+        holds[name] = needed;
+      };
+    }
+    // A reply written while the laptop was out of reach.
+    for (const listener of clientNamed("laptop").handlers.status) {
+      listener({ ...online(), status: "degraded" });
+    }
+    void store.sendMessage(scopedThreadId(LAPTOP, "t_1"), "On my way");
+    store.setAppAway(true);
+    expect(holds.local?.()).toBe(false);
+    expect(holds.laptop?.()).toBe(true);
+
+    // Sent: nothing waits for the laptop any more.
+    for (const listener of clientNamed("laptop").handlers.status) listener(online());
+    await vi.waitFor(() => expect(holds.laptop?.()).toBe(false));
+
+    store.setAppAway(false);
+    expect(holds).toEqual({ local: null, laptop: null });
+  });
+
   it("keeps a computer brought to the front at the background rate while put away", () => {
     store.setAppAway(true);
     store.focusMachine(LAPTOP);
@@ -2062,16 +2087,20 @@ describe("every computer at once (ADR-115)", () => {
     it("moves past every picked thread when the open one is among them", async () => {
       const { actOnPicked, pickedTargets } = await import("@/components/inbox/BulkThreadActions");
       const { planBulk } = await import("@/lib/threadBulk");
+      const { onManualPlacement } = await import("@/features/notifications/placement");
       addDesktopThread();
       store.upsertThreadOn("local", thread("t_3", "host_desk", "Third"));
       store.openThread("t_1");
+      // Named now: "t_1" is the laptop's own once that is in front.
+      const settled = ["t_1", "t_2"].map((id) => store.fixedThreadId(id));
+      const placed: string[] = [];
+      onManualPlacement((id) => placed.push(id));
       const selection = await import("@/features/threads/selection");
       // The first Cmd-click takes in the open thread with the clicked one.
       selection.toggleThreadPicked("t_2");
       expect([...selection.pickedThreadIds()].sort()).toEqual(["t_1", "t_2"]);
       // The settled projections come later, as a daemon's own frames do.
       actOnPicked("settle", planBulk(pickedTargets(), { now: Date.now() }));
-      const settled = ["t_1", "t_2"].map((id) => store.fixedThreadId(id));
       // The next unpicked row is the laptop's t_1: it comes to the front, so
       // its route reads "t_1" too, and only its computer tells the two apart.
       await vi.waitFor(() => expect(store.getState().focus).toBe(LAPTOP));
@@ -2079,6 +2108,29 @@ describe("every computer at once (ADR-115)", () => {
       expect(route).toEqual({ kind: "thread", threadId: "t_1" });
       expect(settled).not.toContain(store.fixedThreadId("t_1"));
       expect(store.fixedThreadId("t_1")).toBe(laptopT1);
+      // Only the desktop's two were settled, and they are named by their computer.
+      await vi.waitFor(() => expect(placed).toEqual(settled));
+      const settles = (name: string) => sent(clientNamed(name), "settle_thread");
+      expect(settles("local").map((body) => body.thread_id)).toEqual(["t_1", "t_2"]);
+      expect(settles("laptop")).toEqual([]);
+    });
+
+    it("never moves on to a thread the same press settles on another computer", async () => {
+      const { actOnPicked, pickedTargets } = await import("@/components/inbox/BulkThreadActions");
+      const { planBulk } = await import("@/lib/threadBulk");
+      addDesktopThread();
+      store.upsertThreadOn("local", thread("t_3", "host_desk", "Third"));
+      store.openThread("t_1");
+      const left = store.fixedThreadId("t_3");
+      const selection = await import("@/features/threads/selection");
+      for (const id of ["t_2", laptopT1]) selection.toggleThreadPicked(id);
+      expect([...selection.pickedThreadIds()].sort()).toEqual(["t_1", laptopT1, "t_2"].sort());
+      actOnPicked("settle", planBulk(pickedTargets(), { now: Date.now() }));
+      await settle();
+      // One row is left, and it is the one opened, on its own computer.
+      const { route } = store.getState().ui;
+      expect(route).toEqual({ kind: "thread", threadId: "t_3" });
+      expect(store.fixedThreadId("t_3")).toBe(left);
     });
 
     it.each([
@@ -2736,6 +2788,195 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
     expect(listCount("laptop")).toBe(2);
   });
 
+  describe("a background computer's open log after a reconnect (ADR-297)", () => {
+    const later = {
+      type: "turn_started",
+      thread_id: "t_2",
+      started_at: "2026-01-02T00:00:00.000Z",
+    };
+
+    /** t_2 opened on the laptop, which then went to the back. */
+    async function leftOpen(): Promise<void> {
+      store.openThread(scopedThreadId(LAPTOP, "t_2"));
+      await settle();
+      store.focusMachine("local");
+      await settle();
+    }
+
+    function replay(seq: number, turnId: string): void {
+      const envelope = { seq, event: { ...later, turn_id: turnId }, replayed: true };
+      for (const listener of clientNamed("laptop").handlers.event) {
+        listener(envelope as unknown as EventEnvelope);
+      }
+    }
+
+    function log() {
+      return store.getState().elsewhere[LAPTOP]?.logs.t_2;
+    }
+
+    it("stays live when the subscribe replayed its gap", async () => {
+      await leftOpen();
+      replay(50, "u_gap");
+      connect(
+        "laptop",
+        { reconnected: true, resumedFrom: 49, journalId: "j_laptop", daemonBootId: "boot_l1" },
+        "host_laptop",
+        "m_laptop",
+      );
+      replay(51, "u_live");
+      await settle();
+      expect(log()?.cached).toBeUndefined();
+      expect(log()?.turns.map((turn) => turn.id)).toEqual(["u_gap", "u_live"]);
+    });
+
+    it("stops at its own cursor when the subscribe did not name it", async () => {
+      await leftOpen();
+      const before = log()?.nextSeq;
+      replay(50, "u_gap");
+      connect(
+        "laptop",
+        {
+          reconnected: true,
+          resumedFrom: 49,
+          journalId: "j_laptop",
+          daemonBootId: "boot_l1",
+          followedThreads: [],
+        },
+        "host_laptop",
+        "m_laptop",
+      );
+      await settle();
+      expect(log()).toMatchObject({ cached: true, nextSeq: before });
+    });
+  });
+
+  it("ends a read the computer came back from an older backup under, and reads from the start (ADR-297)", async () => {
+    store.focusMachine(LAPTOP);
+    store.openThread("t_2");
+    await settle();
+    const laptop = clientNamed("laptop");
+    const reads = () => laptop.requests.filter((body) => body.type === "get_thread");
+    const journal = { journalId: "j_laptop", daemonBootId: "boot_l1" };
+    for (const listener of laptop.handlers.event) {
+      listener({
+        seq: 50,
+        event: { type: "turn_started", thread_id: "t_2", turn_id: "u_lost" },
+      } as unknown as EventEnvelope);
+    }
+    await settle();
+    expect(store.getState().logs.t_2?.nextSeq).toBeGreaterThan(20);
+
+    // The catch-up after a drop is under way when the restored daemon answers.
+    const request = laptop.request as (body: unknown) => unknown;
+    let late: (value: unknown) => void = () => undefined;
+    laptop.request = ((body: { type: string }) => {
+      if (body.type !== "get_thread") return request(body);
+      laptop.request = request;
+      laptop.requests.push(body as never);
+      return new Promise((resolve) => {
+        late = resolve;
+      });
+    }) as never;
+    void store.loadThread("t_2", store.getState().logs.t_2?.nextSeq);
+    expect(store.getState().logs.t_2?.loading).toBe(true);
+    laptop.requests.length = 0;
+
+    fake.heads.laptop = 20;
+    connect(
+      "laptop",
+      { ...journal, reconnected: true, snapshotRequired: true, daemonBootId: "boot_l2" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    expect(reads()).toEqual([expect.objectContaining({ thread_id: "t_2", since_seq: 0 })]);
+    const whole = store.getState().logs.t_2;
+    expect(whole).toMatchObject({ loading: false, loaded: true, turns: [], nextSeq: 0 });
+
+    // What the ended read still answers changes nothing.
+    late({
+      type: "thread",
+      summary: thread("t_2", "host_laptop", "Late"),
+      events: [],
+      next_seq: 51,
+      more: false,
+    });
+    await settle();
+    expect(store.getState().logs.t_2).toBe(whole);
+  });
+
+  it("puts the list of a computer opened while it was read on its rows", async () => {
+    const laptop = clientNamed("laptop");
+    const request = laptop.request as (body: unknown) => unknown;
+    let answer: (value: unknown) => void = () => undefined;
+    laptop.request = ((body: { type: string }) => {
+      if (body.type !== "list_threads") return request(body);
+      laptop.request = request;
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    }) as never;
+    connect(
+      "laptop",
+      { reconnected: true, journalId: "j_laptop", daemonBootId: "boot_l9" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    // Between its hello and its list, the person opens it.
+    expect(store.focusMachine(LAPTOP)).toBe(true);
+    answer({
+      type: "threads",
+      threads: [thread("t_new", "host_laptop", "Made meanwhile")],
+      head_seq: 900,
+    });
+    await settle();
+    expect(Object.keys(store.getState().threads)).toEqual(["t_new"]);
+    expect(store.getState()).toMatchObject({ loadingThreads: false, savedData: null });
+  });
+
+  it("reads a background computer restored from an older backup again whole (ADR-297)", async () => {
+    store.openThread(scopedThreadId(LAPTOP, "t_2"));
+    await settle();
+    const send = (seq: number, event: Record<string, unknown>) => {
+      for (const listener of clientNamed("laptop").handlers.event) {
+        listener({ seq, event } as unknown as EventEnvelope);
+      }
+    };
+    send(50, { type: "turn_started", thread_id: "t_2", turn_id: "u_lost" });
+    send(51, { type: "thread_upserted", ...thread("t_gone", "host_laptop", "Not in the backup") });
+    await settle();
+    store.focusMachine("local");
+    await settle();
+
+    // The same journal, but it ends at 20: the daemon asks for a reload.
+    fake.heads.laptop = 20;
+    connect(
+      "laptop",
+      {
+        reconnected: true,
+        snapshotRequired: true,
+        journalId: "j_laptop",
+        daemonBootId: "boot_l2",
+      },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    const laptop = store.getState().elsewhere[LAPTOP];
+    expect(laptop?.threads.t_gone).toBeUndefined();
+    expect(laptop?.logs.t_2).toMatchObject({ cached: true, truncated: true });
+
+    clientNamed("laptop").requests.length = 0;
+    store.openThread(scopedThreadId(LAPTOP, "t_2"));
+    await settle();
+    // From the start, never from a cursor the restored journal has not reached.
+    expect(clientNamed("laptop").requests.filter((body) => body.type === "get_thread")).toEqual([
+      expect.objectContaining({ thread_id: "t_2", since_seq: 0 }),
+    ]);
+    expect(store.getState().logs.t_2?.turns).toEqual([]);
+  });
+
   describe("a thread started here whose computer then went to the back", () => {
     /** `get_thread` requests for `threadId` a client sent. */
     function reads(name: string, threadId: string): number {
@@ -2945,9 +3186,9 @@ describe("replies held across a restart (ADR-093, ADR-115)", () => {
     );
   }
 
-  async function boot(): Promise<void> {
+  async function boot(list: unknown[] = [thread("t_1", "host_desk", "On the desktop")]) {
     fake.made.length = 0;
-    fake.lists.local = [thread("t_1", "host_desk", "On the desktop")];
+    fake.lists.local = list;
     fake.lists.laptop = [thread("t_1", "host_laptop", "On the laptop")];
     vi.resetModules();
     store = await import("./appStore");
@@ -2990,6 +3231,65 @@ describe("replies held across a restart (ADR-093, ADR-115)", () => {
       expect.objectContaining({ type: "send_message", client_message_id: "c_laptop" }),
     );
     expect(local.requests.some((body) => body.type === "send_message")).toBe(false);
+  });
+
+  describe("a steer held across a reload (ADR-297)", () => {
+    const steer = { clientMessageId: "c_steer", text: "use the other API", steer: true };
+    const sentSteers = () =>
+      clientNamed("local").requests.filter((body) => body.type === "send_message");
+    /** The desktop's t_1, running `turn` or nothing by the time its list is read. */
+    const bootRunning = async (turn: string | null) => {
+      const list = [{ ...thread("t_1", "host_desk", "On the desktop"), active_turn_id: turn }];
+      await boot(list);
+      await vi.waitFor(() => expect(store.getState().lastSyncAt).not.toBeNull());
+      await settle();
+      await settle();
+    };
+
+    it("still steers the turn it was meant for", async () => {
+      holdReply("host_desk", "t_1", { ...steer, observedTurn: "u_1" });
+      await bootRunning("u_1");
+      expect(sentSteers()).toEqual([
+        expect.objectContaining({ steer: true, turn_id: "u_1", client_message_id: "c_steer" }),
+      ]);
+    });
+
+    it.each([
+      ["nothing runs any more", null],
+      ["another turn runs", "u_2"],
+    ])("keeps the text for the person when %s", async (_why, turn) => {
+      holdReply("host_desk", "t_1", { ...steer, observedTurn: "u_1" });
+      await bootRunning(turn);
+      expect(sentSteers()).toEqual([]);
+      const row = store.getState().logs.t_1?.pending[0];
+      expect(row).toMatchObject({ text: "use the other API", unsent: true, uncertain: false });
+      // Their Retry sends it, as the new message it now is.
+      store.retryUnsentMessage("t_1", row?.id ?? "");
+      await settle();
+      await settle();
+      expect(sentSteers()).toEqual([
+        expect.objectContaining({ steer: false, text: "use the other API" }),
+      ]);
+    });
+  });
+
+  it("offers a reply its computer never took, and forgets it only when asked (ADR-297)", async () => {
+    holdReply("host_laptop", "t_1", {
+      clientMessageId: "c_laptop",
+      text: "kept for the laptop",
+      machine: LAPTOP,
+      status: "gaveUp",
+    });
+    await boot();
+    // The laptop is not even connected.
+    expect(store.undeliveredReplies("local")).toEqual([]);
+    const [reply] = store.undeliveredReplies(LAPTOP);
+    expect(reply).toMatchObject({ text: "kept for the laptop" });
+    const stored = () => window.localStorage.getItem("rein.heldReplies.v1.host_laptop.t_1");
+    expect(stored()).toContain("kept for the laptop");
+    store.discardUndeliveredReply(LAPTOP, reply?.id ?? "");
+    expect(store.undeliveredReplies(LAPTOP)).toEqual([]);
+    expect(stored()).toBeNull();
   });
 
   it("reads a reply kept before computers were told apart as the one in front's", async () => {

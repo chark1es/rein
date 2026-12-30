@@ -10,7 +10,14 @@ import {
   SearchIcon,
   UnlinkIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { PhoneBackButton, PhoneLargeTitle } from "@/components/shell/PhoneNav";
@@ -28,6 +35,9 @@ import {
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { draftPlace, useCommentDrafts } from "@/features/forge/commentDrafts";
+import { eachLimited, REMOTE_READS } from "@/features/forge/eachLimited";
+import { mayNotRead } from "@/features/forge/pageMemory";
+import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import { accountsForRepo, forgeLabel } from "@/features/forge/store";
 import { useProjects } from "@/features/projects/store";
 import type {
@@ -58,6 +68,7 @@ import type { FormDraft } from "@/lib/sideDrafts";
 import {
   currentConnectionReady,
   getClient,
+  getState,
   onClientChange,
   pushToast,
   useApp,
@@ -72,14 +83,22 @@ import {
   useIssueEdits,
 } from "./issueEdits";
 import { JiraIssueDetail } from "./JiraIssueDetail";
-import { JiraApi, type JiraOverview, jiraBindingLabel, jiraIssueRow } from "./jira";
+import { type JiraOverview, jiraBindingLabel, jiraIssueRow } from "./jira";
 import { type IssueTarget, NewIssueDialog } from "./NewIssueDialog";
+import {
+  type Group,
+  type IssuesMemory,
+  issuesMemory,
+  REMEMBERED,
+  type Source,
+  type TrackerAccess,
+} from "./pageMemory";
+import { type IssuePress, issueApis, useIssuePress } from "./press";
 import { SavedFilters } from "./SavedFilters";
 import {
   forgeIssueRow,
   groupLabel,
   ISSUE_FILTERS,
-  IssueApi,
   type IssueRow,
   issueCapabilitiesFor,
   issueError,
@@ -89,14 +108,13 @@ import {
   linearStateIsClosed,
   linearTeamLabel,
   relativeIssueAge,
-  type TrackerGroup,
   trackerKey,
 } from "./store";
 import { notifyThreadIssueLinks } from "./threadLinks";
 import { useReadAgain, useTrackerReads } from "./useTrackerReads";
 
-const api = () => new IssueApi((request) => getClient().request(request));
-const jiraApi = () => new JiraApi((request) => getClient().request(request));
+const api = () => issueApis().issues;
+const jiraApi = () => issueApis().jira;
 
 const HIDDEN_PROJECTS = "rein:issues:hidden-projects";
 const PROJECT_ACCOUNTS = "rein:issues:project-accounts";
@@ -136,36 +154,6 @@ function writeProjectAccounts(choices: Record<string, string>): void {
     // A blocked storage still leaves the choice working for this session.
   }
 }
-
-type Source =
-  | {
-      kind: "forge";
-      accountId: string;
-      repo: ForgeRepoRef;
-      /** How many pages were read; 0 before the first. */
-      page: number;
-      hasMore: boolean;
-    }
-  | {
-      kind: "linear";
-      accountId: string;
-      projectId: string;
-      /** The team the project's issues belong to; part of the listing's identity. */
-      teamId: string;
-      page: number;
-      cursor: string | null;
-      hasMore: boolean;
-    }
-  | {
-      kind: "jira";
-      accountId: string;
-      projectId: string;
-      /** The Jira project the issues belong to; part of the listing's identity. */
-      jiraProjectId: string;
-      page: number;
-      cursor: string | null;
-      hasMore: boolean;
-    };
 
 /** One page of a tracker that belongs to a project's own choice, not its remote. */
 async function readChosen(
@@ -229,13 +217,6 @@ async function readPages(
   return { source, rows, error: null };
 }
 
-type Group = TrackerGroup & {
-  sources: Source[];
-  capabilities: ForgeIssueCapabilities;
-  /** The listing generation this group's rows came from. */
-  generation: number;
-};
-
 function sortRows(rows: IssueRow[]): IssueRow[] {
   return [...rows].sort(
     (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
@@ -263,7 +244,6 @@ function sameProjects(a: Project[], b: Project[]): boolean {
   );
 }
 
-const NO_REPOS: Record<string, ForgeRepoRef> = {};
 const NO_LINKS: ReadonlySet<string> = new Set();
 
 /** Whether a filter means the same thing to every tracker currently shown. */
@@ -310,10 +290,23 @@ export function IssuesPage() {
   if (replaced || (host !== null && place.host !== host)) {
     setPlace({ client, host, visit: replaced ? place.visit + 1 : place.visit });
   }
-  return <ComputerIssues key={`${machine ?? ""}:${place.visit}`} />;
+  return (
+    <ComputerIssues
+      key={`${machine ?? ""}:${place.visit}`}
+      memory={issuesMemory(client, { machine, host })}
+    />
+  );
 }
 
-function ComputerIssues() {
+/** Whether the page is still where the app is: only its layout goes away, not the visit. */
+function onThisPage(): boolean {
+  const { route } = getState().ui;
+  return route.kind === "placeholder" && route.surface === "issues";
+}
+
+function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
+  // One mount is one computer's: a host that becomes known changes nothing.
+  const [memory] = useState(current);
   const { t } = useTranslation(["issues", "common", "shell", "sidebar"]);
   const isPhone = useIsPhone();
   // Every handshake reads the projects again; the same list is no change.
@@ -333,43 +326,51 @@ function ComputerIssues() {
   const host =
     useApp((state) => (currentConnectionReady() === null ? null : state.localHostId)) ?? null;
 
-  const [accounts, setAccounts] = useState<ForgeAccount[]>([]);
+  const [accounts, setAccounts] = useState<ForgeAccount[]>(memory.access.accounts);
   // The read the accounts are from; 0 until one answered.
   const [accountsSession, setAccountsSession] = useState(0);
   const accountsReady = accountsSession > 0;
+  const accountsAt = useLatest(accountsSession);
   // Whether the forge account list actually arrived. A failed load must not
   // turn into "no account matches this repository": that note is only true
   // when the list was read.
   const [forgeAccountsKnown, setForgeAccountsKnown] = useState(false);
   const [accountsError, setAccountsError] = useState<string | null>(null);
-  const [forgeCapabilities, setForgeCapabilities] = useState<ForgeCapabilityEntry[]>([]);
+  const [forgeCapabilities, setForgeCapabilities] = useState<ForgeCapabilityEntry[]>(
+    memory.access.forge,
+  );
   // Linear is not a forge, so its capabilities come in their own field.
-  const [linearCapabilities, setLinearCapabilities] = useState<ForgeCapabilities | null>(null);
-  const [linearAccounts, setLinearAccounts] = useState<LinearAccount[]>([]);
-  const [mappings, setMappings] = useState<LinearProjectTeam[]>([]);
+  const [linearCapabilities, setLinearCapabilities] = useState<ForgeCapabilities | null>(
+    memory.access.linear,
+  );
+  const [linearAccounts, setLinearAccounts] = useState<LinearAccount[]>(
+    memory.access.linearAccounts,
+  );
+  const [mappings, setMappings] = useState<LinearProjectTeam[]>(memory.access.mappings);
   // Null when the daemon does not know Jira.
-  const [jira, setJira] = useState<JiraOverview | null>(null);
+  const [jira, setJira] = useState<JiraOverview | null>(memory.access.jira);
   // The forge remotes found, with the project list and the read they are for.
   const [detected, setDetected] = useState<{
     projects: Project[];
     session: number;
     repos: Record<string, ForgeRepoRef>;
   } | null>(null);
-  const repos = detected?.repos ?? NO_REPOS;
+  const repos = detected?.repos ?? memory.repos;
   const [hidden, setHidden] = useState<Set<string>>(() => readHidden());
   const [accountChoices, setAccountChoices] = useState<Record<string, string>>(() =>
     readProjectAccounts(),
   );
-  const [filter, setFilter] = useState<ForgeIssueFilter>("open");
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<ForgeIssueFilter>(memory.filter);
+  const [searchInput, setSearchInput] = useState(memory.search);
+  const [search, setSearch] = useState(memory.search);
   // Null until a daemon that keeps filters answered, so an older one shows
   // no menu it could not serve.
-  const [savedFilters, setSavedFilters] = useState<SavedIssueFilter[] | null>(null);
+  const [savedFilters, setSavedFilters] = useState<SavedIssueFilter[] | null>(memory.savedFilters);
   const [creating, setCreating] = useState(false);
-  const [groups, setGroups] = useState<Group[]>([]);
+  // Rows of the last visit are there at once, and read again behind it.
+  const [groups, setGroups] = useState<Group[]>(memory.groups);
   // The read the groups are from; 0 until every tracker was read once.
-  const [landed, setLanded] = useState(0);
+  const [landed, setLanded] = useState(memory.groups.length > 0 ? REMEMBERED : 0);
   // The read that last put rows on screen, which may be only part of one:
   // Linear and Jira land before the git remotes are known.
   const [rowsSession, setRowsSession] = useState(0);
@@ -395,10 +396,10 @@ function ComputerIssues() {
   const [selected, setSelected] = useState<{
     row: IssueRow;
     capabilities: ForgeIssueCapabilities;
-  } | null>(null);
+  } | null>(memory.open);
   // A phone shows the list or the issue, one screen at a time. Both stay
   // mounted, so going back keeps the list's place and a comment draft.
-  const [reading, setReading] = useState(false);
+  const [reading, setReading] = useState(memory.open?.reading ?? false);
   const onIssue = isPhone && reading && selected !== null;
   useBackLayer(onIssue, () => setReading(false));
   // The links read last, with the thread they are for: another thread's say
@@ -453,6 +454,20 @@ function ComputerIssues() {
       if (cancelled) return;
       const failed = [forge, linear, teams, jiraRead].some((read) => read.status === "rejected");
       if (failed && interrupted()) return;
+      const read: TrackerAccess = {
+        accounts: forge.status === "fulfilled" ? forge.value.accounts : [],
+        known: forge.status === "fulfilled",
+        forge: forge.status === "fulfilled" ? forge.value.capabilities : [],
+        linear: forge.status === "fulfilled" ? forge.value.linear : null,
+        linearAccounts: linear.status === "fulfilled" ? linear.value : [],
+        mappings: teams.status === "fulfilled" ? teams.value : [],
+        jira: jiraRead.status === "fulfilled" ? jiraRead.value : null,
+      };
+      if (memory.keepAccess(read)) {
+        // Another account, or one that may do something else: what was read
+        // before this visit is not shown for it.
+        setGroups((now) => now.filter((group) => group.generation !== REMEMBERED));
+      }
       // The daemon answers this from its own files, so a refusal is an
       // older daemon that has no Jira, not a tracker that failed.
       setJira(jiraRead.status === "fulfilled" ? jiraRead.value : null);
@@ -463,6 +478,8 @@ function ComputerIssues() {
         setLinearCapabilities(forge.value.linear);
         setForgeAccountsKnown(true);
       } else {
+        // Those of an earlier visit may be gone; an unread list has none.
+        if (accountsAt.current === 0) setAccounts([]);
         failures.push(issueError(forge.reason));
       }
       if (linear.status === "fulfilled") {
@@ -481,7 +498,7 @@ function ComputerIssues() {
     return () => {
       cancelled = true;
     };
-  }, [session, interrupted]);
+  }, [session, interrupted, memory]);
 
   useEffect(() => {
     if (session === 0) return;
@@ -504,21 +521,25 @@ function ComputerIssues() {
   useEffect(() => {
     if (session === 0 || projects.length === 0) return;
     let cancelled = false;
-    void (async () => {
-      const found: Record<string, ForgeRepoRef> = {};
-      for (const project of projects) {
-        if (cancelled) return;
+    let cut = false;
+    const found: Record<string, ForgeRepoRef> = {};
+    void eachLimited(
+      projects,
+      REMOTE_READS,
+      async (project) => {
         try {
           const repo = await api().detectRepo(project.path);
           if (repo) found[project.id] = repo;
         } catch {
           // A workspace without a forge remote is not an error, but a dropped
           // connection does not say there is none.
-          if (cancelled || interrupted()) return;
+          if (!cancelled && interrupted()) cut = true;
         }
-      }
-      if (!cancelled) setDetected({ projects, session, repos: found });
-    })();
+      },
+      () => cancelled || cut,
+    ).then(() => {
+      if (!cancelled && !cut) setDetected({ projects, session, repos: found });
+    });
     return () => {
       cancelled = true;
     };
@@ -800,6 +821,28 @@ function ComputerIssues() {
     }
   }, [filter, canMention, canAssign, canCreate]);
 
+  // What the next visit starts from. The issue on screen is kept only for a
+  // layout that mounts the page again, such as a phone turned sideways.
+  useEffect(() => {
+    memory.repos = repos;
+    memory.savedFilters = savedFilters;
+    memory.filter = filter;
+    memory.search = search;
+    memory.keepGroups(groups);
+    memory.open = selected && { ...selected, reading };
+  }, [memory, repos, savedFilters, filter, search, groups, selected, reading]);
+  useEffect(
+    () => () => {
+      if (!onThisPage()) memory.open = null;
+    },
+    [memory],
+  );
+  // A new list has no place, and a hidden one may lose it.
+  const listBox = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!onIssue && listBox.current) listBox.current.scrollTop = memory.top;
+  }, [onIssue, memory]);
+
   const loadMore = useCallback(
     async (group: Group) => {
       // A group from an earlier listing is superseded: page two of it would
@@ -921,13 +964,14 @@ function ComputerIssues() {
           label: `${repo.owner}/${repo.repo}`,
           accountId: account.account_id,
           capabilities,
+          current: accountsReady && forgeAccountsKnown && reposReady,
           kind: "forge",
           repo,
         });
       }
     }
     const mapping = mappings.find((candidate) => candidate.project_id === project.id);
-    const key = mapping ? `linear:${mapping.account_id}:${mapping.team_id}` : "";
+    const key = mapping ? linearTarget(mapping) : "";
     if (
       mapping &&
       linearCapabilities?.issues.create &&
@@ -938,12 +982,13 @@ function ComputerIssues() {
         label: linearTeamLabel(mapping),
         accountId: mapping.account_id,
         capabilities: linearCapabilities.issues,
+        current: accountsReady,
         kind: "linear",
         projectId: project.id,
       });
     }
     const binding = jira?.bindings.find((candidate) => candidate.project_id === project.id);
-    const jiraKey = binding ? `jira:${binding.account_id}:${binding.project.id}` : "";
+    const jiraKey = binding ? jiraTarget(binding) : "";
     if (
       jira?.capabilities.create &&
       binding &&
@@ -954,11 +999,47 @@ function ComputerIssues() {
         label: jiraBindingLabel(binding),
         accountId: binding.account_id,
         capabilities: jira.capabilities,
+        current: accountsReady,
         kind: "jira",
         projectId: project.id,
       });
     }
   }
+  const pressNew = useIssuePress(accountsReady);
+  /** Whether a project still files where the dialog says; what it says is brought up to date. */
+  const recheckTarget = async (target: IssueTarget, go: IssuePress): Promise<boolean> => {
+    if (target.kind === "forge") return true;
+    if (target.kind === "linear") {
+      const now = await go.issues.projectTeams();
+      if (JSON.stringify(now) !== JSON.stringify(mappings)) {
+        memory.access = { ...memory.access, mappings: now };
+        setMappings(now);
+      }
+      const mapping = now.find((candidate) => candidate.project_id === target.projectId);
+      return mapping !== undefined && linearTarget(mapping) === target.key;
+    }
+    const now = await go.jira.overview();
+    if (JSON.stringify(now) !== JSON.stringify(jira)) {
+      memory.access = { ...memory.access, jira: now };
+      setJira(now);
+    }
+    const binding = now.bindings.find((candidate) => candidate.project_id === target.projectId);
+    return binding !== undefined && jiraTarget(binding) === target.key;
+  };
+  // What the open issue's account may do now. A row of an earlier visit brings
+  // the capabilities of then, which allow nothing.
+  const capabilitiesNow = (() => {
+    if (!selected) return null;
+    const { row, capabilities } = selected;
+    const account = accounts.find((candidate) => candidate.account_id === row.accountId);
+    const now =
+      row.scope.tracker === "forge"
+        ? account && issueCapabilitiesFor("forge", account, forgeCapabilities, linearCapabilities)
+        : row.scope.tracker === "jira"
+          ? jira?.capabilities
+          : linearCapabilities?.issues;
+    return now ?? capabilities;
+  })();
   const newIssueButton =
     issueTargets.length > 0 ? (
       <button
@@ -1139,7 +1220,8 @@ function ComputerIssues() {
         open={creating}
         onOpenChange={setCreating}
         targets={issueTargets}
-        api={api}
+        press={pressNew}
+        recheck={recheckTarget}
         onCreated={(row, capabilities) => {
           setSelected({ row, capabilities });
           setReading(true);
@@ -1151,7 +1233,12 @@ function ComputerIssues() {
         {/* Outside the list, whose aria-busy would hold the announcement, and
             over it, so the rows keep their place. */}
         {outdated && !onIssue ? (
-          <p className="q-issues-outdated" role="status">
+          <p
+            className="q-issues-outdated"
+            // A second visit reads quickly: it says so only when it does not.
+            data-quiet={(landed === REMEMBERED && !lost) || undefined}
+            role="status"
+          >
             {!lost
               ? t("common:refreshing")
               : connection === "offline"
@@ -1162,8 +1249,13 @@ function ComputerIssues() {
         {/* Busy only while shown rows refresh; the first load is its own
             loading region, whose announcement an aria-busy ancestor would hold. */}
         <div
+          ref={listBox}
           className="q-issues-list"
           hidden={onIssue}
+          onScroll={(event) => {
+            const box = event.currentTarget;
+            if (box.clientHeight > 0) memory.top = box.scrollTop;
+          }}
           aria-busy={((loading || outdated) && groups.length > 0) || undefined}
         >
           {loading && groups.length === 0 ? <IssueListSkeleton label={t("reading")} /> : null}
@@ -1249,31 +1341,34 @@ function ComputerIssues() {
                 <LoadingState label={t("common:loading")}>
                   <IssueRowsSkeleton rows={3} />
                 </LoadingState>
-              ) : group.hasMore ? (
-                <button
-                  type="button"
+              ) : null}
+              {group.hasMore ? (
+                <ActButton
                   className="q-btn ghost q-issues-more"
-                  disabled={group.loading || lost || group.generation !== generation}
+                  busy={group.loading}
+                  disabled={lost || group.generation !== generation}
                   onClick={() => void loadMore(group)}
                 >
                   {t("loadMore")}
-                </button>
+                </ActButton>
               ) : null}
             </section>
           ))}
         </div>
         <div className="q-issues-detail" hidden={isPhone && !onIssue}>
           {selected && host === null ? (
-            <IssueDetailSkeleton label={t("detail.reading")} />
+            <IssueDetailSkeleton row={selected.row} label={t("detail.reading")} />
           ) : selected && host !== null && selected.row.scope.tracker === "jira" ? (
             <JiraIssueDetail
               key={`${selected.row.key}:${selected.row.accountId}`}
               host={host}
               row={selected.row}
-              capabilities={selected.capabilities}
+              capabilities={capabilitiesNow ?? selected.capabilities}
+              held={!accountsReady}
               threadId={threadId}
               linked={linked.has(selected.row.key)}
-              fallback={<IssueDetailSkeleton label={t("detail.reading")} />}
+              fallback={<IssueDetailSkeleton row={selected.row} label={t("detail.reading")} />}
+              memory={memory}
               session={session}
               interrupted={interrupted}
               onChanged={() => {
@@ -1292,7 +1387,9 @@ function ComputerIssues() {
               key={`${selected.row.key}:${selected.row.accountId}`}
               host={host}
               row={selected.row}
-              capabilities={selected.capabilities}
+              capabilities={capabilitiesNow ?? selected.capabilities}
+              held={!accountsReady}
+              memory={memory}
               threadId={threadId}
               linked={linked.has(selected.row.key)}
               session={session}
@@ -1317,6 +1414,12 @@ function ComputerIssues() {
     </main>
   );
 }
+
+/** Names where a project's new issues go. */
+const linearTarget = (mapping: LinearProjectTeam) =>
+  `linear:${mapping.account_id}:${mapping.team_id}`;
+const jiraTarget = (binding: JiraOverview["bindings"][number]) =>
+  `jira:${binding.account_id}:${binding.project.id}`;
 
 function sourceKey(source: Source): string {
   return source.kind === "forge"
@@ -1390,25 +1493,55 @@ function CommentSkeleton() {
   );
 }
 
-/** The detail pane: state and number, title, meta, body, one comment. */
-function IssueDetailSkeleton({ label }: { label: string }) {
+/**
+ * The detail pane before the issue was read: what the pressed row says of it,
+ * in its final place, and bars for the rest. Nothing can be done with it.
+ */
+function IssueDetailSkeleton({ row, label }: { row: IssueRow; label: string }) {
   return (
-    <LoadingState label={label} className="q-issues-detail-inner">
+    <div className="q-issues-detail-inner">
       <div className="q-issues-detail-head">
-        <Skeleton width={44} height={10} />
-        <Skeleton width={28} height={10} />
-        <Skeleton width={48} height={10} />
+        <span className={`q-issue-state ${stateTone(row.state)}`}>
+          {issueStateLabel(row.state)}
+        </span>
+        <span className="q-faint">{row.number}</span>
+        <span className="q-faint">{row.tracker}</span>
         <span style={{ flex: 1 }} />
         <Skeleton shape="block" width={72} height={26} />
       </div>
-      <Skeleton className="q-issue-skel-title" width="62%" height={18} />
-      <div className="q-issues-detail-meta">
-        <Skeleton width={72} height={9} />
-        <Skeleton width={96} height={9} />
-      </div>
-      <SkeletonText lines={4} className="q-issue-skel-body" />
-      <CommentSkeleton />
-    </LoadingState>
+      <h2>{row.title}</h2>
+      <IssueMeta assignees={row.assignees} labels={row.labels} />
+      <LoadingState label={label}>
+        <SkeletonText lines={4} className="q-issue-skel-body" />
+        <CommentSkeleton />
+      </LoadingState>
+    </div>
+  );
+}
+
+function IssueMeta({
+  author,
+  assignees,
+  labels,
+}: {
+  author?: string | null | undefined;
+  assignees: string[];
+  labels: readonly { name: string }[];
+}) {
+  return (
+    <div className="q-issues-detail-meta">
+      {author ? <span>{author}</span> : null}
+      {assignees.length > 0 ? <span>{formatList(assignees, "conjunction", "narrow")}</span> : null}
+      {labels.length > 0 ? (
+        <span className="q-issue-labels">
+          {labels.map((label) => (
+            <span key={label.name} className="q-issue-label">
+              {label.name}
+            </span>
+          ))}
+        </span>
+      ) : null}
+    </div>
   );
 }
 
@@ -1428,6 +1561,8 @@ function IssueDetail({
   host,
   row,
   capabilities,
+  held,
+  memory,
   threadId,
   linked,
   session,
@@ -1439,6 +1574,9 @@ function IssueDetail({
   host: HostId;
   row: IssueRow;
   capabilities: ForgeIssueCapabilities;
+  /** What the account may do was not read on this visit yet: nothing is changed. */
+  held: boolean;
+  memory: IssuesMemory;
   threadId: string | null;
   linked: boolean;
   /** The page's read of its trackers: a new one asks again for an issue that failed. */
@@ -1449,13 +1587,23 @@ function IssueDetail({
   onLinkChange: () => void;
 }) {
   const { t } = useTranslation(["issues", "common"]);
-  const [forge, setForge] = useState<ForgeIssue | null>(null);
-  const [linear, setLinear] = useState<LinearIssue | null>(null);
-  const [comments, setComments] = useState<ForgeIssueComment[]>([]);
+  // What an earlier visit read is shown at once. Until this one's read answers,
+  // and while it is read again, nothing can be changed.
+  const detailKey = `${row.key}:${row.accountId}`;
+  const [kept] = useState(() => memory.details.get(detailKey));
+  const [forge, setForge] = useState<ForgeIssue | null>(kept?.forge ?? null);
+  const [linear, setLinear] = useState<LinearIssue | null>(kept?.linear ?? null);
+  const [comments, setComments] = useState<ForgeIssueComment[]>(kept?.comments ?? []);
   const [commentsCursor, setCommentsCursor] = useState<string | null>(null);
   const [linearCommentsCursor, setLinearCommentsCursor] = useState<string | null>(null);
-  const [readOnly, setReadOnly] = useState(false);
+  const [readOnly, setReadOnly] = useState(kept?.readOnly ?? false);
   const [loading, setLoading] = useState(true);
+  const [answers, setAnswers] = useState(false);
+  /** The last read answered, so what is shown can be worked on. */
+  const fresh = answers && !held;
+  /** One read of this visit did: the fields are there, if only to be read. */
+  const [opened, setOpened] = useState(false);
+  const [retries, setRetries] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [moreComments, setMoreComments] = useState(false);
@@ -1469,31 +1617,50 @@ function IssueDetail({
   );
   const comment = draft.read();
   const again = useReadAgain(session, error !== null);
-  const canWrite = !readOnly && row.scope.tracker === "forge" && capabilities.write;
+  const mayWrite = !readOnly && row.scope.tracker === "forge" && capabilities.write;
+  const canWrite = opened && mayWrite;
   const editable: IssueField[] = canWrite ? ["title", "body"] : [];
   if (canWrite && capabilities.labels) editable.push("labels");
   if (canWrite && capabilities.assignees) editable.push("assignees");
-  const saved: IssueText | null = loading
-    ? null
-    : forge
-      ? {
-          title: forge.summary.title,
-          body: forge.body,
-          labels: labelsText(forge),
-          assignees: assigneesText(forge),
-        }
-      : linear
-        ? { title: linear.summary.title, body: linear.description, labels: "", assignees: "" }
-        : null;
+  const known: IssueText | null = forge
+    ? {
+        title: forge.summary.title,
+        body: forge.body,
+        labels: labelsText(forge),
+        assignees: assigneesText(forge),
+      }
+    : linear
+      ? { title: linear.summary.title, body: linear.description, labels: "", assignees: "" }
+      : null;
+  const saved = fresh ? known : null;
   const edits = useIssueEdits({ host, row, tracker: saved, editable });
   const { savedElsewhere } = edits;
 
   useEffect(() => {
     void again;
     void savedElsewhere;
+    void retries;
     let cancelled = false;
     setLoading(true);
-    setError(null);
+    setAnswers(false);
+    const answered = () => {
+      setError(null);
+      setLoading(false);
+      setAnswers(true);
+      setOpened(true);
+    };
+    const failed = (cause: unknown) => {
+      if (cancelled) return;
+      interrupted();
+      if (mayNotRead(cause)) {
+        // Not to be read any more, so neither from an earlier visit.
+        memory.details.delete(detailKey);
+        setForge(null);
+        setLinear(null);
+      }
+      setError(issueError(cause));
+      setLoading(false);
+    };
     if (row.scope.tracker === "forge" && repo) {
       Promise.all([
         api().getForgeIssue(row.accountId, repo, number),
@@ -1505,14 +1672,9 @@ function IssueDetail({
           setComments(page.comments);
           setCommentsCursor(page.next_cursor);
           setReadOnly(detail.readOnly);
-          setLoading(false);
+          answered();
         })
-        .catch((cause: unknown) => {
-          if (cancelled) return;
-          interrupted();
-          setError(issueError(cause));
-          setLoading(false);
-        });
+        .catch(failed);
     } else {
       api()
         .getLinearIssue(row.accountId, row.id, null)
@@ -1521,19 +1683,36 @@ function IssueDetail({
           setLinear(issue);
           setLinearCommentsCursor(issue.comments_next_cursor);
           setReadOnly(readOnlyIssue);
-          setLoading(false);
+          answered();
         })
-        .catch((cause: unknown) => {
-          if (cancelled) return;
-          interrupted();
-          setError(issueError(cause));
-          setLoading(false);
-        });
+        .catch(failed);
     }
     return () => {
       cancelled = true;
     };
-  }, [row.id, row.accountId, row.scope, repo, number, again, savedElsewhere, interrupted]);
+  }, [
+    row.id,
+    row.accountId,
+    row.scope,
+    repo,
+    number,
+    again,
+    savedElsewhere,
+    retries,
+    interrupted,
+    memory,
+    detailKey,
+  ]);
+
+  useEffect(() => {
+    if (!fresh) return;
+    memory.details.set(detailKey, {
+      ...(forge ? { forge } : {}),
+      ...(linear ? { linear } : {}),
+      comments,
+      readOnly,
+    });
+  }, [fresh, forge, linear, comments, readOnly, memory, detailKey]);
 
   const summary = forge?.summary ?? linear?.summary ?? null;
   const state: ForgeIssueState = summary
@@ -1572,10 +1751,22 @@ function IssueDetail({
     }
   };
 
+  const press = useIssuePress(fresh);
+  /** Sends one change, unless the issue is being read again by now. */
+  const act = async (action: (go: IssuePress) => Promise<void>) => {
+    const go = press();
+    if (go) return run(() => action(go));
+    pushToast({
+      title: t("detail.rejected"),
+      description: t("detail.notReadYet"),
+      variant: "error",
+    });
+  };
+
   const update = (change: Partial<ForgeIssueUpdate>, sent: FormDraft = {}) =>
-    run(async () => {
+    act(async (go) => {
       if (!repo) return;
-      const result = await api()
+      const result = await go.issues
         .updateForgeIssue(row.accountId, repo, number, {
           title: null,
           body: null,
@@ -1638,15 +1829,15 @@ function IssueDetail({
     });
 
   const postComment = () =>
-    run(async () => {
+    act(async (go) => {
       if (!comment.trim()) return;
       const settle = draft.send(comment);
       try {
         if (repo) {
-          const posted = await api().commentForgeIssue(row.accountId, repo, number, comment);
+          const posted = await go.issues.commentForgeIssue(row.accountId, repo, number, comment);
           setComments((current) => [...current, posted]);
         } else {
-          const posted = await api().commentLinearIssue(row.accountId, row.id, comment);
+          const posted = await go.issues.commentLinearIssue(row.accountId, row.id, comment);
           setLinear((current) =>
             current ? { ...current, comments: [...current.comments, posted] } : current,
           );
@@ -1659,24 +1850,31 @@ function IssueDetail({
     });
 
   const toggleLink = () =>
-    run(async () => {
+    act(async (go) => {
       if (!threadId) return;
       if (linked) {
-        await api().unlinkIssue(threadId, row.scope, row.id);
+        await go.issues.unlinkIssue(threadId, row.scope, row.id);
       } else {
-        await api().linkIssue(threadId, row.accountId, row.scope, row.id);
+        await go.issues.linkIssue(threadId, row.accountId, row.scope, row.id);
       }
       onLinkChange();
     });
 
-  if (loading) return <IssueDetailSkeleton label={t("detail.reading")} />;
-  if (error) {
+  // It stays until the next answer, and its button says that one is on its way.
+  const failure = error ? (
+    <p className="q-danger" role="alert">
+      {error}{" "}
+      <ActButton className="q-link" busy={loading} onClick={() => setRetries((value) => value + 1)}>
+        {t("common:retry")}
+      </ActButton>
+    </p>
+  ) : null;
+  if (!known) {
+    if (!failure) return <IssueDetailSkeleton row={row} label={t("detail.reading")} />;
     return (
       <div className="q-issues-detail-inner">
         <h2>{row.title}</h2>
-        <p className="q-danger" role="alert">
-          {error}
-        </p>
+        {failure}
       </div>
     );
   }
@@ -1684,7 +1882,7 @@ function IssueDetail({
   const commentsFor = forge ? comments : (linear?.comments ?? []);
   const linkedPrs = forge?.linked_pull_requests ?? [];
   const linearPrs = linear?.linked_pull_requests ?? [];
-  const canComment = !readOnly && capabilities.comments;
+  const canComment = opened && !readOnly && capabilities.comments;
   const duplicateInvalid =
     closeReason === "duplicate" && !/^[1-9][0-9]*$/.test(duplicateNumber.trim());
   const closeChange = (): Partial<ForgeIssueUpdate> => {
@@ -1697,7 +1895,11 @@ function IssueDetail({
   };
 
   return (
-    <article className="q-issues-detail-inner" aria-label={t("detail.label")}>
+    <article
+      className="q-issues-detail-inner"
+      aria-label={t("detail.label")}
+      aria-busy={loading || undefined}
+    >
       <header className="q-issues-detail-head">
         <span className={`q-issue-state ${stateTone(state)}`}>{issueStateLabel(state)}</span>
         <span className="q-faint">{row.number}</span>
@@ -1712,10 +1914,9 @@ function IssueDetail({
         >
           <ExternalLinkIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         </a>
-        <button
-          type="button"
+        <ActButton
           className="q-btn ghost"
-          disabled={!threadId || busy}
+          disabled={!threadId || busy || !fresh}
           title={threadId ? undefined : t("detail.linkNeedsThread")}
           onClick={() => void toggleLink()}
         >
@@ -1724,9 +1925,10 @@ function IssueDetail({
           ) : (
             <LinkIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           )}
-          {linked ? t("detail.unlink") : t("detail.link")}
-        </button>
+          <SwapLabel on={linked ? 1 : 0} labels={[t("detail.link"), t("detail.unlink")]} />
+        </ActButton>
       </header>
+      {failure}
       {readOnly ? (
         <p className="q-issues-note">
           {row.scope.tracker === "linear" ? t("detail.readOnlyLinear") : t("detail.readOnlyForge")}
@@ -1736,40 +1938,35 @@ function IssueDetail({
         <input
           className="q-issue-title-input"
           aria-label={t("detail.titleLabel")}
-          value={edits.text("title")}
+          value={edits.text("title", known.title)}
+          readOnly={!fresh}
           onChange={(event) => edits.type("title", event.target.value)}
           onBlur={() => save(edits.leave("title"))}
         />
       ) : (
-        <h2>{saved?.title ?? row.title}</h2>
+        <h2>{known.title}</h2>
       )}
-      <div className="q-issues-detail-meta">
-        {summary && "author" in summary && summary.author ? <span>{summary.author}</span> : null}
-        {detailAssignees.length > 0 ? (
-          <span>{formatList(detailAssignees, "conjunction", "narrow")}</span>
-        ) : null}
-        {detailLabels.length > 0 ? (
-          <span className="q-issue-labels">
-            {detailLabels.map((label) => (
-              <span key={label.name} className="q-issue-label">
-                {label.name}
-              </span>
-            ))}
-          </span>
-        ) : null}
-      </div>
+      <IssueMeta
+        author={summary && "author" in summary ? summary.author : null}
+        assignees={detailAssignees}
+        labels={detailLabels}
+      />
       {canWrite ? (
         <textarea
           className="q-issue-body-input"
           aria-label={t("detail.descriptionLabel")}
           rows={8}
-          value={edits.text("body")}
+          value={edits.text("body", known.body)}
+          readOnly={!fresh}
           onChange={(event) => edits.type("body", event.target.value)}
           onBlur={() => save(edits.leave("body"))}
         />
+      ) : mayWrite ? (
+        // The field it turns into, before it can be typed in.
+        <div className="q-issue-body-input q-issue-body-kept">{known.body}</div>
       ) : (
         <div className="q-issue-description">
-          <ForgeMarkdown text={saved?.body || t("detail.noDescription")} />
+          <ForgeMarkdown text={known.body || t("detail.noDescription")} />
         </div>
       )}
       {canWrite && (capabilities.labels || capabilities.assignees) ? (
@@ -1778,7 +1975,8 @@ function IssueDetail({
             <label>
               <span>{t("detail.labels")}</span>
               <input
-                value={edits.text("labels")}
+                value={edits.text("labels", known.labels)}
+                readOnly={!fresh}
                 onChange={(event) => edits.type("labels", event.target.value)}
                 onBlur={() => save(edits.leave("labels"))}
                 placeholder={t("detail.labelsPlaceholder")}
@@ -1789,7 +1987,8 @@ function IssueDetail({
             <label>
               <span>{t("detail.assignees")}</span>
               <input
-                value={edits.text("assignees")}
+                value={edits.text("assignees", known.assignees)}
+                readOnly={!fresh}
                 onChange={(event) => edits.type("assignees", event.target.value)}
                 onBlur={() => save(edits.leave("assignees"))}
                 placeholder={t("detail.assigneesPlaceholder")}
@@ -1798,7 +1997,7 @@ function IssueDetail({
           ) : null}
         </div>
       ) : null}
-      <UnsavedEdits edits={edits} busy={busy} onSave={save} />
+      <UnsavedEdits edits={edits} busy={busy || !fresh} onSave={save} />
       {canWrite ? (
         <div className="q-issues-actions">
           {state === "open" ? (
@@ -1825,26 +2024,20 @@ function IssueDetail({
                   onChange={(event) => setDuplicateNumber(event.target.value)}
                 />
               ) : null}
-              <button
-                type="button"
-                className="q-btn secondary"
-                disabled={busy || duplicateInvalid}
-                title={duplicateInvalid ? t("detail.duplicateMissing") : undefined}
-                onClick={() => void update(closeChange())}
-              >
-                {t("detail.close")}
-              </button>
             </>
-          ) : (
-            <button
-              type="button"
-              className="q-btn secondary"
-              disabled={busy}
-              onClick={() => void update({ state: "open" })}
-            >
-              {t("detail.reopen")}
-            </button>
-          )}
+          ) : null}
+          {/* One button for both, so the focus stays when the other word comes. */}
+          <ActButton
+            className="q-btn secondary"
+            disabled={busy || !fresh || (state === "open" && duplicateInvalid)}
+            title={state === "open" && duplicateInvalid ? t("detail.duplicateMissing") : undefined}
+            onClick={() => void update(state === "open" ? closeChange() : { state: "open" })}
+          >
+            <SwapLabel
+              on={state === "open" ? 0 : 1}
+              labels={[t("detail.close"), t("detail.reopen")]}
+            />
+          </ActButton>
         </div>
       ) : null}
       {linkedPrs.length > 0 || linearPrs.length > 0 ? (
@@ -1906,25 +2099,16 @@ function IssueDetail({
           <LoadingState label={t("common:loading")}>
             <CommentSkeleton />
           </LoadingState>
-        ) : forge && commentsCursor ? (
-          <button
-            type="button"
-            className="q-btn ghost"
-            disabled={busy}
-            onClick={() => void loadMoreComments()}
-          >
-            {t("detail.loadMoreComments")}
-          </button>
         ) : null}
-        {!moreComments && !forge && linearCommentsCursor ? (
-          <button
-            type="button"
+        {(forge ? commentsCursor : linearCommentsCursor) ? (
+          <ActButton
             className="q-btn ghost"
-            disabled={busy}
-            onClick={() => void loadMoreLinearComments()}
+            busy={moreComments}
+            disabled={busy || !fresh}
+            onClick={() => void (forge ? loadMoreComments() : loadMoreLinearComments())}
           >
             {t("detail.loadMoreComments")}
-          </button>
+          </ActButton>
         ) : null}
         {canComment ? (
           <div className="q-issues-comment-form">
@@ -1936,14 +2120,14 @@ function IssueDetail({
               value={comment}
               onChange={(event) => draft.write(event.target.value)}
             />
-            <button
-              type="button"
+            <ActButton
               className="q-btn secondary"
-              disabled={busy || !comment.trim()}
+              busy={busy}
+              disabled={!fresh || !comment.trim()}
               onClick={() => void postComment()}
             >
-              {busy ? t("detail.sending") : t("detail.comment")}
-            </button>
+              <SwapLabel on={busy ? 1 : 0} labels={[t("detail.comment"), t("detail.sending")]} />
+            </ActButton>
           </div>
         ) : null}
       </section>

@@ -102,7 +102,7 @@
   cursor: grab;
 }
 .q-arrange-handle:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }
 .q-arrange-handle:focus-visible {

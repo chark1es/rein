@@ -7,7 +7,8 @@
  */
 
 /* Base */
-.q-app {
+.q-app,
+.q-boot {
   display: flex;
   height: 100%;
   width: 100%;
@@ -22,7 +23,8 @@
 }
 :root[data-keyboard="open"] {
   --safe-bottom: 0px;
-  /* A centred dialog keeps 16 px from the edges then, not 64 (dialog.tsx). */
+  /* A dialog starts 16 px from the top then, and a centred question keeps 16 px
+     from both edges, not 64 (dialog.tsx, alert-dialog.tsx). */
   --dialog-gap: 1rem;
 }
 
@@ -275,7 +277,7 @@ body {
 }
 .q-btn[disabled],
 .q-btn[aria-disabled="true"] {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 /* A primary that cannot be pressed is neutral, not a faded blue. */
@@ -336,7 +338,7 @@ body {
 }
 /* A binding this computer cannot use (window capture on X11, ADR-154). */
 .q-keybind:disabled {
-  opacity: 0.5;
+  opacity: var(--disabled-opacity);
 }
 .q-btn.primary [data-slot="kbd"] {
   color: var(--accent-fg);
@@ -387,7 +389,7 @@ body {
 }
 .q-ibtn[disabled],
 .q-ibtn[aria-disabled="true"] {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -406,6 +408,24 @@ body {
 }
 .q-input.q-mono {
   font-size: 12px;
+}
+/* A text area that grows with its text, over the room of a text it always has. */
+.q-field > .ctl > .q-input-room {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 0%;
+  min-width: 8rem;
+}
+.q-input-room > .q-input {
+  grid-area: 1 / 1;
+  height: auto;
+  min-height: 100%;
+  padding: 8px 10px;
+  line-height: 1.5;
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
 }
 .q-input:focus-visible {
   outline: none;
@@ -465,7 +485,7 @@ input[type="radio"]:checked {
   background-image: radial-gradient(circle, var(--accent-fg) 3px, transparent 3.5px);
 }
 input:where([type="checkbox"], [type="radio"]):disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
 }
 input:where([type="checkbox"], [type="radio"]):focus-visible {
   outline: 2px solid var(--focus);
@@ -688,7 +708,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 }
 
 /* Desktop shell: one sidebar, one main column, one right panel */
-.q-side {
+.q-side,
+.q-boot-side {
   width: 100%;
   flex: 1;
   background: var(--bg-side);
@@ -698,14 +719,16 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   min-height: 0;
   position: relative;
 }
-.q-side-hd {
+.q-side-hd,
+.q-boot-hd {
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 12px 8px 10px;
   flex: none;
 }
-.q-side-top {
+.q-side-top,
+.q-boot-top {
   display: flex;
   align-items: center;
   gap: 2px;
@@ -727,7 +750,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   letter-spacing: -0.02em;
   color: var(--fg);
 }
-.q-side-search {
+.q-side-search,
+.q-boot-search {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -829,6 +853,9 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   overflow-anchor: none;
   min-height: 0;
   padding: 2px 8px 12px;
+  /* Filtering or folding a section never widens the rows under the pointer. */
+  scrollbar-gutter: stable;
+  padding-inline-end: max(0px, calc(8px - var(--bar-room)));
 }
 .q-side-list.setnav {
   display: flex;
@@ -989,6 +1016,9 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-row {
   /* The state slot's width; line 2 pulls back by it (see .q-row-l2). */
   --q-row-st-w: 14px;
+  /* The height inside a thread row's padding (two lines and the gap between
+     them), for the rows out of sight (see .q-inbox .q-row). */
+  --q-row-h: 37px;
   display: flex;
   gap: 10px;
   width: 100%;
@@ -1095,7 +1125,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-side-empty {
   padding: 14px 10px;
 }
-.q-side-ft {
+.q-side-ft,
+.q-boot-ft {
   flex: none;
   display: flex;
   align-items: center;
@@ -1514,6 +1545,17 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   flex: 1 1 120px;
   min-width: 0;
 }
+/* A thread's title and its pull request, which follows the title's last word. */
+.q-th-lead {
+  flex: 1 1 120px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.q-th-lead > .q-th-titles {
+  flex: 0 1 auto;
+}
 .q-th-titles h1 {
   margin: 0;
   font-size: 16px;
@@ -1599,10 +1641,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   min-width: 20px;
   flex-shrink: 100;
 }
-.q-th-head > .q-th-state > span:last-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .q-th-actions {
   display: flex;
   align-items: center;
@@ -1663,9 +1701,14 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   background: var(--line);
   margin: 0 6px;
 }
+/* The bar's room is kept on both sides, bar or no bar, so the text never
+   slides as a thread grows past the fold. The column gives that room back
+   from its own gutters (--bar-room), so it stays on the composer's edges at
+   every width. */
 .q-stream {
   flex: 1;
   overflow: auto;
+  scrollbar-gutter: stable both-edges;
   min-height: 0;
 }
 .q-col {
@@ -1675,6 +1718,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   padding: 0 32px;
 }
 .q-stream .q-col {
+  max-width: calc(784px - 2 * var(--bar-room));
+  padding-inline: calc(32px - var(--bar-room));
   padding-top: 28px;
   padding-bottom: 20px;
 }
@@ -1721,8 +1766,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-stream-earlier {
   position: absolute;
   top: 0;
-  left: 32px;
-  right: 32px;
+  left: calc(32px - var(--bar-room));
+  right: calc(32px - var(--bar-room));
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1756,8 +1801,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-vrow {
   position: absolute;
   top: 0;
-  left: 32px;
-  right: 32px;
+  left: calc(32px - var(--bar-room));
+  right: calc(32px - var(--bar-room));
   /* What a row layers (an app's question, a code block's header) stays in it. */
   isolation: isolate;
 }
@@ -2073,33 +2118,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   width: calc(100% + 16px);
   text-align: left;
   transition: background-color var(--duration-micro);
-}
-/* A running call: a narrow highlight crosses its words, in steps, the way
-   T3 Code marks live tool work. It is not the agent's orb, which stays the
-   one sign of the agent itself. Without motion the words simply sit still
-   and the meta says "running".
-   The highlight is a bright copy of the words behind a masked window. The
-   window moves and the copy moves back by as much, so only transforms change
-   and the page paints nothing while a tool runs (ADR-295). The copy's words
-   are drawn from attributes: Find, Copy and screen readers never meet them. */
-@keyframes q-tool-shine {
-  from {
-    transform: translateX(-4.5rem);
-  }
-  to {
-    transform: translateX(100%);
-  }
-}
-@keyframes q-tool-shine-words {
-  from {
-    transform: translateX(4.5rem);
-  }
-  to {
-    transform: translateX(-100%);
-  }
-}
-.q-tool-shine {
-  display: none;
 }
 .q-changes {
   position: relative;
@@ -2523,6 +2541,10 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 }
 .q-dock-above:empty {
   display: none;
+}
+.q-banner.q-dock-notice {
+  flex: none;
+  margin: 0;
 }
 /* The keyboard can leave less room than the dock wants. The cards over the
    composer give way first and scroll, then the files and references in it,
@@ -2984,7 +3006,7 @@ textarea.q-ask-q-in {
   }
 }
 .q-model:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
 }
 /* The composer's thread controls: one small trigger each, toolbar-tight. */
 .q-tctrls {
@@ -3739,6 +3761,10 @@ textarea.q-ask-q-in {
 .q-page {
   flex: 1;
   overflow: auto;
+  /* As in the stream: the centred column never slides when a bar comes or
+     goes, and .q-wrap keeps the header's edges. */
+  scrollbar-gutter: stable both-edges;
+  --wrap-bar: var(--bar-room);
   min-height: 0;
   /* The scroller must be the containing block. Otherwise absolutely placed
      descendants (a switch's visually hidden input) resolve against .q-main,
@@ -3780,9 +3806,9 @@ textarea.q-ask-q-in {
   flex: 1;
 }
 .q-wrap {
-  max-width: 1080px;
+  max-width: calc(1080px - 2 * var(--wrap-bar, 0px));
   margin: 0 auto;
-  padding: 24px 32px 48px;
+  padding: 24px calc(32px - var(--wrap-bar, 0px)) 48px;
 }
 .q-sec {
   margin-bottom: 36px;
@@ -4117,6 +4143,7 @@ textarea.q-ask-q-in {
   flex-direction: column;
   overflow-x: hidden;
   overflow-y: auto;
+  scrollbar-gutter: stable both-edges;
 }
 .q-draft-stage::before {
   content: "";
@@ -5845,7 +5872,7 @@ textarea.q-ask-q-in {
     padding: 0 16px;
   }
   .q-stream {
-    padding: 0 16px;
+    padding: 0 max(0px, calc(16px - var(--bar-room)));
   }
   .q-stream .q-col {
     padding: 8px 0 20px;
@@ -5960,7 +5987,8 @@ textarea.q-ask-q-in {
 }
 
 /* Phone tab bar */
-.q-ph-tabbar {
+.q-ph-tabbar,
+.q-boot-tabs {
   height: calc(64px + env(safe-area-inset-bottom, 0px));
   flex: none;
   display: flex;
@@ -6946,7 +6974,8 @@ html.q-scanning #root {
 }
 /* A collapsed sidebar leaves this rail on pages whose header has no Show
    sidebar button; its first button sits on the header row's centre line. */
-.q-side-rail {
+.q-side-rail,
+.q-boot-rail {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -7804,6 +7833,7 @@ html.q-scanning #root {
 }
 .q-ph-pg .q-row {
   --q-row-st-w: 20px;
+  --q-row-h: 45px;
   padding: 12px 16px 13px;
   gap: 12px;
   min-height: 66px;
@@ -8049,6 +8079,37 @@ html.q-scanning #root {
 }
 .q-swap-i[data-on] {
   visibility: visible;
+}
+/* A text label (SwapLabel). The labels not shown are drawn from an attribute,
+   so the page's text holds the one that is. */
+.q-swap-label {
+  min-width: 0;
+  grid-template-columns: minmax(0, auto);
+  justify-items: center;
+}
+.q-swap-label > .q-swap-i {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Words that wrap (SwapText): the tallest one's room. */
+.q-swap-label.q-swap-lines {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  white-space: normal;
+}
+.q-swap-i[data-text]::before {
+  content: attr(data-text);
+}
+/* Beside an icon the words start where they did (the thread header's state
+   word after its orb too: Thinking, Reading and Needs approval change in
+   place); at a line's end they end there. */
+:where(.q-icon, svg, .q-th-state > *) + .q-swap-label {
+  justify-items: start;
+}
+.q-inline-end > .q-swap-label {
+  justify-items: end;
 }
 @keyframes q-spin {
   to {
@@ -8597,10 +8658,6 @@ button.q-upd-notes {
   max-width: 220px;
   padding: 0 10px 0 8px;
   border-radius: 6px 0 0 6px;
-}
-.q-git-part.main .q-clabel {
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .q-git-part.menu {
   width: 24px;
@@ -9258,6 +9315,17 @@ button.q-upd-notes {
 .q-inbox {
   position: relative;
 }
+/* A thread row out of sight is not laid out or painted. Its padding stays and
+   its contents stand at the height given, which must be their own, or the list
+   moves as rows come into sight (threadRowHeight.sweep.test.ts). Only a dragged row draws
+   outside itself (its shadow), so every row is drawn while one is dragged. */
+.q-inbox .q-row {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto var(--q-row-h);
+}
+.q-inbox.dragging .q-row {
+  content-visibility: visible;
+}
 .q-inbox.dragging {
   user-select: none;
   cursor: grabbing;
@@ -9348,7 +9416,7 @@ button.q-upd-notes {
 .q-ph-selbar .q-ph-tab:disabled,
 .q-ph-selbar .q-ph-tab[data-disabled] {
   color: var(--fg-3);
-  opacity: 0.5;
+  opacity: var(--disabled-opacity);
 }
 .q-drag-bound {
   position: absolute;
@@ -9848,6 +9916,26 @@ button.q-upd-notes {
 .q-notice-float:empty {
   display: none;
 }
+/* The connection as a card there: the banner's strip on a raised ground. */
+.q-banner.q-notice-card {
+  flex: none;
+  margin: 0;
+  padding-block: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-popup);
+  pointer-events: auto;
+}
+.q-notice-x {
+  width: 24px;
+  height: 24px;
+}
+/* A shared tool's question there: its own card, sized by the float. */
+.q-notice-float > .q-ask-app {
+  flex: none;
+  pointer-events: auto;
+}
 /* On the phone it sits where the phone's toasts do: under the nav row,
    full width less 16 px a side. */
 .q-ph .q-notice-float {
@@ -10115,6 +10203,12 @@ button.q-upd-notes {
   font-weight: 500;
   color: var(--fg-3);
   white-space: nowrap;
+  /* Room for the ⋯, kept while it is hidden, so the words never move. It covers
+     a count instead, as it does a project folder's (groupHeading.test.ts). */
+  margin-inline-end: 26px;
+}
+.q-tg-ph .q-tg-urg {
+  margin-inline-end: 0;
 }
 .q-tg-urg.needsYou,
 .q-tg-urg.unread {
@@ -10171,13 +10265,6 @@ button.q-upd-notes {
 .q-tg-h:focus-within .q-tg-more,
 .q-tg-more[data-state="open"] {
   opacity: 1;
-}
-/* The ⋯ never covers a folded group's status or count: they make room. */
-.q-tg-h:hover .q-tg-urg,
-.q-tg-h:focus-within .q-tg-urg,
-.q-tg-h:hover .q-tg-ct,
-.q-tg-h:focus-within .q-tg-ct {
-  margin-inline-end: 26px;
 }
 @media (hover: hover) {
   .q-tg-more:hover {
@@ -10236,7 +10323,7 @@ button.q-upd-notes {
   outline-offset: -2px;
 }
 .q-tg-pick-row:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
 }
 .q-tg-create {
   color: var(--fg-2);
@@ -10340,5 +10427,36 @@ button.q-upd-notes {
   :is(.q-side-search, .q-composer, .q-ph-pill, .q-filter, .q-chip-field):focus-within {
     outline: 2px solid Highlight;
     outline-offset: 1px;
+  }
+}
+
+/* The outline index.html draws before the scripts have run. Its parts share the
+   rules of the parts they stand for, above; only what React decides is here. */
+.q-boot-side {
+  flex: 0 0 var(--boot-side, 288px);
+}
+.q-boot-list,
+.q-boot-main {
+  flex: 1;
+}
+.q-boot-rail,
+.q-boot-tabs,
+:root[data-boot-side="closed"] .q-boot-side,
+:root[data-boot="off"] .q-boot {
+  display: none;
+}
+:root[data-boot-side="closed"] .q-boot-rail {
+  display: flex;
+}
+@media (max-width: 639px) {
+  .q-boot {
+    flex-direction: column;
+  }
+  .q-boot-side,
+  :root[data-boot-side="closed"] .q-boot-rail {
+    display: none;
+  }
+  :root[data-boot-tabs] .q-boot-tabs {
+    display: flex;
   }
 }

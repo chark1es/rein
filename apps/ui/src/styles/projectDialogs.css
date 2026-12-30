@@ -374,7 +374,10 @@
 }
 
 /* Git actions: the branch's own state, quiet enough to sit in a dialog. */
+/* The room of a short status with its files, held while it is read. */
 .q-git-status {
+  min-height: 116px;
+  align-content: start;
   display: grid;
   gap: 10px;
   padding: 10px 12px;
@@ -400,6 +403,7 @@
 .q-git-paths {
   max-height: 84px;
   overflow: auto;
+  scrollbar-gutter: stable;
   margin: 0;
   padding: 0;
   list-style: none;

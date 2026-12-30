@@ -58,10 +58,21 @@ const modalSurfaceClassName = cn(
   "shadow-modal",
 );
 
+/**
+ * Where a dialog's top edge sits: the command palette's place, or the window's
+ * edge while the keyboard is up. Held there, not centred, a dialog that fills
+ * in (a list arriving, an error, a longer step) grows downwards and its title
+ * never moves (ADR-299). A small question does not change, so `AlertDialog`
+ * stays centred.
+ */
+const dialogTopClassName =
+  "[--dialog-top:min(var(--dialog-gap,6rem),clamp(1rem,12dvh,6rem))] top-(--dialog-top)";
+
 const dialogContentVariants = cva(
   [
     modalSurfaceClassName,
-    "fixed inset-0 bottom-[var(--rein-keyboard,0px)] m-auto h-fit max-h-[calc(100dvh-var(--dialog-gap,4rem)-var(--rein-keyboard,0px))] w-[calc(100%-2rem)] rounded-2xl",
+    dialogTopClassName,
+    "fixed inset-x-0 bottom-auto mx-auto my-0 h-fit max-h-[calc(100dvh-var(--dialog-top)-1rem-var(--rein-keyboard,0px))] w-[calc(100%-2rem)] rounded-2xl",
     "transition-[opacity,translate] duration-modal ease-enter",
     "data-starting-style:translate-y-2 data-starting-style:opacity-0",
     "data-ending-style:translate-y-1 data-ending-style:opacity-0 data-ending-style:duration-modal-exit data-ending-style:ease-exit",
@@ -95,7 +106,9 @@ type DialogContentProps = Omit<React.ComponentProps<typeof DialogContentPrimitiv
 const FIRST_FIELD = [
   "[data-autofocus]",
   '[data-slot="dialog-body"] :is(input, textarea, select, [contenteditable="true"]):not(:disabled, [type="hidden"], [tabindex="-1"])',
-  '[data-slot="dialog-footer"] button:not(:disabled)',
+  // Cancel or Close, the borderless ones. Never a button that does the thing:
+  // the Enter that opened the dialog may still be held.
+  '[data-slot="dialog-footer"] :is([data-variant="ghost"], .q-btn.ghost):not(:disabled)',
 ];
 
 function DialogContent({
@@ -214,7 +227,10 @@ function DialogBody({ className, ...props }: React.ComponentProps<"div">) {
       data-slot="dialog-body"
       className={cn(
         "flex min-h-0 flex-auto flex-col gap-4 overflow-y-auto overscroll-contain px-5 pt-1 pb-5",
-        sheet && "px-4 pb-4",
+        // The bar's room is kept, and taken from the padding, so fields end on
+        // the header's and footer's edge with or without a bar.
+        "[scrollbar-gutter:stable] pe-[max(0px,calc(1.25rem-var(--bar-room)))]",
+        sheet && "px-4 pe-[max(0px,calc(1rem-var(--bar-room)))] pb-4",
         className,
       )}
       {...props}

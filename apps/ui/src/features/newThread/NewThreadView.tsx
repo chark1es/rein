@@ -125,6 +125,7 @@ import {
   subscribeReferences,
   writeReferences,
 } from "@/lib/composerReferences";
+import { cutText } from "@/lib/cutText";
 import { DEFAULT_NEW_THREAD_WORKSPACE, drafts, normalizeWorkspace } from "@/lib/drafts";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
@@ -245,7 +246,7 @@ const slotOf = ({ host, slotWorkspace }: PendingDraftStart["submission"]) =>
 /** A saved start's first line, short enough for one note. */
 function savedStartPrompt(start: PendingDraftStart): string {
   const line = start.input.prompt.split("\n")[0]?.trim() ?? "";
-  return line.length > 80 ? `${line.slice(0, 79)}…` : line;
+  return line.length > 80 ? `${cutText(line, 79)}…` : line;
 }
 
 /** A path with one separator style and no trailing separators, for comparison. */
@@ -1092,7 +1093,11 @@ export function NewThreadView() {
         chat ? null : workspacePath,
       );
     },
-    undoKey: JSON.stringify(["new", boundHost, workspace]),
+    undo: {
+      key: JSON.stringify(["new", boundHost, workspace]),
+      host: boundHost,
+      computer: preset?.machine ?? getState().focus ?? LOCAL_MACHINE,
+    },
     menusEnabled: !offline && Boolean(boundHost),
     isPhone,
     listId: "new-thread-menu",
@@ -1616,7 +1621,7 @@ export function NewThreadView() {
   // A refused start's notice can land out of sight: in the phone's scroll
   // area, or under a tall desktop composer in a short window. Bring its
   // Retry / Start from local branch into view. On a desktop it waits for the
-  // composer's slide back from the dock (240 ms) to end, so it scrolls to
+  // composer's slide back from the dock (200 ms) to end, so it scrolls to
   // where the actions come to rest. Scrolling moves no focus: the cursor
   // stays in the box, as after any start (T3 keeps focus in its composer).
   useEffect(() => {

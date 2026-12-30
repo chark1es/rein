@@ -174,6 +174,8 @@ targets:
       - target: ${TARGET}
 ${widgets_dependency}
     sources:
+      - path: ../../../native/ios-launch/Launch.xcassets
+        buildPhase: resources
       - path: ${PRIVACY_MANIFEST}
         buildPhase: resources
     settings:

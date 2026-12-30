@@ -26,6 +26,24 @@ export function inTextField(): boolean {
   return focused()?.closest(TEXT_FIELD) != null;
 }
 
+/** How the card of each approval that takes an answer now answers it. */
+const answers = new Map<string, (decision: "approve" | "deny") => void>();
+
+/**
+ * A card says how it is answered, for as long as it can be. The shortcuts load
+ * with the app, and what an answer takes comes with the card: with no card
+ * there is nothing to press for, so no press comes too early.
+ */
+export function offerAnswer(
+  approvalId: string,
+  answer: (decision: "approve" | "deny") => void,
+): () => void {
+  answers.set(approvalId, answer);
+  return () => {
+    if (answers.get(approvalId) === answer) answers.delete(approvalId);
+  };
+}
+
 /** The card of the open thread's approval that takes an answer now, if it can be seen. */
 function answerableCard(approvalId: string): boolean {
   return [...document.querySelectorAll<HTMLElement>("[data-approval-answerable]")].some(
@@ -50,11 +68,14 @@ function covered(threadId: string): boolean {
   );
 }
 
-/** The approval in `threadId` the shortcuts may answer right now, or null. */
-export function approvalForShortcut(threadId: string): string | null {
+/** The approval in `threadId` the shortcuts may answer right now, and how; or null. */
+export function approvalForShortcut(
+  threadId: string,
+): { approvalId: string; answer: (decision: "approve" | "deny") => void } | null {
   const approvalId = answerableApprovalIn(getState().logs[threadId]);
   if (!approvalId || inTextField() || covered(threadId) || !answerableCard(approvalId)) return null;
-  return approvalId;
+  const answer = answers.get(approvalId);
+  return answer ? { approvalId, answer } : null;
 }
 
 /**

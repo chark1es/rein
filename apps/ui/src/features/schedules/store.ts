@@ -144,7 +144,7 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
     try {
       const response = await send({ type: "list_schedules" });
       if (response.type !== "schedules") {
-        set({ loading: false });
+        set({ loading: false, loaded: true });
         return false;
       }
       set({ tasks: response.tasks, loaded: true, loading: false, error: null });

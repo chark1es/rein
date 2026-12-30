@@ -1,9 +1,9 @@
 import { PlusIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { Button } from "@/components/ui/button";
+import { HeldGroup } from "@/components/ui/skeleton";
 import { type FieldSpec, useScopedSettings } from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import { lifecycleResource, snoozePresetsStored } from "@/features/threads/lifecycleSettings";
@@ -20,6 +20,7 @@ import {
   type SnoozePresetSetting,
   sameSnoozeOptions,
 } from "@/lib/snooze";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { cn } from "@/lib/utils";
 
 const UNIT_MINUTES = { minutes: 1, hours: 60, days: 24 * 60 } as const;
@@ -161,9 +162,11 @@ export function SnoozeOptionsSettings() {
       </div>
     );
   }
-  // The auto-settle section shows the load error and its retry; this one waits quietly.
-  if (!settings) return null;
-  const presets = settings.snooze_presets ?? [];
+  // The auto-settle section shows the load error and its retry. While the read
+  // runs this one is the list a new computer has, held (ADR-299).
+  if (!settings && !scoped.loading) return null;
+  const held = settings === null;
+  const presets = settings ? (settings.snooze_presets ?? []) : DEFAULT_SNOOZE_PRESETS;
   // The list is one value: under All computers a change writes the whole list
   // to every computer, so they end up with the same options.
   const mixed = scoped.mixed((value) => value.snooze_presets ?? DEFAULT_SNOOZE_PRESETS);
@@ -171,7 +174,7 @@ export function SnoozeOptionsSettings() {
     void scoped.save({ snooze_presets: [...next] });
 
   return (
-    <div className="q-group" id="snooze-options">
+    <HeldGroup id="snooze-options" waiting={held} label={t("common:loading")}>
       <h2>{t("threads.snooze.title")}</h2>
       <div className="q-field">
         <div className="lab">
@@ -199,7 +202,7 @@ export function SnoozeOptionsSettings() {
         current={() => scoped.current()?.snooze_presets ?? presets}
       />
       <OutdatedNote computers={scoped.skipped} />
-    </div>
+    </HeldGroup>
   );
 }
 
@@ -414,7 +417,7 @@ function DurationFields({
         onChange={(event) => setText(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {
-          if (event.key === "Enter") {
+          if (event.key === "Enter" && !isImeKey(event)) {
             event.preventDefault();
             commit();
           }

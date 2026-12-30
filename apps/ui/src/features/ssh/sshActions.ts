@@ -117,7 +117,7 @@ export function waitForSshHello(
  */
 async function forgetLocally(id: string): Promise<void> {
   const key = sshMachineKey(id);
-  tellThreadsForgotten();
+  tellThreadsForgotten((target) => target === key);
   await forgetSavedThreadsOf(key);
   forgetPendingPairing(id);
   forgetSecret(sshSessionKey(id));

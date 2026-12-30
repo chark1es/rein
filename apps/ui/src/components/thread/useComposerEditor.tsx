@@ -22,7 +22,13 @@ import {
 import { useTranslation } from "react-i18next";
 
 import { imagesBesideText, pasteAttachesFiles } from "@/features/attachments/paste";
-import { type DraftStep, followNative, recordEdit, stepEdit } from "@/features/composer/draftUndo";
+import {
+  type DraftStep,
+  followNative,
+  recordEdit,
+  stepEdit,
+  type UndoDraft,
+} from "@/features/composer/draftUndo";
 import {
   type CommandTarget,
   useHarnessCommands,
@@ -229,7 +235,7 @@ export type ComposerEditorOptions = {
    */
   loadEarlierPrompts?: (wanted: () => boolean) => Promise<boolean> | null;
   /** Whose edits Undo brings back after the box was gone; none are kept without it. */
-  undoKey?: string;
+  undo?: UndoDraft;
   /** Menus and chips need a live daemon; files go by `attachments.accepts`. */
   menusEnabled: boolean;
   isPhone: boolean;
@@ -450,8 +456,8 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   // The caller's change shows the text through `box.show`, which closes recall.
   const change = useCallback((value: string, caret: number = value.length) => {
     const before = { text: shown.current, caret: caretBefore.current };
-    const key = latest.current.undoKey;
-    if (key !== undefined && !composing.current) recordEdit(key, before, { text: value, caret });
+    const { undo } = latest.current;
+    if (undo && !composing.current) recordEdit(undo, before, { text: value, caret });
     shown.current = value;
     latest.current.onTextChange(value);
   }, []);
@@ -465,8 +471,8 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     event: KeyboardEvent<HTMLTextAreaElement>,
     direction: "undo" | "redo",
   ) => {
-    const key = latest.current.undoKey;
-    if (key === undefined) return;
+    const { undo } = latest.current;
+    if (!undo) return;
     const element = event.currentTarget;
     const { nativeEvent } = event;
     const seen = inputs.current;
@@ -476,8 +482,8 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       // something, or the box shows another draft by now.
       if (nativeEvent.defaultPrevented || inputs.current !== seen) return;
       if (inputRef.current !== element || document.activeElement !== element) return;
-      if (latest.current.undoKey !== key || element.value !== value) return;
-      const step = stepEdit(key, value, direction);
+      if (latest.current.undo?.key !== undo.key || element.value !== value) return;
+      const step = stepEdit(undo, value, direction);
       if (!step) return;
       setMenu(null);
       shown.current = step.text;
@@ -846,8 +852,8 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       inputs.current += 1;
       if (input === "historyUndo" || input === "historyRedo") {
         const direction = input === "historyUndo" ? "undo" : "redo";
-        const key = latest.current.undoKey;
-        if (key !== undefined) followNative(key, shown.current, { text: next, caret }, direction);
+        const { undo } = latest.current;
+        if (undo) followNative(undo, shown.current, { text: next, caret }, direction);
         shown.current = next;
         latest.current.onTextChange(next);
       } else {
@@ -870,9 +876,9 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       composing.current = false;
       const { value, selectionStart } = event.currentTarget;
       const from = composedFrom.current;
-      const key = latest.current.undoKey;
+      const { undo } = latest.current;
       composedFrom.current = null;
-      if (from && key !== undefined) recordEdit(key, from, { text: value, caret: selectionStart });
+      if (from && undo) recordEdit(undo, from, { text: value, caret: selectionStart });
       syncMenu(value, selectionStart);
     },
     onPaste: (event: React.ClipboardEvent<HTMLTextAreaElement>) => {

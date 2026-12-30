@@ -1,5 +1,6 @@
-import { type ReactNode, useEffect } from "react";
+import { memo, type ReactNode, useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { EmptyState } from "@/components/common/EmptyState";
 import { NoComputer } from "@/components/inbox/NoComputer";
 import { PhoneInbox } from "@/components/inbox/PhoneInbox";
 import { RegionBoundary } from "@/components/shell/ErrorBoundaries";
@@ -36,11 +37,13 @@ import {
   preloadPanes,
   RightPanel,
   SettingsPage,
+  savesData,
   ThreadExtrasDialogs,
   ThreadPane,
   UsagePage,
   WelcomePage,
 } from "@/components/shell/lazyPanes";
+import { McpApprovalAnnouncer, McpApprovalsAway } from "@/components/shell/McpApprovalNotice";
 import { OfflineBanner } from "@/components/shell/OfflineBanner";
 import { PhoneConnectionStatus } from "@/components/shell/PhoneConnectionStatus";
 import { PhoneNav } from "@/components/shell/PhoneNav";
@@ -66,13 +69,17 @@ import { setRestartConfirming, useAppUpdate } from "@/features/updates/appUpdate
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
 import { ensureWorkflowEvents } from "@/features/workflows/store";
 import { WslFallbackNotice } from "@/features/wsl/WslFallbackNotice";
+import type { ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
+import { keepFocus } from "@/lib/focus";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
 import { goUp, leavePage } from "@/lib/platform/goBack";
+import { usePhoneDrawn } from "@/lib/platform/phoneDrawn";
 import {
+  type AppState,
   closeAddProject,
   closeLinkPullRequest,
   closeNewThread,
@@ -88,6 +95,7 @@ import {
   setView,
   useApp,
 } from "@/lib/store/appStore";
+import { shownThreads } from "@/lib/store/pendingPatches";
 import { activeThread } from "@/lib/thread-selection";
 
 /**
@@ -127,15 +135,16 @@ function PhoneIdeNotice() {
   const { t } = useTranslation("shell");
   return (
     <main className="q-main" aria-label="IDE">
-      <div className="q-center-empty">
-        <div className="q-empty" style={{ width: 340, padding: 0 }}>
-          <h3 style={{ fontSize: 16, lineHeight: "24px" }}>{t("phoneIde.title")}</h3>
-          <p className="m-0">{t("phoneIde.body")}</p>
+      <EmptyState
+        fill
+        title={t("phoneIde.title")}
+        description={t("phoneIde.body")}
+        action={
           <button type="button" className="q-btn secondary" onClick={() => goUp({ kind: "inbox" })}>
             {t("phoneIde.back")}
           </button>
-        </div>
-      </div>
+        }
+      />
     </main>
   );
 }
@@ -204,32 +213,101 @@ export function AppShell() {
   useUnreadTabTitle();
   // A fresh desktop install opens the Welcome page once (ADR-116).
   useFirstRunWelcome();
+  // A button that goes busy or away never drops the keyboard's place (ADR-299).
+  useEffect(() => keepFocus(), []);
   return (
     <>
       <ShellLayout />
       <AddProjectRegion />
       <PromptLinkReview />
       <QuitQuestion />
+      <McpApprovalAnnouncer />
       <Toaster />
     </>
   );
 }
 
-function ShellLayout() {
-  const { t } = useTranslation(["sidebar", "thread"]);
-  const route = useApp((state) => state.ui.route);
-  const layout = useApp((state) => state.ui.layout);
-  const threads = useApp((state) => state.threads);
-  const selectedThreadId = useApp((state) => state.ui.selectedThreadId);
+/** The thread the IDE, the right panel and the dialogs follow, worked out once per thread list. */
+let followed: {
+  threads: Record<string, ThreadSummary>;
+  selectedId: string | null;
+  thread: ThreadSummary | null;
+} | null = null;
+
+function followedThread(state: AppState): ThreadSummary | null {
+  const threads = shownThreads(state);
+  const selectedId = state.ui.selectedThreadId;
+  if (followed?.threads !== threads || followed.selectedId !== selectedId) {
+    followed = { threads, selectedId, thread: activeThread(threads, selectedId) };
+  }
+  return followed.thread;
+}
+
+/*
+ * The layout draws again for its own reasons (a panel's width, the open
+ * thread's state). What it holds reads the store itself, so none of it draws
+ * again with it unless what it is given changed (ADR-114).
+ */
+const ShownSidebar = memo(Sidebar);
+const ShownRail = memo(SidebarRail);
+const ShownInbox = memo(PhoneInbox);
+const ShownThread = memo(ThreadPane);
+const ShownIde = memo(IdePane);
+const ShownPanel = memo(RightPanel);
+const ShownDraft = memo(NewThreadView);
+const ShownStart = memo(InboxDetailEmpty);
+const ShownSettings = memo(SettingsPage);
+const ShownSurface = memo(Surface);
+
+/**
+ * Each dialog and sheet in its own boundary, shared by both layouts. It reads
+ * which of them are open, so opening one draws no page.
+ */
+const ShellDialogs = memo(function ShellDialogs({
+  thread,
+  routeKey,
+}: {
+  thread: ThreadSummary | null;
+  routeKey: string;
+}) {
   const paletteOpen = useApp((state) => state.ui.paletteOpen);
   const chooserOpen = useApp((state) => state.ui.newThreadChooserOpen);
   const shortcutsOpen = useApp((state) => state.ui.shortcutsOpen);
   const unpinOpen = useApp((state) => state.ui.unpinConfirm !== null);
+  const linkPrOpen = useApp((state) => state.ui.linkPrOpen);
   const sharing = useGuest().dialogThreadId !== null;
   const snoozing = useCustomSnooze() !== null;
   const arranging = useArrangeOpen();
+  return (
+    <>
+      {guard("new-thread-dialog", chooserOpen, <NewThreadDialog />, closeNewThreadChooser)}
+      {guard("guest-share", sharing, <GuestShareDialog />, closeGuestShare)}
+      {guard("command-palette", paletteOpen, <CommandPalette />, closePalette)}
+      {guard("harness-switch", routeKey, <HarnessSwitchCommand />)}
+      {guard(
+        "link-pull-request",
+        linkPrOpen,
+        <LinkPullRequestDialog open={linkPrOpen} thread={thread} onClose={closeLinkPullRequest} />,
+        closeLinkPullRequest,
+      )}
+      {guard("shortcuts", shortcutsOpen, <ShortcutsDialog />, closeShortcuts)}
+      {guard("unpin-confirm", unpinOpen, <UnpinConfirmDialog />, () =>
+        setUi({ unpinConfirm: null }),
+      )}
+      {guard("custom-snooze", snoozing, <CustomSnoozeDialog />, closeCustomSnooze)}
+      {guard("thread-arrangement", arranging, <ThreadArrangementSheet />, closeArrange)}
+      {guard("thread-extras", routeKey, <ThreadExtrasDialogs />)}
+      {guard("project-config-review", routeKey, <ProjectConfigReviewDialog />)}
+    </>
+  );
+});
+
+function ShellLayout() {
+  const { t } = useTranslation(["sidebar", "thread"]);
+  const route = useApp((state) => state.ui.route);
+  const layout = useApp((state) => state.ui.layout);
+  const thread = useApp(followedThread);
   const updating = useAppUpdate((view) => view.confirming);
-  const linkPrOpen = useApp((state) => state.ui.linkPrOpen);
   /** The new-thread draft takes the main view, like T3 Code's draft chat. */
   const draftOpen = useApp((state) => state.ui.newThreadOpen);
   // A window for one conversation: no sidebar, no draft, and no page but the
@@ -271,13 +349,32 @@ function ShellLayout() {
       preloadDialogs.newThread();
       preloadDialogs.addProject();
       preloadDialogs.phonePanel();
+      // The code font too: arriving on the first screen that shows a path, it
+      // would redraw words already being read at another width (ADR-299).
+      void document.fonts?.load('12px "Geist Mono Variable"').catch(() => undefined);
+    };
+    // Then the two panels one key away on the desktop: larger, so they wait for
+    // a second quiet moment, and a phone or a data saver loads them on demand.
+    const warmPanels = () => {
+      void preloadPanes.rightPanel().catch(() => undefined);
+      void preloadPanes.terminal().catch(() => undefined);
     };
     const idle = window.requestIdleCallback;
+    const panels = !isPhone && !savesData();
     if (typeof idle === "function") {
-      const handle = idle(warm, { timeout: 2_000 });
+      let handle = idle(
+        () => {
+          warm();
+          if (panels) handle = idle(warmPanels, { timeout: 5_000 });
+        },
+        { timeout: 2_000 },
+      );
       return () => window.cancelIdleCallback?.(handle);
     }
-    const timer = window.setTimeout(warm, 800);
+    let timer = window.setTimeout(() => {
+      warm();
+      if (panels) timer = window.setTimeout(warmPanels, 1_500);
+    }, 800);
     return () => window.clearTimeout(timer);
   }, [isPhone]);
   const isThread = route.kind === "thread";
@@ -290,12 +387,13 @@ function ShellLayout() {
     (route.surface === "pairing" || route.surface === "add" || route.surface === "approve");
   const surface =
     route.kind === "hosts" ? (
-      <SettingsPage section="hosts" />
+      <ShownSettings section="hosts" />
     ) : route.kind === "placeholder" ? (
-      <Surface surface={route.surface} path={route.path} />
+      <ShownSurface surface={route.surface} path={route.path} />
     ) : null;
+  // The phone inbox reports for itself once its rows or empty state show.
+  usePhoneDrawn(!isPhone || !!ownWait || drafting || away || route.kind !== "inbox");
   const ide = layout.view === "ide" && !isPhone && !away && (isThread || route.kind === "ide");
-  const thread = activeThread(threads, selectedThreadId);
   const preview = useApp((state) => state.ui.preview);
   const previewExpanded = useApp((state) => state.ui.previewExpanded);
   const panelMaximized = useApp((state) => state.ui.panelMaximized);
@@ -331,34 +429,6 @@ function ShellLayout() {
     else if (expandedPreview) collapsePreview();
     else setView("thread");
   });
-  // Each dialog and sheet in its own boundary, shared by both layouts.
-  const dialogs = (
-    <>
-      {guard("new-thread-dialog", chooserOpen, <NewThreadDialog />, closeNewThreadChooser)}
-      {guard("guest-share", sharing, <GuestShareDialog />, closeGuestShare)}
-      {guard("command-palette", paletteOpen, <CommandPalette />, closePalette)}
-      {guard("harness-switch", routeKey, <HarnessSwitchCommand />)}
-      {guard(
-        "link-pull-request",
-        linkPrOpen,
-        <LinkPullRequestDialog
-          open={linkPrOpen}
-          thread={thread ?? null}
-          onClose={closeLinkPullRequest}
-        />,
-        closeLinkPullRequest,
-      )}
-      {guard("shortcuts", shortcutsOpen, <ShortcutsDialog />, closeShortcuts)}
-      {guard("unpin-confirm", unpinOpen, <UnpinConfirmDialog />, () =>
-        setUi({ unpinConfirm: null }),
-      )}
-      {guard("custom-snooze", snoozing, <CustomSnoozeDialog />, closeCustomSnooze)}
-      {guard("thread-arrangement", arranging, <ThreadArrangementSheet />, closeArrange)}
-      {guard("thread-extras", routeKey, <ThreadExtrasDialogs />)}
-      {guard("project-config-review", routeKey, <ProjectConfigReviewDialog />)}
-    </>
-  );
-
   if (isPhone) {
     return (
       <div className="q-app q-ph" style={{ flexDirection: "column", height: "100%", minHeight: 0 }}>
@@ -366,7 +436,6 @@ function ShellLayout() {
         {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
           setRestartConfirming(false),
         )}
-        {guard("mcp-approval", routeKey, <McpApprovalCard />)}
         <div className="q-ph-content relative flex min-h-0 flex-1 flex-col">
           <div className="q-ph-indicators">
             {guard("devices", routeKey, <NewDeviceNotice phone />)}
@@ -382,6 +451,8 @@ function ShellLayout() {
             "notices",
             routeKey,
             <div className="q-notice-float">
+              {guard("mcp-approval", routeKey, <McpApprovalCard />)}
+              <McpApprovalsAway className="q-notice-card" />
               <WslFallbackNotice />
             </div>,
           )}
@@ -403,17 +474,17 @@ function ShellLayout() {
             {ownWait ? (
               <WaitingForApproval wait={ownWait} />
             ) : drafting ? (
-              <NewThreadView />
+              <ShownDraft />
             ) : away ? (
               <ConversationWindowAway />
             ) : route.kind === "ide" ? (
               <PhoneIdeNotice />
             ) : isThread ? (
               <ThreadErrorBoundary threadId={route.threadId}>
-                <ThreadPane threadId={route.threadId} />
+                <ShownThread threadId={route.threadId} />
               </ThreadErrorBoundary>
             ) : (
-              (surface ?? <PhoneInbox />)
+              (surface ?? <ShownInbox />)
             )}
           </RegionBoundary>
         </div>
@@ -421,7 +492,7 @@ function ShellLayout() {
           ? null
           : guard("phone-nav", routeKey, <PhoneNav />)}
 
-        {dialogs}
+        <ShellDialogs thread={thread} routeKey={routeKey} />
       </div>
     );
   }
@@ -429,12 +500,12 @@ function ShellLayout() {
   const main = ownWait ? (
     <WaitingForApproval wait={ownWait} />
   ) : drafting ? (
-    <NewThreadView />
+    <ShownDraft />
   ) : away ? (
     <ConversationWindowAway />
   ) : maximizedPanel ? (
     <main className="q-main q-rp-max">
-      <RightPanel thread={maximizedPanel} ide={ide} maximized />
+      <ShownPanel thread={maximizedPanel} ide={ide} maximized />
     </main>
   ) : expandedPreview ? (
     <PreviewPanel
@@ -445,10 +516,10 @@ function ShellLayout() {
       variant="full"
     />
   ) : ide ? (
-    <IdePane />
+    <ShownIde />
   ) : isThread ? (
     <ThreadErrorBoundary threadId={route.threadId}>
-      <ThreadPane threadId={route.threadId} />
+      <ShownThread threadId={route.threadId} />
     </ThreadErrorBoundary>
   ) : surface ? (
     surface
@@ -459,7 +530,7 @@ function ShellLayout() {
       <NoComputer />
     </main>
   ) : (
-    <InboxDetailEmpty />
+    <ShownStart />
   );
 
   const panelBeside = Boolean(showPanel && thread && !maximizedPanel);
@@ -480,7 +551,7 @@ function ShellLayout() {
         pane={
           sidebarOpen ? (
             <RegionBoundary region="sidebar">
-              <Sidebar />
+              <ShownSidebar />
             </RegionBoundary>
           ) : null
         }
@@ -495,20 +566,18 @@ function ShellLayout() {
           routeKey,
           <>
             <DemoBanner />
-            <OfflineBanner beside={surface ? "surface" : "threads"} />
             {noComputer ? null : <DesktopReconnectToast threadsOnScreen={!surface} />}
           </>,
         )}
         {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
           setRestartConfirming(false),
         )}
-        {guard("mcp-approval", routeKey, <McpApprovalCard />)}
         <ShellSplit
           side="end"
           pane={
             panelBeside && thread ? (
               <RegionBoundary region="panel" resetKey={thread.thread_id}>
-                <RightPanel thread={thread} ide={ide} />
+                <ShownPanel thread={thread} ide={ide} />
               </RegionBoundary>
             ) : null
           }
@@ -519,9 +588,17 @@ function ShellLayout() {
           onWidth={setPanelWidth}
         >
           <div className="flex min-h-0 min-w-0 flex-1">
-            {dedicated ? null : guard("sidebar-rail", "", <SidebarRail />)}
+            {dedicated ? null : guard("sidebar-rail", "", <ShownRail />)}
             <div className="q-pane-host">
-              {guard("notices", routeKey, <NoticeFloat />)}
+              {guard(
+                "notices",
+                routeKey,
+                <NoticeFloat
+                  routeKey={routeKey}
+                  beside={surface ? "surface" : "threads"}
+                  sidebar={!dedicated}
+                />,
+              )}
               <RegionBoundary region="main" resetKey={routeKey} className="q-main">
                 {main}
               </RegionBoundary>
@@ -532,7 +609,7 @@ function ShellLayout() {
         </ShellSplit>
       </ShellSplit>
 
-      {dialogs}
+      <ShellDialogs thread={thread} routeKey={routeKey} />
       {/* Windows only: the window's own minimize, maximize and close (ADR-131). */}
       {guard("window-controls", "", <WindowControls />)}
     </div>
@@ -540,14 +617,28 @@ function ShellLayout() {
 }
 
 /**
- * The new-device and WSL notices: a card floating over the top of the
- * screen, under its header row, so a device signing in never pushes the
- * screen down. First in the pane so its buttons come before the content in
- * the tab order.
+ * What arrives by itself (ADR-299): a shared tool's approval, the connection,
+ * a new device and the WSL notice. Cards floating over the top of the
+ * screen, under its header row, so none of them pushes the screen down. First
+ * in the pane so their buttons come before the content in the tab order. Each
+ * card is a direct child: the native browser page hides under the ones that
+ * meet it (`noticeOverPage`).
  */
-function NoticeFloat() {
+function NoticeFloat({
+  routeKey,
+  beside,
+  sidebar,
+}: {
+  routeKey: string;
+  beside: "surface" | "threads";
+  /** The window has a sidebar, open or not: requests put away are listed there. */
+  sidebar: boolean;
+}) {
   return (
     <div className="q-notice-float">
+      {guard("mcp-approval", routeKey, <McpApprovalCard />)}
+      {sidebar ? null : <McpApprovalsAway className="q-notice-card" />}
+      {guard("connection", routeKey, <OfflineBanner beside={beside} />)}
       <NewDeviceNotice />
       <WslFallbackNotice />
     </div>

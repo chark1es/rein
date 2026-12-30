@@ -5,18 +5,34 @@
  * undo that finds the browser's own history empty.
  *
  * Nothing here is stored: a restart forgets it, as it always did. Leaving the
- * account and removing a computer forget it too (`forgetDraftEdits`): it holds
- * words that were deleted, which no saved draft shows.
+ * account forgets it too, and removing a computer forgets its drafts' edits:
+ * they hold words that were deleted, which no saved draft shows. While a
+ * computer refuses this device they are kept and out of reach, as its drafts
+ * are (`refusals.ts`).
  */
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { setBounded } from "@/lib/boundedMap";
 import { onThreadDraftDiscarded, onThreadDraftMoved } from "@/lib/drafts";
 import { onThreadsForgotten } from "@/lib/store/cache/forgotten";
+import { signedOutElsewhere } from "@/lib/store/cache/instance";
+import type { MachineKey } from "@/lib/store/machines";
+import { hostRefused, keptDataTarget } from "@/lib/store/refusals";
 
 /** The text after an edit, and where the caret was. */
 export type DraftStep = { text: string; caret: number };
 
+/** A draft whose edits are remembered, and whose it is. */
+export type UndoDraft = {
+  /** Names the draft: a thread's tray key, or anything of its own. */
+  key: string;
+  /** The host it is kept under. */
+  host: string;
+  computer: MachineKey;
+};
+
 type History = {
+  /** What its computer's data is kept under. */
+  target: string;
   steps: DraftStep[];
   /** The step the box shows. */
   at: number;
@@ -56,11 +72,14 @@ function trim(key: string, history: History): void {
   }
 }
 
-/** Forgets every draft's edits: the account was left, or a computer removed. */
-export function forgetDraftEdits(): void {
-  histories.clear();
+/** Forgets the edits of the drafts of each computer `gone` picks; of all without it. */
+export function forgetDraftEdits(gone: (target: string) => boolean = () => true): void {
+  for (const [key, { target }] of [...histories]) if (gone(target)) histories.delete(key);
 }
 onThreadsForgotten(forgetDraftEdits);
+
+/** Whether nothing may use or change a draft's edits now. */
+const outOfReach = ({ host }: UndoDraft) => hostRefused(host) || signedOutElsewhere();
 
 /** The part of a thread's key: its draft's, or a queued message's in it. */
 const ofThread = (key: string, tray: string) =>
@@ -84,15 +103,22 @@ onThreadDraftMoved((host, from, to) => {
  * left it (sent, stashed, written in another window) starts a new one.
  */
 export function recordEdit(
-  key: string,
+  draft: UndoDraft,
   before: DraftStep,
   after: DraftStep,
   now: number = Date.now(),
 ): void {
-  if (before.text === after.text) return;
+  if (before.text === after.text || outOfReach(draft)) return;
+  const { key } = draft;
   let history = histories.get(key);
   if (!history || history.steps[history.at]?.text !== before.text) {
-    history = { steps: [before], at: 0, typedAt: Number.NEGATIVE_INFINITY, from: 0 };
+    history = {
+      target: keptDataTarget(draft.computer),
+      steps: [before],
+      at: 0,
+      typedAt: Number.NEGATIVE_INFINITY,
+      from: 0,
+    };
   }
   setBounded(histories, key, history, MAX_DRAFTS);
   const change = after.text.length - before.text.length;
@@ -121,12 +147,13 @@ export function recordEdit(
  * text between two of ours becomes one, so nothing is lost either way.
  */
 export function followNative(
-  key: string,
+  draft: UndoDraft,
   before: string,
   after: DraftStep,
   direction: "undo" | "redo",
 ): void {
-  const history = histories.get(key);
+  const { key } = draft;
+  const history = outOfReach(draft) ? undefined : histories.get(key);
   if (!history || history.steps[history.at]?.text !== before) return;
   history.typedAt = Number.NEGATIVE_INFINITY;
   const step = direction === "undo" ? -1 : 1;
@@ -141,8 +168,12 @@ export function followNative(
 }
 
 /** The step before or after `shown`, or null when there is none or `shown` is not this draft's. */
-export function stepEdit(key: string, shown: string, direction: "undo" | "redo"): DraftStep | null {
-  const history = histories.get(key);
+export function stepEdit(
+  draft: UndoDraft,
+  shown: string,
+  direction: "undo" | "redo",
+): DraftStep | null {
+  const history = outOfReach(draft) ? undefined : histories.get(draft.key);
   if (!history || history.steps[history.at]?.text !== shown) return null;
   const at = history.at + (direction === "undo" ? -1 : 1);
   const step = history.steps[at];

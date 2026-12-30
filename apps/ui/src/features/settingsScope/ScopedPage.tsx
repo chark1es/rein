@@ -1,7 +1,9 @@
 import { ChevronRightIcon } from "lucide-react";
 import { createContext, type ReactNode, useContext, useId, useState } from "react";
+import { useTranslation } from "react-i18next";
 
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import type { ReinClient } from "@/lib/client/client";
 import { machineSeed } from "@/lib/entities";
 import { clientFor, getState, type MachineSlice, sliceFor, useApp } from "@/lib/store/appStore";
@@ -9,15 +11,30 @@ import type { MachineKey } from "@/lib/store/machines";
 import { perComputer, resetPerComputerStoresForTests } from "./perComputer";
 
 import { type ScopeComputer, useResolvedSettingsScope } from "./scope";
+import { SectionOnline } from "./sectionLink";
+
+/** Stands for a computer that has not answered yet. */
+function Connecting() {
+  const { t } = useTranslation("common");
+  return (
+    <LoadingState label={t("loading")}>
+      <SkeletonFields rows={3} />
+    </LoadingState>
+  );
+}
 
 /**
  * A computer-backed Settings page under the Settings scope (ADR-159). Nothing
  * is drawn for a chosen computer that cannot be reached (the scope bar says
- * so): no control is left that could write somewhere else.
+ * so): no control is left that could write somewhere else. A page opened while
+ * it was online stays, with what was typed in it, and writes only to that
+ * computer (ADR-297).
  */
 export function ScopedPage({ children }: { children: ReactNode }) {
   const scope = useResolvedSettingsScope();
-  if (scope.unreachable) return null;
+  if (scope.scope.kind === "computer" && scope.mounted.length === 0) {
+    return scope.unreachable ? null : <Connecting />;
+  }
   return <>{children}</>;
 }
 
@@ -53,7 +70,9 @@ export function useSettingsComputer(): SettingsComputer | null {
  * under the scope: grouped by computer under All computers, one foldable
  * section per connected computer headed by its face and name, each reading and writing
  * its own computer; just the chosen computer's otherwise. Each section is
- * its own subtree, so nothing it holds carries to another computer.
+ * its own subtree, so nothing it holds carries to another computer. Once
+ * drawn it stays while its computer reconnects (ADR-297): `computer.online`
+ * says whether a change can be sent now.
  */
 export function EachComputer({
   children,
@@ -61,22 +80,29 @@ export function EachComputer({
   children: (computer: SettingsComputer) => ReactNode;
 }) {
   const scope = useResolvedSettingsScope();
-  if (scope.unreachable) return null;
   const grouped = scope.scope.kind === "all" && scope.computers.length > 1;
   // The scope re-renders this when a computer connects, drops or reconnects.
-  const parts = scope.targets.flatMap((computer) => {
+  const parts = scope.mounted.flatMap((computer) => {
     const client = clientFor(computer.key);
     return client ? [{ computer, client, slice: () => sliceFor(computer.key, getState()) }] : [];
   });
+  // Nothing to draw yet, but a computer in scope is on its way.
+  const connecting =
+    scope.scope.kind === "all"
+      ? scope.computers.some(({ waiting }) => waiting)
+      : scope.mounted.length === 0 && scope.unreachable === null;
   if (!grouped) {
     const part = parts[0];
-    if (!part) return null;
+    if (!part) return connecting ? <Connecting /> : null;
     return (
       <ComputerContext.Provider key={part.computer.key} value={part}>
-        {children(part)}
+        <SectionOnline.Provider value={part.computer.online}>
+          {children(part)}
+        </SectionOnline.Provider>
       </ComputerContext.Provider>
     );
   }
+  if (parts.length === 0 && connecting) return <Connecting />;
   return (
     <>
       {parts.map((part) => (
@@ -127,7 +153,11 @@ function ComputerSection({
       </h3>
       <div id={id} className="q-scope-section-body" hidden={!open}>
         {mounted || open ? (
-          <ComputerContext.Provider value={part}>{children(part)}</ComputerContext.Provider>
+          <ComputerContext.Provider value={part}>
+            <SectionOnline.Provider value={part.computer.online}>
+              {children(part)}
+            </SectionOnline.Provider>
+          </ComputerContext.Provider>
         ) : null}
       </div>
     </section>

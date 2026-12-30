@@ -16,9 +16,11 @@ export function useStack(
   accountId: string | null,
   open: boolean,
   signal: string,
+  /** The commit, base and round it is read for: another one's says nothing about it. */
+  about = "",
 ) {
   const api = usePrApi();
-  const [stack, setStack] = useState<ForgePrStack | null>(null);
+  const [read, setRead] = useState<{ stack: ForgePrStack | null; about: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
 
@@ -26,7 +28,7 @@ export function useStack(
     void signal;
     void nonce;
     if (!open) {
-      setStack(null);
+      setRead(null);
       setError(null);
       return;
     }
@@ -35,13 +37,13 @@ export function useStack(
       .prStack(repo, number, accountId)
       .then((next) => {
         if (cancelled) return;
-        setStack(next);
+        setRead({ stack: next, about });
         setError(null);
       })
       .catch((cause: unknown) => {
         if (cancelled) return;
         // A change is confirmed against what is shown, so nothing old stays.
-        setStack(null);
+        setRead(null);
         setError(
           hasNoActions(cause) ? null : cause instanceof Error ? cause.message : String(cause),
         );
@@ -49,8 +51,8 @@ export function useStack(
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, open, signal, nonce]);
+  }, [api, repo, number, accountId, open, signal, about, nonce]);
 
   const reload = useCallback(() => setNonce((value) => value + 1), []);
-  return { stack, error, reload };
+  return { stack: read?.stack ?? null, current: read?.about === about, error, reload };
 }

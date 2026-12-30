@@ -10,6 +10,8 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
+import { EmptyState } from "@/components/common/EmptyState";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { RegionBoundary } from "@/components/shell/ErrorBoundaries";
 import { PhoneApprovalSheet, PhonePanelSheet, RewindDialog } from "@/components/shell/lazyDialogs";
 import { TerminalPanel } from "@/components/shell/lazyPanes";
@@ -45,6 +47,8 @@ import {
   toggleTerminal,
   useApp,
 } from "@/lib/store/appStore";
+import { useLinkDown } from "@/lib/store/linkDown";
+import { shownThread } from "@/lib/store/pendingPatches";
 import type { ApprovalItem, MessageItem, ThreadLog } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
 import { ApprovalCard } from "./ApprovalCard";
@@ -127,10 +131,7 @@ function UnreachableBanner({ host, seenAt }: { host: string; seenAt: string }) {
     (problem !== null && problemNeedsPerson(problem));
   if (!unreachable) return null;
   return (
-    <div
-      className="q-banner wrap"
-      style={{ margin: "12px auto 0", maxWidth: 656, width: "calc(100% - 64px)" }}
-    >
+    <div className="q-banner wrap q-dock-notice" role="status">
       <span className="ic">
         <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       </span>
@@ -145,12 +146,13 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   "use memo";
   const format = useFormat();
   const { t } = useTranslation(["thread", "common"]);
-  const summary = useApp((state) => state.threads[threadId]);
+  const summary = useApp((state) => shownThread(state, threadId));
   const host = useApp((state) => state.hosts[summary?.host ?? ""]);
   const log = useApp((state) => state.logs[threadId]);
   const queued = useApp((state) => state.queues[threadId]?.queued);
   const threadError = useApp((state) => state.threadErrors[threadId]);
   const connection = useApp((state) => state.connection.status);
+  const stale = useLinkDown();
   const lastSyncAt = useApp((state) => state.lastSyncAt);
   const terminalOpen = useApp((state) => state.ui.layout.terminalOpen);
   const isPhone = useIsPhone();
@@ -197,7 +199,10 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   // under the person's eyes, or a thread reached by a link or a reload, is
   // recorded as visited instead of reading Unread in the list, while its
   // window is shown and focused (`VisitWhileViewed`).
-  const unread = summary ? isUnread(summary) : false;
+  // Read from the daemon's own summary: a refused visit puts the mark back
+  // on `summary`, and that must not ask again.
+  const listed = useApp((state) => state.threads[threadId]);
+  const unread = listed ? isUnread(listed) : false;
 
   // The delegated row in the stream opens the right panel's Subagents tab on
   // desktop, or the sheet's Subagents segment on a phone.
@@ -296,20 +301,18 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       <>
         <main className="q-main" aria-label={t("header.thread")}>
           <PhoneThreadBar />
-          <div className="q-center-empty">
-            <div className="q-empty w-fit max-w-115" style={{ padding: 0 }}>
-              <span className="q-danger">
-                <CircleAlertIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-              </span>
-              <h3 style={{ fontSize: 16, lineHeight: "24px", marginTop: 10 }}>
-                {t("pane.loadFailed")}
-              </h3>
-              <p className="m-0">
-                {threadError
-                  ? t("pane.stillActive", { message: threadError.message })
-                  : t("pane.notFound")}
-              </p>
-              <div className="flex gap-2">
+          <EmptyState
+            fill
+            tone="error"
+            icon={CircleAlertIcon}
+            title={t("pane.loadFailed")}
+            description={
+              threadError
+                ? t("pane.stillActive", { message: threadError.message })
+                : t("pane.notFound")
+            }
+            action={
+              <>
                 <button
                   type="button"
                   className="q-btn primary"
@@ -326,9 +329,9 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                   <ServerIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                   {t("pane.openHost")}
                 </button>
-              </div>
-            </div>
-          </div>
+              </>
+            }
+          />
         </main>
         {sheet}
       </>
@@ -336,7 +339,6 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   }
 
   const hostOnline = host?.online ?? false;
-  const stale = connection === "offline" || connection === "degraded";
   const offline = stale || !hostOnline;
   // On a phone the connection icon already explains a dropped link and
   // offers recovery. Keep the cached stream clear while it reconnects.
@@ -374,6 +376,38 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     </>
   );
 
+  /**
+   * What is wrong with the view arrives by itself, so it sits over the
+   * composer: a reader at the end follows it, and one reading back sees
+   * nothing move (ADR-299).
+   */
+  const warnings =
+    loaded && showThreadWarning ? (
+      <>
+        {(connection !== "online" || !hostOnline) && isWorking(summary) ? (
+          <UnreachableBanner host={hostName} seenAt={seenAt} />
+        ) : null}
+        {threadError ? (
+          <div className="q-banner err q-dock-notice" role="status">
+            <span className="ic">
+              <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            </span>
+            <span className="grow">
+              <b>{t("pane.stale")}</b> {threadError.message}
+            </span>
+            <button
+              type="button"
+              className="q-btn ghost"
+              style={{ height: 24 }}
+              onClick={() => retryThread(threadId)}
+            >
+              {t("common:retry")}
+            </button>
+          </div>
+        ) : null}
+      </>
+    ) : null;
+
   const main = (
     <main
       ref={setMainEl}
@@ -399,48 +433,15 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       {loaded ? <ThreadFindBar threadId={threadId} turns={turns} root={mainEl} /> : null}
       <ThreadCite threadId={threadId} container={mainEl} />
 
-      {loaded &&
-      showThreadWarning &&
-      (connection !== "online" || !hostOnline) &&
-      isWorking(summary) ? (
-        <UnreachableBanner host={hostName} seenAt={seenAt} />
-      ) : null}
-
-      {threadError && log?.loaded && showThreadWarning ? (
-        <div
-          className="q-banner err"
-          style={{ margin: "12px auto 0", maxWidth: 656, width: "calc(100% - 64px)" }}
-        >
-          <span className="ic">
-            <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          </span>
-          <span className="grow">
-            <b>{t("pane.stale")}</b> {threadError.message}
-          </span>
-          <button
-            type="button"
-            className="q-btn ghost"
-            style={{ height: 24 }}
-            onClick={() => retryThread(threadId)}
-          >
-            {t("common:retry")}
-          </button>
-        </div>
-      ) : null}
-
       {!loaded && threadError && !log?.loading ? (
-        <div className="q-center-empty">
-          <div className="q-empty w-fit max-w-115" style={{ padding: 0 }}>
-            <span className="q-danger">
-              <CircleAlertIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-            </span>
-            <h3 style={{ fontSize: 16, lineHeight: "24px", marginTop: 10 }}>
-              {t("pane.loadFailed")}
-            </h3>
-            <p className="m-0">
-              {threadError.message} {threadError.hint ?? t("pane.nothingLost")}
-            </p>
-            <div className="flex gap-2">
+        <EmptyState
+          fill
+          tone="error"
+          icon={CircleAlertIcon}
+          title={t("pane.loadFailed")}
+          description={`${threadError.message} ${threadError.hint ?? t("pane.nothingLost")}`}
+          action={
+            <>
               <button type="button" className="q-btn primary" onClick={() => retryThread(threadId)}>
                 <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 {t("common:retry")}
@@ -466,57 +467,61 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                 <ServerIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 {t("pane.openHost")}
               </button>
-            </div>
-            <Collapsible className="self-stretch text-xs text-muted-foreground">
-              <CollapsibleTrigger className="text-xs">{t("pane.details")}</CollapsibleTrigger>
-              <CollapsiblePanel>
-                <dl className="q-kv" style={{ marginTop: 10, textAlign: "left" }}>
-                  <dt>{t("pane.host")}</dt>
-                  <dd>{hostName}</dd>
-                  <dt>{t("pane.lastSeen")}</dt>
-                  <dd className="q-num">{format.time(host?.last_seen ?? summary.last_activity)}</dd>
-                  <dt>{t("pane.status")}</dt>
-                  <dd>{threadError.code.replace(/_/g, " ")}</dd>
-                  <dt>{t("pane.lastEvent")}</dt>
-                  <dd className="q-num">{format.time(summary.last_activity)}</dd>
-                </dl>
-                <button
-                  type="button"
-                  className="q-btn ghost"
-                  style={{ marginTop: 8, marginLeft: -10 }}
-                  onClick={() => {
-                    void navigator.clipboard
-                      ?.writeText(
-                        [
-                          `thread: ${threadId}`,
-                          `host: ${hostName}`,
-                          `status: ${threadError.code}`,
-                          `message: ${threadError.message}`,
-                        ].join("\n"),
-                      )
-                      .then(() => {
-                        setDiagnosticsCopied(true);
-                        if (diagnosticsTimer.current !== null) {
-                          window.clearTimeout(diagnosticsTimer.current);
-                        }
-                        diagnosticsTimer.current = window.setTimeout(
-                          () => setDiagnosticsCopied(false),
-                          2000,
-                        );
-                      });
-                  }}
-                >
-                  {diagnosticsCopied ? (
-                    <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                  ) : (
-                    <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                  )}
-                  {diagnosticsCopied ? t("common:copied") : t("pane.copyDiagnostics")}
-                </button>
-              </CollapsiblePanel>
-            </Collapsible>
-          </div>
-        </div>
+            </>
+          }
+        >
+          <Collapsible className="self-stretch text-xs text-muted-foreground">
+            <CollapsibleTrigger className="text-xs">{t("pane.details")}</CollapsibleTrigger>
+            <CollapsiblePanel>
+              <dl className="q-kv" style={{ marginTop: 10, textAlign: "left" }}>
+                <dt>{t("pane.host")}</dt>
+                <dd>{hostName}</dd>
+                <dt>{t("pane.lastSeen")}</dt>
+                <dd className="q-num">{format.time(host?.last_seen ?? summary.last_activity)}</dd>
+                <dt>{t("pane.status")}</dt>
+                <dd>{threadError.code.replace(/_/g, " ")}</dd>
+                <dt>{t("pane.lastEvent")}</dt>
+                <dd className="q-num">{format.time(summary.last_activity)}</dd>
+              </dl>
+              <button
+                type="button"
+                className="q-btn ghost"
+                style={{ marginTop: 8, marginLeft: -10 }}
+                onClick={() => {
+                  void navigator.clipboard
+                    ?.writeText(
+                      [
+                        `thread: ${threadId}`,
+                        `host: ${hostName}`,
+                        `status: ${threadError.code}`,
+                        `message: ${threadError.message}`,
+                      ].join("\n"),
+                    )
+                    .then(() => {
+                      setDiagnosticsCopied(true);
+                      if (diagnosticsTimer.current !== null) {
+                        window.clearTimeout(diagnosticsTimer.current);
+                      }
+                      diagnosticsTimer.current = window.setTimeout(
+                        () => setDiagnosticsCopied(false),
+                        2000,
+                      );
+                    });
+                }}
+              >
+                {diagnosticsCopied ? (
+                  <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                ) : (
+                  <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                )}
+                <SwapLabel
+                  labels={[t("pane.copyDiagnostics"), t("common:copied")]}
+                  on={diagnosticsCopied}
+                />
+              </button>
+            </CollapsiblePanel>
+          </Collapsible>
+        </EmptyState>
       ) : !loaded ? (
         <ThreadLoadingStream key={threadId} threadId={threadId} />
       ) : waiting ? (
@@ -526,17 +531,16 @@ export function ThreadPane({ threadId }: { threadId: string }) {
           harness={harnessLabel(summary.harness)}
         />
       ) : turns.length === 0 && summary.queued_count === 0 && !partial ? (
-        <div className="q-center-empty">
-          <div className="q-empty w-fit max-w-115" style={{ padding: 0 }}>
-            <InboxIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
-            <h3 style={{ fontSize: 16, lineHeight: "24px" }}>{t("pane.emptyTitle")}</h3>
-            <p className="m-0">
-              {summary.agent_state === "done"
-                ? t("pane.emptyFinished", { host: host?.name ?? summary.host })
-                : t("pane.emptyIdle", { host: host?.name ?? summary.host })}
-            </p>
-          </div>
-        </div>
+        <EmptyState
+          fill
+          icon={InboxIcon}
+          title={t("pane.emptyTitle")}
+          description={
+            summary.agent_state === "done"
+              ? t("pane.emptyFinished", { host: host?.name ?? summary.host })
+              : t("pane.emptyIdle", { host: host?.name ?? summary.host })
+          }
+        />
       ) : (
         <ThreadStream
           // One stream per thread: its scroll place and "at the end" state
@@ -563,6 +567,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
             {isPhone ? (
               <>
                 <div className="q-dock-above">
+                  {warnings}
                   <AutoResumeCards threadId={threadId} compact />
                   <RestartContinueBar summary={summary} />
                   {firstApproval ? (
@@ -582,6 +587,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
             ) : (
               <>
                 <div className="q-dock-above">
+                  {warnings}
                   <AutoResumeCards threadId={threadId} />
                   <RestartContinueBar summary={summary} />
                   <GuestRequestCard threadId={threadId} />

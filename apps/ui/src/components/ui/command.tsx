@@ -140,6 +140,8 @@ function CommandList({
         // `flex-auto`, not `flex-1`, as DialogBody explains: a guard, since WebKit sizes a
         // fit-content column from its items' bases.
         "min-h-0 flex-auto overflow-y-auto overscroll-contain p-1.5 outline-none",
+        // A search that shortens the list never widens its rows.
+        "[scrollbar-gutter:stable] pe-[max(0px,calc(0.375rem-var(--bar-room)))]",
         // Whole 32 px rows: ten rows and three headings fill the resting list exactly.
         "max-h-[calc(var(--spacing)*8*13+var(--spacing)*3)] phone:max-h-none",
         className,
@@ -219,7 +221,7 @@ function CommandItem({
       aria-keyshortcuts={command ? ariaKeyShortcut(bindingFor(command)) : undefined}
       className={cn(
         "relative flex h-8 min-w-0 cursor-default items-center gap-2.5 rounded-md px-2.5 text-sm outline-none select-none",
-        "data-highlighted:bg-sel data-disabled:opacity-45 data-pending:cursor-progress",
+        "data-highlighted:bg-sel data-disabled:opacity-(--disabled-opacity) data-pending:cursor-progress",
         "in-data-has-icons:not-data-has-icon:ps-8.5 phone:h-11 phone:text-base",
         "[&_svg]:pointer-events-none [&_svg]:shrink-0",
         className,

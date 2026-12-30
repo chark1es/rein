@@ -23,9 +23,10 @@ import {
   SETTLED_TAIL_INITIAL,
   SETTLED_TAIL_PAGE,
   sortInboxByReturn,
-  withDrop,
 } from "@/lib/inbox";
+import { haptic } from "@/lib/platform/haptic";
 import { dropInFlight, dropThread, threadArrangeSupported, useApp } from "@/lib/store/appStore";
+import { shownThreads } from "@/lib/store/pendingPatches";
 import {
   type ArrangeVerb,
   arrangeVerb,
@@ -144,8 +145,7 @@ export function ThreadArrangementSheet() {
  */
 function ArrangementSheet() {
   const { t } = useTranslation(["sidebar", "common"]);
-  const allThreads = useApp((state) => state.threads);
-  const overlay = useApp((state) => state.dropOverlay);
+  const allThreads = useApp(shownThreads);
   const lifecycle = useApp((state) => threadArrangeSupported(state));
   const busy = useApp((state) => dropInFlight(state));
   const { workingSection } = useThreadSettings();
@@ -165,7 +165,7 @@ function ArrangementSheet() {
   const drag = useRef<Drag | null>(null);
 
   // Working threads stay in Active here, as in T3's sheet.
-  const parts = partitionThreads(Object.values(allThreads).map(withDrop(overlay)), {
+  const parts = partitionThreads(Object.values(allThreads), {
     now,
     workingSection: false,
   });
@@ -320,6 +320,7 @@ function ArrangementSheet() {
       if (!current.started) {
         if (Math.abs(moved.clientY - current.startY) < DRAG_DISTANCE) return;
         current.started = true;
+        if (moved.pointerType === "touch") haptic("impact");
         current.exit?.capture();
         current.rows = measure(scroller);
         current.sourceRow =

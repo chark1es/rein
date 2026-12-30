@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { ForgePrSummary, ForgeRemote, ThreadSummary } from "@/gen";
 import { useFormDraft } from "@/hooks/use-form-draft";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { getClient, pushToast } from "@/lib/store/appStore";
 
 import { ForgeApi, parsePullRequestUrl, prWebUrl, stateLabel } from "./store";
@@ -160,7 +161,7 @@ function LinkForm({
               value={url}
               onChange={(event) => written.type({ url: event.target.value })}
               onKeyDown={(event) => {
-                if (event.key === "Enter") submitUrl();
+                if (event.key === "Enter" && !isImeKey(event)) submitUrl();
               }}
               placeholder="https://github.com/owner/repo/pull/12"
               aria-label={t("linkDialog.urlLabel")}

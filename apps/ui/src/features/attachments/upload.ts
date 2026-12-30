@@ -387,6 +387,8 @@ export class AttachmentUploader {
   private async run(): Promise<BlobInfo | null> {
     // A reload (the phone switching to a downloaded interface) would lose it.
     const release = holdBusy();
+    // An app put away goes on reconnecting to this computer until it is done.
+    const done = this.client.needLink?.();
     try {
       for (;;) {
         try {
@@ -412,6 +414,7 @@ export class AttachmentUploader {
       }
     } finally {
       release();
+      done?.();
     }
   }
 

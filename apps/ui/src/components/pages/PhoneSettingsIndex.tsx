@@ -1,10 +1,12 @@
 import { BlocksIcon, ChevronRightIcon, PlugIcon, WorkflowIcon } from "lucide-react";
+import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { useMemory } from "@/features/memory/store";
 import { SettingsScopeBar } from "@/features/settingsScope/SettingsScopeBar";
 import { useWorkflowsOn } from "@/features/workflows/store";
+import { useKeptScroll } from "@/hooks/use-kept-scroll";
 import type { Route } from "@/lib/router";
 import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/settings";
 import { navigate } from "@/lib/store/appStore";
@@ -28,6 +30,9 @@ export function PhoneSettingsIndex() {
   const memorySupported = useMemory((state) => state.supported === true);
   // Workflows join Tools while Labs → Workflows is on (ADR-152).
   const workflowsOn = useWorkflowsOn();
+
+  const list = useRef<HTMLDivElement | null>(null);
+  useKeptScroll(list, "settings-index");
 
   const groups: Group[] = [];
   const groupFor = (group: SettingsGroup | undefined): Group => {
@@ -96,7 +101,7 @@ export function PhoneSettingsIndex() {
   return (
     <main className="q-main" aria-label={t("footer.settings")}>
       <PhoneLargeTitle title={t("footer.settings")} />
-      <div className="q-ph-body">
+      <div ref={list} className="q-ph-body">
         <SettingsScopeBar />
         {groups.map((group) => (
           <section key={group.key} aria-label={group.heading}>

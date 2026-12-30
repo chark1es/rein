@@ -289,6 +289,29 @@ describe("an upload holds off an automatic interface switch (WP39)", () => {
     return { Uploader, isBusy: safeApply.isBusy };
   }
 
+  it("asks for its computer's connection while it runs, and only then (ADR-297)", async () => {
+    const { Uploader } = await freshModules();
+    const { client, releaseBegin } = fakeDaemon(async () => ({
+      type: "upload_committed",
+      blob: blob({ name: "note.txt", size: 5 }),
+    }));
+    let users = 0;
+    Object.assign(client, {
+      needLink: () => {
+        users += 1;
+        return () => {
+          users -= 1;
+        };
+      },
+    });
+    const run = new Uploader(client, new File(["hello"], "note.txt")).start();
+    await vi.waitFor(() => expect(client.request).toHaveBeenCalled());
+    expect(users).toBe(1);
+    releaseBegin();
+    await run;
+    expect(users).toBe(0);
+  });
+
   it("is busy while it runs and lets go once it commits", async () => {
     const { Uploader, isBusy } = await freshModules();
     const { client, releaseBegin } = fakeDaemon(async () => ({

@@ -295,7 +295,10 @@ instead of granting access.
 `PairingPolicy` holds allowed device X25519 keys, an optional PSK, and an
 explicit revocation list. Revocation is an allowlist removal plus a `revoked`
 marker, so a revoked device gets the specific `revoked` reject reason even if
-the PSK is still configured. Revocation is a device-level event; the daemon's
+the PSK is still configured. The reason is a hint, not a proof: `Reject` is sent
+before the channel is encrypted, so anyone on the path can fake it, and a daemon
+also sends it for a loss of access that passes. The app hides what it keeps of
+that computer and deletes nothing for it (`keptDataAccess`, ADR-297). Revocation is a device-level event; the daemon's
 own key does not rotate (ADR-010).
 
 ### Rekey and replay
@@ -685,6 +688,14 @@ the client keeps its thread list instead of reading every summary again; the rep
 change. A cold start, a skipped gap (`snapshot_required`), another computer, or a daemon that
 restarted since the list was read (`hello.daemon_boot_id` changed; a restart re-reads a thread's
 branch and worktree without journaling them) still reads it.
+
+Open threads follow the same idea (ADR-297). A log whose whole gap the subscribe replayed folds the
+replay before the handshake is announced and stays live: nothing is read again, in front or on a
+computer in the background. That needs every one of these to be certain: the same journal and daemon
+run, a resume from this client's own cursor, a thread named by the subscribe, a thread the daemon had
+already confirmed it followed before the drop, and a log that was live. A log that fails the filter's
+part of that stops at its own cursor before the replay is folded, so an event after a hole never hides
+it, and is read from there. Every other log is read again as before.
 
 ## Remote access glue
 
@@ -1347,6 +1358,12 @@ lists one status candidate per live path in the order they were added, which
 is how the transport tells the two sockets of one route apart. A dead socket
 costs that wait plus one connect instead of 1.5 s before the re-dial.
 
+A device that sleeps with the page in view (a laptop's lid) sends none of those
+events. The transport compares the wall clock with the time each of its ticks
+was due; one more than 5 s late on a page in view means the device slept, and
+runs the same resume before the engine judges any path by that silence
+(ADR-297). A hidden page is left out, since browsers hold its timers back.
+
 An attempt under way when the network changes or the app resumes may be
 dialing through a network that is gone, so either signal acts on it. If its
 socket has not opened, the attempt starts again when it is at least a second
@@ -1381,7 +1398,8 @@ every re-dial, and a fresh restart dials the current addresses.
   the device key is allowlisted only after a successful handshake.
 - An impostor daemon: the device pins the daemon's X25519 key.
 - Replay of old records: Noise nonces plus session sequence windows.
-- A revoked device: the daemon rejects its static key with `revoked`.
+- A revoked device: the daemon rejects its static key with `revoked`. The device
+  treats that as unproven: it hides the computer's data and keeps it for 7 days.
 - Silent corruption: ChaCha20-Poly1305 authenticates every record and the
   handshake hash binds both static keys.
 

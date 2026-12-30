@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogBody,
@@ -22,7 +22,9 @@ import type {
 } from "@/gen";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { pushToast } from "@/lib/store/appStore";
+import type { Press } from "../reads";
 import { usePrApi } from "../route/usePrRoute";
+import { ActButton } from "../SwapLabel";
 import { shortSha } from "../store";
 import { mergePath, pinsOf, stackMethods } from "./model";
 
@@ -38,6 +40,8 @@ export function StackDialog({
   stack,
   number,
   accountId,
+  held = false,
+  press,
   onOpenChange,
   onSettled,
 }: {
@@ -46,6 +50,10 @@ export function StackDialog({
   stack: ForgePrStack;
   number: number;
   accountId: string | null;
+  /** The page has to read again what this changes before it may be sent. */
+  held?: boolean;
+  /** Asked when it is sent: what it goes through, or null while it may not be done. */
+  press: () => Pick<Press, "api"> | null;
   onOpenChange: (open: boolean) => void;
   /** The change ended, well or not, so what the page shows may be old. */
   onSettled: () => void;
@@ -118,6 +126,11 @@ export function StackDialog({
   const ready = !merging || (rules !== null && method !== null && blocked === null);
 
   const run = async () => {
+    const go = press();
+    if (!go) {
+      setError(t("notReadYet"));
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -125,9 +138,9 @@ export function StackDialog({
       let done: ForgeStackOutcome;
       if (merging) {
         if (!method) return;
-        done = await api().mergePrStack(stack.repo, accountId, base, pins, method);
+        done = await go.api.mergePrStack(stack.repo, accountId, base, pins, method);
       } else {
-        done = await api().restackPrs(stack.repo, number, accountId, base, pins);
+        done = await go.api.restackPrs(stack.repo, number, accountId, base, pins);
       }
       setOutcome(done);
       if (!visible.current) {
@@ -248,9 +261,14 @@ export function StackDialog({
           </Button>
           {outcome ? null : (
             // After a refusal the pins are old, so the question starts over.
-            <Button disabled={busy || !ready || error !== null} onClick={() => void run()}>
+            <ActButton
+              className={buttonVariants()}
+              busy={busy}
+              disabled={held || !ready || error !== null}
+              onClick={() => void run()}
+            >
               {confirm}
-            </Button>
+            </ActButton>
           )}
         </DialogFooter>
       </DialogContent>

@@ -66,7 +66,11 @@ function freePort(): Promise<number> {
 /** The app on a Vite dev server, and a Chromium to load it in. */
 export type SweepApp = { base: string; browser: Browser; close(): Promise<void> };
 
-export async function startSweepApp(): Promise<SweepApp> {
+/**
+ * `scrollbars`: draw the classic ones that take room, as Windows and most Linux
+ * desktops do. Headless Chromium hides them otherwise.
+ */
+export async function startSweepApp({ scrollbars = false } = {}): Promise<SweepApp> {
   if (!sweepChromium) throw new Error("no Chromium found: set REIN_CHROMIUM");
   const port = await freePort();
   const server: ViteDevServer = await createServer({
@@ -77,7 +81,10 @@ export async function startSweepApp(): Promise<SweepApp> {
     server: { host: "127.0.0.1", port, strictPort: true, hmr: false },
   });
   await server.listen();
-  const browser = await chromium.launch({ executablePath: sweepChromium });
+  const browser = await chromium.launch({
+    executablePath: sweepChromium,
+    ...(scrollbars ? { ignoreDefaultArgs: ["--hide-scrollbars"] } : {}),
+  });
   return {
     base: `http://127.0.0.1:${port}`,
     browser,
