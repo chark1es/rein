@@ -2276,8 +2276,10 @@ fn undo_staging(
     };
     if !commit_target(workspace, &budget).is_ok_and(|now| now == *target) {
         return recover(match backup.still_staged(workspace, STATUS_TIMEOUT) {
-            // The commit landed after all, or what moved the branch took them.
-            Some(false) => return error,
+            // A hook can reset the index to a different HEAD, losing
+            // partial staging even though the new index is clean. A clean
+            // index alone does not prove that our commit landed.
+            Some(false) => error,
             Some(true) => error.with_note(
                 "The files rein staged for this commit are still staged, because the branch or its last commit may have changed meanwhile.",
             ),

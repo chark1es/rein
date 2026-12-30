@@ -436,7 +436,8 @@ mode handling with hooks off. Only the real add runs clean filters such as
 Git LFS. Where a filter prevents the preview,
 rein leaves staging alone after a failure.
 
-When rollback is incomplete, the error includes the saved original index
+When rollback is incomplete, even if a hook reset the index to a new HEAD,
+the error includes the saved original index
 and a command to inspect it in the checkout. rein keeps up to three per
 checkout in its data folder for four weeks. It never installs one by itself.
 If an existing index cannot be backed up, staging stops. A new repository

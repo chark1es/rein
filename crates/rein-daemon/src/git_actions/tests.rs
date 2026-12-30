@@ -4487,6 +4487,56 @@ fn a_hook_replacing_a_staged_empty_file_with_intent_to_add_keeps_its_intent() {
 
 #[cfg(unix)]
 #[test]
+fn a_rejected_commit_that_resets_head_keeps_the_original_partial_staging() {
+    let repo = Repo::new();
+    let backups = tempfile::tempdir().unwrap();
+    let initial = repo.head();
+    repo.write("b.txt", "another commit\n");
+    repo.git(&["commit", "-am", "Second"]);
+    repo.write("a.txt", "partial\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "whole\n");
+    install_hook(
+        &repo,
+        "pre-commit",
+        "git reset --mixed HEAD^ || exit 2; exit 1",
+    );
+    let error = commit_pinned(
+        repo.path(),
+        "Rejected",
+        true,
+        None,
+        None,
+        Some(backups.path()),
+    )
+    .unwrap_err();
+    assert_eq!(repo.head(), initial);
+    assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "");
+    assert_original_staging(&repo, &error, "partial\n");
+}
+
+#[cfg(unix)]
+fn assert_original_staging(repo: &Repo, error: &GitActionError, expected: &str) {
+    let message = error.to_string();
+    let file = message
+        .split_once("GIT_INDEX_FILE='")
+        .unwrap()
+        .1
+        .split_once("' git diff --cached")
+        .unwrap()
+        .0;
+    let original = Command::new("git")
+        .current_dir(repo.path())
+        .env("GIT_INDEX_FILE", file)
+        .args(["show", ":a.txt"])
+        .output()
+        .unwrap();
+    assert!(original.status.success());
+    assert_eq!(original.stdout, expected.as_bytes());
+}
+
+#[cfg(unix)]
+#[test]
 fn a_filtered_rejected_commit_keeps_the_original_partial_staging_for_inspection() {
     let repo = Repo::new();
     let backups = tempfile::tempdir().unwrap();
@@ -4506,21 +4556,7 @@ fn a_filtered_rejected_commit_keeps_the_original_partial_staging_for_inspection(
         Some(backups.path()),
     )
     .unwrap_err();
-    let message = error.to_string();
-    let file = message
-        .split_once("GIT_INDEX_FILE='")
-        .unwrap()
-        .1
-        .split_once("' git diff --cached")
-        .unwrap()
-        .0;
-    let original = Command::new("git")
-        .current_dir(repo.path())
-        .env("GIT_INDEX_FILE", file)
-        .args(["show", ":a.txt"])
-        .output()
-        .unwrap();
-    assert_eq!(original.stdout, b"partial\n");
+    assert_original_staging(&repo, &error, "partial\n");
     assert_eq!(repo.git(&["show", ":a.txt"]), "whole");
 }
 
