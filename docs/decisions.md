@@ -23168,7 +23168,9 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
 - **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
-  leaving and coming back cannot save twice. Newer words stay in the box.
+  leaving and coming back cannot save twice. Newer words stay in the box. What became of the edit is read from
+  what is kept of it, under the place named at the press, never from the box: that can be closed by the time of the
+  answer, and whichever box shows the thread then is told.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
   `answerApproval`, which notes the words the answer carried. Once the approval is resolved the
   others are handed back. A lost reply decides nothing, so until then they stay on the card. A plan's
@@ -23200,6 +23202,9 @@ apostrophes are one character wherever rein searches, since they share one foldi
 A message, a new thread, recall and a review's summary go through `trimMessage`
 (`lib/messageText.ts`), which keeps the first line's indentation. A guest's message and the forges'
 own trimming of a review are the daemon's, and still trim whole.
+
+A chip has an id of its own from the moment it is added. The same reference taken out and added again while a message
+waits for its files is the next message's.
 
 ## ADR-315: Nothing written or answered in a thread is lost, and the reading place holds
 
@@ -24207,7 +24212,9 @@ holds back that copy, not the first. A test makes every new optional field choos
   that row has another revision is it called changed. An edit keeps its words and notes the revision that is
   on screen by then, so the next Save replaces what the person could see. The revision is kept with an unsaved
   edit on this device. After a save that was overtaken by more typing, the edit goes on from what was
-  saved, the text and the revision together: typing the old words again is a change by then.
+  saved, the text and the revision together: typing the old words again is a change by then. An edit begun on an
+  older daemon names no revision. Once the daemon names them, its text says whether the row is still the one it was
+  begun from. A refused save whose row has the very words that were sent is that save, its answer lost before.
 - **A waiting message is one's own by `client_message_id` alone.** Words decide only with a daemon that names none.
   A reply whose answer was lost is settled by its queue row, as it is by its transcript row.
 - **A side question has one id until the daemon answers it,** by computer, thread and words, together with the turn it
