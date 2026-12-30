@@ -373,7 +373,7 @@ async fn mount_github_pr(server: &MockServer) {
 }
 
 #[tokio::test]
-async fn a_watch_without_graphql_revalidates_inline_comments() {
+async fn opening_a_pr_after_a_watch_without_graphql_revalidates_inline_comments() {
     let server = MockServer::start().await;
     let base = "/api/v3/repos/acme/widget";
     let inline = format!("{base}/pulls/7/comments");
@@ -391,11 +391,12 @@ async fn a_watch_without_graphql_revalidates_inline_comments() {
         .await;
     let client = GitHubClient::new(&server.uri(), &token(), 120).unwrap();
     let repo = repo(ForgeKind::GitHub, &server.uri());
-    for _ in 0..2 {
-        rein_forge::background(client.list_comments(&repo, 7))
-            .await
-            .unwrap();
-    }
+    rein_forge::background(client.list_comments(&repo, 7))
+        .await
+        .unwrap();
+    // A second background read within ten seconds can reuse this page.
+    // Opening the PR must ask again, with the REST fallback's ETag.
+    client.list_comments(&repo, 7).await.unwrap();
     let requests = server.received_requests().await.unwrap();
     let reads: Vec<_> = requests.iter().filter(|r| r.url.path() == inline).collect();
     assert_eq!(reads.len(), 2);
