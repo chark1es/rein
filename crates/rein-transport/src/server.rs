@@ -648,7 +648,7 @@ impl SecureService {
             if pending.values().filter(|p| p.device == device).count()
                 >= self.options.max_detached_per_device.max(1)
             {
-                return Err(RejectReason::BadHandshake);
+                return Err(RejectReason::Busy);
             }
             let mut token = [0; TOKEN_LEN];
             getrandom::fill(&mut token).map_err(|_| RejectReason::BadHandshake)?;
@@ -3371,6 +3371,28 @@ mod tests {
             handle.send(AppFrame::text("late")).is_err(),
             "the command loop has exited"
         );
+    }
+
+    #[test]
+    fn too_many_pending_opens_is_busy_until_a_reservation_drops() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let key = device.public().noise_public;
+        let reserve = |id| {
+            service.reserve(
+                [id; SESSION_ID_LEN],
+                key,
+                OpenMode::Legacy,
+                None,
+                &mut service.pending.lock().unwrap(),
+            )
+        };
+        let mut held: Vec<_> = (0..service.options().max_detached_per_device)
+            .map(|id| reserve(id as u8).unwrap())
+            .collect();
+        assert!(matches!(reserve(99), Err(RejectReason::Busy)));
+        held.pop();
+        assert!(reserve(99).is_ok());
     }
 
     #[tokio::test(start_paused = true)]

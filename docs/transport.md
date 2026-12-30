@@ -59,11 +59,15 @@ offset  size  field
 
 `Reject` carries one byte from `RejectReason` (`not paired`, `revoked`,
 `bad handshake`, `unsupported version`, `session expired`, `resume positions
-incompatible`) and is sent in the clear. It never contains peer-controlled text. `session expired` (byte 5) is
+incompatible`, `busy`) and is sent in the clear. It never contains peer-controlled text. `session expired` (byte 5) is
 the answer to a resume ticket the daemon no longer honours; it is sent only
 after the handshake authenticated an allowed device, and an older client reads
 it as a generic rejection. Byte 6 signals a position mismatch and is sent
-only to engines that explicitly requested a continuing resume.
+only to engines that explicitly requested a continuing resume. Byte 7 means
+`busy` when this device already has the maximum number of pending opens.
+The client can retry. Older engines treat it as a generic path rejection
+and retry, starting a fresh session if the current ticket was refused.
+An older daemon may still answer `bad handshake` (byte 3) at that limit.
 
 A record body is a Noise transport message. Its plaintext is:
 

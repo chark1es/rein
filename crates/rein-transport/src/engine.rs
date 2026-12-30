@@ -2311,6 +2311,42 @@ mod tests {
     }
 
     #[test]
+    fn busy_and_an_unknown_refusal_keep_distinct_retryable_reasons() {
+        // A pre-Busy engine takes the unknown-byte branch for byte 7.
+        // A newer engine must also understand the old daemon's byte 3.
+        for (code, expected) in [
+            (7, "daemon is busy"),
+            (255, "peer rejected the path"),
+            (3, "handshake failed"),
+        ] {
+            let session = [4; SESSION_ID_LEN];
+            let mut engine = TransportEngine::new(EngineConfig::new(
+                session,
+                DeviceIdentity::generate().unwrap(),
+                DeviceIdentity::generate().unwrap().public().noise_public,
+            ))
+            .unwrap();
+            let path = engine.add_path(PathSpec {
+                kind: TransportPathKind::Direct,
+                endpoint: "127.0.0.1:1".into(),
+            });
+            engine.on_path_open(path, 0).unwrap();
+            let packet = Packet {
+                kind: PacketKind::Reject,
+                session_id: session,
+                body: vec![code],
+            }
+            .encode();
+            let effects = engine.on_packet(path, &packet, 1).unwrap();
+            assert!(
+                effects.iter().any(
+                    |effect| matches!(effect, Effect::Closed { reason } if reason == expected)
+                )
+            );
+        }
+    }
+
+    #[test]
     fn a_not_paired_reject_restarts_the_path_once_with_the_psk() {
         // The plain `IK` is refused as unpaired; the engine restarts that
         // path's handshake once, now mixing in the secret, and never twice.
