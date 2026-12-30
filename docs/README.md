@@ -130,6 +130,8 @@ in the [root README](../README.md).
   integrations were built on.
 - [T3 Code review, 26 December 2026](research/t3code-2026-12-26.md) ranks the changes to rein
   and links the ledger of all 23,585 merged pull requests in the snapshot.
+- [T3 Code performance review, 30 December 2026](research/t3code-2026-12-30.md): what rein took over to
+  feel as fast, the state of each of the 514 pull requests that apply, and what is open.
 - [research/t3code-whats-left.md](research/t3code-whats-left.md): what is left to do after the t3code
   comparison: the release, known bugs that can wait, features not built, and tests.
 

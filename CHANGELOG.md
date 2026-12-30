@@ -5,6 +5,21 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Your unsaved work stays.** Unsaved edits in the IDE and review comments you have not sent, on
+  local changes and on pull requests, survive a reload or restart. rein never overwrites a file that
+  changed meanwhile, and says when an edit was begun on another branch. Work that looks like it holds a
+  secret is not stored.
+- **Words for a computer you lost.** If a computer refuses this device or leaves your account, you can
+  copy or discard what you wrote for it, from a notice after the thread list.
+- **Answered questions** stay in the conversation, with your answer.
+- `⌘G` / `Ctrl+G` steps through Find.
+- **Conversations that cannot be read** no longer keep rein from starting. The sidebar and the phone's
+  inbox name them, and you can see why, export what can be read, or try again. Nothing is deleted.
+- **More conversations to import.** rein finds compressed Codex conversations (where the computer has
+  `zstd`) and older ones behind unusable files, and keeps separate clones of one repository apart.
+
 ### Changed
 
 - **A more organized Settings.** Settings, MCP servers and Skills put each section in one soft panel,
@@ -26,6 +41,54 @@ All notable changes to rein are recorded here. The format follows
 - **Conversations use less data on slow connections.** The app skips reading ahead in the
   inbox and requests six recent turns when opening a long thread. Scroll back or tap
   “Show earlier messages” for more. The conversation on screen gets priority on reconnect.
+- **Thread actions show at once.** Settle, pin, snooze, rename, archive and group changes show the
+  moment you press, and reach the computer in that order. If it refuses, the thread goes back and rein
+  says why. A new permission mode shows as on its way until the computer confirms it.
+- **Nothing moves by itself.** Buttons keep their width, lists keep room for their scrollbar, dialogs
+  and Settings keep their place while they fill in, and a thread no longer jumps when a reply ends or
+  your message is confirmed. Notices float instead of pushing the page down.
+- **Every computer at launch.** All your computers and their saved threads show as soon as rein
+  opens, also offline, with the images you looked at. Short connection drops no longer change the open
+  thread, the message box or approvals.
+- **Changes and Files keep up.** The Changes tab keeps its diffs and your place while an agent works,
+  and the Files tab shows files as agents create and delete them. Rewritten files keep the lines that
+  survived visible in the diff.
+- **Pull requests and Issues** open with your last list, filter and place, and refresh behind them.
+  Merge, Approve, Reply and Re-run act only on what the page has really read, and on the account that
+  was on screen when you pressed. Coming back to a pull request, Merge and Approve wait until its diff
+  has been read again.
+- **Approve and Deny by keyboard** never act while you are in a text field. Press `Esc` first.
+- **Open a thread and type.** On a desktop the caret is already in the message box, and sending takes
+  you to your message. `↑` recalls prompts from the whole thread, and `@` finds names with spaces and
+  accents.
+- **Reading place.** Lists, tabs and threads come back where you left them, also when a panel changes
+  the width of the text. Next and Previous thread bring the row into view.
+- **Less work for long threads.** Sending, streaming replies, opening a long conversation and forking
+  no longer go through everything that came before.
+- **Starting rein.** The desktop app uses your saved shell environment and refreshes it behind. Phones
+  follow the system's light or dark look from the start, with subtle haptics where the system has them
+  on.
+- A computer that refuses this device has its threads hidden, not deleted. They come back when it
+  accepts the device again, or are removed after 7 days.
+- **Typing, Stop and approvals stay free** while files, Git, pull requests or trackers answer slowly.
+- **Git acts on what you confirmed.** Commit, push and pull requests go only to the branch, commit and
+  destination that were on screen. If something changed, rein says what and lets you look again. When an
+  answer is lost, it says that it could not confirm the push or commit, not that it failed.
+- **Work goes to its own computer.** A waiting reply, a start or a draft goes only to the computer it was
+  written for, and is sent once, also with two windows open or after an update. After a restored backup rein
+  asks first in most cases. Signing out clears the account's saved threads, images and unsaved edits.
+- **Pull request watches** tell an agent of each check, review and merge once, also after a restart, and
+  wait for workflows that GitHub still has in line.
+- **Scheduled tasks** survive restarts without running twice. A one-time task that could not start is tried
+  again, and pauses after repeated failures.
+- **Search** opens the very message it found, and finds more accented and Greek text and either kind of
+  apostrophe. File suggestions appear while a large project is still being scanned.
+- **Terminal.** Closing a running one asks first. A paste runs once, and is dropped instead of run late when
+  the connection was lost.
+- Settling a thread with the new-thread draft open leaves the draft open.
+- Every icon button shows rein's own tip, also to say why it is off.
+- Android: rein stops redialling while put away, unless a reply, new thread or upload is waiting.
+- Screen readers hear replies, approvals and the end of a turn while you read further back.
 
 ### Fixed
 
@@ -33,6 +96,42 @@ All notable changes to rein are recorded here. The format follows
 - Starting the app no longer replaces the account client while the first relay connection is opening.
 - Large attachments now fit the secure connection's frame limit. Smaller upload chunks on slow
   links help replies keep moving while files are being sent.
+- Keyboard focus never lands by itself on a button that approves, sends, merges, deletes or reverts.
+- What you write or attach while a message is being sent stays for the next one. Dictated words go to
+  the text they were spoken for, and undo works after you leave a thread and come back.
+- Replies waiting to be sent are no longer lost when the browser fails to read its storage once.
+- Forking a conversation, asking a side question or pressing Continue after an edit no longer brings
+  back the messages you took back.
+- If Stop's hold on automatic work cannot be saved, rein says so and tries again.
+- Holding a shortcut no longer repeats it, and shortcuts no longer reach the thread behind a dialog,
+  menu or draft. Typing with AltGr never triggers one.
+- Confirming a Japanese or Chinese word with Enter no longer submits, comments or navigates.
+- Opening a thread no longer starts a hidden shell. Scrolling back during a reply works with the
+  scrollbar.
+- Unsaved edits in Settings survive a dropped connection, and threads on other computers stay live
+  after one.
+- Signing out or removing a computer in one tab also counts for other open tabs. A tab left open for a
+  long time keeps a renewed sign-in.
+- Saving a scheduled task no longer switches it back on after you paused it elsewhere. Changing one
+  project setting keeps those set on another device.
+- Settings → Access says when outside agents could not be read, instead of loading forever.
+- Command output that redraws a line with tabs shows its final state. Terminal links open the right
+  file in folders with spaces.
+- Snoozing is right when the clocks change, and browser alerts go away once you open the thread on
+  another device.
+- The web app recovers when its code fails to load.
+- Linux opens even when a link-registration helper hangs, and Back on Android 8 to 11 keeps the inbox.
+- What you had staged survives a commit that a hook refuses. A commit of staged files stops when one of
+  them has newer edits than the ones shown, and a generated message is written from the same files.
+- Before a pull request from a new branch, rein says when it also commits your changed and new files.
+- A file that is too large to show is no longer drawn as deleted, and Revert leaves it alone.
+- OpenCode keeps replies, questions and approvals after a lost connection.
+- Dictation set to stay on this computer never goes to an outside service because a model is missing.
+- Questions that Codex marks as secret are no longer asked in the conversation.
+- After a double click or a held button, Approve, Start and Discard act only on what you pressed them for.
+- With several accounts on a code host, an issue is changed only as the account its project uses now.
+- When you lose access to a repository, its issues and pull requests disappear from the page.
+- File rewind works on drives with fixed permissions, and keeps edits made meanwhile.
 
 ## 2.10.0 — 2026-12-28
 
