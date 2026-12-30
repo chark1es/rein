@@ -23587,8 +23587,8 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   other words. A change made late undoes nothing that another window chose or wrote since the press: a discard takes only
   the words that were on screen, a summary goes below the other window's, and a shortcut, or **Reset all**, leaves later
   choices as they are.
-- **A removed account is noted,** by its id, which is never given again. Whatever a window could not store yet for it is
-  dropped then, and not brought back by a late write.
+- **A removed account is noted,** by its id. Whatever a window could not store yet for it is dropped once it hears of
+  that. A window asks whenever it stores such words, too, as it may not have heard yet.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.

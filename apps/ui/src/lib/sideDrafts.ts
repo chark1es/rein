@@ -9,6 +9,7 @@
  * memory when storage refuses them. Each entry is its own key, so two windows on
  * different threads never erase each other's.
  */
+import { removedAccounts } from "@/features/forge/removedAccounts";
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "./drafts";
 import { formHostAt, keyPart, onKeptTaken, threadPlace } from "./keptHost";
 import { addBusyCheck } from "./platform/otaSafeApply";
@@ -53,13 +54,15 @@ function browserStorage(): Storage | null {
 /**
  * A store under `prefix`; `parse` refuses a stored value it cannot use, and
  * `hostAt` says which part of a key is the host an entry is about, its thread
- * coming next; null when it is about no thread.
+ * coming next; null when it is about no thread. An entry that `isOver` says yes to is
+ * not stored any more: it stays on this page, for whoever has it on screen.
  */
 export function createSideDrafts<T>(
   prefix: string,
   parse: (value: unknown) => T | null,
   now: () => number = Date.now,
   hostAt: (parts: readonly string[]) => number | null = () => null,
+  isOver: (parts: readonly string[]) => boolean = () => false,
 ): SideDrafts<T> {
   const entries = new Map<string, Entry<T>>();
   const pending = new Set<string>();
@@ -156,6 +159,11 @@ export function createSideDrafts<T>(
     for (const key of [...pending]) {
       const entry = entries.get(key);
       if (!entry) continue;
+      if (isOver(partsOf(key))) {
+        pending.delete(key);
+        removeStored(key);
+        continue;
+      }
       const raw = JSON.stringify(entry);
       try {
         // Refused for a while, it may not be the latest any more: another window's
@@ -437,4 +445,6 @@ export const formDrafts = createSideDrafts<FormDraft>(
       : null,
   Date.now,
   formHostAt,
+  // What is typed on an issue names its account next (`issueEdits.tsx`).
+  ([form, account = ""]) => form === "issue" && removedAccounts().includes(account),
 );
