@@ -44,7 +44,7 @@ import { machineSeed } from "@/lib/entities";
 import { monogram } from "@/lib/grouping";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { goUp } from "@/lib/platform/goBack";
-import { isTouchPrimary } from "@/lib/softwareKeyboard";
+import { isImeKey, isTouchPrimary } from "@/lib/softwareKeyboard";
 import {
   ensureThread,
   openNewThread,
@@ -427,6 +427,8 @@ export function IdePane() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // The Escape that closes an input method's list does not close the pane.
+      if (isImeKey(event)) return;
       const mod = event.metaKey || event.ctrlKey;
       if (mod && event.key.toLowerCase() === "s") {
         event.preventDefault();

@@ -40,6 +40,7 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { cn } from "@/lib/utils";
 import {
   collapseDiff,
@@ -206,6 +207,8 @@ function CommentEditor({
         placeholder={t("comments.placeholder")}
         onChange={(event) => onText(event.target.value)}
         onKeyDown={(event) => {
+          // An input method's own Enter or Escape neither adds nor drops a comment.
+          if (isImeKey(event)) return;
           if (event.key === "Escape") {
             event.stopPropagation();
             onCancel();
@@ -271,6 +274,7 @@ function CommentNote({
             aria-label={t("comments.editField")}
             onChange={(event) => onEdit(event.target.value)}
             onKeyDown={(event) => {
+              if (isImeKey(event)) return;
               if (event.key === "Escape") {
                 event.stopPropagation();
                 onEdit(null);

@@ -881,6 +881,37 @@ describe("a comment being written (ADR-260)", () => {
   });
 });
 
+describe("a comment typed with an input method", () => {
+  /** An input method's own key: while composing, or as WebKit reports the last one. */
+  const composing = [{ isComposing: true }, { keyCode: 229 }];
+
+  it("is neither added nor dropped by the keys that end a composition", () => {
+    render(view());
+    fireEvent.keyDown(screen.getByRole("button", { name: /Line 2: B/ }), { key: "Enter" });
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Review comment");
+    fireEvent.change(box, { target: { value: "変換" } });
+    for (const own of composing) {
+      fireEvent.keyDown(box, { key: "Enter", ctrlKey: true, ...own });
+      fireEvent.keyDown(box, { key: "Escape", ...own });
+    }
+    expect(listReviewComments(thread)).toEqual([]);
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Review comment").value).toBe("変換");
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    expect(listReviewComments(thread).map((comment) => comment.text)).toEqual(["変換"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const edit = screen.getByLabelText<HTMLTextAreaElement>("Edit review comment");
+    fireEvent.change(edit, { target: { value: "変換後" } });
+    for (const own of composing) {
+      fireEvent.keyDown(edit, { key: "Enter", ctrlKey: true, ...own });
+      fireEvent.keyDown(edit, { key: "Escape", ...own });
+    }
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Edit review comment").value).toBe("変換後");
+    fireEvent.keyDown(edit, { key: "Enter", ctrlKey: true });
+    expect(listReviewComments(thread).map((comment) => comment.text)).toEqual(["変換後"]);
+  });
+});
+
 describe("a diff read again under the person", () => {
   const lines = () => screen.getByRole("region", { name: "Diff lines" });
   const row = (name: RegExp) => within(lines()).getByRole("button", { name });
