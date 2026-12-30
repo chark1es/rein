@@ -2428,6 +2428,28 @@ describe("terminal controller query replies", () => {
       },
     );
 
+    it("keeps what waits when the last paste is long written", async () => {
+      vi.useFakeTimers();
+      toasts.pushed.length = 0;
+      const sent: BinaryFrame[] = [];
+      const { client, link } = linkedClient(sent);
+      client.terminalPaste = false;
+      client.terminalPasteAck = false;
+      const { controller, term } = await startController(sent, 0, { client });
+      controller.paste("echo done");
+      await vi.advanceTimersByTimeAsync(31_000);
+      link.refuse = () => new Error("window is full");
+      term.input("k");
+      link.drop();
+      link.refuse = null;
+      link.hello();
+      await flush();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sent.map(payload)).toEqual(["echo done", "k"]);
+      expect(toasts.pushed).toEqual([]);
+      controller.dispose();
+    });
+
     it("drops the tail and Enter when a fresh attach replaces the viewer in place", async () => {
       const { controller, term, link, sent } = await startBlockedPaste();
       link.refuse = null;

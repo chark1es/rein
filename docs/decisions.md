@@ -23032,7 +23032,7 @@ cannot show a completed question the program is still waiting on.
   result. If the send window is full, remove the queued paste and its following keys and abort
   any unfinished reservation before sending the interrupt. A complete paste cannot be retracted.
   Accepted into the queue is not written: with the viewer, the daemon drops what still waits there. So when a
-  viewer is lost, the app also drops the typing that has not gone out yet behind any paste it sent, and says so.
+  viewer is lost, the app also drops the typing that has not gone out yet behind a paste of the last 30 seconds, and says so.
   Older daemons receive the previous format, at most one unmarked frame if they cannot assemble parts.
 - Remove control characters except tabs and line breaks before xterm adds brackets. Repeat the
   check on the assembled bytes in the daemon, keeping only an outer bracket pair. Older apps
