@@ -2093,6 +2093,19 @@ describe("terminal controller query replies", () => {
       controller.dispose();
     });
 
+    it("drops the tail and Enter when a fresh attach replaces the viewer in place", async () => {
+      const { controller, term, link, sent } = await startBlockedPaste();
+      link.refuse = null;
+      link.ready();
+      await flush();
+      term.input("x");
+      expect(sent.slice(1).map(payload)).toEqual(["x"]);
+      expect(toasts.pushed.map((toast) => toast.title)).toEqual([
+        i18n.t("thread:terminal.inputNotSent"),
+      ]);
+      controller.dispose();
+    });
+
     it("continues a partial paste before Enter when the secure session resumes in place", async () => {
       const { controller, link, sent } = await startBlockedPaste();
       link.status("degraded");

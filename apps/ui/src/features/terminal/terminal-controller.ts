@@ -1085,15 +1085,9 @@ export class TerminalController {
         // Both a socket close and an in-place secure resume report degraded
         // then online. Only a session end invalidates the existing viewer.
         this.attachGeneration++;
-        this.clearViewer();
         this.liveStatus = null;
         if (this.status.phase === "attached" || this.status.phase === "opening") this.pauseInput();
-        // The old session may have lost the prefix. Never replay the tail
-        // or the keys behind it (such as Enter) on a new connection.
-        if (this.input[0]?.sent) this.dropInput();
-        // The old viewer's detach closes its own slot. A new connection
-        // has no such paste and might not even support paste flags.
-        this.pasteAbort = null;
+        this.clearViewer();
       }),
       client.onStatus(({ status }) => {
         if (this.disposed) return;
@@ -1135,6 +1129,11 @@ export class TerminalController {
   }
 
   private clearViewer(): void {
+    // Even a fresh attach on this connection discards the old viewer's
+    // paste slot. Never send its tail, an abort or a queued Enter to the
+    // replacement. Keep input that has not started sending.
+    if (this.input[0]?.sent) this.dropInput();
+    this.pasteAbort = null;
     this.tracker = null;
     this.pendingAttach = null;
     this.snapshotParts.clear();
