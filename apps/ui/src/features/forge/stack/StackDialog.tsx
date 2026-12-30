@@ -28,6 +28,7 @@ import type { Press } from "../reads";
 import { usePrApi } from "../route/usePrRoute";
 import { ActButton } from "../SwapLabel";
 import { shortSha } from "../store";
+import { wasRefused } from "../writeOnce";
 import { mergePath, pinsOf, stackMethods } from "./model";
 
 /**
@@ -162,7 +163,11 @@ export function StackDialog({
       const message = cause instanceof Error ? cause.message : String(cause);
       setError(message);
       if (!visible.current) {
-        pushToast({ title: t("stack.failed"), description: message, variant: "error" });
+        pushToast({
+          title: t(wasRefused(cause) ? "stack.failed" : "stack.unknown"),
+          description: message,
+          variant: "error",
+        });
       }
     } finally {
       setBusy(false);

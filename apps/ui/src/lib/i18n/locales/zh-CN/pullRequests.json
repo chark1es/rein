@@ -193,6 +193,7 @@
     "incomplete": "打开的拉取请求太多，无法看到整个堆叠",
     "merge": "从底层开始合并…",
     "failed": "堆叠未更改。",
+    "unknown": "不确定堆叠是否已更改。",
     "ask": {
       "restack": "将此堆叠变基到 {{base}}？",
       "restackBody": "每一层都会变基到下面一层，所有分支会一起强制推送。这会改写它们的提交，已检出这些分支的人需要重置自己的副本。如果读取此列表后有分支发生变动，则不会做任何更改。",
@@ -450,7 +451,10 @@
     "actUnknown": "无法确认 #{{number}} 的结果。页面读取到状态后会显示。",
     "openThread": "打开线程",
     "replyUnknown": "不确定回复是否已发布。",
-    "commentUnknown": "不确定评论是否已发布。"
+    "commentUnknown": "不确定评论是否已发布。",
+    "handUnknown": "不确定智能体是否已收到该 PR。",
+    "handUnknownBody": "它可能已经开始处理。再次移交之前，请先查看线程。",
+    "rerunUnknown": "不确定检查是否已重新运行。"
   },
   "linked": {
     "items": "关联项",
@@ -511,8 +515,10 @@
     "waiting": "等待中…",
     "working": "处理中…",
     "failed": "#{{number}} 未更改。{{message}}",
+    "unknown": "不确定 #{{number}} 是否已更改。{{message}}",
     "dismiss": "忽略",
     "someFailed_other": "{{count, number}} 个拉取请求未更改。",
+    "someUnknown_other": "不确定 {{count, number}} 个拉取请求是否已更改。",
     "someFailedBody": "原因显示在对应的行上。",
     "closed_other": "已关闭 {{count, number}} 个拉取请求。",
     "askTitle_other": "关闭 {{count, number}} 个拉取请求？",
@@ -574,6 +580,7 @@
     "changedMeanwhile": "你开始编辑后有人改了这段文字，因此没有保存任何内容。对方的版本在下方。再次保存会替换它。",
     "addReaction": "添加表情回应",
     "reactFailed": "表情回应未更改。",
+    "reactUnknown": "不确定回应是否已更改。",
     "reactionCount": "{{name}}：{{total}}",
     "reactions": {
       "thumbs_up": "赞",

@@ -1157,8 +1157,8 @@ one in front has no matching account and its list fails, the page offers the com
   when the computer is back.
 - **Writes are sent once.** Repeating a pending write on the same connection and account shares
   its result. Another connection or account must wait for it to finish. After a lost answer the
-  page says the change may have been made and reads the comments again after a comment or reply.
-  rein does not send it a second time.
+  page says the change may have been made and reads again what it would have changed, such as the
+  comments after a comment, a reply or a review. rein does not send it a second time.
 
 Work that belongs to a thread stays on the thread's computer: opening a pull request, linked
 threads, watching and handing to an agent. Handing over needs an account on the computer in front,

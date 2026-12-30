@@ -12,6 +12,7 @@ import { pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { ActButton, SwapLabel } from "../SwapLabel";
 import { useReturnFocus } from "../useReturnFocus";
+import { wasRefused } from "../writeOnce";
 import { editDraft } from "./keptText";
 import { EditedMeanwhile, errorText, type PrDiscussion, type WriteKind } from "./usePrDiscussion";
 import "./discussion.css";
@@ -219,7 +220,7 @@ function Reactions({ discussion, subject }: { discussion: PrDiscussion; subject:
       await discussion.write({ type: "react", subject, reaction, on: !mine(reaction) });
     } catch (cause) {
       pushToast({
-        title: t("discussion.reactFailed"),
+        title: t(wasRefused(cause) ? "discussion.reactFailed" : "discussion.reactUnknown"),
         description: errorText(cause),
         variant: "error",
       });

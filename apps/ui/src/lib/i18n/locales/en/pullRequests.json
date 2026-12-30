@@ -197,6 +197,7 @@
     "incomplete": "Too many open pull requests to see the whole stack",
     "merge": "Merge from the bottom…",
     "failed": "The stack was not changed.",
+    "unknown": "Whether the stack was changed is not known.",
     "ask": {
       "restack": "Rebase this stack onto {{base}}?",
       "restackBody": "Every layer is rebased onto the one below it, and all branches are force-pushed together. This rewrites their commits, so anyone who has one checked out must reset their copy. Nothing changes if a branch has moved since this list was read.",
@@ -458,7 +459,10 @@
     "actUnknown": "What happened to #{{number}} is not known. The page shows its state once it can read it.",
     "openThread": "Open thread",
     "replyUnknown": "Whether the reply was posted is not known.",
-    "commentUnknown": "Whether the comment was posted is not known."
+    "commentUnknown": "Whether the comment was posted is not known.",
+    "handUnknown": "Whether the agent has the PR is not known.",
+    "handUnknownBody": "It may be at work on it already. Look at the thread before you hand it over again.",
+    "rerunUnknown": "Whether the checks run again is not known."
   },
   "linked": {
     "items": "Linked items",
@@ -520,9 +524,12 @@
     "waiting": "Waiting…",
     "working": "Working…",
     "failed": "#{{number}} was not changed. {{message}}",
+    "unknown": "Whether #{{number}} was changed is not known. {{message}}",
     "dismiss": "Dismiss",
     "someFailed_one": "{{count, number}} pull request was not changed.",
     "someFailed_other": "{{count, number}} pull requests were not changed.",
+    "someUnknown_one": "Whether {{count, number}} pull request was changed is not known.",
+    "someUnknown_other": "Whether {{count, number}} pull requests were changed is not known.",
     "someFailedBody": "The reason is shown on its row.",
     "closed_one": "Closed {{count, number}} pull request.",
     "closed_other": "Closed {{count, number}} pull requests.",
@@ -591,6 +598,7 @@
     "changedMeanwhile": "Someone changed this text after you started, so nothing was saved. Their version is below. Saving again replaces it.",
     "addReaction": "Add a reaction",
     "reactFailed": "The reaction was not changed.",
+    "reactUnknown": "Whether the reaction was changed is not known.",
     "reactionCount": "{{name}}: {{total}}",
     "reactions": {
       "thumbs_up": "Thumbs up",

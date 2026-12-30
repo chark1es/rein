@@ -27,6 +27,7 @@ import {
   logCheck,
   mergeableLabel,
   mergeDiffPages,
+  PR_ACTION_TIMEOUT_MS,
   parsePatch,
   parsePullRequestUrl,
   prWebUrl,
@@ -522,12 +523,10 @@ describe("ForgeApi commits and re-run", () => {
     const refreshed = { ...gitHubChecks, state: "pending" as const, failed: 0, pending: 2 };
     const request = vi.fn().mockResolvedValue({ type: "forge_checks", checks: refreshed });
     const result = await new ForgeApi(request).rerunChecks(repo, 7);
-    expect(request).toHaveBeenCalledWith({
-      type: "forge_rerun_checks",
-      account_id: null,
-      repo,
-      number: 7,
-    });
+    expect(request).toHaveBeenCalledWith(
+      { type: "forge_rerun_checks", account_id: null, repo, number: 7 },
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
+    );
     expect(result.state).toBe("pending");
   });
 

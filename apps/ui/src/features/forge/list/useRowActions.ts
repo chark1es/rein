@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ForgePrState, ForgePrSummary } from "@/gen";
+import { joinSentences } from "@/lib/i18n/sentences";
 import { pushToast } from "@/lib/store/appStore";
 import type { Press } from "../reads";
 import { prKey } from "../review/fingerprint";
 import { frontApi } from "../route/request";
 import type { ForgeApi } from "../store";
+import { wasRefused } from "../writeOnce";
 import {
   actFromRow,
   closableNeighbour,
@@ -17,7 +19,8 @@ import {
 
 export type RowMark =
   | { state: "waiting" | "working" }
-  | { state: "failed"; action: RowAction; message: string };
+  /** `unknown`: it may have been made, and only the answer is missing. */
+  | { state: "failed"; unknown: boolean; action: RowAction; message: string };
 
 /** The account that acts, and the computer it is on. */
 type Actor = {
@@ -112,6 +115,7 @@ export function useRowActions({
     setBusy(true);
     for (const pr of prs) mark(markKey(pr, actor), { state: "waiting" });
     let failed = 0;
+    let unknown = 0;
     // One at a time: a burst of writes is what forges throttle first.
     for (const pr of prs) {
       const key = markKey(pr, actor);
@@ -122,9 +126,12 @@ export function useRowActions({
         // The rows on screen may be another account's by the time it answered.
         if (press()) onChanged(pr, STATE_AFTER[action]);
       } catch (cause) {
-        failed += 1;
+        const isUnknown = !wasRefused(cause);
+        if (isUnknown) unknown += 1;
+        else failed += 1;
         mark(key, {
           state: "failed",
+          unknown: isUnknown,
           action,
           message: cause instanceof Error ? cause.message : String(cause),
         });
@@ -133,9 +140,12 @@ export function useRowActions({
     working.current = false;
     setBusy(false);
     const first = prs[0];
-    if (failed > 0) {
+    if (failed + unknown > 0) {
       pushToast({
-        title: t("rows.someFailed", { count: failed }),
+        title: joinSentences([
+          failed > 0 ? t("rows.someFailed", { count: failed }) : null,
+          unknown > 0 ? t("rows.someUnknown", { count: unknown }) : null,
+        ]),
         description: t("rows.someFailedBody"),
         variant: "error",
       });

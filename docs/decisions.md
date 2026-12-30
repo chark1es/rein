@@ -22321,7 +22321,8 @@ the loaded pages and the scroll position. Turning a phone started the page again
 
 - **One bounded memory per client** (`features/forge/pageMemory.ts`, `features/issues/pageMemory.ts`). It is a
   `WeakMap` by client, so a sign-in, a pairing or another computer starts empty and the old copy goes with its
-  client. The computer's key and its daemon's host id are compared as well. Rows and details are keyed by account.
+  client. The computer's key, its daemon's host id and the app's own name for the computer (ADR-323) are compared as
+  well: two computers behind one address can have the same host id. Rows and details are keyed by account.
   For pull requests it holds 12 lists of up to 500 rows, 20 pull requests and 3 million characters of patches. For
   issues it holds the last listing, up to 300 rows per tracker, and 20 issues.
 - **It is cleared when access may have changed:** the account list or a capability differs, the person picks another
@@ -22331,7 +22332,9 @@ the loaded pages and the scroll position. Turning a phone started the page again
   for one of them. A refused later page counts as a refused first one, in both pages: what was read before it goes too.
   A refused part goes from the kept copy at once, also before the pull request was read, whichever read said so, and an
   answer asked for before that is not shown after it (`refusePart`). On the Issues page a refused listing also takes the
-  remembered issues it had.
+  remembered issues it had. A refusal counts when nobody waits for it any more, too: it takes what was remembered through
+  the client that was asked, since the next visit would start with it. Where a page is still open, that page then reads
+  again and says for itself what may stay.
 - **Every part has a stamp, and one function decides** (`features/forge/reads.ts`). The header, the account's actions,
   the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
   account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a
@@ -22361,14 +22364,18 @@ the loaded pages and the scroll position. Turning a phone started the page again
   if it began less than 10 seconds before. A write to that pull request discards it.
 - **A new issue goes where the person saw it go.** Linear and Jira are asked for a project, and the daemon picks the
   team or project mapped by then. The dialog accepts only a mapping read on this visit, reads it once more when it
-  sends, and asks when it is another one. It never changes the target by itself.
-- **A lost answer is not a refusal, on either page.** One rule tells them apart (`wasRefused` in `route/request.ts`):
+  sends, and asks when it is another one. It never changes the target by itself. The kept text names its target as well:
+  where that one cannot be chosen any more, the dialog says so and waits for the person to pick another.
+- **A lost answer is not a refusal, on either page.** One rule tells them apart (`wasRefused` in `writeOnce.ts`):
   only an answer that turns the change down, or a request that never left, says that nothing changed. After anything
   else the page says that it is not confirmed and reads again. A new issue says that it may already be filed, also when
-  the page or the app was left meanwhile. Its text is a form draft of the computer (ADR-260).
+  the page or the app was left meanwhile. Its text is a form draft of the computer (ADR-260). Each send marks it with a
+  name of its own, so an answer settles only its own mark, and only the words it was sent with. A hand-over that was not
+  answered offers the agent's thread.
 - **A listing counts for the account and project it was read from.** The computer reads a project by the mapping it has
   at that moment, and says which one that was. Rows from another one are not taken: the mapping is read again, and the
-  list with it. An older daemon does not say, and its rows are taken as before; an issue of another Jira site than its
+  list with it. A place in a list that the computer refuses to go on from is of another list too: that one starts again at
+  its first page. An older daemon does not say, and its rows are taken as before; an issue of another Jira site than its
   row's is not shown from any daemon, since every site has an issue of the same number.
 - **Typed words belong to their exact place, or to a list** (`features/forge/discussion/keptText.ts`). An unfinished line
   comment, a change to a drafted one, and an edit of the title, description or a comment are form drafts (ADR-260), keyed

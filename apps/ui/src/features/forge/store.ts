@@ -271,6 +271,7 @@ export class ForgeApi {
         ...(head === null ? {} : { expected_head: head }),
       },
       "forge_checks",
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
     );
     return response.checks;
   }
@@ -559,6 +560,7 @@ export class ForgeApi {
         ...(reviewThreadId ? { review_thread_id: reviewThreadId } : {}),
       },
       "forge_handoff",
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
     );
     return response.handoff;
   }

@@ -201,6 +201,7 @@
     "incomplete": "Hay demasiados pull requests abiertos para ver toda la pila",
     "merge": "Fusionar desde abajo…",
     "failed": "No se cambió la pila.",
+    "unknown": "No se sabe si se cambió la pila.",
     "ask": {
       "restack": "¿Rebasar esta pila sobre {{base}}?",
       "restackBody": "Cada capa se rebasa sobre la inferior y todas las ramas se suben juntas con un push forzado. Esto reescribe sus commits, así que quien tenga una en su equipo deberá restablecer su copia. No cambia nada si una rama se ha movido desde que se leyó esta lista.",
@@ -466,7 +467,10 @@
     "actUnknown": "No se sabe qué pasó con #{{number}}. La página mostrará su estado en cuanto pueda leerlo.",
     "openThread": "Abrir hilo",
     "replyUnknown": "No se sabe si la respuesta se publicó.",
-    "commentUnknown": "No se sabe si el comentario se publicó."
+    "commentUnknown": "No se sabe si el comentario se publicó.",
+    "handUnknown": "No se sabe si el agente recibió el PR.",
+    "handUnknownBody": "Puede que ya esté trabajando en él. Mira el hilo antes de pasárselo de nuevo.",
+    "rerunUnknown": "No se sabe si las comprobaciones se están reejecutando."
   },
   "linked": {
     "items": "Elementos vinculados",
@@ -529,10 +533,14 @@
     "waiting": "En espera…",
     "working": "En curso…",
     "failed": "No se cambió #{{number}}. {{message}}",
+    "unknown": "No se sabe si se cambió #{{number}}. {{message}}",
     "dismiss": "Descartar",
     "someFailed_one": "No se cambió {{count, number}} pull request.",
     "someFailed_many": "No se cambiaron {{count, number}} pull requests.",
     "someFailed_other": "No se cambiaron {{count, number}} pull requests.",
+    "someUnknown_one": "No se sabe si se cambió {{count, number}} pull request.",
+    "someUnknown_many": "No se sabe si se cambiaron {{count, number}} pull requests.",
+    "someUnknown_other": "No se sabe si se cambiaron {{count, number}} pull requests.",
     "someFailedBody": "El motivo aparece en su fila.",
     "closed_one": "Se cerró {{count, number}} pull request.",
     "closed_many": "Se cerraron {{count, number}} pull requests.",
@@ -608,6 +616,7 @@
     "changedMeanwhile": "Alguien cambió este texto después de que empezaras, así que no se guardó nada. Su versión está abajo. Si guardas otra vez, la reemplazas.",
     "addReaction": "Añadir una reacción",
     "reactFailed": "No se cambió la reacción.",
+    "reactUnknown": "No se sabe si se cambió la reacción.",
     "reactionCount": "{{name}}: {{total}}",
     "reactions": {
       "thumbs_up": "Me gusta",
