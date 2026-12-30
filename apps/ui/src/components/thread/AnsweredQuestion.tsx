@@ -29,6 +29,8 @@ export function AnsweredQuestion({
   const asked =
     structured.length > 0 ? structured.map(({ question }) => question) : [approvalPromptText(item)];
   const given = answers.flat().join(" · ");
+  const fallback =
+    item.publicAnswer === false ? t("approval.hiddenAnswer") : t("approval.noAnswer");
   return (
     <div className="q-tools">
       <button
@@ -43,7 +45,7 @@ export function AnsweredQuestion({
         </span>
         <span className="lbl">
           <span className="sr-only">{t("approval.answered")}</span>
-          <bdi className="verb">{given || t("approval.noAnswer")}</bdi>
+          <bdi className="verb">{given || fallback}</bdi>
           <bdi className="tgt">{asked.join(" · ")}</bdi>
         </span>
         <ChevronRightIcon className="q-icon s14 chev" strokeWidth={1.5} aria-hidden />
@@ -61,7 +63,7 @@ export function AnsweredQuestion({
                   </dd>
                 ))
               ) : (
-                <dd className="q-faint">{t("approval.noAnswer")}</dd>
+                <dd className="q-faint">{fallback}</dd>
               )}
             </div>
           ))}

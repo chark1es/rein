@@ -2093,6 +2093,53 @@ fn secret_unsaved(status: rein_protocol::SecretRequestStatus) -> CallToolResult 
     )
 }
 
+/// Native Codex input uses the same private card even when no MCP tools
+/// are published. It grants access only to this turn's own card.
+#[derive(Debug)]
+pub(crate) struct NativeCard {
+    pub(crate) provider: std::sync::Weak<AgentToolsProvider>,
+    pub(crate) thread: ThreadId,
+    pub(crate) turn: rein_protocol::TurnId,
+}
+
+#[async_trait]
+impl rein_harness::PrivateQuestions for NativeCard {
+    async fn ask(
+        &self,
+        questions: Vec<String>,
+        mut cancelled: tokio::sync::watch::Receiver<()>,
+    ) -> Option<Vec<String>> {
+        let provider = self.provider.upgrade()?;
+        let scope = McpScope::harness(
+            HarnessKind::Codex,
+            provider.host.clone(),
+            Some(self.thread.clone()),
+        );
+        let timeout = std::time::Duration::from_millis(SECRET_TIMEOUT_DEFAULT_MS);
+        let mut context = ToolCallContext::new(scope, "codex", timeout);
+        context.admission.turn_id = Some(self.turn.clone());
+        let fields: Vec<_> = questions.iter().enumerate().map(|(i, question)| {
+            json!({"name":format!("q{i}"),"label":question.chars().take(120).collect::<String>(),"secret":true})
+        }).collect();
+        let args = json!({"label":"Codex","reason":questions.join("\n"),"fields":fields});
+        let ask = provider.request_secret(self.thread.clone(), &args, &context);
+        tokio::pin!(ask);
+        let response = tokio::select! {
+            result = &mut ask => result.ok()?,
+            _ = cancelled.changed() => {
+                // Let an opening card finish registering before withdrawing.
+                context.cancel.cancel();
+                let _ = ask.await;
+                return None;
+            }
+        };
+        let saved = response.structured_content?;
+        (0..questions.len())
+            .map(|i| saved["files"][format!("q{i}")].as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
 impl AgentToolsProvider {
     /// `request_secret`: opens a card, waits for the person, and answers
     /// with file paths, never a value (ADR-151).

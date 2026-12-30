@@ -287,6 +287,22 @@ pub trait SettleHook: Send + Sync {
     async fn settled_now(self: Arc<Self>, _thread_id: &ThreadId) {}
 }
 
+/// Stops only worktree preparation owned by this turn. Finishing the
+/// turn normally leaves asynchronous project actions running.
+#[derive(Clone, Debug)]
+pub struct SetupStop(tokio::sync::watch::Sender<bool>);
+
+impl SetupStop {
+    pub(crate) fn stopped(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub(crate) async fn wait(&self) {
+        let mut stop = self.0.subscribe();
+        let _ = stop.wait_for(|stopped| *stopped).await;
+    }
+}
+
 /// Told when rein created a new worktree for a thread a person started
 /// (ADR-147: `runOnWorktreeCreate` actions).
 #[async_trait::async_trait]
@@ -295,16 +311,20 @@ pub trait WorktreeHook: Send + Sync {
     /// own task; the thread's first turn does not wait for it.
     async fn worktree_created(self: Arc<Self>, thread_id: &ThreadId, worktree: &Path);
 
-    /// The new thread `thread_id` got `worktrees`, and its first turn waits
-    /// until `first_turn` is dropped (ADR-280).
+    /// The thread got new or restored worktrees. A new thread waits until
+    /// the first-turn hold is dropped. Its Stop ends this setup (ADR-280).
     async fn worktrees_created(
         self: Arc<Self>,
         thread_id: &ThreadId,
         worktrees: Vec<std::path::PathBuf>,
-        first_turn: SetupHold,
+        first_turn: Option<SetupHold>,
+        stop: SetupStop,
     ) {
         drop(first_turn);
         for worktree in worktrees {
+            if stop.stopped() {
+                break;
+            }
             Arc::clone(&self)
                 .worktree_created(thread_id, &worktree)
                 .await;
@@ -1529,6 +1549,7 @@ struct Inner {
     peer_grants: std::sync::Mutex<HashSet<String>>,
     /// Removes credentials from a title before the 80-character cut.
     redactor: std::sync::OnceLock<Arc<crate::mcp_server::Redactor>>,
+    private_cards: std::sync::OnceLock<std::sync::Weak<crate::mcp_server::AgentToolsProvider>>,
     /// The Labs switch for compaction checkpoints (ADR-245). Unset: off.
     compaction_settings: std::sync::OnceLock<Arc<crate::compaction::CompactionSettingsStore>>,
     /// How long a native `/compact` after a context refusal may take before
@@ -3152,6 +3173,7 @@ struct TurnDispatch {
     grant: Option<WorkGrant>,
     state: std::sync::Mutex<DispatchState>,
     stopping: AtomicBool,
+    setup_stop: std::sync::OnceLock<SetupStop>,
     stop_unresponsive: AtomicBool,
     /// The session generation that was started for this turn, once one was.
     ///
@@ -3787,6 +3809,7 @@ impl TurnDispatch {
             grant,
             state: std::sync::Mutex::new(DispatchState::Pending),
             stopping: AtomicBool::new(false),
+            setup_stop: std::sync::OnceLock::new(),
             stop_unresponsive: AtomicBool::new(false),
             started_generation: AtomicU64::new(NO_GENERATION),
             on_the_wire: AtomicBool::new(false),
@@ -4011,6 +4034,22 @@ impl TurnDispatch {
         }
     }
 
+    fn setup_stop(&self) -> SetupStop {
+        let stop = self
+            .setup_stop
+            .get_or_init(|| SetupStop(tokio::sync::watch::channel(false).0));
+        // Stop can precede the first worktree operation.
+        if self.stopping.load(Ordering::SeqCst)
+            || matches!(
+                self.state(),
+                DispatchState::Stopped | DispatchState::ClaimedStopped
+            )
+        {
+            stop.0.send_replace(true);
+        }
+        stop.clone()
+    }
+
     /// Applies a Stop to this turn.
     ///
     /// A Stop on a claimed prompt is recorded even when a cancel can still be
@@ -4028,6 +4067,9 @@ impl TurnDispatch {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(stop) = self.setup_stop.get() {
+            stop.0.send_replace(true);
+        }
         match *state {
             DispatchState::Pending => {
                 *state = DispatchState::Stopped;
@@ -8152,6 +8194,7 @@ fn approval_resolutions(
             thread_id: thread_id.clone(),
             approval_id: approval_id.clone(),
             option_id: None,
+            public_answer: None,
             by_device: None,
         });
     }
@@ -8449,6 +8492,7 @@ impl ThreadManager {
             grant_authority: std::sync::OnceLock::new(),
             peer_grants: std::sync::Mutex::new(HashSet::new()),
             redactor: std::sync::OnceLock::new(),
+            private_cards: std::sync::OnceLock::new(),
             compaction_settings: std::sync::OnceLock::new(),
             overflow_compact_deadline_ms: AtomicU64::new(
                 u64::try_from(crate::compaction::OVERFLOW_COMPACT_DEADLINE.as_millis())
@@ -8798,6 +8842,7 @@ impl ThreadManager {
                 thread_id: parent_thread_id.clone(),
                 approval_id,
                 option_id: None,
+                public_answer: None,
                 by_device: None,
             });
         }
@@ -8948,6 +8993,7 @@ impl ThreadManager {
             thread_id: thread_id.clone(),
             approval_id: approval_id.to_owned(),
             option_id,
+            public_answer: None,
             by_device,
         }];
         self.inner.emit(&mut record, domain, wire).await?;
@@ -9407,6 +9453,13 @@ impl ThreadManager {
     #[cfg(all(test, unix))]
     pub(crate) fn set_one_password(&self, reader: Arc<rein_mcp::references::OnePassword>) {
         let _ = self.inner.one_password.set(reader);
+    }
+
+    pub(crate) fn set_private_cards(
+        &self,
+        provider: std::sync::Weak<crate::mcp_server::AgentToolsProvider>,
+    ) {
+        let _ = self.inner.private_cards.set(provider);
     }
 
     /// Names the redactor a new thread's title is cleaned with.
@@ -10713,6 +10766,7 @@ impl ThreadManager {
                         thread_id: parent_thread_id.clone(),
                         approval_id,
                         option_id: None,
+                        public_answer: None,
                         by_device: None,
                     });
                 }
@@ -10759,6 +10813,7 @@ impl ThreadManager {
                 thread_id: child_thread_id.clone(),
                 approval_id,
                 option_id: None,
+                public_answer: None,
                 by_device: None,
             });
         }
@@ -11512,11 +11567,19 @@ impl ThreadManager {
             // Taken before the session starts below, so a blocking step
             // (ADR-280) can never lose the race to it.
             let first_turn = self.inner.setup_gates.hold(&thread_id);
+            let stop = dispatch.setup_stop();
             let inner = Arc::clone(&self.inner);
             tokio::spawn(async move {
                 // Each repository's own setup, one after the other.
                 inner
-                    .run_new_setups(hook, new_worktree, other_worktrees, &thread_id, first_turn)
+                    .run_new_setups(
+                        hook,
+                        new_worktree,
+                        other_worktrees,
+                        &thread_id,
+                        Some(first_turn),
+                        stop,
+                    )
                     .await;
             });
         }
@@ -17661,6 +17724,7 @@ impl ThreadManager {
                     thread_id: target_thread.clone(),
                     approval_id: target_approval,
                     option_id: option_id.clone(),
+                    public_answer: Some(true),
                     by_device: by_device.clone(),
                 }];
                 self.inner.emit(&mut target_record, domain, wire).await?;
@@ -17684,6 +17748,7 @@ impl ThreadManager {
                         thread_id: copy.thread_id,
                         approval_id: copy.approval_id,
                         option_id: option_id.clone(),
+                        public_answer: Some(true),
                         by_device: by_device.clone(),
                     }];
                     let _ = self.inner.emit(&mut mirror_record, domain, wire).await;
@@ -17720,6 +17785,7 @@ impl ThreadManager {
                 thread_id: thread_id.clone(),
                 approval_id: approval_id.to_owned(),
                 option_id: None,
+                public_answer: None,
                 by_device: None,
             }];
             if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
@@ -21970,6 +22036,7 @@ impl Inner {
             thread_id: mirror.thread_id,
             approval_id: mirror.approval_id,
             option_id: None,
+            public_answer: None,
             by_device: None,
         }];
         if let Err(error) = self.emit(&mut record, domain, wire).await {
@@ -23969,6 +24036,7 @@ impl Inner {
                         thread_id: record.meta.thread_id.clone(),
                         approval_id,
                         option_id: None,
+                        public_answer: None,
                         by_device: None,
                     }
                 }));
@@ -27373,6 +27441,15 @@ impl Inner {
         // back and is tried again.
         let sending_saved = {
             let mut record = handle.lock().await;
+            if record.meta.harness == HarnessKind::Codex
+                && let Some(provider) = self.private_cards.get()
+            {
+                guard.private_questions(Arc::new(crate::mcp_server::agent_tools::NativeCard {
+                    provider: provider.clone(),
+                    thread: record.meta.thread_id.clone(),
+                    turn: turn_id.clone(),
+                }));
+            }
             if record.mark_promoted_claim(&turn_id, QueuedClaimState::Sending) {
                 self.save_claim_change(&mut record, "a promoted prompt about to be written")
                     .await
@@ -29691,6 +29768,7 @@ impl Inner {
                             thread_id: thread_id.clone(),
                             approval_id: cue,
                             option_id: None,
+                            public_answer: None,
                             by_device: None,
                         });
                         withdrawn_mirror =

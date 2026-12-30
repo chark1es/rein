@@ -209,6 +209,10 @@ approval_id: string,
  */
 option_id: string | null, 
 /**
+ * The answering daemon separated private questions before accepting this answer.
+ */
+public_answer?: boolean, 
+/**
  * Device that answered, when the daemon knows it.
  */
 by_device: DeviceId | null, } | { "type": "guest_requested", 

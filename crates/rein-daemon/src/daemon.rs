@@ -1394,7 +1394,7 @@ impl DaemonBuilder {
                 )
             })?,
         );
-        mcp.hub().register_provider(Arc::new(
+        let agent_tools = Arc::new(
             crate::mcp_server::AgentToolsProvider::new(
                 Arc::clone(&manager),
                 Arc::clone(&pr_links),
@@ -1428,7 +1428,9 @@ impl DaemonBuilder {
             .with_council(Arc::clone(&text_generation))
             .with_schedules(Arc::clone(&schedules))
             .with_secret_requests(Arc::clone(&secret_requests)),
-        ));
+        );
+        manager.set_private_cards(Arc::downgrade(&agent_tools));
+        mcp.hub().register_provider(agent_tools);
 
         worktrees.start();
         schedules.start();

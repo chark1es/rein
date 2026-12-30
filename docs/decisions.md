@@ -15171,7 +15171,10 @@ down was gone, and nothing read them back:
    parser as the live `session.execution.*` it stands for, so steer admission (ADR-183) and limit
    handling are the same. If the turn streamed no text, the reply saved after the turn's start comes
    first. Permissions are routed as `permission.asked`, so a subagent's names it. A subagent no
-   longer running is finished from its own `idle`. Shapes were checked against OpenCode 2.6.4's
+   longer running is finished from its own `idle`. Each session reads independently, so an
+   unreadable subagent history cannot discard the parent’s ending. Cancelling a pending steer
+   during a gap preserves the missing start of the next block until a full copy or the block’s end.
+   Shapes were checked against OpenCode 2.6.4's
    OpenAPI document, and t3code reads the same endpoints from 2.0.
 4. **Never guess an end.** A turn settles only from an `idle` newer than the turn's start: the
    prompt's send time, or the `session.execution.started` time. An idle session with no such end is
@@ -15184,7 +15187,9 @@ down was gone, and nothing read them back:
    is still open, and is not listed. A failed read changes nothing.
 5. **Idle is a reason to look, not an end.** `session.idle` or `session.status idle` after a
    started execution whose end never arrived triggers the same catch-up after a short wait. Idle
-   carries no outcome, and it may arrive before the end.
+   carries no outcome, and it may arrive before the end. During a confirmed idle session’s
+   history read, a steer stays with Rein’s queue. Dropping the read or finding the session
+   active releases that guard. A later execution has its own admission state.
 6. **Only the execution ends a turn.** A failed step adds its usage and keeps its error. A failed
    compaction keeps its error and is logged. An `execution.failed` without an error reports the
    kept one.
@@ -21512,6 +21517,11 @@ for setup, open a preview when an action launches, and name branches by kind of 
   thread exists, so Stop, settle, shutdown and restart work as for any slow start. The hold is an
   object that releases when dropped, and the wait ends after 10 minutes: setup can delay a thread,
   never strand it. Async stays the default, as before.
+- **Stop follows the turn that owns the preparation.** A turn restoring a checkout cancels
+  its Git process group and waits for the existing ownership-checked rollback. The branch and
+  any files that cannot safely be removed stay. Once the thread owns the checkout, Stop ends
+  its automatic setup terminal and skips later steps. The checkout and any setup output stay
+  available for inspection. A normal turn completion leaves async actions running.
 - **The page opens where the person is.** The device that launched the action waits for the port in
   the thread's own server list (ADR-158) and opens it as a clicked `localhost` link. An automatic run
   opens it only where that thread is on screen, and never an address outside the computer.
@@ -23360,8 +23370,13 @@ turn, because every place rein keeps is a row, and a turn is one row.
 - **An answered question keeps its answer as it was read,** labels and typed words, in its place in the turn.
   The raw answer names suggestions by opaque ids and is not kept. The saved copy goes through the same
   redaction as the question. Nothing of a permission or a withdrawn question is kept.
-  If Codex marks any question in a batch `isSecret`, Rein declines the batch before opening
-  a card and directs the agent to `request_secret` (ADR-151).
+  If Codex marks any question in a batch `isSecret`, the whole batch uses the turn’s private
+  card (ADR-151), even with MCP tools off. Codex receives only file paths, one per field.
+  A withdrawn request closes the card. A malformed or unavailable card sends no answers.
+  Older Codex questions stored no privacy mark and had no structured question list. The app
+  hides all such unmarked answers on replay and cache load, including plain questions from
+  other agents with the same shape. New ordinary answers carry `public_answer`. The owner can
+  [remove old answers from the journal](private-answers.md).
 - **What Find opens is not the person's choice.** It is not remembered, and closing a row closes it under the
   match until the next step.
 - **One region reads the thread out,** from the log. Virtual rows cannot: they are not there while the reader
