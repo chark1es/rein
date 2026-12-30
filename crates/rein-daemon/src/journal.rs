@@ -1867,10 +1867,16 @@ pub(crate) async fn protect_answer(
         .bind(approval_id.as_str())
         .fetch_optional(reader)
         .await?;
+        // Whether something was allowed is no typed answer.
         if let Some(Event::ApprovalRequested {
-            questions, options, ..
+            kind,
+            questions,
+            options,
+            ..
         }) = card.and_then(|json| owned_event(&json, thread_id).ok())
-            && (!questions.is_empty() || options.iter().any(|option| &option.id == answer))
+            && (kind != rein_protocol::ApprovalKind::Question
+                || !questions.is_empty()
+                || options.iter().any(|option| &option.id == answer))
         {
             return Ok(());
         }
@@ -11823,13 +11829,13 @@ mod tests {
     async fn replay_keeps_choices_but_omits_old_typed_answers_across_pages() {
         let journal = SqliteJournal::in_memory().await.unwrap();
         let id = ThreadId::new("old");
-        let ask = |choice: &str| Event::ApprovalRequested {
+        let request = |choice: &str, kind| Event::ApprovalRequested {
             thread_id: id.clone(),
             turn_id: TurnId::new("turn"),
             approval_id: "same".into(),
             subagent_id: None,
             native_subagent: None,
-            kind: rein_protocol::ApprovalKind::Question,
+            kind,
             prompt: "Which?".into(),
             questions: vec![],
             options: vec![rein_protocol::ApprovalOption {
@@ -11838,6 +11844,7 @@ mod tests {
                 decision: None,
             }],
         };
+        let ask = |choice: &str| request(choice, rein_protocol::ApprovalKind::Question);
         let answer = |public_answer| Event::ApprovalResolved {
             thread_id: id.clone(),
             approval_id: "same".into(),
@@ -11882,6 +11889,14 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(owned_event(&stored, &id).unwrap(), answer(None));
+        // An old permission says what was decided, whichever ids its card had.
+        let allowed = [
+            request("other", rein_protocol::ApprovalKind::Permission),
+            answer(None),
+        ];
+        let last = journal.append_wire(&id, &allowed).await.unwrap()[0];
+        let page = journal.read_wire_since(&id, last).await.unwrap();
+        assert_eq!(page[0].event, answer(None));
     }
 
     #[tokio::test]
