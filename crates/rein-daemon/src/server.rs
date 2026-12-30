@@ -2880,7 +2880,7 @@ impl Connection {
                 self.state.blobs.next_stream_id(),
                 self.tx.clone(),
                 self.page_queue.clone(),
-                self.reads.download_turn(),
+                self.reads.turn(false),
                 gate,
             ));
             return None;
@@ -3697,7 +3697,7 @@ impl Connection {
                         Ok(gate) => gate,
                         Err(e) => return Some(error_frame(id, e)),
                     };
-                    let saved = match self.reads.after_saves(id, text.len()) {
+                    let saved = match self.reads.after_saves(id, text.len(), &request, &gate) {
                         Ok(saved) => saved,
                         Err(frame) => return Some(frame),
                     };
@@ -4948,10 +4948,10 @@ async fn send_download(
     stream_id: u32,
     tx: mpsc::Sender<Outbound>,
     queue: DownloadQueue,
-    turn: JoinHandle<tokio::sync::OwnedRwLockReadGuard<()>>,
+    turn: reads::Turn,
     gate: reads::Gate,
 ) {
-    let Ok(turn) = turn.await else { return };
+    let turn = turn.enter(workspace.clone()).await;
     if let Err(error) = gate.ready().await {
         let _ = tx
             .send(ReplySender::message(
@@ -8467,8 +8467,7 @@ mod tests {
             .insert_scoped("dev_wait", key, vec![body.required_scope()])
             .unwrap();
         connection.origin = SessionOrigin::secure(key);
-        let (held, wait) = watch::channel(());
-        connection.reads.last_write = Some(wait);
+        let held = connection.reads.turn(true);
         let request = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
         assert!(connection.handle_text(&request).await.is_none());
         state
@@ -8487,8 +8486,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_and_search_wait_for_an_accepted_save_without_holding_the_socket() {
-        let (_data, state, thread_id) = replay_fixture().await;
-        let root = tempfile::tempdir().unwrap();
+        let (root, state, thread_id) = replay_fixture().await;
         let workspace = state
             .fs
             .allow_root(root.path())

@@ -166,10 +166,7 @@ impl<'a> Job<'a> {
     }
 }
 
-// File names can alias each other through symlinks, moves and directory
-// operations. Enter the file lock in arrival order so reads can overlap
-// each other but never cross a write. Older pages have an independent
-// chain. Never wait for a permit on the interactive lane.
+// Older pages have their own arrival order.
 type Tail = Option<oneshot::Receiver<()>>;
 
 fn append(tail: &mut Tail) -> (Tail, Option<oneshot::Sender<()>>) {
@@ -179,48 +176,148 @@ fn append(tail: &mut Tail) -> (Tail, Option<oneshot::Sender<()>>) {
 
 const BYTES: usize = 32 * 1024 * 1024;
 
+// Record every earlier conflicting operation, not just the last one. If
+// an intermediate reader is cancelled, the next write still sees its
+// predecessors. Slots and download limits bound both lists. A closed
+// channel means the operation finished. An empty path overlaps every root.
+type Root = std::path::PathBuf;
+#[derive(Clone)]
+struct Access {
+    root: watch::Receiver<Option<Arc<Root>>>,
+    write: bool,
+}
+
+pub(super) struct Turn {
+    before: Vec<Access>,
+    announce: watch::Sender<Option<Arc<Root>>>,
+    #[cfg(test)]
+    held: Tail,
+}
+
+async fn real_root(workspace: String) -> Root {
+    tokio::task::spawn_blocking(move || std::fs::canonicalize(workspace).unwrap_or_default())
+        .await
+        .unwrap_or_default()
+}
+
+async fn wait_for(before: Vec<Access>, root: &Root) {
+    for mut access in before {
+        loop {
+            if let Some(other) = access.root.borrow_and_update().as_ref()
+                && !root.starts_with(other.as_path())
+                && !other.starts_with(root)
+            {
+                break;
+            }
+            if access.root.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl Turn {
+    pub(super) async fn enter(mut self, workspace: String) -> watch::Sender<Option<Arc<Root>>> {
+        let root = Arc::new(real_root(workspace).await);
+        self.announce.send_replace(Some(root.clone()));
+        #[cfg(test)]
+        if let Some(held) = self.held.take() {
+            let _ = held.await;
+        }
+        wait_for(std::mem::take(&mut self.before), &root).await;
+        self.announce
+    }
+}
+
+fn workspace(body: &ClientRequest) -> Option<&str> {
+    use ClientRequest::*;
+    match body {
+        FsRead { workspace, .. }
+        | FsWrite { workspace, .. }
+        | FsCreate { workspace, .. }
+        | FsRename { workspace, .. }
+        | FsDelete { workspace, .. }
+        | FsRestore { workspace, .. }
+        | FsTurnChanges { workspace, .. }
+        | FsList { workspace, .. }
+        | FsBranches { workspace, .. }
+        | FsFindFiles { workspace, .. }
+        | FsDiff { workspace, .. }
+        | FsDiffFiles { workspace, .. }
+        | FsDiffCommits { workspace, .. }
+        | FsSearch { workspace, .. } => Some(workspace),
+        CreateThread { workspace_path, .. } => Some(workspace_path),
+        StartOnPullRequest { thread, .. } => self::workspace(thread),
+        ClearWorktrees {
+            paths: Some(paths), ..
+        } if paths.len() == 1 => Some(&paths[0]),
+        _ => None,
+    }
+}
+
 pub(super) struct Work {
+    #[cfg(test)]
     pub(super) files: Tail,
-    access: Arc<tokio::sync::RwLock<()>>,
+    active: Vec<Access>,
     pub(super) pages: Tail,
     slots: Arc<Semaphore>,
     requests: Arc<Semaphore>,
     replies: Arc<Semaphore>,
     reviews: Arc<Semaphore>,
     generation: watch::Sender<()>,
-    // The last admitted write completes after every earlier write. Readers
-    // outside the file queue need only this edge, never the next file read.
-    pub(super) last_write: Option<watch::Receiver<()>>,
 }
 
 impl Default for Work {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
             files: None,
-            access: Default::default(),
+            active: Vec::new(),
             pages: None,
             slots: Arc::new(Semaphore::new(32)),
             requests: Arc::new(Semaphore::new(BYTES)),
             replies: Arc::new(Semaphore::new(BYTES)),
             reviews: Arc::new(Semaphore::new(3)),
             generation: watch::channel(()).0,
-            last_write: None,
         }
     }
 }
 
 impl Work {
-    // Charge requests delayed by a save to the same connection limits.
+    pub(super) fn turn(&mut self, write: bool) -> Turn {
+        self.active.retain(|item| item.root.has_changed().is_ok());
+        let before = self
+            .active
+            .iter()
+            .filter(|item| write || item.write)
+            .cloned()
+            .collect();
+        let (announce, root) = watch::channel(None);
+        self.active.push(Access { root, write });
+        Turn {
+            before,
+            announce,
+            #[cfg(test)]
+            held: self.files.take(),
+        }
+    }
+
+    // A repository action knows its folder from the thread. Multi-project
+    // operations such as bulk clear must still follow every preceding save.
     pub(super) fn after_saves(
         &self,
         id: u64,
         size: usize,
+        body: &ClientRequest,
+        gate: &Gate,
     ) -> Result<impl Future<Output = ()> + Send + 'static + use<>, String> {
-        let pending = self
-            .last_write
-            .clone()
-            .filter(|rx| rx.has_changed().is_ok());
-        let permits = if pending.is_some() {
+        let pending: Vec<_> = self
+            .active
+            .iter()
+            .filter(|a| a.write && a.root.has_changed().is_ok())
+            .cloned()
+            .collect();
+        let permits = if !pending.is_empty() {
             Some((
                 self.slots
                     .clone()
@@ -234,28 +331,22 @@ impl Work {
         } else {
             None
         };
+        let folder = workspace(body).map(str::to_owned);
+        let thread = gate.thread.clone();
+        let manager = gate.state.manager.clone();
         Ok(async move {
-            if let Some(mut wait) = pending {
-                let _ = wait.changed().await;
+            if permits.is_some() {
+                let folder = match thread {
+                    Some(id) => manager.thread_meta(&id).await.map(|m| m.workspace_path),
+                    None => folder,
+                };
+                let root = match folder {
+                    Some(folder) => real_root(folder).await,
+                    None => Root::new(),
+                };
+                wait_for(pending, &root).await;
             }
             drop(permits);
-        })
-    }
-
-    // A download owns its file handle once opened. Only opening belongs
-    // in the file order, never the transfer over the link. Keep admission
-    // independent of the stream task so cancellation cannot break the chain
-    // between two saves waiting on either side of the download.
-    pub(super) fn download_turn(&mut self) -> JoinHandle<tokio::sync::OwnedRwLockReadGuard<()>> {
-        let (previous, done) = append(&mut self.files);
-        let access = self.access.clone();
-        tokio::spawn(async move {
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            let turn = access.read_owned().await;
-            drop(done);
-            turn
         })
     }
 
@@ -390,7 +481,7 @@ impl Connection {
             Ok(g) => g,
             Err(e) => return Some(error_frame(id, e)),
         };
-        let saved = match self.reads.after_saves(id, size) {
+        let saved = match self.reads.after_saves(id, size, &body, &gate) {
             Ok(saved) => saved,
             Err(frame) => return Some(frame),
         };
@@ -458,17 +549,13 @@ impl Connection {
         else {
             return Some(busy(id));
         };
-        let (previous, mut done) = match kind {
-            Kind::Read | Kind::Write | Kind::Review | Kind::Listing => append(&mut work.files),
-            Kind::History => append(&mut work.pages),
-            _ => (None, None),
+        let (previous, done) = if matches!(kind, Kind::History) {
+            append(&mut work.pages)
+        } else {
+            (None, None)
         };
-        let written = matches!(kind, Kind::Write).then(|| {
-            let (done, wait) = watch::channel(());
-            work.last_write = Some(wait);
-            done
-        });
-        let access = work.access.clone();
+        let write = matches!(kind, Kind::Write);
+        let file_turn = workspace(&body).map(|path| (work.turn(write), path.to_owned()));
         let mut cancel = work.generation.subscribe();
         let reviews = work.reviews.clone();
         let replies = work.replies.clone();
@@ -484,24 +571,11 @@ impl Connection {
             if let Some(previous) = previous {
                 let _ = previous.await;
             }
-            // Hand the next request its turn only once this one owns
-            // the lock. Keep the lock until its reply has been enqueued.
-            // Holding it across an accepted save also protects a reader
-            // on a replacement engine while the save finishes.
-            let write = matches!(kind, Kind::Write);
-            let exclusive = if write {
-                Some(access.write().await)
+            let access = if let Some((turn, path)) = file_turn {
+                Some(turn.enter(path).await)
             } else {
                 None
             };
-            let shared = if matches!(kind, Kind::Read | Kind::Review | Kind::Listing) {
-                Some(access.read().await)
-            } else {
-                None
-            };
-            if exclusive.is_some() || shared.is_some() {
-                drop(done.take());
-            }
             let current = || gate.check().is_ok();
             // Accepted saves still finish and are audited if the socket goes away.
             let mut pending = None;
@@ -588,7 +662,7 @@ impl Connection {
                 _ = cancel.changed(), if !write => return,
                 result = execute => result,
             };
-            drop(written);
+
             drop(input);
             let mut text = outcome_frame(id, outcome, limit);
             let charge = text.len();
@@ -645,7 +719,7 @@ impl Connection {
                     written: Some(written),
                 });
             }
-            drop((exclusive, shared, done));
+            drop((access, done));
             // Hold the charge through the actual write, including a
             // fragmented reply. A replacement drops the old writer.
             tokio::select! {
@@ -708,5 +782,41 @@ impl Connection {
             }
         });
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_open_save_orders_nested_and_aliased_folders_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("a");
+        let nested = folder.join("nested");
+        let other = temp.path().join("another");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        #[cfg(unix)]
+        let alias = temp.path().join("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&folder, &alias).unwrap();
+        #[cfg(not(unix))]
+        let alias = folder.clone();
+        let mut work = Work::default();
+        let held = work.turn(true).enter(nested.display().to_string()).await;
+        let wait = work.turn(false).enter(alias.display().to_string());
+        tokio::pin!(wait);
+        tokio::select! {
+            _=&mut wait=>panic!("a read of the parent passed a nested save"),
+            _=work.turn(true).enter(other.display().to_string())=>{}
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut wait)
+                .await
+                .is_err()
+        );
+        drop(held);
+        drop(wait.await);
     }
 }
