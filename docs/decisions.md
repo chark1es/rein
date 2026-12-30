@@ -22215,7 +22215,7 @@ early, through one overlay for the whole list.
   other thread. Otherwise they stay, and the notice of the refusal offers to open the thread. A lost answer
   is not a refusal: what the request answered decides, never what the list shows by then. Whatever else moves
   the person when an answer comes (send and next, a fork or a side chat that is ready) leaves them where they
-  are writing too.
+  are writing too. Nothing moves on under a new-thread draft that lies over the thread: that would close it.
 - **Undo comes with the action.** It shows the old place at once and sends its requests after the action's
   own answer. Ctrl/Cmd+Z is for it only while no key was pressed and nothing typed since the action, however late the
   notice comes. A patch over a field an earlier patch still holds is not judged until that one ends, so an
