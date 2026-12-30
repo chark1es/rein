@@ -22161,6 +22161,11 @@ about to press.
   measures it into `--scrollbar`, and the column's own gutters shrink by as much. Without that the stream
   would no longer line up with the composer in a narrow window.
 - **A dialog is held by its top edge,** at the command palette's place. `AlertDialog` stays centred.
+- **A settings page waits as itself.** A generic skeleton is never quite the height of what it stands for.
+  So rows every computer has are drawn with a new computer's values and held (`HeldGroup`): words clear,
+  controls as bars, out of reach of the pointer, the keyboard and a screen reader. A sentence that changes
+  takes the room of its longest form (`SwapText`). What only some computers have stands last, or is there
+  from the start and off. A read that failed says so with another try; it never leaves a skeleton up.
 - **A lazy screen loads from state, not by suspending.** React keeps a Suspense fallback on screen for at
   least 300 ms, so a screen whose code came at once still stood on its skeleton.
 - **One watcher keeps the keyboard's place** (`keepFocus`) instead of over 300 call sites. It acts only on a

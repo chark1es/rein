@@ -286,7 +286,7 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
   - a button whose words change (`Save`, `Saving…`) is as wide as its longest label (`SwapLabel`), and a spinner stands where an icon was (`BusyIcon`), never beside the words;
   - a dialog is held by its top edge, so one that fills in grows downwards; a small question does not change and stays centred;
   - a scroller with centred content keeps the scrollbar's room on both sides, a list or a dialog's body on its trailing side;
-  - a settings group stands with its heading, its words and a skeleton for the control while the computer answers, and a count is blank until it is known.
+  - a settings group stands with its heading, its words and a skeleton for the control while the computer answers, and a count is blank until it is known. Rows every computer has are drawn as they will be, held (`HeldGroup`): their words clear, their controls bars, none of it reachable. What only some computers have stands last in its page, or is there from the start and off, with the reason beside it.
 - Touch: no tap highlight from the WebView; buttons, rows and chips show a pressed state on touch, and every hover colour applies only where a pointer hovers. A hover that reveals an action (row tools) still answers a tap.
 
 - On the host map a line springs to its new shape when a computer connects, drops or is switched off, and a pulse runs along it only while something is being asked over it (ADR-232). Layout changes and reduced motion just place it.
