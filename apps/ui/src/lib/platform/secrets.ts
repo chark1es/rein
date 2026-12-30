@@ -120,8 +120,8 @@ let webDb: Promise<IDBDatabase | null> | null = null;
 /**
  * The browser store's wrapping key, by the connection it was read through: the
  * key, `null` when there is none and none could be made, or `undefined` when
- * it could not be read. Only a key is kept, so the next call asks again after
- * either of the others (ADR-100). A connection opened after the first was closed reads its
+ * it could not be read. That last one is never kept, so the next call asks
+ * again (ADR-100). A connection opened after the first was closed reads its
  * own: the browser may have emptied the store meanwhile, and a record sealed
  * under a key that is no longer in it could never be read back.
  */
@@ -346,6 +346,7 @@ export function resetSecretStoreForTests(): void {
   unsavedKeys.clear();
   generations.clear();
   prepared = null;
+  lastOrder = 0;
   webDb = null;
   webKeys = new WeakMap();
   legacyTimeoutMs = LEGACY_DB_TIMEOUT_MS;
@@ -651,6 +652,39 @@ function nextGeneration(key: string): number {
   return next;
 }
 
+/**
+ * Orders the writes and deletes of every tab of a browser by when they were
+ * asked for. The number is taken, for all tabs, before anything is awaited; a
+ * record keeps the one it was written with, and a cleared key the one it was
+ * cleared with. A try that comes late then sees, inside its own transaction,
+ * that a newer sign-in or sign-out was made meanwhile, and leaves it alone.
+ * `generations` does the same within this page alone.
+ */
+const ORDER_KEY = "rein.secrets.order";
+/** The highest number this page has seen, should `localStorage` lose it. */
+let lastOrder = 0;
+
+function seenOrder(order: number | undefined): void {
+  if (order !== undefined && order > lastOrder) lastOrder = order;
+}
+
+function nextOrder(): number {
+  // One page has the shells' keychains, and a store in memory, to itself.
+  if (secretShell() !== "web" || typeof indexedDB === "undefined") return 0;
+  try {
+    seenOrder(Number(window.localStorage.getItem(ORDER_KEY)) || 0);
+  } catch {
+    // This page's own order still holds.
+  }
+  lastOrder += 1;
+  try {
+    window.localStorage.setItem(ORDER_KEY, String(lastOrder));
+  } catch {
+    // As above.
+  }
+  return lastOrder;
+}
+
 /** Waits before each new try at a write the store refused (ADR-100). */
 const SAVE_RETRY_MS = [1_000, 4_000, 15_000] as const;
 let saveRetryMs: readonly number[] = SAVE_RETRY_MS;
@@ -664,13 +698,13 @@ export function setSaveRetryForTests(ms: readonly number[]): void {
  * Writes one value to the store; true once it is durable or superseded by a
  * newer write or delete, false when the store refused it.
  */
-async function writeOnce(key: string, value: string, own: number): Promise<boolean> {
+async function writeOnce(key: string, value: string, own: number, order: number): Promise<boolean> {
   if (generation(key) !== own) return true;
   if (secretShell() !== "web") return writeSlot(currentSlot(key), value);
   // No IndexedDB at all (the demo's opaque origin): memory is the store.
   if (typeof indexedDB === "undefined") return true;
   try {
-    await writeWebSecret(key, value, () => generation(key) === own);
+    await writeWebSecret(key, value, order, () => generation(key) === own);
     return true;
   } catch {
     return false;
@@ -681,7 +715,8 @@ async function persist(key: string, value: string): Promise<void> {
   if (hostedLeavesAlone(key)) return;
   // Synchronously, before any await, so a later delete supersedes this write.
   const own = nextGeneration(key);
-  if (await writeOnce(key, value, own)) {
+  const order = nextOrder();
+  if (await writeOnce(key, value, own, order)) {
     noteSaved(key);
     return;
   }
@@ -689,13 +724,13 @@ async function persist(key: string, value: string): Promise<void> {
   // the store is gone at the next start: a rotated sign-in lost that way
   // signs the app out (ADR-100). The store gets a few more tries in the
   // background; if it refuses them all, whoever listens says so.
-  void retrySave(key, value, own);
+  void retrySave(key, value, own, order);
 }
 
-async function retrySave(key: string, value: string, own: number): Promise<void> {
+async function retrySave(key: string, value: string, own: number, order: number): Promise<void> {
   for (const wait of saveRetryMs) {
     await new Promise((resolve) => setTimeout(resolve, wait));
-    if (await writeOnce(key, value, own)) {
+    if (await writeOnce(key, value, own, order)) {
       noteSaved(key);
       return;
     }
@@ -718,6 +753,7 @@ async function erase(key: string): Promise<void> {
   // whose transaction already opened commits before this delete's (IndexedDB
   // runs overlapping read-write transactions in the order they were created).
   const own = nextGeneration(key);
+  const order = nextOrder();
   if (secretShell() !== "web") {
     await deleteSlot(currentSlot(key));
     // A 1.x copy that was never carried over must not come back.
@@ -731,22 +767,22 @@ async function erase(key: string): Promise<void> {
     return;
   }
   try {
-    await deleteWebSecret(key);
+    await deleteWebSecret(key, order);
   } catch {
     // Still stored, so it would be back at the next start.
-    void retryErase(key, own);
+    void retryErase(key, own, order);
   }
   await eraseLegacyWebCopies(key);
 }
 
 /** Tries a delete the browser's store refused again, as a refused write is. */
-async function retryErase(key: string, own: number): Promise<void> {
+async function retryErase(key: string, own: number, order: number): Promise<void> {
   for (const wait of saveRetryMs) {
     await new Promise((resolve) => setTimeout(resolve, wait));
     // Written or cleared since: that call has the key now.
     if (generation(key) !== own) return;
     try {
-      await deleteWebSecret(key, () => generation(key) === own);
+      await deleteWebSecret(key, order, () => generation(key) === own);
       return;
     } catch {
       // The next try may find the store open.
@@ -972,7 +1008,13 @@ type StoredRecord = {
   key: string;
   iv: Uint8Array;
   data: ArrayBuffer;
+  /** When it was asked for ({@link nextOrder}); older builds wrote none. */
+  order?: number;
 };
+
+/** When a key was last cleared, kept beside the wrapping key. */
+type ClearedRecord = { id: string; order: number };
+const clearedId = (key: string) => `cleared:${key}`;
 
 type WrapRecord = {
   id: string;
@@ -1107,8 +1149,8 @@ async function wrappingKey(database: IDBDatabase): Promise<CryptoKey | null> {
   const reading = webKeys.get(database) ?? readOrCreateWrappingKey(database, cryptoApi);
   webKeys.set(database, reading);
   const key = await reading;
-  // Unreadable or refused now, not for good: the next call asks again.
-  if (!key && webKeys.get(database) === reading) webKeys.delete(database);
+  // Unreadable now, not missing: the next call asks the database again.
+  if (key === undefined && webKeys.get(database) === reading) webKeys.delete(database);
   return key ?? null;
 }
 
@@ -1172,7 +1214,12 @@ async function loadWebSecrets(): Promise<void> {
   if (typeof indexedDB === "undefined") return;
   const values = await withWebDatabase(async (database) => {
     const key = database ? await wrappingKey(database) : null;
-    return database && key ? await decryptAll(database, key) : null;
+    if (!database || !key) return null;
+    const meta = database.transaction(META_STORE, "readonly").objectStore(META_STORE);
+    for (const row of await requestResult<Partial<ClearedRecord>[]>(meta.getAll())) {
+      seenOrder(row.order);
+    }
+    return decryptAll(database, key);
   }).catch(() => null);
   if (values === null) {
     // The store is there but could not be read: nothing in it counts as
@@ -1201,6 +1248,7 @@ async function decryptAll(
       transaction.objectStore(RECORD_STORE).getAll(),
     );
     for (const record of records) {
+      seenOrder(record.order);
       try {
         const plaintext = await browserCrypto()?.subtle?.decrypt(
           {
@@ -1277,7 +1325,14 @@ async function moveLegacyWebSecrets(live: () => boolean): Promise<void> {
           // Lands only while start is still waiting and nothing wrote or
           // cleared the key meanwhile; checked again right before the write
           // transaction opens, after the encryption it awaited.
-          if (await writeWebSecret(name, value, () => live() && generation(name) === since)) {
+          if (
+            await writeWebSecret(
+              name,
+              value,
+              nextOrder(),
+              () => live() && generation(name) === since,
+            )
+          ) {
             done.add(oldName);
           } else if (generation(name) !== since) {
             // A newer write or a sign-out owns the key now.
@@ -1349,14 +1404,45 @@ async function readWebRecord(
 }
 
 /**
- * Commits one encrypted record; throws when it could not be stored durably.
- *
- * `current` is asked once more right before the write transaction opens, with
- * no await in between; false there means the write was superseded, and it
- * resolves false without writing. Anything that supersedes it later creates
- * its own transaction afterwards, so it runs after this one.
+ * Runs `change` on the stores in one transaction, unless a write or a delete of
+ * `key` asked for after `order` landed first, in any tab, or `current` says no.
+ * Resolves whether it ran; throws when nothing could be stored durably.
  */
-function writeWebSecret(key: string, value: string, current: () => boolean): Promise<boolean> {
+async function changeInOrder(
+  database: IDBDatabase,
+  key: string,
+  order: number,
+  current: () => boolean,
+  change: (records: IDBObjectStore, meta: IDBObjectStore) => void,
+): Promise<boolean> {
+  const transaction = database.transaction([RECORD_STORE, META_STORE], "readwrite");
+  const records = transaction.objectStore(RECORD_STORE);
+  const meta = transaction.objectStore(META_STORE);
+  let ran = false;
+  const cleared: IDBRequest<ClearedRecord | undefined> = meta.get(clearedId(key));
+  const there: IDBRequest<StoredRecord | undefined> = records.get(key);
+  there.onsuccess = () => {
+    const newest = Math.max(there.result?.order ?? 0, cleared.result?.order ?? 0);
+    seenOrder(newest);
+    if (newest > order || !current()) return;
+    change(records, meta);
+    ran = true;
+  };
+  await transactionDone(transaction);
+  return ran;
+}
+
+/**
+ * Commits one encrypted record; throws when it could not be stored durably.
+ * Resolves false without writing when it was superseded: `current` turned
+ * false, or a newer write or delete of the key landed ({@link changeInOrder}).
+ */
+function writeWebSecret(
+  key: string,
+  value: string,
+  order: number,
+  current: () => boolean,
+): Promise<boolean> {
   return withWebDatabase(async (database) => {
     const cryptoApi = browserCrypto();
     if (!database || !cryptoApi?.subtle) {
@@ -1370,22 +1456,25 @@ function writeWebSecret(key: string, value: string, current: () => boolean): Pro
       wrapping,
       new TextEncoder().encode(value),
     );
-    if (!current()) return false;
-    const transaction = database.transaction(RECORD_STORE, "readwrite");
-    transaction.objectStore(RECORD_STORE).put({ key, iv, data } satisfies StoredRecord);
-    await transactionDone(transaction);
-    return true;
+    return changeInOrder(database, key, order, current, (records) => {
+      records.put({ key, iv, data, order } satisfies StoredRecord);
+    });
   });
 }
 
-/** Deletes one record while `current` holds; throws when it may still be stored. */
-function deleteWebSecret(key: string, current: () => boolean = () => true): Promise<void> {
+/** Deletes one record, unless superseded as a write is; throws when it may still be stored. */
+function deleteWebSecret(
+  key: string,
+  order: number,
+  current: () => boolean = () => true,
+): Promise<void> {
   return withWebDatabase(async (database) => {
     // No IndexedDB at all: memory was the store.
-    if (typeof indexedDB === "undefined" || !current()) return;
+    if (typeof indexedDB === "undefined") return;
     if (!database) throw new Error(i18n.t("shell:secureStorage.unavailable"));
-    const transaction = database.transaction(RECORD_STORE, "readwrite");
-    transaction.objectStore(RECORD_STORE).delete(key);
-    await transactionDone(transaction);
+    await changeInOrder(database, key, order, current, (records, meta) => {
+      records.delete(key);
+      meta.put({ id: clearedId(key), order } satisfies ClearedRecord);
+    });
   });
 }

@@ -975,6 +975,44 @@ describe("a connection to the secret database that was closed", () => {
     await vi.waitFor(() => expect(idb.rows("rein-secrets", "records")?.size).toBe(0));
   });
 
+  /** The same browser in another tab: its own copy of the module over the same stores. */
+  async function openTab() {
+    vi.resetModules();
+    return import("./secrets");
+  }
+
+  it("leaves a sign-in made in another tab alone when a sign-out is tried again", async () => {
+    const other = await openTab();
+    await other.prepareSecrets();
+    setSaveRetryForTests([80]);
+    idb.failWrites("rein-secrets", "records");
+    await deleteSecret(KEY);
+    idb.allowWrites("rein-secrets", "records");
+    await other.setSecret(KEY, "signed in again");
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    expect(await afterRestart()).toBe("signed in again");
+  });
+
+  it("leaves a sign-out made in another tab alone when a save is tried again", async () => {
+    const other = await openTab();
+    await other.prepareSecrets();
+    setSaveRetryForTests([80]);
+    idb.failWrites("rein-secrets", "records");
+    await setSecret(KEY, "renewed");
+    idb.allowWrites("rein-secrets", "records");
+    await other.deleteSecret(KEY);
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    expect(await afterRestart()).toBeNull();
+  });
+
+  it("signs in again after a sign-out, also when localStorage was emptied", async () => {
+    for (let round = 0; round < 3; round += 1) await deleteSecret(KEY);
+    window.localStorage.clear();
+    const other = await openTab();
+    await other.setSecret(KEY, "back");
+    expect(await afterRestart()).toBe("back");
+  });
+
   it("keeps the sign-in of an open page when the browser emptied the store", async () => {
     idb.databases.delete("rein-secrets");
     idb.closeByBrowser("rein-secrets", true);
