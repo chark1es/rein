@@ -17,10 +17,16 @@ import {
   noteReplaced,
   REFUSED_KEEP_MS,
 } from "@/lib/store/refusals";
+import { pushToast } from "@/lib/toast";
 import { fakeIndexedDb } from "@/test/indexedDb";
 import { installPopupStubs } from "@/test/popups";
 import { reachDaemon } from "@/test/workOwner";
 import { HiddenComputers } from "./HiddenComputers";
+
+vi.mock("@/lib/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/toast")>()),
+  pushToast: vi.fn(),
+}));
 
 const ORION = "machine:m_orion";
 const about = { name: "orion", host: "host_orion" };
@@ -78,6 +84,28 @@ describe("a computer that refuses this device (ADR-297)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
     await waitFor(() => expect(screen.queryByText("Use the other API")).toBeNull());
     expect(drafts.readThreadDraft("host_orion", "t_1")).toBe("");
+  });
+
+  it("says so when the browser did not copy the words", async () => {
+    const writeText = vi.fn(async () => {
+      throw new Error("not allowed");
+    });
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    vi.mocked(pushToast).mockClear();
+    drafts.writeThreadDraft("host_orion", "t_1", "Use the other API");
+    drafts.flush();
+    noteRefusal(ORION, about);
+    render(<HiddenComputers />);
+    fireEvent.click(screen.getByRole("button", { name: "1 unsent" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ variant: "error", title: "Couldn’t copy" }),
+      ),
+    );
+    // The button does not claim it either.
+    expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
+    expect(drafts.readThreadDraft("host_orion", "t_1")).toBe("Use the other API");
   });
 
   it("offers an unsaved edit and an unsent comment, with the file each is about", async () => {

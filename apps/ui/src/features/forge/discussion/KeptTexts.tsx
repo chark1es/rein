@@ -2,6 +2,7 @@ import { useEffect, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ForgeRepoRef } from "@/gen";
+import { copyText } from "@/lib/clipboard";
 import { formDrafts } from "@/lib/sideDrafts";
 import { commentDraftsIn, dropCommentDraft, onCommentDrafts } from "../commentDrafts";
 import { SwapLabel } from "../SwapLabel";
@@ -175,13 +176,7 @@ function CopyText({ text }: { text: string }) {
     <button
       type="button"
       className="q-btn ghost"
-      onClick={() => {
-        // Without the clipboard the words can still be selected.
-        void navigator.clipboard?.writeText(text).then(
-          () => setCopied(true),
-          () => setCopied(false),
-        );
-      }}
+      onClick={() => void copyText(text).then(setCopied)}
     >
       <SwapLabel on={copied ? 1 : 0} labels={[t("copy"), t("copied")]} />
     </button>
