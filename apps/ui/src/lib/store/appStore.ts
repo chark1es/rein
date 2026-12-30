@@ -588,6 +588,8 @@ export type AppState = {
    * device without full access).
    */
   damagedThreads: number | null;
+  /** The daemon's run (`hello.daemon_boot_id`): another one read every saved thread again. */
+  daemonBootId: string | null;
   /**
    * The connect machine the connected daemon owns, from its `hello`.
    *
@@ -656,6 +658,7 @@ export const SLICE_KEYS = [
   "threadGroups",
   "threadMoves",
   "damagedThreads",
+  "daemonBootId",
   "daemonMachineId",
   "pendingCreates",
   "pendingActions",
@@ -732,6 +735,7 @@ function createInitialState(): AppState {
     threadGroups: null,
     threadMoves: null,
     damagedThreads: null,
+    daemonBootId: null,
     daemonMachineId: null,
     pendingCreates: [],
     pendingActions: {},
@@ -3387,12 +3391,15 @@ function wireClient(app: ReinClient): void {
     // change included: a warm resume keeps it instead of reading up to 1,000
     // summaries again (ADR-114). A cold start, a skipped gap, another
     // computer or a restarted daemon (whose restore re-read fields such as a
-    // branch without journaling them) reads it. These marks are the front's
-    // own; a computer in the back keeps its own (`backgroundReady`).
+    // branch without journaling them) reads it. So does another number of
+    // unreadable threads: one that was repaired came into the list without an
+    // event (ADR-302). These marks are the front's own; a computer in the back
+    // keeps its own (`backgroundReady`).
     const keepList =
       info.resumedFrom !== null &&
       !info.snapshotRequired &&
       getState().savedData === null &&
+      getState().damagedThreads === (info.damagedThreads ?? null) &&
       listedHostKey !== null &&
       listedHostKey === liveHostKey &&
       hostKeyFor(info.journalId ?? null, info.daemonMachineId) === liveHostKey &&
@@ -3537,6 +3544,7 @@ function readyFields(
     threadGroups: info.threadGroups ?? null,
     threadMoves: info.threadMoves ?? null,
     damagedThreads: info.damagedThreads ?? null,
+    daemonBootId: info.daemonBootId,
     daemonMachineId: info.daemonMachineId,
   };
 }
@@ -3708,6 +3716,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     !info.snapshotRequired &&
     entry.listed &&
     state.elsewhere[key]?.savedData === null &&
+    state.elsewhere[key].damagedThreads === (info.damagedThreads ?? null) &&
     previous !== null &&
     hostKey !== null &&
     previousHostKey === hostKey &&
@@ -3776,6 +3785,8 @@ function dropSliceView(slice: MachineSlice): Partial<MachineSlice> {
     threadSeqs: {},
     logs,
     queues: {},
+    damagedThreads: null,
+    daemonBootId: null,
     savedData: null,
     lastSyncAt: null,
     loadingThreads: true,
@@ -4973,6 +4984,8 @@ function dropShownView(): void {
     threadSeqs: {},
     logs,
     queues: {},
+    damagedThreads: null,
+    daemonBootId: null,
     savedData: null,
     lastSyncAt: null,
     loadingThreads: !state.noComputer,
@@ -5331,12 +5344,7 @@ function hideRefusedBackground(key: MachineKey, app: ReinClient): void {
   } satisfies Partial<BackgroundMachine>);
   patchBackground(app, (slice) => {
     const empty = dropSliceView(slice);
-    return {
-      ...empty,
-      logs: withHeldRows(key, empty.logs ?? {}),
-      damagedThreads: null,
-      loadingThreads: false,
-    };
+    return { ...empty, logs: withHeldRows(key, empty.logs ?? {}), loadingThreads: false };
   });
 }
 
@@ -5346,7 +5354,7 @@ function hideRefusedHost(app: ReinClient): void {
   dropShownView();
   resetCacheSession();
   const state = getState();
-  setState({ ...state, logs: withHeldRows(state.focus, state.logs), damagedThreads: null });
+  setState({ ...state, logs: withHeldRows(state.focus, state.logs) });
 }
 
 /**

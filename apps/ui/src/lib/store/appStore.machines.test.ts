@@ -2782,6 +2782,23 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
     expect(listCount("laptop")).toBe(1);
     expect(store.getState().elsewhere[LAPTOP]?.threads.t_2?.title).toBe("Laptop two");
 
+    // The same run, and one more that cannot be read or one less: read again.
+    fake.damaged.laptop = 1;
+    const resumed = (from: number): Partial<ReadyInfo> => ({
+      reconnected: true,
+      resumedFrom: from,
+      journalId: "j_laptop",
+      daemonBootId: "boot_l1",
+      damagedThreads: 1,
+    });
+    connect("laptop", resumed(40), "host_laptop", "m_laptop");
+    await settle();
+    expect(listCount("laptop")).toBe(2);
+    connect("laptop", resumed(40), "host_laptop", "m_laptop");
+    await settle();
+    expect(listCount("laptop")).toBe(2);
+    delete fake.damaged.laptop;
+
     // The laptop's daemon restarted: its list is read again.
     connect(
       "laptop",
@@ -2790,7 +2807,7 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
       "m_laptop",
     );
     await settle();
-    expect(listCount("laptop")).toBe(2);
+    expect(listCount("laptop")).toBe(3);
     // That list is the new run's own, so the next resume keeps it.
     connect(
       "laptop",
@@ -2799,7 +2816,7 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
       "m_laptop",
     );
     await settle();
-    expect(listCount("laptop")).toBe(2);
+    expect(listCount("laptop")).toBe(3);
 
     // None of that touched the desktop's list, or its own warm resume.
     expect(listCount("local")).toBe(frontLists);
@@ -2822,7 +2839,7 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
       "m_laptop",
     );
     await settle();
-    expect(listCount("laptop")).toBe(2);
+    expect(listCount("laptop")).toBe(3);
   });
 
   describe("a background computer's open log after a reconnect (ADR-297)", () => {
