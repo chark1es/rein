@@ -3325,18 +3325,23 @@ mod lock_retry_unix {
         let (repo, _bare) = repo_with_remote();
         let scratch = tempfile::tempdir().unwrap();
         let fake = scratch.path().join("git");
+        // The daemon names the folder with `-C`: the script itself runs in the
+        // checkout that is being tested, whose remote is not to be touched.
+        let dir = repo.path().display();
         executable(
             &fake,
-            r#"#!/bin/sh
+            &format!(
+                r#"#!/bin/sh
 case " $* " in
     *' fetch '*)
-        echo fetch >> attempts
-        git remote set-url origin elsewhere || exit 2
+        echo fetch >> '{dir}/attempts'
+        git -C '{dir}' remote set-url origin elsewhere || exit 2
         echo 'Connection reset by 2001:db8::1 port 22' >&2
         exit 1;;
 esac
 exec git "$@"
-"#,
+"#
+            ),
         );
         let error = with_git(fake, || pull_blocking(repo.path(), None)).unwrap_err();
         assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
