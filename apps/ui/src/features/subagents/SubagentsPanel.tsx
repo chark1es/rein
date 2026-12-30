@@ -34,6 +34,7 @@ import {
 import { formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { frontMachine, useApp } from "@/lib/store/appStore";
+import { ownedKey, pageOwner } from "@/lib/store/pageOwner";
 import { modeLabel } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
 
@@ -658,10 +659,10 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
   // The row whose transcript fills the tab, T3 Code's side thread (ADR-156).
   const [reading, setReading] = useState<string | null>(null);
   const now = useNow(active.length > 0);
-  const machine = useApp(frontMachine);
+  const owner = useApp((state) => pageOwner(frontMachine(state)));
   const body = useRef<HTMLDivElement>(null);
   // The list's place; a transcript shown in its stead scrolls by itself.
-  useKeptScroll(body, reading ? null : JSON.stringify(["subagents", machine, thread.thread_id]));
+  useKeptScroll(body, reading ? null : ownedKey(owner, "subagents", thread.thread_id));
 
   const listRead = useSubagentStore((state) => state.byThread[thread.thread_id]?.loaded ?? false);
   useEffect(() => {

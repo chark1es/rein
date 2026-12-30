@@ -19525,7 +19525,8 @@ staging.
   take a minute. After it, before any answer ("nothing to pull" included) and before every try of the
   merge, both must be the same and no operation may have started; otherwise nothing moves. Two branches
   can name one commit, so the commit alone proves nothing. The merge names the commit that was compared,
-  not the tracking ref.
+  not the tracking ref. Where it fetches from another address than it pushes to, the status and the pull name
+  that too (`fetch_url`), and a pull whose address is another one by then is refused.
 - **Only a chosen file is committed, and the daemon checks the result.** Git reads a chosen path as that
   file or as everything in a folder of that name, takes it as it is on disk, and gives the place of a
   file to a folder (or back) by dropping what was there. Rules for each case kept missing one. So after
@@ -22068,14 +22069,18 @@ That accident was also the only thing that kept the tab current.
    failed too: what went wrong stays until there is an answer. A commit changes no file, so with "vs HEAD" on
    screen the daemon's word that git's state changed refreshes as well. A diff does not say which
    bytes it read, so a file changed after its list and changed back before the next would keep the wrong
-   diff. One read while a turn runs is therefore read once more after the turn ends. A diff that carried
-   the etags it was read at would need no such second read.
+   diff. One read while a turn runs is therefore read once more after the turn ends. A daemon with
+   `hello.diff_etags` names the version each diff was made from (`FsDiff.after_etag`), and there a diff of the
+   listed version needs no second read. One of another version means that the list is behind, so both are read
+   again: once for each such version, at least two seconds after the last list.
 4. **A refresh nobody asked for does not switch Revert off.** The plan is still frozen from the list on
    screen, for its own thread, turn and client, and the daemon still compares each file with the etag
    shown, so a file that moved since is refused. That is not enough while an older diff is still on screen:
-   the list's new etag would be accepted, and edits nobody was shown would be gone. So each diff keeps the
-   version it was read for. While the list has another one, because the new diff is on its way or could not be
-   read, Revert waits for that file, says why, and "Revert all" leaves it out and counts it. A first load,
+   the list's new etag would be accepted, and edits nobody was shown would be gone. So Revert goes by one rule
+   (`showsListed`), wherever the diff came from: the version it was made from has to be the listed one. A diff
+   that names none is shown and not reverted by. With an older daemon the version it was asked for stands in. While
+   they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
+   and "Revert all" leaves it out and counts it. A first load,
    or a reload after a revert, still switches Revert off until it lands.
 5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
@@ -22088,7 +22093,9 @@ That accident was also the only thing that kept the tab current.
    300 ms apart at the least and three folders at a time; a closed folder is forgotten and read when it
    opens. The last six workspaces' trees are kept in memory, shown at once and read again behind.
 8. **How far a long diff was opened is kept beside the place in the list**, for that comparison and file.
-   With the first page alone, a place further down could not be reached again.
+   With the first page alone, a place further down could not be reached again. The place belongs to one
+   comparison on one computer. The file it is in is asked for by name when the tab opens: a placeholder can be
+   shorter than its diff, so until then the view may be on the next file, and that one alone would be read.
 9. **What is kept in memory belongs to a computer**, not to its machine key, and goes with it (ADR-321).
 
 ### Consequences
@@ -22613,8 +22620,10 @@ every push, including on Windows. Hooks see the ID as the source ref.
 9. **A file left out is never taken without a word.** A list cut short, or an
    older daemon, gives no way to name the rest of the files. The commit and the
    generated message then wait, and the person goes back to the staged files or
-   takes everything on purpose. The header's button takes every file, so it
-   opens the panel while anything that changed is left out.
+   takes everything on purpose. The same goes for a file that is not among
+   the changes just now, where the others cannot be named: it can be back by the
+   time Git looks. The header's button takes every file, so it opens the panel
+   for as long as anything is left out, changed just now or not.
 10. **A lost answer is no look.** After a push, a commit or an opened pull
    request nobody confirmed, the status is read again like a hint: another
    branch, commit or remote waits for **Look again**, and the text written for

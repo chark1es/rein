@@ -366,6 +366,7 @@
       "open": "打开线程"
     },
     "refused": {
+      "fetch": "拉取到 {{branch}} 时，获取地址现在是 {{url}}，与你查看时不同，因此 rein 已停止操作。",
       "branch": "此工作区现在位于 {{now}}，而不是 {{before}}，因此 rein 已停止操作。",
       "detached": "此工作区现在没有检出任何分支，而不是 {{before}}，因此 rein 已停止操作。",
       "commit": "{{branch}} 的最新提交与你查看时不同，因此 rein 已停止操作。",

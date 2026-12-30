@@ -200,6 +200,16 @@ export function chainTarget(status: GitThreadStatus, action: GitChainAction): Gi
 }
 
 /**
+ * The pin for a pull: that of a push, and the address it fetches from where that is
+ * another one. Null where {@link chainTarget} is.
+ */
+export function pullTarget(status: GitThreadStatus): GitTarget | null {
+  const target = chainTarget(status, "push");
+  const from = status.push_target?.fetch_url;
+  return target && from !== undefined ? { ...target, fetch_url: from } : target;
+}
+
+/**
  * The pin once `made` has landed: what comes next is about that commit, not
  * about whatever is the latest by then (a hook can add another one). A commit
  * whose id could not be read matches nothing, so the next step is refused.

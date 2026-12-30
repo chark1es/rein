@@ -136,6 +136,25 @@ export async function loadFileDiff(
   return response.type === "fs_diff" ? response.diff : null;
 }
 
+/**
+ * Whether what `diff` shows is the version of `file` that the list names: the one
+ * rule for what Revert may discard, wherever the diff came from.
+ *
+ * A daemon with `hello.diff_etags` (`etags`) names the bytes it made the diff from,
+ * and only that counts. A diff without a name is something to show. An older daemon
+ * says nothing, so the diff counts as `asked`: what the list said when it was read.
+ * So does one of a file over the read limit, of which nothing is on screen.
+ */
+export function showsListed(
+  diff: FsDiff,
+  file: FsTurnFile,
+  { etags, asked }: { etags: boolean; asked: boolean },
+): boolean {
+  if (diff.after_etag !== undefined) return etags ? diff.after_etag === file.after_etag : asked;
+  if (!etags || diff.too_large) return asked;
+  return file.after_etag === null && diff.after === null && !diff.binary;
+}
+
 /** How many diffs the Changes panel asks for at once. */
 export const DIFF_CONCURRENCY = 4;
 

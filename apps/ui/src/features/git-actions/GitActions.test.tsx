@@ -1066,6 +1066,25 @@ describe("only what the person saw goes out", () => {
       expect(commit).toMatchObject({ message: "Mine", paths: ["src/widget.ts"] });
     });
 
+    it("are not taken when they come back after the question was answered", async () => {
+      // Taken back for now, so the question is asked without it.
+      const status = { ...ON_MAIN, head_commit: SEEN, staged_renames: [] };
+      pinning(status);
+      editCommitDraft("th_1", {
+        excluded: ["private.env"],
+        excludedOn: { workspace: "/work/widget", branch: "main" },
+      });
+      render(<WithPanel />);
+      fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Push to main" }));
+      // The panel names the files instead of taking whatever is there.
+      expect(await screen.findByText(/this button takes them all/)).toBeTruthy();
+      expect(request.mock.calls.map(([body]) => body.type)).not.toContain(
+        "generate_git_commit_message",
+      );
+      expect(writes()).toEqual([]);
+    });
+
     it("are not taken either on a branch that was switched to outside rein", async () => {
       pinning({ ...DIRTY, head_commit: SEEN, staged_renames: [] });
       leaveOut("somewhere/else");
@@ -1111,6 +1130,50 @@ describe("only what the person saw goes out", () => {
     const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
     expect(commit.message).toBe("Add the widget");
     expect(sentCommitDraft("th_1").draft?.message).toBe("Not sent yet");
+  });
+
+  describe("a pull from another address than the one pushed to", () => {
+    const FROM = "https://mirror.example.com/widget.git";
+    const behind = (fetch_url?: string) =>
+      retarget(
+        { ...PUSHED_STATUS, can_pull: true },
+        { ahead_of_default: 0, behind: 2, ...(fetch_url ? { fetch_url } : {}) },
+      );
+    const pulls = () =>
+      request.mock.calls.flatMap(([body]) => (body.type === "git_pull" ? [body.expect] : []));
+
+    it("names the address it was decided from", async () => {
+      daemon({ status: behind(FROM) });
+      renderButton();
+      fireEvent.click(await screen.findByRole("button", { name: "Pull" }));
+      await waitFor(() => expect(pulls()).toHaveLength(1));
+      expect(pulls()[0]).toMatchObject({ push_url: URL, fetch_url: FROM });
+    });
+
+    it.each([
+      ["moved", FROM, "https://other.example.com/widget.git"],
+      ["is another one than the push address now", undefined, FROM],
+      ["is the push address again", FROM, undefined],
+    ])("says from where it would be when that %s", async (_what, before, after) => {
+      let now = behind(before);
+      daemon({ status: now });
+      const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
+      request.mockImplementation(async (body: Body) => {
+        if (body.type === "git_status") return { type: "git_status", status: now };
+        if (body.type !== "git_pull") return answer(body);
+        now = behind(after);
+        throw new ReinRequestError({ code: "conflict", message: "Changed.", hint: null });
+      });
+      renderButton();
+      fireEvent.click(await screen.findByRole("button", { name: "Pull" }));
+      await waitFor(() =>
+        expect(pushToast).toHaveBeenCalledWith(
+          expect.objectContaining({
+            description: expect.stringContaining(`would now fetch from ${after ?? URL}`),
+          }),
+        ),
+      );
+    });
   });
 
   it("goes no further on a new branch that pushes to another place than the one asked about", async () => {

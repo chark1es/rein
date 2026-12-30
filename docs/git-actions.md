@@ -205,7 +205,8 @@ pull request…*, *Writing pull request…*, *Opening pull request…*):
 
 **The chain is pinned.** Each step carries the branch and latest commit
 shown when you confirmed it. A push or pull request also carries the remote
-and push URL. The pull request names its destination repository (see *Forks*).
+and push URL, and a pull the URL it fetches from where that is another one. When
+that one changed, rein stops and names the new one. The pull request names its destination repository (see *Forks*).
 A commit-only chain ignores remote changes. When a commit succeeds, the next
 step expects that exact commit, even if a hook created another one after it.
 
@@ -385,8 +386,9 @@ changes.
 A file you left out is never taken without a word. When the list is cut short,
 or the daemon is too old to take a choice, **Commit** and **Generate** wait:
 go back to **Only staged files**, when those are all listed, or **Take every
-file**. The git button commits everything, so while a changed file is left out
-it opens the panel instead, and the rest of its steps run from there.
+file**. The git button commits everything, so while a file is left out it opens
+the panel instead, and the rest of its steps run from there. That holds for a
+file that has no changes just now as well: it can have some again by the commit.
 
 A commit forgets the message and the choice it was sent with. What you type
 while it runs is kept for the next one, and so is a message in the panel when

@@ -378,6 +378,7 @@
       "open": "Abrir hilo"
     },
     "refused": {
+      "fetch": "Un pull en {{branch}} traería ahora los cambios de {{url}}, que no es de donde los traía cuando miraste, así que rein se detuvo.",
       "branch": "Este espacio de trabajo está ahora en {{now}}, no en {{before}}, así que rein se detuvo.",
       "detached": "Este espacio de trabajo ya no tiene ninguna rama activa, y antes estaba en {{before}}, así que rein se detuvo.",
       "commit": "El último commit de {{branch}} ya no es el que viste, así que rein se detuvo.",

@@ -40,6 +40,7 @@ import {
   describeError,
   isConflict,
   NO_MESSAGE,
+  pullTarget,
   runGitChain,
 } from "./chain";
 import {
@@ -65,7 +66,6 @@ import {
   type QuickLabel,
   resolveQuickAction,
   sameDestination,
-  stillChanged,
   unreadAction,
   unreadMenu,
 } from "./logic";
@@ -331,10 +331,15 @@ function ThreadGitActions({
    * reason; without words when the status cannot be read either.
    */
   const whyRefused = useCallback(
-    async (pin: GitTarget): Promise<{ text: string | null } | null> => {
+    async (pin: GitTarget, pulls = false): Promise<{ text: string | null } | null> => {
       const now = await git.status(threadId).catch(() => null);
       if (!now) return { text: null };
       const moved = movedFrom(pin, now);
+      const from = now.push_target;
+      if (!moved && pulls && from && from.fetch_url !== pin.fetch_url) {
+        const url = from.fetch_url ?? from.url;
+        return { text: t("gitButton.refused.fetch", { branch: pin.branch, url }) };
+      }
       if (!moved) return null;
       if (moved === "branch") {
         return {
@@ -549,11 +554,12 @@ function ThreadGitActions({
       const sent = sentCommitDraft(threadId);
       // The button takes every file and writes the message itself. Files left
       // out in the panel are left out of the next commit, whoever starts it, on
-      // whatever branch: the panel shows them, and carries on from there.
+      // whatever branch: the panel shows them, and carries on from there. One
+      // that is not among the changes counts too, as it can be by the commit.
       if (
         options.message === undefined &&
         CHAIN_STEPS[action].includes("commit") &&
-        stillChanged(pinned, sent.draft?.excluded ?? []).length > 0
+        (sent.draft?.excluded.length ?? 0) > 0
       ) {
         ask({ kind: "message", action, status: pinned, forge: pinnedForge, leftOut: true });
         return;
@@ -601,7 +607,7 @@ function ThreadGitActions({
     try {
       return await work();
     } catch (cause) {
-      const refusal = isConflict(cause) ? await whyRefused(pin) : null;
+      const refusal = isConflict(cause) ? await whyRefused(pin, step === "pulling") : null;
       pushToast({
         title: t(step === "pulling" ? "gitButton.failed.pull" : "gitButton.failed.branch"),
         description: refusal?.text ?? shown(describeError(cause)),
@@ -616,7 +622,7 @@ function ThreadGitActions({
   };
 
   const pull = () => {
-    const target = status && chainTarget(status, "push");
+    const target = status && pullTarget(status);
     if (!status || !target) return;
     void runStep("pulling", status, target, async () => {
       await git.pull(threadId, target);

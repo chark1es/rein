@@ -70,4 +70,9 @@ counts_unknown?: boolean,
  * `repo`'s parent. Empty for a forge rein does not open cross-repository
  * requests on.
  */
-pr_candidates?: Array<GitPrCandidate>, };
+pr_candidates?: Array<GitPrCandidate>, 
+/**
+ * The remote's effective fetch URL (`insteadOf` applied), redacted like
+ * `push_url`, where it differs from the push URL.
+ */
+fetch_url?: string, };

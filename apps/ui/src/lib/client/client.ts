@@ -1617,6 +1617,8 @@ export class ReinClient {
   terminalPaste = false;
   terminalPasteAck = false;
   workspaceUpdatesSupported = false;
+  /** Whether a diff names the version of the file it was made from (`hello.diff_etags`). */
+  diffEtagsSupported = false;
   private longPushSupported = false;
   /**
    * Whether a Stop naming its turn and an approval answer may be resent after
@@ -3042,6 +3044,7 @@ export class ReinClient {
       this.terminalPaste = hello.terminal_paste ?? false;
       this.terminalPasteAck = hello.terminal_paste_ack ?? false;
       this.workspaceUpdatesSupported = hello.workspace_updates ?? false;
+      this.diffEtagsSupported = hello.diff_etags ?? false;
       this.longPushSupported = hello.long_push ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;

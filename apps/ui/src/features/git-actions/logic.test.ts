@@ -790,6 +790,24 @@ describe("files left out of a commit that nothing can be chosen from", () => {
     expect(commitSelection(gone, true, out).paths).toEqual(["app.ts"]);
     expect(commitSelection(gone, true, []).paths).toBeNull();
   });
+
+  it("wait for a word where the others cannot be named, though they are not there just now", () => {
+    // `old.ts` was renamed away, and a new file is in its place: by name it would come along.
+    const along = now({
+      staged: list("new.ts"),
+      untracked: list("old.ts"),
+      staged_renames: [{ from: "old.ts", to: "new.ts" }],
+    });
+    expect(commitSelection(along, true, out).paths).toBeNull();
+    expect(lostExclusions(along, true, out)).toEqual(out);
+    expect(lostExclusions(along, true, [])).toEqual([]);
+  });
+
+  it("are not taken by a commit of everything while there is nothing", () => {
+    const empty = now({ staged: list() });
+    expect(commitSelection(empty, true, out)).toMatchObject({ paths: [], none: true });
+    expect(commitSelection(empty, true, [])).toMatchObject({ paths: null, none: false });
+  });
 });
 
 describe("what is not as the person saw it", () => {

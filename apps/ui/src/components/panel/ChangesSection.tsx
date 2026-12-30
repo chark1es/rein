@@ -25,7 +25,7 @@ import {
   shownAsNew,
 } from "@/features/changes/store";
 import type { ThreadSummary } from "@/gen";
-import { useKeptScroll } from "@/hooks/use-kept-scroll";
+import { keptPart, useKeptScroll } from "@/hooks/use-kept-scroll";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -60,10 +60,10 @@ export function ChangesSection({
   // A turn can touch hundreds of files: each diff is read when it is within one
   // panel height of the view.
   const body = useRef<HTMLDivElement>(null);
-  const machine = useApp(frontMachine);
-  useKeptScroll(body, JSON.stringify(["changes", machine, thread.thread_id, ide]));
   const owner = useApp((state) => pageOwner(frontMachine(state)));
   const comparison = ownedKey(owner, thread.thread_id, turnId, mode);
+  const place = ownedKey(owner, "changes", thread.thread_id, turnId, mode, ide);
+  useKeptScroll(body, place);
   const { showNear } = changes;
   useEffect(() => {
     const root = body.current;
@@ -72,6 +72,8 @@ export function ChangesSection({
       showNear(turnChanges.files.map((file) => file.path));
       return;
     }
+    const kept = keptPart(place);
+    if (turnChanges.files.some(({ path }) => path === kept)) showNear([kept as string]);
     const observer = new IntersectionObserver(
       (entries) => {
         const seen = entries.flatMap((entry) => {
@@ -88,7 +90,7 @@ export function ChangesSection({
       }
     }
     return () => observer.disconnect();
-  }, [turnChanges, ide, showNear]);
+  }, [turnChanges, ide, showNear, place]);
   const revertable = files.filter(canRevert).length;
   const blocked = files.length - revertable;
   // A daemon from before Revert baselines marks every file "update": the
