@@ -28,8 +28,33 @@ pub struct PrWatchSignals {
     /// [`ActionRequired`](rein_protocol::ForgeCheckStatus::ActionRequired)
     /// from anywhere else still speaks for itself.
     pub approvals: Option<Vec<PendingApproval>>,
+    /// GitHub Actions runs that can still produce jobs on this head.
+    pub workflows: WorkflowRuns,
     /// What the merge queue (GitHub) or merge train (GitLab) last did with it.
     pub merge_queue: Option<MergeQueueHistory>,
+}
+
+/// Whether GitHub reported every outstanding workflow.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WorkflowRuns {
+    /// This forge has no separate workflow gate.
+    #[default]
+    NotApplicable,
+    /// The token or server could not answer.
+    Unavailable,
+    /// Runs in progress or waiting for capacity, excluding approval holds.
+    Unfinished(Vec<WorkflowRun>),
+}
+
+/// An Actions run that may have no check run yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRun {
+    /// Actions run ID, also in job details links.
+    pub id: String,
+    /// Workflow name.
+    pub name: String,
+    /// Run page.
+    pub url: Option<String>,
 }
 
 /// One CI run that waits for a person or a deployment rule.

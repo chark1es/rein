@@ -73,7 +73,10 @@ pub use remote::{
     ForgeHost, ForgeHosts, api_base_url, base_urls_match, detect_remote, parse_pr_url,
     parse_remote, parse_repos, validate_base_url_for, validate_cloud_base_url,
 };
-pub use signals::{MergeQueueHistory, MergeQueueRemoval, PendingApproval, PrWatchSignals};
+pub use signals::{
+    MergeQueueHistory, MergeQueueRemoval, PendingApproval, PrWatchSignals, WorkflowRun,
+    WorkflowRuns,
+};
 pub use tanstack_source::TanStackSourceClient;
 
 /// The authenticated identity behind one account.

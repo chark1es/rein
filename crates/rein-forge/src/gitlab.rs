@@ -618,6 +618,7 @@ impl Forge for GitLabClient {
             // A blocking manual job is a job like any other, so the check
             // list already names everything that waits.
             approvals: Some(Vec::new()),
+            workflows: crate::WorkflowRuns::NotApplicable,
             merge_queue: optional("merge train", self.merge_train_history(repo, number).await)?,
         })
     }

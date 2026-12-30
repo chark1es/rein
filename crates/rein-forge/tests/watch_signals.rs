@@ -72,6 +72,7 @@ async fn github_without_the_extra_reads_knows_nothing_and_does_not_fail() {
     assert_eq!(
         github_signals(&server).await.unwrap(),
         PrWatchSignals {
+            workflows: rein_forge::WorkflowRuns::Unavailable,
             // The head the read was made for is always named.
             head_sha: Some("9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d".into()),
             ..PrWatchSignals::default()
@@ -159,6 +160,10 @@ async fn github_lists_runs_that_wait_for_a_person() {
         // Held, but this token may not see by what.
         run(30, 3, 1, "waiting", Value::Null),
         run(40, 4, 1, "in_progress", Value::Null),
+        run(50, 5, 1, "queued", Value::Null),
+        run(51, 5, 2, "completed", json!("success")),
+        run(60, 6, 1, "queued", Value::Null),
+        json!({"head_sha": "other", "id":70, "status":"in_progress"}),
     ];
     get(
         &server,
@@ -183,11 +188,15 @@ async fn github_lists_runs_that_wait_for_a_person() {
     )
     .await;
 
-    let approvals = github_signals(&server)
-        .await
-        .unwrap()
-        .approvals
-        .expect("the runs were readable");
+    let signals = github_signals(&server).await.unwrap();
+    let rein_forge::WorkflowRuns::Unfinished(runs) = signals.workflows else {
+        panic!("missing workflow runs")
+    };
+    assert_eq!(
+        runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["40", "60"]
+    );
+    let approvals = signals.approvals.expect("the runs were readable");
     let found: Vec<_> = approvals
         .iter()
         .map(|held| (held.run_id.as_str(), held.environment.as_deref()))

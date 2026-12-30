@@ -2065,7 +2065,7 @@ impl PrLinkService {
             }
             Err(error) => return Err(error),
         };
-        let checks = self.source.list_checks(account_id, repo, number).await?;
+        let mut checks = self.source.list_checks(account_id, repo, number).await?;
         if !same_head(head, Some(&checks.head_sha)) {
             return Ok(None);
         }
@@ -2081,12 +2081,17 @@ impl PrLinkService {
                     error = %error.message(),
                     "PR watch signals could not be read"
                 );
-                PrWatchSignals::default()
+                let mut signals = PrWatchSignals::default();
+                if repo.forge == rein_protocol::ForgeKind::GitHub {
+                    signals.workflows = rein_forge::WorkflowRuns::Unavailable;
+                }
+                signals
             }
         };
         if !same_head(head, signals.head_sha.as_deref()) {
             return Ok(None);
         }
+        include_workflows(&mut checks, &signals.workflows);
         Ok(Some(PrSnapshot {
             summary: pr.summary,
             mergeable: pr.mergeable,
@@ -3117,6 +3122,51 @@ fn pr_url(snapshot: &PrSnapshot) -> String {
     }
 }
 
+/// An Actions run may still be preparing jobs. Count it only while none
+/// of its jobs already accounts for the outstanding work.
+fn include_workflows(checks: &mut ForgeChecks, workflows: &rein_forge::WorkflowRuns) {
+    use rein_forge::WorkflowRuns;
+    let runs = match workflows {
+        WorkflowRuns::NotApplicable => return,
+        WorkflowRuns::Unavailable => {
+            if !CheckGate::of(checks).required && checks.failed == 0 && checks.pending == 0 {
+                checks.state = ForgeChecksState::Unknown;
+            }
+            return;
+        }
+        WorkflowRuns::Unfinished(runs) => runs,
+    };
+    for run in runs {
+        if checks.checks.iter().any(|job| {
+            is_running(job)
+                && job
+                    .details_url
+                    .as_deref()
+                    .and_then(|url| url.split_once("/actions/runs/"))
+                    .and_then(|(_, tail)| tail.split(['/', '?', '#']).next())
+                    == Some(run.id.as_str())
+        }) {
+            continue;
+        }
+        checks.checks.push(ForgeCheck {
+            name: run.name.clone(),
+            status: ForgeCheckStatus::Queued,
+            details_url: run.url.clone(),
+            description: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+            required: Some(false),
+            expected: None,
+        });
+        checks.total += 1;
+        checks.pending += 1;
+        if checks.state == ForgeChecksState::Passing || checks.total == 1 {
+            checks.state = ForgeChecksState::Pending;
+        }
+    }
+}
+
 /// Whether a check still runs or will run by itself. One that waits for a
 /// person's approval may wait for ever.
 fn is_running(check: &ForgeCheck) -> bool {
@@ -3277,6 +3327,10 @@ fn events_between(
     let all_passed = newly_passed && !gate.required;
     if prior_failure
         && !all_passed
+        && !matches!(
+            next.signals.workflows,
+            rein_forge::WorkflowRuns::Unavailable
+        )
         && any_running(&previous.checks)
         && !any_running(&next.checks)
         && has_reported_checks(&next.checks)

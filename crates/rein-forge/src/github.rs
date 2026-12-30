@@ -841,11 +841,11 @@ fragment row on PullRequest {{
     ///
     /// A held fork workflow has no check runs, so only this read shows it.
     /// `None` when the token cannot see workflow runs.
-    async fn pending_approvals(
+    async fn workflow_runs(
         &self,
         repo: &ForgeRepoRef,
         pr: &Value,
-    ) -> Result<Option<Vec<PendingApproval>>> {
+    ) -> Result<Option<(Vec<PendingApproval>, Vec<crate::WorkflowRun>)>> {
         let Some(sha) = pr["head"]["sha"].as_str() else {
             return Ok(None);
         };
@@ -859,6 +859,16 @@ fragment row on PullRequest {{
         else {
             return Ok(None);
         };
+        let runs: Vec<_> = runs
+            .into_iter()
+            .filter(|run| run["head_sha"].as_str().is_none_or(|head| head == sha))
+            .collect();
+        let attempt = |run: &Value| {
+            Some((
+                run["run_number"].as_u64()?,
+                run["run_attempt"].as_u64().unwrap_or(1),
+            ))
+        };
         // A run that a newer one of the same workflow, event and branch
         // replaced can stay held for ever; nobody has to approve it.
         let lineage = |run: &Value| {
@@ -870,18 +880,19 @@ fragment row on PullRequest {{
         };
         let mut newest = std::collections::HashMap::new();
         for run in &runs {
-            if let (Some(lineage), Some(number)) = (lineage(run), run["run_number"].as_u64()) {
+            if let (Some(lineage), Some(number)) = (lineage(run), attempt(run)) {
                 let top = newest.entry(lineage).or_insert(number);
                 *top = (*top).max(number);
             }
         }
 
+        let mut unfinished = Vec::new();
         let mut approvals = Vec::new();
         let mut reads = 0;
         for run in &runs {
             let replaced = lineage(run)
                 .and_then(|lineage| newest.get(&lineage))
-                .zip(run["run_number"].as_u64())
+                .zip(attempt(run))
                 .is_some_and(|(top, number)| number < *top);
             let Some(id) = run["id"].as_u64().filter(|_| !replaced) else {
                 continue;
@@ -896,6 +907,18 @@ fragment row on PullRequest {{
             };
             if run["conclusion"] == "action_required" || run["status"] == "action_required" {
                 approvals.push(held);
+                continue;
+            }
+            let pending = || crate::WorkflowRun {
+                id: held.run_id.clone(),
+                name: held.name.clone(),
+                url: held.url.clone(),
+            };
+            if matches!(
+                run["status"].as_str(),
+                Some("queued" | "requested" | "pending" | "in_progress")
+            ) {
+                unfinished.push(pending());
                 continue;
             }
             if run["status"] != "waiting" {
@@ -921,6 +944,10 @@ fragment row on PullRequest {{
             let deployments = deployments
                 .as_array()
                 .ok_or_else(|| ForgeError::Parse("invalid GitHub pending deployments".into()))?;
+            if deployments.iter().all(waits_only_for_time) {
+                unfinished.push(pending());
+                continue;
+            }
             approvals.extend(
                 deployments
                     .iter()
@@ -931,7 +958,7 @@ fragment row on PullRequest {{
                     }),
             );
         }
-        Ok(Some(approvals))
+        Ok(Some((approvals, unfinished)))
     }
 
     /// The newest time the merge queue dropped the PR without merging it.
@@ -1470,10 +1497,19 @@ impl Forge for GitHubClient {
                 ..PrWatchSignals::default()
             });
         }
+        let rebase_required = optional("rebase", self.rebase_required(repo, &pr).await)?;
+        let (approvals, workflows) =
+            match optional("workflow runs", self.workflow_runs(repo, &pr).await)? {
+                Some((held, unfinished)) => {
+                    (Some(held), crate::WorkflowRuns::Unfinished(unfinished))
+                }
+                None => (None, crate::WorkflowRuns::Unavailable),
+            };
         Ok(PrWatchSignals {
             head_sha: optional_text(&pr["head"], "sha"),
-            rebase_required: optional("rebase", self.rebase_required(repo, &pr).await)?,
-            approvals: optional("approvals", self.pending_approvals(repo, &pr).await)?,
+            rebase_required,
+            approvals,
+            workflows,
             merge_queue: optional("merge queue", self.merge_queue_history(repo, number).await)?,
         })
     }

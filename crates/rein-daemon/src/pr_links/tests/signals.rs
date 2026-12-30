@@ -872,3 +872,91 @@ async fn a_bots_inline_finding_is_always_told() {
     service.poll_once().await;
     assert!(messages(&sink)[0].contains("Handle the error."));
 }
+
+#[tokio::test]
+async fn advisory_pass_waits_for_actions_even_before_the_first_job() {
+    use rein_forge::{WorkflowRun, WorkflowRuns};
+    let (service, source, sink) = watching(|_| {}).await;
+    let run = WorkflowRun {
+        id: "123".into(),
+        name: "test".into(),
+        url: Some("https://github.com/rein/api/actions/runs/123".into()),
+    };
+    source.set(|state| {
+        state.checks = checks(
+            "sha-1",
+            vec![check(
+                "lint",
+                ForgeCheckStatus::Success,
+                Some(false),
+                Some(1),
+            )],
+        );
+        state.signals.workflows = WorkflowRuns::Unavailable;
+    });
+    service.poll_once().await;
+    source.set(|state| state.signals.workflows = WorkflowRuns::Unfinished(vec![run.clone()]));
+    service.poll_once().await;
+    let mut job = check("test", ForgeCheckStatus::InProgress, Some(false), None);
+    job.details_url = Some(format!("{}/job/789", run.url.unwrap()));
+    source.set(|state| state.checks = checks("sha-1", vec![job]));
+    service.poll_once().await;
+    assert_eq!(
+        service
+            .lock_watches()
+            .prs
+            .values()
+            .next()
+            .unwrap()
+            .watchers
+            .values()
+            .next()
+            .unwrap()
+            .seen
+            .baseline
+            .as_ref()
+            .unwrap()
+            .checks
+            .pending,
+        1
+    );
+    assert!(messages(&sink).is_empty());
+    source.set(|state| {
+        state.checks = checks(
+            "sha-1",
+            vec![check(
+                "test",
+                ForgeCheckStatus::Success,
+                Some(false),
+                Some(2),
+            )],
+        );
+        state.signals.workflows = WorkflowRuns::Unfinished(vec![]);
+    });
+    service.poll_once().await;
+    service.poll_once().await;
+    assert_eq!(messages(&sink).len(), 1);
+}
+
+#[test]
+fn a_required_pass_still_counts_while_an_unrelated_workflow_is_queued() {
+    let mut result = checks(
+        "sha-1",
+        vec![check(
+            "build",
+            ForgeCheckStatus::Success,
+            Some(true),
+            Some(2),
+        )],
+    );
+    include_workflows(
+        &mut result,
+        &rein_forge::WorkflowRuns::Unfinished(vec![rein_forge::WorkflowRun {
+            id: "77".into(),
+            name: "other".into(),
+            url: None,
+        }]),
+    );
+    assert_eq!(result.pending, 1);
+    assert!(CheckGate::of(&result).passed());
+}
