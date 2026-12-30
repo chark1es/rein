@@ -987,16 +987,43 @@ fn current_branch(workspace: &Path) -> Option<String> {
     .and_then(|head| git::branch_of_ref(&head))
 }
 
-/// The branch a remote's own `HEAD` names (`refs/remotes/<remote>/HEAD`).
-fn remote_head(workspace: &Path, remote: &str) -> Option<String> {
+// Decide from one successful enumeration. A failed HEAD query must
+// never be taken as permission to try another branch. for-each-ref
+// matches descendants too, so keep only the exact names.
+fn default_from(workspace: &Path, remote: &str, fallback: &str) -> Option<String> {
     let prefix = format!("refs/remotes/{remote}/");
-    git_opt(
+    let head = format!("{prefix}HEAD");
+    let main = format!("{fallback}main");
+    let master = format!("{fallback}master");
+    let refs = git_bytes(
         workspace,
-        &["symbolic-ref", "--quiet", &format!("{prefix}HEAD")],
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(symref)",
+            &head,
+            &main,
+            &master,
+        ],
         STATUS_TIMEOUT,
     )
-    .and_then(|head| head.strip_prefix(&prefix).map(ToOwned::to_owned))
-    .filter(|branch| !branch.is_empty())
+    .ok()?;
+    let mut found = None;
+    for line in std::str::from_utf8(&refs).ok()?.lines() {
+        let (name, target) = line.split_once('\0')?;
+        if name == head && !target.is_empty() {
+            return target
+                .strip_prefix(&prefix)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if name == main {
+            found = Some("main".into());
+        }
+        if name == master && found.is_none() {
+            found = Some("master".into());
+        }
+    }
+    found
 }
 
 /// `git` keeping stdout byte-exact, for NUL-delimited paths.
@@ -1277,26 +1304,7 @@ fn git_paths_exist<const N: usize>(
 
 /// The branch a pull request should target by default.
 pub(crate) fn default_branch(workspace: &Path) -> Option<String> {
-    if let Some(name) = remote_head(workspace, "origin") {
-        return Some(name);
-    }
-    for candidate in ["main", "master"] {
-        if git_opt(
-            workspace,
-            &[
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{candidate}"),
-            ],
-            STATUS_TIMEOUT,
-        )
-        .is_some()
-        {
-            return Some(candidate.to_owned());
-        }
-    }
-    None
+    default_from(workspace, "origin", "refs/heads/")
 }
 
 /// The status of one workspace, blocking.
@@ -1463,7 +1471,7 @@ fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitP
     validate_remote(&remote).ok()?;
     let url = effective_push_url(workspace, &remote)?;
     let tracking = format!("refs/remotes/{remote}/{branch}");
-    let remote_branch_exists = ref_exists(workspace, &tracking);
+    let remote_branch_exists = checked_ref(workspace, &tracking).ok()?;
     let (ahead, behind) = if remote_branch_exists {
         ahead_behind(workspace, &last_seen(workspace, tracking)).unwrap_or((0, 0))
     } else {
@@ -1550,8 +1558,10 @@ fn fetches_elsewhere(
     hosts: &rein_forge::ForgeHosts,
 ) -> bool {
     let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
-    let fetch_repo = fetch_url(workspace, &target.remote)
-        .and_then(detect)
+    let Some(url) = fetch_url(workspace, &target.remote) else {
+        return true;
+    };
+    let fetch_repo = detect(url)
         .or_else(|| configured_fetch_url(workspace, &target.remote).and_then(detect))
         .map(|remote| remote.repo);
     match (&target.repo, &fetch_repo) {
@@ -1602,8 +1612,9 @@ fn pr_candidates(
         seen.push(remote.clone());
         let detect = |url: String| rein_forge::detect_remote(&remote, &url, hosts);
         let Some(repo) = fetch_url(workspace, &remote)
-            .and_then(detect)
-            .or_else(|| configured_fetch_url(workspace, &remote).and_then(detect))
+            .and_then(|url| {
+                detect(url).or_else(|| configured_fetch_url(workspace, &remote).and_then(detect))
+            })
             .map(|remote| remote.repo)
         else {
             continue;
@@ -1737,13 +1748,7 @@ fn ref_exists(workspace: &Path, reference: &str) -> bool {
 /// A remote's default branch: `<remote>/HEAD`, else `<remote>/main` or
 /// `<remote>/master` when the remote has one of them.
 fn remote_default_branch(workspace: &Path, remote: &str) -> Option<String> {
-    if let Some(name) = remote_head(workspace, remote) {
-        return Some(name);
-    }
-    ["main", "master"]
-        .into_iter()
-        .find(|candidate| ref_exists(workspace, &format!("refs/remotes/{remote}/{candidate}")))
-        .map(ToOwned::to_owned)
+    default_from(workspace, remote, &format!("refs/remotes/{remote}/"))
 }
 
 /// The ref a branch named `base` is compared against: the forge's copy
@@ -1759,22 +1764,17 @@ fn base_reference(workspace: &Path, base: &str, remote: Option<&str>) -> Option<
     let remote = remote
         .filter(|remote| !remote.starts_with('-') && !remote.chars().any(char::is_control))
         .map(|remote| format!("refs/remotes/{remote}/"));
-    remote
-        .into_iter()
-        .chain([
-            "refs/remotes/origin/".to_owned(),
-            "refs/heads/".to_owned(),
-            String::new(),
-        ])
-        .map(|prefix| format!("{prefix}{base}"))
-        .find(|candidate| {
-            git_opt(
-                workspace,
-                &["rev-parse", "--verify", "--quiet", candidate],
-                STATUS_TIMEOUT,
-            )
-            .is_some()
-        })
+    for prefix in remote.into_iter().chain([
+        "refs/remotes/origin/".to_owned(),
+        "refs/heads/".to_owned(),
+        String::new(),
+    ]) {
+        let candidate = format!("{prefix}{base}");
+        if checked_ref(workspace, &candidate).ok()? {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// How many commits `HEAD` is ahead of and behind `reference`.

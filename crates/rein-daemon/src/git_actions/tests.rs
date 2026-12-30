@@ -3067,6 +3067,29 @@ mod lock_retry_unix {
     }
 
     #[test]
+    fn an_unreadable_default_does_not_fall_back_to_a_different_branch() {
+        let repo = Repo::new();
+        repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        repo.git(&["update-ref", "refs/remotes/origin/release", "HEAD"]);
+        repo.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/release",
+        ]);
+        assert_eq!(default_branch(repo.path()).as_deref(), Some("release"));
+        let temp = tempfile::tempdir().unwrap();
+        let fake = temp.path().join("git");
+        executable(
+            &fake,
+            "#!/bin/sh\ncase \" $* \" in *' for-each-ref '*|*' symbolic-ref '*) exit 128;; esac\nexec git \"$@\"\n",
+        );
+        with_git(fake, || {
+            assert_eq!(default_branch(repo.path()), None);
+            assert_eq!(remote_default_branch(repo.path(), "origin"), None);
+        });
+    }
+
+    #[test]
     fn a_failed_config_or_ref_read_cannot_redirect_a_push_to_origin() {
         let (repo, _bare) = repo_with_remote();
         let scratch = tempfile::tempdir().unwrap();
@@ -3081,6 +3104,7 @@ mod lock_retry_unix {
             with_git(fake.clone(), || {
                 assert!(push_blocking(repo.path(), true).is_err());
                 assert!(checked_ref(repo.path(), "refs/heads/main").is_err());
+                assert!(base_reference(repo.path(), "main", Some("fork")).is_none());
             });
             assert!(repo.git(&["ls-remote", "origin"]).is_empty());
         }
