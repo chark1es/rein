@@ -8,8 +8,8 @@
  * - `rein-memory-pressure`: the system is short of memory (Android running
  *   low or critical, before Android 14 a moderate or complete trim, an iOS
  *   memory warning). The app lets go of everything it can read again: kept
- *   thread logs other than the ones the person needs, and cached code
- *   highlighting. On Android a renderer the system kills for memory takes the
+ *   thread logs other than the ones the person needs, cached code
+ *   highlighting and rendered Markdown blocks. On Android a renderer the system kills for memory takes the
  *   whole app down with it, so freeing memory early keeps the app alive.
  * - `rein-memory-trim`: Android's `TRIM_MEMORY_BACKGROUND`, which Android 14+
  *   sends after an ordinary trip away from the app. Only read-ahead logs and
