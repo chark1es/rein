@@ -3482,6 +3482,26 @@ mod lock_retry_unix {
     }
 
     #[test]
+    fn an_external_switch_during_new_branch_validation_prevents_the_checkout() {
+        let repo = Repo::new();
+        repo.git(&["branch", "other"]);
+        let fake_dir = tempfile::tempdir().unwrap();
+        let fake = fake_dir.path().join("git");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ncase \" $* \" in *' --quiet refs/heads/new '*) git -C '{}' symbolic-ref HEAD refs/heads/other;; esac\nexec git \"$@\"\n",
+                repo.path().display()
+            ),
+        );
+        let error =
+            with_git(fake, || create_branch_blocking(repo.path(), "new", None)).unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)));
+        assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/other");
+        assert!(!ref_exists(repo.path(), "refs/heads/new"));
+    }
+
+    #[test]
     fn a_switch_after_staging_stops_the_initial_commit_without_a_lock_retry() {
         let repo = Repo::new();
         repo.git(&["branch", "other"]);
@@ -5223,7 +5243,7 @@ fn a_new_branch_keeps_partial_staging_and_untracked_files() {
     let before = porcelain(&repo);
     let head = repo.head();
 
-    create_branch_blocking(repo.path(), "rein/widget").expect("create");
+    create_branch_blocking(repo.path(), "rein/widget", None).expect("create");
     let status = status_blocking(repo.path()).expect("status");
     assert_eq!(status.branch.as_deref(), Some("rein/widget"));
     assert_eq!(status.upstream, None, "it tracks nothing yet");
@@ -5237,11 +5257,11 @@ fn a_new_branch_keeps_partial_staging_and_untracked_files() {
         ("@{-1}", "not a valid branch name"),
         ("", "not a valid branch name"),
     ] {
-        let error = create_branch_blocking(repo.path(), name).expect_err(name);
+        let error = create_branch_blocking(repo.path(), name, None).expect_err(name);
         assert!(error.to_string().contains(why), "{name}: {error}");
     }
     repo.git(&["update-ref", "refs/remotes/origin/theirs", "HEAD"]);
-    let error = create_branch_blocking(repo.path(), "theirs").expect_err("on the remote");
+    let error = create_branch_blocking(repo.path(), "theirs", None).expect_err("on the remote");
     assert!(error.to_string().contains("origin already has"), "{error}");
 }
 
@@ -5252,9 +5272,25 @@ fn a_new_branch_in_a_repository_without_commits_moves_head() {
     repo.git(&["init", "-b", "main"]);
     repo.write("a.txt", "one\n");
     repo.git(&["add", "a.txt"]);
-    create_branch_blocking(repo.path(), "first").expect("create");
+    create_branch_blocking(repo.path(), "first", None).expect("create");
     assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/first");
     assert_eq!(porcelain(&repo), "A  a.txt\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_post_checkout_hook_cannot_redirect_a_publish_chain() {
+    let repo = Repo::new();
+    install_hook(
+        &repo,
+        "post-checkout",
+        "git symbolic-ref HEAD refs/heads/main",
+    );
+    assert!(matches!(
+        create_branch_blocking(repo.path(), "made", None),
+        Err(GitActionError::Conflict(_))
+    ));
+    assert!(ref_exists(repo.path(), "refs/heads/made"));
 }
 
 /// A post-checkout hook that fails does so after git switched.
@@ -5263,7 +5299,7 @@ fn a_new_branch_in_a_repository_without_commits_moves_head() {
 fn a_failing_post_checkout_hook_does_not_hide_the_new_branch() {
     let repo = Repo::new();
     install_hook(&repo, "post-checkout", "exit 3");
-    create_branch_blocking(repo.path(), "made").expect("the branch was made");
+    create_branch_blocking(repo.path(), "made", None).expect("the branch was made");
     assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/made");
 }
 

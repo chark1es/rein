@@ -537,18 +537,21 @@ pub async fn create_branch(
     let branch = name.clone();
     blocking(move || {
         let _writer = Writer::claim(&dir)?;
-        if let Some(expect) = &expect {
-            check_target(&dir, expect, "changed")?;
-        }
-        create_branch_blocking(&dir, &branch)
+        create_branch_blocking(&dir, &branch, expect.as_ref())
     })
     .await?;
     status_for(manager, thread_id, workspace, naming)
         .await
         .map_err(|error| {
             error.with_note(&format!(
-                "The branch {name} was created and is checked out; its status could not be read."
+                "The branch {name} was created; check the current checkout before continuing."
             ))
+        })
+        .and_then(|status| {
+            if status.branch.as_deref() != Some(name.as_str()) {
+                return Err(target_changed());
+            }
+            Ok(status)
         })
 }
 
@@ -3842,64 +3845,71 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
 ///
 /// `checkout -b` without a start point moves only `HEAD`: hunks chosen with
 /// `git add -p`, untracked files and an unborn branch all come along.
-fn create_branch_blocking(workspace: &Path, name: &str) -> Result<(), GitActionError> {
-    let name = name.trim();
+fn create_branch_blocking(
+    workspace: &Path,
+    name: &str,
+    expect: Option<&GitTarget>,
+) -> Result<(), GitActionError> {
     validate_new_branch(workspace, name)?;
+    let budget = CommitBudget::start();
+    let source = commit_target(workspace, &budget)?;
+    if let Some(pin) = expect {
+        check_captured(workspace, &source, pin, "changed")?;
+    }
     let status = status_blocking(workspace)?;
     refuse_in_progress(workspace, &status, "creating a branch")?;
-    let Some(from) = status.branch else {
+    if status.branch.is_none() {
         return Err(GitActionError::Conflict(
             "the workspace has a detached HEAD; check out a branch first".into(),
         ));
+    }
+    let recheck = || {
+        if checked_ref(workspace, &format!("refs/heads/{name}"))? {
+            return Err(GitActionError::InvalidRequest(format!(
+                "a branch named {name} already exists; choose another name"
+            )));
+        }
+        if let Some(target) = &status.push_target
+            && checked_ref(workspace, &format!("refs/remotes/{}/{name}", target.remote))?
+        {
+            return Err(GitActionError::InvalidRequest(format!(
+                "{} already has a branch named {name}; choose another name",
+                target.remote
+            )));
+        }
+        if let Some(pin) = expect {
+            check_target(workspace, pin, "changed")?;
+        }
+        ensure_commit_target(workspace, &source, &budget, "creating a branch")
     };
-    if checked_ref(workspace, &format!("refs/heads/{name}"))? {
-        return Err(GitActionError::InvalidRequest(format!(
-            "a branch named {name} already exists; choose another name"
-        )));
-    }
-    if let Some(target) = &status.push_target
-        && checked_ref(workspace, &format!("refs/remotes/{}/{name}", target.remote))?
-    {
-        return Err(GitActionError::InvalidRequest(format!(
-            "{} already has a branch named {name}; choose another name",
-            target.remote
-        )));
-    }
-    let budget = CommitBudget::start();
     let index = git::run_path_with_timeout(
         workspace,
         ["rev-parse", "--path-format=absolute", "--git-path", "index"],
         budget.read()?,
     )
     .map_err(GitActionError::Git)?;
-    let switched = git_write_input(
+    recheck()?;
+    let switched = git_write_output(
         workspace,
         &["checkout", "--quiet", "--no-track", "-b", name],
         None,
         |output| git::died_on_index_lock(output, &index),
-        || {
-            if current_branch(workspace).as_deref() != Some(from.as_str()) {
-                return Err(GitActionError::Conflict(
-                    "another git process changed the branch while rein waited for it; check the workspace, then try again".into(),
-                ));
-            }
-            Ok(())
-        },
+        recheck,
         &budget,
-    );
-    match switched {
-        Ok(_) => Ok(()),
-        // A post-checkout hook that fails sets git's exit status after the
-        // branch was made and checked out.
-        Err(error) if current_branch(workspace).as_deref() == Some(name) => {
+    )?;
+    let active = current_branch(workspace).as_deref() == Some(name);
+    match git::into_text(switched) {
+        Ok(_) if active => Ok(()),
+        Ok(_) => Err(target_changed()),
+        // A post-checkout hook can fail after Git created and switched.
+        Err(error) if active => {
             tracing::warn!(%error, "a branch was created, but git reported a failure after it");
             Ok(())
         }
-        Err(GitActionError::Git(message)) => Err(GitActionError::Git(format!(
+        Err(message) => Err(GitActionError::Git(format!(
             "git could not create {name}: {}",
             tail(&message)
         ))),
-        Err(error) => Err(error),
     }
 }
 
