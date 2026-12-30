@@ -331,6 +331,12 @@ worktree, a target that is now a folder, a failed unlink and a failed write
 refuse or roll back the whole rewind. A failed `git` read is never read as a
 deletion.
 
+For both restore and rollback, rein writes the replacement beside the original and
+renames it into place after flushing the file with its permissions. It also stages
+replacement symlinks and compares their targets exactly, including a final slash.
+A short write leaves the previous file intact. After a crash, rein skips files it
+already put back and refuses to overwrite an edit it cannot account for.
+
 The answer reports what the restore really did: it says files were restored only
 when it wrote or removed at least one path. A path that already holds the
 checkpoint's bytes and mode is neither rewritten nor counted, so a turn that
@@ -350,9 +356,12 @@ the worktree is not checked out. A journal that cannot be read is not treated as
 uncommitted restore: recovery refuses to roll anything back, keeps the journal,
 shows the error on its thread (the journal's name carries the thread id, so it
 is still known) and carries on booting, so one bad journal never keeps the whole
-daemon down. The workspace is reserved from the first file write through the
-commit, so a thread or agent session that would start there waits or is
-refused.
+daemon down. If rein cannot list the journals or identify a checkout, it holds
+all checkouts and retries the scan automatically. Check access to the journal
+folder and reconnect any missing drive. A slow recovery continues in the
+background with its checkout reserved. If a restore fails, back up your edits,
+check the error in the thread or daemon log, correct the problem and restart
+rein. The journal stays in place so recovery can resume.
 
 The switch stays off by default while the file restore is still being hardened.
 A restore keeps the file's own permission bits and git's executable bit only, so

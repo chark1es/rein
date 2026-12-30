@@ -22603,10 +22603,14 @@ Read supervisor ownership before releasing parked prompts, restoring PR watches 
 the snapshot protection list. Store the request ID separately from each supervisor record.
 An unreadable older record with no independent key blocks keyed retries by its parent.
 PR watch replacement preserves unreadable rows. A failed initial read cannot authorize
-a replacement of existing watches.
+a replacement of existing watches. Report an unknown count when a watch cannot be decoded.
+An explicit stop or unlink deletes the exact key in the same transaction as the snapshot.
+Stop an unreadable watch before watching again so the old grant cannot be guessed.
 
 Before deleting an old summary, decode the newest one for its owner. Only known terminal
 workflow states qualify for pruning. A missing mount cannot retire checkout tracking.
+Keep the tracking row even if a deleted repository was the only entry in its parent.
+An empty mount point looks the same and the row has no independent identity for the parent.
 Record a worktree as kept before starting recursive deletion so interruption leaves the
 surviving files alone. Live restore rollback uses the same content, mode and link checks
 as recovery after restart.
@@ -22619,6 +22623,10 @@ operation. Compaction skips only those threads and their known references. Curso
 over kept rows, so earlier deltas and tool calls can remain after repair. Snapshot cleanup
 keeps the held manifests, their blobs and checkpoint refs. A move checks every descendant,
 while a finished child with no outstanding delivery or stop releases its parent.
+A damaged side chat alone owes no delegated work. Its parent can settle. An otherwise
+healthy thread held by an unreadable supervisor record appears in recovery, where retry
+can make its history readable without enabling its controls. Export omits events naming
+a different thread and retry refuses them.
 
 Only a local app or a fully authorised client can see the recovery count, inspect a saved
 thread, read its export or retry it. Retry decodes the saved row, provider turns, lifecycle log
@@ -22633,8 +22641,25 @@ cursor and retry interval.
 
 An unresolved file restore holds its checkout across startup. Rollback requires evidence
 that each file is still as the restore left it or already back to its original state.
-Older journals can prove only the original state. An incomplete snapshot inventory
-defers shared blob and orphan reference deletion.
+Older journals can prove only the original state. Compare exact link targets. Stage each
+replacement beside its destination, flush the file with its mode, rename and flush the
+directory. This applies in both directions. Shutdown can interrupt rollback between files.
+The next attempt skips completed paths and rechecks the others before writing.
+
+If the restore directory cannot be listed or a journal has no identifiable checkout,
+hold all checkouts and retry the scan in the background. Install every individual hold
+before releasing the global one. Only restores and running turns block Git actions on
+that account. An incomplete snapshot inventory defers blob and orphan reference deletion.
+Remove abandoned folders with absent or empty manifests after maximum retention unless
+their thread is held. Ignore stray files and keep nonempty unreadable manifests.
+
+Unfinished clone checks, legacy checkout identification and interrupted restore work
+share the workspace startup deadline. Late clone and legacy records wait until the next
+start. A single ordered recovery task continues with its holds after the deadline.
+Skip unfinished create cleanup when there is no record or a workspace probe is outstanding.
+With an actual pending create and completed probes, cleanup still waits for Git and path
+resolution. A new stall or an unprobed destination can still delay startup there. Running
+that deletion after startup could race a new thread using the same checkout.
 
 Workflow steps keep their checkpoints and pending stops while their targets cannot be read.
 Pull request watches stay dormant and an explicit removal also removes a dormant watch.
