@@ -15,7 +15,7 @@ import { RefreshButton } from "@/components/common/RefreshButton";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
-import { noteAccountRemoved, noteAccountsAdded } from "@/features/forge/removedAccounts";
+import { noteAccountsAdded } from "@/features/forge/removedAccounts";
 import { baseUrlsMatch, type ForgeAccounts, ForgeApi, forgeLabel } from "@/features/forge/store";
 import { forgetIssueEdits } from "@/features/issues/issueEdits";
 import { EachComputer } from "@/features/settingsScope/ScopedPage";
@@ -798,7 +798,6 @@ function ComputerForges({ computer }: { computer: string }) {
             other.forge === account.forge &&
             baseUrlsMatch(account.forge, other.base_url, account.base_url),
         );
-      noteAccountRemoved(account.account_id);
       forgetAccountDrafts(account.account_id, alone ? account : null);
       forgetIssueEdits(account.account_id);
       pushToast({
