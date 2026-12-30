@@ -21520,8 +21520,9 @@ for setup, open a preview when an action launches, and name branches by kind of 
 - **Stop follows the turn that owns the preparation.** A turn restoring a checkout cancels
   its Git process group and waits for the existing ownership-checked rollback. The branch and
   any files that cannot safely be removed stay. Once the thread owns the checkout, Stop ends
-  its automatic setup terminal and skips later steps. The checkout and any setup output stay
-  available for inspection. A normal turn completion leaves async actions running.
+  a setup step that its first turn waits for, and skips the ones after it. The checkout and any setup output stay
+  available for inspection. A step that nothing waits for, as an install or a dev server beside a working agent,
+  goes on: that Stop is for the agent.
 - **The page opens where the person is.** The device that launched the action waits for the port in
   the thread's own server list (ADR-158) and opens it as a clicked `localhost` link. An automatic run
   opens it only where that thread is on screen, and never an address outside the computer.

@@ -1142,6 +1142,19 @@ describe("foldEvent", () => {
     expect(JSON.stringify(foldEvent(before, { ...event, public_answer: true }))).toContain(
       "untagged-value",
     );
+    // What was chosen from the card itself is no secret.
+    const choices = foldEvent(createThreadLog(), {
+      type: "approval_requested",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      approval_id: "ask",
+      subagent_id: null,
+      kind: "question",
+      prompt: "Which one?",
+      options: [{ id: "a", label: "The first" }],
+    });
+    const chosen = foldEvent(choices, { ...event, option_id: "a" });
+    expect(chosen.turns[0]?.items[0]).toMatchObject({ answers: [["The first"]] });
   });
 
   describe("a question that was answered (ADR-315)", () => {

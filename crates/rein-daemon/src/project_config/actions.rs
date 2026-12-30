@@ -937,7 +937,7 @@ impl ProjectActions {
         // Setup belongs to a thread that is still working: once it settles,
         // the steps still waiting their turn never start (a dev server that
         // stops on settle must not outlive the settle).
-        let guard = SetupGuard {
+        let mut guard = SetupGuard {
             settles: lock(&self.runs).settles(&thread_id),
             stop,
             thread_id: thread_id.clone(),
@@ -956,7 +956,14 @@ impl ProjectActions {
         for (config, blocking, _) in &setups {
             self.run_setup(config, blocking, &thread_id, &guard).await;
         }
+        let stopped = guard.stop.as_ref().is_some_and(|stop| stop.stopped());
         first_turn();
+        if stopped {
+            return;
+        }
+        // Nothing waits for these any more. A Stop is now for the agent, and
+        // neither an install nor a dev server beside it goes with that.
+        guard.stop = None;
         for (config, _, others) in &setups {
             self.run_setup(config, others, &thread_id, &guard).await;
         }
@@ -1102,13 +1109,10 @@ impl crate::threads::WorktreeHook for ProjectActions {
         first_turn: Option<crate::threads::SetupHold>,
         stop: crate::threads::SetupStop,
     ) {
-        self.setup_batch(
-            thread_id.clone(),
-            worktrees,
-            move || drop(first_turn),
-            Some(stop),
-        )
-        .await;
+        // After a restore no turn waits, and no later message runs the setup again.
+        let stop = first_turn.is_some().then_some(stop);
+        self.setup_batch(thread_id.clone(), worktrees, move || drop(first_turn), stop)
+            .await;
     }
 }
 
@@ -1761,6 +1765,42 @@ mod tests {
             assert_eq!(install.skipped, Some(ProjectActionSkip::Stopped));
             assert!(named(&runs, "Later").is_none());
             assert!(path.join(PROJECT_CONFIG_FILE).exists());
+        }
+
+        /// A Stop is for the agent once it works: what runs beside it goes on.
+        #[tokio::test]
+        async fn stopping_the_agent_leaves_a_step_that_nothing_waits_for() {
+            let fixture = fixture_with(
+                |outside| serde_json::json!({"scripts": [
+                    {"name": "Server", "command": wait_for_go(outside), "runOnWorktreeCreate": true},
+                    {"name": "Later", "command": "touch later", "runOnWorktreeCreate": true}
+                ]}),
+                SETTLE_ACTION_TIMEOUT,
+            )
+            .await;
+            fixture.approve();
+            let (thread, path) = fixture.thread(true).await;
+            fixture
+                .until("the server starts", |runs| {
+                    named(runs, "Server").is_some_and(|run| run.terminal_id.is_some())
+                })
+                .await;
+            // The turn may have ended by itself.
+            let _ = fixture.manager.interrupt(&thread).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let runs = fixture.actions.runs(None);
+            let server = named(&runs, "Server").unwrap();
+            assert!(
+                server.exit.is_none() && server.skipped.is_none(),
+                "{server:?}"
+            );
+            std::fs::write(fixture.outside.path().join("go"), "").unwrap();
+            fixture
+                .until("the next step ends", |runs| {
+                    named(runs, "Later").is_some_and(|run| run.exit.is_some())
+                })
+                .await;
+            assert!(path.join("later").exists());
         }
 
         /// A blocking step that may not run does not strand the thread.

@@ -207,6 +207,9 @@ export function deviceImageOf(attachment: SavedAttachment): string | null {
 function protectAnswer(item: Extract<TurnItem, { kind: "approval" }>) {
   if (item.answers === undefined || item.questions?.length || item.publicAnswer === true)
     return item;
+  // One of the choices that were on the card is no secret.
+  const labels = new Set(item.options.map(({ label }) => label));
+  if (item.answers.flat().every((answer) => labels.has(answer))) return item;
   return { ...item, publicAnswer: false, answers: [] };
 }
 
