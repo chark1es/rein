@@ -22096,7 +22096,8 @@ That accident was also the only thing that kept the tab current.
    is, from the IDE as well and also one the turn created. It is asked for once more with the next list, as it can
    have grown only for a moment. A first load, or a reload after a revert, still switches Revert off until it lands.
 5. **A diff is read when it nears the view**, within one panel height, still four at a time on one connection, over all
-   comparisons: who scrolls on fast waits for a free place, and the newest go first. Until then the
+   comparisons: who scrolls on fast waits for a free place, and the newest go first. A request without an answer
+   gives its place up after three seconds, so that a folder that hangs holds back no other. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
    IDE (`diffPages.ts`).
 6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes
