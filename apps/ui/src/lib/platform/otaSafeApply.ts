@@ -10,7 +10,8 @@
  * - no upload is under way ({@link holdBusy});
  * - nothing unsaved lives only in this page ({@link addBusyCheck}), such as a
  *   file edited in the IDE;
- * - no text field with something typed in it has the focus;
+ * - no text field with something typed in it has the focus, and none on the page
+ *   holds words that are kept nowhere else (`typedWords.ts`);
  * - the app was not left for a hand-off that comes back to this page: the
  *   sign-in browser ({@link noteHandOff}, called by `openExternalUrl`) or a
  *   file picker;
@@ -129,6 +130,8 @@ export type SafeApplyEnvironment = {
   >;
   /** Switches to the staged interface, if there is one. */
   apply: () => void;
+  /** Whether a field holds typed words that are nowhere else. */
+  holdsWords?: () => boolean;
   now?: () => number;
   /** Runs `run` after `ms`; returns a cancel function. */
   schedule?: (run: () => void, ms: number) => () => void;
@@ -149,12 +152,13 @@ const INPUT_EVENTS = ["pointerdown", "keydown", "touchstart"] as const;
 export function watchSafeApply({
   document,
   apply,
+  holdsWords = () => false,
   now = Date.now,
   schedule = scheduleTimeout,
 }: SafeApplyEnvironment): () => void {
   let hiddenAt: number | null = document.visibilityState === "hidden" ? now() : null;
   pageHidden = hiddenAt !== null;
-  const safe = () => !isBusy() && !composing(document.activeElement);
+  const safe = () => !isBusy() && !holdsWords() && !composing(document.activeElement);
   const cancel = () => {
     const stop = cancelWaiting;
     cancelWaiting = null;

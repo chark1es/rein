@@ -25,7 +25,7 @@ function page() {
   return { doc, show };
 }
 
-function setup() {
+function setup(holdsWords?: () => boolean) {
   const { doc, show } = page();
   let clock = 1_000_000;
   let applied = 0;
@@ -36,6 +36,7 @@ function setup() {
       applied += 1;
     },
     now: () => clock,
+    ...(holdsWords ? { holdsWords } : {}),
     schedule: (run, ms) => {
       const timer = { run, ms, live: true };
       timers.push(timer);
@@ -112,6 +113,17 @@ describe("applying a downloaded interface at a safe return", () => {
     doc.activeElement = { tagName: "TEXTAREA", value: "  " } as unknown as Element;
     away(OTA_APPLY_AWAY_MS);
     expect(applied()).toBe(1);
+  });
+
+  it("waits while words typed somewhere on the page are kept nowhere else", () => {
+    let held = true;
+    const { away, applied, stop } = setup(() => held);
+    away(OTA_APPLY_AWAY_MS);
+    expect(applied()).toBe(0);
+    held = false;
+    away(OTA_APPLY_AWAY_MS);
+    expect(applied()).toBe(1);
+    stop();
   });
 
   it("skips the return from a sign-in browser or a file picker", () => {

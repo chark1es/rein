@@ -842,6 +842,8 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   };
 
   const textareaProps = {
+    // What is typed here is a stored draft: a reload brings it back.
+    "data-kept-words": "",
     "aria-autocomplete": "list" as const,
     "aria-controls": menu ? listId : undefined,
     "aria-activedescendant":

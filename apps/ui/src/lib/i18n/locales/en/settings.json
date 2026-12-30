@@ -2310,7 +2310,13 @@
       "top_level": "Top level only",
       "none": "None"
     },
-    "withdraw": "Withdraw approval"
+    "withdraw": "Withdraw approval",
+    "conflict": {
+      "title": "Changed on another device",
+      "body": "{{setting}} is {{theirs}} by now. Replace that with {{yours}}?",
+      "inherited": "inherited",
+      "replace": "Replace"
+    }
   },
   "capture": {
     "title": "Window capture",

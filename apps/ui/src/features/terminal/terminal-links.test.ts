@@ -64,6 +64,9 @@ describe("file positions in output", () => {
     ['  File "src/a.py", line 4, in main', "src/a.py", 4, 'File "src/a.py", line 4'],
     ["C:\\repo\\src\\a.rs:9:1: warning", "C:\\repo\\src\\a.rs", 9, null],
     ["main.go:3: undefined: x", "main.go", 3, "main.go:3"],
+    ["at Page (app/[id]/(shop)/page.tsx:9:1)", "app/[id]/(shop)/page.tsx", 9, null],
+    ["app/(shop)/a(1).tsx(12,5): error", "app/(shop)/a(1).tsx", 12, "app/(shop)/a(1).tsx(12,5)"],
+    ["src/100%25/what?#1.ts:7", "src/100%25/what?#1.ts", 7, "src/100%25/what?#1.ts:7"],
   ])("finds the one in %s", (text, path, line, linked) => {
     const [found, ...rest] = fileMentions(text);
     expect(rest).toEqual([]);
@@ -213,6 +216,16 @@ describe("terminal file links in a folder with spaces", () => {
     expect(found?.[0]?.range).toEqual({ start: { x: 5, y: 1 }, end: { x: 4, y: 3 } });
     expect(open(found?.[0])).toEqual(["src/x.ts", 12]);
   });
+
+  it.each(["a#1.ts", "a?.ts", "a%20b.ts", "a(1)/b.ts", "[id].ts"])(
+    "reads %s as the name it is",
+    async (name) => {
+      const files = [`src/${name}`, "src/a", "src/a b.ts"];
+      const found = await links(`/work/My App/src/${name}:7`, files);
+      expect(found).toHaveLength(1);
+      expect(open(found?.[0])).toEqual([`src/${name}`, 7]);
+    },
+  );
 
   it("links nothing for a missing one, even if a part of its path exists", async () => {
     expect(await links("/work/My App/src/gone.ts:12", ["App/src/gone.ts"])).toEqual([]);

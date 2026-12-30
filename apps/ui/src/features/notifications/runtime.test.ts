@@ -1111,6 +1111,21 @@ describe("an alert whose thread is opened on another device", () => {
     expect(h.dismissed).toEqual([]);
   });
 
+  it("stays when the thread's first summary comes after it, and goes on the next visit", async () => {
+    vi.useFakeTimers();
+    const h = harness({ threads: {} });
+    h.runtime.start();
+    h.emit(approvalRequested(THREAD));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(1);
+    // Opened yesterday; the alert is not read by that.
+    h.updateState({ threads: rows({ [THREAD]: at(1) }) });
+    h.updateState({ threads: rows({ [THREAD]: at(1) }) });
+    expect(h.dismissed).toEqual([]);
+    h.updateState({ threads: rows({ [THREAD]: at(5) }) });
+    expect(h.dismissed).toEqual([`thread:${THREAD}`]);
+  });
+
   it("counts from the newer alert when one replaced it", async () => {
     const h = await alerted();
     h.updateState({

@@ -32,6 +32,11 @@ export class CommentPages {
     return { comments, next };
   }
 
+  /** The pane goes, or reads another way: nothing more is asked for what is on its way. */
+  stop(): void {
+    this.round += 1;
+  }
+
   /** Reads one more page; `take` gets it unless the issue is read again by then. */
   async more<T>(read: () => Promise<T>, take: (page: T) => void): Promise<void> {
     const { round } = this;
