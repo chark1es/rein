@@ -23478,3 +23478,45 @@ it or takes it over like any other.
   threads start in, and the last project drafted in, follow the same rule.
 - **Which folders are closed in the sidebar, and their own order, still go by host name and path.** That is how the
   list looks, not words, and a name shared by two computers only folds a folder on both.
+
+## ADR-314: Search hits identify their source and pickers can answer during a scan
+
+**Status:** accepted. Extends ADR-110, ADR-209, ADR-256 and ADR-301.
+
+### Context
+
+Two replies can contain the same words. A quote alone cannot identify which one the person chose.
+A fresh path index can take a whole walk, a comparison can list thousands of branches and one
+linked folder can lead to a drive that is offline. Moving work off the command loop leaves the
+person waiting for the last operation.
+
+### Decision
+
+The daemon advertises `search_details` in hello. Each capability below is optional. Older apps
+still receive complete file and branch answers within the existing result limits.
+
+- A message hit includes the turn and item when known. Find should load earlier pages until it
+  reaches that item in that turn of that thread, select the occurrence in the quote and abandon
+  the jump on an edit to the query, a rewind or a change of thread. Use text alone on older hosts.
+- With `progressive` set, a file query waits up to 75 ms for the shared walk. While `scanning`
+  is true, show the previous list's matches or a prefix of the first walk. Repeat the latest
+  visible query with backoff even if the text stays the same. Only `truncated` describes a cap.
+  A path offered during a refresh may have disappeared. Opening it always checks access and
+  resolves it again. Keep three lists. An early copy holds at most 16,384 paths and 2 MiB.
+- The comparison picker can ask on opening for a `query` and `limit`. The daemon filters before
+  paging, up to 200 names, and returns the current and default branches separately. At most
+  three sorted snapshots are reused for 30 seconds, each built from up to 100,000 refs and 8 MiB
+  of names. A `next_cursor` belongs to one snapshot and filter. On conflict, start at page one.
+- A cached directory has both a canonical path and an open file identity. The daemon checks both
+  after waiting. Clients must discard answers for a previous connection, computer, workspace,
+  query or page. Without the hello flag, omit the new request fields.
+- Folder browsing gives links and Git badges separate budgets. The worker holds its permit until
+  the operating system returns, even if a deadline passes or a client disconnects. Callers can
+  retry. An offline drive can still occupy a worker. It cannot create an unlimited backlog.
+
+### Consequences
+
+A slow link or badge can be absent until the folder is opened again. The picker must pass the
+original path through on selection, drop, Enter and blur. An empty input still opens home.
+The daemon refuses a selected or canonical folder ending in whitespace while clients trim
+workspace keys. That keeps two differently named folders from sharing a project or draft.
