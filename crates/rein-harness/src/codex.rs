@@ -1851,13 +1851,13 @@ fn spawn_stdout_reader(
                 Inbound::Raised(capacity::Raised::Frame(frame)) => {
                     (Ok(Some(frame.to_string())), true)
                 }
-                Inbound::Raised(capacity::Raised::SteerAnswered { tag, accepted }) => {
+                Inbound::Raised(capacity::Raised::SteerAnswered { tag, refused }) => {
                     let mut events: Vec<HarnessEvent> = {
                         let mut state = lock(&shared);
                         let retry_waits = state.capacity_wake.is_some();
                         let mut events: Vec<HarnessEvent> = state
                             .held_steers
-                            .answered(&tag, accepted, retry_waits)
+                            .answered(&tag, refused, retry_waits)
                             .into_iter()
                             .collect();
                         // The turn ended while this one was written: the
@@ -4664,7 +4664,8 @@ done
     async fn steers_during_the_backoff_reach_the_replacement_in_order() {
         let mut fake = Fake::start(
             RETRY_RUNS,
-            r#"if [ "$s" -ge 2 ]; then finish "turn-$n"; fi"#,
+            r#"printf '{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-%s","item":{"type":"userMessage","clientUserMessageId":"qm_%s"}}}\n' "$n" "$s"
+              if [ "$s" -ge 2 ]; then finish "turn-$n"; fi"#,
             Duration::from_millis(300),
         )
         .await;
@@ -4683,6 +4684,8 @@ done
         );
         let steers = fake.frames("turn/steer");
         assert_eq!(steers.len(), 2, "{steers:?}");
+        assert_eq!(steers[0]["params"]["clientUserMessageId"], "qm_1");
+        assert_eq!(steers[1]["params"]["clientUserMessageId"], "qm_2");
         for (steer, text) in steers.iter().zip(["first", "second"]) {
             assert_eq!(steer["params"]["expectedTurnId"], "turn-2");
             assert_eq!(steer["params"]["input"][0]["text"], text, "{steer}");
@@ -4690,10 +4693,9 @@ done
         let _ = fake.session.shutdown().await;
     }
 
-    /// A replacement that ends while a held steer is being written: the
-    /// steer's answer still goes out before the end.
+    /// Acknowledging the RPC alone does not prove the item was delivered.
     #[tokio::test]
-    async fn a_steer_answered_after_the_replacement_ended_comes_first() {
+    async fn a_replacement_that_ends_without_an_echo_leaves_the_steer_uncertain() {
         let mut fake = Fake::start(
             RETRY_RUNS,
             r#"finish "turn-$n""#,
@@ -4704,7 +4706,7 @@ done
         assert_eq!(fake.steer("also this", "qm_1").await, SteerWrite::Pending);
         let events = fake.until_completed().await;
         assert_eq!(completions(&events), vec![TurnStatus::Completed]);
-        assert_eq!(receipts(&events), vec![("qm_1".to_owned(), true, true)]);
+        assert!(receipts(&events).is_empty(), "{events:?}");
         let _ = fake.session.shutdown().await;
     }
 
