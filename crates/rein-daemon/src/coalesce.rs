@@ -277,6 +277,18 @@ where
         }
     }
 
+    /// Picker keys own open directory handles. Release expired keys
+    /// without waiting for another request to trigger capacity eviction.
+    pub(crate) fn expire(&self, now: Instant) {
+        self.lock().retain(|_, slot| {
+            slot.running.is_some()
+                || slot
+                    .done
+                    .as_ref()
+                    .is_some_and(|done| now.saturating_duration_since(done.at) < self.ttl)
+        });
+    }
+
     /// How many keys are kept (for tests).
     #[cfg(test)]
     pub fn len(&self) -> usize {

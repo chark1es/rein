@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { McpRequest, ToolCall } from "@/gen";
 import type { EventEnvelope } from "@/lib/client/types";
@@ -156,6 +156,66 @@ describe("an app's frame", () => {
     expect(appHeightAt("desk/thr_1", "call_w", 400)).toBe(900);
     expect(appHeightAt("desk/thr_1", "call_w", 500)).toBeNull();
     expect(appHeight("desk/thr_1", "call_w")).toBe(900);
+  });
+
+  describe("whose place changes its width before its document is there", () => {
+    let resize: (width: number) => void = () => undefined;
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+        width: 700,
+      } as DOMRect);
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(tell: (entries: unknown[]) => void) {
+            resize = (width) => tell([{ contentRect: { width } }]);
+          }
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        },
+      );
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    });
+
+    /** Opens it at 700, moves it to `width` while it loads, then lets the document come. */
+    async function movedTo(width: number, id: string) {
+      let deliver: (reply: unknown) => void = () => undefined;
+      setAppSenderForTests(
+        () =>
+          new Promise((resolve) => {
+            deliver = resolve as (reply: unknown) => void;
+          }),
+      );
+      const container = await render(
+        <McpAppFrame threadId="desk/thr_1" toolCall={{ ...call, tool_call_id: id }} />,
+      );
+      expect(container.querySelector<HTMLElement>(".q-skel")?.style.height).toBe("640px");
+      await act(async () => resize(width));
+      const place = container.querySelector<HTMLElement>(".q-skel")?.style.height;
+      await act(async () => deliver(documentReply));
+      await settle();
+      return { app: container.querySelector("iframe"), place };
+    }
+
+    it("takes the height kept for the new width", async () => {
+      rememberAppHeight("desk/thr_1", "call_both", 900, 400);
+      rememberAppHeight("desk/thr_1", "call_both", 640, 700);
+      const { app, place } = await movedTo(400, "call_both");
+      expect(place).toBe("900px");
+      expect(app?.style.height).toBe("900px");
+      expect(app?.hasAttribute("data-waiting")).toBe(false);
+    });
+
+    it("waits for the app's own height where none is kept for it", async () => {
+      rememberAppHeight("desk/thr_1", "call_one", 640, 700);
+      const { app } = await movedTo(400, "call_one");
+      expect(app?.hasAttribute("data-waiting")).toBe(true);
+      expect(app?.hasAttribute("inert")).toBe(true);
+    });
   });
 
   it("is not seen at a guessed height, and not hidden for good when it never says one", async () => {

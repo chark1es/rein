@@ -6,6 +6,7 @@
  * in none before the account is read. Signing out forgets exactly these. A
  * computer added over SSH is not the account's and is not here (ADR-142).
  */
+import { changeKey, readKey, textsIn } from "@/lib/sharedKey";
 import { signedOutElsewhere } from "@/lib/store/cache/instance";
 
 const KEY = "rein.remote.tickets";
@@ -20,14 +21,7 @@ function storage(): Storage | null {
   }
 }
 
-function read(): string[] {
-  try {
-    const parsed: unknown = JSON.parse(storage()?.getItem(KEY) ?? "[]");
-    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === "string") : [];
-  } catch {
-    return [];
-  }
-}
+const read = (): string[] => textsIn(readKey(KEY) ?? null);
 
 /**
  * Names the computer a ticket is about to be kept for. False when another tab
@@ -36,13 +30,11 @@ function read(): string[] {
 export function keepTicketFor(machineId: string): boolean {
   if (signedOutElsewhere()) return false;
   named.add(machineId);
-  const stored = read();
-  if (stored.includes(machineId)) return true;
-  try {
-    storage()?.setItem(KEY, JSON.stringify([...stored, machineId]));
-  } catch {
-    // This page still knows it.
-  }
+  // Not stored, this page still knows it.
+  changeKey(KEY, (stored) => {
+    const ids = textsIn(stored);
+    return ids.includes(machineId) ? stored : JSON.stringify([...ids, machineId]);
+  });
   return true;
 }
 
@@ -50,11 +42,11 @@ export function ticketMachineIds(): string[] {
   return [...new Set([...read(), ...named])];
 }
 
-/** Their tickets are forgotten. */
+/** Their tickets are forgotten. The stored list is the next account's once another tab signed out. */
 export function clearTicketMachines(): void {
   named.clear();
   try {
-    storage()?.removeItem(KEY);
+    if (!signedOutElsewhere()) storage()?.removeItem(KEY);
   } catch {
     // Nothing was stored either.
   }

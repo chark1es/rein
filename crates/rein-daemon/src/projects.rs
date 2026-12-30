@@ -74,6 +74,23 @@ struct Unfinished {
     fresh: bool,
 }
 
+/// A late reply has no authority to forget a clone. Its marker is still
+/// required before a retry can reclaim anything at the same path.
+pub(crate) struct PendingClones(std::sync::mpsc::Receiver<Unfinished>);
+
+impl PendingClones {
+    pub(crate) fn finish(self, service: &ProjectService) {
+        let mut records = lock(&service.unfinished);
+        let before = records.len();
+        for gone in self.0.try_iter() {
+            records.retain(|record| record != &gone);
+        }
+        if records.len() != before {
+            service.save_unfinished(&records);
+        }
+    }
+}
+
 /// One background clone.
 struct CloneJob {
     clone: ProjectClone,
@@ -95,9 +112,13 @@ pub struct ProjectService {
     /// The managed folder the person chose; `None` is `~/rein`.
     managed_root: std::sync::Mutex<Option<PathBuf>>,
     clones: std::sync::Mutex<BTreeMap<String, CloneJob>>,
+    // Serializes destination reservation with reclaim, never with Cancel.
+    destinations: std::sync::Mutex<()>,
     /// [`UNFINISHED_FILE`], as loaded and kept up to date.
     unfinished: std::sync::Mutex<Vec<Unfinished>>,
     clone_events: broadcast::Sender<ProjectCloneEvent>,
+    #[cfg(test)]
+    clone_config: Option<PathBuf>,
     stall_timeout: Duration,
     fs: Option<Arc<crate::fs::FsService>>,
 }
@@ -127,19 +148,11 @@ impl ProjectService {
     pub fn open_with_home(data_dir: &Path, host: HostId, home: PathBuf) -> anyhow::Result<Self> {
         let path = data_dir.join(FILE);
         let file: ProjectsFile = crate::atomic_file::read_json(&path)?.unwrap_or_default();
-        let recorded: Vec<Unfinished> = std::fs::read(data_dir.join(UNFINISHED_FILE))
+        let unfinished: Vec<Unfinished> = std::fs::read(data_dir.join(UNFINISHED_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        // A record whose folder is gone has nothing left to reclaim; a folder
-        // made there later is someone else's.
-        let unfinished: Vec<Unfinished> = recorded
-            .iter()
-            .filter(|leftover| leftover.path.exists())
-            .cloned()
-            .collect();
-        let pruned = unfinished.len() != recorded.len();
-        let service = Self {
+        Ok(Self {
             path,
             host,
             home,
@@ -147,14 +160,41 @@ impl ProjectService {
             unfinished: std::sync::Mutex::new(unfinished),
             managed_root: std::sync::Mutex::new(file.managed_root.map(PathBuf::from)),
             clones: std::sync::Mutex::new(BTreeMap::new()),
+            destinations: std::sync::Mutex::new(()),
             clone_events: broadcast::channel(256).0,
+            #[cfg(test)]
+            clone_config: None,
             stall_timeout: STALL_TIMEOUT,
             fs: None,
-        };
-        if pruned {
-            service.save_unfinished(&lock(&service.unfinished));
+        })
+    }
+
+    pub(crate) fn check_unfinished(
+        &self,
+        startup: &mut crate::fs::startup::StartupPaths,
+    ) -> PendingClones {
+        let (send, receive) = std::sync::mpsc::channel();
+        for leftover in lock(&self.unfinished).iter().cloned() {
+            let Some(path) = leftover.path.to_str() else {
+                continue;
+            };
+            let send = send.clone();
+            startup.also_check(
+                path.to_owned(),
+                Box::new(move |_, deadline| {
+                    if leftover
+                        .path
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        && leftover.path.parent().is_some_and(Path::is_dir)
+                        && Instant::now() < deadline
+                    {
+                        let _ = send.send(leftover);
+                    }
+                }),
+            );
         }
-        Ok(service)
+        PendingClones(receive)
     }
 
     /// Stops a clone after this long without progress instead of
@@ -206,6 +246,7 @@ impl ProjectService {
         source: ProjectSource,
         name: Option<String>,
     ) -> Result<Project, ProtoError> {
+        let mut cloned = None;
         let folder = match source {
             ProjectSource::Existing { path } => {
                 let path = self.expand(&path)?;
@@ -284,10 +325,20 @@ impl ProjectService {
                 // No total deadline: only a clone that stops making progress
                 // is stopped. Background clones report the same progress.
                 let (_cancel, never) = watch::channel(false);
+                let owner = format!("cln_{}", uuid::Uuid::now_v7().simple());
+                if !path.exists() {
+                    check_effect()?;
+                    std::fs::create_dir(&path).map_err(|e| internal(e.to_string()))?;
+                }
+                let opened =
+                    same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?;
+                check_destination(&path, &opened)?;
                 clone::run(
                     &parent,
                     &url,
                     &path,
+                    &owner,
+                    #[cfg(test)]
                     None,
                     self.stall_timeout,
                     never,
@@ -295,59 +346,62 @@ impl ProjectService {
                 )
                 .await
                 .map_err(clone::CloneFailure::into_error)?;
+                finish_checkout(&path, &opened, &owner).await?;
+                cloned = Some(opened);
                 path
             }
         };
+        if cloned.is_some() {
+            return self.register(folder, name, cloned).await;
+        }
         let path = canonical(&folder)
             .map_err(|error| internal(format!("could not open {}: {error}", folder.display())))?;
-        self.register(path, name).await
+        self.register(path, name, None).await
     }
 
-    async fn register(&self, path: PathBuf, name: Option<String>) -> Result<Project, ProtoError> {
-        picker_path(&path)?;
-        self.refuse_chats_root(&path)?;
-        let path_text = path.display().to_string();
-        let git = path.join(".git").exists();
-        let opened = same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?;
+    async fn register(
+        &self,
+        path: PathBuf,
+        name: Option<String>,
+        expected: Option<same_file::Handle>,
+    ) -> Result<Project, ProtoError> {
+        if let Some(opened) = &expected {
+            check_destination(&path, opened)?;
+        }
+        let project = self.prepare_project(&path, name)?;
+        let cloned = expected.is_some();
+        let opened = match expected {
+            Some(handle) => handle,
+            None => same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?,
+        };
         // Do the common case's lookups before taking the registry lock.
         // A wait for a competing edit can outlive the selected folder.
         let mut projects = match self.projects.try_lock() {
-            Ok(projects) => projects,
+            Ok(projects) => {
+                if cloned {
+                    check_destination(&path, &opened)?;
+                }
+                projects
+            }
             Err(_) => {
                 let projects = self.projects.lock().await;
                 check_effect()?;
-                if canonical(&path).ok().as_ref() != Some(&path)
-                    || same_file::Handle::from_path(&path).ok().as_ref() != Some(&opened)
-                {
-                    return Err(internal("The project folder changed before registration."));
-                }
+                check_destination(&path, &opened)?;
                 self.refuse_chats_root(&path)?;
+                refuse_incomplete(&path)?;
                 projects
             }
         };
         check_effect()?;
-        // A project added before paths were simplified on Windows is stored as
-        // `\\?\C:\...`; re-adding the same folder must still find it.
-        if let Some(existing) = projects.iter().find(|project| {
-            project.path == path_text
-                || crate::service::strip_verbatim_prefix(PathBuf::from(&project.path)) == path
+        // Older Windows projects can still carry the verbatim path prefix.
+        if let Some(existing) = projects.iter().find(|existing| {
+            existing.path == project.path
+                || crate::service::strip_verbatim_prefix(PathBuf::from(&existing.path)) == path
         }) {
             let existing = existing.clone();
             drop(projects);
             return Ok(repo::described(existing));
         }
-        let project = Project {
-            id: format!("prj_{}", uuid::Uuid::now_v7().simple()),
-            host: self.host.clone(),
-            name: name
-                .map(|name| name.trim().to_owned())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| folder_name(&path)),
-            path: path_text,
-            created_at: Utc::now(),
-            git,
-            repo: None,
-        };
         let mut next = projects.clone();
         next.push(project.clone());
         self.save(&next)?;
@@ -363,6 +417,52 @@ impl ProjectService {
         // a client groups it with the same repository on other computers
         // without listing again. The stored list keeps none; it is read anew.
         Ok(repo::described(project))
+    }
+
+    /// All lookups on the selected drive happen here for startup recovery.
+    pub(crate) fn prepare_project(
+        &self,
+        path: &Path,
+        name: Option<String>,
+    ) -> Result<Project, ProtoError> {
+        picker_path(path)?;
+        self.refuse_chats_root(path)?;
+        refuse_incomplete(path)?;
+        let path_text = path.display().to_string();
+        let git = path.join(".git").exists();
+        Ok(Project {
+            id: format!("prj_{}", uuid::Uuid::now_v7().simple()),
+            host: self.host.clone(),
+            name: name
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| folder_name(path)),
+            path: path_text,
+            created_at: Utc::now(),
+            git,
+            repo: None,
+        })
+    }
+
+    /// StartupPaths handles filesystem access. Commit only the prepared
+    /// rows here so a slow mount cannot hold the registry lock.
+    pub(crate) async fn recover_imports(&self, ready: Vec<Project>) -> Result<(), ProtoError> {
+        let mut projects = self.projects.lock().await;
+        let mut known: std::collections::HashSet<_> = projects
+            .iter()
+            .map(|p| crate::service::strip_verbatim_prefix(PathBuf::from(&p.path)))
+            .collect();
+        let mut next = projects.clone();
+        next.extend(
+            ready
+                .into_iter()
+                .filter(|p| known.insert(PathBuf::from(&p.path))),
+        );
+        if next.len() != projects.len() {
+            self.save(&next)?;
+            *projects = next;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -517,8 +617,8 @@ impl ProjectService {
 
         let clone_id = format!("cln_{}", uuid::Uuid::now_v7().simple());
         let (path, fresh) = match destination {
-            Destination::Reuse(path) => {
-                let project = self.register_folder(&path, name).await?;
+            Destination::Reuse(path, opened) => {
+                let project = self.register(path.clone(), name, Some(opened)).await?;
                 let now = Utc::now();
                 let clone = ProjectClone {
                     clone_id: clone_id.clone(),
@@ -593,6 +693,7 @@ impl ProjectService {
         let (cancel, cancel_rx) = watch::channel(false);
         let (ended_tx, ended) = watch::channel(false);
         {
+            let _reservation = lock(&self.destinations);
             let mut jobs = lock(&self.clones);
             prune(&mut jobs);
             // Checked again under the lock: two starts for one folder race.
@@ -643,7 +744,7 @@ impl ProjectService {
         Ok(clone)
     }
 
-    /// Stops a running clone, removes its partial folder and returns its
+    /// Stops a running clone, cleans up owned metadata and returns its
     /// state. It answers within [`CANCEL_REPLY_WAIT`]: a clone still tidying
     /// up then is returned as running, and its `Cancelled` frame follows. An
     /// ended clone is returned as it is.
@@ -670,12 +771,14 @@ impl ProjectService {
             .ok_or_else(|| internal("the clone disappeared while it was being cancelled"))
     }
 
-    /// Stops every running clone and waits, at most
-    /// [`SHUTDOWN_CLONE_WAIT`] for all of them together, for their partial
-    /// folders to go, so a daemon that quits leaves no half-cloned repository
-    /// behind. A folder that was there, empty, before the clone stays, empty.
-    /// One still there when the wait ends stays recorded as unfinished, and
-    /// the next clone into it removes it first.
+    pub(crate) fn cloning(&self) -> bool {
+        lock(&self.clones)
+            .values()
+            .any(|job| job.clone.state == CloneState::Running)
+    }
+
+    /// Wait up to SHUTDOWN_CLONE_WAIT for all clones together. A retry
+    /// can reclaim marked metadata only when no other files are present.
     pub async fn shutdown(&self) {
         let running: Vec<watch::Receiver<bool>> = lock(&self.clones)
             .values()
@@ -695,7 +798,7 @@ impl ProjectService {
 
     /// Removes rein's own half-finished clone so a new clone can go there.
     ///
-    /// The check and the removal happen under the clone list's lock, the
+    /// The check and the removal happen under the destination lock, the
     /// lock a new clone is registered under, so a folder that belongs to a
     /// running clone (one that started after the caller looked) is never
     /// removed.
@@ -707,10 +810,13 @@ impl ProjectService {
         if !holds_only_git(&leftover.path) {
             return false;
         }
-        let jobs = lock(&self.clones);
-        if jobs.values().any(|job| {
-            job.clone.state == CloneState::Running && same_folder(&job.path, &leftover.path)
-        }) {
+        let _reservation = lock(&self.destinations);
+        let running: Vec<_> = lock(&self.clones)
+            .values()
+            .filter(|job| job.clone.state == CloneState::Running)
+            .map(|job| job.path.clone())
+            .collect();
+        if running.iter().any(|path| same_folder(path, &leftover.path)) {
             return false;
         }
         if self.refuse_chats_root(&leftover.path).is_err() {
@@ -767,6 +873,7 @@ impl ProjectService {
             owner: clone_id.clone(),
         };
         let mut last_frame: Option<Instant> = None;
+        let mut kept = false;
         let outcome = async {
             if *cancel.borrow() {
                 return Err(None);
@@ -782,7 +889,7 @@ impl ProjectService {
                 })?;
             }
             if canonical(&path).ok().as_ref() != Some(&path) || !is_empty_dir(&path) {
-                return Err(Some(internal("The clone destination changed.")));
+                return Err(Some(changed_folder()));
             }
             let opened =
                 same_file::Handle::from_path(&path).map_err(|e| Some(internal(e.to_string())))?;
@@ -792,7 +899,9 @@ impl ProjectService {
                 &parent,
                 &url,
                 &path,
-                Some(&clone_id),
+                &clone_id,
+                #[cfg(test)]
+                self.clone_config.as_deref(),
                 self.stall_timeout,
                 cancel,
                 |tick| {
@@ -842,7 +951,7 @@ impl ProjectService {
                 && same_file::Handle::from_path(&path).ok().as_ref() == Some(&opened);
             if !unchanged || self.refuse_chats_root(&path).is_err() {
                 self.forget_unfinished(&path);
-                return Err(Some(internal("The clone destination changed.")));
+                return Err(Some(changed_folder()));
             }
             check_effect().map_err(Some)?;
             if let Err(failure) = result {
@@ -853,6 +962,8 @@ impl ProjectService {
                     self.forget_unfinished(&path);
                 } else if discard_partial(&record) {
                     self.forget_unfinished(&path);
+                } else {
+                    kept = true;
                 }
                 return Err(match failure {
                     clone::CloneFailure::Cancelled => None,
@@ -862,14 +973,12 @@ impl ProjectService {
             // Git finished. Even if registration fails, this checkout may
             // already contain the person's work and must never be removed.
             self.forget_unfinished(&path);
-            git(
-                &path,
-                &["config", "--local", "--unset", "rein.incomplete", &clone_id],
-                Duration::from_secs(10),
-            )
-            .await
-            .map_err(Some)?;
-            self.register_folder(&path, name).await.map_err(Some)
+            finish_checkout(&path, &opened, &clone_id)
+                .await
+                .map_err(Some)?;
+            self.register(path.clone(), name, Some(opened))
+                .await
+                .map_err(Some)
         }
         .await;
         let mut jobs = lock(&self.clones);
@@ -889,25 +998,23 @@ impl ProjectService {
                 clone.path = project.path.clone();
                 clone.project = Some(project);
             }
-            Err(None) => clone.state = CloneState::Cancelled,
-            Err(Some(error)) => {
+            Err(None) => {
+                clone.state = CloneState::Cancelled;
+                if kept {
+                    clone.error = Some(incomplete_checkout(&path));
+                }
+            }
+            Err(Some(mut error)) => {
                 clone.state = CloneState::Failed;
+                if kept {
+                    error.hint = Some(incomplete_checkout(&path).message);
+                }
                 clone.error = Some(error);
             }
         }
         let _ = self.clone_events.send(ProjectCloneEvent {
             clone: clone.clone(),
         });
-    }
-
-    async fn register_folder(
-        &self,
-        path: &Path,
-        name: Option<String>,
-    ) -> Result<Project, ProtoError> {
-        let path = canonical(path)
-            .map_err(|error| internal(format!("could not open {}: {error}", path.display())))?;
-        self.register(path, name).await
     }
 
     /// Renames one project.
@@ -1053,6 +1160,11 @@ impl ProjectService {
     }
 }
 
+// JavaScript trim includes BOM, and Rust additionally recognizes NEL.
+fn workspace_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
 /// Older clients trim workspace keys. Refuse ambiguous roots before
 /// browsing or registering them, including aliases and trailing separators.
 fn picker_path(path: &Path) -> Result<(), ProtoError> {
@@ -1065,13 +1177,13 @@ fn picker_path(path: &Path) -> Result<(), ProtoError> {
     let trimmed = path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.trim_end() != name);
+        .is_some_and(|name| name.trim_end_matches(workspace_space) != name);
     // Windows may normalize intermediate segments as well. A space inside
     // a POSIX path does not change the key of a nested project.
     let windows_alias = cfg!(windows) && path.components().any(|c| {
         matches!(c,Component::Normal(name) if name.to_str().is_some_and(|name|name.ends_with([' ','.'])))
     });
-    if raw.trim_start() != raw || trimmed || windows_alias {
+    if raw.trim_start_matches(workspace_space) != raw || trimmed || windows_alias {
         return Err(invalid(
             "This path contains a folder name that could open a different folder.",
             "Choose a folder without trailing spaces or a Windows trailing dot.",
@@ -1099,6 +1211,96 @@ fn already_cloning(path: &Path) -> ProtoError {
     )
 }
 
+fn changed_folder() -> ProtoError {
+    ProtoError::plain(
+        ProtoErrorCode::Conflict,
+        "The project folder changed before registration.",
+    )
+}
+
+fn check_destination(path: &Path, opened: &same_file::Handle) -> Result<(), ProtoError> {
+    if canonical(path).ok().as_deref() != Some(path)
+        || same_file::Handle::from_path(path).ok().as_ref() != Some(opened)
+    {
+        return Err(changed_folder());
+    }
+    Ok(())
+}
+
+async fn finish_checkout(
+    path: &Path,
+    opened: &same_file::Handle,
+    owner: &str,
+) -> Result<(), ProtoError> {
+    check_destination(path, opened)?;
+    let result = git(
+        path,
+        &["config", "--local", "--unset", "rein.incomplete", owner],
+        Duration::from_secs(10),
+    )
+    .await;
+    check_destination(path, opened)?;
+    result
+}
+
+fn incomplete_checkout(path: &Path) -> ProtoError {
+    ProtoError::new(
+        ProtoErrorCode::Conflict,
+        format!("An unfinished clone was kept in {}.", path.display()),
+        "Keep any work you need and clone into another folder.",
+    )
+}
+
+// Git writes the marker in the local [rein] section before checkout.
+// A commit may exist long before Git writes the index or the last file.
+fn marker(config: &[u8]) -> Option<&[u8]> {
+    let mut rein = false;
+    for raw in config.split(|b| *b == b'\n') {
+        let line = raw.trim_ascii();
+        if line.starts_with(b"[") {
+            rein = line
+                .split_inclusive(|b| *b == b']')
+                .next()?
+                .eq_ignore_ascii_case(b"[rein]");
+        } else if rein {
+            let mut parts = line.splitn(2, |b| *b == b'=');
+            if parts
+                .next()?
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"incomplete")
+            {
+                return Some(parts.next().unwrap_or_default().trim_ascii());
+            }
+        }
+    }
+    None
+}
+
+fn refuse_incomplete(path: &Path) -> Result<(), ProtoError> {
+    let config = path.join(".git/config");
+    if config.symlink_metadata().is_err_and(|e| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    }) {
+        return Ok(());
+    }
+    let contents = crate::worktrees::git::read_config(&config).ok_or_else(|| {
+        invalid(
+            format!(
+                "Could not check {} for an unfinished clone.",
+                path.display()
+            ),
+            "Check the local Git configuration.",
+        )
+    })?;
+    if marker(&contents).is_some() {
+        return Err(incomplete_checkout(path));
+    }
+    Ok(())
+}
+
 /// Only remove Git metadata carrying this clone's marker, never the
 /// checkout recursively. A concurrent chat or a person's files survive.
 fn discard_partial(record: &Unfinished) -> bool {
@@ -1115,11 +1317,7 @@ fn discard_partial(record: &Unfinished) -> bool {
     let Some(config) = crate::worktrees::git::read_bounded(&git.join("config")) else {
         return false;
     };
-    let expected = format!("incomplete = {}", record.owner);
-    if !config
-        .split(|b| *b == b'\n')
-        .any(|line| line.trim_ascii() == expected.as_bytes())
-    {
+    if marker(&config) != Some(record.owner.as_bytes()) {
         return false;
     }
     // Move just this metadata aside. Never recurse over the destination.
@@ -1160,7 +1358,7 @@ enum Destination {
     /// Clone into this folder; `existed` when it was already there, empty.
     Clone { path: PathBuf, existed: bool },
     /// The folder already holds this repository.
-    Reuse(PathBuf),
+    Reuse(PathBuf, same_file::Handle),
 }
 
 /// What a candidate folder holds.
@@ -1168,9 +1366,8 @@ enum Occupant {
     Free {
         existed: bool,
     },
-    Same,
-    /// This repository's `.git` with no commit: what a clone killed
-    /// part-way leaves.
+    Same(same_file::Handle),
+    /// A checkout still marked incomplete, or without a commit.
     Partial,
     Other,
 }
@@ -1214,6 +1411,9 @@ async fn occupant(path: &Path, url: &str) -> Occupant {
     if !path.join(".git").exists() {
         return Occupant::Other;
     }
+    let Ok(opened) = same_file::Handle::from_path(path) else {
+        return Occupant::Other;
+    };
     match git_output(
         path,
         &["remote", "get-url", "origin"],
@@ -1224,6 +1424,9 @@ async fn occupant(path: &Path, url: &str) -> Occupant {
         Ok(origin) if same_repository(origin.trim(), url) => {}
         _ => return Occupant::Other,
     }
+    if refuse_incomplete(path).is_err() {
+        return Occupant::Partial;
+    }
     // A clone killed part-way (the daemon quit or crashed) leaves `.git` with
     // origin set and nothing checked out; that folder is not the repository.
     match git_output(
@@ -1233,7 +1436,7 @@ async fn occupant(path: &Path, url: &str) -> Occupant {
     )
     .await
     {
-        Ok(_) => Occupant::Same,
+        Ok(_) => Occupant::Same(opened),
         Err(_) => Occupant::Partial,
     }
 }
@@ -1295,7 +1498,7 @@ async fn clone_destination(
         }
         match occupant(&path, url).await {
             Occupant::Free { existed } => return Ok(Destination::Clone { path, existed }),
-            Occupant::Same => return Ok(Destination::Reuse(path)),
+            Occupant::Same(opened) => return Ok(Destination::Reuse(path, opened)),
             Occupant::Partial => {
                 if let Some(leftover) = leftovers.iter().find(|known| known.path == path)
                     && reclaim(leftover)
@@ -1304,6 +1507,9 @@ async fn clone_destination(
                         path,
                         existed: !leftover.fresh,
                     });
+                }
+                if explicit {
+                    return Err(incomplete_checkout(&path));
                 }
             }
             Occupant::Other => {}
@@ -1418,7 +1624,7 @@ fn segment(name: &str) -> Result<&str, ProtoError> {
         (components.next(), components.next()),
         (Some(Component::Normal(_)), None)
     );
-    if name.trim() != name
+    if name.trim_matches(workspace_space) != name
         || name.is_empty()
         || !single
         || name.starts_with('-')
@@ -2057,6 +2263,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registration_refuses_a_replacement_even_without_a_lock_wait() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let projects = service(data.path(), home.path());
+        let path = canonical(home.path()).unwrap().join("repo");
+        std::fs::create_dir(&path).unwrap();
+        let opened = same_file::Handle::from_path(&path).unwrap();
+        check_destination(&path, &opened).unwrap();
+        std::fs::rename(&path, home.path().join("moved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let error = projects
+            .register(path, None, Some(opened))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert!(projects.list().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_during_checkout_keeps_and_refuses_a_partial_tree_even_with_head() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let origin = home.path().join("src/acme/api");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::write(origin.join(".gitattributes"), "zz.txt filter=hold\n").unwrap();
+        std::fs::write(origin.join("zz.txt"), "last").unwrap();
+        if !origin_repo(&origin) {
+            eprintln!("git is not available; skipping the clone test");
+            return;
+        }
+        // The filter stops the real checkout after README.md, before the
+        // index is published. Only the child sees this Git configuration.
+        let config = data.path().join("config");
+        std::fs::write(
+            &config,
+            "[filter \"hold\"]\n smudge = touch .git/paused && exec sleep 120\n required = true\n",
+        )
+        .unwrap();
+        let mut projects = service(data.path(), home.path());
+        projects.clone_config = Some(config);
+        let projects = Arc::new(projects);
+        let mut events = projects.subscribe_clones();
+        let url = format!("file://{}", origin.display());
+        let started = projects
+            .start_clone(&url, None, Some("api"), None, None)
+            .await
+            .unwrap();
+        let path = PathBuf::from(&started.path);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !path.join(".git/paused").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("checkout reached the holding filter");
+        projects.cancel_clone(&started.clone_id).await.unwrap();
+        let stopped = until_ended(&mut events, &started.clone_id).await;
+        assert_eq!(stopped.state, CloneState::Cancelled);
+        assert!(stopped.error.unwrap().message.contains(&started.path));
+        assert!(path.join("README.md").is_file());
+        assert!(!path.join(".git/index").exists());
+        git(
+            &path,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(occupant(&path, &url).await, Occupant::Partial));
+        assert!(
+            projects
+                .start_clone(&url, None, Some("api"), None, None)
+                .await
+                .is_err()
+        );
+        let error = projects
+            .add(ProjectSource::Existing { path: started.path }, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert!(projects.list().await.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(path.join("README.md")).unwrap(),
+            "hello"
+        );
+    }
+
+    #[tokio::test]
     async fn a_half_cloned_folder_is_not_reused() {
         let data = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -2203,8 +2498,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn records_of_folders_that_are_gone_are_dropped_at_start() {
+    #[tokio::test]
+    async fn records_of_folders_that_are_gone_are_dropped_at_start() {
         let data = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let kept = home.path().join("rein/kept");
@@ -2220,6 +2515,21 @@ mod tests {
         drop(first);
 
         let reopened = service(data.path(), home.path());
+        let mut startup = crate::fs::startup::StartupPaths::default();
+        reopened.check_unfinished(&mut startup).finish(&reopened);
+        assert_eq!(lock(&reopened.unfinished).len(), 2, "no answers yet");
+
+        let pending = reopened.check_unfinished(&mut startup);
+        let (sent, received) = tokio::sync::oneshot::channel();
+        startup.also_check(
+            home.path().join("rein/gone").display().to_string(),
+            Box::new(move |_, _| {
+                let _ = sent.send(());
+            }),
+        );
+        startup.probe(std::iter::empty()).await;
+        received.await.expect("an import can check the same root");
+        pending.finish(&reopened);
         assert_eq!(
             *lock(&reopened.unfinished),
             vec![Unfinished {
@@ -2258,7 +2568,9 @@ mod tests {
         projects.note_unfinished(leftover.clone());
         // A clone into the folder started after the caller listed the busy
         // folders: it is running now, and its folder looks half-cloned.
+        assert!(!projects.cloning());
         lock(&projects.clones).insert("cln_running".into(), running_job(&partial));
+        assert!(projects.cloning());
 
         let destination = clone_destination(
             &home.path().join("rein"),
@@ -2731,7 +3043,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let projects = service(data.path(), home.path());
-        for name in ["app", "app "] {
+        for name in ["app", "app ", "app\u{feff}", "app\u{85}"] {
             std::fs::create_dir(home.path().join(name)).unwrap();
         }
         std::os::unix::fs::symlink(home.path().join("app "), home.path().join("alias")).unwrap();
@@ -2746,6 +3058,8 @@ mod tests {
         for path in [
             spaced.path.as_str(),
             "~/app ",
+            "~/app\u{feff}",
+            "~/app\u{85}",
             "~/app /",
             "~/app /.",
             "~/alias",

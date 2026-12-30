@@ -10,6 +10,7 @@
  */
 
 import type { HostLoad, LoadLevel } from "@/gen";
+import { changeKey, type KeyArea, readKey } from "@/lib/sharedKey";
 import type { MachineKey } from "@/lib/store/machines";
 
 /** What a warning is about (the daemon's `LoadKind`). */
@@ -188,33 +189,23 @@ function isDismissal(value: unknown): value is LoadDismissal {
   );
 }
 
-/** This device's hides; empty when storage is unavailable or unreadable. */
-export function readDismissals(
-  storage: Pick<Storage, "getItem"> | null = safeStorage(),
-): LoadDismissal[] {
+function parseDismissals(stored: string | null): LoadDismissal[] {
   try {
-    const parsed: unknown = JSON.parse(storage?.getItem(STORAGE_KEY) ?? "[]");
+    const parsed: unknown = JSON.parse(stored ?? "[]");
     return Array.isArray(parsed) ? parsed.filter(isDismissal) : [];
   } catch {
     return [];
   }
 }
 
-export function writeDismissals(
-  dismissals: readonly LoadDismissal[],
-  storage: Pick<Storage, "setItem"> | null = safeStorage(),
-): void {
-  try {
-    storage?.setItem(STORAGE_KEY, JSON.stringify(dismissals));
-  } catch {
-    // A full or blocked storage keeps the hide for this session only.
-  }
-}
+/** This device's hides; empty when storage is unavailable or unreadable. */
+export const readDismissals = (area?: KeyArea): LoadDismissal[] =>
+  parseDismissals(readKey(STORAGE_KEY, area) ?? null);
 
-function safeStorage(): Storage | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
+/** Changes the stored hides. A full or blocked storage keeps a hide for this session only. */
+export function changeDismissals(
+  change: (stored: readonly LoadDismissal[]) => readonly LoadDismissal[],
+  area?: KeyArea,
+): void {
+  changeKey(STORAGE_KEY, (stored) => JSON.stringify(change(parseDismissals(stored))), area);
 }

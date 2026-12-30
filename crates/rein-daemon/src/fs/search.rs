@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use super::paths::FsError;
 
 /// How many matches travel in one batch.
-const BATCH: usize = 50;
+pub(crate) const BATCH: usize = 50;
 
 /// Files larger than this are not searched: a minified bundle or a log that
 /// is not ignored would otherwise be read whole (t3code #52888).
@@ -87,15 +87,34 @@ pub fn spawn(
 struct LineMatcher {
     inner: RegexMatcher,
     regex: bool,
+    explicit_cr: bool,
 }
 
 impl LineMatcher {
-    fn text<'a>(&self, haystack: &'a [u8]) -> &'a [u8] {
-        if self.regex {
-            haystack.strip_suffix(b"\r").unwrap_or(haystack)
-        } else {
-            haystack
+    // Use the same line for matching and for finding the preview column.
+    // Only retry with the ending intact when the pattern asks for it.
+    fn on_line<T>(
+        &self,
+        haystack: &[u8],
+        at: usize,
+        find: impl Fn(&[u8], usize) -> Result<Option<T>, NoError>,
+    ) -> Result<Option<T>, NoError> {
+        if at > haystack.len() {
+            return Ok(None);
         }
+        if self.regex
+            && let Some(line) = haystack.strip_suffix(b"\r")
+        {
+            let found = if at <= line.len() {
+                find(line, at)?
+            } else {
+                None
+            };
+            if found.is_some() || !self.explicit_cr {
+                return Ok(found);
+            }
+        }
+        find(haystack, at)
     }
 }
 
@@ -104,11 +123,7 @@ impl Matcher for LineMatcher {
     type Error = NoError;
 
     fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, NoError> {
-        let text = self.text(haystack);
-        if at > text.len() {
-            return Ok(None);
-        }
-        self.inner.find_at(text, at)
+        self.on_line(haystack, at, |line, at| self.inner.find_at(line, at))
     }
 
     fn new_captures(&self) -> Result<NoCaptures, NoError> {
@@ -116,11 +131,9 @@ impl Matcher for LineMatcher {
     }
 
     fn shortest_match_at(&self, haystack: &[u8], at: usize) -> Result<Option<usize>, NoError> {
-        let text = self.text(haystack);
-        if at > text.len() {
-            return Ok(None);
-        }
-        self.inner.shortest_match_at(text, at)
+        self.on_line(haystack, at, |line, at| {
+            self.inner.shortest_match_at(line, at)
+        })
     }
 
     fn non_matching_bytes(&self) -> Option<&ByteSet> {
@@ -130,6 +143,28 @@ impl Matcher for LineMatcher {
     fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, NoError> {
         self.inner.find_candidate_line(haystack)
     }
+}
+
+// An escaped backslash followed by r is literal text, not a request
+// to include the carriage return in the line.
+fn names_carriage_return(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => return true,
+            '\\' => match chars.next() {
+                Some('r') => return true,
+                Some('x')
+                    if chars.as_str().starts_with("0d") || chars.as_str().starts_with("0D") =>
+                {
+                    return true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
 }
 
 fn matcher(options: &SearchOptions) -> Result<LineMatcher, FsError> {
@@ -144,6 +179,7 @@ fn matcher(options: &SearchOptions) -> Result<LineMatcher, FsError> {
         .map(|inner| LineMatcher {
             inner,
             regex: options.regex,
+            explicit_cr: options.regex && names_carriage_return(&options.query),
         })
         .map_err(|error| FsError::Invalid(format!("invalid search pattern: {error}")))
 }
@@ -198,7 +234,6 @@ fn run(
         .binary_detection(BinaryDetection::quit(b'\0'))
         .heap_limit(Some(HEAP_LIMIT))
         .build();
-    let mut batch = Vec::with_capacity(BATCH);
     let mut total = 0usize;
     let mut truncated = false;
     let mut visited = 0usize;
@@ -262,35 +297,31 @@ fn run(
         {
             continue;
         }
-        for found in sink.matches {
-            if total >= options.max_results {
-                truncated = true;
-                break;
-            }
-            total += 1;
-            batch.push(found);
-            if batch.len() >= BATCH
-                && tx
-                    .blocking_send(rein_protocol::FsSearchBatch {
-                        search_id: id.to_owned(),
-                        results: std::mem::take(&mut batch),
-                        done: false,
-                        truncated: false,
-                    })
-                    .is_err()
+        // Hand off even a single verified match before the next filesystem
+        // call can block. The socket forwarder groups small files by time.
+        let remaining = options.max_results.saturating_sub(total);
+        truncated = sink.matches.len() > remaining;
+        sink.matches.truncate(remaining);
+        total += sink.matches.len();
+        let mut hits = sink.matches.into_iter();
+        while !hits.as_slice().is_empty() {
+            if tx
+                .blocking_send(rein_protocol::FsSearchBatch {
+                    search_id: id.to_owned(),
+                    results: hits.by_ref().take(BATCH).collect(),
+                    done: false,
+                    truncated: false,
+                })
+                .is_err()
             {
                 return visited;
             }
         }
     }
 
-    if !batch.is_empty() && root.check().is_err() {
-        batch.clear();
-        truncated = true;
-    }
     let _ = tx.blocking_send(rein_protocol::FsSearchBatch {
         search_id: id.to_owned(),
-        results: batch,
+        results: Vec::new(),
         done: true,
         truncated,
     });
@@ -416,6 +447,17 @@ mod tests {
     }
 
     #[test]
+    fn a_sparse_match_reaches_the_forwarder_before_the_end_of_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "needle").unwrap();
+        let mut rx = spawn("rare", options(dir.path(), "needle", 10)).unwrap();
+        let first = rx.blocking_recv().unwrap();
+        assert_eq!(first.results.len(), 1);
+        assert!(!first.done);
+        assert!(rx.blocking_recv().unwrap().done);
+    }
+
+    #[test]
     fn a_huge_file_is_skipped_and_small_ones_are_searched() {
         let dir = tempfile::tempdir().unwrap();
         // One 9 MB line with the needle in it, like a minified bundle.
@@ -538,6 +580,11 @@ mod tests {
             assert_eq!(hit.column, 3);
             assert!(hit.preview.ends_with("1;"));
         }
+        for query in [r"1;\r$", r"1;\x0d$", r"1;\x0D$", "1;\r$"] {
+            assert_eq!(find(query), &hits[..1], "{query:?}");
+        }
+        assert!(find(r"\s$").is_empty());
+        assert!(find(r"\\r|\s$").is_empty());
         assert!(find("1;.$").is_empty());
         // Without an anchor the whole buffer is searched at once.
         assert!(find("1;.").is_empty());

@@ -40,6 +40,7 @@ vi.mock("./store", () => ({ loadProjects }));
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { emitImportFrame, setFrameFront, setFrameMachine } from "@/lib/client/frames";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { tellThreadsForgotten } from "@/lib/store/cache/forgotten";
 
 import {
   applyImportEvent,
@@ -725,4 +726,18 @@ describe("a start whose reply never came (ADR-134 rule 2)", () => {
     handshake("local");
     expect(request).toHaveBeenCalledTimes(1);
   });
+});
+
+it("forgets the scan of a computer that goes, and an answer that comes after", async () => {
+  request.mockResolvedValue({ type: "session_imports", scan: scan() });
+  await loadImportScan("local");
+  expect(getImportState().scan).not.toBeNull();
+  const late = later<unknown>();
+  request.mockReturnValue(late.promise);
+  const again = loadImportScan("local");
+  tellThreadsForgotten((target) => target === "local");
+  expect(getImportState()).toMatchObject({ machine: null, scan: null, selected: [] });
+  late.resolve({ type: "session_imports", scan: scan() });
+  await again;
+  expect(getImportState().scan).toBeNull();
 });

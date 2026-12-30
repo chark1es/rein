@@ -1,6 +1,8 @@
 import { createAsLoaded } from "@/lib/asLoaded";
 import { installDraftFlushHandlers } from "@/lib/drafts";
 import { keyPart, parseKeptKey, threadPlace } from "@/lib/keptHost";
+import { addBusyCheck } from "@/lib/platform/otaSafeApply";
+import { readKey } from "@/lib/sharedKey";
 import { setFreeingSpares } from "@/lib/spareBytes";
 
 export type ThreadReference = {
@@ -171,33 +173,42 @@ export function parseReferences(raw: string | null): ComposerReference[] {
   }
 }
 
-function readStored(key: string): string | null {
-  try {
-    return storage()?.getItem(key) ?? null;
-  } catch {
-    return null;
-  }
-}
+const readStored = (key: string): string | null => readKey(key) ?? null;
 
 export function readReferences(key: string): ComposerReference[] {
   const cached = memory.get(key);
   if (cached) return cached;
   loadedAs.note(key);
-  const stored = parseReferences(readStored(key));
+  const raw = readKey(key);
+  // Asked again the next time, rather than taken for an empty list.
+  if (raw === undefined) {
+    unread.add(key);
+    return EMPTY;
+  }
+  unread.delete(key);
+  const stored = parseReferences(raw);
   const value = stored.length === 0 ? EMPTY : stored;
   memory.set(key, value);
   return value;
 }
 
+/** Lists that storage did not say, so nobody has seen what is in them. */
+const unread = new Set<string>();
 /** Lists storage did not take, tried again when the page is about to go. */
 const unstored = new Set<string>();
 
 function store(key: string, value: readonly ComposerReference[]): void {
   unstored.delete(key);
+  // Written now, it would replace the chips that could not be read.
+  if (unread.has(key)) {
+    unstored.add(key);
+    return;
+  }
   try {
     const place = storage();
     if (value.length === 0) place?.removeItem(key);
     else if (place) setFreeingSpares(place, key, JSON.stringify(value));
+    else unstored.add(key);
     loadedAs.note(key);
   } catch {
     // Storage full or blocked: the chips still hold for this session.
@@ -224,7 +235,15 @@ export function reopenReferences(key: string): void {
 
 /** Keeps a draft's chips. */
 export function writeReferences(key: string, references: readonly ComposerReference[]): void {
-  const value = references.length === 0 ? EMPTY : [...references];
+  let value = references.length === 0 ? EMPTY : [...references];
+  const missing = unread.has(key) ? readKey(key) : undefined;
+  if (missing !== undefined) {
+    // It says so now: what nobody saw stays, above what was added since.
+    unread.delete(key);
+    const known = new Set(value.map(referenceKey));
+    const unseen = parseReferences(missing).filter((chip) => !known.has(referenceKey(chip)));
+    if (unseen.length > 0) value = [...unseen, ...value].slice(0, MAX_REFERENCES);
+  }
   memory.set(key, value);
   store(key, value);
   for (const listener of listeners.get(key) ?? []) listener();
@@ -232,20 +251,31 @@ export function writeReferences(key: string, references: readonly ComposerRefere
 
 /** Whether a reload would find exactly `expected`. Writes what waits first. */
 export function areReferencesStored(key: string, expected: readonly ComposerReference[]): boolean {
-  if (unstored.has(key)) store(key, readReferences(key));
+  if (unread.has(key)) writeReferences(key, memory.get(key) ?? EMPTY);
+  else if (unstored.has(key)) store(key, readReferences(key));
   const found = parseReferences(readStored(key));
   return !unstored.has(key) && JSON.stringify(found) === JSON.stringify(expected);
 }
+
+/** Tries the lists storage did not take again, but for one another tab changed since. */
+function storeWaiting(): void {
+  for (const key of [...unstored]) {
+    if (unread.has(key)) writeReferences(key, memory.get(key) ?? EMPTY);
+    else if (areReferencesAsLoaded(key)) store(key, readReferences(key));
+  }
+}
+
+// Those are on this page alone.
+addBusyCheck(() => {
+  storeWaiting();
+  return unstored.size > 0;
+});
 
 if (typeof window !== "undefined") {
   installDraftFlushHandlers(
     window,
     () => typeof document !== "undefined" && document.visibilityState === "hidden",
-    () => {
-      for (const key of [...unstored]) {
-        if (areReferencesAsLoaded(key)) store(key, readReferences(key));
-      }
-    },
+    storeWaiting,
   );
 }
 
@@ -293,4 +323,5 @@ export function referenceMemorySizes(): { listeners: number; memory: number } {
 export function resetReferenceMemory(): void {
   memory.clear();
   unstored.clear();
+  unread.clear();
 }

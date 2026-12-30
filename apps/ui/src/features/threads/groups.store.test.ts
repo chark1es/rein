@@ -506,16 +506,26 @@ describe("thread group writes across computers (ADR-145)", () => {
   describe("while a join is still on its way", () => {
     let answer: (value: unknown) => void = () => undefined;
     const beta = { id: "g1", name: "Beta", named_at: T0 };
+    const T3 = "2026-12-13T11:00:00.000Z";
+    /** The thread as its computer has it once the join was answered. */
+    let there: Partial<ThreadSummary>;
 
     beforeEach(() => {
+      there = member(T3);
       store.upsertThreadOn(store.getState().focus, thread("t_new", "host_desk"));
-      fake.overrides.local = (body) =>
-        body.type === "set_thread_group" && body.group !== null
+      fake.overrides.local = (body) => {
+        if (body.type === "get_thread") {
+          const summary = thread("t_new", "host_desk", there);
+          return { type: "thread", summary, events: [], next_seq: 1 };
+        }
+        return body.type === "set_thread_group" && body.group !== null
           ? new Promise((resolve) => {
               answer = resolve;
             })
           : undefined;
+      };
     });
+    const ungroups = () => sent("local", "ungroup_threads").map((body) => body.joined_before);
 
     it("ungroups by the time the daemon gave, never this device's own", async () => {
       // This device's clock is years ahead of the desktop's.
@@ -529,16 +539,35 @@ describe("thread group writes across computers (ADR-145)", () => {
       expect(sent("local", "ungroup_threads")).toEqual([]);
       answer({ type: "ack" });
       await Promise.all([joining, leaving]);
+      // The one that was joining goes by its own join, as its computer stamped it.
       expect(sent("local", "ungroup_threads")).toEqual([
         { type: "ungroup_threads", group_id: "g1", joined_before: T2 },
+        { type: "ungroup_threads", group_id: "g1", joined_before: T3 },
       ]);
-      // The one that was joining has no daemon time to go by: it leaves by itself.
-      expect(sent("local", "set_thread_group").map((body) => [body.thread_id, body.group])).toEqual(
-        [
-          ["t_new", beta],
-          ["t_new", null],
-        ],
-      );
+      expect(sent("local", "set_thread_group").map((body) => body.group)).toEqual([beta]);
+    });
+
+    it("leaves a thread in the group another device moved it to meanwhile", async () => {
+      there = { group: { id: "g2", name: "Gamma", named_at: T0, joined_at: T3 } };
+      const joining = groups.setThreadsGroup(["t_new"], beta);
+      const leaving = groups.ungroupThreadGroup(group());
+      await settle();
+      answer({ type: "ack" });
+      await Promise.all([joining, leaving]);
+      expect(ungroups()).toEqual([T2]);
+      // Nothing that takes it out of whichever group it is in.
+      expect(sent("local", "set_thread_group").map((body) => body.group)).toEqual([beta]);
+    });
+
+    it("asks nothing more once the thread's own row says when it joined", async () => {
+      const joining = groups.setThreadsGroup(["t_new"], beta);
+      const leaving = groups.ungroupThreadGroup(group());
+      await settle();
+      store.upsertThreadOn(store.getState().focus, thread("t_new", "host_desk", member(T3)));
+      answer({ type: "ack" });
+      await Promise.all([joining, leaving]);
+      expect(sent("local", "get_thread")).toEqual([]);
+      expect(ungroups()).toEqual([T2, T3]);
     });
 
     it("leaves a thread alone whose join was refused", async () => {

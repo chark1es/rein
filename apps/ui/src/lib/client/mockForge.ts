@@ -1268,6 +1268,11 @@ export class MockForge {
           hooks.err("unsupported", checks.rerun.reason ?? "Not supported", null);
           return true;
         }
+        // As the daemon: for a commit that is not the newest any more, nothing runs.
+        if (request.expected_head && request.expected_head !== checks.head_sha) {
+          hooks.err("conflict", "The pull request changed meanwhile, so nothing was re-run", null);
+          return true;
+        }
         // The re-run flips the failing check back to running.
         const rerun = {
           ...checks,

@@ -212,6 +212,9 @@ pub enum GitActionError {
     /// The remote rejected the credential.
     #[error("{0}")]
     Unauthorized(String),
+    /// Git started publishing but could not confirm the remote result.
+    #[error("{0}")]
+    PushUnconfirmed(String),
     /// A git command failed.
     #[error("{0}")]
     Git(String),
@@ -262,6 +265,10 @@ impl GitActionError {
                 ProtoErrorCode::Unauthorized,
                 "Sign in to the git remote in a terminal, then push again.",
             ),
+            Self::PushUnconfirmed(_) => (
+                ProtoErrorCode::DeliveryUnclear,
+                "Check the remote branch before trying again.",
+            ),
             Self::Git(_) => (
                 ProtoErrorCode::Internal,
                 "Read the git message above, fix it in the workspace and try again.",
@@ -295,6 +302,7 @@ impl GitActionError {
             Self::InvalidRequest(message) => Self::InvalidRequest(add(message)),
             Self::Conflict(message) => Self::Conflict(add(message)),
             Self::Unauthorized(message) => Self::Unauthorized(add(message)),
+            Self::PushUnconfirmed(message) => Self::PushUnconfirmed(add(message)),
             Self::Git(message) => Self::Git(add(message)),
             Self::Local(message) => Self::Local(add(message)),
             Self::Locked { .. } => Self::Conflict(add(self.to_string())),
@@ -477,33 +485,36 @@ fn suggest_branch(
 /// Refuses to move a checkout's files while a turn runs in it: an agent there
 /// would go on from files it has not seen. `except` is a thread whose own
 /// turn does not count. A turn that starts right after this is not covered.
-async fn refuse_busy_checkout(
-    manager: &Arc<ThreadManager>,
+pub(crate) async fn refuse_busy_checkout(
+    manager: &ThreadManager,
     workspace: &Path,
     except: Option<&ThreadId>,
     then: &'static str,
 ) -> Result<(), GitActionError> {
-    let mut running = manager.running_workspaces(except).await;
-    running.extend(manager.recovery_paths().ok_or_else(|| {
-        GitActionError::Conflict(
-            "A thread needs repair before its checkout can be identified.".into(),
-        )
-    })?);
+    // Damaged records reserve paths for cleanup, but cannot run a turn.
+    let running = manager.running_workspaces(except).await;
+    let manager = manager.clone();
     let workspace = workspace.to_path_buf();
     blocking(move || {
-        // Compared by checkout: a thread may work in a subfolder of it, and a
-        // linked worktree may sit inside another checkout's folder.
+        if let Some(reason) = manager.restore_problem(&workspace) {
+            return Err(GitActionError::Conflict(reason));
+        }
+        if running.is_empty() {
+            return Ok(());
+        }
+        // A held folder can be a sibling of this one in the same checkout.
+        // Name that restore even when the two paths don't overlap directly.
         let checkout = |path: &Path| git::toplevel_within(path, STATUS_TIMEOUT);
-        let busy = !running.is_empty()
-            && checkout(&workspace).is_some_and(|here| {
-                running
-                    .iter()
-                    .any(|path| checkout(Path::new(path)).as_ref() == Some(&here))
-            });
-        if busy {
-            return Err(GitActionError::Conflict(format!(
-                "an agent is working in this checkout; wait for its turn to end, then {then}"
-            )));
+        if let Some(here) = checkout(&workspace) {
+            for path in &running {
+                let path = Path::new(path);
+                if checkout(path).as_ref() == Some(&here) {
+                    let reason = manager.restore_problem(path).unwrap_or_else(|| format!(
+                        "an agent is working in this checkout; wait for its turn to end, then {then}"
+                    ));
+                    return Err(GitActionError::Conflict(reason));
+                }
+            }
         }
         Ok(())
     })
@@ -1908,7 +1919,7 @@ impl RemotePin {
     }
 
     pub(crate) fn after_push(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
-        self.verify(workspace, remote).map_err(|_| GitActionError::Conflict(
+        self.verify(workspace, remote).map_err(|_| GitActionError::PushUnconfirmed(
             "The remote address changed or could not be verified during the push. The push may have landed. Check both destinations before retrying.".into()
         ))
     }
@@ -2268,8 +2279,10 @@ fn undo_staging(
     };
     if !commit_target(workspace, &budget).is_ok_and(|now| now == *target) {
         return recover(match backup.still_staged(workspace, STATUS_TIMEOUT) {
-            // The commit landed after all, or what moved the branch took them.
-            Some(false) => return error,
+            // A hook can reset the index to a different HEAD, losing
+            // partial staging even though the new index is clean. A clean
+            // index alone does not prove that our commit landed.
+            Some(false) => error,
             Some(true) => error.with_note(
                 "The files rein staged for this commit are still staged, because the branch or its last commit may have changed meanwhile.",
             ),
@@ -3496,6 +3509,23 @@ fn track_after_push(workspace: &Path, branch: &str, remote: &str, pin: &RemotePi
     result.is_ok()
 }
 
+// Aborting locally can leave receive-pack reporting a hangup. The
+// one requested ref's explicit refusal takes precedence over that message.
+fn push_refused(stdout: &str, stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.starts_with("The following submodule paths contain changes that can")
+            || line.starts_with("fatal: invalid refspec ")
+            || (line.starts_with("error: src refspec ")
+                && (line.ends_with(" does not match any")
+                    || line.ends_with(" matches more than one")))
+    }) || stdout.lines().any(|line| {
+        line.starts_with("!\t")
+            && line.split('\t').nth(2).is_some_and(|reason| {
+                reason.starts_with("[rejected]") || reason.starts_with("[remote rejected]")
+            })
+    })
+}
+
 fn push_result(output: Result<git::RawOutput, String>) -> Result<(), GitActionError> {
     let output = output.map_err(|error| classify_push_error(&error))?;
     if let Some(lock) = git::died_on_lock(&output) {
@@ -3503,6 +3533,9 @@ fn push_result(output: Result<git::RawOutput, String>) -> Result<(), GitActionEr
     }
     match combined(output) {
         (true, _stdout, _stderr) => Ok(()),
+        (false, stdout, stderr) if push_refused(&stdout, &stderr) => {
+            Err(classify_push_failure(&stdout, &stderr))
+        }
         (false, _stdout, stderr)
             if git::transfer_dropped(&stderr)
                 || stderr.lines().any(|line| {
@@ -3515,7 +3548,7 @@ fn push_result(output: Result<git::RawOutput, String>) -> Result<(), GitActionEr
                     )
                 }) =>
         {
-            Err(GitActionError::Git(format!(
+            Err(GitActionError::PushUnconfirmed(format!(
                 "the connection broke off during the push, so it may or may not have reached the remote; check the remote branch before pushing again: {}",
                 tail(&rein_forge::redact(&redact_url_credentials(&stderr)))
             )))

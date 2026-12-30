@@ -266,6 +266,31 @@ describe("switching to a staged interface at a safe return (WP39)", () => {
     expect(pushToast).not.toHaveBeenCalledWith(expect.objectContaining({ variant: "error" }));
   });
 
+  it("leaves the page alone when the person begins to type while the shell answers", async () => {
+    const bridge = fakeBridge(() => otaStatus({ pending: staged("1800000000-abcdef0123") }));
+    await startPhoneOta(bridge);
+    let answer: (status: OtaStatus) => void = () => undefined;
+    vi.mocked(bridge.status).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const asked = vi.mocked(bridge.status).mock.calls.length;
+    away(OTA_APPLY_AWAY_MS);
+    await settle();
+    expect(bridge.status).toHaveBeenCalledTimes(asked + 1);
+    document.dispatchEvent(new Event("keydown"));
+    answer(otaStatus({ pending: staged("1800000000-abcdef0123") }));
+    await settle();
+    expect(flushDrafts).not.toHaveBeenCalled();
+    expect(bridge.applyNow).not.toHaveBeenCalled();
+    // Nothing of that is left at the next return.
+    away(OTA_APPLY_AWAY_MS);
+    await settle();
+    expect(bridge.applyNow).toHaveBeenCalledTimes(1);
+  });
+
   it("does nothing at a return when no update is staged", async () => {
     const bridge = fakeBridge(() => otaStatus());
     await startPhoneOta(bridge);

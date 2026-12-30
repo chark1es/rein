@@ -1478,6 +1478,55 @@ fn one_outage_before_welcome_retries_with_the_same_saved_ticket() {
 }
 
 #[test]
+fn a_path_that_never_sent_open_fails_last_after_two_silent_closes() {
+    let (client, daemon) = identities();
+    let ticket = rein_transport::session::ResumeTicket {
+        session_id: CLIENT_SESSION,
+        token: DAEMON_TOKEN,
+    };
+    for retry_connects in [true, false] {
+        let mut peer = Peer::new(daemon.clone(), client.public().noise_public);
+        peer.withhold_welcome = true;
+        let mut harness = Harness::start(
+            config(&client, &daemon, Some(ticket)),
+            &[
+                TransportPathKind::Direct,
+                TransportPathKind::Relay,
+                TransportPathKind::Direct,
+            ],
+            peer,
+        );
+        let opened = harness.paths[..2].to_vec();
+        for &path in &opened {
+            let effects = harness.engine.on_path_open(path, 0).unwrap();
+            harness.apply(effects, 0);
+        }
+        for &path in &opened {
+            let effects = harness.engine.on_path_closed(path, 1);
+            harness.apply(effects, 1);
+        }
+        assert!(harness.redials.is_empty());
+        harness.allow_close = true;
+        harness.peer.withhold_welcome = false;
+        harness.peer.drop_on_open = true;
+        if !retry_connects {
+            harness.down.extend(opened.iter().copied());
+        }
+        let effects = harness.engine.on_path_closed(harness.paths[2], 2);
+        harness.apply(effects, 2);
+        assert_eq!(harness.redials.len(), 1);
+        assert!(opened.contains(&harness.redials[0].1));
+        if retry_connects {
+            assert_eq!(harness.closed.as_deref(), Some(SESSION_EXPIRED_REASON));
+        } else {
+            assert_eq!(harness.closed, None);
+            assert_eq!(harness.engine.ticket(), Some(ticket));
+            assert_eq!(harness.state(), TransportSessionState::Offline);
+        }
+    }
+}
+
+#[test]
 fn an_older_daemon_refusing_the_only_path_twice_before_welcome_expires_the_ticket() {
     let (client, daemon) = identities();
     let mut peer = Peer::new(daemon.clone(), client.public().noise_public);

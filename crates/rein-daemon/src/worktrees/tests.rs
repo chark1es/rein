@@ -329,7 +329,7 @@ async fn a_thread_goes_on_in_its_worktree_after_an_update() {
         }
 
         let threads = open().await;
-        super::tell_older_threads(&threads, &data).await;
+        super::tell_older_threads(&threads, &data, None).await;
         assert_eq!(threads.missing_worktree(&id).await, None, "moved {moved}");
         threads
             .restore_worktree(&id, Default::default())

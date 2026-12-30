@@ -559,6 +559,9 @@ impl DaemonBuilder {
         let mut startup =
             crate::fs::startup::StartupPaths::with_projects(&projects, project_folders.clone())
                 .await;
+        let pending_imports =
+            crate::import::registration::queue(journal.as_ref(), &projects, &mut startup).await;
+        let pending_clones = projects.check_unfinished(&mut startup);
         let manager = Arc::new(
             ThreadManager::open_checked(
                 &mut startup,
@@ -580,7 +583,9 @@ impl DaemonBuilder {
             })?,
         );
 
+        pending_imports.finish(journal.as_ref(), &projects).await;
         let _ = terminals.threads.set(Arc::downgrade(&manager));
+        pending_clones.finish(&projects);
         // Settling winds a thread's idle shells down, and a command running
         // in one keeps the thread from settling on its own (ADR-258).
         manager.set_settle_hook(Arc::clone(&terminals) as Arc<dyn crate::threads::SettleHook>);
@@ -626,8 +631,9 @@ impl DaemonBuilder {
         manager.set_project_folders(Arc::clone(&project_folders));
         // What an older version left to tell whose a worktree is by. Interrupted
         // rewinds, watches, scheduled tasks and queued messages all ask.
-        crate::worktrees::tell_older_threads(&manager, &self.config.data_dir).await;
-        crate::worktrees::sweep_unfinished_creates(&manager, &self.config.data_dir).await;
+        let deadline = startup.deadline();
+        crate::worktrees::tell_older_threads(&manager, &self.config.data_dir, Some(deadline)).await;
+        crate::worktrees::sweep_unfinished_creates(&manager, &self.config.data_dir, &startup).await;
 
         // File restore is a Labs feature, off by default. The store owns the
         // machine-wide choice; the manager enforces it and advertises it in
@@ -787,7 +793,7 @@ impl DaemonBuilder {
         // An interrupted restore is finished or rolled back here. A journal
         // that cannot be read is reported on its thread and kept on disk; it
         // never stops the daemon from starting.
-        if let Err(error) = manager.recover_pending_restores().await {
+        if let Err(error) = manager.recover_restores_before(Some(deadline)).await {
             tracing::error!(%error, "could not finish the interrupted file restores");
         }
         project_folders.attach_projects(Arc::clone(&projects));
@@ -828,7 +834,6 @@ impl DaemonBuilder {
                 home,
             ),
         });
-        import.recover_projects().await;
         // A harness subagent's transcript is read where the import reads
         // that harness's conversations (ADR-156).
         manager.set_harness_homes(
@@ -1984,6 +1989,7 @@ impl Daemon {
         let computer_names =
             crate::computer_name::ComputerNames::load(&config.data_dir, Arc::clone(&hosts));
         let state = AppState {
+            active_requests: Arc::default(),
             manager: Arc::clone(&self.manager),
             subagents: Arc::clone(&self.subagents),
             worktrees: Arc::clone(&self.worktrees),

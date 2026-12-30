@@ -506,12 +506,14 @@ impl SubagentManager {
         let stored = store.restore(&mut reserved).await.map_err(|e| {
             SubagentError::Internal(format!("could not read the subagent store: {e}"))
         })?;
-        threads.hold_unknown_runs(
-            reserved
-                .iter()
-                .map(|run| (run.parent.clone(), run.child.clone()))
-                .collect(),
-        );
+        threads
+            .hold_unknown_runs(
+                reserved
+                    .iter()
+                    .map(|run| (run.parent.clone(), run.child.clone()))
+                    .collect(),
+            )
+            .await;
         Ok(SupervisorRecovery {
             store,
             reserved,
@@ -706,6 +708,14 @@ impl SubagentManager {
             }
         });
         *slot = Some(handle);
+    }
+
+    pub(crate) async fn has_pending_work(&self) -> bool {
+        if self.inner.spawns.any_running() || self.inner.peer_spawns.any_running() {
+            return true;
+        }
+        let records = self.inner.records.lock().await;
+        self.inner.places.any_held() || records.pending().next().is_some()
     }
 
     /// Stops the watcher. Active children keep their thread state and worktree;

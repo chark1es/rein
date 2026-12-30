@@ -4,6 +4,7 @@ import { draftStorageKey, drafts } from "../drafts";
 import { keptEntries, ownedHost, resetKeptHostsForTests } from "../keptHost";
 import {
   keptComputers,
+  mayBeFor,
   noteKeptComputer,
   ownerFor,
   ownersOf,
@@ -123,6 +124,22 @@ describe("the computers words are kept for (ADR-323)", () => {
     // Nor is one that says so taken for it once it is paired.
     expect(noteKeptComputer(["paired:k", "key:k"], studio)).toBe("paired:k");
     expect(keptComputers()["journal:a"]?.replaced).toBe(true);
+  });
+
+  it("of an account get no old words from before a sign-out, and this device's own do", () => {
+    noteKeptComputer(["machine:m_1", "key:k"], studio);
+    const [before, left, after] = [1_000, 2_000, 3_000];
+    expect(mayBeFor("machine:m_1", before, null)).toBe(true);
+    expect(mayBeFor("machine:m_1", after, left)).toBe(true);
+    expect(mayBeFor("machine:m_1", before, left)).toBe(false);
+    // Chips do not say when they were written.
+    expect(mayBeFor("machine:m_1", null, left)).toBe(false);
+    expect(mayBeFor("paired:k", before, left)).toBe(true);
+    // It is on the account as well, by the same record.
+    noteKeptComputer(["paired:p", "key:p"], studio);
+    setAccountKeys(() => new Map([["machine:m_2", "p"]]));
+    expect(noteKeptComputer(["machine:m_2", "key:p"], studio)).toBe("paired:p");
+    expect(mayBeFor("paired:p", before, left)).toBe(true);
   });
 
   it("are noted before words go to them", () => {

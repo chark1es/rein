@@ -319,6 +319,8 @@ pub struct TransportEngine {
     rng: u64,
     /// A ticketed Open went unanswered since the last Welcome.
     saw_silent_refusal: bool,
+    /// Before the first Welcome, retry once on a path that reached Open.
+    pending_resume_retry: Option<PathId>,
     /// Random identifier for this engine instance so the daemon can
     /// distinguish a fresh restart from a continuing multipath engine (ADR-178).
     engine_id: u64,
@@ -378,6 +380,7 @@ impl TransportEngine {
             last_authenticated_ms: 0,
             rng: seed_from(&config.session_id),
             saw_silent_refusal: false,
+            pending_resume_retry: None,
             engine_id,
             config,
         })
@@ -628,6 +631,9 @@ impl TransportEngine {
                 return effects;
             }
             self.saw_silent_refusal = true;
+            if !self.established {
+                self.pending_resume_retry = Some(path);
+            }
         }
         if let Some(runtime) = self.paths.get_mut(&path) {
             if runtime.state == TransportPathState::Disabled {
@@ -651,23 +657,6 @@ impl TransportEngine {
             runtime.dialing_since = None;
             runtime.wake_deadline = None;
             runtime.failure = Some("socket closed".into());
-        }
-        // Before the first Welcome the caller normally retries with a new
-        // engine. Give a saved ticket one more try here so a single dropped
-        // socket keeps it, and an old daemon can still refuse it twice.
-        if silently_refused
-            && !self.established
-            && self.session_state() == TransportSessionState::Offline
-        {
-            let runtime = self
-                .paths
-                .get_mut(&path)
-                .expect("the path presented a ticket");
-            runtime.state = TransportPathState::Probing;
-            runtime.dialing_since = Some(now_ms);
-            runtime.last_redial_ms = Some(now_ms);
-            runtime.failure = None;
-            effects.push(Effect::Redial { path });
         }
         self.recover(now_ms, &mut effects);
         if !restarting {
@@ -1137,6 +1126,7 @@ impl TransportEngine {
         runtime.state = TransportPathState::Probing;
         runtime.awaiting_welcome = true;
         runtime.open_after_refusal = self.saw_silent_refusal;
+        self.pending_resume_retry = None;
         let token = self.ticket.map(|ticket| ticket.token);
         let (recv_next, send_next) = self.session.resume_state();
         runtime.open_token = token;
@@ -1335,6 +1325,7 @@ impl TransportEngine {
                 }
                 if self.saw_silent_refusal {
                     self.saw_silent_refusal = false;
+                    self.pending_resume_retry = None;
                     // A sibling still waiting for its Welcome is no longer
                     // retrying a refused ticket either.
                     for path in self.paths.values_mut() {
@@ -1906,6 +1897,20 @@ impl TransportEngine {
     }
 
     fn recover(&mut self, now_ms: u64, effects: &mut Vec<Effect>) {
+        // The last path to fail may never have sent an Open. Retry on the
+        // path that did, consuming the retry even if its socket cannot open.
+        if self.pending_resume_retry.is_some()
+            && self.session_state() == TransportSessionState::Offline
+            && let Some(path) = self.pending_resume_retry.take()
+            && let Some(runtime) = self.paths.get_mut(&path)
+            && runtime.state == TransportPathState::Failed
+        {
+            runtime.state = TransportPathState::Probing;
+            runtime.dialing_since = Some(now_ms);
+            runtime.last_redial_ms = Some(now_ms);
+            runtime.failure = None;
+            effects.push(Effect::Redial { path });
+        }
         let ordered = self.ranked_ready_paths();
         match ordered.first().copied() {
             Some(best) => {

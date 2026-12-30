@@ -3,16 +3,21 @@ import { pushToast } from "@/lib/toast";
 
 /** Some webviews send no paste event for the platform's second paste chord. */
 const PASTE_EVENT_WAIT_MS = 150;
+// A permission prompt can stay open indefinitely.
+const READ_LIMIT_MS = 10_000;
 // Some native menus deliver only a paste event, without any preceding
 // gesture in the webview. Never suppress an unmarked event indefinitely.
 const LATE_PASTE_MS = 1500;
 
 /** A clipboard read belongs to one gesture in one terminal, including its phone key row. */
 export class TerminalClipboard {
-  private finish: ((cancelled: boolean) => void) | null = null;
+  private finish: ((cancelled: boolean, text?: string) => void) | null = null;
   private sent = false;
 
-  constructor(private readonly paste: (text: string) => void) {}
+  constructor(
+    private readonly paste: (text: string) => void,
+    private readonly reserve?: () => (text: string | null) => void,
+  ) {}
 
   cancel(): void {
     this.finish?.(true);
@@ -24,11 +29,9 @@ export class TerminalClipboard {
     const native = (event: ClipboardEvent) => {
       event.preventDefault();
       event.stopImmediatePropagation();
-      const duplicate = this.sent;
-      this.finish?.(false);
-      if (duplicate) return;
-      const text = event.clipboardData?.getData("text/plain");
-      if (text) this.paste(text);
+      const text = event.clipboardData?.getData("text/plain") ?? "";
+      if (this.finish) this.finish(false, text);
+      else if (text) this.paste(text);
     };
     const drag = (event: DragEvent) => {
       const transfer = event.dataTransfer;
@@ -54,7 +57,8 @@ export class TerminalClipboard {
     this.cancel();
     if (document.hidden) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (cancelled = false) => {
+    const resolve = this.reserve?.() ?? ((text: string | null) => text && this.paste(text));
+    const finish = (cancelled = false, text?: string) => {
       if (this.finish !== finish) return;
       this.finish = null;
       clearTimeout(timer);
@@ -69,6 +73,7 @@ export class TerminalClipboard {
       area.removeEventListener("blur", blur, true);
       const pending = !this.sent;
       this.sent = false;
+      if (pending) resolve(text ?? null);
       if (cancelled && pending) {
         pushToast({ title: i18n.t("thread:terminal.pasteCancelled") });
       }
@@ -93,12 +98,13 @@ export class TerminalClipboard {
       if (event.inputType === "insertFromPaste") nextGesture();
     };
     const read = async () => {
+      timer = setTimeout(cancel, READ_LIMIT_MS);
       let text: string;
       try {
         text = await navigator.clipboard.readText();
       } catch {
         if (this.finish !== finish) return;
-        finish();
+        finish(!!input);
         if (!input) {
           pushToast({
             title: i18n.t("thread:terminal.pasteFailed"),
@@ -116,10 +122,11 @@ export class TerminalClipboard {
       ) {
         return cancel();
       }
-      this.sent = !!text;
-      if (!input || !text) finish();
-      else timer = setTimeout(finish, LATE_PASTE_MS);
-      if (text) this.paste(text);
+      if (!input || !text) return finish(false, text);
+      clearTimeout(timer);
+      this.sent = true;
+      timer = setTimeout(finish, LATE_PASTE_MS);
+      resolve(text);
     };
     this.finish = finish;
     window.addEventListener("blur", cancel);

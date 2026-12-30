@@ -85,6 +85,11 @@ function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   };
 }
 
+/** The controls of a turn that takes messages in this way. */
+const controls = (steer_mode: "native" | "restart"): Partial<ThreadSummary> => ({
+  turn_controls: { stopping: false, queue_held: false, steer_ready: true, steer_mode },
+});
+
 function renderQueued(
   options: {
     editing?: boolean;
@@ -178,6 +183,37 @@ describe("QueuedTurn", () => {
       fireEvent.click(screen.getByRole("button", { name }), { detail: 1 });
       expect(act, name).not.toHaveBeenCalled();
     }
+  });
+
+  it.each<[string, Partial<QueuedMessage>, Partial<ThreadSummary>]>([
+    ["other words", { text: "another thought" }, {}],
+    ["other files", { attachments: [{ id: "b" }] as never }, {}],
+    ["the files in another order", { attachments: [{ id: "c" }, { id: "a" }] as never }, {}],
+    ["words that may have arrived", { delivery_unknown: true }, {}],
+    ["another turn", {}, { active_turn_id: "turn_2" }],
+    ["no turn", {}, { active_turn_id: null, agent_state: "idle" } as never],
+    ["a turn it waits for now", { steerable: false }, {}],
+    ["a turn it would stop now", {}, controls("restart")],
+  ])("does not send %s with a press from before", (_, changed, now) => {
+    const row = (is: Partial<QueuedMessage> = {}, on: Partial<ThreadSummary> = {}) => (
+      <QueuedTurn
+        threadId="th_one"
+        summary={summary({ active_turn_id: "turn_1", ...controls("native"), ...on })}
+        message={{ ...message, attachments: [{ id: "a" }, { id: "c" }] as never, ...is }}
+        index={0}
+        total={1}
+        editing={false}
+      />
+    );
+    const view = render(row());
+    const send = screen.getByRole("button", { name: "Send now" });
+    fireEvent.keyDown(send, { key: " " });
+    view.rerender(row(changed, now));
+    fireEvent.click(send, { detail: 0 });
+    expect(mock.sendQueuedNow).not.toHaveBeenCalled();
+    // Pressed again, it is for what is there.
+    fireEvent.click(send);
+    expect(mock.sendQueuedNow).toHaveBeenCalledTimes(1);
   });
 
   it("offers Send now, Edit and Remove", () => {

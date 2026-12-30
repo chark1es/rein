@@ -301,6 +301,11 @@ impl FileLists {
         Some(list)
     }
 
+    pub(super) fn expire(&self, now: Instant) {
+        self.lock()
+            .retain(|entry| now.saturating_duration_since(entry.walked) < UNCHANGED_FOR);
+    }
+
     pub(super) fn preview(&self, root: &PickerRoot) -> Arc<FileList> {
         self.lock()
             .iter()

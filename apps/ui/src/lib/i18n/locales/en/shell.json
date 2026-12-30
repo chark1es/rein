@@ -18,6 +18,7 @@
     "stillStarting": "Still starting on {{host}}.",
     "stillStartingHint": "Getting the branch can take a few minutes. The thread opens here when it's ready; there's no need to start it again.",
     "stillStartingOfflineHint": "The connection dropped while it started. rein asks the server again when it reconnects; there's no need to start it again.",
+    "otherComputerHint": "Another computer answers at this address now, so nothing was sent to it. rein asks again once the first one is back; there's no need to start it again.",
     "goHome": "Back to start",
     "chatTitle": "What should we work on?"
   },
@@ -37,6 +38,7 @@
     "theHost": "the host",
     "mayNotHaveSent": "This may not have reached {{host}}.",
     "mayNotHaveSentHint": "The thread updates here if it did. Try again if nothing changes.",
+    "openThread": "Open thread",
     "settle": "Settling failed on {{host}}.",
     "pin": "Pinning failed on {{host}}.",
     "unpin": "Unpinning failed on {{host}}.",
@@ -722,6 +724,11 @@
     "memoryOnly": {
       "title": "This device can’t store unsent replies.",
       "description": "They wait for the connection only while rein stays open."
+    },
+    "unread": {
+      "title": "A message kept on this device can’t be read.",
+      "behind": "It stays here. What was waiting after it in the same thread was not sent, so nothing goes out of order: Retry sends it.",
+      "alone": "It stays here. rein tries again the next time it opens."
     },
     "notSent": {
       "title": "A reply wasn’t sent.",

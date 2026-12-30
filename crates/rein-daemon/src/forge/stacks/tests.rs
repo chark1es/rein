@@ -28,6 +28,8 @@ struct Forge {
     pulls: Vec<Pull>,
     /// Every write, in order: `merge 1`, `base 2 main`.
     writes: Vec<String>,
+    disconnect: Option<tokio::sync::watch::Sender<()>>,
+    reviews_missing: Option<u32>,
 }
 
 fn sha(number: u32) -> String {
@@ -60,6 +62,9 @@ impl Respond for FakeGitHub {
         let (number, action) = rest.split_once('/').unwrap_or((rest, ""));
         let number: u32 = number.parse().unwrap();
         match (request.method.as_str(), action) {
+            ("GET", "reviews") if forge.reviews_missing == Some(number) => {
+                ResponseTemplate::new(403)
+            }
             ("GET", "reviews") => answer(json!([])),
             ("GET", "") => answer(forge.detail(number)),
             ("PATCH", "") => {
@@ -72,6 +77,9 @@ impl Respond for FakeGitHub {
                 assert_eq!(body["sha"], sha(number), "the pinned commit goes along");
                 forge.writes.push(format!("merge {number}"));
                 forge.pull(number).merged = true;
+                if let Some(session) = forge.disconnect.take() {
+                    session.send_replace(());
+                }
                 answer(json!({"merged": true, "sha": sha(number + 100)}))
             }
             other => panic!("unexpected {other:?} for #{number}"),
@@ -160,6 +168,8 @@ async fn fixture() -> Fixture {
     let forge = Arc::new(Mutex::new(Forge {
         pulls: vec![pull(1, "a", "main"), pull(2, "b", "a"), pull(3, "c", "b")],
         writes: Vec::new(),
+        disconnect: None,
+        reviews_missing: None,
     }));
     let server = MockServer::start().await;
     Mock::given(any())
@@ -247,6 +257,40 @@ fn statuses(outcome: &ForgeStackOutcome) -> Vec<(u32, ForgeStackStepStatus)> {
 }
 
 use ForgeStackStepStatus::{Done, Failed, NotStarted};
+
+#[tokio::test]
+async fn closing_the_app_after_the_first_merge_still_retargets_and_merges_the_next_layer() {
+    let fixture = fixture().await;
+    let body = rein_protocol::ClientRequest::ForgeMergePrStack {
+        account_id: Some("acct".into()),
+        repo: fixture.repo.clone(),
+        base_branch: "main".into(),
+        pins: vec![pin(1, "main"), pin(2, "a")],
+        method: ForgeLifecycleMergeMethod::Squash,
+    };
+    crate::server::disconnected_forge_write(fixture.service.clone(), body, |session| {
+        fixture.forge.lock().unwrap().disconnect = Some(session);
+    })
+    .await;
+    assert_eq!(
+        fixture.writes(),
+        ["merge 1", "base 2 main", "merge 2", "base 3 main"]
+    );
+}
+
+#[tokio::test]
+async fn a_known_review_gap_in_the_second_layer_stops_the_first_merge() {
+    let fixture = fixture().await;
+    fixture.forge.lock().unwrap().reviews_missing = Some(2);
+    fixture
+        .merge(
+            &[pin(1, "main"), pin(2, "a")],
+            ForgeLifecycleMergeMethod::Squash,
+        )
+        .await
+        .unwrap_err();
+    assert!(fixture.writes().is_empty());
+}
 
 #[tokio::test]
 async fn a_prefix_merges_bottom_up_and_the_rest_moves_onto_the_base() {

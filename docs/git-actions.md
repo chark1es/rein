@@ -378,11 +378,19 @@ reason and the same chain.
 Every listed path has a checkbox, all on. Taking some out commits only the
 rest, and **Generate** describes only those. A path listed as both staged and
 unstaged is one choice. The choice belongs to the branch it was made on: once a
-fresh status names another one, every file is ticked again. It goes along to a
-branch rein makes for the same changes.
+fresh status names another one, every file is ticked again, and the panel names
+those you had left out. It goes along to a branch rein makes for the same
+changes.
+
+A file you left out is never taken without a word. When the list is cut short,
+or the daemon is too old to take a choice, **Commit** and **Generate** wait:
+go back to **Only staged files**, when those are all listed, or **Take every
+file**. The git button commits everything, so while a changed file is left out
+it opens the panel instead, and the rest of its steps run from there.
 
 A commit forgets the message and the choice it was sent with. What you type
-while it runs is kept for the next one.
+while it runs is kept for the next one, and so is a message in the panel when
+the git button wrote its own.
 
 - Without **Include unstaged changes** only the staged files are on offer.
 - A commit of chosen files takes each file whole (`git commit --only`), so a
@@ -436,7 +444,8 @@ mode handling with hooks off. Only the real add runs clean filters such as
 Git LFS. Where a filter prevents the preview,
 rein leaves staging alone after a failure.
 
-When rollback is incomplete, the error includes the saved original index
+When rollback is incomplete, even if a hook reset the index to a new HEAD,
+the error includes the saved original index
 and a command to inspect it in the checkout. rein keeps up to three per
 checkout in its data folder for four weeks. It never installs one by itself.
 If an existing index cannot be backed up, staging stops. A new repository
@@ -457,8 +466,9 @@ whitespace cleanup only when Git would remove text you entered. On Unix a
 space at either end of a selected file name is part of the name.
 
 The status, generated messages and branch review show submodule commit
-changes even when `diff.ignoreSubmodules=all`. Uncommitted edits inside the
-submodule belong to its own checkout.
+changes even when `diff.ignoreSubmodules=all`. The diff shows the old and
+new commit IDs. Uncommitted edits inside the submodule belong to its own
+checkout.
 
 A message that **Generate** is still writing goes into the panel only while nothing
 newer took its place: typing, a commit and another **Generate** each drop it. Closing

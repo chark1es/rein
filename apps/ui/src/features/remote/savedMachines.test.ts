@@ -1,7 +1,15 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { type ActiveRemote, clearActiveRemote, writeActiveRemote } from "./active";
+import { signedOutElsewhere } from "@/lib/store/cache/instance";
+import {
+  type ActiveRemote,
+  clearActiveRemote,
+  forgetRemoteDescriptors,
+  readActiveRemote,
+  writeActiveRemote,
+} from "./active";
+import { clearRemovedMachines, removedMachines, removeMachineHere } from "./removedMachines";
 import {
   clearSavedMachines,
   forgetSavedMachine,
@@ -9,7 +17,8 @@ import {
   savedMachines,
   saveMachines,
 } from "./savedMachines";
-import { noteMachineSwitch, resetSwitchGate } from "./switchGate";
+import { machineAdmittedNow, noteMachineSwitch, resetSwitchGate } from "./switchGate";
+import { addVerified, forgetVerifiedForTests, verifiedMachines } from "./verified";
 
 const OWNER = { userId: "u_1", deviceId: "d_phone", connectUrl: "https://connect.example" };
 const CHECKS = { removed: new Set<string>(), verified: null };
@@ -32,7 +41,10 @@ const ids = (machines: SavedMachine[]) => machines.map(({ descriptor }) => descr
 beforeEach(() => {
   window.localStorage.clear();
   clearActiveRemote();
+  forgetRemoteDescriptors();
   resetSwitchGate();
+  clearRemovedMachines();
+  forgetVerifiedForTests();
 });
 
 describe("the computers kept for the next launch (ADR-297)", () => {
@@ -85,6 +97,51 @@ describe("the computers kept for the next launch (ADR-297)", () => {
     expect(ids(savedMachines(OWNER, CHECKS))).toEqual(["orion"]);
     clearSavedMachines();
     expect(savedMachines(OWNER, CHECKS)).toEqual([]);
+  });
+
+  describe("in a tab left open while another one signed out", () => {
+    /** Everything in this device's storage, as every tab sees it. */
+    const stored = () => ({ ...window.localStorage });
+
+    beforeEach(() => {
+      window.localStorage.setItem("rein.saved.forgotten", "elsewhere");
+      expect(signedOutElsewhere()).toBe(true);
+    });
+
+    it("writes no computer back, and still uses the one it switched to", () => {
+      const before = stored();
+      saveMachines(OWNER, [saved("atlas")]);
+      writeActiveRemote(saved("atlas").descriptor);
+      addVerified(OWNER.deviceId, "atlas", "key-atlas");
+      removeMachineHere("orion");
+      noteMachineSwitch("studio", false);
+      expect(stored()).toEqual(before);
+
+      expect(readActiveRemote()?.machineId).toBe("atlas");
+      expect(verifiedMachines()?.machines).toEqual({ atlas: "key-atlas" });
+      expect(removedMachines()).toEqual(new Set(["orion"]));
+      expect(machineAdmittedNow("studio")).toBe(false);
+      clearActiveRemote();
+      expect(readActiveRemote()).toBeNull();
+    });
+
+    it("neither reads nor clears what the next account keeps", () => {
+      const NEXT = { ...OWNER, userId: "u_2" };
+      window.localStorage.removeItem("rein.saved.forgotten");
+      saveMachines(NEXT, [saved("private")]);
+      writeActiveRemote(saved("private").descriptor);
+      window.localStorage.setItem("rein.saved.forgotten", "elsewhere");
+      const before = stored();
+
+      // Another owner's record goes otherwise, and an empty list clears it.
+      expect(savedMachines(OWNER, CHECKS)).toEqual([]);
+      saveMachines(OWNER, []);
+      forgetSavedMachine("private");
+      clearSavedMachines();
+      expect(readActiveRemote()).toBeNull();
+      clearActiveRemote();
+      expect(stored()).toEqual(before);
+    });
   });
 
   it("reads a damaged record as nothing", () => {

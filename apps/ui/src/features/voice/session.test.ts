@@ -519,6 +519,34 @@ describe("a recording the host transcribes", () => {
     expect(again.onText).not.toHaveBeenCalled();
   });
 
+  it("keeps a speech conflict and the original choice through a retry", async () => {
+    const out = callbacks();
+    const session = startDictation("host", "en", out);
+    await settle();
+    session.finish();
+    await settle();
+    const error = { code: "conflict", message: "Speech changed", hint: "Choose a model" } as const;
+    mocks.request.mockRejectedValueOnce(new ReinRequestError(error));
+    mocks.uploads[0]?.resolve({ id: "first" });
+    await settle();
+    const failure = out.onFailure.mock.calls[0]?.[0];
+    expect(failure).toMatchObject({
+      message: error.message,
+      hint: error.hint,
+      conflict: true,
+      recording: expect.any(Blob),
+    });
+    mocks.speech.speech_epoch = "after";
+    retryTranscription(failure.recording, callbacks());
+    await settle();
+    mocks.uploads[1]?.resolve({ id: "second" });
+    await settle();
+    expect(mocks.request).toHaveBeenLastCalledWith(
+      { type: "transcribe_audio", speech_epoch: "start", blob: "second" },
+      expect.anything(),
+    );
+  });
+
   it("keeps the recording only for a failure a retry may fix", async () => {
     const failWith = async (error: unknown) => {
       mocks.request.mockReset();

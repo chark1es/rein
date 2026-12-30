@@ -18,6 +18,42 @@ use crate::worktrees::ownership::{Minted, minted};
 /// What a person can do when an agent cannot be started on a stranger's code.
 pub(super) const HELD_CODE_HINT: &str = "Pick another agent for this thread, or, if you trust this code, choose Run setup in the menu of the thread that started on the pull request and send the message again";
 
+/// Only the filesystem read can time out. A late worker holds no thread
+/// lock and cannot write a record. Keep it off Tokio's shutdown path.
+async fn inspect_checkout<T: Send + 'static>(
+    deadline: Option<std::time::Instant>,
+    inspect: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let Some(deadline) = deadline else {
+        return tokio::task::spawn_blocking(inspect).await.ok();
+    };
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("checkout-startup".into())
+        .spawn(move || {
+            let answer = inspect();
+            if std::time::Instant::now() < deadline {
+                let _ = send.send(answer);
+            }
+        })
+        .ok()?;
+    tokio::time::timeout_at(deadline.into(), receive)
+        .await
+        .ok()?
+        .ok()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_late_checkout_inspection_waits_for_the_next_start() {
+    let deadline = std::time::Instant::now();
+    let answer = inspect_checkout(Some(deadline), || true).await;
+    assert_eq!(answer, None);
+}
+
 /// Somebody works on the thread's folder: a setup, a restore or a cleanup.
 #[derive(Debug)]
 pub(super) struct FolderBusy;
@@ -115,6 +151,7 @@ impl ThreadManager {
         path: &str,
         noted: DateTime<Utc>,
         branch: Option<&str>,
+        deadline: Option<std::time::Instant>,
     ) {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return;
@@ -149,8 +186,8 @@ impl ThreadManager {
             // itself does, while it is there.
             None => {
                 let at = std::path::PathBuf::from(path);
-                let found = tokio::task::spawn_blocking(move || proven(&at, made)).await;
-                let Ok(Some(checkout)) = found else {
+                let found = inspect_checkout(deadline, move || proven(&at, made)).await;
+                let Some(Some(checkout)) = found else {
                     return;
                 };
                 with_known_code(checkout, meta)
@@ -165,7 +202,7 @@ impl ThreadManager {
     /// Gives the forks and side chats from before the record the one of the
     /// thread they were made from, and theirs in turn: they share its folder.
     /// The files there are not theirs to rewind, so that stays its own.
-    pub(crate) async fn note_forked_checkouts(&self) {
+    pub(crate) async fn note_forked_checkouts(&self, deadline: Option<std::time::Instant>) {
         let handles: Vec<ThreadHandle> =
             self.inner.threads.lock().await.values().cloned().collect();
         let mut forks = Vec::new();
@@ -176,7 +213,8 @@ impl ThreadManager {
             }
         }
         for thread_id in forks {
-            let Origin::Recorded(checkout) = self.inner.origin_of(&thread_id).await else {
+            let Origin::Recorded(checkout) = self.inner.origin_before(&thread_id, deadline).await
+            else {
                 continue;
             };
             if let Ok(handle) = self.inner.handle(&thread_id).await {
@@ -407,6 +445,14 @@ impl Inner {
     /// Looks through the threads `thread_id` was forked from for the one whose
     /// worktree it shares.
     pub(super) async fn origin_of(&self, thread_id: &ThreadId) -> Origin {
+        self.origin_before(thread_id, None).await
+    }
+
+    async fn origin_before(
+        &self,
+        thread_id: &ThreadId,
+        deadline: Option<std::time::Instant>,
+    ) -> Origin {
         let mut next = Some(thread_id.clone());
         let mut folder = None;
         // Whether one of them asked for a worktree. Rein made one then, whatever
@@ -445,7 +491,7 @@ impl Inner {
         // A fork's id says when it was made. The last create in the folder was
         // before that, and its checkout is still there: the one it started in.
         let forked = minted(thread_id.as_str().rsplit('_').next().unwrap_or_default());
-        tokio::task::spawn_blocking(move || {
+        inspect_checkout(deadline, move || {
             let folder = Path::new(&folder);
             let found = forked.and_then(|by| proven(folder, Minted { from: 0, by }));
             match found {
@@ -968,7 +1014,7 @@ impl Inner {
     /// Before the removed worktree at `path` is checked out again: a file rewind that
     /// was interrupted in the old one is never put back in the new one. The thread it
     /// was for says where its journal is.
-    async fn set_rewinds_aside(
+    pub(super) async fn set_rewinds_aside(
         &self,
         path: &Path,
         thread_id: &ThreadId,
@@ -976,16 +1022,33 @@ impl Inner {
         let Some(store) = self.snapshots.get().cloned() else {
             return Ok(());
         };
+        if let Some(reason) = self
+            .restore_scan_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Err(RestoreError::early(reason));
+        }
+        let recovering = self
+            .restore_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|hold| hold.recovering.strong_count() > 0)
+            .filter_map(|hold| hold.journal.clone())
+            .collect();
         let (at, first) = (path.to_owned(), thread_id.clone());
-        let aside =
-            tokio::task::spawn_blocking(move || crate::rewind::set_aside(&store, &at, &first))
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()))
-                .map_err(|error| {
-                    RestoreError::early(format!(
-                        "the journal of an interrupted file rewind could not be set aside: {error}"
-                    ))
-                })?;
+        let aside = tokio::task::spawn_blocking(move || {
+            crate::rewind::set_aside(&store, &at, &first, &recovering)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+        .map_err(|error| {
+            RestoreError::early(format!(
+                "the journal of an interrupted file rewind could not be set aside: {error}"
+            ))
+        })?;
         for (thread_id, kept) in aside {
             // Only a durable rename to .json.aside retires that journal.
             // A live rewind or a different journal still holds the folder.

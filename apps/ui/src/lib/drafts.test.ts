@@ -968,6 +968,52 @@ describe("draft store", () => {
     expect(store.readThreadDraft("host_a", "thread_1")).toBe("local, being typed");
   });
 
+  it("counts what another tab typed and erased again, though no words are left of it", () => {
+    const storage = memoryStorage();
+    const slot = { scope: "thread", host: "host_a", target: "thread_1" } as const;
+    const key = threadKey("host_a", "thread_1");
+    const store = createDraftStore(storage);
+    const before = store.slots.mark(slot);
+    const typed = JSON.stringify({ text: "And", updatedAt: 4, nonce: "other" });
+    storage.data.set(key, typed);
+    store.applyStorageEvent(key, typed);
+    storage.data.delete(key);
+    const between = store.slots.mark(slot);
+    store.applyStorageEvent(key, null);
+    expect(store.slots.read(slot).revision).toBeNull();
+    expect(store.slots.mark(slot)).not.toBe(before);
+    // The removal is one of its own.
+    expect(store.slots.mark(slot)).not.toBe(between);
+  });
+
+  it("says that words are only in memory: refused ones, and those of a thread that starts", () => {
+    const storage = memoryStorage();
+    const store = createDraftStore(storage);
+    store.writeThreadDraft("host_a", "thread_1", "typed");
+    // What only waits is stored first.
+    expect(store.holdsWords()).toBe(false);
+    expect(storedText(storage, threadKey("host_a", "thread_1"))).toBe("typed");
+
+    const setItem = storage.setItem;
+    storage.setItem = () => {
+      throw new Error("full");
+    };
+    store.writeThreadDraft("host_a", "thread_1", "typed more");
+    expect(store.holdsWords()).toBe(true);
+    storage.setItem = setItem;
+    expect(store.holdsWords()).toBe(false);
+
+    store.writeThreadDraft("host_a", "local-thread-1", "while it starts");
+    expect(store.holdsWords()).toBe(true);
+    store.moveThreadDraft("host_a", "local-thread-1", "thread_2");
+    expect(store.holdsWords()).toBe(false);
+
+    const unkept = createDraftStore(null);
+    expect(unkept.holdsWords()).toBe(false);
+    unkept.writeThreadDraft("host_a", "thread_1", "typed");
+    expect(unkept.holdsWords()).toBe(true);
+  });
+
   it("removes a corrupt value reported by another tab", () => {
     const storage = memoryStorage();
     const store = createDraftStore(storage);

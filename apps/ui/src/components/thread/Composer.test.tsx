@@ -3593,6 +3593,30 @@ describe("follow-up behaviour and queued messages", () => {
     expect(mock.editQueuedMessage).not.toHaveBeenCalled();
   });
 
+  it("does not save over files that another device changed while the button was down", async () => {
+    const files = (id: string) => ({
+      ...queuedMessage("qm_one", "queued words"),
+      attachments: [{ id, name: "a.txt", mime: "text/plain", size: 1, local_path: "" }],
+    });
+    const view = render(showQueued({}, [files("one")]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    fireEvent.change(input, { target: { value: "better words" } });
+    const save = screen.getByRole("button", { name: "Save" });
+    fireEvent.keyDown(save, { key: " " });
+    view.rerender(showQueued({}, [files("two")]));
+    fireEvent.click(save, { detail: 0 });
+    await settleSends();
+    expect(mock.editQueuedMessage).not.toHaveBeenCalled();
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "better words", [
+        expect.objectContaining({ id: "two" }),
+      ]),
+    );
+  });
+
   it("ends an edit when the message starts and keeps the text when no draft existed", () => {
     writeThreadDraft(HOST, THREAD, "");
     flushDrafts();
@@ -4155,6 +4179,47 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
     expect(sent).not.toContain("Of the second");
     await waitFor(() => expect(readReferences(key)).toEqual([next]));
     expect(input.value).toBe("First question");
+  });
+
+  it("counts words typed and erased in another window as the next message's", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const key = referencesKey("thread", HOST, THREAD);
+    const chip = (threadId: string, title: string) => ({
+      kind: "thread" as const,
+      threadId,
+      host: HOST,
+      title,
+    });
+    const first = chip("thr_first", "Of the first");
+    writeReferences(key, [first]);
+    let release: () => void = () => undefined;
+    mock.prepare.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderComposer();
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+
+    /** The other window stores a value; this one is told of it. */
+    const elsewhere = (name: string, value: unknown) =>
+      act(() => {
+        const newValue = value === null ? null : JSON.stringify(value);
+        if (newValue === null) window.localStorage.removeItem(name);
+        else window.localStorage.setItem(name, newValue);
+        window.dispatchEvent(new StorageEvent("storage", { key: name, newValue }));
+      });
+    const draft = draftStorageKey("thread", HOST, THREAD);
+    elsewhere(draft, { text: "And", updatedAt: Date.now(), nonce: "other" });
+    elsewhere(draft, null);
+    const next = chip("thr_second", "Of the second");
+    elsewhere(key, [first, next]);
+    await act(async () => release());
+
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    const sent = mock.sendMessage.mock.calls[0]?.[1];
+    expect(sent).toContain("Of the first");
+    expect(sent).not.toContain("Of the second");
+    await waitFor(() => expect(readReferences(key)).toEqual([next]));
   });
 
   it("counts words typed and erased during the check as the next message's", async () => {

@@ -70,6 +70,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Shared state for the axum router.
 #[derive(Clone)]
 pub struct AppState {
+    /// Requests that may change state, including deferred writes (ADR-304).
+    pub(crate) active_requests: Arc<AtomicU64>,
     /// Thread manager and live sessions.
     pub manager: Arc<ThreadManager>,
     /// Delegated child threads and their budgets (ADR-038).
@@ -1001,6 +1003,26 @@ async fn secure_mcp_handler(State(state): State<AppState>, ws: WebSocketUpgrade)
     })
 }
 
+/// Covers the handoff from the connection to a worker, including time
+/// waiting for an earlier save. A cancelled request releases its count too.
+struct ActiveRequest(Arc<AtomicU64>);
+
+impl AppState {
+    fn track_request(&self, body: &ClientRequest) -> Option<ActiveRequest> {
+        if body.required_scope() == PairScope::View {
+            return None;
+        }
+        self.active_requests.fetch_add(1, Ordering::SeqCst);
+        Some(ActiveRequest(Arc::clone(&self.active_requests)))
+    }
+}
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Unauthenticated liveness response.
 pub async fn healthz(
     State(state): State<AppState>,
@@ -1010,15 +1032,32 @@ pub async fn healthz(
         return Json(json!({ "status": "ok", "version": crate::version() }));
     }
     let threads = state.manager.list_threads(&Default::default()).await.len();
-    let active_turns = state.manager.active_turn_count().await;
+    let (active_turns, session_work) = state.manager.active_turns_and_session_work().await;
     let running_installs = state.harness_versions.machine_installs().in_flight();
+    let open_terminals = state.terminals.running_count();
+    // Keep the actual turn count for diagnostics. A session can outlive
+    // its turn, and a clone or workflow command may have no turn at all.
+    let restart_idle = active_turns == 0
+        && !session_work
+        && running_installs == 0
+        && open_terminals == 0
+        && !state.subagents.has_pending_work().await
+        && !state.workflows.has_drivers()
+        && !state.schedules.starting_run()
+        && !state.projects.cloning()
+        && !state.import.importing()
+        && !state.host_updates.busy()
+        && !state.thread_starts.any_running()
+        && !state.message_sends.any_running()
+        && state.active_requests.load(Ordering::SeqCst) == 0;
     Json(json!({
         "status": "ok",
         "version": crate::version(),
         "threads": threads,
         "active_turns": active_turns,
         "running_installs": running_installs,
-        "open_terminals": state.terminals.running_count(),
+        "open_terminals": open_terminals,
+        "restart_idle": restart_idle,
         "uptime_ms": state.started.elapsed().as_millis() as u64,
     }))
 }
@@ -3001,6 +3040,7 @@ impl Connection {
             return Some(refused(timer, id, error));
         }
 
+        let _request = self.state.track_request(&body);
         // An action the client may send again after a dropped connection
         // runs once for its id (ADR-210).
         if let ClientRequest::Once { action_id, request } = body {
@@ -5117,20 +5157,41 @@ async fn forward_search(
     seq: u64,
     gate: Option<reads::Gate>,
 ) {
+    use crate::fs::search::BATCH;
+    use std::time::Duration;
     let mut done = false;
+    let mut pending = None;
     while !done {
-        let received =
-            tokio::time::timeout(std::time::Duration::from_secs(60), batches.recv()).await;
-        let stalled = received.is_err();
-        let batch = received
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| rein_protocol::FsSearchBatch {
-                search_id: search_id.clone(),
-                results: Vec::new(),
-                done: true,
-                truncated: stalled,
-            });
+        let mut batch = if let Some(next) = pending.take() {
+            next
+        } else {
+            let received = tokio::time::timeout(Duration::from_secs(60), batches.recv()).await;
+            let stalled = received.is_err();
+            received
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| rein_protocol::FsSearchBatch {
+                    search_id: search_id.clone(),
+                    results: Vec::new(),
+                    done: true,
+                    truncated: stalled,
+                })
+        };
+        // Never reset the flush deadline when another small file arrives.
+        // A stalled walk must not strand verified hits until the idle timeout.
+        let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !batch.done && batch.results.len() < BATCH {
+            let Ok(Some(next)) = tokio::time::timeout_at(until, batches.recv()).await else {
+                break;
+            };
+            if batch.results.len() + next.results.len() > BATCH {
+                pending = Some(next);
+                break;
+            }
+            batch.results.extend(next.results);
+            batch.truncated |= next.truncated;
+            batch.done = next.done;
+        }
         done = batch.done;
         let frame = ServerFrame::Event {
             seq,
@@ -5758,6 +5819,9 @@ pub(crate) async fn serve_all(
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) use tests::disconnected_forge_write;
 
 #[cfg(test)]
 mod tests {
@@ -7173,8 +7237,7 @@ mod tests {
         assert_eq!(frames, [reply, pushed, after]);
     }
 
-    /// A daemon on a temporary data directory with one thread to append to.
-    async fn replay_fixture() -> (tempfile::TempDir, AppState, rein_protocol::ThreadId) {
+    async fn replay_daemon() -> (tempfile::TempDir, crate::daemon::BoundDaemon) {
         use rein_protocol::HostId;
 
         let data = tempfile::tempdir().expect("daemon dir");
@@ -7198,6 +7261,12 @@ mod tests {
             .await
             .expect("build daemon");
         let bound = daemon.bind().await.expect("bind daemon");
+        (data, bound)
+    }
+
+    /// A daemon on a temporary data directory with one thread to append to.
+    async fn replay_fixture() -> (tempfile::TempDir, AppState, rein_protocol::ThreadId) {
+        let (data, bound) = replay_daemon().await;
         let state = bound.app_state().clone();
         let thread = state
             .manager
@@ -7205,6 +7274,28 @@ mod tests {
             .await
             .expect("create thread");
         (data, state, thread.thread_id)
+    }
+
+    #[tokio::test]
+    async fn health_checks_for_a_deferred_forge_write_even_without_a_turn() {
+        let (_data, bound) = replay_daemon().await;
+        let mut state = bound.app_state().clone();
+        let (_server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let (conn, _rx) = replay_connection(&state, 4);
+        let request = ClientRequest::ForgeComment {
+            account_id: Some("acct_pr".into()),
+            repo,
+            number: 7,
+            body: "review".into(),
+        };
+        let write = reads::Gate::new(&conn, &request).unwrap();
+        let Json(busy) = healthz(State(state.clone()), Query(HashMap::new())).await;
+        assert_eq!(busy["active_turns"], 0);
+        assert_eq!(busy["restart_idle"], false);
+        drop(write);
+        let Json(idle) = healthz(State(state), Query(HashMap::new())).await;
+        assert_eq!(idle["restart_idle"], true);
     }
 
     #[tokio::test]
@@ -8873,6 +8964,79 @@ mod tests {
         assert!(recording.sent.lock().unwrap().is_empty());
     }
 
+    /// Let the mock forge end a local session at a specific request.
+    /// Closing the last sender proves the dispatch task has finished.
+    pub(crate) async fn disconnected_forge_write(
+        forge: Arc<ForgeService>,
+        body: ClientRequest,
+        on_first_merge: impl FnOnce(watch::Sender<()>),
+    ) {
+        let (_data, mut state, _) = replay_fixture().await;
+        state.forge = forge;
+        let (conn, mut rx) = replay_connection(&state, 4);
+        on_first_merge(conn.reads.generation.clone());
+        assert!(conn.after_saves(1, 1, body).is_none());
+        drop(conn);
+        assert!(
+            rx.recv().await.is_none(),
+            "the expired session received an answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_and_open_pr_keep_the_grant_but_lose_the_reply_on_disconnect() {
+        let (_data, mut state, thread_id) = replay_fixture().await;
+        let (_server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let open = ClientRequest::ForgeOpenPr {
+            thread_id: thread_id.clone(),
+            repo: Some(repo),
+            title: "Open".into(),
+            body: String::new(),
+            base: "main".into(),
+            draft: false,
+            long_push: true,
+            expect: None,
+        };
+        for body in [
+            ClientRequest::GitPush {
+                thread_id,
+                set_upstream: true,
+                long_push: true,
+                expect: None,
+            },
+            open.clone(),
+        ] {
+            let (mut conn, mut rx) = replay_connection(&state, 4);
+            let key = [62; 32];
+            state
+                .devices
+                .insert_scoped("publish", key, vec![body.required_scope()])
+                .unwrap();
+            conn.origin = SessionOrigin::secure(key);
+            let gate = reads::Gate::new(&conn, &body).unwrap();
+            gate.ready().await.unwrap();
+            checked_task(gate.work_permission(&body), async {
+                check_effect().unwrap();
+                conn.reads.cancel();
+                check_effect().unwrap();
+                assert!(gate.permission().unwrap().check().is_err());
+                assert!(gate.answer(1, "private".into()).await.is_err());
+                assert!(rx.try_recv().is_err());
+                state.devices.remove_key(&key).1.unwrap();
+                assert!(check_effect().is_err());
+            })
+            .await;
+        }
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let gate = reads::Gate::new(&conn, &open).unwrap();
+        let work = gate.work_permission(&open).unwrap();
+        conn.reads.cancel();
+        work.check().unwrap();
+        state.forge.remove_account("acct_pr").unwrap();
+        assert!(work.check().is_err());
+    }
+
     #[tokio::test]
     async fn a_recorded_start_survives_engine_replacement_but_not_grant_removal() {
         let (_data, state, _) = replay_fixture().await;
@@ -8920,6 +9084,25 @@ mod tests {
         );
         drop(held);
         drop(wait.await);
+    }
+
+    #[tokio::test]
+    async fn a_deferred_answer_charges_its_bytes_until_the_writer_drops_it() {
+        let (_data, state, _) = replay_fixture().await;
+        let (conn, mut rx) = replay_connection(&state, 4);
+        let replies = conn.reads.replies.clone();
+        let capacity = replies.available_permits();
+        assert!(
+            conn.after_saves(1, 1, ClientRequest::ListWorktrees)
+                .is_none()
+        );
+        let reply = rx.recv().await.unwrap();
+        let Outbound::Reply { text, .. } = &reply else {
+            panic!("expected a charged reply")
+        };
+        assert_eq!(replies.available_permits(), capacity - text.len());
+        drop(reply);
+        let _all = replies.acquire_many(capacity as u32).await.unwrap();
     }
 
     #[tokio::test]
@@ -9009,6 +9192,26 @@ mod tests {
         })
         .await;
         assert!(saved.is_err());
+        assert_eq!(state.worktree_settings.get().branch_prefix, before);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_never_passed_the_save_queue_is_cancelled_with_the_session() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let mut settings = state.worktree_settings.get();
+        let before = settings.branch_prefix.clone();
+        settings.branch_prefix = "unstarted/".into();
+        let held = connection.reads.turn(true);
+        assert!(
+            connection
+                .after_saves(1, 1, ClientRequest::SetWorktreeSettings { settings })
+                .is_none()
+        );
+        connection.reads.cancel();
+        drop(held);
+        drop(connection);
+        assert!(rx.recv().await.is_none());
         assert_eq!(state.worktree_settings.get().branch_prefix, before);
     }
 
@@ -9571,6 +9774,45 @@ mod tests {
             connection.searches.is_empty(),
             "the close ends live searches"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sparse_search_flushes_before_the_walk_stalls() {
+        let (batches, rx) = mpsc::channel(4);
+        let (tx, mut out) = mpsc::channel(4);
+        let batch = |count| rein_protocol::FsSearchBatch {
+            search_id: "rare".into(),
+            results: vec![
+                rein_protocol::FsSearchMatch {
+                    path: "a".into(),
+                    line_number: 1,
+                    column: 1,
+                    preview: "needle".into(),
+                };
+                count
+            ],
+            done: false,
+            truncated: false,
+        };
+        batches.send(batch(1)).await.unwrap();
+        batches.send(batch(2)).await.unwrap();
+        let walk = tokio::spawn(forward_search("rare".into(), rx, tx, 0, None));
+        let started = tokio::time::Instant::now();
+        let Some(Outbound::Text(text)) = out.recv().await else {
+            panic!("no results");
+        };
+        assert!((1000..1100).contains(&started.elapsed().as_millis()));
+        let ServerFrame::Event {
+            event: Event::FsSearchBatch { results, done, .. },
+            ..
+        } = serde_json::from_str(&text).unwrap()
+        else {
+            panic!("no search batch");
+        };
+        assert_eq!(results.len(), 3);
+        assert!(!done);
+        drop(batches);
+        walk.await.unwrap();
     }
 
     /// A search whose worker died sends no last batch; the client still hears

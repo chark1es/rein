@@ -259,6 +259,8 @@
       "fileDeletes": "This turn created the file, so reverting deletes it.",
       "allDeletes_one": "{{count, number}} of them was created in this turn and is deleted.",
       "allDeletes_other": "{{count, number}} of them were created in this turn and are deleted.",
+      "leavesMoved_one": "{{count, number}} file is left out: it changed after its diff was read.",
+      "leavesMoved_other": "{{count, number}} files are left out: they changed after their diffs were read.",
       "headNote": "Comparing with HEAD changes only the view: Revert still restores each file to how it was before this turn.",
       "keepsLater": "A file that changed after this list loaded is left alone.",
       "discardsLater": "That also discards every edit made to these files since then and already in this list, including later turns’ and your own."
@@ -305,6 +307,7 @@
       "close": "Close changes and subagents"
     },
     "cannotRevert": {
+      "moved": "This file changed after the diff shown here was read. Revert waits for the new diff.",
       "update": "Update rein on this computer to revert files from here.",
       "noCopy": "rein has no copy of this file from before the turn, so Revert can’t undo it. Files a turn created can be reverted only with Labs › Rewind files with Edit from here, in a rein worktree.",
       "none": "Revert can’t undo these files: rein has no copy of them from before the turn. Modified files rein saw before the turn changed them can be reverted. Files a turn created need Labs › Rewind files with Edit from here, in a rein worktree.",
@@ -524,6 +527,7 @@
     "continue": "Continue",
     "continuing": "Continuing…"
   },
+  "repaired": "You can read this conversation. It takes messages again after the next start of rein on {{host}}.",
   "missingWorktree": {
     "title": "This thread’s worktree was removed.",
     "ready": "Your next message checks {{branch}} out again in the same folder.",

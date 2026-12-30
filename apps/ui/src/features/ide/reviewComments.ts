@@ -2,7 +2,12 @@ import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 
 import type { ThreadId } from "@/gen";
 import type { DraftRevision } from "@/lib/drafts";
-import { createKeptWork, onWorkForgotten, type WorkOwner } from "@/lib/store/cache/keptWork";
+import {
+  type Claimed,
+  createKeptWork,
+  onWorkForgotten,
+  type WorkOwner,
+} from "@/lib/store/cache/keptWork";
 import { mayHoldSecret } from "@/lib/store/cache/secretWork";
 import type { MachineKey } from "@/lib/store/machines";
 import { leaveGuard } from "./leaveGuard";
@@ -173,6 +178,8 @@ const kept = createKeptWork<KeptReview>("ide-review", {
   sizeOf: (value) => JSON.stringify(value).length,
   onElsewhere: changedElsewhere,
   onDiscard: (hostKey, parts) => void changedElsewhere(hostKey, parts, null, true),
+  // Without its comment an edit could not come back.
+  renews: ([threadId = "", part, id = ""]) => (part === "edit" ? [threadId, "comment", id] : null),
   split(value, [, , at = ""]) {
     if (value.kind === "comment") {
       const { text, path } = value.comment;
@@ -284,7 +291,7 @@ function work(): Work[] {
   ];
 }
 
-function isKept({ thread, parts }: Work): boolean {
+function isKept({ thread, parts }: Pick<Work, "thread" | "parts">): boolean {
   const owner = thread === null ? undefined : owners.get(thread);
   if (!owner || thread === null) return false;
   return kept.holds(owner, [parseThread(thread)[1], ...parts]);
@@ -301,6 +308,9 @@ function keepEdit(id: string): void {
     comment !== undefined &&
     !comment.secret &&
     !mayHoldSecret([comment.path], [text, says(comment.text, comment)]);
+  // An edit renews its comment (`renews`). One that ran out while the edit was open
+  // is not there to be renewed, and is stored again.
+  if (mayKeep && !isKept({ thread, parts: ["comment", id] })) keepComment(comment);
   keep(thread, ["edit", id], mayKeep ? { kind: "edit", text, path: comment.path } : null);
 }
 
@@ -635,25 +645,31 @@ function commentsNow(ids: ReadonlySet<string>): ReviewComment[] {
 }
 
 /**
+ * What came of asking for comments: those this window may send, and those it could
+ * not claim though another window can have them. These stay in the pane, to be asked
+ * for again: sent all the same, they could go out twice.
+ */
+export type ClaimedComments = { mine: ReviewComment[]; unsure: ReviewComment[] };
+
+/**
  * The ones of a thread's comments this window may send: another window on the
  * same thread may be sending them, or have sent them already. Those go from the
  * pane. Answers at once where no other window can know them.
  */
 export function claimReviewComments(
   comments: readonly ReviewComment[],
-): ReviewComment[] | Promise<ReviewComment[]> {
+): ClaimedComments | Promise<ClaimedComments> {
   const asked = comments.filter((comment) => !claiming.has(comment.id));
   const [first] = asked;
   const thread = first ? threadKey(first.computer, first.threadId) : "";
   const owner = owners.get(thread);
-  if (!first || !owner) return asked;
+  if (!first || !owner) return { mine: asked, unsure: [] };
   for (const { id } of asked) claiming.add(id);
   return kept
     .claim(
       owner,
       asked.map(({ id }) => [first.threadId, "comment", id]),
     )
-    .catch(() => asked.map(() => "mine" as const))
     .then((answers) => {
       for (const { id } of asked) claiming.delete(id);
       const lost = asked.filter(({ id }, place) => answers[place] === "gone" && !(id in edits));
@@ -663,9 +679,11 @@ export function claimReviewComments(
         byThread.set(thread, left);
         emit();
       }
-      return commentsNow(
-        new Set(asked.filter((_, place) => answers[place] === "mine").map(({ id }) => id)),
-      );
+      const answered = (answer: Claimed) =>
+        commentsNow(
+          new Set(asked.filter((_, place) => answers[place] === answer).map(({ id }) => id)),
+        );
+      return { mine: answered("mine"), unsure: answered("unsure") };
     });
 }
 

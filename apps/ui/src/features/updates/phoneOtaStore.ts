@@ -147,7 +147,7 @@ export async function startPhoneOta(
   // not only at a cold start or a tap on Restart.
   stopSafeApply = watchSafeApply({
     document,
-    apply: () => void applyAtSafeReturn(),
+    apply: applyAtSafeReturn,
     holdsWords: holdsTypedWords,
   });
 }
@@ -156,9 +156,10 @@ export async function startPhoneOta(
  * Switches to a staged interface on its own, at a return to the app nobody is
  * in the middle of (`lib/platform/otaSafeApply.ts`). Drafts are written
  * first. Says nothing: a staged update that is still cooling down after a
- * failed start, or none at all, leaves everything as it is.
+ * failed start, or none at all, leaves everything as it is. The person can have
+ * begun to type while the shell answered, so `isStillSafe` is asked after that.
  */
-async function applyAtSafeReturn(): Promise<void> {
+async function applyAtSafeReturn(isStillSafe: () => boolean): Promise<void> {
   if (!bridge || view.pending) return;
   let status: OtaStatus;
   try {
@@ -167,7 +168,7 @@ async function applyAtSafeReturn(): Promise<void> {
     return;
   }
   patch({ status });
-  if (!status.enabled || !status.pending || view.pending) return;
+  if (!status.enabled || !status.pending || view.pending || !isStillSafe()) return;
   flushDrafts();
   try {
     await bridge.applyNow({ automatic: true });

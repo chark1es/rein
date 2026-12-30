@@ -17,7 +17,8 @@ vi.mock("@/lib/store/appStore", () => ({
       : { key: null, threadId: id, client: store.foreground },
 }));
 
-const { commandRows, loadHarnessCommandList } = await import("./menuSources");
+const { commandRows, loadHarnessCommandList, loadWorkspacePulls } = await import("./menuSources");
+const { setKeptDataTarget } = await import("@/lib/store/refusals");
 
 await ensureNamespaces(["composer", "shell"]);
 
@@ -79,5 +80,35 @@ describe("loadHarnessCommandList", () => {
   it("throws when the thread's computer cannot be reached, instead of answering no goals", async () => {
     store.remoteConnected = false;
     await expect(loadHarnessCommandList({ ...thread, threadId: "m2:thr_8" })).rejects.toThrow();
+  });
+});
+
+describe("menus of two computers with one host name and the same folder", () => {
+  it("asks each for its own pull requests and commands", async () => {
+    store.foreground.request.mockReset();
+    store.foreground.request.mockImplementation(async ({ type }: { type: string }) =>
+      type === "list_harness_commands"
+        ? { type: "harness_commands", commands: [], goals: null }
+        : { type: "forge_repos", repos: [] },
+    );
+    const next = { ...thread, threadId: null };
+    try {
+      for (const pin of ["paired:first", "paired:second"]) {
+        setKeptDataTarget(() => pin);
+        await loadWorkspacePulls("/code/api");
+        await loadWorkspacePulls("/code/api");
+        await loadHarnessCommandList(next);
+        await loadHarnessCommandList(next);
+      }
+    } finally {
+      setKeptDataTarget((key) => key);
+    }
+    const asked = store.foreground.request.mock.calls.map(([{ type }]) => type);
+    expect(asked).toEqual([
+      "forge_detect_repo",
+      "list_harness_commands",
+      "forge_detect_repo",
+      "list_harness_commands",
+    ]);
   });
 });

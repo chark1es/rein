@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { mayNotRead } from "@/features/forge/pageMemory";
 
 type Page<C> = { comments: C[]; next: string | null };
 
@@ -26,7 +27,9 @@ export class CommentPages {
         comments = joined(comments, more.comments);
         next = more.next;
       }
-    } catch {
+    } catch (cause) {
+      // Access is gone, so it is for the pages before it, too.
+      if (mayNotRead(cause)) throw cause;
       // The pages before it are good: Load more asks for this one again.
     }
     return { comments, next };

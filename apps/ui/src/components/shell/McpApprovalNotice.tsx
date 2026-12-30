@@ -1,12 +1,8 @@
 import { ShieldCheckIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import {
-  unfoldMcpApprovals,
-  useMcpApprovalCards,
-  usePendingMcpApprovals,
-} from "@/features/mcp/approvals";
+import { unfoldMcpApprovals, useMcpApprovalCards } from "@/features/mcp/approvals";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -34,35 +30,31 @@ export function McpApprovalsAway({ className }: { className?: string }) {
 const ANNOUNCE_MS = 100;
 
 /**
- * Says a shared tool's request as it arrives, once and without taking the focus.
+ * Says the shared tool's request that the card shows, the one that can be
+ * answered, and the next one when it takes that place. It never takes the focus.
  * The line is there from the start: a live region announces what changes in it,
  * and often misses one that arrives with its words.
  */
 export function McpApprovalAnnouncer() {
   const { t } = useTranslation("shell");
-  const pending = usePendingMcpApprovals();
+  const first = useMcpApprovalCards().shown[0];
   const hosts = useApp((state) => state.hosts);
-  const said = useRef(new Set<string>());
-  const timer = useRef<number | undefined>(undefined);
   const [words, setWords] = useState("");
-  const waiting = pending.map((approval) => approval.approval_id).join("\u0000");
-  // biome-ignore lint/correctness/useExhaustiveDependencies: once per request, in the words of its arrival
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once per request, in the words of the moment it can be answered
   useEffect(() => {
-    const newest = pending.filter((approval) => !said.current.has(approval.approval_id)).at(-1);
-    for (const approval of pending) said.current.add(approval.approval_id);
-    if (!newest) return;
-    const text = t("mcp.approvalArrived", {
-      machine: hosts[newest.machine]?.name ?? newest.machine,
-      tool: `${newest.server}__${newest.tool}`,
-    });
     // Two calls of one tool read the same: emptied first, the second is a change too.
     setWords("");
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setWords(text), ANNOUNCE_MS);
-  }, [waiting]);
+    if (!first) return;
+    const text = t("mcp.approvalArrived", {
+      machine: hosts[first.machine]?.name ?? first.machine,
+      tool: `${first.server}__${first.tool}`,
+    });
+    const timer = window.setTimeout(() => setWords(text), ANNOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [first?.approval_id]);
   return (
     <span className="sr-only" aria-live="polite" data-mcp-approval-live>
-      {pending.length > 0 ? words : ""}
+      {first ? words : ""}
     </span>
   );
 }

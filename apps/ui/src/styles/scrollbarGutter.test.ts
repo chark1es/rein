@@ -14,6 +14,7 @@ const css = [
   "./panels.css",
   "./pages.css",
   "./projectDialogs.css",
+  "./importPanel.css",
   "./usage.css",
   "../features/issues/issues.css",
   "../features/forge/discussion/discussion.css",

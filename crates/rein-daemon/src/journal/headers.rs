@@ -129,8 +129,11 @@ impl SqliteJournal {
     }
 
     async fn header_batch(&self, through: i64) -> Result<(i64, String), JournalError> {
+        // Advance over the entire page, even if none of it parses. Leave
+        // damaged events without a header so recovery still sees the error.
         Ok(sqlx::query_as(&format!(
-            "SELECT COALESCE(MIN(seq) - 1, 0), json_group_array(json_array(seq, {}))
+            "SELECT COALESCE(MIN(seq) - 1, 0),
+                    json_group_array(json_array(seq, {})) FILTER (WHERE json_valid(event_json))
              FROM (SELECT seq, thread_id, event_json FROM daemon_wire_events
                    WHERE seq <= ? ORDER BY seq DESC LIMIT 256)",
             fields("").join(", ")
@@ -203,7 +206,10 @@ impl SqliteJournal {
                 && let Some(&cut) = positions.get(&id)
             {
                 for (id, turn, cue, _) in live.drain(cut..) {
-                    positions.remove(&id);
+                    // A later copy may share the id of a surviving prompt.
+                    if positions.get(&id).is_some_and(|&at| at >= cut) {
+                        positions.remove(&id);
+                    }
                     if cue {
                         cues.remove(&turn);
                         removed.insert(turn);
@@ -357,6 +363,94 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(triggers, ["daemon_header_update"]);
+    }
+
+    #[tokio::test]
+    async fn cutting_a_later_copy_keeps_the_first_prompt_editable() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("copies");
+        let prompt = |id: &str, turn: &str| Event::ItemCompleted {
+            thread_id: thread.clone(),
+            turn_id: TurnId::new(turn),
+            item: Item::Message {
+                item_id: id.into(),
+                role: rein_protocol::MessageRole::User,
+                text: turn.into(),
+                attachments: Vec::new(),
+            },
+            at: None,
+        };
+        let rewind = |id: &str| Event::ThreadRewound {
+            thread_id: thread.clone(),
+            before_item_id: id.into(),
+            files_restored: false,
+            restore_id: None,
+            at: chrono::Utc::now(),
+        };
+        let events = [
+            prompt("a", "first"),
+            prompt("b", "second"),
+            prompt("a", "copy"),
+            rewind("b"),
+        ];
+        journal.append_wire(&thread, &events).await.unwrap();
+        let wire = journal.read_wire_since(&thread, 0).await.unwrap();
+        let live = crate::rewind::live_prompts(&wire);
+        let cut = journal.rewind_cut(&thread, "a").await.unwrap().unwrap();
+        assert_eq!(cut.target, live[0]);
+        assert_eq!(cut.removed, [TurnId::new("first")]);
+        journal.append_wire(&thread, &[rewind("a")]).await.unwrap();
+        assert!(
+            journal
+                .prompt_was_removed(&thread, &TurnId::new("first"))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_events_do_not_block_older_headers_or_disappear_from_replay() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        // Model an older wire table before today's triggers and expression
+        // indexes, which would reject a malformed insert.
+        sqlx::raw_sql(
+            "DROP TABLE daemon_wire_events;
+             CREATE TABLE daemon_wire_events (
+                 seq INTEGER PRIMARY KEY, thread_id TEXT, event_json TEXT, recorded_at TEXT
+             );
+             WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n < 513)
+             INSERT INTO daemon_wire_events
+             SELECT n, CASE WHEN n IN (1, 513) THEN 'old' ELSE 'bad' END,
+                    CASE WHEN n IN (1, 513)
+                         THEN json_object('type', 'message_delta', 'thread_id', 'old',
+                                          'turn_id', 't', 'item_id', 'reply', 'text', 'a')
+                         ELSE '{broken' END, '2026-01-01T00:00:00Z' FROM rows;
+             DELETE FROM daemon_journal_meta WHERE key = 'headers_remaining';",
+        )
+        .execute(&journal.pool)
+        .await
+        .unwrap();
+        journal.ensure_headers().await.unwrap();
+        assert!(journal.backfill_headers().await.unwrap());
+        assert!(journal.backfill_headers().await.unwrap(), "all malformed");
+        assert!(!journal.backfill_headers().await.unwrap());
+        let sequences: Vec<i64> =
+            sqlx::query_scalar("SELECT seq FROM daemon_event_headers ORDER BY seq")
+                .fetch_all(&journal.reader)
+                .await
+                .unwrap();
+        assert_eq!(sequences, [1, 513]);
+        let damaged: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM daemon_wire_events WHERE event_json = '{broken'",
+        )
+        .fetch_one(&journal.reader)
+        .await
+        .unwrap();
+        assert_eq!(damaged, 511);
+        assert!(matches!(
+            journal.read_wire_since(&ThreadId::new("bad"), 0).await,
+            Err(JournalError::Serialisation(_))
+        ));
     }
 
     #[tokio::test]

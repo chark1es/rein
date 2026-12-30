@@ -28,11 +28,14 @@ vi.mock("@/lib/store/machines", async (importOriginal) => {
   return { ...actual, readAlwaysOn: () => ({ ...fake.alwaysOn }) };
 });
 
+import { tellThreadsForgotten } from "@/lib/store/cache/forgotten";
 import {
+  loadScoped,
   resetScopedResourcesForTests,
   SAVE_REACH_MS,
   type ScopedResource,
   saveScoped,
+  scopedValue,
 } from "./resource";
 
 type Value = { enabled: boolean };
@@ -331,5 +334,21 @@ describe("saveScoped on every computer", () => {
     ]);
     expect(saved).toEqual([true, true]);
     expect(stored).toEqual({ settle: false, carryOn: true });
+  });
+});
+
+describe("a computer that goes", () => {
+  it("takes its values with it, and a save that ends later leaves none", async () => {
+    const desk = computer("desk", { status: "online" });
+    await loadScoped(resource, "desk");
+    expect(scopedValue(resource, "desk")).toEqual({ enabled: false });
+    desk.holding.add("set");
+    const saving = saveScoped(resource, [target("desk")], { enabled: true });
+    await vi.waitFor(() => expect(desk.sent.map(({ type }) => type)).toContain("set"));
+    tellThreadsForgotten((gone) => gone === "desk");
+    expect(scopedValue(resource, "desk")).toBeNull();
+    desk.release("set");
+    await saving;
+    expect(scopedValue(resource, "desk")).toBeNull();
   });
 });

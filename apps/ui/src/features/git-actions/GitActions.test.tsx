@@ -42,7 +42,7 @@ import { ReinRequestError } from "@/lib/client/errors";
 import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 
 import { GitActions } from "./GitActions";
-import { clearCommitDraft, editCommitDraft } from "./store";
+import { clearCommitDraft, editCommitDraft, sentCommitDraft } from "./store";
 
 await ensureNamespaces(["dialogs", "pullRequests"]);
 
@@ -1038,35 +1038,79 @@ describe("only what the person saw goes out", () => {
     expect(writes()).not.toContain("git_push");
   });
 
-  it("takes what was left out of a commit along to the branch rein makes for it", async () => {
-    pinning({ ...ON_MAIN, suggested_branch: "rein/widget", staged_renames: [] });
-    const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
-    let status = ON_MAIN;
-    request.mockImplementation(async (body: Body) => {
-      if (body.type === "git_commit") throw new Error("lint failed");
-      if (body.type === "git_status" && status !== ON_MAIN) return { type: "git_status", status };
-      const reply = (await answer(body)) as { status: GitThreadStatus };
-      if (body.type === "git_create_branch") {
-        status = { ...reply.status, head_commit: SEEN, staged_renames: [] };
-      }
-      return reply;
+  describe("files left out in the panel", () => {
+    const leaveOut = (branch: string) =>
+      editCommitDraft("th_1", {
+        excluded: ["src/new.ts"],
+        excludedOn: { workspace: "/work/widget", branch },
+      });
+    const file = () => screen.findByRole<HTMLInputElement>("checkbox", { name: /src\/new\.ts/ });
+
+    it("are not taken by the button, which opens the panel and goes on from there", async () => {
+      pinning({ ...DIRTY, head_commit: SEEN, staged_renames: [] });
+      leaveOut("feature/widget");
+      render(<WithPanel />);
+      fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+      expect((await file()).checked).toBe(false);
+      expect(screen.getByText(/this button takes them all/)).toBeTruthy();
+      expect(writes()).toEqual([]);
+
+      fireEvent.change(screen.getByLabelText("Commit message"), { target: { value: "Mine" } });
+      const primary = within(screen.getByRole("dialog")).getByRole<HTMLButtonElement>("button", {
+        name: "Commit, push & PR",
+      });
+      await waitFor(() => expect(primary.disabled).toBe(false));
+      fireEvent.click(primary);
+      await waitFor(() => expect(writes()).toContain("git_commit"));
+      const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
+      expect(commit).toMatchObject({ message: "Mine", paths: ["src/widget.ts"] });
     });
-    editCommitDraft("th_1", {
-      excluded: ["src/new.ts"],
-      excludedOn: { workspace: "/work/widget", branch: "main" },
-      includeUnstaged: true,
+
+    it("are not taken either on a branch that was switched to outside rein", async () => {
+      pinning({ ...DIRTY, head_commit: SEEN, staged_renames: [] });
+      leaveOut("somewhere/else");
+      render(<WithPanel />);
+      fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+      await screen.findByText(/in the commit again on this one: src\/new\.ts/);
+      expect((await file()).checked).toBe(true);
+      expect(writes()).toEqual([]);
     });
-    render(<WithPanel />);
-    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Create branch & open PR" }));
+
+    it("go along to the branch rein makes for the same work", async () => {
+      pinning({ ...ON_MAIN, suggested_branch: "rein/widget", staged_renames: [] });
+      const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
+      let status: GitThreadStatus | null = null;
+      request.mockImplementation(async (body: Body) => {
+        if (body.type === "git_status" && status) return { type: "git_status", status };
+        const reply = (await answer(body)) as { status: GitThreadStatus };
+        if (body.type === "git_create_branch") {
+          status = { ...reply.status, head_commit: SEEN, staged_renames: [] };
+        }
+        return reply;
+      });
+      leaveOut("main");
+      render(<WithPanel />);
+      fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Create branch & open PR" }));
+      expect((await file()).checked).toBe(false);
+      expect(screen.getByRole("heading", { name: "rein/widget" })).toBeTruthy();
+      expect(writes()).toEqual(["git_create_branch"]);
+    });
+  });
+
+  it("keeps a message from the panel that the button's own commit did not use", async () => {
+    pinning({ ...DIRTY, head_commit: SEEN });
+    editCommitDraft("th_1", { message: "Not sent yet" });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
     await waitFor(() =>
-      expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Commit failed" })),
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Opened acme/widget#12." }),
+      ),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Git action options" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^Commit…/ }));
-    const file = await screen.findByRole<HTMLInputElement>("checkbox", { name: /src\/new\.ts/ });
-    expect(screen.getByRole("heading", { name: "rein/widget" })).toBeTruthy();
-    expect(file.checked).toBe(false);
+    const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
+    expect(commit.message).toBe("Add the widget");
+    expect(sentCommitDraft("th_1").draft?.message).toBe("Not sent yet");
   });
 
   it("goes no further on a new branch that pushes to another place than the one asked about", async () => {

@@ -3,6 +3,7 @@
  * Thread actions that show at the press (ADR-296), on the real store with a
  * daemon that answers when the test says so.
  */
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
 
@@ -54,7 +55,7 @@ vi.mock("@/lib/client/config", () => ({
 }));
 
 import { regenerateTitle } from "@/features/threads/extras";
-import { archiveAndAdvance, settleAndAdvance } from "@/features/threads/flow";
+import { archiveAndAdvance, settleAndAdvance, settleManyAndAdvance } from "@/features/threads/flow";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { inboxForState } from "@/lib/inbox";
 import { currentUndoNotice, resetThreadUndo, undoLatestThreadAction } from "@/lib/threadUndo";
@@ -75,6 +76,7 @@ import {
   store,
   summaryOf,
   unpinThread,
+  unpinThreads,
   unsettleThread,
   visitThread,
 } from "./appStore";
@@ -447,6 +449,18 @@ describe("a bulk action", () => {
   });
 });
 
+it("asks once for a thread named twice, and leaves its line open", async () => {
+  seed([row("a", { pinned: true, pinned_at: "2026-01-01T00:00:00.000Z" })]);
+  const done = unpinThreads(["a", "a"]);
+  await flush();
+  expect(kinds()).toEqual(["unpin_thread"]);
+  waiting().shift()?.answer();
+  expect(await done).toEqual(new Set(["a"]));
+  void settleThread("a");
+  await flush();
+  expect(kinds()).toEqual(["settle_thread"]);
+});
+
 describe("settle and next", () => {
   const open = (threadId: string) =>
     store.setState({
@@ -491,6 +505,107 @@ describe("settle and next", () => {
     summary("a", { settled_override: "settled", settled_at: "2026-01-01T12:00:00.000Z" });
     expect(section("settled")).toEqual(["a"]);
     expect(getState().pendingPatches.a).toBeUndefined();
+  });
+
+  const offline = () => {
+    const state = getState();
+    store.setState({ ...state, connection: { ...state.connection, status: "offline" } });
+  };
+  const hands = {
+    "a key": () => new KeyboardEvent("keydown", { key: "h", bubbles: true }),
+    "a press": () => new Event("pointerdown", { bubbles: true }),
+    "dictated words": () => new Event("input", { bubbles: true }),
+  };
+  type Offer = { type?: string; action?: { label: string; onClick: () => void } };
+  /** The newest notice that offers a thread; one with the same id keeps its place in the history. */
+  const offered = () =>
+    (toast.getHistory() as Offer[]).filter((entry) => entry.action?.label === "Open thread").at(-1);
+
+  it.each(Object.entries(hands))(
+    "stays after %s on the next thread, and the refusal offers the way back",
+    async (_what, made) => {
+      seed(three());
+      open("a");
+      const done = settleAndAdvance("a");
+      document.body.dispatchEvent(made());
+      settleOf("a")?.refuse();
+      expect(await done).toBe(false);
+      expect(routeId()).toBe("b");
+      expect(offered()?.type).toBe("error");
+      offered()?.action?.onClick();
+      expect(routeId()).toBe("a");
+    },
+  );
+
+  it("comes back although the shortcut that settled it is still held down", async () => {
+    seed(three());
+    open("a");
+    const done = settleAndAdvance("a");
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "s", repeat: true }));
+    settleOf("a")?.refuse();
+    await done;
+    expect(routeId()).toBe("a");
+  });
+
+  it("never goes back to a thread that is gone", async () => {
+    seed(three());
+    open("a");
+    const done = settleAndAdvance("a");
+    const { a: _gone, ...threads } = getState().threads;
+    store.setState({ ...getState(), threads });
+    settleOf("a")?.refuse();
+    await done;
+    expect(routeId()).toBe("b");
+  });
+
+  it("offers the way back in the one notice of a sweep", async () => {
+    seed(three());
+    open("a");
+    const done = settleManyAndAdvance(["a", "b"]);
+    expect(routeId()).toBe("c");
+    document.body.dispatchEvent(hands["a key"]());
+    await flush();
+    settleOf("a")?.refuse();
+    settleOf("b")?.answer();
+    await done;
+    expect(routeId()).toBe("c");
+    offered()?.action?.onClick();
+    expect(routeId()).toBe("a");
+  });
+
+  it("stays when the answer is lost and the list shows the thread unsettled again", async () => {
+    seed(three());
+    open("a");
+    const done = settleAndAdvance("a");
+    offline();
+    expect(section("settled")).toEqual([]);
+    settleOf("a")?.lose();
+    expect(await done).toBe(false);
+    expect(routeId()).toBe("b");
+  });
+
+  it("stays when a sweep outlives the lost answer of the thread that was open", async () => {
+    seed(three());
+    open("a");
+    const done = settleManyAndAdvance(["a", "b"]);
+    await flush();
+    settleOf("a")?.lose();
+    await flush();
+    offline();
+    settleOf("b")?.answer();
+    await done;
+    expect(routeId()).toBe("c");
+  });
+
+  it("does not move on under words written while the daemon takes its time", async () => {
+    const [a, ...rest] = three();
+    seed([{ ...(a as ThreadSummary), active_turn_id: "turn_1" }, ...rest]);
+    open("a");
+    const done = settleAndAdvance("a");
+    document.body.dispatchEvent(hands["dictated words"]());
+    settleOf("a")?.answer();
+    expect(await done).toBe(true);
+    expect(routeId()).toBe("a");
   });
 
   it("leaves the person in a draft they opened meanwhile", async () => {

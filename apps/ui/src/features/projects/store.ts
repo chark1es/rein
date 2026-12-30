@@ -23,6 +23,7 @@ import { toProtoError } from "@/lib/client/errors";
 import { type ProjectGroup, projectKey, projectName } from "@/lib/grouping";
 import { i18n } from "@/lib/i18n";
 import { shelfRows } from "@/lib/inbox";
+import { changeKey, readKey, recordIn } from "@/lib/sharedKey";
 import {
   type AppState,
   store as appStore,
@@ -39,6 +40,7 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey, scopedHostId, splitThreadId } from "@/lib/store/machines";
+import { isRetired, onOwnerRetired, pageOwner } from "@/lib/store/pageOwner";
 import { storedSetting } from "@/lib/storedSetting";
 
 export type ProjectSort = "activity" | "added" | "name" | "manual";
@@ -92,9 +94,8 @@ export type ProjectsState = {
 const PREFS_KEY = "rein.sidebar.projects";
 const DEFAULT_PREFS: Prefs = { projectSort: "activity", threadSort: "activity", order: [] };
 
-function loadPrefs(): Prefs {
+function parsePrefs(raw: string | null): Prefs {
   try {
-    const raw = window.localStorage.getItem(PREFS_KEY);
     if (!raw) return DEFAULT_PREFS;
     const parsed = JSON.parse(raw) as Partial<Prefs>;
     return {
@@ -124,6 +125,8 @@ const NO_PROJECTS: MachineProjects = {
 };
 
 let byMachine: Record<MachineKey, MachineProjects> = {};
+/** Whose each list is (`pageOwner.ts`): another computer can come to have the key. */
+const listOwners = new Map<MachineKey, string>();
 const listeners = new Set<() => void>();
 
 function emit(): void {
@@ -134,8 +137,7 @@ function emit(): void {
 // this one (`storedSetting`).
 const storedPrefs = storedSetting<Prefs>({
   key: PREFS_KEY,
-  read: () => (typeof window === "undefined" ? DEFAULT_PREFS : loadPrefs()),
-  write: (value) => window.localStorage.setItem(PREFS_KEY, JSON.stringify(value)),
+  parse: parsePrefs,
   onChange: () => {
     prefs = storedPrefs.get();
     emit();
@@ -346,6 +348,7 @@ function current(key: MachineKey, host: HostId, generation: number): boolean {
 }
 
 async function readProjects(key: MachineKey, host: HostId, generation: number): Promise<void> {
+  listOwners.set(key, pageOwner(key));
   // Another host on the same key (a new pairing, another daemon) starts over.
   const known = byMachine[key];
   const sameHost = known?.host === host;
@@ -404,6 +407,21 @@ function scheduleRetry(key: MachineKey, host: HostId): void {
   }, delay);
   retries.set(key, { timer, attempt });
 }
+
+// The computer was removed, its pairing replaced or the account left: the next one
+// with the same key and host name starts without its projects.
+onOwnerRetired(() => {
+  const gone = [...listOwners].flatMap(([key, owner]) => (isRetired(owner) ? [key] : []));
+  for (const key of gone) {
+    listOwners.delete(key);
+    nextGeneration(key);
+    loading.delete(key);
+    cancelRetry(key);
+  }
+  if (!gone.some((key) => key in byMachine)) return;
+  byMachine = Object.fromEntries(Object.entries(byMachine).filter(([key]) => !gone.includes(key)));
+  emit();
+});
 
 let syncing: (() => void) | null = null;
 let syncedFrom: { focus: MachineKey | null; elsewhere: unknown } | null = null;
@@ -998,31 +1016,24 @@ export function sidebarProjects(input: {
 
 const PROJECT_MACHINE_KEY = "rein.projects.machine";
 
-function readProjectMachines(): Record<string, MachineKey> {
-  try {
-    const raw = window.localStorage.getItem(PROJECT_MACHINE_KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : {};
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return Object.fromEntries(
-      Object.entries(parsed as Record<string, unknown>).filter(
-        (entry): entry is [string, string] => typeof entry[1] === "string",
-      ),
-    );
-  } catch {
-    return {};
-  }
-}
+const machinesIn = (stored: string | null): Record<string, MachineKey> =>
+  Object.fromEntries(
+    Object.entries(recordIn(stored)).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string",
+    ),
+  );
+
+const readProjectMachines = () => machinesIn(readKey(PROJECT_MACHINE_KEY) ?? null);
 
 /** Remembers the computer a project's last new thread was started on, on this device. */
 export function rememberProjectMachine(projectKey: string, machine: MachineKey): void {
-  const record = readProjectMachines();
-  if (record[projectKey] === machine) return;
-  record[projectKey] = machine;
-  try {
-    window.localStorage.setItem(PROJECT_MACHINE_KEY, JSON.stringify(record));
-  } catch {
-    // The next new thread asks the usual way.
-  }
+  // Where that cannot be stored, the next new thread asks the usual way.
+  changeKey(PROJECT_MACHINE_KEY, (stored) => {
+    const record = machinesIn(stored);
+    return record[projectKey] === machine
+      ? stored
+      : JSON.stringify({ ...record, [projectKey]: machine });
+  });
 }
 
 /**

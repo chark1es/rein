@@ -48,6 +48,12 @@ export type HeldReply = {
   at: string;
   /** When it first waited; the give-up clock runs from here. */
   since: number;
+  /**
+   * Its place among the replies of its thread, larger for a later one. `since` does
+   * not say that for good: a start gives a reply a new clock. Missing on a reply an
+   * older build kept, where `since` has to do.
+   */
+  order?: number;
   daemonMachineId: string | null;
   /**
    * The computer the thread is on (ADR-115), as the app keys it. Missing on a
@@ -71,6 +77,10 @@ export type HeldReply = {
 
 /** One thread's held replies, as `readAllHeldReplies` returns them. */
 export type HeldThread = { host: string; threadId: ThreadId; replies: HeldReply[] };
+
+/** Where a reply stands among those of its thread. */
+export const heldOrder = ({ order, since }: Pick<HeldReply, "order" | "since">): number =>
+  order ?? since;
 
 /** The storage held replies use; `undefined` means the browser's. */
 let injected: HeldReplyStorage | null | undefined;
@@ -141,6 +151,7 @@ function isHeldReply(value: unknown): value is HeldReply {
     Array.isArray(reply.attachments) &&
     typeof reply.at === "string" &&
     typeof reply.since === "number" &&
+    (reply.order === undefined || typeof reply.order === "number") &&
     typeof reply.maybeSent === "boolean" &&
     typeof reply.maybeSentUnkeyed === "boolean" &&
     (reply.machine === undefined || typeof reply.machine === "string") &&
@@ -291,19 +302,35 @@ type Kept = {
   /** The old list, or null when it could not be read. */
   list: unknown[] | null;
   records: HeldReply[];
+  /** The ids that have a record, whether or not it could be read. */
+  own: Set<string>;
   gone: Set<string>;
 };
+
+/** Whether the browser keeps this page from its storage altogether: then nothing is missing. */
+const isBlocked = (error: unknown) =>
+  (error as { name?: unknown } | null)?.name === "SecurityError";
 
 /**
  * Every held reply on this device, oldest first per thread; stale ones go. One
  * for a computer that refuses this device stays however old it is: it could
  * neither be sent nor seen meanwhile (ADR-297).
  *
- * `onUnread` is told when the browser refused to read some of them. They stay
- * where they are, and can be asked for again.
+ * `onUnread` is told of each thread that the browser refused to read some of, and
+ * null when it did not even say which there are. They stay where they are, and can
+ * be asked for again.
  */
-export function readAllHeldReplies(now = Date.now(), onUnread?: () => void): HeldThread[] {
-  const store = storage();
+export function readAllHeldReplies(
+  now = Date.now(),
+  onUnread?: (threadId: ThreadId | null) => void,
+): HeldThread[] {
+  let store: HeldReplyStorage | null;
+  try {
+    store = openStorage();
+  } catch (error) {
+    if (!isBlocked(error)) onUnread?.(null);
+    return [];
+  }
   if (!store) return [];
   const keys: string[] = [];
   try {
@@ -312,18 +339,26 @@ export function readAllHeldReplies(now = Date.now(), onUnread?: () => void): Hel
       if (key?.startsWith(HELD_REPLY_KEY_PREFIX)) keys.push(key);
     }
   } catch {
-    onUnread?.();
+    onUnread?.(null);
     return [];
   }
   const threads = new Map<string, Kept>();
-  let unread = false;
+  const unread = new Set<ThreadId>();
   for (const key of keys) {
     const target = parseKey(key);
     if (!target) continue;
     const { host, threadId, id } = target;
     const thread = threadKey(host, threadId);
-    const kept = threads.get(thread) ?? { host, threadId, list: [], records: [], gone: new Set() };
+    const kept: Kept = threads.get(thread) ?? {
+      host,
+      threadId,
+      list: [],
+      records: [],
+      own: new Set(),
+      gone: new Set(),
+    };
     threads.set(thread, kept);
+    if (id !== null) kept.own.add(id);
     try {
       if (id === null) {
         kept.list = readList(store, key);
@@ -335,19 +370,20 @@ export function readAllHeldReplies(now = Date.now(), onUnread?: () => void): Hel
     } catch (error) {
       if (id === null) kept.list = null;
       // Text that is no JSON reads the same the next time.
-      if (!(error instanceof SyntaxError)) unread = true;
+      if (!(error instanceof SyntaxError)) unread.add(threadId);
     }
   }
-  if (unread) onUnread?.();
+  for (const threadId of unread) onUnread?.(threadId);
+  const from = store;
   return [...threads.values()].flatMap((kept) => {
-    const replies = freshReplies(store, kept, now);
+    const replies = freshReplies(from, kept, now);
     return replies.length > 0 ? [{ host: kept.host, threadId: kept.threadId, replies }] : [];
   });
 }
 
 /** A thread's replies in the order they were sent; what is stale or over with leaves storage. */
 function freshReplies(store: HeldReplyStorage, kept: Kept, now: number): HeldReply[] {
-  const { host, threadId, records, gone } = kept;
+  const { host, threadId, records, own, gone } = kept;
   const isStale = (reply: HeldReply) =>
     now - reply.since >= HELD_REPLY_MAX_AGE_MS &&
     !hostRefused(host) &&
@@ -366,13 +402,13 @@ function freshReplies(store: HeldReplyStorage, kept: Kept, now: number): HeldRep
   } catch {
     // They go the next time.
   }
-  const own = new Set(records.map((reply) => reply.clientMessageId));
   return [
-    // A record is newer than the same reply in the old list.
+    // A record is newer than the same reply in the old list, also one that cannot be
+    // read now: it may say that the reply gave up, left already or is over with.
     ...left.filter(isHeldReply).filter((reply) => !own.has(reply.clientMessageId)),
     ...records.filter((reply) => !isStale(reply)),
   ]
-    .sort((a, b) => a.since - b.since)
+    .sort((a, b) => heldOrder(a) - heldOrder(b))
     .map((reply) =>
       reply.status === "waiting" && now - reply.since >= HELD_REPLY_RESEND_MS
         ? { ...reply, status: "gaveUp" as const }

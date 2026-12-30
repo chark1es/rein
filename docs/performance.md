@@ -384,8 +384,9 @@ first paint stays fast across desktop, phone and `/app/`:
    before the app draws, so a rule goes there only when a module of the static startup graph uses its
    classes, skeletons included. Otherwise it goes in the sheet of its feature, or in one of the five
    shared ones above, which each lazy screen, dialog or panel imports itself: `import()` waits for the
-   sheet, so nothing shows unstyled. `styles/screenSheets.test.ts` fails when a screen uses such a rule
-   and does not load it. A sheet that loads later wins a tie, and two of them load in no fixed order. So
+   sheet, so nothing shows unstyled. A component drawn on several screens imports a small sheet of its own,
+   as `ImportPanel.tsx` and `Markdown.tsx` do. `styles/screenSheets.test.ts` fails when a screen uses a rule
+   of any sheet that loads later and does not load it. It does not look inside `:is()`. A sheet that loads later wins a tie, and two of them load in no fixed order. So
    a rule that must lose to one in `quiet.css` with the same specificity stays there, and two rules that
    tie on one element share a file.
 9. **Defer post-paint background watchers.** Subscriptions that only react to daemon/relay events

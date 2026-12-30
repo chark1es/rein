@@ -482,7 +482,9 @@ Rules:
   keep their words and the rest close with `session expired`. An older daemon
   drops the socket after reading the stale `Open`. One close preserves
   the ticket. Losing several paths with outstanding `Open` requests still
-  counts only once. Expiry requires a second silent close on a ticketed
+  counts only once. Before the first Welcome the engine retries one of
+  those paths once, even if a path that never sent its Open fails last.
+  Expiry requires a second silent close on a ticketed
   `Open` sent after the first close. Neither a relay restart nor a close
   while another path carries the session counts. On expiry the browser
   transport starts a fresh session in place without backoff if it had
@@ -762,8 +764,9 @@ through so a headless `reind serve` and the desktop UI read the same value.
 
 The desktop SSH tunnel checks readiness with `GET /healthz?probe=1`. The daemon
 returns its status and version without visiting thread records. Plain `/healthz`
-still includes diagnostics. An older daemon ignores the query and the probe
-accepts its full answer.
+still includes diagnostics. Its optional `restart_idle` flag also accounts for work that
+outlives a turn, such as a background agent. An older daemon ignores the query and the
+probe accepts its full answer.
 
 Enabling binds a **dedicated wildcard listener** (`0.0.0.0:47810`, plus
 `[::]:47810` when the host has working IPv6) without restarting and without

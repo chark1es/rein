@@ -9,6 +9,7 @@ import { referencesKey } from "./composerReferences";
 import { stashKey } from "./draftContents";
 import { draftStorageKey, drafts, parseDraftStorageKey } from "./drafts";
 import {
+  type KeptHosts,
   keptEntries,
   mayGoTo,
   newThreadHost,
@@ -31,7 +32,7 @@ const words = (text: string) => JSON.stringify({ text, updatedAt: Date.now(), no
 const keys = () => Object.keys(localStorage).sort();
 
 /** Two computers named studio: `t_a` is on the first, `t_b` on the second, which is in front. */
-function twoStudios(way = "machine:b"): void {
+function twoStudios(way = "machine:b", mayTake: KeptHosts["mayTake"] = () => true): void {
   setKeptHosts({
     ofThread: (host, id) => (host !== HOST ? null : id === "t_a" ? A : id === "t_b" ? B : null),
     ofComputer: (machine) => (machine === "machine:a" ? A : B),
@@ -39,6 +40,7 @@ function twoStudios(way = "machine:b"): void {
     front: () => way,
     countOf: () => 1,
     hasThread: () => false,
+    mayTake,
     remember: () => undefined,
   });
 }
@@ -152,6 +154,17 @@ describe("what an older build kept under the name alone", () => {
     expect(keys()).toEqual([moved(old), moved(tray)].sort());
   });
 
+  it("stays, words and files, where it can be another person's from before a sign-out", () => {
+    const at = Date.now() - 1_000;
+    localStorage.setItem(old, JSON.stringify({ text: "old words", updatedAt: at, nonce: "n" }));
+    localStorage.setItem(tray, "{}");
+    const mayTake = vi.fn(() => false);
+    twoStudios("machine:b", mayTake);
+    expect(drafts.readThreadDraft(HOST, "t_a")).toBe("");
+    expect(mayTake).toHaveBeenCalledWith(A, at);
+    expect(keys()).toEqual([old, tray].sort());
+  });
+
   it("is there once after a crash between the copy and the removal", () => {
     localStorage.setItem(old, words("old words"));
     const removeItem = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
@@ -256,6 +269,7 @@ describe("what an older build kept under the name alone", () => {
       front: () => "machine:b",
       countOf: () => 0,
       hasThread: () => false,
+      mayTake: () => true,
       remember: () => undefined,
     });
     drafts.writeThreadDraft(HOST, "t_a", "typed");
@@ -278,6 +292,7 @@ describe("a thread and its restored copy on another computer of the same name", 
       front: () => front,
       countOf: () => 2,
       hasThread: () => true,
+      mayTake: () => true,
       remember: () => undefined,
     });
     const old = draftStorageKey("thread", storedHost(HOST), "t_1");

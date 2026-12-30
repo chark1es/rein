@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { copyText } from "@/lib/clipboard";
 import type { UnsentWords } from "@/lib/unsentWords";
 
 /** Why it did not get them: it refuses this device, left the account, another pairing replaced it, or nobody can say which one it was. */
@@ -88,10 +89,8 @@ function UnsentRow({ words, onDiscard }: { words: Unsent; onDiscard: () => void 
     return () => clearTimeout(timer);
   }, [copied]);
   const copy = () => {
-    void navigator.clipboard?.writeText(words.text).then(
-      () => setCopied(true),
-      () => undefined,
-    );
+    // It says so itself when the browser took nothing: these words may be discarded next.
+    void copyText(words.text).then(setCopied);
   };
   return (
     <li className="flex flex-col gap-1.5 rounded-lg border border-line p-3">

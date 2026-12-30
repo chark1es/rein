@@ -41,6 +41,7 @@ import { eachLimited, REMOTE_READS } from "@/features/forge/eachLimited";
 import { mayNotRead } from "@/features/forge/pageMemory";
 import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import { accountsForRepo, forgeLabel } from "@/features/forge/store";
+import { sameRepo } from "@/features/git-actions/logic";
 import { useProjects } from "@/features/projects/store";
 import type {
   ForgeAccount,
@@ -67,6 +68,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { formatList, formatNumber } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { goUp } from "@/lib/platform/goBack";
+import { changeKey, readKey, recordIn, textsIn } from "@/lib/sharedKey";
 import type { FormDraft } from "@/lib/sideDrafts";
 import {
   currentConnectionReady,
@@ -77,7 +79,6 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { frontThreadId } from "@/lib/store/machines";
-
 import { joined, useCommentPages } from "./commentPages";
 import {
   type IssueField,
@@ -121,41 +122,10 @@ import { useReadAgain, useTrackerReads } from "./useTrackerReads";
 const HIDDEN_PROJECTS = "rein:issues:hidden-projects";
 const PROJECT_ACCOUNTS = "rein:issues:project-accounts";
 
-function readHidden(): Set<string> {
-  if (typeof window === "undefined") return new Set();
-  try {
-    const raw = window.localStorage.getItem(HIDDEN_PROJECTS);
-    return new Set(raw ? (JSON.parse(raw) as string[]) : []);
-  } catch {
-    return new Set();
-  }
-}
+const readHidden = () => new Set(textsIn(readKey(HIDDEN_PROJECTS) ?? null));
 
-function writeHidden(hidden: Set<string>): void {
-  try {
-    window.localStorage.setItem(HIDDEN_PROJECTS, JSON.stringify([...hidden]));
-  } catch {
-    // A blocked storage still leaves the toggle working for this session.
-  }
-}
-
-function readProjectAccounts(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = window.localStorage.getItem(PROJECT_ACCOUNTS);
-    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeProjectAccounts(choices: Record<string, string>): void {
-  try {
-    window.localStorage.setItem(PROJECT_ACCOUNTS, JSON.stringify(choices));
-  } catch {
-    // A blocked storage still leaves the choice working for this session.
-  }
-}
+const readProjectAccounts = () =>
+  recordIn(readKey(PROJECT_ACCOUNTS) ?? null) as Record<string, string>;
 
 /** One page of a tracker that belongs to a project's own choice, not its remote. */
 async function readChosen(
@@ -228,9 +198,23 @@ async function readPages(
       rows = mergeRows(rows, next.rows);
     }
   } catch (cause) {
+    // Access is gone, so it is for the pages before it, too.
+    if (mayNotRead(cause)) {
+      return { source: { ...source, hasMore: false }, rows: [], error: issueError(cause) };
+    }
     return { source, rows, error: issueError(cause) };
   }
   return { ...from, source, rows };
+}
+
+/** Whether `source` is where `row` was read. */
+function isFrom(source: Source, { scope }: IssueRow): boolean {
+  if (scope.tracker === "forge") {
+    return source.kind === "forge" && sameRepo(source.repo, scope.repo);
+  }
+  return scope.tracker === "linear"
+    ? source.kind === "linear" && source.teamId === scope.team_id
+    : source.kind === "jira" && source.jiraProjectId === scope.jira_project_id;
 }
 
 function sortRows(rows: IssueRow[]): IssueRow[] {
@@ -433,6 +417,10 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   // Bumped whenever the query changes, so a page that arrives late for a
   // superseded search or filter is discarded instead of spliced in.
   const queryToken = useRef(0);
+  // Counts the reads that landed. A refresh of the same query replaces the
+  // rows too, and a page that followed on from the earlier ones may hold an
+  // issue that left the list since.
+  const listings = useRef(0);
   // The generation the rendered groups belong to, in state so the Load more
   // buttons disable as soon as a listing is superseded.
   const [generation, setGeneration] = useState(0);
@@ -757,6 +745,8 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       if (superseded()) return;
       if (results.some((result) => result.error !== null) && interrupted()) return;
       const byAccount = new Map<string, Group>();
+      listings.current += 1;
+      const listing = listings.current;
       for (const result of results) {
         const kind = result.source.kind;
         const key = trackerKey(kind, result.source.accountId);
@@ -782,6 +772,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
             error: null,
             sources: [],
             generation: token,
+            listing,
             capabilities:
               kind === "jira" && jira
                 ? jira.capabilities
@@ -879,20 +870,27 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       const active = group.sources.filter((source) => source.hasMore);
       if (active.length === 0) return;
       setGroups((current) =>
-        current.map((item) => (item.key === group.key ? { ...item, loading: true } : item)),
+        current.map((item) =>
+          item.key === group.key && item.listing === group.listing
+            ? { ...item, loading: true }
+            : item,
+        ),
       );
       const additions = await Promise.all(
         active.map(async (source) => {
           try {
             const next = await readNextPage(apis, source, filter, search || null);
-            return { ...next, error: null as string | null };
+            return { ...next, error: null as string | null, gone: false };
           } catch (cause) {
+            const gone = mayNotRead(cause);
             return {
               rows: [] as IssueRow[],
               // A failed page is temporary: the source keeps its continuation
-              // so Load more can try the same page again.
-              source,
+              // so Load more can try the same page again. A refused one is
+              // not, and takes the pages before it along.
+              source: gone ? { ...source, hasMore: false } : source,
               error: issueError(cause),
+              gone,
             };
           }
         }),
@@ -903,8 +901,10 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       const cut = additions.some((addition) => addition.error !== null) && interrupted();
       setGroups((current) =>
         current.map((item) => {
-          if (item.key !== group.key) return item;
-          // A refresh meanwhile may have read these pages too, and newer.
+          // A refresh meanwhile went as deep as this page if the tracker still
+          // has it. If it stopped before, the page is of a list that is gone.
+          if (item.key !== group.key || item.listing !== group.listing) return item;
+          // A second press may have read the same pages.
           const news = additions.filter((addition) => {
             const known = item.sources.find(
               (each) => sourceKey(each) === sourceKey(addition.source),
@@ -914,7 +914,11 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
               ? addition.source.page > known.page
               : addition.source.page === known.page;
           });
-          const rows = news.reduce((all, addition) => mergeRows(all, addition.rows), item.rows);
+          const gone = news.filter((addition) => addition.gone);
+          const rows = news.reduce(
+            (all, addition) => mergeRows(all, addition.rows),
+            item.rows.filter((row) => !gone.some(({ source }) => isFrom(source, row))),
+          );
           const errors = news
             .map((addition) => addition.error)
             .filter((message): message is string => Boolean(message));
@@ -937,23 +941,24 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   );
 
   const toggleProject = (projectId: string) => {
-    setHidden((current) => {
-      const next = new Set(current);
-      if (next.has(projectId)) next.delete(projectId);
-      else next.add(projectId);
-      writeHidden(next);
-      return next;
-    });
+    const isHidden = !hidden.has(projectId);
+    const change = (current: Iterable<string>) => {
+      const others = [...current].filter((id) => id !== projectId);
+      return isHidden ? [...others, projectId] : others;
+    };
+    setHidden((current) => new Set(change(current)));
+    // A blocked storage still leaves the toggle working for this session.
+    changeKey(HIDDEN_PROJECTS, (stored) => JSON.stringify(change(textsIn(stored))));
   };
 
   const filters = ISSUE_FILTERS.filter((key) => filterSupported(groups, key));
   const threadId = selectedThreadId;
   const chooseAccount = (projectId: string, accountId: string) => {
-    setAccountChoices((current) => {
-      const next = { ...current, [projectId]: accountId };
-      writeProjectAccounts(next);
-      return next;
-    });
+    setAccountChoices((current) => ({ ...current, [projectId]: accountId }));
+    // A blocked storage still leaves the choice working for this session.
+    changeKey(PROJECT_ACCOUNTS, (stored) =>
+      JSON.stringify({ ...recordIn(stored), [projectId]: accountId }),
+    );
   };
   // Bitbucket Cloud's tracker was removed by Atlassian; each such project
   // says so instead of sending a request that cannot work.
@@ -1676,6 +1681,15 @@ function IssueDetail({
   const edits = useIssueEdits({ host, row, tracker: saved, editable });
   const { savedElsewhere } = edits;
 
+  /** Not to be read any more, so neither from an earlier visit. */
+  const forgetIssue = useCallback(() => {
+    memory.details.delete(detailKey);
+    setForge(null);
+    setLinear(null);
+    setComments([]);
+    setCommentsCursor(null);
+    setLinearCommentsCursor(null);
+  }, [memory, detailKey]);
   useEffect(() => {
     void again;
     void savedElsewhere;
@@ -1693,10 +1707,7 @@ function IssueDetail({
       if (cancelled) return;
       interrupted();
       if (mayNotRead(cause)) {
-        // Not to be read any more, so neither from an earlier visit.
-        memory.details.delete(detailKey);
-        setForge(null);
-        setLinear(null);
+        forgetIssue();
       }
       setError(issueError(cause));
       setLoading(false);
@@ -1753,8 +1764,7 @@ function IssueDetail({
     savedElsewhere,
     retries,
     interrupted,
-    memory,
-    detailKey,
+    forgetIssue,
     pages,
     reader,
   ]);
@@ -1850,7 +1860,15 @@ function IssueDetail({
   const readMoreComments = async (action: () => Promise<void>) => {
     setMoreComments(true);
     try {
-      await run(action);
+      await run(() =>
+        action().catch((cause: unknown) => {
+          if (!mayNotRead(cause)) throw cause;
+          // As when the issue itself is refused: nothing read before stays.
+          forgetIssue();
+          setAnswers(false);
+          setError(issueError(cause));
+        }),
+      );
     } finally {
       setMoreComments(false);
     }

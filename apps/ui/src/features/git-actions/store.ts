@@ -329,16 +329,18 @@ export function excludedFor(
 
 /**
  * Forgets the exclusions once a status read just now names another branch than
- * theirs. Never call it with a status that may be old.
+ * theirs, and says which they were: those files are ticked again. Never call it
+ * with a status that may be old.
  */
 export function dropStrayExclusions(
   threadId: string,
   workspace: string,
   branch: string | null,
-): void {
+): readonly string[] {
   const draft = drafts.get(threadId);
-  if (!draft || excludedFor(draft, workspace, branch) === draft.excluded) return;
+  if (!draft || excludedFor(draft, workspace, branch) === draft.excluded) return [];
   editCommitDraft(threadId, { excluded: [], excludedOn: null });
+  return draft.excluded;
 }
 
 /** rein made `to` from `from` for the same changes, so what was left out of them stays out. */
@@ -534,6 +536,8 @@ export type GitQuestion =
       status: GitThreadStatus;
       forge: ForgeContext;
       error?: string;
+      /** It stopped because the person left files out, and it takes them all. */
+      leftOut?: true;
     }
   | { kind: "details"; status: GitThreadStatus; forge: ForgeContext };
 

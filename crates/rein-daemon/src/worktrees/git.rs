@@ -3976,14 +3976,19 @@ const MAX_METADATA_BYTES: u64 = 4 * 1024;
 /// regular file: such a file is never one git wrote, and reading it whole is
 /// never needed to refuse it. See [`read_metadata`].
 pub(crate) fn read_bounded(path: &Path) -> Option<Vec<u8>> {
-    read_metadata(path, false)
+    read_metadata(path, false, MAX_METADATA_BYTES)
 }
 
 /// [`read_bounded`], following a symlink whose target is a regular file.
 ///
 /// For `gitdir` and `HEAD`, which git itself reads through a symlink.
 pub(crate) fn read_bounded_following(path: &Path) -> Option<Vec<u8>> {
-    read_metadata(path, true)
+    read_metadata(path, true, MAX_METADATA_BYTES)
+}
+
+/// A repository configuration can contain many remotes and branches.
+pub(crate) fn read_config(path: &Path) -> Option<Vec<u8>> {
+    read_metadata(path, false, 1024 * 1024)
 }
 
 /// Reads a small regular file without ever blocking in `open`.
@@ -3995,7 +4000,7 @@ pub(crate) fn read_bounded_following(path: &Path) -> Option<Vec<u8>> {
 /// in meanwhile opens at once instead of waiting for a writer) and, when not
 /// `follow`, `O_NOFOLLOW`. The opened descriptor is then checked again and
 /// anything that is not a regular file is refused before a byte is read.
-fn read_metadata(path: &Path, follow: bool) -> Option<Vec<u8>> {
+fn read_metadata(path: &Path, follow: bool, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let meta = if follow {
         path.metadata()
@@ -4010,10 +4015,8 @@ fn read_metadata(path: &Path, follow: bool) -> Option<Vec<u8>> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_METADATA_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= MAX_METADATA_BYTES).then_some(bytes)
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 /// Opens `path` read-only with `O_NONBLOCK`, plus `O_NOFOLLOW` unless

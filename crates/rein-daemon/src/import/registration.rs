@@ -1,17 +1,17 @@
 //! The project list and journal live in different files. Keep the canonical
-//! root in the import transaction until its project is durably registered.
+//! root until registration succeeds or the folder is known to be gone.
 //! A completed registration must not undo a later removal from the sidebar.
 
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::{ImportService, Journal, add_project, checkout, is_under_downloads};
+use super::{Journal, checkout, is_under_downloads};
+use crate::fs::startup::StartupPaths;
 use crate::journal::ThreadMeta;
-
-/// How long the start waits for one project's folder.
-const LOOK: Duration = Duration::from_secs(3);
+use crate::projects::{Project, ProjectService};
+use crate::service::strip_verbatim_prefix;
 
 pub(crate) async fn ensure(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -52,45 +52,115 @@ pub(super) async fn finished(journal: &dyn Journal, root: &str) {
     }
 }
 
-impl ImportService {
-    /// Finish interrupted imports before the daemon accepts new requests.
-    /// No transcript is reopened and no historical claims are backfilled.
-    pub(crate) async fn recover_projects(&self) {
-        let Some(pool) = self.journal.sql_pool() else {
+enum Checked {
+    Ready(Project),
+    Gone,
+}
+
+#[derive(Default)]
+pub(crate) struct Pending(Vec<(String, tokio::sync::oneshot::Receiver<Checked>)>);
+
+/// Share startup's one deadline and bounded workers. Workers can only
+/// return facts, never grant access or change the registry after timeout.
+pub(crate) async fn queue(
+    journal: &dyn Journal,
+    projects: &Arc<ProjectService>,
+    startup: &mut StartupPaths,
+) -> Pending {
+    let mut pending = Pending::default();
+    let Some(pool) = journal.sql_pool() else {
+        return pending;
+    };
+    let roots = sqlx::query_scalar::<_, String>("SELECT root FROM daemon_pending_import_projects")
+        .fetch_all(pool)
+        .await;
+    let roots = match roots {
+        Ok(roots) => roots,
+        Err(error) => {
+            tracing::warn!(%error, "could not read pending import registrations");
+            return pending;
+        }
+    };
+    for root in roots {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        pending.0.push((root.clone(), receive));
+        let projects = Arc::clone(projects);
+        let path = strip_verbatim_prefix(root.into());
+        startup.also_check(
+            path.display().to_string(),
+            Box::new(move |resolved, deadline| {
+                if let Some(result) = inspect(&path, resolved, &projects)
+                    && std::time::Instant::now() < deadline
+                {
+                    let _ = send.send(result);
+                }
+            }),
+        );
+    }
+    pending
+}
+
+fn inspect(path: &Path, resolved: Option<&Path>, projects: &ProjectService) -> Option<Checked> {
+    // An absent entry under a reachable parent is distinct from a
+    // disconnected drive, a broken link or a permission error.
+    let Some(resolved) = resolved else {
+        return (path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && path.parent().is_some_and(Path::is_dir))
+        .then_some(Checked::Gone);
+    };
+    if strip_verbatim_prefix(resolved.to_owned()) != path
+        || is_under_downloads(path, projects.home())
+    {
+        return None;
+    }
+    let checkout = checkout(path).ok()?;
+    if checkout.path != resolved {
+        return None;
+    }
+    projects
+        .prepare_project(path, Some(checkout.name))
+        .ok()
+        .map(Checked::Ready)
+}
+
+impl Pending {
+    /// Drain only answers already in hand. Unfinished probes stay pending
+    /// in the journal until another start.
+    pub(crate) async fn finish(self, journal: &dyn Journal, projects: &ProjectService) {
+        let mut ready = Vec::new();
+        let mut completed = Vec::new();
+        for (root, mut receive) in self.0 {
+            match receive.try_recv() {
+                Ok(Checked::Ready(project)) => ready.push(project),
+                Ok(Checked::Gone) => {
+                    tracing::warn!(%root, "interrupted import's project folder was removed")
+                }
+                Err(_) => {
+                    tracing::warn!(%root, "could not resolve the original project for an interrupted import");
+                    continue;
+                }
+            }
+            completed.push(root);
+        }
+        if !ready.is_empty()
+            && let Err(error) = projects.recover_imports(ready).await
+        {
+            tracing::warn!(error = %error.message, "could not finish interrupted imports");
             return;
-        };
-        let pending =
-            sqlx::query_scalar::<_, String>("SELECT root FROM daemon_pending_import_projects")
-                .fetch_all(pool)
-                .await;
-        let roots = match pending {
-            Ok(roots) => roots,
-            Err(error) => {
-                tracing::warn!(%error, "could not read pending import registrations");
-                return;
-            }
-        };
-        for root in roots {
-            // A folder can disappear or become a symlink while the daemon
-            // is down. Never register a different checkout in its place.
-            let path = root.clone();
-            let home = self.home.clone();
-            let found = tokio::task::spawn_blocking(move || {
-                let path = Path::new(&path);
-                let project = checkout(path).ok()?;
-                (project.path == path && !is_under_downloads(path, &home)).then_some(project.name)
-            });
-            // A disconnected mount can block for ever, and requests wait for
-            // this. The registration stays for the next start.
-            let Ok(Ok(Some(name))) = tokio::time::timeout(LOOK, found).await else {
-                tracing::warn!(%root, "could not resolve the original project for an interrupted import");
-                continue;
-            };
-            if let Some(warning) = add_project(&self.projects, root.clone(), &name).await {
-                tracing::warn!(%warning, "could not finish an interrupted import");
-                continue;
-            }
-            finished(self.journal.as_ref(), &root).await;
+        }
+        // One journal commit for the batch, just as for the project list.
+        if !completed.is_empty()
+            && let Some(pool) = journal.sql_pool()
+            && let Err(error) = sqlx::query(
+                "DELETE FROM daemon_pending_import_projects WHERE root IN (SELECT value FROM json_each(?))",
+            )
+            .bind(serde_json::to_string(&completed).expect("project paths are strings"))
+            .execute(pool)
+            .await
+        {
+            tracing::warn!(%error, "could not clear pending import registrations");
         }
     }
 }

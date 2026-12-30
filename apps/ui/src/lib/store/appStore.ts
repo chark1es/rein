@@ -84,8 +84,10 @@ import { meetThread, setKeptHosts } from "@/lib/keptHost";
 import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { trimMessage } from "@/lib/messageText";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
+import { typedCount } from "@/lib/personInput";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { localDaemonShell } from "@/lib/platform/localDaemonShell";
+import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import { hasLocalDaemon, isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import type { PullRequestStart } from "@/lib/pullStart";
 import { forgetVisits, rememberVisit, renameVisit } from "@/lib/recentThreads";
@@ -143,7 +145,7 @@ import {
   type UndoThreadState,
   undoLatestThreadAction,
 } from "@/lib/threadUndo";
-import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
+import { dismissToast, pushToast, type ToastAction, type ToastId } from "@/lib/toast";
 import type { Pass } from "./cache/fence";
 import {
   accountMark,
@@ -153,6 +155,7 @@ import {
   replaceSavedThreads,
   savedThreads,
   setImageHost,
+  signedOutAt,
   signedOutElsewhere,
 } from "./cache/instance";
 import {
@@ -165,10 +168,18 @@ import {
   reviveReply,
   unclaimReply,
 } from "./cache/keptWork";
-import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
+import {
+  daemonKeyOf,
+  hostKeyFor,
+  type SavedLog,
+  savedKeyFor,
+  type ThreadCache,
+} from "./cache/threadCache";
 import {
   type ComputerIdentity,
   type HeldStatus,
+  type HeldThread,
+  heldOrder,
   heldReplyIdIn,
   heldReplyIsOver,
   heldReplySent,
@@ -178,6 +189,7 @@ import {
 } from "./heldReplies";
 import {
   KEPT_COMPUTERS_KEY,
+  mayBeFor,
   noteKeptComputer,
   ownerFor,
   type Proofs,
@@ -2611,6 +2623,24 @@ let foldingFor: MachineKey | null = null;
  */
 const staleTails: ThreadId[] = [];
 
+/** Drops what `app` sent and is not folded yet: its computer is about to be hidden (ADR-297). */
+function dropQueuedOf(app: ReinClient): void {
+  const kept = eventQueue.filter((queued) => (queued.app ?? client) !== app);
+  if (kept.length < eventQueue.length) eventQueue.splice(0, eventQueue.length, ...kept);
+}
+
+/**
+ * Whether `app`'s computer refuses this device now. Everything it sent that
+ * lands late (an event, a list, a queue) asks this first, or what the refusal
+ * took off the screen would be back on it.
+ */
+function refusesNow(app: ReinClient): boolean {
+  const state = getState();
+  if (app === client) return deviceRefused(state.connection);
+  const key = clientKeys.get(app);
+  return key !== undefined && deviceRefused(state.elsewhere[key]?.connection);
+}
+
 function enqueueEvent(envelope: EventEnvelope, app: ReinClient | null = null): void {
   eventQueue.push({ envelope, app });
   scheduleFlush(envelope.replayed === true);
@@ -2911,12 +2941,10 @@ function identityOf(machine: MachineKey | null): ComputerIdentity {
   const reached = app ? reachedBy.get(app) : undefined;
   if (reached) return reached;
   if (machine === null || machine === getState().focus) {
-    return { target: cacheTargetKey, hostKey: viewHostKey };
+    return { target: cacheTargetKey, hostKey: viewHostKey && daemonKeyOf(viewHostKey) };
   }
-  return {
-    target: cacheTargetFor(machine),
-    hostKey: getState().elsewhere[machine]?.savedData?.hostKey ?? null,
-  };
+  const saved = getState().elsewhere[machine]?.savedData?.hostKey;
+  return { target: cacheTargetFor(machine), hostKey: saved ? daemonKeyOf(saved) : null };
 }
 
 // ---------------------------------------------------------------------------
@@ -3257,6 +3285,8 @@ function wireClient(app: ReinClient): void {
 
   app.onStatus((connection) => {
     if (connection.status === "offline") prefetchedLists.delete(app);
+    // Before anybody hears of the refusal: a store listener may fold the queue.
+    if (deviceRefused(connection)) dropQueuedOf(app);
     // An unreachable computer's load is not shown and offers no Stop while
     // it retries; what an offline one said is stale (ADR-140).
     noteHostLoadConnection(app, connection.status === "online");
@@ -3341,6 +3371,7 @@ function wireClient(app: ReinClient): void {
   app.onMachineAppearance((appearance) => noteMachineColor(app, appearance.color));
 
   app.onEvent((envelope) => {
+    if (refusesNow(app)) return;
     enqueueEvent(envelope, app);
     const key = clientKeys.get(app);
     // The computer was renamed, from any device (ADR-141).
@@ -3402,7 +3433,7 @@ function wireClient(app: ReinClient): void {
       getState().damagedThreads === (info.damagedThreads ?? null) &&
       listedHostKey !== null &&
       listedHostKey === liveHostKey &&
-      hostKeyFor(info.journalId ?? null, info.daemonMachineId) === liveHostKey &&
+      savedKeyOf(answered, info) === liveHostKey &&
       info.daemonBootId !== null &&
       listedBootId === info.daemonBootId;
     frontReady = info;
@@ -3700,9 +3731,8 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   // same daemon run, and the subscribe replayed every summary change since.
   // The front's list and marks are not this computer's, and are left alone.
   const previous = entry.ready;
-  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
-  const previousHostKey =
-    previous === null ? null : hostKeyFor(previous.journalId ?? null, previous.daemonMachineId);
+  const hostKey = savedKeyOf(key, info);
+  const previousHostKey = previous === null ? null : savedKeyOf(key, previous);
   const savedHostKey = state.elsewhere[key]?.savedData?.hostKey ?? null;
   // Rows and seqs held from another journal (or daemon) never outlive it
   // (ADR-094): the list merge keeps rows whose seq is above the new head
@@ -3817,7 +3847,7 @@ async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
         type: "list_threads",
         filter: defaultListThreadsFilter(),
       }));
-    if (response.type !== "threads") return;
+    if (response.type !== "threads" || refusesNow(app)) return;
     // Opened meanwhile: the list is still the one this computer waits for.
     if (app === client) applyFrontList(response, scope.hostKey, forBoot);
     else applyBackgroundList(app, response, forBoot);
@@ -3911,7 +3941,7 @@ function saveScopeOf(key: MachineKey): { target: string | null; hostKey: string 
   const info = background.get(key)?.ready;
   return {
     target: cacheTargetFor(key),
-    hostKey: info ? hostKeyFor(info.journalId ?? null, info.daemonMachineId) : null,
+    hostKey: info ? savedKeyOf(key, info) : null,
   };
 }
 
@@ -3942,7 +3972,7 @@ async function showSavedBackground(key: MachineKey, app: ReinClient): Promise<Cu
   savedReads += 1;
   let saved: SavedHost | null;
   try {
-    saved = await cache.loadTarget(target);
+    saved = await cache.loadTarget(target, ownerOf(key) ?? target);
   } catch {
     saved = null;
   } finally {
@@ -3967,7 +3997,7 @@ function showSavedOf(key: MachineKey, app: ReinClient, target: string, found: Sa
   if (keptDataAccess(key) !== "use") return;
   const info = background.get(key)?.ready;
   // Its hello named another journal since: those rows are not its own (ADR-094).
-  if (info && hostKeyFor(info.journalId ?? null, info.daemonMachineId) !== found.hostKey) return;
+  if (info && savedKeyOf(key, info) !== found.hostKey) return;
   const state = getState();
   patchBackground(app, (slice) => {
     // Its own list already arrived.
@@ -4018,7 +4048,7 @@ export async function forgetSavedThreadsOf(key: MachineKey): Promise<void> {
   endRefusals((target) => target === key);
   const info = key === getState().focus ? frontReady : background.get(key)?.ready;
   if (!info) return;
-  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  const hostKey = savedKeyOf(key, info);
   if (hostKey !== null) await forgetSavedHost(hostKey);
 }
 
@@ -4035,9 +4065,7 @@ function imageHostOf(app: object): string | null {
   const entry = background.get(key);
   if (entry?.client !== app) return null;
   const info = entry.ready;
-  return info
-    ? hostKeyFor(info.journalId ?? null, info.daemonMachineId)
-    : (getState().elsewhere[key]?.savedData?.hostKey ?? null);
+  return info ? savedKeyOf(key, info) : (getState().elsewhere[key]?.savedData?.hostKey ?? null);
 }
 
 /** The daemon key of a computer the shell added over SSH; the sync of computers says. */
@@ -4086,6 +4114,21 @@ function ownerOf(key: MachineKey): string | null {
   const owner = proofs.length > 0 ? ownerFor(proofs) : ((app && unprovenOwners.get(app)) ?? null);
   if (app && owner !== null) ownerBy.set(app, owner);
   return owner;
+}
+
+/**
+ * What this device keeps of the computer behind `key` goes under, from its hello:
+ * threads, images and unsaved work. A daemon that names no journal has another owner
+ * with each hello, so there its own name has to do.
+ */
+function savedKeyOf(
+  key: MachineKey,
+  info: Pick<ReadyInfo, "journalId" | "daemonMachineId">,
+): string | null {
+  const daemon = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  if (daemon === null) return null;
+  const owner = ownerOf(key) ?? "";
+  return savedKeyFor(daemon, owner.startsWith("once:") ? daemon : owner);
 }
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
@@ -4200,6 +4243,7 @@ setKeptHosts({
       (key) => sliceFor(key, state)?.threads?.[threadId]?.host === host,
     ).length;
   },
+  mayTake: (owner, at) => mayBeFor(owner, at, signedOutAt()),
   hasThread: (app, threadId) => {
     const key = clientKeys.get(app as ReinClient) ?? null;
     return key !== null && listIsLive(key) && sliceFor(key)?.threads[threadId] !== undefined;
@@ -4208,7 +4252,18 @@ setKeptHosts({
 });
 
 setImageHost(imageHostOf);
-setKeptDataTarget((key) => cacheTargetFor(key) ?? key);
+/** Where each computer's data was last found to be kept. */
+const keptTargets = new Map<MachineKey, string>();
+setKeptDataTarget((key) => {
+  try {
+    const target = cacheTargetFor(key) ?? key;
+    keptTargets.set(key, target);
+    return target;
+  } catch {
+    // Storage does not say which computer is in use: as it was before.
+    return keptTargets.get(key) ?? key;
+  }
+});
 setKnownComputers(() =>
   Object.values(getState().machines).flatMap(({ key, name }) => {
     const target = cacheTargetFor(key);
@@ -4401,6 +4456,8 @@ export function threadTarget(
 
 /** Writes a summary a reply carried on its own computer's list. */
 export function upsertThreadOn(key: MachineKey | null, summary: ThreadSummary): void {
+  // The reply came, and then the computer refused this device (ADR-297).
+  if (deviceRefused(sliceFor(key)?.connection)) return;
   patchMachine(key, (slice) => ({
     threads: { ...slice.threads, [summary.thread_id]: summary },
   }));
@@ -4583,7 +4640,7 @@ function adoptKeptSession(key: MachineKey, entry: BackgroundMachine): void {
     listedBootId = null;
     return;
   }
-  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  const hostKey = savedKeyOf(key, info);
   liveHostKey = hostKey;
   // The boot marks of its own list come with it (ADR-114).
   liveBootId = info.daemonBootId;
@@ -5007,9 +5064,10 @@ let primed: { target: string; read: Promise<SavedHost | null> } | null = null;
 export async function primeSavedThreads(): Promise<void> {
   if (started || primed !== null || needsComputer(readBootConfig())) return;
   const target = cacheTarget();
-  const cache = cacheFor(envMachineKey());
-  if (target === null || !cache) return;
-  const read = cache.loadTarget(target).catch(() => null);
+  const key = envMachineKey();
+  const cache = cacheFor(key);
+  if (target === null || key === null || !cache) return;
+  const read = cache.loadTarget(target, ownerOf(key) ?? target).catch(() => null);
   primed = { target, read };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<null>((resolve) => {
@@ -5034,7 +5092,7 @@ async function showSavedThreads(
   if (!cache || target === null) return null;
   let saved: SavedHost | null;
   try {
-    saved = await (early ?? cache.loadTarget(target));
+    saved = await (early ?? cache.loadTarget(target, ownerOf(frontKey()) ?? target));
   } catch {
     return null;
   }
@@ -5182,7 +5240,8 @@ function noteWorkOf(key: MachineKey | null, target: string | null, hostKey: stri
  * log unable to follow on: they stop taking live events until reloaded.
  */
 function adoptLiveHost(info: ReadyInfo): void {
-  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  const key = frontKey();
+  const hostKey = savedKeyOf(key, info);
   const shown = viewHostKey ?? liveHostKey ?? lastLiveHostKey;
   if (shown !== null && shown !== hostKey) dropShownView();
   liveHostKey = hostKey;
@@ -5191,7 +5250,6 @@ function adoptLiveHost(info: ReadyInfo): void {
   // tab shares: another tab may have picked its own since. Its target is read
   // again now: a pairing whose handshake just finished has a pin it did not
   // have at boot.
-  const key = frontKey();
   cacheTargetKey = cacheTargetFor(key);
   liveTarget = cacheTargetKey;
   liveMachineId = info.daemonMachineId ?? machineIdOf(key);
@@ -5608,7 +5666,7 @@ export async function loadThreads(): Promise<void> {
         type: "list_threads",
         filter: defaultListThreadsFilter(),
       }));
-    if (response.type !== "threads") return;
+    if (response.type !== "threads" || refusesNow(target)) return;
     // The connection in front changed during the read: the list is the
     // computer it was asked of, never the one in front now. A computer moved
     // to the back takes it into its own copy; one replaced or removed drops it.
@@ -6379,6 +6437,13 @@ export type ThreadActionKind =
  */
 type ActionReport = (message: string, unclear?: boolean) => void;
 
+/**
+ * Hears that a thread was refused, just before the notice that says so, and
+ * may give that notice something to press. A lost answer is not a refusal
+ * (ADR-210), and never comes here.
+ */
+export type OnRefused = (threadId: ThreadId) => ToastAction | undefined;
+
 /** The host a thread runs on, or the words for "the host" when it is gone. */
 function threadHost(threadId: ThreadId): string {
   return summaryOf(threadId)?.host ?? i18n.t("shell:threadActions.theHost");
@@ -6434,6 +6499,7 @@ type SendHow = {
    * collects every thread's reason and says them once.
    */
   report?: ActionReport;
+  onRefused?: OnRefused | undefined;
   /** Holds the request, though not its place in line, until this resolves. */
   gate?: Promise<void>;
   /** Other threads the same request changes: a drop's neighbours. */
@@ -6487,7 +6553,7 @@ function placeThread(
   const fixed = fixedThreadId(threadId);
   const pressedAt = how.step?.pressedAt ?? Date.now();
   const ask = async () => {
-    const answer = await askThread(fixed, label, body, how.report);
+    const answer = await askThread(fixed, label, body, how);
     if (answer === "accepted" && PLACES_PIN.has(label)) {
       setBounded(pinsPlaced, fixed, pressedAt, PINS_PLACED_MAX);
     }
@@ -6513,7 +6579,7 @@ async function askThread(
   threadId: ThreadId,
   label: ThreadActionKind,
   body: ThreadActionBody,
-  report?: ActionReport,
+  { report, onRefused }: Pick<SendHow, "report" | "onRefused"> = {},
 ): Promise<Answer> {
   const placement =
     (body.type === "set_thread_tab" && isPlacementMove(body.tab)) ||
@@ -6526,9 +6592,23 @@ async function askThread(
   // is in flight is marked on that computer too, under its own id, and
   // cleared there whichever computer is in front by then.
   const { key, threadId: own, client: app } = threadTarget(threadId);
-  if (!app) {
-    report?.(i18n.t("shell:bulk.notConnected"));
+  const refuse = (why: string): Answer => {
+    const action = onRefused?.(threadId);
+    if (report) report(why);
+    else {
+      pushToast({
+        variant: "error",
+        title: i18n.t(`shell:threadActions.${label}`, { host: threadHost(threadId) }),
+        description: why,
+        // Its own notice: the same words about another thread must not keep this button.
+        ...(action ? { action, id: `refused ${threadId}` } : {}),
+      });
+    }
     return "refused";
+  };
+  if (!app) {
+    // Said only where somebody waits for it: the list shows the rest.
+    return report || onRefused ? refuse(i18n.t("shell:bulk.notConnected")) : "refused";
   }
   const request = { ...body, thread_id: own };
   setPendingAction(key, own, label);
@@ -6564,16 +6644,7 @@ async function askThread(
       });
       return "unclear";
     }
-    if (report) {
-      report(proto.hint ?? proto.message);
-      return "refused";
-    }
-    pushToast({
-      variant: "error",
-      title: i18n.t(`shell:threadActions.${label}`, { host: threadHost(threadId) }),
-      description: proto.hint ?? proto.message,
-    });
-    return "refused";
+    return refuse(proto.hint ?? proto.message);
   } finally {
     setPendingAction(key, own, undefined, label);
   }
@@ -7238,11 +7309,13 @@ export async function pinThread(threadId: ThreadId): Promise<boolean> {
  * notice for each.
  */
 async function actTogether(
-  threadIds: readonly ThreadId[],
+  given: readonly ThreadId[],
   start: (id: ThreadId, how: SendHow) => { sent: Promise<Answer>; undo?: UndoEntry },
   plan: (id: ThreadId) => PatchPlan,
   { collect = false, atOnce = BULK_AT_ONCE }: { collect?: boolean; atOnce?: number } = {},
 ): Promise<{ outcome: BulkOutcome; undos: UndoEntry[] }> {
+  // Once each: a second start would hold the thread's line at a gate nobody opens.
+  const threadIds = [...new Set(given)];
   const undos: UndoEntry[] = [];
   const started = new Map(
     threadIds.map((id) => {
@@ -7412,8 +7485,8 @@ export function togglePin(threadId: ThreadId): void {
 }
 
 /** Settles a thread and offers Undo, which puts it back where it was. */
-export async function settleThread(threadId: ThreadId): Promise<boolean> {
-  return accepted(runUndoable(settlePlan(threadId), () => sendSettle(threadId)));
+export async function settleThread(threadId: ThreadId, onRefused?: OnRefused): Promise<boolean> {
+  return accepted(runUndoable(settlePlan(threadId), () => sendSettle(threadId, { onRefused })));
 }
 
 /**
@@ -7422,8 +7495,11 @@ export async function settleThread(threadId: ThreadId): Promise<boolean> {
  * notice that recounts with every row. Resolves to the threads the daemon
  * accepted the settle for; their projections arrive separately.
  */
-export async function settleThreads(threadIds: readonly ThreadId[]): Promise<Set<ThreadId>> {
-  return runBulkThreadAction("settle", threadIds);
+export async function settleThreads(
+  threadIds: readonly ThreadId[],
+  onRefused?: OnRefused,
+): Promise<Set<ThreadId>> {
+  return runBulkThreadAction("settle", threadIds, { onRefused });
 }
 
 /**
@@ -7440,7 +7516,7 @@ export async function settleThreads(threadIds: readonly ThreadId[]): Promise<Set
 export async function runBulkThreadAction(
   action: BulkThreadAction,
   threadIds: readonly ThreadId[],
-  options: { until?: string } = {},
+  options: { until?: string; onRefused?: OnRefused | undefined } = {},
 ): Promise<Set<ThreadId>> {
   const state = getState();
   // Every target fixed to its computer before anything is sent: a queued
@@ -7480,8 +7556,13 @@ export async function runBulkThreadAction(
     });
   }
   if (outcome.failed.length > 0) {
+    // By the ids as given, like the answer.
+    const offered = outcome.failed
+      .map(({ id }) => options.onRefused?.(asked.get(id) ?? id))
+      .find((offer) => offer !== undefined);
     pushToast({
       variant: "error",
+      ...(offered ? { action: offered, id: `refused ${targets.join(" ")}` } : {}),
       title: i18n.t(`shell:bulk.failed_${action}`, {
         count: targets.length,
         done: outcome.done.length,
@@ -7569,16 +7650,18 @@ export async function unsettleThread(threadId: ThreadId): Promise<boolean> {
 }
 
 /** Archives a thread and says where it went, with an Undo that restores it (ADR-274). */
-export async function archiveThread(threadId: ThreadId): Promise<boolean> {
+export async function archiveThread(threadId: ThreadId, onRefused?: OnRefused): Promise<boolean> {
   const fixed = fixedThreadId(threadId);
   return accepted(
     runUndoable(archivePlan(threadId), () => {
       dropOutdatedUndos(threadId, "archive");
       const claim = claimThreadUndo("archive", threadId);
-      const sent = placeThread(threadId, "archive", {
-        type: "archive_thread",
-        thread_id: threadId,
-      });
+      const sent = placeThread(
+        threadId,
+        "archive",
+        { type: "archive_thread", thread_id: threadId },
+        { onRefused },
+      );
       const undo = () =>
         accepted(
           showEarly(unarchivePlan(fixed), () =>
@@ -8473,6 +8556,8 @@ type OutboxEntry = {
   waited?: boolean;
   /** When the message first waited; the give-up clock runs from here. */
   since: number;
+  /** Its place among its thread's messages (`HeldReply.order`). */
+  order: number;
   /** The daemon the message was written for, when the client knew it. */
   daemonMachineId: string | null;
   /** The computer it was written for, as its connection named it. */
@@ -8601,6 +8686,14 @@ function pumpKey(machine: MachineKey | null, threadId: ThreadId): string {
 function sameThread(entry: OutboxEntry, machine: MachineKey | null, threadId: ThreadId): boolean {
   return entry.machine === machine && entry.threadId === threadId;
 }
+/** The place of the message written last, here or in a run before this one. */
+let lastOrder = 0;
+/** The place of one written now: after every other, also of the same millisecond. */
+function nextOrder(): number {
+  lastOrder = Math.max(Date.now(), lastOrder + 1);
+  return lastOrder;
+}
+
 /** Bumped by a reset, so a pump from before it stops. */
 let outboxGeneration = 0;
 /** Messages kept as Not sent (or May have been delivered), by row id. */
@@ -8634,6 +8727,7 @@ function persistHeld(
     attachments: entry.attachments,
     at: entry.at,
     since: entry.since,
+    order: entry.order,
     daemonMachineId: entry.daemonMachineId,
     ...(entry.machine !== null ? { machine: entry.machine } : {}),
     identity: entry.identity,
@@ -8697,6 +8791,9 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
     if (entry && !entry.arrived && isOverElsewhere(entry)) dropSettled(entry);
   });
 }
+
+// A reply this device did not store goes with the page.
+addBusyCheck(() => [...outbox, ...unsent.values()].some(({ held, stored }) => held && !stored));
 
 /** Forgets a reply's stored copy once nothing more can happen to it. */
 function release(entry: OutboxEntry): void {
@@ -8989,6 +9086,14 @@ async function pumpOutbox(
         (candidate) => candidate.steer === steer && sameThread(candidate, machine, threadId),
       );
       if (!entry) return;
+      if (isRecovering(threadId)) {
+        // One written before it may still be missing (`takeBackHeld`).
+        report(entry, "queued");
+        patchPending(machine, threadId, entry.localId, { waiting: true });
+        await new Promise<void>((resolve) => recoveryWaits.add(resolve));
+        entry.waited = true;
+        continue;
+      }
       const { leave } = entry;
       entry.leave = undefined;
       const left = entry.since + OUTBOX_GIVE_UP_MS - Date.now();
@@ -9338,6 +9443,7 @@ export async function sendMessage(
     steer: options.steer ?? false,
     observedTurn,
     since: Date.now(),
+    order: nextOrder(),
     daemonMachineId: slice.daemonMachineId,
     identity: identityOf(machine),
     maybeSent: false,
@@ -9423,6 +9529,7 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     steer: false,
     observedTurn: undefined,
     since: Date.now(),
+    order: nextOrder(),
     daemonMachineId: sliceFor(machine)?.daemonMachineId ?? entry.daemonMachineId,
     // The person asks for it on the computer they look at now.
     identity: identityOf(machine),
@@ -9443,7 +9550,7 @@ export function undeliveredReplies(
   target: string = keptDataTarget(computer),
 ): UndeliveredReply[] {
   return heldFor(computer, target)
-    .sort((a, b) => a.since - b.since)
+    .sort((a, b) => a.order - b.order)
     .map(({ localId, text, at }) => ({ id: localId, text, at }));
 }
 
@@ -9517,13 +9624,18 @@ function withHeldRows(
   const held = [...outbox, ...unsent.values()].filter((entry) => entry.machine === machine);
   if (held.length === 0) return logs;
   // Oldest first, in the order the replies were written.
-  held.sort((a, b) => a.since - b.since);
+  held.sort((a, b) => a.order - b.order);
+  const places = new Map(held.map(({ localId, order }) => [localId, order]));
   let next = logs;
   for (const entry of held) {
     const log = next[entry.threadId] ?? createThreadLog();
     if (log.pending.some((message) => message.id === entry.localId)) continue;
     if (next === logs) next = { ...logs };
-    next[entry.threadId] = { ...log, pending: [...log.pending, heldRow(entry)] };
+    // One that was read only later goes above those written after it.
+    const later = log.pending.findIndex(({ id }) => (places.get(id) ?? 0) > entry.order);
+    const at = later < 0 ? log.pending.length : later;
+    const pending = [...log.pending.slice(0, at), heldRow(entry), ...log.pending.slice(at)];
+    next[entry.threadId] = { ...log, pending };
   }
   return next;
 }
@@ -9531,6 +9643,15 @@ function withHeldRows(
 let heldRestored = false;
 /** When replies the browser refused to read are asked for again, in ms. */
 const HELD_READ_RETRY_MS = [500, 5_000, 30_000];
+/**
+ * The threads whose replies are not all read yet, null for any thread. Nothing goes
+ * out for one meanwhile: a reply that is still missing may have been written first.
+ */
+let recovering: ReadonlySet<ThreadId | null> = new Set();
+/** Wakes the pumps that wait for that to change. */
+const recoveryWaits = new Set<() => void>();
+
+const isRecovering = (threadId: ThreadId) => recovering.has(null) || recovering.has(threadId);
 
 /**
  * Brings back the replies a previous run held (ADR-093): waiting ones as
@@ -9545,16 +9666,62 @@ export function restoreHeldReplies(): void {
 }
 
 function takeBackHeld(tries: number): void {
-  const restored = readAllHeldReplies(Date.now(), () => {
-    // Those that could be read are back at once; what comes later joins them,
-    // since a reply that is back already is left alone below.
-    const wait = HELD_READ_RETRY_MS[tries];
+  const unread = new Set<ThreadId | null>();
+  const restored = readAllHeldReplies(Date.now(), (threadId) => unread.add(threadId));
+  recovering = unread;
+  // Those that could be read are back at once, and wait; what comes later joins
+  // them, since a reply that is back already is left alone.
+  putBack(restored);
+  const wait = HELD_READ_RETRY_MS[tries];
+  if (unread.size > 0 && wait !== undefined) {
     const generation = outboxGeneration;
-    if (wait === undefined) return;
     setTimeout(() => {
       if (generation === outboxGeneration) takeBackHeld(tries + 1);
     }, wait);
+  } else {
+    for (const threadId of unread) if (threadId !== null) stopAfterUnread(threadId);
+    recovering = new Set();
+  }
+  wakeRecovery();
+}
+
+function wakeRecovery(): void {
+  const waiting = [...recoveryWaits];
+  recoveryWaits.clear();
+  for (const wake of waiting) wake();
+}
+
+/**
+ * A reply of this thread stays unreadable. It is where it was, and the next start asks
+ * for it again. What waited behind it is not sent past it, nor held any longer: it is
+ * kept as Not sent, for the person to decide. What they write from now on goes.
+ */
+function stopAfterUnread(threadId: ThreadId): void {
+  const behind = outbox.filter((entry) => entry.threadId === threadId);
+  for (const entry of behind) {
+    report(entry, "queued");
+    const deduplicates = outboxClient(entry.machine)?.clientMessageIds ?? false;
+    keepUnsent(entry, mayResend(entry, deduplicates) ? "gaveUp" : "uncertain");
+  }
+  pushToast({
+    variant: "error",
+    title: i18n.t("shell:composerToasts.unread.title"),
+    description:
+      behind.length > 0
+        ? i18n.t("shell:composerToasts.unread.behind")
+        : i18n.t("shell:composerToasts.unread.alone"),
   });
+}
+
+/** Puts a reply back before those of its thread that were written after it. */
+function enqueueInOrder(entry: OutboxEntry): void {
+  const later = outbox.findIndex(
+    (each) => sameThread(each, entry.machine, entry.threadId) && each.order > entry.order,
+  );
+  outbox.splice(later < 0 ? outbox.length : later, 0, entry);
+}
+
+function putBack(restored: readonly HeldThread[]): void {
   if (restored.length === 0) return;
   // Time with the app closed doesn't count toward giving up: a reply whose
   // window already ran out gets a fresh one from now, so it is still sent
@@ -9576,8 +9743,9 @@ function takeBackHeld(tries: number): void {
   const machines = new Set<MachineKey | null>();
   for (const { host, threadId, replies } of restored) {
     // Oldest first, so replies are sent again in the order they were written.
-    const ordered = [...replies].sort((a, b) => a.since - b.since);
-    for (const reply of ordered) {
+    for (const reply of replies) {
+      const order = heldOrder(reply);
+      lastOrder = Math.max(lastOrder, order);
       const machine = reply.machine ?? legacy;
       const localId = clientItemId(reply.clientMessageId);
       if (
@@ -9599,6 +9767,7 @@ function takeBackHeld(tries: number): void {
         waited: true,
         since:
           reply.status === "waiting" && reply.since + OUTBOX_GIVE_UP_MS <= now ? now : reply.since,
+        order,
         daemonMachineId: reply.daemonMachineId,
         // An account's computer is named by its key already.
         identity: reply.identity ?? {
@@ -9616,7 +9785,7 @@ function takeBackHeld(tries: number): void {
       };
       machines.add(machine);
       if (reply.status === "waiting") {
-        outbox.push(entry);
+        enqueueInOrder(entry);
         const { steer } = entry;
         waitingThreads.set(`${steer} ${pumpKey(machine, threadId)}`, { machine, threadId, steer });
       } else {
@@ -9644,6 +9813,8 @@ export function resetOutboxForTests(): void {
   memoryOnlySaid = false;
   resetRefusedSendsForTests();
   outboxGeneration += 1;
+  recovering = new Set();
+  wakeRecovery();
   outbox.length = 0;
   pumping.clear();
   unsent.clear();
@@ -9778,7 +9949,7 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
         thread_id: threadId,
         offset,
       });
-      if (response.type !== "thread_queue") return;
+      if (response.type !== "thread_queue" || refusesNow(app)) return;
       page = response;
     } catch {
       // The next summary with a newer revision retries this; a toast for a
@@ -10108,16 +10279,18 @@ export function startRunning(startId: string): boolean {
 /**
  * Waits after a start lost its answer: resolves `true` once the daemon's
  * `thread_upserted` has replaced the row, or `false` when the start can be
- * asked again (the connection is up; after a disconnect, after a short pause).
+ * asked again (the connection is up, and to the start's own computer; after a
+ * disconnect, after a short pause).
  */
 function untilStartCanResend(
   key: MachineKey | null,
   tempId: ThreadId,
   immediate: boolean,
+  isItsComputer: () => boolean = () => true,
 ): Promise<boolean> {
   const settled = () =>
     !(sliceFor(key)?.pendingCreates ?? []).some((pending) => pending.tempId === tempId);
-  const online = () => sliceFor(key)?.connection.status === "online";
+  const online = () => sliceFor(key)?.connection.status === "online" && isItsComputer();
   if (settled()) return Promise.resolve(true);
   if (immediate && online()) return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -10271,6 +10444,10 @@ async function runStart(
     return { ok: false, error: route.error };
   }
   const { machine: key, client: app } = route;
+  // At a plain address another computer can answer later. It knows nothing of this
+  // start, and would run it a second time (ADR-062).
+  const startedOn = unprovenOwners.get(app);
+  const isItsComputer = () => unprovenOwners.get(app) === startedOn;
   // Where new chats and this project start next is decided by choices the
   // person makes, at the moment they make them (ADR-134), never by a reply:
   // pressing Start is one only for the start screen's own draft (or no
@@ -10364,6 +10541,16 @@ async function runStart(
       ),
     });
   };
+  let saidOther = false;
+  const waitsForItsComputer = () => {
+    if (saidOther) return;
+    saidOther = true;
+    pushToast({
+      variant: "info",
+      title: i18n.t("shell:start.stillStarting", { host: hostName() }),
+      description: i18n.t("shell:start.otherComputerHint"),
+    });
+  };
   const done = (): StartThreadResult => {
     if (
       input.fromDraft &&
@@ -10376,6 +10563,11 @@ async function runStart(
   };
 
   for (;;) {
+    if (!isItsComputer()) {
+      waitsForItsComputer();
+      if (await untilStartCanResend(key, tempId, false, isItsComputer)) return done();
+      continue;
+    }
     try {
       const create: ClientRequest = {
         type: "create_thread",
@@ -10406,7 +10598,10 @@ async function runStart(
               thread: create,
             }
           : create,
-        input.worktree || input.pull ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {},
+        {
+          ...(input.worktree || input.pull ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {}),
+          ...(startedOn === undefined ? {} : { isForDaemon: isItsComputer }),
+        },
       );
       if (response.type === "thread_created") {
         reconcileCreatedThread(key, tempId, response.thread_id, response.summary);
@@ -10415,7 +10610,9 @@ async function runStart(
     } catch (error) {
       const proto = toProtoError(error);
       const timedOut = clientSource(proto)?.kind === "requestTimeout";
-      if (startId !== undefined && startIdsSupported() && outcomeUnknown(error)) {
+      // What the computer that answers there now supports says nothing of the first one.
+      const isKeyed = startId !== undefined && (startIdsSupported() || !isItsComputer());
+      if (isKeyed && outcomeUnknown(error)) {
         // The daemon may have the start, or may finish it later: ask again
         // with the same id rather than guess. It joins or answers it.
         stillStarting(timedOut);
@@ -10519,20 +10716,22 @@ const forksInFlight = new Set<string>();
 
 /**
  * Where the person is: the computer in front, the route, and the new-thread
- * draft they have open over it (the start screen's own follows the route). A
- * result that arrives late compares it with the mark taken when the action
- * started.
+ * draft they have open over it (the start screen's own follows the route),
+ * and how much they have typed: a message box keeps the focus when the thread
+ * changes under it. A result that arrives late compares it with the mark taken
+ * when the action started.
  */
 export function screenMark(state: AppState = getState()): string {
   const { route, newThreadOpen, newThreadPreset } = state.ui;
   const draft = newThreadOpen && newThreadPreset?.auto !== true ? (newThreadPreset ?? true) : null;
-  return JSON.stringify([state.focus ?? null, route, draft]);
+  return JSON.stringify([state.focus ?? null, route, draft, typedCount()]);
 }
 
 /**
  * Opens what a slow action made, if the person is still where they started
- * it. Otherwise it waits in the list, and a toast offers to open it: a late
- * result never pulls the person out of what they opened meanwhile.
+ * it and wrote nothing since. Otherwise it waits in the list, and a toast
+ * offers to open it: a late result never pulls the person out of what they
+ * opened, or are writing, meanwhile.
  */
 export function openWhereStarted(
   mark: string,

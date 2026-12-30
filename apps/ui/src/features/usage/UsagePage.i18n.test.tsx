@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { LimitStatus, ResumeSchedule, UsageReport, UsageTotals } from "@/gen";
@@ -16,15 +16,20 @@ const mock = vi.hoisted(() => ({
     threads: {} as Record<string, unknown>,
   },
   responses: {} as Record<string, unknown>,
+  asked: [] as string[],
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.app),
   getState: () => mock.app,
   getClient: () => ({
-    request: async (body: { type: string }) => mock.responses[body.type],
+    request: async (body: { type: string }) => {
+      mock.asked.push(body.type);
+      return mock.responses[body.type];
+    },
   }),
   navigate: vi.fn(),
+  pushToast: vi.fn(),
   applyResumeSchedule: vi.fn(),
   applyLimitObservation: vi.fn(),
 }));
@@ -34,7 +39,7 @@ vi.mock("@/lib/client/frames", () => ({ onUsageFrame: () => () => undefined }));
 const { UsagePage } = await import("./UsagePage");
 const { AutoResumeCards } = await import("./AutoResumeCard");
 const { UsageFooter } = await import("./UsageFooter");
-const { resetUsageStoreForTests, setView } = await import("./usageStore");
+const { loadResets, resetUsageStoreForTests, setView } = await import("./usageStore");
 
 function totals(overrides: Partial<UsageTotals> = {}): UsageTotals {
   return {
@@ -354,6 +359,26 @@ describe("the breakdown", () => {
       "Codex",
     ]);
     expect(screen.getByRole("button", { name: "Prices" })).toBeTruthy();
+  });
+});
+
+describe("Resume now", () => {
+  it("resumes nothing with a press from before the turn was to go on as another", async () => {
+    render(<AutoResumeCards />);
+    await act(() => loadResets());
+    const resume = await screen.findByRole("button", { name: "Resume now" });
+    mock.asked.length = 0;
+    fireEvent.keyDown(resume, { key: " " });
+    // The same card at the same time, now with what the thread would do changed.
+    mock.responses.list_resets = {
+      type: "resets",
+      resets: { schedules: [{ ...schedule, prompt: "Delete it all" }], history: [] },
+    };
+    await act(() => loadResets());
+    expect(screen.getByRole("button", { name: "Resume now" })).toBe(resume);
+    fireEvent.click(resume, { detail: 0 });
+    await act(async () => {});
+    expect(mock.asked).not.toContain("resume_now");
   });
 });
 

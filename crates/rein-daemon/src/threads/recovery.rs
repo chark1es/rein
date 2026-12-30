@@ -106,6 +106,56 @@ fn failure(error: impl std::fmt::Display) -> ManagerError {
     )
 }
 
+/// The row key alone cannot establish whose message is in the payload.
+fn belongs_to(event: &Event, id: &ThreadId) -> bool {
+    match event {
+        Event::ThreadUpserted(summary) => &summary.thread_id == id,
+        Event::HarnessSwitched { thread_id, .. }
+        | Event::ThreadMoved { thread_id, .. }
+        | Event::TurnStarted { thread_id, .. }
+        | Event::MessageDelta { thread_id, .. }
+        | Event::ItemCompleted { thread_id, .. }
+        | Event::ToolCall { thread_id, .. }
+        | Event::Plan { thread_id, .. }
+        | Event::ApprovalRequested { thread_id, .. }
+        | Event::ApprovalResolved { thread_id, .. }
+        | Event::GuestRequested { thread_id, .. }
+        | Event::GuestRequestResolved { thread_id, .. }
+        | Event::TurnCompleted { thread_id, .. }
+        | Event::ThreadRewound { thread_id, .. }
+        | Event::RewindFellBack { thread_id, .. }
+        | Event::AgentStateChanged { thread_id, .. }
+        | Event::UsageLimitHit { thread_id, .. }
+        | Event::SystemNotice { thread_id, .. }
+        | Event::Error {
+            thread_id: Some(thread_id),
+            ..
+        }
+        | Event::MemoryChanged {
+            thread_id: Some(thread_id),
+            ..
+        }
+        | Event::SubagentSpawned {
+            parent_thread_id: thread_id,
+            ..
+        }
+        | Event::SubagentUpdated {
+            parent_thread_id: thread_id,
+            ..
+        }
+        | Event::SubagentFinished {
+            parent_thread_id: thread_id,
+            ..
+        }
+        | Event::NativeSubagentUpdated { thread_id, .. }
+        | Event::CompactionRecorded { thread_id, .. }
+        | Event::CompactionUpdated { thread_id, .. }
+        | Event::SecretRequested { thread_id, .. }
+        | Event::SecretRequestResolved { thread_id, .. } => thread_id == id,
+        _ => true,
+    }
+}
+
 fn reason(row: &crate::journal::QuarantinedThread) -> (&'static str, &'static str) {
     if row.lifecycle_error {
         (
@@ -142,6 +192,23 @@ impl ThreadManager {
         self.recovered().contains_key(id)
     }
 
+    fn damaged_rows(&self) -> impl Iterator<Item = &crate::journal::QuarantinedThread> {
+        self.inner
+            .quarantined
+            .get()
+            .into_iter()
+            .chain(self.inner.supervisor_only.get())
+            .flat_map(|rows| rows.values())
+    }
+
+    /// Also those held only because their supervisor's record is damaged.
+    pub(super) fn publish_damaged_count(&self, recovered: &HashMap<ThreadId, ThreadHandle>) {
+        let held = self.damaged_rows().count().saturating_sub(recovered.len());
+        self.inner
+            .damaged_count
+            .send_replace(u32::try_from(held).unwrap_or(u32::MAX));
+    }
+
     pub(crate) fn damaged_count(&self) -> u32 {
         *self.inner.damaged_count.borrow()
     }
@@ -155,8 +222,28 @@ impl ThreadManager {
             .quarantined
             .get()
             .and_then(|rows| rows.get(id))
+            .or_else(|| self.inner.supervisor_only.get()?.get(id))
             .filter(|_| !self.recovered().contains_key(id))
             .ok_or_else(|| ManagerError::NotFound("This thread is not awaiting recovery.".into()))
+    }
+
+    fn damage_reason(
+        &self,
+        row: &crate::journal::QuarantinedThread,
+    ) -> (&'static str, &'static str) {
+        if self
+            .inner
+            .supervisor_only
+            .get()
+            .is_some_and(|held| held.contains_key(&row.id))
+        {
+            (
+                "supervisor",
+                "The child’s saved supervisor record is unreadable. You can recover its history, but its work stays on hold.",
+            )
+        } else {
+            reason(row)
+        }
     }
 
     fn recovery_pool(&self) -> Result<&sqlx::SqlitePool, ManagerError> {
@@ -199,7 +286,28 @@ impl ThreadManager {
         schedules: Option<HashMap<ThreadId, u32>>,
     ) -> Result<Vec<DamagedThread>, ManagerError> {
         let pool = self.recovery_pool()?;
-        let watches = self.inner.journal.pr_watches().await.ok();
+        // A filtered list of live watches would report zero for a thread
+        // whose only watch had an unreadable grant or timestamp.
+        let watches = sqlx::query(&format!(
+            "SELECT {} FROM daemon_pr_watches",
+            crate::journal::PR_WATCH_COLUMNS
+        ))
+        .fetch_all(pool)
+        .await
+        .ok()
+        .and_then(|rows| {
+            let mut counts: HashMap<String, Option<u32>> = HashMap::new();
+            for row in rows {
+                let id: String = row.try_get("thread_id").ok()?;
+                let count = counts.entry(id).or_insert(Some(0));
+                *count = if crate::journal::pr_watch_from_row(row).is_err() {
+                    None
+                } else {
+                    count.and_then(|n| n.checked_add(1))
+                };
+            }
+            Some(counts)
+        });
         let mut result = Vec::new();
         let children = sqlx::query_as::<_, (String, i64)>(
             "SELECT owner, COUNT(*) FROM (
@@ -210,18 +318,12 @@ impl ThreadManager {
         .await
         .ok()
         .map(|counts| counts.into_iter().collect::<HashMap<_, _>>());
-        for row in self
-            .inner
-            .quarantined
-            .get()
-            .into_iter()
-            .flat_map(|held| held.values())
-        {
+        for row in self.damaged_rows() {
             let id = &row.id;
             if self.recovered().contains_key(id) {
                 continue;
             }
-            let (code, message) = reason(row);
+            let (code, message) = self.damage_reason(row);
             let last_activity = sqlx::query_scalar::<_, String>(
                 "SELECT json_extract(event_json, '$.last_activity')
                    FROM daemon_wire_events WHERE thread_id = ?
@@ -251,9 +353,9 @@ impl ThreadManager {
                 children: children.as_ref().and_then(|counts| {
                     u32::try_from(counts.get(id.as_str()).copied().unwrap_or(0)).ok()
                 }),
-                watches: watches.as_ref().and_then(|items| {
-                    u32::try_from(items.iter().filter(|watch| &watch.thread_id == id).count()).ok()
-                }),
+                watches: watches
+                    .as_ref()
+                    .and_then(|counts| counts.get(id.as_str()).copied().unwrap_or(Some(0))),
                 schedules: schedules
                     .as_ref()
                     .map(|counts| counts.get(id).copied().unwrap_or(0)),
@@ -297,14 +399,14 @@ impl ThreadManager {
             next_seq = seq;
             bytes += size;
             match raw.and_then(|raw| serde_json::from_str::<Event>(raw).ok()) {
-                Some(event) => events.push(SeqEvent { seq, event }),
-                None => missing.push(seq),
+                Some(event) if belongs_to(&event, id) => events.push(SeqEvent { seq, event }),
+                _ => missing.push(seq),
             }
         }
-        let mut note = reason(held).1.to_owned();
+        let mut note = self.damage_reason(held).1.to_owned();
         if !missing.is_empty() {
             note.push_str(&format!(
-                " Unreadable event sequences {missing:?} were omitted."
+                " Unreadable or mismatched event sequences {missing:?} were omitted."
             ));
         }
         Ok(ResponseBody::DamagedThreadExport {
@@ -342,6 +444,13 @@ impl ThreadManager {
                 .read_wire_page(id, cursor, 128, 1024 * 1024)
                 .await
                 .map_err(failure)?;
+            if page
+                .events
+                .iter()
+                .any(|wire| &wire.thread_id != id || !belongs_to(&wire.event, id))
+            {
+                return Err(failure("event owner does not match this conversation"));
+            }
             if !page.more {
                 break;
             }
@@ -366,10 +475,7 @@ impl ThreadManager {
             .unwrap_or_else(|e| e.into_inner());
         if let std::collections::hash_map::Entry::Vacant(entry) = recovered.entry(id.clone()) {
             entry.insert(handle);
-            let total = self.inner.quarantined.get().map_or(0, HashMap::len);
-            self.inner.damaged_count.send_replace(
-                u32::try_from(total.saturating_sub(recovered.len())).unwrap_or(u32::MAX),
-            );
+            self.publish_damaged_count(&recovered);
         }
         Ok(())
     }

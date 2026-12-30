@@ -80,14 +80,8 @@ const listeners = new Set<() => void>();
 
 const setting = storedSetting<boolean>({
   key: KEY,
-  read: () => {
-    try {
-      return window.localStorage.getItem(KEY) !== "keep";
-    } catch {
-      return true;
-    }
-  },
-  write: (remove) => window.localStorage.setItem(KEY, remove ? "remove" : "keep"),
+  parse: (stored) => stored !== "keep",
+  format: (remove) => (remove ? "remove" : "keep"),
   onChange: () => {
     for (const listener of listeners) listener();
   },

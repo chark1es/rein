@@ -20,7 +20,7 @@
  *   would lose a pairing offer the link just put up. Such a link can arrive a
  *   moment after the page is visible again, so the apply waits
  *   {@link OTA_APPLY_DELAY_MS} and is cancelled by a link, a touch, a key or
- *   the page hiding again.
+ *   the page hiding again. So it is while the shell is then asked what is staged.
  *
  * Drafts are written before the reload (`phoneOtaStore.ts`), and the saved
  * threads draw at once afterwards (ADR-094), so the person sees the app as it
@@ -37,7 +37,7 @@ export const OTA_APPLY_DELAY_MS = 1_000;
 
 let busyHolds = 0;
 let handOff = false;
-/** Cancels an apply waiting out {@link OTA_APPLY_DELAY_MS}, if any. */
+/** Cancels an apply that waits, for {@link OTA_APPLY_DELAY_MS} or for the shell, if any. */
 let cancelWaiting: (() => void) | null = null;
 /** Whether the watcher last saw the page hidden. */
 let pageHidden = false;
@@ -128,8 +128,11 @@ export type SafeApplyEnvironment = {
     Document,
     "visibilityState" | "activeElement" | "addEventListener" | "removeEventListener"
   >;
-  /** Switches to the staged interface, if there is one. */
-  apply: () => void;
+  /**
+   * Switches to the staged interface, if there is one. It asks `isStillSafe` again
+   * right before that, after whatever it had to wait for.
+   */
+  apply: (isStillSafe: () => boolean) => void | Promise<void>;
   /** Whether a field holds typed words that are nowhere else. */
   holdsWords?: () => boolean;
   now?: () => number;
@@ -183,11 +186,16 @@ export function watchSafeApply({
     const waiting = () => stopTimer();
     cancelWaiting = waiting;
     stopTimer = schedule(() => {
-      if (cancelWaiting !== waiting) return;
-      cancelWaiting = null;
       // Checked again: an upload or typing may have started in the wait.
-      if (document.visibilityState === "hidden" || !safe()) return;
-      apply();
+      const isStillSafe = () =>
+        cancelWaiting === waiting && document.visibilityState !== "hidden" && safe();
+      const over = () => {
+        if (cancelWaiting === waiting) cancelWaiting = null;
+      };
+      // What cancels the wait goes on doing so until the page is left.
+      const applied = isStillSafe() ? apply(isStillSafe) : undefined;
+      if (applied) void applied.finally(over);
+      else over();
     }, OTA_APPLY_DELAY_MS);
   };
   // A touch or a key during the wait: the person is using the app again.

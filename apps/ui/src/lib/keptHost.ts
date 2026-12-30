@@ -383,6 +383,8 @@ export type KeptHosts = {
   front: () => string;
   /** How many connected computers have a thread of that id: a restored copy has the same ones. */
   countOf: (host: string, threadId: string) => number;
+  /** Whether words written at `at` can be for `owner`, by the last sign-out here (`mayBeFor`). */
+  mayTake: (owner: string, at: number | null) => boolean;
   /** Whether that computer listed the thread since it last answered. */
   hasThread: (client: object, threadId: string) => boolean;
   /** Notes which computer `owner` is, before anything is kept under that name. */
@@ -461,9 +463,22 @@ export function threadPlace(host: string, threadId: string): [host: string, thre
   const place = known === null ? null : given(name, known);
   if (hosts !== null) setBounded(places, at, place, PLACES_MAX);
   if (hosts === null || place === null) return [host, threadId];
+  const slot: KeptSlot = { scope: "thread", host: name, target: id };
   // Two computers have it: which of them an older build kept words for, nobody can say.
-  if (hosts.countOf(name, id) < 2) takeOver({ scope: "thread", host: name, target: id }, place);
+  // Nor from before a sign-out: a restored computer of the next account has the same ids.
+  if (known !== null && hosts.countOf(name, id) < 2 && hosts.mayTake(known, writtenAt(slot))) {
+    takeOver(slot, place);
+  }
   return [place, id];
+}
+
+/**
+ * {@link threadPlace} for words that are read or written after a wait. Asked for at
+ * the press, it names that same place from then on, whichever computer is in front.
+ */
+export function fixedThreadPlace(host: string, threadId: string): [host: string, id: string] {
+  const [place, id] = threadPlace(host, threadId);
+  return [storedHost(place), id];
 }
 
 /**
@@ -516,6 +531,16 @@ export function mayGoTo(host: string, client: object): boolean {
   const { owner } = splitHost(host);
   if (!owner || !hosts) return true;
   return owner === hosts.ofClient(client);
+}
+
+/** The owner of the computer `machine` leads to now; null where nothing says. */
+export function computerOwner(machine: string): string | null {
+  return hosts?.ofComputer(machine) ?? null;
+}
+
+/** The way in to the computer in front; null where nothing says. */
+export function frontWay(): string | null {
+  return hosts?.front() ?? null;
 }
 
 /** The owner of the computer a connection is with now; null where nothing says. */

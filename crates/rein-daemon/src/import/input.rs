@@ -198,10 +198,9 @@ fn a_small_frame_cannot_expand_past_the_project_allowance() {
     let path = dir.path().join("small.jsonl.zst");
     std::fs::write(&path, data).unwrap();
     let budget = Budget::new(1024);
-    let mut reader = match budget.open(&path) {
-        Err(SkipReason::MissingDecoder) => return,
-        result => result.unwrap(),
-    };
+    let mut reader = budget
+        .open(&path)
+        .expect("compressed import tests require zstd");
     let mut out = Vec::new();
     let error = reader.read_to_end(&mut out).unwrap_err();
     assert_eq!(SkipReason::from(error), SkipReason::ByteLimit);

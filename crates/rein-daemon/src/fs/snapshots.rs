@@ -352,9 +352,17 @@ impl SnapshotStore {
         protected: &HashSet<String>,
     ) -> PruneReport {
         let mut report = PruneReport::default();
-        let journals = fs::read_dir(self.restores_dir())
+        let dir = self.restores_dir();
+        let journals = fs::read_dir(&dir)
             .map(|mut entries| entries.next().is_some())
-            .unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotFound);
+            .unwrap_or_else(|error| {
+                // A dangling link can point at an unavailable inventory.
+                // Only a missing directory means there is nothing to keep.
+                error.kind() != std::io::ErrorKind::NotFound
+                    || !dir
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            });
         if journals {
             return report;
         }
@@ -377,9 +385,13 @@ impl SnapshotStore {
             };
             let thread_dir = thread.path();
             let held = protected.contains(thread.file_name().to_string_lossy().as_ref());
-            if !thread.file_type().is_ok_and(|kind| kind.is_dir()) {
-                complete = false;
-                continue;
+            match thread.file_type() {
+                Ok(kind) if !kind.is_dir() => continue,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+                Ok(_) => {}
             }
             let Ok(turns) = fs::read_dir(&thread_dir) else {
                 complete = false;
@@ -391,12 +403,40 @@ impl SnapshotStore {
                     complete = false;
                     continue;
                 };
-                if !turn.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    complete = false;
-                    continue;
+                match turn.file_type() {
+                    Ok(kind) if !kind.is_dir() => continue,
+                    Err(_) => {
+                        complete = false;
+                        continue;
+                    }
+                    Ok(_) => {}
                 }
-                let Some(manifest) = self.load_manifest(&turn.path().join("manifest.json")) else {
-                    complete = false;
+                let folder = turn.path();
+                let manifest_path = folder.join("manifest.json");
+                let Some(manifest) = self.load_manifest(&manifest_path) else {
+                    // A crash before the first manifest can leave an empty
+                    // file or just its folder. Recheck under the writer lock.
+                    let _lock = self.manifest_lock(&manifest_path);
+                    let expired = |meta: fs::Metadata| {
+                        meta.modified()
+                            .is_ok_and(|time| DateTime::<Utc>::from(time) < cutoff)
+                    };
+                    let abandoned = match manifest_path.symlink_metadata() {
+                        Ok(meta) => meta.is_file() && meta.len() == 0 && expired(meta),
+                        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                    };
+                    if !held
+                        && abandoned
+                        && folder
+                            .symlink_metadata()
+                            .is_ok_and(|meta| meta.is_dir() && expired(meta))
+                        && fs::remove_dir_all(&folder).is_ok()
+                    {
+                        report.turns += 1;
+                    } else {
+                        tracing::warn!(path=%manifest_path.display(),held,"missing or unreadable snapshot manifest defers blob and checkpoint cleanup");
+                        complete = false;
+                    }
                     continue;
                 };
                 let name = turn.file_name().to_string_lossy().into_owned();
@@ -1185,14 +1225,18 @@ impl SnapshotStore {
             let captured = capture(&git_root, deadline);
             // Files read before this claim predate the prompt: the dispatch
             // sends it only after the claim or after abandoning the capture.
-            let claimed = {
+            let late_epoch = {
                 let mut gate = lock(&worker_gate);
-                let claimed = *gate == Gate::Capturing;
-                if claimed {
-                    *gate = Gate::Recording;
+                match &*gate {
+                    Gate::Capturing => {
+                        *gate = Gate::Recording;
+                        None
+                    }
+                    Gate::Abandoned(epoch) => Some(epoch.clone()),
+                    Gate::Recording => unreachable!("only one checkpoint worker"),
                 }
-                claimed
             };
+            let claimed = late_epoch.is_none();
             let slow = matches!(captured, Err(CaptureError::TooSlow));
             let mut reference = None;
             let outcome = match captured {
@@ -1237,7 +1281,7 @@ impl SnapshotStore {
                 if claimed {
                     lock(&store.slow).0.remove(&workspace);
                 }
-                None
+                late_epoch
             };
             let _ = sender.send(outcome);
             if let Some((written, tree)) = reference {
@@ -1256,9 +1300,13 @@ impl SnapshotStore {
         }
         let abandoned = {
             let mut gate = lock(&gate);
-            let abandoned = *gate == Gate::Capturing;
+            let abandoned = matches!(*gate, Gate::Capturing);
             if abandoned {
-                *gate = Gate::Abandoned;
+                // Transfer the exact timeout generation before the worker
+                // can warm the checkout. A later probe owns a new generation.
+                *gate = Gate::Abandoned(
+                    lock(&self.slow).timed_out(&fallback, std::time::Instant::now()),
+                );
             }
             abandoned
         };
@@ -1266,7 +1314,6 @@ impl SnapshotStore {
             // The capture finished in time and is being written down.
             return CheckpointOutcome::Recording;
         }
-        lock(&self.slow).timed_out(&fallback, std::time::Instant::now());
         let store = self.clone();
         let _ = tokio::task::spawn_blocking(move || {
             store.record_checkpoint_incomplete(&fallback, &thread_id, &turn_id, CAPTURE_TOO_SLOW)
@@ -1535,11 +1582,10 @@ pub enum CheckpointOutcome {
 
 /// Who records a bounded capture's result: the capture while it still may,
 /// or the dispatch once it has given up on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gate {
     Capturing,
     Recording,
-    Abandoned,
+    Abandoned(Arc<()>),
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1830,6 +1876,41 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_turns_expire_but_a_held_or_recent_turn_still_defers_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        let bytes = store.store_blob(b"held").unwrap();
+        let thread = store.root.join("thread");
+        let missing = thread.join("missing");
+        let empty = thread.join("empty");
+        for folder in [&missing, &empty] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(empty.join("manifest.json"), b"").unwrap();
+        for folder in [&store.root, &thread] {
+            fs::write(folder.join(".DS_Store"), b"x").unwrap();
+        }
+        let now = SystemTime::now() + std::time::Duration::from_secs(10);
+        let later = now + MAX_SNAPSHOT_AGE;
+        let retention = Retention {
+            blob_grace: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+        assert_eq!(store.prune(now, retention).blobs, 0);
+        assert_eq!(
+            store
+                .prune_except(later, retention, &HashSet::from(["thread".into()]))
+                .turns,
+            0
+        );
+        assert!(empty.exists() && missing.exists() && store.read_blob(&bytes).is_some());
+        let report = store.prune(later, retention);
+        assert_eq!(report.turns, 2);
+        assert_eq!(report.blobs, 1);
+        assert!(thread.join(".DS_Store").exists());
+    }
+
+    #[test]
     fn an_unreadable_manifest_defers_the_blob_sweep() {
         let dir = tempfile::tempdir().unwrap();
         let store = SnapshotStore::new(dir.path()).unwrap();
@@ -1989,6 +2070,16 @@ mod tests {
             PruneReport::default()
         );
         fs::remove_file(&journal).unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_dir(store.restores_dir()).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("offline"), store.restores_dir()).unwrap();
+            assert_eq!(
+                store.prune(later, Retention::default()),
+                PruneReport::default()
+            );
+            fs::remove_file(store.restores_dir()).unwrap();
+        }
 
         // Past the age cap the turn goes. Its blob was written just now, so
         // the grace keeps it for a later prune.
@@ -2254,6 +2345,39 @@ mod tests {
                 .checkpoint_refusal(&thread, &turn)
                 .contains("took longer")
         );
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_warms_after_abandonment_clears_its_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        lock(&store.slow).timed_out(&workspace, std::time::Instant::now());
+        let (release, wait) = std::sync::mpsc::channel();
+        let outcome = store
+            .capture_turn_checkpoint_with(
+                workspace.clone(),
+                ThreadId::new("thread"),
+                TurnId::new("late"),
+                std::time::Duration::ZERO,
+                move |_, _| {
+                    wait.recv().unwrap();
+                    Err(crate::worktrees::git::CaptureError::TooSlow)
+                },
+                |_| true,
+            )
+            .await;
+        assert_eq!(outcome, CheckpointOutcome::TooSlow);
+        assert!(lock(&store.slow).skip(&workspace, std::time::Instant::now()));
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while lock(&store.slow).0.contains_key(&workspace) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the late warm-up released the pause");
     }
 
     #[tokio::test]

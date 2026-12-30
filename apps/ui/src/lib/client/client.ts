@@ -2294,7 +2294,15 @@ export class ReinClient {
    */
   async request<T extends ClientRequest["type"]>(
     body: Extract<ClientRequest, { type: T }>,
-    options: { timeoutMs?: number; pipelineAfterHello?: boolean } = {},
+    options: {
+      timeoutMs?: number;
+      pipelineAfterHello?: boolean;
+      /**
+       * Whether the daemon this connection reached is the one the request is for. Asked
+       * right before every copy is written, as a plain address can come back with another.
+       */
+      isForDaemon?: () => boolean;
+    } = {},
   ): Promise<ResponseOf<T>> {
     if (body.type === "hello" || body.type === "subscribe") {
       return this.dispatch(body, options);
@@ -2423,6 +2431,7 @@ export class ReinClient {
     // The daemon process the cut-off copies went to.
     let writtenTo: string | null = null;
     for (;;) {
+      if (options.isForDaemon?.() === false) throw written ?? this.notConnected();
       try {
         const wire =
           actionId === undefined

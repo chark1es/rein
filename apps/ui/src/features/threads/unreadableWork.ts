@@ -9,8 +9,9 @@ import { clientSource, errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { SHARE_FILE_MAX, shareFile, shareRoute } from "@/lib/platform/share";
-import { clientFor, retryThreadList } from "@/lib/store/appStore";
+import { clientFor, retryThreadList, sliceFor } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
+import { noteRepaired } from "./repaired";
 
 /** An error in the app's words, with what to do about it. */
 export function whyNot(error: unknown): string {
@@ -156,6 +157,8 @@ export type Tried = { to: "readable" } | { to: "still" } | { to: "unknown"; why:
 export async function tryAgain(machine: MachineKey | null, id: ThreadId): Promise<Tried> {
   const app = clientFor(machine);
   if (!app) return { to: "unknown", why: i18n.t("dialogs:unreadable.gone") };
+  // The run that is asked: one that starts meanwhile reads the conversation itself.
+  const boot = sliceFor(machine)?.daemonBootId ?? null;
   try {
     await app.request({ type: "retry_damaged_thread", thread_id: id }, { timeoutMs: RETRY_MS });
   } catch (error) {
@@ -172,6 +175,7 @@ export async function tryAgain(machine: MachineKey | null, id: ThreadId): Promis
     }
     if (now !== "readable") return { to: "unknown", why: whyNot(error) };
   }
+  noteRepaired(boot, id);
   await retryThreadList(machine);
   return { to: "readable" };
 }

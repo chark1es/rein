@@ -235,6 +235,10 @@
     "added_many": "{{count, number}} comentarios de revisión añadidos al borrador",
     "added_other": "{{count, number}} comentarios de revisión añadidos al borrador",
     "addedBody": "Se envían cuando pulses Enviar en el compositor.",
+    "notClaimed_one": "No se añadió {{count, number}} comentario de revisión",
+    "notClaimed_many": "No se añadieron {{count, number}} comentarios de revisión",
+    "notClaimed_other": "No se añadieron {{count, number}} comentarios de revisión",
+    "notClaimedBody": "El almacenamiento de este dispositivo no respondió, así que otra ventana podría estar enviando los mismos. Se quedan aquí.",
     "sentElsewhere": "Ya se enviaron desde otra ventana",
     "sentElsewhereBody": "Estos comentarios están en el borrador de esa ventana o se eliminaron allí."
   },

@@ -2569,7 +2569,17 @@ pub trait Journal: Send + Sync {
     /// any path cannot be left behind and restored after a restart. The grant
     /// travels with the watcher.
     async fn replace_pr_watches(&self, watches: &[StoredPrWatch]) -> Result<(), JournalError> {
-        let _ = watches;
+        self.save_pr_watches(watches, None).await
+    }
+
+    /// An explicit stop also covers the matching unreadable row, which is
+    /// absent from a normal snapshot. A missing PR means the whole thread.
+    async fn save_pr_watches(
+        &self,
+        watches: &[StoredPrWatch],
+        removed: Option<(&ThreadId, Option<(&ForgeRepoRef, u32)>)>,
+    ) -> Result<(), JournalError> {
+        let _ = (watches, removed);
         Ok(())
     }
 
@@ -6682,8 +6692,24 @@ impl Journal for SqliteJournal {
         Ok(messages)
     }
 
-    async fn replace_pr_watches(&self, watches: &[StoredPrWatch]) -> Result<(), JournalError> {
+    async fn save_pr_watches(
+        &self,
+        watches: &[StoredPrWatch],
+        removed: Option<(&ThreadId, Option<(&ForgeRepoRef, u32)>)>,
+    ) -> Result<(), JournalError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some((thread, pr)) = removed {
+            if let Some((repo, number)) = pr {
+                sqlx::query("DELETE FROM daemon_pr_watches WHERE thread_id=? AND forge=? AND base_url=? AND owner=? AND repo=? AND number=?")
+                   .bind(thread.as_str()).bind(repo.forge.slug()).bind(&repo.base_url).bind(&repo.owner).bind(&repo.repo).bind(i64::from(number))
+                   .execute(&mut *transaction).await?;
+            } else {
+                sqlx::query("DELETE FROM daemon_pr_watches WHERE thread_id=?")
+                    .bind(thread.as_str())
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
         // Unreadable rows are not represented in a snapshot. Leave them
         // byte-for-byte intact, including the grant, on every replacement.
         let mut keep = Vec::new();
@@ -6968,7 +6994,9 @@ impl Journal for SqliteJournal {
     ) -> Result<(), JournalError> {
         let mut tx = self.pool.begin().await?;
         if let Some(launch) = launch {
-            let retired=sqlx::query("UPDATE daemon_schedules SET launch=NULL,launch_json=NULL,launch_state=NULL,launch_receipt=NULL WHERE task_id=? AND launch=? AND (launch_receipt IS NOT NULL)=?")
+            let retired=sqlx::query("UPDATE daemon_schedules SET launch=NULL,launch_json=NULL,launch_state=NULL,launch_receipt=NULL WHERE task_id=? AND launch=? AND (launch_receipt IS NOT NULL)=?
+                AND ((launch_state='accepted' AND launch_receipt IS NOT NULL)
+                  OR (launch_state IN ('admitted','cancelled') AND launch_receipt IS NULL))")
                 .bind(task.task_id.as_str()).bind(launch).bind(run.outcome==ScheduleRunOutcome::Started).execute(&mut *tx).await?;
             if retired.rows_affected() != 1 {
                 return Err(JournalError::Migration(
@@ -8025,7 +8053,13 @@ async fn save_final_on(
     Ok(())
 }
 
-fn pr_watch_from_row(row: sqlx::sqlite::SqliteRow) -> Result<StoredPrWatch, JournalError> {
+/// What [`pr_watch_from_row`] reads.
+pub(crate) const PR_WATCH_COLUMNS: &str = "thread_id, account_id, forge, base_url, owner, repo, \
+     number, client_id, family, ceiling, watched_at, told";
+
+pub(crate) fn pr_watch_from_row(
+    row: sqlx::sqlite::SqliteRow,
+) -> Result<StoredPrWatch, JournalError> {
     let forge: String = row.try_get("forge")?;
     let number: i64 = row.try_get("number")?;
     let client_id: Option<String> = row.try_get("client_id")?;

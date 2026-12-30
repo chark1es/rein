@@ -4,7 +4,9 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetTurnDiffs } from "@/features/changes/diffCache";
 import type { ClientRequest, FsTurnChanges, ThreadSummary } from "@/gen";
+import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 import { ensureNamespaces } from "@/lib/i18n";
+import { getClient } from "@/lib/store/appStore";
 import { type DiffsWanted, REFRESH_MS, usePanelChanges } from "./usePanelChanges";
 
 await ensureNamespaces(["thread"]);
@@ -13,6 +15,8 @@ type Tool = { kind: "tool"; toolCall: { status: string } };
 
 const mock = vi.hoisted(() => ({
   seen: [] as Array<{ type: string; path?: string }>,
+  /** What Revert wrote, by the version it was asked to replace. */
+  written: [] as Array<{ path: string; base: string | null }>,
   /** Each file's etag now; the daemon lists and answers with it. */
   etags: {} as Record<string, string>,
   /** Holds every diff's answer until it resolves. */
@@ -49,6 +53,7 @@ function changes(): FsTurnChanges {
       removed: 0,
       before_etag: "x",
       after_etag: etag,
+      baseline: "present",
     })),
     complete: true,
     note: null,
@@ -71,13 +76,17 @@ vi.mock("@/lib/store/appStore", () => {
         return answer;
       }
       const path = (request as { path: string }).path;
+      if (request.type === "fs_write") {
+        mock.written.push({ path, base: request.base_etag ?? null });
+        return { type: "fs_written", result: { path, conflict: null } };
+      }
       const after = `${path} at ${mock.etags[path]}\n`;
       await mock.hold;
       return {
         type: "fs_diff",
         diff: {
           path,
-          against: { kind: "head" },
+          against: (request as { against: unknown }).against,
           label: "HEAD",
           before: "",
           after,
@@ -92,6 +101,10 @@ vi.mock("@/lib/store/appStore", () => {
     useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
     frontMachine: () => "A",
     machineRef: () => ({ machine: "A", client }),
+    sliceFor: () => mock.state,
+    getClient: () => client,
+    onClientChange: () => () => undefined,
+    onMachineReady: () => () => undefined,
     onConnectionReady: (listener: () => void) => {
       mock.ready.add(listener);
       return () => mock.ready.delete(listener);
@@ -113,6 +126,7 @@ const tool = (status: string): Tool => ({ kind: "tool", toolCall: { status } });
 beforeEach(() => {
   forgetTurnDiffs();
   mock.seen = [];
+  mock.written = [];
   mock.etags = { "a.ts": "1", "b.ts": "1", "c.ts": "1" };
   mock.hold = null;
   mock.holdList = null;
@@ -392,5 +406,124 @@ describe("the Changes tab beside a working agent (ADR-294)", () => {
     rerender({});
     await waitFor(() => expect(diffRequests()).toEqual(["a.ts", "b.ts", "c.ts"]));
     expect(Object.keys(result.current.diffs)).toHaveLength(3);
+  });
+});
+
+describe("Revert and the version of the diff on screen", () => {
+  /** An agent writes b.ts again; the list says so, and the new diff does not come. */
+  async function behind(how: "delayed" | "failed") {
+    turn().status = "running";
+    const hook = await shown();
+    let answer: () => void = () => undefined;
+    if (how === "failed") mock.fail = "fs_diff";
+    else {
+      mock.hold = new Promise((resolve) => {
+        answer = resolve;
+      });
+    }
+    mock.etags["b.ts"] = "2";
+    turn().status = "completed";
+    hook.rerender({});
+    await waitFor(() => expect(hook.result.current.changes?.files[1]?.after_etag).toBe("2"));
+    await waitFor(() => expect(diffRequests()).toContain("b.ts"));
+    if (how === "failed") {
+      await waitFor(() => expect(hook.result.current.diffsLoading).toBe(false));
+    }
+    return { ...hook, answer };
+  }
+
+  it.each(["delayed", "failed"] as const)(
+    "leaves out a file whose new diff is %s, alone and of all",
+    async (how) => {
+      const { result, answer } = await behind(how);
+      expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 1\n");
+      expect([...result.current.moved]).toEqual(["b.ts"]);
+      expect(result.current.planRevert("b.ts")).toBeNull();
+      const all = result.current.planRevert();
+      expect(all?.files.map((file) => file.path)).toEqual(["a.ts", "c.ts"]);
+      expect(all?.moved).toBe(1);
+
+      // The new diff is on screen: what it shows may be reverted.
+      if (how === "delayed") await act(async () => answer());
+      else {
+        mock.fail = null;
+        act(() => {
+          for (const listener of mock.ready) listener();
+        });
+      }
+      await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n"));
+      await waitFor(() => expect(result.current.moved.size).toBe(0));
+      expect(result.current.planRevert("b.ts")?.files[0]?.after_etag).toBe("2");
+      expect(result.current.planRevert()?.moved).toBe(0);
+    },
+  );
+
+  it("sends the version that was shown when the confirmation was already open", async () => {
+    turn().status = "running";
+    const { result, rerender } = await shown();
+    const open = result.current.planRevert("b.ts");
+    if (!open) throw new Error("Missing reviewed plan");
+    mock.etags["b.ts"] = "2";
+    turn().status = "completed";
+    rerender({});
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n"));
+    await waitFor(() => expect(result.current.diffsLoading).toBe(false));
+    await act(async () => result.current.runRevert(open));
+    // The daemon refuses it: the file has another version by now.
+    expect(mock.written).toEqual([{ path: "b.ts", base: "1" }]);
+  });
+
+  it("goes by the list where no diff is drawn", async () => {
+    const { result, rerender } = await behind("failed");
+    expect(result.current.planRevert("b.ts")).toBeNull();
+    rerender({ wanted: "none", live: true });
+    expect(result.current.planRevert("b.ts")?.files[0]?.after_etag).toBe("2");
+  });
+});
+
+describe("a list that is behind", () => {
+  const committed = () =>
+    act(() => deliverWorkspaceUpdate(getClient(), { kind: "git_status_changed", workspace: "/w" }));
+
+  it("reads the diffs against HEAD again after a commit, with no agent at work", async () => {
+    const { result } = await shown();
+    committed();
+    await settle();
+    // Against the turn's own start, a commit changes nothing.
+    expect(mock.seen).toEqual([]);
+    act(() => result.current.setMode("head"));
+    await waitFor(() => expect(Object.keys(result.current.diffs)).toHaveLength(3));
+    await waitFor(() => expect(result.current.diffsLoading).toBe(false));
+    mock.seen = [];
+    committed();
+    await waitFor(() => expect(diffRequests()).toEqual(["a.ts", "b.ts", "c.ts"]));
+  });
+
+  it("keeps saying why the first read failed while it tries again beside a working agent", async () => {
+    turn().status = "running";
+    mock.fail = "fs_turn_changes";
+    const { result, rerender } = renderHook(() => usePanelChanges(thread, "all"));
+    await waitFor(() => expect(result.current.error).not.toBeNull());
+    const { error } = result.current;
+    vi.useFakeTimers();
+    mock.fail = null;
+    let answer: () => void = () => undefined;
+    mock.holdList = new Promise((resolve) => {
+      answer = resolve;
+    });
+    mock.seen = [];
+    turn().items = [tool("completed")];
+    rerender();
+    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS));
+    expect(listRequests()).toBe(1);
+    // No skeleton in place of the error until there is an answer.
+    expect(result.current.loading).toBe(false);
+    expect(result.current.error).toBe(error);
+    await act(async () => {
+      answer();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.error).toBeNull();
+    expect(result.current.changes?.files).toHaveLength(3);
   });
 });

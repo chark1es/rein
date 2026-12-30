@@ -1,7 +1,8 @@
 //! Shared limits apply after identical reads have joined, before any
 //! subprocess deadline starts. Passive work leaves room for the open dialog.
 use super::{GitActionError, blocking};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -62,22 +63,77 @@ pub(super) fn wait_for_index(workspace: &Path) -> Result<(), GitActionError> {
     let Some(index) = super::git::index_path(workspace, super::STATUS_TIMEOUT) else {
         return Ok(());
     };
-    wait_for_lock(&index)
+    check_lock(&index, true, std::thread::sleep)
 }
 
 /// A network preflight already resolved the index alongside the markers.
 pub(super) fn wait_for_lock(index: &Path) -> Result<(), GitActionError> {
+    check_lock(index, false, std::thread::sleep)
+}
+
+// Remember only a lock that stayed unchanged through the whole backoff.
+// This can only shorten a passive wait. Every read still stats the path,
+// and network writes always wait and refuse a lock that persists.
+#[derive(PartialEq)]
+struct Lock {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    size: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn check_lock(
+    index: &Path,
+    passive: bool,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), GitActionError> {
+    static HELD: Mutex<Vec<Lock>> = Mutex::new(Vec::new());
     let lock = index.with_file_name("index.lock");
-    for delay in [25, 50, 100, 200, 400, 800, 0] {
+    let mut first = None;
+    for (attempt, delay) in [25, 50, 100, 200, 400, 800, 0].into_iter().enumerate() {
         match lock.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                HELD.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|item| item.path != lock);
+                return Ok(());
+            }
             Err(_) => {
                 return Err(GitActionError::Local(
                     "Could not check whether Git is updating its index.".into(),
                 ));
             }
-            Ok(_) if delay > 0 => std::thread::sleep(Duration::from_millis(delay)),
-            Ok(_) => break,
+            Ok(meta) => {
+                if passive && let Ok(modified) = meta.modified() {
+                    let stamp = Lock {
+                        path: lock.clone(),
+                        modified,
+                        created: meta.created().ok(),
+                        size: meta.len(),
+                        #[cfg(unix)]
+                        inode: std::os::unix::fs::MetadataExt::ino(&meta),
+                    };
+                    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+                    if held.contains(&stamp) {
+                        break;
+                    }
+                    held.retain(|item| item.path != lock);
+                    if delay == 0 && first.as_ref() == Some(&stamp) {
+                        if held.len() == 32 {
+                            held.remove(0);
+                        }
+                        held.push(stamp);
+                    } else if attempt == 0 {
+                        first = Some(stamp);
+                    }
+                }
+                if delay == 0 {
+                    break;
+                }
+                sleep(Duration::from_millis(delay));
+            }
         }
     }
     Err(GitActionError::Locked {
@@ -89,6 +145,29 @@ pub(super) fn wait_for_lock(index: &Path) -> Result<(), GitActionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_persistent_lock_costs_one_passive_wait_until_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("index");
+        let lock = dir.path().join("index.lock");
+        let waits = |passive| {
+            let mut count = 0;
+            assert!(matches!(
+                check_lock(&index, passive, |_| count += 1),
+                Err(GitActionError::Locked { .. })
+            ));
+            count
+        };
+        std::fs::write(&lock, "held").unwrap();
+        assert_eq!(waits(true), 6);
+        assert_eq!(waits(true), 0);
+        assert_eq!(waits(false), 6);
+        std::fs::write(&lock, "changed").unwrap();
+        assert_eq!(waits(true), 6);
+        std::fs::remove_file(&lock).unwrap();
+        check_lock(&index, true, |_| panic!("lock gone")).unwrap();
+    }
 
     #[tokio::test]
     async fn passive_reads_leave_capacity_and_a_running_worker_holds_it_after_cancellation() {

@@ -128,6 +128,12 @@ export class PrMemory {
     }
   }
 
+  /** The forge refused the changed files: the ones kept go, whichever page asked. */
+  forgetDiff(place: string): void {
+    const kept = this.details.get(place);
+    if (kept) kept.diff = null;
+  }
+
   forgetDetail(place: string): void {
     this.details.delete(place);
     this.ahead.forget(place);

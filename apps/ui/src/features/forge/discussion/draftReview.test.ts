@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, renderHook } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ForgeFileDiff } from "@/gen";
 import { prKey } from "../review/key";
@@ -110,6 +110,39 @@ describe("a started review", () => {
     expect(mine.current.review.summary).toBe("Mine");
     act(() => forgetReviews("acct_1"));
     expect(theirs.current.review.summary).toBe("Theirs");
+  });
+
+  it("is not written over the others while storage does not say which it has", () => {
+    const pulls = [prKey(github, 7), prKey(github, 8)];
+    const [mine, other] = pulls.map(
+      (pull) => renderHook(() => useDraftReview(pull, "acct_1")).result,
+    );
+    act(() => other?.current.setSummary("Of another pull request"));
+    const busy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("the disk is busy");
+    });
+    act(() => reloadReviews());
+    let isAdded = true;
+    act(() => {
+      isAdded = mine?.current.add(comment) ?? true;
+    });
+    expect(isAdded).toBe(false);
+    expect(mine?.current.review.comments).toEqual([]);
+    // Kept until the reload at the person's word, it is changed under the name it got.
+    act(() => void mine?.current.add(comment, true));
+    const id = mine?.current.review.comments[0]?.id ?? "";
+    act(() => void mine?.current.edit(id, "Why not?", true));
+    busy.mockRestore();
+    expect(window.localStorage.getItem(REVIEWS_KEY)).toContain("Of another pull request");
+    act(() => mine?.current.setSummary("Mine"));
+    expect(mine?.current.review).toMatchObject({
+      summary: "Mine",
+      comments: [{ id, body: "Why not?" }],
+    });
+    expect(other?.current.review.summary).toBe("Of another pull request");
+    act(() => reloadReviews());
+    expect(mine?.current.review.comments).toHaveLength(1);
+    expect(other?.current.review.summary).toBe("Of another pull request");
   });
 
   it("from before that shows no words until somebody says whose it is", () => {

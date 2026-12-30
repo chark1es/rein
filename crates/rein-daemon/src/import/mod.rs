@@ -240,6 +240,7 @@ pub(crate) struct ParsedConversation {
     pub source: ImportSource,
     pub path: PathBuf,
     pub cwd: PathBuf,
+    skipped_folder: bool,
     pub session_id: Option<String>,
     pub title: String,
     pub model: Option<String>,
@@ -435,12 +436,13 @@ fn message_cost(message: &KeptMessage) -> usize {
     message.text.len().saturating_add(16)
 }
 
-/// Truncates text to at most `bytes`, on a character boundary.
-fn truncate_on_char(mut text: String, bytes: usize) -> String {
-    if text.len() <= bytes {
+/// Keep the ellipsis inside the title's UTF-8 byte limit.
+fn shorten_title(mut text: String) -> String {
+    const LIMIT: usize = 100;
+    if text.len() <= LIMIT {
         return text;
     }
-    let mut cut = bytes;
+    let mut cut = LIMIT - '…'.len_utf8();
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -454,7 +456,7 @@ fn truncate_on_char(mut text: String, bytes: usize) -> String {
 pub(crate) fn derive_title(text: &str) -> String {
     let text = strip_wake_envelope(text);
     let line = text.trim().split('\n').next().unwrap_or_default();
-    truncate_on_char(line.trim().to_owned(), 100)
+    shorten_title(line.trim().to_owned())
 }
 
 fn strip_wake_envelope(text: &str) -> &str {
@@ -682,20 +684,41 @@ impl ProjectLocation {
     }
 }
 
-/// Check changes as the records stream past so A → B → A cannot hide B.
-/// Moving among subdirectories or linked worktrees of one checkout is fine.
-fn observe_cwd(current: &mut Option<PathBuf>, value: &str) -> Result<(), SkipReason> {
-    let next = Path::new(value);
-    if let Some(previous) = current.as_deref() {
-        if previous == next {
+const FOLDER_WARNING: &str = "A working folder was unavailable. Its messages were kept, but rein could not verify that they belonged to the same project.";
+
+/// Keep the last usable working folder. A removed directory cannot
+/// establish a new project or erase evidence of an earlier checkout.
+#[derive(Default)]
+struct WorkingFolder {
+    current: Option<PathBuf>,
+    skipped: bool,
+    // Adjacent records often repeat the same unavailable path.
+    missing: Option<PathBuf>,
+}
+
+impl WorkingFolder {
+    fn observe(&mut self, value: &str) -> Result<(), SkipReason> {
+        let next = Path::new(value);
+        if self.missing.as_deref() == Some(next) {
             return Ok(());
         }
-        if checkout(previous)?.path != checkout(next)?.path {
-            return Err(SkipReason::DifferentProject);
+        self.missing = None;
+        if let Some(previous) = self.current.as_deref() {
+            if previous == next {
+                return Ok(());
+            }
+            let Ok(folder) = checkout(next) else {
+                self.skipped = true;
+                self.missing = Some(next.to_owned());
+                return Ok(());
+            };
+            if checkout(previous)?.path != folder.path {
+                return Err(SkipReason::DifferentProject);
+            }
         }
+        self.current = Some(next.to_owned());
+        Ok(())
     }
-    *current = Some(next.to_path_buf());
-    Ok(())
 }
 
 /// One accepted transcript in a project group.
@@ -802,6 +825,10 @@ struct ImportState {
 }
 
 impl ImportService {
+    pub(crate) fn importing(&self) -> bool {
+        self.single.try_lock().is_err() || self.state.try_lock().map_or(true, |state| state.running)
+    }
+
     /// Opens the service, resolving each harness's configured home.
     pub fn open(
         journal: Arc<dyn Journal>,
@@ -1125,7 +1152,7 @@ impl ImportRunner {
                 // A usable head can hide a bad tail or a late owned id. A
                 // retry still reads at most one batch, but these revisions
                 // no longer fill it ahead of files we have never tried.
-                if !matches!(result, Ok(Imported::Created))
+                if !matches!(result, Ok(Imported::Created(_)))
                     && (remaining > 0 || before == MAX_PROJECT_BYTES)
                 {
                     failed = true;
@@ -1136,7 +1163,12 @@ impl ImportRunner {
                 }
                 progress.conversations_done += 1;
                 match result {
-                    Ok(Imported::Created) => {
+                    Ok(Imported::Created(warning)) => {
+                        if let Some(message) = warning
+                            && reported.insert(message)
+                        {
+                            progress.warnings.push(message.to_owned());
+                        }
                         progress.imported += 1;
                         if !created && !saved {
                             if let Some(warning) =
@@ -1191,7 +1223,8 @@ impl ImportRunner {
         file: &ConversationFile,
         remaining: &mut u64,
     ) -> Result<Imported, ImportFailure> {
-        let Some(request) = prepare(file, &self.host, &self.home, remaining, &self.cache).await?
+        let Some((request, warning)) =
+            prepare(file, &self.host, &self.home, remaining, &self.cache).await?
         else {
             return Ok(Imported::Nothing);
         };
@@ -1205,7 +1238,7 @@ impl ImportRunner {
             })
             .map(|created| {
                 if created {
-                    Imported::Created
+                    Imported::Created(warning)
                 } else {
                     Imported::AlreadyClaimed
                 }
@@ -1239,6 +1272,8 @@ async fn add_project(projects: &ProjectService, path: String, name: &str) -> Opt
         .map(|error| format!("Could not add {name}: {}", error.message))
 }
 
+type Prepared = (NewImportedThread, Option<&'static str>);
+
 /// Parses one transcript into the thread it becomes, with every check an
 /// import makes. `None` when it has nothing importable.
 async fn prepare(
@@ -1247,16 +1282,28 @@ async fn prepare(
     home: &Path,
     remaining: &mut u64,
     cache: &cache::HeadCache,
-) -> Result<Option<NewImportedThread>, ImportFailure> {
+) -> Result<Option<Prepared>, ImportFailure> {
+    let result = prepare_thread(file, host, home, remaining).await;
+    // A replacement can have the cached size and timestamp, even if it
+    // now fails before supplying a session id or an identifiable checkout.
+    if !matches!(result, Ok(Some(_))) {
+        cache.forget(&file.candidate);
+    }
+    result
+}
+
+async fn prepare_thread(
+    file: &ConversationFile,
+    host: &HostId,
+    home: &Path,
+    remaining: &mut u64,
+) -> Result<Option<Prepared>, ImportFailure> {
     // Parsing streams a whole transcript from disk. It runs off the async
     // runtime, the same way a discovery scan does, so a long conversation
     // cannot hold a worker thread that other requests need.
     let path = file.candidate.path.clone();
     let source = file.candidate.source;
-    let parsed = match parse_off_runtime(source, path, remaining, file.codex_names.clone()).await {
-        Ok(parsed) => parsed,
-        Err(failure) => return Err(failure),
-    };
+    let parsed = parse_off_runtime(source, path, remaining, file.codex_names.clone()).await?;
     // A replacement file may name a different checkout than discovery did.
     let cwd = parsed.cwd.clone();
     let home = home.to_path_buf();
@@ -1300,28 +1347,31 @@ async fn prepare(
         file.candidate.size,
     );
     if file.identity != Some(blake3::hash(claim_key.as_bytes())) {
-        cache.forget(&file.candidate);
         return Err(ImportFailure::Skipped(SkipReason::DifferentSession));
     }
-    Ok(Some(NewImportedThread {
-        host: host.clone(),
-        harness: file.candidate.source.harness(),
-        workspace_path: parsed.cwd.display().to_string(),
-        project_path,
-        model: parsed.model.unwrap_or_default(),
-        title: if title.trim().is_empty() {
-            "Imported thread".to_owned()
-        } else {
-            title
+    let warning = parsed.skipped_folder.then_some(FOLDER_WARNING);
+    Ok(Some((
+        NewImportedThread {
+            host: host.clone(),
+            harness: file.candidate.source.harness(),
+            workspace_path: parsed.cwd.display().to_string(),
+            project_path,
+            model: parsed.model.unwrap_or_default(),
+            title: if title.trim().is_empty() {
+                "Imported thread".to_owned()
+            } else {
+                title
+            },
+            created_at: parsed.created_at,
+            last_active: parsed.last_active,
+            resume_id: parsed.session_id,
+            source: parsed.source,
+            source_path: parsed.path.display().to_string(),
+            source_key: claim_key,
+            messages,
         },
-        created_at: parsed.created_at,
-        last_active: parsed.last_active,
-        resume_id: parsed.session_id,
-        source: parsed.source,
-        source_path: parsed.path.display().to_string(),
-        source_key: claim_key,
-        messages,
-    }))
+        warning,
+    )))
 }
 
 /// Dropping an async task does not stop its blocking reader. Check the
@@ -1378,7 +1428,7 @@ async fn parse_off_runtime(
 /// What one conversation's import attempt did.
 enum Imported {
     /// A new thread was written.
-    Created,
+    Created(Option<&'static str>),
     /// Another run had already claimed the source.
     AlreadyClaimed,
     /// The transcript has nothing importable.
@@ -1799,6 +1849,13 @@ fn examine(
         }
         ImportSource::Codex => codex::peek(&candidate.path, &bytes),
     });
+    // Claude sidechains share the main transcript's id. An invisible
+    // copy must not reserve it. Codex rewinds supersede even on failure.
+    if candidate.source == ImportSource::ClaudeCode
+        && peek.as_ref().is_ok_and(|head| !head.has_visible)
+    {
+        return Examined::Hidden;
+    }
     // Use the native filename only to withhold older revisions when a
     // damaged rewind cannot even supply its header. Never claim by that name.
     let session = peek
@@ -3044,5 +3101,19 @@ mod tests {
             &home.path().join("code/api"),
             home.path()
         ));
+    }
+
+    #[test]
+    fn a_shortened_request_includes_the_ellipsis_in_its_byte_limit() {
+        let exact = "x".repeat(100);
+        assert_eq!(derive_title(&exact), exact);
+        assert_eq!(
+            derive_title(&"x".repeat(101)),
+            format!("{}…", "x".repeat(97))
+        );
+        assert_eq!(
+            derive_title(&"界".repeat(34)),
+            format!("{}…", "界".repeat(32))
+        );
     }
 }

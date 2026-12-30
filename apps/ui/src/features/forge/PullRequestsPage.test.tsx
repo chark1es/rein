@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { savePromptModel } from "@/features/text-generation/promptModel";
@@ -1417,6 +1417,52 @@ describe("a pull request being written", () => {
     await readable();
   });
 
+  it("says what is different after an answer that got lost, and sends nothing for it", async () => {
+    let head = HEAD;
+    await write([a("feat/a")], (request) => {
+      if (request.type === "git_status") {
+        return {
+          type: "git_status",
+          status: { ...statusOf(request.thread_id), head_commit: head },
+        };
+      }
+      if (request.type !== "forge_open_pr") return null;
+      head = "b".repeat(40);
+      throw new Error("the request timed out");
+    });
+    fireEvent.click(submit());
+    await screen.findByText(/another latest commit now/);
+    expect(vi.mocked(pushToast).mock.calls.at(-1)?.[0]).toMatchObject({
+      title: "Could not confirm the result",
+      description: expect.stringContaining("may have landed"),
+    });
+    fireEvent.click(submit());
+    expect(requestsOfType("forge_open_pr")).toBe(1);
+    expect(title().value).toBe("My title");
+  });
+
+  it("explains a lock on the checkout, and never calls it another repository", async () => {
+    let locked = true;
+    withThreads([a("feat/a")], (request) => {
+      if (request.type !== "git_status") return null;
+      const status = statusOf(request.thread_id);
+      const index_lock = "/code/widget/.git/index.lock";
+      return { type: "git_status", status: locked ? { ...status, index_lock } : status };
+    });
+    render(<PullRequestsPage />);
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
+    await act(async () => undefined);
+    fireEvent.click(button());
+    const why = await screen.findByText(/Git status is read-only/);
+    expect(why.textContent).toContain("/code/widget/.git/index.lock");
+    expect(screen.queryByText(/not to this repository/)).toBeNull();
+    expect(submit().disabled).toBe(true);
+
+    locked = false;
+    fireEvent.click(within(why).getByRole("button", { name: "Retry" }));
+    await readable();
+  });
+
   it("opens nothing here from a branch that is pushed to another repository", async () => {
     withThreads([a("feat/a")], (request) => {
       if (request.type !== "git_status") return null;
@@ -2718,6 +2764,7 @@ describe("acting only on what was read", () => {
   let forge: {
     head: string;
     base: string;
+    baseSha: string | null;
     checksHead: string;
     threads: ForgeReviewThread[];
     diff: () => Promise<ResponseBody>;
@@ -2741,6 +2788,7 @@ describe("acting only on what was read", () => {
     forge = {
       head: "abc123",
       base: "main",
+      baseSha: "def456",
       checksHead: "abc123",
       threads: [conversation],
       diff: async () => diffOf("first"),
@@ -2778,6 +2826,7 @@ describe("acting only on what was read", () => {
         default:
           if (body.type === "forge_pr") {
             Object.assign(body.pr.summary, { head_sha: forge.head, base_branch: forge.base });
+            body.pr.base_sha = forge.baseSha;
           }
           if (body.type === "forge_comments") body.page.threads = forge.threads;
           return body;
@@ -2820,6 +2869,87 @@ describe("acting only on what was read", () => {
     await usable("Approve");
     fireEvent.click(button("Approve"));
     await waitFor(() => expect(sent("forge_act_on_pr")).toMatchObject([{ head_sha: "def456" }]));
+  });
+
+  /** Reads the pull request alone again, as an edit of its title does. */
+  const readHeader = async () => {
+    const before = requestsOfType("forge_get_pr");
+    act(() => endPrWrite(prPlace(null, "acct_1", repo, 7), "act", { read: ["pr"] }));
+    await waitFor(() => expect(requestsOfType("forge_get_pr")).toBe(before + 1));
+    await settle();
+  };
+
+  it("approves no files of an earlier base commit, though head and branch are the same", async () => {
+    await openPr();
+    await usable("Approve");
+    // Asked for from the row, beside the pull request, which then named its base: once is enough.
+    expect(requestsOfType("forge_get_pr_diff")).toBe(1);
+
+    // Something else was merged into main.
+    forge.baseSha = "fed789";
+    const go = hold("forge_get_pr_diff");
+    forge.diff = async () => diffOf("second");
+    await readHeader();
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(2));
+    expect(button("Approve").disabled).toBe(true);
+    expect(button("Squash and merge").disabled).toBe(true);
+    await go();
+    await usable("Approve");
+    tab(/Files/);
+    expect(await screen.findByText("second")).toBeTruthy();
+
+    // Read again without another base, the files are not.
+    tab(/Conversation/);
+    await readHeader();
+    expect(requestsOfType("forge_get_pr_diff")).toBe(2);
+    expect(button("Approve").disabled).toBe(false);
+  });
+
+  it("takes the base of the pull request that was read beside the files, and of no later one", async () => {
+    // The files were there long before anything named the base they are of.
+    forge.fail = "forge_get_pr";
+    render(<PullRequestsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+    await screen.findByText("This pull request did not load");
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(1));
+    await settle();
+
+    forge.fail = null;
+    forge.baseSha = "fed789";
+    const go = hold("forge_get_pr_diff");
+    await reconnect();
+    await screen.findByText(/1 commit ·/);
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(2));
+    await screen.findByRole("button", { name: "Approve" });
+    await settle();
+    expect(button("Approve").disabled).toBe(true);
+    await go();
+    await usable("Approve");
+  });
+
+  it("takes the files away, here and in memory, when more of them are refused", async () => {
+    const page = await forge.diff();
+    if (page.type !== "forge_diff") throw new Error(page.type);
+    page.diff.has_more = true;
+    forge.diff = async () => page;
+    await openPr();
+    tab(/Files/);
+    await screen.findByText("first");
+    const memory = prMemory(mock.client as unknown as ReinClient);
+    const place = prPlace(null, "acct_1", repo, 7);
+    await waitFor(() => expect(memory.detail(place)?.diff?.files).toHaveLength(1));
+
+    forge.diff = async () => {
+      throw new ReinRequestError(protoError("forbidden", "no access to the files"));
+    };
+    vi.mocked(pushToast).mockClear();
+    await usable("Load more files");
+    fireEvent.click(button("Load more files"));
+    expect(await screen.findByText(/no access to the files/)).toBeTruthy();
+    expect(screen.queryByText("first")).toBeNull();
+    expect(memory.detail(place)?.diff ?? null).toBeNull();
+    // It is said in their place, with a Retry, and not over it as well.
+    expect(pushToast).not.toHaveBeenCalled();
   });
 
   it("holds a merge until every review was read, says why, and reads them again", async () => {
@@ -3111,6 +3241,41 @@ describe("acting only on what was read", () => {
     // Pressed again, it is about what is shown now.
     fireEvent.click(button("Re-run failed"));
     await waitFor(() => expect(sent("forge_rerun_checks")).toHaveLength(1));
+  });
+
+  it("re-runs nothing when other checks failed while the button was down", async () => {
+    const failing = (name: string) =>
+      act(() => {
+        const checks = mock.checksPayload(repo);
+        for (const listener of [...mock.state.listeners]) {
+          listener({
+            event: {
+              type: "forge_checks_updated",
+              repo,
+              number: 7,
+              checks: {
+                ...checks,
+                state: "failing",
+                failed: 1,
+                checks: checks.checks.map((check) => ({ ...check, name, status: "failure" })),
+                rerun: { supported: true, reason: null, at_head: true },
+              },
+            },
+          });
+        }
+      });
+    await openPr();
+    failing("lint");
+    await screen.findAllByText("lint");
+    await usable("Re-run failed");
+    const pressed = button("Re-run failed");
+    fireEvent.keyDown(pressed, { key: " " });
+    failing("deploy");
+    expect(screen.getAllByText("deploy").length).toBeGreaterThan(0);
+    expect(button("Re-run failed")).toBe(pressed);
+    fireEvent.click(pressed, { detail: 0 });
+    await settle();
+    expect(sent("forge_rerun_checks")).toEqual([]);
   });
 
   it("asks once about checks that stay at another commit, and holds only the re-run", async () => {

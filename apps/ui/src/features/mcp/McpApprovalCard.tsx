@@ -59,7 +59,10 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
 
   const press = usePress();
   const about = (what: string) =>
-    JSON.stringify([first.approval_id, what, first.arguments_preview]);
+    JSON.stringify([
+      [first.approval_id, what],
+      [first.machine, first.server, first.tool, first.arguments_preview],
+    ]);
   const answer = (decision: "approve" | "deny") => {
     if (blocked) return;
     setSending(true);

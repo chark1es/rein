@@ -11,6 +11,7 @@
  */
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "./drafts";
 import { formHostAt, keyPart, onKeptTaken, threadPlace } from "./keptHost";
+import { addBusyCheck } from "./platform/otaSafeApply";
 import { freeSpareBytes } from "./spareBytes";
 import { hostRefused } from "./store/refusals";
 
@@ -167,6 +168,12 @@ export function createSideDrafts<T>(
     const parts = partsOf(key);
     for (const listener of [...listeners]) listener(parts);
   }
+
+  // What storage refuses is on this page alone.
+  addBusyCheck(() => {
+    flush();
+    return pending.size > 0;
+  });
 
   if (typeof window !== "undefined") {
     installDraftFlushHandlers(

@@ -32,8 +32,15 @@ const fake = vi.hoisted(() => {
   };
   // The rein-connect machine in use, as `features/remote/active` reads it.
   const active: { current: { machineId: string } | null } = { current: null };
-  return { response, request, ready, client, active };
+  /** How much the person has typed, as `lib/personInput` counts it in a browser. */
+  const typed = { count: 0 };
+  return { response, request, ready, client, active, typed };
 });
+
+vi.mock("@/lib/personInput", () => ({
+  pressCount: () => fake.typed.count,
+  typedCount: () => fake.typed.count,
+}));
 
 vi.mock("@/lib/client/config", () => ({
   createClientFromEnv: () => fake.client,
@@ -711,6 +718,17 @@ describe("forkThread", () => {
     expect(entry.title).toBe("Fork ready");
     entry.action?.onClick();
     expect(getState().ui.route).toEqual({ kind: "thread", threadId: "thread_fork" });
+  });
+
+  it("never opens the fork under words being written, and offers it", async () => {
+    navigate({ kind: "thread", threadId: "thread_source" });
+    const release = holdFork();
+    const forking = forkThread("thread_source", "turn_1");
+    fake.typed.count += 1;
+    release();
+    expect(await forking).toBe(true);
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "thread_source" });
+    expect(lastToast()?.title).toBe("Fork ready");
   });
 
   it("makes one fork for a double press", async () => {
@@ -3390,11 +3408,80 @@ describe("the send outbox (ADR-093)", () => {
     };
     restoreHeldReplies();
     expect(pending()).toEqual([]);
+    fake.request.mockResolvedValue(accepted);
+    setConnection("online");
+    await settle();
     storage.getItem = getItem;
     vi.advanceTimersByTime(500);
     expect(pending().map((row) => row.text)).toEqual(["A", "B"]);
-    vi.advanceTimersByTime(60_000);
-    expect(pending()).toHaveLength(2);
+    await settle();
+    await settle();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sends().map((body) => body.text)).toEqual(["A", "B"]);
+  });
+
+  /** A and B wait; the app starts again and cannot read A, for as long as `isBusy` says so. */
+  const restartWithoutA = async (isBusy: () => boolean) => {
+    const storage = memoryStorage();
+    const getItem = storage.getItem;
+    setHeldReplyStorageForTests(storage);
+    setConnection("offline");
+    await sendMessage(threadId, "A");
+    await sendMessage(threadId, "B");
+    resetOutboxForTests();
+    store.setState({
+      ...getState(),
+      logs: { [threadId]: { ...createThreadLog(), loaded: true } },
+    });
+    storage.getItem = (key) => {
+      const value = getItem(key);
+      if (isBusy() && value?.includes('"text":"A"')) throw new Error("the disk is busy");
+      return value;
+    };
+    fake.request.mockResolvedValue(accepted);
+    restoreHeldReplies();
+    setConnection("online");
+    await settle();
+  };
+
+  it("sends nothing for a thread before its replies are all back, and then in their order", async () => {
+    vi.useFakeTimers();
+    let isBusy = true;
+    await restartWithoutA(() => isBusy);
+    // B is back, and so is what the person writes now. Neither overtakes A.
+    const outcome = await sendMessage(threadId, "C");
+    expect(outcome).toBe("queued");
+    expect(pending().map((row) => row.text)).toEqual(["B", "C"]);
+    expect(sends()).toEqual([]);
+
+    isBusy = false;
+    vi.advanceTimersByTime(500);
+    expect(pending().map((row) => row.text)).toEqual(["A", "B", "C"]);
+    for (let turn = 0; turn < 5; turn += 1) await settle();
+    expect(sends().map((body) => body.text)).toEqual(["A", "B", "C"]);
+  });
+
+  it("holds no thread for good when a reply stays unreadable, sends nothing past it and says so", async () => {
+    vi.useFakeTimers();
+    let isBusy = true;
+    await restartWithoutA(() => isBusy);
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(sends()).toEqual([]);
+    expect(pending()[0]).toMatchObject({ text: "B", waiting: true });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sends()).toEqual([]);
+    expect(pending()).toEqual([expect.objectContaining({ text: "B", unsent: true })]);
+    expect(lastToast()?.title).toBe("A message kept on this device can’t be read.");
+    expect(lastToast()?.description).toContain("Retry sends it");
+
+    // What the person writes or asks for now goes.
+    expect(await sendMessage(threadId, "C")).toBe("sent");
+    retryUnsentMessage(threadId, pending()[0]?.id ?? "");
+    await settle();
+    expect(sends().map((body) => body.text)).toEqual(["C", "B"]);
+    // A is still there for the next start.
+    isBusy = false;
+    expect(heldReplies()).toEqual([expect.objectContaining({ text: "A", status: "waiting" })]);
   });
 
   const fallbackToasts = () =>
@@ -4156,5 +4243,86 @@ describe("leaving the IDE's own page", () => {
     setView("thread");
     expect(getState().ui.route).toEqual({ kind: "inbox" });
     expect(getState().ui.layout.view).toBe("thread");
+  });
+});
+
+describe("a start at a plain address (ADR-062)", () => {
+  afterEach(() => {
+    fake.request.mockReset();
+    fake.request.mockImplementation(async () => fake.response.current);
+  });
+
+  it("waits for its own computer when another one answers at that address", async () => {
+    const setConnection = (status: "online" | "offline") => {
+      const state = getState();
+      store.setState({ ...state, connection: { ...state.connection, status } });
+    };
+    /** A daemon with this journal answers at the address. */
+    const answers = (journalId: string) => {
+      fake.ready.current?.({
+        reconnected: false,
+        hosts: [hostSummary("start_host")],
+        localHostId: "start_host",
+        daemonTimezone: "",
+        threadLifecycle: 5,
+        serverVersion: "test",
+        selfUpdate: null,
+        deviceId: "device_test",
+        daemonMachineId: null,
+        journalId,
+        snapshotRequired: false,
+        resumedFrom: null,
+        followedThreads: null,
+        daemonBootId: null,
+      });
+      setConnection("online");
+    };
+    const starts = () =>
+      fake.request.mock.calls.filter(
+        ([body]) => (body as { type: string }).type === "create_thread",
+      );
+    let isLost = true;
+    fake.request.mockImplementation(async (body: unknown) => {
+      const asked = body as { type: string; start_id: string };
+      if (asked.type !== "create_thread") return { type: "threads", threads: [] };
+      if (!isLost) {
+        const summary = {
+          ...threadSummary({ threadId: "th_first", host: "start_host" }),
+          start_id: asked.start_id,
+        };
+        return { type: "thread_created", thread_id: "th_first", turn_id: "turn_1", summary };
+      }
+      setConnection("offline");
+      throw new ReinRequestError(clientProto("internal", "closed"));
+    });
+    restartConnection();
+    answers("jrn_first");
+    const started = startThread({
+      host: "start_host",
+      harness: "claude_code",
+      workspacePath: "/tmp/project",
+      model: "default",
+      prompt: "one draft",
+      startId: "start-elsewhere",
+    });
+    await vi.waitFor(() => expect(starts()).toHaveLength(1));
+
+    isLost = false;
+    answers("jrn_second");
+    // It says so instead of asking the second one.
+    await vi.waitFor(
+      () =>
+        expect(shownToasts().map(({ description }) => description)).toContainEqual(
+          expect.stringContaining("Another computer answers at this address"),
+        ),
+      { timeout: 5_000 },
+    );
+    expect(starts()).toHaveLength(1);
+    expect(getState().pendingCreates).toMatchObject([{ startId: "start-elsewhere" }]);
+
+    answers("jrn_first");
+    expect(await started).toEqual({ ok: true });
+    expect(starts()).toHaveLength(2);
+    expect(getState().threads.th_first).toBeDefined();
   });
 });

@@ -436,6 +436,7 @@ describe("an upload cut by a dropped connection", () => {
       front: () => "local",
       countOf: () => 0,
       hasThread: () => false,
+      mayTake: () => true,
       remember: () => undefined,
     });
     try {

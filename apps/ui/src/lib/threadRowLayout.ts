@@ -19,20 +19,9 @@ export const DEFAULT_THREAD_ROW_LAYOUT: ThreadRowLayout = {
   provider: true,
 };
 
-type StorageLike = Pick<Storage, "getItem" | "setItem">;
-
-function storage(): StorageLike | null {
-  try {
-    return typeof window === "undefined" ? null : window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
 /** Reads the saved layout; an unknown or damaged value falls back per item. */
-export function readThreadRowLayout(store: StorageLike | null = storage()): ThreadRowLayout {
+function parse(raw: string | null): ThreadRowLayout {
   try {
-    const raw = store?.getItem(THREAD_ROW_LAYOUT_KEY);
     if (!raw) return DEFAULT_THREAD_ROW_LAYOUT;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return DEFAULT_THREAD_ROW_LAYOUT;
@@ -47,13 +36,16 @@ export function readThreadRowLayout(store: StorageLike | null = storage()): Thre
   }
 }
 
+/** What `store` holds, as a new page would read it. */
+export const readThreadRowLayout = (store: Pick<Storage, "getItem">): ThreadRowLayout =>
+  parse(store.getItem(THREAD_ROW_LAYOUT_KEY));
+
 const listeners = new Set<() => void>();
 
 // Another tab's change is kept, and reaches this one (`storedSetting`).
 const stored = storedSetting<ThreadRowLayout>({
   key: THREAD_ROW_LAYOUT_KEY,
-  read: () => readThreadRowLayout(),
-  write: (value) => storage()?.setItem(THREAD_ROW_LAYOUT_KEY, JSON.stringify(value)),
+  parse,
   onChange: () => {
     layout = stored.get();
     for (const listener of listeners) listener();

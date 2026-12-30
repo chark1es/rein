@@ -63,10 +63,38 @@ pub(in crate::server) async fn deferred(
     projects: std::sync::Arc<crate::projects::ProjectService>,
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
+    if matches!(
+        request,
+        ClientRequest::CancelProjectClone { .. } | ClientRequest::ListProjects { .. }
+    ) {
+        return execute(projects, request).await;
+    }
     static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     let runtime = tokio::runtime::Handle::current();
     crate::server::reads::bounded_read(&JOBS, move || runtime.block_on(execute(projects, request)))
         .await
+}
+
+async fn with_repositories(
+    list: Vec<rein_protocol::Project>,
+    describe: impl FnMut(rein_protocol::Project) -> rein_protocol::Project + Send + 'static,
+) -> Result<Vec<rein_protocol::Project>, ProtoError> {
+    static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    if !list.iter().any(|p| p.git) {
+        return Ok(list);
+    }
+    let copy = list.clone();
+    let lookup = crate::server::reads::bounded_read(&LOOKUPS, move || {
+        Ok(copy.into_iter().map(describe).collect())
+    });
+    match tokio::time::timeout(std::time::Duration::from_millis(300), lookup).await {
+        Ok(Ok(described)) => Ok(described),
+        Ok(Err(error)) if error.code == rein_protocol::ProtoErrorCode::Forbidden => Err(error),
+        _ => {
+            crate::server::check_effect()?;
+            Ok(list)
+        }
+    }
 }
 
 async fn execute(
@@ -75,13 +103,10 @@ async fn execute(
 ) -> Result<ResponseBody, ProtoError> {
     match request {
         ClientRequest::ListProjects { .. } => {
-            // Each names its repository, so a client can group the same
-            // repository on several computers (ADR-134).
-            let list = projects.list().await;
-            let projects = list
-                .into_iter()
-                .map(crate::projects::repo::described)
-                .collect();
+            // Remote names are optional. A later list can fill them in
+            // when a disconnected drive comes back.
+            let projects =
+                with_repositories(projects.list().await, crate::projects::repo::described).await?;
             Ok(ResponseBody::Projects { projects })
         }
         ClientRequest::AddProject {
@@ -176,6 +201,28 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn the_registry_is_available_while_remote_names_are_blocked() {
+        let project = rein_protocol::Project {
+            id: "p".into(),
+            host: HostId::new("h"),
+            path: "/offline".into(),
+            name: "Offline".into(),
+            created_at: chrono::Utc::now(),
+            git: true,
+            repo: None,
+        };
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let result = with_repositories(vec![project.clone()], move |p| {
+            let _ = wait.recv();
+            p
+        })
+        .await
+        .unwrap();
+        drop(release);
+        assert_eq!(result, [project]);
+    }
 
     #[tokio::test]
     async fn a_project_worker_keeps_the_grant_after_the_first_check() {

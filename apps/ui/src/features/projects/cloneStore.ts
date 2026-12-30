@@ -300,7 +300,7 @@ export async function startClone(
   return { clone };
 }
 
-/** Stops a clone; the daemon removes its partial folder. */
+/** Stops a clone. The final frame says if any files were kept. */
 export async function cancelClone(cloneId: string): Promise<void> {
   const own = mine.get(cloneId);
   const on = own ? target(own.machine) : null;
@@ -489,6 +489,16 @@ export function applyClone(clone: ProjectClone, from: MachineKey, listed = false
             },
           }
         : {}),
+    });
+    return;
+  }
+  // The dialog closes on cancellation. A partial checkout can contain
+  // work the daemon cannot safely remove, even when Git already has HEAD.
+  if (current.state === "cancelled" && current.error) {
+    pushToast({
+      title: i18n.t("dialogs:addProject.clone.cancelKept"),
+      description: i18n.t("dialogs:addProject.clone.cancelKeptBody", { path: current.path }),
+      variant: "info",
     });
     return;
   }

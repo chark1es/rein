@@ -70,6 +70,12 @@ const SECRET_NAMES = [
 
 const regexEscape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/*
+ * Each pattern is matched while a person types, over text they did not choose: a
+ * hash or a bundle can be one run of 100,000 characters. A part that may repeat and
+ * may also begin anywhere in such a run has an upper limit, or every place in it
+ * would be a start that reads to its end.
+ */
 const PEM = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
 const PREFIXED = new RegExp(
   `(^|[^A-Za-z0-9])((?:${PREFIXES.map(regexEscape).join("|")})[A-Za-z0-9_-]{${PREFIX_MIN_TAIL},})`,
@@ -77,10 +83,12 @@ const PREFIXED = new RegExp(
 );
 const AUTHORIZATION = /\b(bearer|basic)\s+([A-Za-z0-9_\-./+=]{16,})/gi;
 const TOKEN_HEADER = /(:\s*token\s+)([A-Za-z0-9_\-./+=]{16,})/gi;
-const JWT = /\beyJ[A-Za-z0-9_=-]{5,}\.eyJ[A-Za-z0-9_=-]{5,}\.[A-Za-z0-9_=-]{8,}/g;
-const URL_PASSWORD = /([a-z][a-z0-9+.-]*:\/\/[^\s/?#:@]+:)([^\s/?#@]+)(@)/gi;
+// A header past the limit is long enough for RANDOM.
+const JWT = /\beyJ[A-Za-z0-9_=-]{5,2048}\.eyJ[A-Za-z0-9_=-]{5,}\.[A-Za-z0-9_=-]{8,}/g;
+// Of a longer scheme, only the end is matched. The password goes all the same.
+const URL_PASSWORD = /([a-z][a-z0-9+.-]{0,30}:\/\/[^\s/?#:@]+:)([^\s/?#@]+)(@)/gi;
 const ASSIGNMENT = new RegExp(
-  `((?:${SECRET_NAMES.map(regexEscape).join("|")})[A-Za-z0-9_"']*\\s*[=:]\\s*["']?)([^\\s"',;\`]+)`,
+  `((?:${SECRET_NAMES.map(regexEscape).join("|")})[A-Za-z0-9_"']{0,128}\\s*[=:]\\s*["']?)([^\\s"',;\`]+)`,
   "gi",
 );
 const RANDOM = /[A-Za-z0-9_-]{32,}/g;

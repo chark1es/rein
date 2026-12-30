@@ -15,6 +15,7 @@ import { closedGroups, groupsOnFor } from "@/features/threads/groups";
 import { getThreadSettings } from "@/features/threads/settings";
 import { getSettledTailCount } from "@/features/threads/settledTail";
 import type { ThreadSummary } from "@/gen";
+import { i18n } from "@/lib/i18n";
 import {
   inboxForState,
   inboxOrder,
@@ -24,6 +25,7 @@ import {
   routeThreadId,
   visibleInboxOrder,
 } from "@/lib/inbox";
+import { pressCount, typedCount } from "@/lib/personInput";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import {
   archiveThread,
@@ -31,6 +33,7 @@ import {
   getState,
   type NewThreadTarget,
   navigate,
+  type OnRefused,
   openNewThread,
   openThread,
   screenMark,
@@ -188,15 +191,22 @@ export function advancesHere(): boolean {
 /**
  * Send and go to next: the move to plan when a send leaves `threadId`, or
  * null on a phone or in a conversation's own window, where the person stays
- * on the thread they wrote in.
+ * on the thread they wrote in. Whoever writes on there while the send is on its
+ * way stays too, or the rest would land in the next thread's box.
  */
 export function planSendAndNext(threadId: string): ForwardPlan | null {
-  return advancesHere() ? planForward(threadId, { wrap: false }) : null;
+  if (!advancesHere()) return null;
+  const plan = planForward(threadId, { wrap: false });
+  const typed = typedCount();
+  return () => {
+    if (typedCount() === typed) plan();
+  };
 }
 
 /**
  * Settles a thread; when it is the one on screen, moves on to the next thread
- * (T3's settle-then-next). A failed settle ends on the thread it was about.
+ * (T3's settle-then-next). A refused settle ends on the thread it was about,
+ * or offers it (`advanceWith`).
  */
 export function settleAndAdvance(threadId: string): Promise<boolean> {
   return putAwayAndAdvance(threadId, settleThread);
@@ -209,44 +219,56 @@ export function archiveAndAdvance(threadId: string): Promise<boolean> {
 
 async function putAwayAndAdvance(
   threadId: string,
-  putAway: (threadId: string) => Promise<boolean>,
+  putAway: (threadId: string, onRefused?: OnRefused) => Promise<boolean>,
 ): Promise<boolean> {
-  const plan =
-    isOpenThread(threadId) && advancesHere() ? planForward(threadId, { wrap: true }) : null;
-  return advanceWith(threadId, plan, () => putAway(threadId));
+  if (!isOpenThread(threadId) || !advancesHere()) return putAway(threadId);
+  return advanceWith(threadId, planForward(threadId, { wrap: true }), (onRefused) =>
+    putAway(threadId, onRefused),
+  );
+}
+
+/** Where the person is, and that they have pressed nothing since. */
+function untouchedMark(): string {
+  return `${screenMark()} ${pressCount()}`;
 }
 
 /**
  * Puts the open thread away and moves on: at the press when the list already
  * shows it put away (ADR-296), else once the daemon took it. A refusal comes
- * back to the thread, unless the person opened something else meanwhile, a
- * new-thread draft included.
+ * back to the thread while the person has done nothing since the move. The next
+ * thread's box has the focus by then, so after a key or a press they stay, and
+ * the notice of the refusal offers to open the thread. A lost answer is not a
+ * refusal, whatever the list shows of the thread by then.
  */
 async function advanceWith(
   openId: string,
-  plan: ForwardPlan | null,
-  putAway: () => Promise<boolean>,
+  plan: ForwardPlan,
+  putAway: (onRefused: OnRefused) => Promise<boolean>,
 ): Promise<boolean> {
   // The next thread may be another computer's; the way back names this one.
   const back = fixedThreadId(openId);
   const before = summaryOf(openId);
-  const sent = putAway();
-  if (!plan) return sent;
+  const typed = typedCount();
+  let refused = false;
+  /** The mark right after the move; null while the person is still on the thread. */
+  let moved: string | null = null;
+  const sent = putAway(() => {
+    refused = true;
+    if (moved === null || untouchedMark() === moved || !summaryOf(back)) return undefined;
+    return { label: i18n.t("shell:threadActions.openThread"), onClick: () => openThread(back) };
+  });
   // Only a change made just now: a settled thread being archived was put away already.
   const thread = summaryOf(openId);
   if (thread && thread !== before && isSettled(thread) && isOpenThread(openId)) {
     plan();
-    const moved = screenMark();
+    moved = untouchedMark();
     const ok = await sent;
-    // A lost answer may have settled it: it still shows as settled then, and
-    // its next summary decides. Only a refusal has put it back in the list.
-    const now = summaryOf(back);
-    if (!ok && now && !isSettled(now) && screenMark() === moved) openThread(back);
+    if (refused && untouchedMark() === moved && summaryOf(back)) openThread(back);
     return ok;
   }
   const ok = await sent;
-  // The person may have opened something else while it was on its way.
-  if (ok && isOpenThread(openId)) plan();
+  // The person may have opened something else while it was on its way, or be writing here.
+  if (ok && isOpenThread(openId) && typedCount() === typed) plan();
   return ok;
 }
 
@@ -260,21 +282,23 @@ export async function settleManyAndAdvance(threadIds: readonly string[]): Promis
   const openId = state.ui.route.kind === "thread" ? state.ui.route.threadId : null;
   const openFixed = openId === null ? null : fixedThreadId(openId, state);
   const openAsked = threadIds.find((id) => fixedThreadId(id, state) === openFixed);
-  const plan =
-    openId && openAsked !== undefined && advancesHere()
-      ? planForward(
-          openId,
-          { wrap: true, skip: new Set(threadIds.flatMap((id) => [id, listedId(id, state)])) },
-          state,
-        )
-      : null;
-  if (!openId || openAsked === undefined) {
+  if (!openId || openAsked === undefined || !advancesHere()) {
     await settleThreads(threadIds);
     return;
   }
+  const plan = planForward(
+    openId,
+    { wrap: true, skip: new Set(threadIds.flatMap((id) => [id, listedId(id, state)])) },
+    state,
+  );
   // The daemon accepting the open thread's settle is what counts: its new
   // projection comes in a separate frame, possibly after this resolves.
-  await advanceWith(openId, plan, async () => (await settleThreads(threadIds)).has(openAsked));
+  await advanceWith(openId, plan, async (onRefused) => {
+    const settled = await settleThreads(threadIds, (id) =>
+      id === openAsked ? onRefused(id) : undefined,
+    );
+    return settled.has(openAsked);
+  });
 }
 
 /** A thread's id as the list names it: plain for the computer in front's own. */

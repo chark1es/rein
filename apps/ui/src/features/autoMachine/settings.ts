@@ -46,14 +46,13 @@ const listeners = new Set<() => void>();
 
 const stored = storedSetting<AutoMachineSettings>({
   key: STORAGE_KEY,
-  read: () => {
+  parse: (stored) => {
     try {
-      return coerceAutoMachine(JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "null"));
+      return coerceAutoMachine(JSON.parse(stored ?? "null"));
     } catch {
       return coerceAutoMachine(null);
     }
   },
-  write: (value) => window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value)),
   onChange: () => {
     for (const listener of [...listeners]) listener();
   },

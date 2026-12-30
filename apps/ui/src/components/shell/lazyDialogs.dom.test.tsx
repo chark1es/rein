@@ -286,7 +286,8 @@ describe("focus across a lazy modal's whole life", () => {
     const alert = await screen.findByRole("alert");
     fireEvent.click(within(alert).getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(document.activeElement).toBe(composer);
+    // The frame gives focus back as it closes, which can be a moment later.
+    await waitFor(() => expect(document.activeElement).toBe(composer));
   });
 
   it("returns focus to the opener after Retry brings in the real dialog", async () => {

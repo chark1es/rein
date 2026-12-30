@@ -19,6 +19,7 @@
  */
 import { useSyncExternalStore } from "react";
 import { splitHost } from "../keptHost";
+import { sharedKey } from "../sharedKey";
 import { ownersOf } from "./keptComputers";
 import type { MachineKey } from "./machines";
 
@@ -55,10 +56,6 @@ type Refusals = Readonly<Record<string, Refusal>>;
 const KEY = "rein.refused.computers";
 const NONE: Refusals = {};
 const listeners = new Set<() => void>();
-/** The last text read and what it says, so an unchanged answer is one object. */
-let known: { raw: string | null; refusals: Refusals } = { raw: null, refusals: NONE };
-/** Where the text is kept when this browser refuses storage. */
-let unstored: string | null | undefined;
 
 /** What a computer's data is kept under; the app store says (a pairing's is its pinned key). */
 let targetOf: (computer: MachineKey) => string = (computer) => computer;
@@ -72,7 +69,8 @@ export function keptDataTarget(computer: MachineKey): string {
   return targetOf(computer);
 }
 
-function parse(raw: string): Refusals {
+function parse(raw: string | null): Refusals {
+  if (raw === null) return NONE;
   try {
     const parsed = JSON.parse(raw) as Record<string, Partial<Refusal> | null> | null;
     return Object.fromEntries(
@@ -99,29 +97,18 @@ function parse(raw: string): Refusals {
   }
 }
 
-/** Read each time: another tab may have been refused, or accepted, meanwhile. */
-function read(): Refusals {
-  let raw = unstored;
-  if (raw === undefined) {
-    try {
-      raw = typeof window === "undefined" ? null : window.localStorage.getItem(KEY);
-    } catch {
-      raw = null;
-    }
-  }
-  if (raw !== known.raw) known = { raw, refusals: raw === null ? NONE : parse(raw) };
-  return known.refusals;
-}
+const shared = sharedKey<Refusals>({
+  key: KEY,
+  parse,
+  format: (refusals) => (Object.keys(refusals).length === 0 ? null : JSON.stringify(refusals)),
+});
 
-function write(next: Refusals): void {
-  const raw = Object.keys(next).length === 0 ? null : JSON.stringify(next);
-  try {
-    if (raw === null) window.localStorage.removeItem(KEY);
-    else window.localStorage.setItem(KEY, raw);
-    unstored = undefined;
-  } catch {
-    unstored = raw;
-  }
+/** Read each time: another tab may have been refused, or accepted, meanwhile. */
+const read = shared.read;
+
+/** `next` can run again, on what storage turns out to hold. */
+function change(next: (latest: Refusals) => Refusals): void {
+  shared.change(next);
   announce();
 }
 
@@ -157,13 +144,14 @@ export function noteRefusal(
   about: { name: string; host: string | null },
   now = Date.now(),
 ): void {
-  const refusals = read();
   const target = targetOf(computer);
-  const before = refusals[target];
-  if (before && (before.host !== null || about.host === null)) return;
-  write({
-    ...refusals,
-    [target]: { ...before, ...about, computer, since: before?.since ?? now },
+  const isNoted = (before: Refusal | undefined) =>
+    before !== undefined && (before.host !== null || about.host === null);
+  if (isNoted(read()[target])) return;
+  change((latest) => {
+    const before = latest[target];
+    if (isNoted(before)) return latest;
+    return { ...latest, [target]: { ...before, ...about, computer, since: before?.since ?? now } };
   });
 }
 
@@ -186,22 +174,26 @@ export function noteLeft(
   others: readonly Known[] = [],
   now = Date.now(),
 ): void {
+  const gone = [...knownComputers(), ...others].filter(({ target }) => isGone(target));
+  const noted = (latest: Refusals): Refusals => {
+    const next: Record<string, Refusal> = {};
+    for (const [target, refusal] of Object.entries(latest)) {
+      if (!refusal.left)
+        next[target] = isGone(target) ? { ...refusal, left: true, since: now } : refusal;
+      else if ((refusal.replaced || isGone(target)) && now - refusal.since < LEFT_KEEP_MS)
+        next[target] = refusal;
+    }
+    for (const { target, name, host } of gone) {
+      next[target] ??= { computer: target, since: now, name, host, left: true };
+    }
+    return next;
+  };
   const refusals = read();
-  const next: Record<string, Refusal> = {};
-  for (const [target, refusal] of Object.entries(refusals)) {
-    if (!refusal.left)
-      next[target] = isGone(target) ? { ...refusal, left: true, since: now } : refusal;
-    else if ((refusal.replaced || isGone(target)) && now - refusal.since < LEFT_KEEP_MS)
-      next[target] = refusal;
-  }
-  for (const { target, name, host } of [...knownComputers(), ...others]) {
-    if (!isGone(target)) continue;
-    next[target] ??= { computer: target, since: now, name, host, left: true };
-  }
+  const next = noted(refusals);
   const isSame =
     Object.keys(next).length === Object.keys(refusals).length &&
     Object.entries(next).every(([target, refusal]) => refusals[target] === refusal);
-  if (!isSame) write(next);
+  if (!isSame) change(noted);
 }
 
 /**
@@ -214,13 +206,14 @@ export function noteReplaced(
   about: { name: string; host: string | null },
   now = Date.now(),
 ): void {
-  const kept = Object.entries(read()).filter(
-    ([, refusal]) => !refusal.replaced || now - refusal.since < LEFT_KEEP_MS,
-  );
-  write({
-    ...Object.fromEntries(kept),
+  change((latest) => ({
+    ...Object.fromEntries(
+      Object.entries(latest).filter(
+        ([, refusal]) => !refusal.replaced || now - refusal.since < LEFT_KEEP_MS,
+      ),
+    ),
     [target]: { ...about, computer: target, since: now, left: true, replaced: true },
-  });
+  }));
 }
 
 /** An authenticated connection with the computer: what was hidden may be used again. */
@@ -239,9 +232,10 @@ export function forgetRefusal(target: string): void {
 
 /** Ends the record of each target `gone` picks: its data went another way, or is back. */
 export function endRefusals(gone: (target: string) => boolean): void {
-  const refusals = read();
-  const left = Object.entries(refusals).filter(([target]) => !gone(target));
-  if (left.length !== Object.keys(refusals).length) write(Object.fromEntries(left));
+  if (!Object.keys(read()).some(gone)) return;
+  change((latest) =>
+    Object.fromEntries(Object.entries(latest).filter(([target]) => !gone(target))),
+  );
 }
 
 /** Whether what `target` kept has been hidden long enough to delete. */

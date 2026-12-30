@@ -631,6 +631,49 @@ async fn healthz_reports_no_active_turns_when_idle() {
     assert_eq!(health["status"], "ok");
     assert_eq!(health["version"], rein_daemon::version());
     assert_eq!(health["active_turns"], 0);
+    assert_eq!(health["restart_idle"], true);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_background_agent_keeps_the_daemon_busy_after_its_turn_ends() {
+    use rein_harness::{HarnessEvent, NativeBackgroundTask};
+
+    let harness = FakeHarness::with_events(vec![
+        HarnessEvent::BackgroundWork {
+            tasks: vec![NativeBackgroundTask {
+                task_id: "review".into(),
+                kind: rein_protocol::WaitTaskKind::Agent,
+                label: None,
+            }],
+            wakeup_at: None,
+            crons: Vec::new(),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Default::default(),
+        },
+    ])
+    .with_resumable_sessions();
+    let daemon = boot_inner(ThreadManagerOptions::default(), harness, true).await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    create_with_host(&mut client, host, "review", HarnessKind::ClaudeCode).await;
+    client.wait_for_turn_completed().await;
+    let health: serde_json::Value = reqwest::get(format!("http://{}/healthz", daemon.addr))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["active_turns"], 0);
+    assert_eq!(health["restart_idle"], false);
+    assert!(
+        rein_daemon::update::check_daemon_idle(daemon.addr, false, false)
+            .await
+            .is_err()
+    );
     daemon.stop().await;
 }
 
@@ -7294,6 +7337,93 @@ async fn opening_a_pr_from_a_thread_links_it() {
             assert!(pulls[0].summary.is_some());
         }
         other => panic!("unexpected ListThreadPullRequests response: {other:?}"),
+    }
+
+    daemon.stop().await;
+}
+
+/// A re-run that names its commit runs only that commit's checks; one that names
+/// none, as an older app sends it, runs the newest commit's.
+#[tokio::test]
+async fn a_rerun_names_its_commit_all_the_way_to_the_forge() {
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let head = "9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/acme/widget/pulls/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 7,
+            "title": "Fix the widget",
+            "state": "open",
+            "user": {"login": "alice"},
+            "head": {"ref": "fix", "sha": head},
+            "base": {"ref": "main", "sha": "0a1b2c3d4e5f60718293a4b5c6d7e8f901a2b3c4"},
+            "updated_at": "2026-01-01T00:00:01Z",
+            "created_at": "2026-01-01T00:00:00Z",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/v3/repos/acme/widget/commits/{head}/check-runs"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "check_runs": [{"id": 1, "name": "test", "status": "completed",
+                            "conclusion": "failure", "check_suite": {"id": 12}}],
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v3/repos/acme/widget/check-suites/12/rerequest"))
+        .respond_with(ResponseTemplate::new(201))
+        .mount(&server)
+        .await;
+
+    let (daemon, _data_dir) = boot_with_forge_account(&server.uri()).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let rerun = |expected_head: Option<&str>| ClientRequest::ForgeRerunChecks {
+        account_id: None,
+        repo: rein_protocol::ForgeRepoRef {
+            forge: rein_protocol::ForgeKind::GitHub,
+            base_url: server.uri(),
+            owner: "acme".into(),
+            repo: "widget".into(),
+        },
+        number: 7,
+        expected_head: expected_head.map(Into::into),
+    };
+    async fn posts(server: &MockServer) -> usize {
+        let requests = server.received_requests().await.expect("requests");
+        requests
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count()
+    }
+
+    let gone = "0".repeat(40);
+    let refused = client
+        .request(rerun(Some(gone.as_str())))
+        .await
+        .expect_err("another commit is the newest");
+    assert_eq!(refused.code, ProtoErrorCode::Conflict, "{refused:?}");
+    assert_eq!(
+        posts(&server).await,
+        0,
+        "nothing runs for a commit that is gone"
+    );
+
+    for (sent, expected) in [Some(head), None].into_iter().enumerate() {
+        let answer = client.request(rerun(expected)).await.expect("re-run");
+        assert!(
+            matches!(&answer, ResponseBody::ForgeChecks { checks } if checks.head_sha == head),
+            "{answer:?}"
+        );
+        assert_eq!(posts(&server).await, sent + 1, "{expected:?}");
     }
 
     daemon.stop().await;

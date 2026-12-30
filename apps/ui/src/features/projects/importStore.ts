@@ -39,6 +39,7 @@ import {
   sliceFor,
 } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
+import { isRetired, onOwnerRetired, pageOwner } from "@/lib/store/pageOwner";
 import { loadProjects } from "./store";
 
 export type ImportState = {
@@ -86,6 +87,8 @@ const listeners = new Set<() => void>();
  * `useFolderBrowser`.
  */
 let scanRequest = 0;
+/** Whose scan it is (`pageOwner.ts`): another computer can come to have the key. */
+let scanOwner: string | null = null;
 
 /**
  * The dialog showing the import, on one computer (ADR-134). It changes when
@@ -139,6 +142,22 @@ function set(patch: Partial<ImportState>): void {
   for (const listener of listeners) listener();
 }
 
+onOwnerRetired(() => {
+  if (scanOwner === null || !isRetired(scanOwner)) return;
+  scanOwner = null;
+  scanRequest += 1;
+  session += 1;
+  set({
+    machine: null,
+    scan: null,
+    loading: false,
+    error: null,
+    selected: [],
+    progress: null,
+    starting: false,
+  });
+});
+
 export function useImportState<T>(selector: (value: ImportState) => T): T {
   return useSyncExternalStore(
     (listener) => {
@@ -171,6 +190,7 @@ export function resetImportStoreForTests(patch: Partial<ImportState> = {}): void
   ends.clear();
   unanswered.clear();
   scanRequest = 0;
+  scanOwner = null;
   session = 0;
   for (const listener of listeners) listener();
 }
@@ -206,6 +226,7 @@ export async function loadImportScan(machine?: MachineKey | null): Promise<void>
     return;
   }
   const { ref, host } = target;
+  scanOwner = pageOwner(ref.machine);
   const current = () => request === scanRequest && state.machine === ref.machine;
   set({ loading: true, error: null });
   try {

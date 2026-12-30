@@ -7,6 +7,8 @@ import type { Event, FileEntry } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 import { getState, takePendingIdePath } from "@/lib/store/appStore";
+import { tellThreadsForgotten } from "@/lib/store/cache/forgotten";
+import { setKeptDataTarget } from "@/lib/store/refusals";
 import { installPopupStubs } from "@/test/popups";
 
 const daemon = vi.hoisted(() => ({
@@ -377,6 +379,42 @@ describe("the Files tree beside a working agent (ADR-294)", () => {
     // No skeleton, and the folder is still open.
     expect(screen.getByTitle("services/old.ts")).toBeTruthy();
     await screen.findByTitle("services/new.ts");
+  });
+
+  it("shows nothing of the computer that was paired before, also when this one fails", async () => {
+    let pin = "paired:first";
+    setKeptDataTarget(() => pin);
+    try {
+      await show();
+      cleanup();
+      // Another computer is paired in its place: the same host name and path.
+      tellThreadsForgotten((target) => target === "paired:first");
+      pin = "paired:second";
+      daemon.folders = { "": null };
+      render(files());
+      expect(screen.queryByTitle("main.ts")).toBeNull();
+      await waitFor(() => expect(daemon.listed).toHaveLength(2));
+      await act(async () => undefined);
+      expect(screen.queryByTitle("main.ts")).toBeNull();
+    } finally {
+      setKeptDataTarget((key) => key);
+    }
+  });
+
+  it("changes trees while it is on screen when the computer behind the key does", async () => {
+    let pin = "paired:first";
+    setKeptDataTarget(() => pin);
+    try {
+      const { rerender } = render(files());
+      await screen.findByTitle("main.ts");
+      pin = "paired:second";
+      daemon.folders = { "": ["second.ts"] };
+      rerender(files());
+      expect(screen.queryByTitle("main.ts")).toBeNull();
+      await screen.findByTitle("second.ts");
+    } finally {
+      setKeptDataTarget((key) => key);
+    }
   });
 
   it("never shows one workspace's files in another", async () => {

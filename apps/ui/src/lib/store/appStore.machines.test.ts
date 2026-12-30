@@ -2430,6 +2430,32 @@ describe("every computer's projects (ADR-134)", () => {
     ).toBe(true);
   });
 
+  it("starts without the projects of a computer that went, when the next one with its key fails", async () => {
+    const projects = await import("@/features/projects/store");
+    const { tellThreadsForgotten } = await import("./cache/forgotten");
+    const { keptDataTarget } = await import("./refusals");
+    projects.ensureProjectSync();
+    await settle();
+    await settle();
+    expect(projects.getProjectsState().byMachine[LAPTOP]?.projects).toHaveLength(1);
+    const target = keptDataTarget(LAPTOP);
+    tellThreadsForgotten((gone) => gone === target);
+    expect(projects.getProjectsState().byMachine[LAPTOP]).toBeUndefined();
+    fake.projectAnswers.laptop = [
+      () => {
+        throw new Error("offline for a moment");
+      },
+    ];
+    for (const listener of clientNamed("laptop").handlers.ready) {
+      listener(ready("host_laptop", "m_laptop"));
+    }
+    await settle();
+    await settle();
+    const entry = projects.getProjectsState().byMachine[LAPTOP];
+    expect(entry?.failed).toBe(true);
+    expect(entry?.projects).toEqual([]);
+  });
+
   it("reads a computer's projects once per connection, also after a failed list", async () => {
     const projects = await import("@/features/projects/store");
     projects.ensureProjectSync();

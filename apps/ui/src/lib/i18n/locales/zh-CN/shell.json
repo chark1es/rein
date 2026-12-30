@@ -18,6 +18,7 @@
     "stillStarting": "仍在 {{host}} 上启动。",
     "stillStartingHint": "获取分支可能需要几分钟。准备好后线程会在这里打开，无需再次启动。",
     "stillStartingOfflineHint": "启动时连接断开了。重新连接后 rein 会再次询问服务器，无需再次启动。",
+    "otherComputerHint": "此地址现在由另一台电脑响应，因此没有向它发送任何内容。原来的电脑恢复后 rein 会再次询问，无需再次启动。",
     "goHome": "返回开始页",
     "chatTitle": "我们要做什么？"
   },
@@ -37,6 +38,7 @@
     "theHost": "主机",
     "mayNotHaveSent": "这项操作可能没有送达 {{host}}。",
     "mayNotHaveSentHint": "如果已送达，线程会在这里更新。如果没有变化，请重试。",
+    "openThread": "打开线程",
     "settle": "在 {{host}} 上了结失败。",
     "pin": "在 {{host}} 上置顶失败。",
     "unpin": "在 {{host}} 上取消置顶失败。",
@@ -705,6 +707,11 @@
     "memoryOnly": {
       "title": "此设备无法保存未发送的回复。",
       "description": "只有在 rein 保持打开时，它们才会等待连接恢复。"
+    },
+    "unread": {
+      "title": "无法读取保存在此设备上的一条消息。",
+      "behind": "它仍保存在这里。为避免顺序错乱，同一对话中在它之后等待的消息没有发送：点按“重试”即可发送。",
+      "alone": "它仍保存在这里。rein 下次打开时会再次尝试读取。"
     },
     "notSent": {
       "title": "有一条回复未发送。",

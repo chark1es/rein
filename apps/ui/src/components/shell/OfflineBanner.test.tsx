@@ -371,6 +371,18 @@ describe("connection banner (ADR-092)", () => {
     expect(screen.queryByRole("status")).not.toBeNull();
   });
 
+  it("shows a problem that was put away again once another has taken its place", () => {
+    connection({ error: clientProto("internal", "noAnswer") as ProtoError });
+    const { rerender } = render(<OfflineBanner />);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    onLine = false;
+    rerender(<OfflineBanner />);
+    expect(text()).toBe("This device is offline");
+    onLine = true;
+    rerender(<OfflineBanner />);
+    expect(text()).toBe("Can't reach atlas · retrying");
+  });
+
   it("wakes the client the moment rein-connect says the computer is back", () => {
     remote({ machines: [machine(false)] });
     render(<OfflineBanner />);

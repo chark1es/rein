@@ -266,10 +266,8 @@ describe("ThreadStream's earlier messages (ADR-229)", () => {
     expect(mock.scrollToOffset).toHaveBeenCalledWith(130 + 4 * ROW);
   });
 
-  it.each([
-    ["find", () => new CustomEvent("rein:find-row", { detail: { threadId: "thread_1", row: 1 } })],
-    ["a turn shortcut", () => new CustomEvent("rein:turn", { detail: { direction: -1 } })],
-  ])("stops putting the reader back once %s moves them", (_name, move) => {
+  /** Older turns just arrived above a reader who had scrolled up: still settling. */
+  function settling() {
     let frames: FrameRequestCallback[] = [];
     vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame));
     vi.stubGlobal("cancelAnimationFrame", (id: number) => {
@@ -299,12 +297,49 @@ describe("ThreadStream's earlier messages (ADR-229)", () => {
     runFrames();
     // Still settling, as long as nobody asked for another place.
     expect(mock.scrollToOffset).toHaveBeenCalled();
+    /** Whether the frames that are left still move the view. */
+    const stillPlaces = () => {
+      mock.scrollToOffset.mockClear();
+      for (let frame = 0; frame < 10; frame += 1) runFrames();
+      return mock.scrollToOffset.mock.calls.length > 0;
+    };
+    return { scroller, stillPlaces };
+  }
 
+  it.each([
+    ["find", () => new CustomEvent("rein:find-row", { detail: { threadId: "thread_1", row: 1 } })],
+    ["a turn shortcut", () => new CustomEvent("rein:turn", { detail: { direction: -1 } })],
+  ])("stops putting the reader back once %s moves them", (_name, move) => {
+    const { stillPlaces } = settling();
     act(() => void window.dispatchEvent(move()));
     expect(mock.scrollToIndex).toHaveBeenCalled();
-    mock.scrollToOffset.mockClear();
-    for (let frame = 0; frame < 10; frame += 1) runFrames();
-    expect(mock.scrollToOffset).not.toHaveBeenCalled();
+    expect(stillPlaces()).toBe(false);
+  });
+
+  it.each<[string, (scroller: HTMLElement) => void]>([
+    ["the wheel", (scroller) => void fireEvent.wheel(scroller, { deltaY: 40 })],
+    ["a finger", (scroller) => void fireEvent.touchMove(scroller, { touches: [{ clientY: 9 }] })],
+    ["the scrollbar", (scroller) => void fireEvent.pointerDown(scroller)],
+    ["Page Down", (scroller) => void fireEvent.keyDown(scroller, { key: "PageDown" })],
+    ["an arrow", (scroller) => void fireEvent.keyDown(scroller, { key: "ArrowUp" })],
+    // A scrollbar no press is reported of, or assistive technology.
+    [
+      "a scroll nobody announced",
+      (scroller) => {
+        scroller.scrollTop = 20;
+      },
+    ],
+  ])("stops putting the reader back once they scroll with %s", (_name, scroll) => {
+    const { scroller, stillPlaces } = settling();
+    act(() => scroll(scroller));
+    expect(stillPlaces()).toBe(false);
+  });
+
+  it("goes on putting the reader back through a press or a key that scrolls nothing", () => {
+    const { scroller, stillPlaces } = settling();
+    fireEvent.pointerDown(scroller.querySelector("[data-row-key]") as Element);
+    fireEvent.keyDown(scroller, { key: "Shift" });
+    expect(stillPlaces()).toBe(true);
   });
 
   it("leaves the place alone while following the end", () => {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { HostLoad } from "@/gen";
 import {
+  changeDismissals,
   headline,
   hideLoad,
   type LoadDismissal,
@@ -9,7 +10,6 @@ import {
   readDismissals,
   shownKinds,
   tomorrowMorning,
-  writeDismissals,
 } from "./hostLoadLogic";
 
 const NOW = new Date(2026, 11, 14, 15, 30).getTime();
@@ -152,22 +152,28 @@ describe("pruneDismissals", () => {
 describe("storage", () => {
   it("reads back what it wrote and ignores anything malformed", () => {
     const store = new Map<string, string>();
-    const storage = {
+    const storage = () => ({
       getItem: (key: string) => store.get(key) ?? null,
       setItem: (key: string, value: string) => void store.set(key, value),
-    };
+      removeItem: (key: string) => void store.delete(key),
+      key: () => null,
+      length: 0,
+    });
     const hidden = hideLoad(
       [],
       [{ machine: "local", load: shortMemory, kinds: ["memory"] }],
       "hour",
       NOW,
     );
-    writeDismissals(hidden, storage);
+    changeDismissals(() => hidden, storage);
     expect(readDismissals(storage)).toEqual(hidden);
     store.set("rein.loadNotice.hidden", JSON.stringify([{ machine: 1 }, ...hidden]));
     expect(readDismissals(storage)).toEqual(hidden);
     store.set("rein.loadNotice.hidden", "{not json");
     expect(readDismissals(storage)).toEqual([]);
-    expect(readDismissals(null)).toEqual([]);
+    const blocked = () => {
+      throw new Error("blocked");
+    };
+    expect(readDismissals(blocked)).toEqual([]);
   });
 });

@@ -392,7 +392,11 @@ struct Candidate {
 /// A clear forgets the row, so one that names the thread is about the worktree
 /// it got. The branch in it is the thread's only while no other thread is named,
 /// since any of them may have written it.
-pub(crate) async fn tell_older_threads(threads: &ThreadManager, data_dir: &Path) {
+pub(crate) async fn tell_older_threads(
+    threads: &ThreadManager,
+    data_dir: &Path,
+    deadline: Option<std::time::Instant>,
+) {
     let stored = match WorktreeStore::connect(data_dir.join("worktrees.db")).await {
         Ok(store) => store.load().await,
         Err(error) => Err(error),
@@ -415,11 +419,17 @@ pub(crate) async fn tell_older_threads(threads: &ThreadManager, data_dir: &Path)
         for access in &worktree.accesses {
             let thread_id = ThreadId::new(&access.thread_id);
             threads
-                .note_minted(&thread_id, &worktree.path, access.last_seen, branch)
+                .note_minted(
+                    &thread_id,
+                    &worktree.path,
+                    access.last_seen,
+                    branch,
+                    deadline,
+                )
                 .await;
         }
     }
-    threads.note_forked_checkouts().await;
+    threads.note_forked_checkouts(deadline).await;
 }
 
 /// Finishes the rollback of creates that never reached a thread.
@@ -428,7 +438,20 @@ pub(crate) async fn tell_older_threads(threads: &ThreadManager, data_dir: &Path)
 /// turn, a subagent's run or another create: a checkout that is in use, or about
 /// to be, is then the workspace of a thread that is known here. That thread keeps
 /// it: the sweep drops the record without touching the worktree.
-pub(crate) async fn sweep_unfinished_creates(threads: &ThreadManager, data_dir: &Path) {
+pub(crate) async fn sweep_unfinished_creates(
+    threads: &ThreadManager,
+    data_dir: &Path,
+    startup: &crate::fs::startup::StartupPaths,
+) {
+    if !create::has_pending_creates(data_dir) {
+        return;
+    }
+    if startup.cleanup_deferred() {
+        tracing::warn!(
+            "workspace probes still outstanding, leaving unfinished creates for the next start"
+        );
+        return;
+    }
     let Some(in_use) = threads.protected_workspaces().await else {
         return;
     };

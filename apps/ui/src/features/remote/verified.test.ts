@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   addVerified,
   forgetVerifiedForTests,
   onVerifiedChange,
+  reloadVerified,
   seedVerified,
   verifiedMachines,
 } from "./verified";
@@ -40,6 +41,18 @@ describe("the allowlist across tabs", () => {
     const stored = JSON.parse(window.localStorage.getItem(VERIFIED_KEY) ?? "null");
     expect(stored.machines).toEqual({ atlas: "k-atlas" });
     expect(verifiedMachines()?.machines.orion).toBeUndefined();
+  });
+
+  it("is not seeded while storage does not say whether it was begun", () => {
+    otherTabWrites({ deviceId: "phone", machines: { atlas: "k-atlas" } });
+    const busy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("the disk is busy");
+    });
+    expect(reloadVerified()).toBeNull();
+    seedVerified("phone", { atlas: "k-atlas", orion: "k-orion" });
+    expect(verifiedMachines()).toBeNull();
+    busy.mockRestore();
+    expect(verifiedMachines()?.machines).toEqual({ atlas: "k-atlas" });
   });
 
   it("keeps the other tab's additions when this tab adds a computer", () => {

@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 
 import type { ForgeAccount, ForgeCapabilityEntry, ForgeRepoRef } from "@/gen";
+import { changeKey, readKey } from "@/lib/sharedKey";
 import type { MachineKey } from "@/lib/store/machines";
 import { accountsForRepo } from "../store";
 import { repoKey } from "./choice";
@@ -89,13 +90,7 @@ export function parseAccountChoices(raw: string | null): Choices {
   }
 }
 
-function readChoices(): Choices {
-  try {
-    return parseAccountChoices(window.localStorage.getItem(ACCOUNTS_KEY));
-  } catch {
-    return {};
-  }
-}
+const readChoices = (): Choices => parseAccountChoices(readKey(ACCOUNTS_KEY) ?? null);
 
 /**
  * The accounts picked on this device. The page keeps the ones it opened with:
@@ -109,11 +104,10 @@ export function useAccountChoices(): {
   const choose = useCallback((machine: MachineKey, repo: ForgeRepoRef, accountId: string) => {
     const picked = { [accountChoiceKey(machine, repo)]: accountId };
     setChoices((current) => ({ ...current, ...picked }));
-    try {
-      window.localStorage.setItem(ACCOUNTS_KEY, JSON.stringify({ ...readChoices(), ...picked }));
-    } catch {
-      // A blocked storage still leaves the choice working for this session.
-    }
+    // A blocked storage still leaves the choice working for this session.
+    changeKey(ACCOUNTS_KEY, (stored) =>
+      JSON.stringify({ ...parseAccountChoices(stored), ...picked }),
+    );
   }, []);
   return { choices, choose };
 }

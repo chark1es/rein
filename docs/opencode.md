@@ -44,6 +44,7 @@ a turn's end, a permission question or reply text. rein handles that like this:
   have: completed, failed with OpenCode's error, or stopped. rein restores tool results and appends
   saved text only where the reply already shown matches the start of the saved blocks. If the
   stream returns midway through a block, rein waits for its full text before showing the rest.
+  After several reconnects the full block must contain each connection’s words in order.
   When no complete copy arrives, rein keeps the fragments it received. A tool
   OpenCode explicitly aborted closes with the interruption reason in its output.
   rein also lists each session's waiting permission requests
@@ -56,6 +57,8 @@ a turn's end, a permission question or reply text. rein handles that like this:
   checks whether OpenCode is still running the session and looks up the saved result. After
   three failed status checks it reports the uncertainty instead of claiming success.
   While rein retrieves a missing reply after the execution ends, it declines new steers.
+  If OpenCode took a pending steer and finished another execution while disconnected,
+  rein recovers its receipt, answer, tool results and outcome from history.
   A Stop that overtakes a steer is repeated when OpenCode answers the write.
   Until OpenCode confirms cancellation, an unanswered steer stays marked **May have been
   delivered**. Resuming the queue never sends it a second time.

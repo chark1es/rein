@@ -735,6 +735,7 @@ describe("terminal controller query replies", () => {
         Object.assign(term, { textarea: input });
         term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
         await vi.advanceTimersByTimeAsync(151);
+        term.input("\r");
         if (reason === "blur") input.dispatchEvent(new Event("blur"));
         if (reason === "window") window.dispatchEvent(new Event("blur"));
         if (reason === "hide") {
@@ -1995,6 +1996,73 @@ describe("terminal controller query replies", () => {
       }
       return bytes;
     };
+
+    it.each(["keyboard", "phone", "native", "empty", "denied", "stalled", "refused", "interrupt"])(
+      "orders typing from the paste gesture through confirmation (%s)",
+      async (outcome) => {
+        vi.useFakeTimers();
+        toasts.pushed.length = 0;
+        const read = Promise.withResolvers<string>();
+        vi.stubGlobal("navigator", {
+          platform: "Win32",
+          clipboard: { readText: () => read.promise },
+        });
+        try {
+          const sent: BinaryFrame[] = [];
+          const { client, link } = linkedClient(sent);
+          client.terminalPasteAck = true;
+          const input = surface();
+          const { controller, term } = await startController(sent, 0, {
+            client,
+            view: { element: input },
+          });
+          if (outcome === "phone") controller.clipboard.start(input);
+          else {
+            Object.assign(term, { textarea: input });
+            term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+          }
+          term.input("a");
+          await vi.advanceTimersByTimeAsync(151);
+          term.input("\r");
+          controller.send("reply", { position: 1, ordinal: 0 });
+          expect(sent.map(payload)).toEqual(["reply"]);
+          if (outcome === "native") {
+            input.dispatchEvent(
+              Object.assign(new Event("paste"), {
+                clipboardData: { getData: () => "paste" },
+              }),
+            );
+          }
+          if (outcome === "stalled") await vi.advanceTimersByTimeAsync(11_000);
+          if (outcome === "denied") read.reject(new Error("denied"));
+          else read.resolve(outcome === "empty" ? "" : outcome === "native" ? "late" : "paste");
+          await vi.advanceTimersByTimeAsync(0);
+          if (outcome === "empty") expect(sent.map(payload)).toEqual(["reply", "a", "\r"]);
+          else if (outcome === "denied" || outcome === "stalled") {
+            expect(sent.map(payload)).toEqual(["reply"]);
+            expect(toasts.pushed.at(-1)?.title).toBe("Paste cancelled");
+          } else {
+            expect(sent.map(payload)).toEqual(["reply", "paste"]);
+            const seq = (sent[1] as BinaryFrame).seq;
+            if (outcome === "interrupt") term.input("\x03");
+            pushFrame(
+              link.binary,
+              BinaryKind.PtyPasteResult,
+              seq,
+              outcome === "refused" ? "\x00" : "\x01",
+            );
+            const keys =
+              outcome === "refused" ? [] : outcome === "interrupt" ? ["\x03"] : ["a", "\r"];
+            expect(sent.map(payload)).toEqual(["reply", "paste", ...keys]);
+          }
+          term.input("z");
+          expect(sent.map(payload).at(-1)).toBe("z");
+          controller.dispose();
+        } finally {
+          vi.unstubAllGlobals();
+        }
+      },
+    );
 
     it.each(["accept", "refuse", "disconnect", "timeout", "single"])(
       "holds only this viewer's typing until paste confirmation (%s)",

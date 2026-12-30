@@ -66,13 +66,24 @@ export function sameCommit(a: string | null, b: string | null): boolean {
 
 /**
  * Whether both are the same commit onto the same base. A base that one does not
- * say is no difference. Nor are two reads of a forge that names no commit, where
+ * say is no difference, as most parts never say one; the changed files have
+ * {@link sameDiff}. Nor are two reads of a forge that names no commit, where
  * nothing can be decided over one anyway.
  */
 export function sameCode(a: Code, b: Code): boolean {
   const agree = (x: string | null, y: string | null) => x === null || y === null || x === y;
   const head = (a.head === null && b.head === null) || sameCommit(a.head, b.head);
   return head && agree(a.base, b.base) && agree(a.baseSha, b.baseSha);
+}
+
+/**
+ * Whether changed files read as `a` are those of `b`. A base commit that one does
+ * not name may be any: it is not the one the other names. The base branch can move
+ * under a head that stays, and the files are others then.
+ */
+export function sameDiff(a: Code, b: Code): boolean {
+  // A daemon that knows no such field leaves it out, which says as little as null.
+  return sameCode(a, b) && a.base === b.base && (a.baseSha ?? null) === (b.baseSha ?? null);
 }
 
 export type PrPart =
@@ -202,7 +213,8 @@ export function mayAct(act: PrAct, reads: PrReads, now: PrNow): boolean {
     if (!read) return false;
     if (OF_FRONT.has(part)) return read.client !== null && read.client === now.front;
     if (!sameSource(read, now)) return false;
-    return !rule.code || !OF_CODE.has(part) || (read.round === now.round && sameCode(read, header));
+    const same = part === "diff" ? sameDiff : sameCode;
+    return !rule.code || !OF_CODE.has(part) || (read.round === now.round && same(read, header));
   };
   return (
     rule.read.every(agrees) &&

@@ -148,6 +148,7 @@ pub struct FsService {
     statuses: Arc<Coalescer<PathBuf, Arc<git::StatusMap>>>,
     /// The file lists names are looked up in (ADR-256).
     files: Arc<find::FileLists>,
+    picker_expiry: std::sync::Once,
     /// Bounded snapshots shared by queries on one checkout.
     branch_lists: branches::Snapshots,
     /// One walk per workspace at a time for them. `None` is a walk that
@@ -206,6 +207,7 @@ impl FsService {
             git_changes: tokio::sync::broadcast::channel(64).0,
             statuses: Arc::new(Coalescer::new(Duration::ZERO, 64)),
             files: Arc::default(),
+            picker_expiry: std::sync::Once::new(),
             branch_lists: branches::snapshots(),
             // The kept lists hold the answers; this only joins callers.
             file_walks: Arc::new(Coalescer::new(Duration::ZERO, 1)),
@@ -1093,7 +1095,28 @@ impl FsService {
             .map(|(found, _)| found)
     }
 
+    // One timer per service that has served a picker, without keeping
+    // the service (or any one workspace) alive while it sleeps.
+    fn start_picker_expiry(self: &Arc<Self>) {
+        self.picker_expiry.call_once(|| {
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let Some(service) = weak.upgrade() else {
+                        break;
+                    };
+                    let now = tokio::time::Instant::now().into_std();
+                    service.files.expire(now);
+                    service.file_walks.expire(now);
+                    service.branch_lists.expire(now);
+                }
+            });
+        });
+    }
+
     async fn picker_root(self: &Arc<Self>, workspace: String) -> Result<PickerRoot, FsError> {
+        self.start_picker_expiry();
         let this = self.clone();
         picker_job(&PICKERS, move || {
             PickerRoot::open(this.workspace(&workspace)?)
@@ -1225,7 +1248,7 @@ impl FsService {
                 // The working-tree side is bounded exactly like an editor read:
                 // an oversized file is reported as too large instead of being
                 // loaded.
-                let working = working_side(path.as_deref());
+                let working = working_git_side(&root, &rel_path, path.as_deref())?;
                 let mut too_large = working.too_large;
                 // `HEAD:./path` is relative to the workspace, which can be a
                 // subdirectory of the repository; go through the repository
@@ -1356,7 +1379,7 @@ impl FsService {
                 })
             }
             DiffAgainst::Base { base } => {
-                let working = working_side(path.as_deref());
+                let working = working_git_side(&root, &rel_path, path.as_deref())?;
                 let repo = git::repository_root(&root).ok_or_else(|| {
                     FsError::NotFound("This workspace is not a git repository.".into())
                 })?;
@@ -1845,6 +1868,22 @@ struct WorkingSide {
     binary: bool,
 }
 
+fn working_git_side(root: &Path, rel: &str, path: Option<&Path>) -> Result<WorkingSide, FsError> {
+    let working = working_side(path);
+    if !working.present
+        && let Some(path) = path
+        && let Some(after) = git_diff::working_gitlink(root, rel, path)?
+    {
+        return Ok(WorkingSide {
+            too_large: false,
+            present: true,
+            after: Some(after),
+            binary: false,
+        });
+    }
+    Ok(working)
+}
+
 fn working_side(path: Option<&Path>) -> WorkingSide {
     let too_large = path
         .and_then(|path| fs::metadata(path).ok())
@@ -2005,6 +2044,36 @@ mod tests {
                 .paths
                 .is_empty()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_pickers_release_the_directory_without_another_request() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = Arc::new(FsService::new(data.path()).unwrap());
+        let root = PickerRoot::open(folder.path().canonicalize().unwrap()).unwrap();
+        let handle = Arc::downgrade(&root.identity);
+        service.start_picker_expiry();
+        let list = service
+            .files
+            .walk(&root, service.watcher.subscribe(), || true)
+            .unwrap();
+        service
+            .file_walks
+            .get(root.clone(), move || std::future::ready(Some(list.clone())))
+            .await
+            .unwrap();
+        let _ = service
+            .branch_lists
+            .get(root.clone(), || {
+                std::future::ready(Err(FsError::Invalid("no refs".into())))
+            })
+            .await;
+        drop(root);
+        assert!(handle.upgrade().is_some());
+        tokio::time::advance(Duration::from_secs(120)).await;
+        tokio::task::yield_now().await;
+        assert!(handle.upgrade().is_none());
     }
 
     #[tokio::test]

@@ -38,6 +38,8 @@
  * fingerprint of each link is kept, the newest {@link LEDGER_LIMIT}.
  */
 
+import { changeKey, textsIn } from "../sharedKey";
+
 const LEDGER_KEY = "rein.deep-links.delivered";
 /** Enough to cover every link a person still has in Recents. */
 const LEDGER_LIMIT = 20;
@@ -85,14 +87,16 @@ function readLedger(store: Store): string[] {
   }
 }
 
-function writeLedger(store: Store, entries: string[]): void {
-  const kept = entries.slice(-LEDGER_LIMIT);
-  fallback[store] = kept;
-  try {
-    storage(store).setItem(LEDGER_KEY, JSON.stringify(kept));
-  } catch {
-    // A locked-down webview keeps the page-local record only.
-  }
+/** Changes the record; a locked-down webview keeps the page-local one only. */
+function changeLedger(store: Store, change: (entries: string[]) => string[]): void {
+  const before = fallback[store];
+  const next = (entries: string[]) => change(entries).slice(-LEDGER_LIMIT);
+  fallback[store] = next(readLedger(store));
+  changeKey(
+    LEDGER_KEY,
+    (stored) => JSON.stringify(next(stored === null ? before : textsIn(stored))),
+    () => storage(store),
+  );
 }
 
 /** Records links as delivered, so no later launch read hands them out again. */
@@ -104,8 +108,10 @@ export function markDelivered(links: readonly string[], durable: Durable): void 
     if (prints.length === 0) continue;
     // A link delivered again moves to the newest end, so the limit drops the
     // links seen longest ago.
-    const kept = readLedger(store).filter((entry) => !prints.includes(entry));
-    writeLedger(store, [...kept, ...new Set(prints)]);
+    changeLedger(store, (entries) => [
+      ...entries.filter((entry) => !prints.includes(entry)),
+      ...new Set(prints),
+    ]);
   }
 }
 

@@ -240,6 +240,7 @@ vi.mock("@/features/usage/UsageFooter", () => ({
 }));
 vi.mock("./ThreadContextBar", () => ({ ThreadContextBar: () => <div className="q-ctx-foot" /> }));
 
+import { noteRepaired } from "@/features/threads/repaired";
 import { ThreadPane } from "./ThreadPane";
 
 // The screen's own production preload list, not a hand-written superset.
@@ -264,6 +265,30 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+describe("a conversation that was repaired (ADR-302)", () => {
+  const line = () =>
+    screen.queryByText(/takes messages again after the next start of rein on atlas/);
+  const run = (daemonBootId: string | undefined) => Object.assign(mock.state, { daemonBootId });
+  afterEach(() => {
+    run(undefined);
+  });
+
+  it("says over the message box that it takes messages after the next start", () => {
+    run("first");
+    const { unmount } = render(<ThreadPane threadId="thread_ui" />);
+    expect(line()).toBeNull();
+    act(() => noteRepaired("first", "thread_ui"));
+    expect(line()).not.toBeNull();
+    // What is typed is kept there as ever.
+    expect(composer()).toBeTruthy();
+    unmount();
+    // rein started again on that computer: it is a thread like any other.
+    run("second");
+    render(<ThreadPane threadId="thread_ui" />);
+    expect(line()).toBeNull();
+  });
 });
 
 describe("ThreadPane move ownership", () => {

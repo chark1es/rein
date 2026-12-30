@@ -171,6 +171,16 @@ impl Fixture {
             .expect("the project")
     }
 
+    async fn recover_projects(&self) {
+        let mut startup = crate::fs::startup::StartupPaths::default();
+        let pending =
+            registration::queue(self.import.journal.as_ref(), &self.projects, &mut startup).await;
+        startup.probe(std::iter::empty()).await;
+        pending
+            .finish(self.import.journal.as_ref(), &self.projects)
+            .await;
+    }
+
     async fn threads(&self) -> usize {
         let every = ThreadFilter::default();
         self.manager.list_threads(&every).await.len()
@@ -935,14 +945,8 @@ async fn importing_by_id_uses_the_rewind_shown_in_the_picker() {
         let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl");
         std::fs::rename(&original, &rewind).unwrap();
         if compressed {
-            let archive = input::compressed_copy(&rewind);
+            input::compressed_copy(&rewind);
             std::fs::remove_file(&rewind).unwrap();
-            if let Err(SkipReason::MissingDecoder) =
-                codex::peek(&archive, &Budget::new(MAX_FILE_BYTES))
-            {
-                fixture.manager.shutdown().await;
-                return;
-            }
         }
         fixture.codex(Some("T"), "Discarded", 300);
         let page = fixture.page(0, 10).await;
@@ -964,11 +968,6 @@ async fn plain_and_compressed_copies_share_one_session_and_claim() {
     let fixture = Fixture::new().await;
     let path = fixture.codex(Some("older"), "Port the importer", 300);
     let compressed = input::compressed_copy(&path);
-    if let Err(SkipReason::MissingDecoder) = codex::peek(&compressed, &Budget::new(MAX_FILE_BYTES))
-    {
-        fixture.manager.shutdown().await;
-        return;
-    }
     let found = fixture.find(Some("older")).await.unwrap();
     assert_eq!(found.file.candidate.path, compressed);
     assert_eq!(ids(&fixture.page(0, 10).await), ["older"]);
@@ -984,14 +983,10 @@ async fn a_bad_compressed_tail_cannot_claim_a_valid_head() {
     let path = fixture.codex(Some("damaged"), "Try again", 10);
     let compressed = input::compressed_copy(&path);
     std::fs::remove_file(&path).unwrap();
-    let found = match fixture.find(Some("damaged")).await {
-        Ok(found) => found,
-        Err(error) if error.message.contains("requires zstd") => {
-            fixture.manager.shutdown().await;
-            return;
-        }
-        Err(error) => panic!("{error:?}"),
-    };
+    let found = fixture
+        .find(Some("damaged"))
+        .await
+        .expect("zstd must decode the valid fixture");
     let data = std::fs::read(&compressed).unwrap();
     let mut broken = data.clone();
     broken.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
@@ -1282,7 +1277,7 @@ async fn a_restart_finishes_the_registration_after_the_import_commit() {
     let path = f.claude_in(&subfolder, "one", Some("one"), "Help", 10);
     let found = f.find(Some("one")).await.unwrap();
     let mut remaining = MAX_PROJECT_BYTES;
-    let request = prepare(
+    let (request, _) = prepare(
         &found.file,
         &f.import.host,
         &f.home,
@@ -1299,13 +1294,13 @@ async fn a_restart_finishes_the_registration_after_the_import_commit() {
     f.manager.shutdown().await;
     std::fs::remove_file(path).unwrap();
     f.import.journal = Arc::new(SqliteJournal::connect(&db).await.unwrap());
-    f.import.recover_projects().await;
+    f.recover_projects().await;
     let projects = f.projects.list().await;
     assert_eq!(projects.len(), 1);
     assert_eq!(normalise_path(Path::new(&projects[0].path)), f.workspace);
     assert_eq!(f.import.journal.list_threads().await.unwrap().len(), 1);
     f.projects.remove(&projects[0].id).await.unwrap();
-    f.import.recover_projects().await;
+    f.recover_projects().await;
     assert!(
         f.projects.list().await.is_empty(),
         "the user removed this project"
@@ -1324,8 +1319,149 @@ async fn completed_imports_never_restore_a_removed_project_on_startup() {
         }
         let projects = f.projects.list().await;
         f.projects.remove(&projects[0].id).await.unwrap();
-        f.import.recover_projects().await;
+        f.recover_projects().await;
         assert!(f.projects.list().await.is_empty());
         f.manager.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn a_removed_subfolder_preserves_the_conversation_and_reports_the_uncertainty() {
+    let f = Fixture::new().await;
+    std::fs::create_dir(f.workspace.join(".git")).unwrap();
+    let sub = f.workspace.join("old");
+    std::fs::create_dir(&sub).unwrap();
+    let path = f.claude("one", Some("one"), "Start", 10);
+    let body = std::fs::read_to_string(&path).unwrap();
+    let middle = serde_json::json!({"cwd":sub,"type":"user","message":{"content":"In old"}});
+    let back = serde_json::json!({"cwd":f.workspace,"type":"progress"});
+    std::fs::write(&path, format!("{body}{middle}\n{back}\n")).unwrap();
+    std::fs::remove_dir(sub).unwrap();
+
+    f.import_project().await;
+    let status = f.import.status().await.unwrap();
+    assert_eq!(status.imported, 1);
+    assert_eq!(status.warnings, [FOLDER_WARNING]);
+    assert_eq!(f.threads().await, 1);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_removed_linked_worktree_does_not_hide_the_last_usable_folder() {
+    let f = Fixture::new().await;
+    let worktree = f.home.join("linked");
+    let git = f.workspace.join(".git/worktrees/linked");
+    std::fs::create_dir_all(&git).unwrap();
+    std::fs::create_dir(&worktree).unwrap();
+    std::fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", git.display()),
+    )
+    .unwrap();
+    std::fs::write(git.join("commondir"), "../..\n").unwrap();
+    assert_eq!(checkout(&worktree).unwrap().path, f.workspace);
+    let path = f.codex(Some("one"), "Start", 10);
+    let body = std::fs::read_to_string(&path).unwrap();
+    let visit = serde_json::json!({"type":"turn_context","payload":{"cwd":worktree}});
+    let back = serde_json::json!({"type":"turn_context","payload":{"cwd":f.workspace}});
+    std::fs::write(&path, format!("{body}{visit}\n{back}\n")).unwrap();
+    std::fs::remove_dir_all(worktree).unwrap();
+    std::fs::remove_dir_all(git).unwrap();
+
+    let done = f.import(Some("one")).await;
+    assert_eq!(done.warnings, [FOLDER_WARNING]);
+    let meta = f.manager.thread_meta(&done.thread_id).await.unwrap();
+    assert_eq!(Path::new(&meta.workspace_path), f.workspace);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_invisible_claude_sidechain_cannot_claim_the_main_transcripts_id() {
+    let f = Fixture::new().await;
+    let main = f.claude("main", Some("shared"), "Main request", 200);
+    write(
+        &main.with_file_name("side.jsonl"),
+        &[serde_json::json!({
+            "type":"user", "sessionId":"shared", "isSidechain":true,
+            "cwd":f.workspace, "message":{"content":"Side request"}
+        })],
+        10,
+    );
+    let page = f.page(0, 10).await;
+    assert_eq!(ids(&page), ["shared"]);
+    assert_eq!(page.sessions[0].title.as_deref(), Some("Main request"));
+    assert_eq!(
+        f.find(Some("shared")).await.unwrap().file.candidate.path,
+        main
+    );
+    f.import_project().await;
+    assert_eq!(f.import.status().await.unwrap().imported, 1);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn refusing_a_replacement_refreshes_the_project_even_with_an_unchanged_stamp() {
+    let f = Fixture::new().await;
+    let other = f.home.join("code/web");
+    std::fs::create_dir(&other).unwrap();
+    let path = f.claude("copy", Some("T"), "Help", 10);
+    let stamp = std::fs::metadata(&path).unwrap();
+    let found = f.find(Some("T")).await.unwrap();
+    f.claude_in(&other, "copy", Some("T"), "Help", 10);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), stamp.len());
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_modified(stamp.modified().unwrap()).unwrap();
+    assert_eq!(
+        f.import.import_session(found).await.unwrap_err().code,
+        ProtoErrorCode::Conflict
+    );
+    let scan = f.import.scan().await;
+    assert_eq!(scan.projects.len(), 1);
+    let key = format!("path:{}", other.display());
+    assert_eq!(scan.projects[0].key, key);
+    // A second replacement cannot even be parsed. Clear that preview too.
+    let found = f
+        .import
+        .find_session(&key, Some("T"), &f.caller)
+        .await
+        .unwrap();
+    let body = std::fs::read(&path).unwrap();
+    std::fs::write(&path, vec![b' '; body.len()]).unwrap();
+    file.set_modified(stamp.modified().unwrap()).unwrap();
+    assert!(f.import.import_session(found).await.is_err());
+    assert!(f.import.scan().await.projects.is_empty());
+    assert_eq!(f.threads().await, 0);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_retires_removed_import_folders_but_keeps_unreachable_ones_pending() {
+    let f = Fixture::new().await;
+    let gone = f.home.join("removed");
+    let offline = f.home.join("offline/checkout");
+    let pool = f.import.journal.sql_pool().unwrap();
+    for path in [&f.workspace, &gone, &offline] {
+        sqlx::query("INSERT INTO daemon_pending_import_projects (root) VALUES (?)")
+            .bind(path.display().to_string())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    f.recover_projects().await;
+    let pending =
+        sqlx::query_scalar::<_, String>("SELECT root FROM daemon_pending_import_projects")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, [offline.display().to_string()]);
+    assert_eq!(f.projects.list().await.len(), 1);
+
+    // Creating another project at the deleted name must not register it.
+    std::fs::create_dir(&gone).unwrap();
+    std::fs::create_dir_all(&offline).unwrap();
+    f.recover_projects().await;
+    let registered = f.projects.list().await;
+    assert_eq!(registered.len(), 2);
+    assert_eq!(normalise_path(Path::new(&registered[1].path)), offline);
+    f.manager.shutdown().await;
 }

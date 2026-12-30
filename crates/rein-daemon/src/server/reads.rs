@@ -177,6 +177,7 @@ pub(super) enum Kind {
     Listing,
     Browse,
     Project,
+    CancelClone,
     Import,
     Forge,
     Tools,
@@ -205,6 +206,7 @@ impl<'a> Job<'a> {
             | FsRename { host, .. } => (Kind::Write, Some(host)),
             ScanSessionImports { host } | ImportSessions { host, .. } => (Kind::Import, Some(host)),
             BrowseDirectories { host, .. } => (Kind::Browse, Some(host)),
+            CancelProjectClone { host, .. } => (Kind::CancelClone, Some(host)),
             request if handlers::projects::host(request).is_some() => {
                 (Kind::Project, handlers::projects::host(request))
             }
@@ -333,9 +335,11 @@ pub(super) struct Work {
     active: Vec<Access>,
     pub(super) pages: Tail,
     projects: Tail,
+    cancel_slots: Arc<Semaphore>,
+    cancel_input: Arc<Semaphore>,
     slots: Arc<Semaphore>,
     requests: Arc<Semaphore>,
-    replies: Arc<Semaphore>,
+    pub(super) replies: Arc<Semaphore>,
     reviews: Arc<Semaphore>,
     pub(super) generation: watch::Sender<()>,
 }
@@ -348,6 +352,8 @@ impl Default for Work {
             active: Vec::new(),
             pages: None,
             projects: None,
+            cancel_slots: Arc::new(Semaphore::new(4)),
+            cancel_input: Arc::new(Semaphore::new(64 * 1024)),
             slots: Arc::new(Semaphore::new(32)),
             requests: Arc::new(Semaphore::new(BYTES)),
             replies: Arc::new(Semaphore::new(BYTES)),
@@ -363,6 +369,31 @@ type Permits = (
 );
 
 impl Work {
+    // Cancelling a known clone touches no registry state and cannot
+    // wait on an offline drive or compete with the ordinary read budget.
+    fn admit(&self, kind: Kind, size: usize) -> Option<Permits> {
+        let (slots, requests) = if matches!(kind, Kind::CancelClone) {
+            (&self.cancel_slots, &self.cancel_input)
+        } else {
+            (&self.slots, &self.requests)
+        };
+        Some((
+            slots.clone().try_acquire_owned().ok()?,
+            requests
+                .clone()
+                .try_acquire_many_owned(size.try_into().ok()?)
+                .ok()?,
+        ))
+    }
+
+    fn order(&mut self, kind: Kind) -> (Tail, Option<oneshot::Sender<()>>) {
+        match kind {
+            Kind::History => append(&mut self.pages),
+            Kind::Project => append(&mut self.projects),
+            _ => (None, None),
+        }
+    }
+
     pub(super) fn turn(&mut self, write: bool) -> Turn {
         self.active.retain(|item| item.root.has_changed().is_ok());
         let before = self
@@ -449,6 +480,7 @@ pub(super) fn busy(id: u64) -> String {
 // All requests which can wait on file order enter here or through Job.
 // Thread moves additionally require an account app or administrator.
 pub(super) struct Gate {
+    _request: Option<ActiveRequest>,
     state: AppState,
     origin: SessionOrigin,
     scope: rein_protocol::PairScope,
@@ -489,6 +521,12 @@ impl Gate {
             _ => None,
         };
         Ok(Self {
+            // Watches and downloads can live as long as the connection.
+            _request: if deferred(body) || Job::of(body).is_some() {
+                conn.state.track_request(body)
+            } else {
+                None
+            },
             state: conn.state.clone(),
             origin: conn.origin.clone(),
             scope: body.required_scope(),
@@ -544,23 +582,15 @@ impl Gate {
         self.permission_for(false)
     }
 
-    // An idempotent start runs once for all its callers (ADR-062). A new
-    // engine can join the start, but cannot receive the old engine's reply.
+    // The live session is required through ready_workspace, after waiting
+    // for earlier saves. From dispatch onwards a write can have made a
+    // partial change. Keep checking its grants, even between stack layers,
+    // but never abandon that change just because the viewer went away.
     pub(super) fn work_permission(&self, body: &ClientRequest) -> Option<Permission> {
-        let create = match body {
-            ClientRequest::StartOnPullRequest { thread, .. } => thread.as_ref(),
-            other => other,
-        };
-        self.permission_for(matches!(
-            create,
-            ClientRequest::CreateThread {
-                start_id: Some(_),
-                ..
-            }
-        ))
+        self.permission_for(durable_write(body))
     }
 
-    fn permission_for(&self, durable_start: bool) -> Option<Permission> {
+    fn permission_for(&self, durable: bool) -> Option<Permission> {
         if !self.origin.is_remote()
             && self.tx.paired.is_none()
             && matches!(self.account, handlers::forge::Account::None)
@@ -568,15 +598,14 @@ impl Gate {
             return None;
         }
         let state = self.state.clone();
-        let generation = self.generation.clone();
+        let session = (!durable).then(|| (self.generation.clone(), self.tx.paired.clone()));
         let origin = self.origin.clone();
         let scope = self.scope;
         let account_or_admin = self.account_or_admin;
         let recovery = self.recovery;
         let account = self.account.clone();
-        let paired = self.tx.paired.clone();
         Some(Permission::new(move || {
-            if !durable_start
+            if let Some((generation, paired)) = &session
                 && (!matches!(generation.has_changed(), Ok(false))
                     || paired.as_ref().is_some_and(|s| s.check_engine().is_err()))
             {
@@ -662,14 +691,79 @@ impl Gate {
     }
 
     pub(super) async fn answer(&self, id: u64, text: String) -> Result<(), ()> {
-        let room = self.tx.tx.reserve().await.map_err(|_| ())?;
+        self.enqueue(id, text, false, None).await
+    }
+
+    // Keep the byte charge through the last fragment or until the queued
+    // reply is dropped. A full queue can refuse a read, never a landed write.
+    async fn charged_reply<'a>(
+        &self,
+        id: u64,
+        mut text: String,
+        replies: &'a Semaphore,
+        write: bool,
+        bulk: bool,
+    ) -> Option<(tokio::sync::SemaphorePermit<'a>, oneshot::Receiver<()>)> {
+        if text.len() > BYTES {
+            text = error_frame(
+                id,
+                ProtoError::plain(
+                    ProtoErrorCode::InvalidRequest,
+                    "response exceeds the connection byte budget",
+                ),
+            );
+        }
+        let mut session = self.generation.clone();
+        let budget = match replies.try_acquire_many(text.len() as u32) {
+            Ok(permit) => permit,
+            Err(_) => {
+                if !write {
+                    text = busy(id);
+                }
+                tokio::select! {
+                    _ = session.changed() => return None,
+                    permit = replies.acquire_many(text.len() as u32) => permit.expect("connection budget"),
+                }
+            }
+        };
+        let (written, accepted) = oneshot::channel();
+        self.enqueue(id, text, bulk, Some(written)).await.ok()?;
+        Some((budget, accepted))
+    }
+
+    async fn enqueue(
+        &self,
+        id: u64,
+        text: String,
+        bulk: bool,
+        written: Option<oneshot::Sender<()>>,
+    ) -> Result<(), ()> {
+        let mut session = self.generation.clone();
+        let room = tokio::select! {
+            biased;
+            _ = session.changed() => return Err(()),
+            room = self.tx.tx.reserve() => room.map_err(|_| ())?,
+        };
         if let Err(e) = self.ready().await {
+            if !matches!(session.has_changed(), Ok(false)) {
+                return Err(());
+            }
             room.send(self.tx.reply(error_frame(id, e)));
             return Err(());
         }
         self.account.publish(&self.state, |result| match result {
             Ok(()) => {
-                room.send(self.reply(text));
+                room.send(if written.is_some() {
+                    Outbound::Reply {
+                        permission: self.permission(),
+                        text,
+                        paired: self.tx.paired.clone().map(Box::new),
+                        bulk,
+                        written,
+                    }
+                } else {
+                    self.reply(text)
+                });
                 Ok(())
             }
             Err(error) => {
@@ -678,6 +772,53 @@ impl Gate {
             }
         })
     }
+}
+
+// Only durable changes outlive the requesting session. Imports have
+// their own boundary after discovery in ImportService::start_checked.
+// Streams, interactive input and their queues always belong to the viewer.
+fn durable_write(body: &ClientRequest) -> bool {
+    use ClientRequest::*;
+    matches!(
+        body,
+        FsWrite { .. }
+            | FsCreate { .. }
+            | FsRename { .. }
+            | FsDelete { .. }
+            | FsRestore { .. }
+            | AddProject { .. }
+            | RenameProject { .. }
+            | RemoveProject { .. }
+            | SetProjectSettings { .. }
+            | StartProjectClone { .. }
+            | CancelProjectClone { .. }
+            | RetryDamagedThread { .. }
+            | CreateThread { .. }
+            | StartOnPullRequest { .. }
+            | RegenerateThreadTitle { .. }
+            | MoveThreadToComputer { .. }
+            | CancelThreadMove { .. }
+            | ClearWorktrees { .. }
+            | SetWorktreeSettings { .. }
+            | RestoreWorktree { .. }
+            | SetUpWorktree { .. }
+            | GitCommit { .. }
+            | GitPush { .. }
+            | GitFetch { .. }
+            | GitPull { .. }
+            | GitCreateBranch { .. }
+            | ForgeActOnPr { .. }
+            | ForgeOpenPr { .. }
+            | ForgeComment { .. }
+            | ForgeCommentIssue { .. }
+            | ForgeReply { .. }
+            | ForgeApplyPrLifecycle { .. }
+            | ForgeWritePr { .. }
+            | ForgeRestackPrs { .. }
+            | ForgeMergePrStack { .. }
+            | SkillsAddPackage { .. }
+            | InstallAcpRegistryAgent { .. }
+    )
 }
 
 pub(super) fn waits_for_saves(body: &ClientRequest) -> bool {
@@ -771,6 +912,8 @@ impl Connection {
         let view = self.git_view.clone();
         let limit = self.frame_limit();
         let permission = gate.work_permission(&body);
+        let write = durable_write(&body);
+        let replies = self.reads.replies.clone();
         // Reserve a settings ticket at admission, before any asynchronous work.
         enum Task {
             Worktree(handlers::worktrees::Deferred),
@@ -840,7 +983,12 @@ impl Connection {
                 }
             })
             .await;
-            let _ = gate.answer(id, outcome_frame(id, result, limit)).await;
+            if let Some((_budget, accepted)) = gate
+                .charged_reply(id, outcome_frame(id, result, limit), &replies, write, false)
+                .await
+            {
+                let _ = accepted.await;
+            }
         });
         None
     }
@@ -857,28 +1005,12 @@ impl Connection {
             Err(error) => return Some(error_frame(id, error)),
         };
         let work = &mut self.reads;
-        let Ok(slot) = work.slots.clone().try_acquire_owned() else {
+        let Some((slot, input)) = work.admit(kind, size) else {
             return Some(busy(id));
         };
-        let Ok(input) = work
-            .requests
-            .clone()
-            .try_acquire_many_owned(u32::try_from(size).ok().unwrap_or(u32::MAX))
-        else {
-            return Some(busy(id));
-        };
-        let (previous, done) = if matches!(kind, Kind::History) {
-            append(&mut work.pages)
-        } else if matches!(kind, Kind::Project) {
-            append(&mut work.projects)
-        } else {
-            (None, None)
-        };
-        let write = matches!(kind, Kind::Write | Kind::Project);
-        // A background clone outlives this socket. Its Files scope is
-        // still checked at every mutation, including final registration.
-        let permission =
-            gate.permission_for(matches!(&body, ClientRequest::StartProjectClone { .. }));
+        let (previous, done) = work.order(kind);
+        let write = durable_write(&body);
+        let permission = gate.work_permission(&body);
         let file_turn = workspace(&body).map(|path| (work.turn(write), path.to_owned()));
         let mut cancel = work.generation.subscribe();
         let reviews = work.reviews.clone();
@@ -927,7 +1059,7 @@ impl Connection {
                     Kind::Import => {
                         handlers::import::deferred(&state.import, body, || gate.check()).await
                     }
-                    Kind::Project => {
+                    Kind::Project | Kind::CancelClone => {
                         handlers::projects::deferred(state.projects.clone(), body).await
                     }
                     Kind::Browse => {
@@ -1025,62 +1157,18 @@ impl Connection {
             };
 
             drop(input);
-            let mut text = outcome_frame(id, outcome, limit);
-            let charge = text.len();
-            if charge > BYTES {
-                text = error_frame(
-                    id,
-                    ProtoError::plain(
-                        ProtoErrorCode::InvalidRequest,
-                        "response exceeds the connection byte budget",
-                    ),
-                );
-            }
-            // Never queue a large answer behind the byte limit. The one
-            // ordered write may wait for room so a save that landed is never
-            // reported as refused. Other readers can retry on overload.
-            let budget = match replies.try_acquire_many(text.len() as u32) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    if !write {
-                        text = busy(id);
-                    }
-                    tokio::select! {
-                        _ = cancel.changed() => return,
-                        bytes = replies.acquire_many(text.len() as u32) => bytes.expect("connection budget"),
-                    }
-                }
+            let text = outcome_frame(id, outcome, limit);
+            let Some((budget, accepted)) = gate
+                .charged_reply(id, text, &replies, write, matches!(kind, Kind::History))
+                .await
+            else {
+                return;
             };
-            let (written, accepted) = oneshot::channel();
-            let room = tokio::select! {
-                _ = cancel.changed() => return,
-                room = tx.tx.reserve() => match room {Ok(room)=>room,Err(_)=>return},
-            };
-            {
-                if let Err(error) = gate.ready().await {
-                    room.send(tx.reply(error_frame(id, error)));
-                    return;
-                }
-                gate.account.publish(&state, |result| {
-                    if let Err(error) = result {
-                        room.send(tx.reply(error_frame(id, error)));
-                        return;
-                    }
-                    room.send(Outbound::Reply {
-                        permission: gate.permission(),
-                        text,
-                        paired: tx.paired.clone().map(Box::new),
-                        bulk: matches!(kind, Kind::History),
-                        written: Some(written),
-                    });
-                });
-            }
             drop((access, done));
             // Hold the charge through the actual write, including a
             // fragmented reply. A replacement drops the old writer.
-            tokio::select! {
-                _ = cancel.changed() => return,
-                result = accepted => if result.is_err() { return; }
+            if accepted.await.is_err() || !matches!(cancel.has_changed(), Ok(false)) {
+                return;
             }
             drop(budget);
             if let Some((late, host, workspace, path, listing_id)) = pending {
@@ -1130,10 +1218,7 @@ impl Connection {
                         })
                         .is_ok()
                     {
-                        tokio::select! {
-                            _ = cancel.changed() => {},
-                            _ = accepted => {},
-                        }
+                        let _ = accepted.await;
                     }
                 }
             }
@@ -1145,6 +1230,32 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_has_room_and_no_predecessor_even_with_a_stuck_project_list() {
+        let mut work = Work::default();
+        let (_, held) = work.order(Kind::Project);
+        let _slots = work.slots.clone().try_acquire_many_owned(32).unwrap();
+        let _bytes = work
+            .requests
+            .clone()
+            .try_acquire_many_owned(BYTES as u32)
+            .unwrap();
+        let request = ClientRequest::CancelProjectClone {
+            host: rein_protocol::HostId::new("here"),
+            clone_id: "cln_running".into(),
+        };
+        let kind = Job::of(&request).unwrap().kind;
+        assert!(work.admit(kind, 100).is_some());
+        assert!(work.order(kind).0.is_none());
+        assert!(work.admit(Kind::Project, 100).is_none());
+        let mut next = work.order(Kind::Project).0.unwrap();
+        assert!(matches!(
+            next.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(held);
+    }
 
     #[tokio::test]
     async fn abandoned_reads_keep_the_worker_limit_until_the_syscall_returns() {

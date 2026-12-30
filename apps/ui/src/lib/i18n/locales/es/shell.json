@@ -18,6 +18,7 @@
     "stillStarting": "Todavía se está iniciando en {{host}}.",
     "stillStartingHint": "Obtener la rama puede tardar unos minutos. El hilo se abrirá aquí cuando esté listo; no hace falta iniciarlo de nuevo.",
     "stillStartingOfflineHint": "La conexión se cortó mientras se iniciaba. rein volverá a preguntar al servidor cuando se reconecte; no hace falta iniciarlo de nuevo.",
+    "otherComputerHint": "Ahora responde otro equipo en esta dirección, así que no se le ha enviado nada. rein volverá a preguntar cuando vuelva el primero; no hace falta iniciarlo de nuevo.",
     "goHome": "Volver al inicio",
     "chatTitle": "¿En qué trabajamos?"
   },
@@ -37,6 +38,7 @@
     "theHost": "el host",
     "mayNotHaveSent": "Puede que esto no haya llegado a {{host}}.",
     "mayNotHaveSentHint": "Si llegó, el hilo se actualiza aquí. Si no cambia nada, vuelve a intentarlo.",
+    "openThread": "Abrir hilo",
     "settle": "No se pudo resolver el hilo en {{host}}.",
     "pin": "No se pudo fijar el hilo en {{host}}.",
     "unpin": "No se pudo desfijar el hilo en {{host}}.",
@@ -739,6 +741,11 @@
     "memoryOnly": {
       "title": "Este dispositivo no puede guardar respuestas sin enviar.",
       "description": "Esperan la conexión solo mientras rein siga abierto."
+    },
+    "unread": {
+      "title": "No se puede leer un mensaje guardado en este dispositivo.",
+      "behind": "Sigue aquí. Lo que esperaba después en el mismo hilo no se envió, para que nada salga fuera de orden: Reintentar lo envía.",
+      "alone": "Sigue aquí. rein lo intentará de nuevo la próxima vez que se abra."
     },
     "notSent": {
       "title": "Una respuesta no se envió.",

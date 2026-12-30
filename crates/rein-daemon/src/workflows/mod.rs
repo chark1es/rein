@@ -502,6 +502,10 @@ impl WorkflowService {
         }
     }
 
+    pub(crate) fn has_drivers(&self) -> bool {
+        !lock(&self.inner.drivers).is_empty()
+    }
+
     /// Stops every driver and the runner. Runs keep their state: the next
     /// start resumes them.
     pub async fn shutdown(&self) {

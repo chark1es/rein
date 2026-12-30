@@ -26,6 +26,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { ThreadFindBar } from "@/features/threadFind/ThreadFindBar";
 import { ComputerMoveBanner } from "@/features/threads/ComputerMoveBanner";
 import { moveBlockReason } from "@/features/threads/computerMove";
+import { RepairedBar } from "@/features/threads/RepairedBar";
 import { RestartContinueBar } from "@/features/threads/RestartContinueBar";
 import { AutoResumeCards } from "@/features/usage/AutoResumeCard";
 import { UsageFooter } from "@/features/usage/UsageFooter";
@@ -372,6 +373,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       ) : null}
       {!moveReason ? (
         <>
+          <RepairedBar threadId={threadId} host={hostName} />
           <MissingWorktreeBar summary={summary} readStatus={isPhone} />
           <Composer summary={summary} />
         </>

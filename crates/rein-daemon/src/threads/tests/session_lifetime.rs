@@ -200,12 +200,14 @@ async fn agents_work_while_a_turn_or_a_background_agent_runs_and_nobody_is_asked
     })
     .await;
     assert!(manager.agents_working().await, "a background agent runs");
+    assert_eq!(manager.active_turns_and_session_work().await, (0, true));
     injector.emit(background(Vec::new(), Vec::new()));
     wait_for_waits(&manager, &thread_id, |waits, generation| {
         !waits.works_in_background(generation)
     })
     .await;
     assert!(!manager.agents_working().await);
+    assert_eq!(manager.active_turns_and_session_work().await, (0, false));
 
     // The gate holds this turn open.
     manager
@@ -519,6 +521,7 @@ async fn a_cron_job_keeps_an_idle_session_past_the_timeout_and_a_settle() {
         waits.crons_of(generation) == 1
     })
     .await;
+    assert_eq!(manager.active_turns_and_session_work().await, (0, true));
 
     manager.inner.tick().await;
     clock.advance(chrono::Duration::minutes(30));
@@ -642,9 +645,8 @@ async fn a_session_replaced_after_the_cron_ceiling_does_not_blame_the_ceiling() 
     assert!(!notice.contains("hours"), "{notice}");
 }
 
-/// A fresh run that could not start gives the conversation back, on disk too:
-/// a write of the thread while its old session ended had stored the row
-/// without it.
+/// A fresh run that could not start leaves the live session and its
+/// durable resume id intact even across another settings write.
 #[tokio::test]
 async fn a_failed_fresh_run_saves_the_conversation_it_gives_back() {
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -682,30 +684,19 @@ async fn a_failed_fresh_run_saves_the_conversation_it_gives_back() {
         .cloned()
         .expect("a live session");
 
-    // The old session's shutdown waits for this lock.
-    let ending = session.lock().await;
-    let run = {
-        let (manager, thread_id) = (manager.clone(), thread_id.clone());
-        tokio::spawn(async move {
-            manager
-                .send_message_fresh(&thread_id, "nightly".into(), None)
-                .await
-        })
-    };
-    assert!(
-        wait_until(|| handle
-            .try_lock()
-            .is_ok_and(|record| matches!(record.session, SessionSlot::None)))
+    manager.fail_next_append("disk full");
+    manager
+        .send_message_fresh(&thread_id, "nightly".into(), None)
         .await
-    );
+        .expect_err("the append failed");
+    assert!(Arc::ptr_eq(
+        handle.lock().await.live_session().unwrap(),
+        &session
+    ));
     manager
         .set_thread_continue_after_restart(&thread_id, false)
         .await
-        .expect("a write meanwhile");
-    assert_eq!(stored().await, None);
-    manager.fail_next_append("disk full");
-    drop(ending);
-    run.await.expect("run").expect_err("the append failed");
+        .expect("another write");
     assert_eq!(stored().await, resume_id);
     manager.shutdown().await;
 }

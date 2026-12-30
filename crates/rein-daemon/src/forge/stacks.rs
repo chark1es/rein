@@ -316,6 +316,9 @@ impl ForgeService {
             } else {
                 match now.merge_blocked {
                     Some(ForgeMergeBlock::Draft) => "is a draft",
+                    Some(ForgeMergeBlock::Reviews) if now.merge_methods.is_empty() => {
+                        "has reviews that could not all be read"
+                    }
                     Some(ForgeMergeBlock::Conflicts) => "conflicts with the layer below it",
                     _ if !now.merge_methods.contains(&method) => {
                         "cannot merge that way in this repository"
