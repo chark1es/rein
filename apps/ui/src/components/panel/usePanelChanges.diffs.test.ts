@@ -544,6 +544,16 @@ describe("a list that is behind", () => {
   });
 });
 
+it("counts the files of a revert whose changes were not shown yet", async () => {
+  const { result } = await shown({ wanted: "near" });
+  expect(result.current.planRevert()).toMatchObject({ unseen: 3, scope: "all" });
+  act(() => result.current.showNear(["a.ts"]));
+  await waitFor(() => expect(result.current.diffs["a.ts"]).toBeTruthy());
+  expect(result.current.planRevert()?.unseen).toBe(2);
+  expect(result.current.planRevert("a.ts")?.unseen).toBe(0);
+  expect(result.current.planRevert("b.ts")?.unseen).toBe(1);
+});
+
 describe("a file that is too large to show", () => {
   it.each([true, false])("is never reverted from here (versions named: %s)", async (named) => {
     mock.named = named;

@@ -145,6 +145,14 @@ describe("Changes Revert buttons", () => {
     expect(document.body.textContent).toContain("1 file is left out");
   });
 
+  it("says in the confirmation how many files' changes were never shown", async () => {
+    const other = { ...modified, path: "src/other.ts" };
+    const plan = { files: [modified, other], moved: 0, unseen: 1, scope: "all" };
+    await render(panel([modified, other], () => plan as unknown as RevertPlan));
+    await act(async () => revertAll()?.click());
+    expect(document.body.textContent).toContain("The changes in 1 of them were not shown here yet");
+  });
+
   it("turns off Revert for a file it cannot undo, says why, and keeps the rest", async () => {
     const planRevert = vi.fn(() => null);
     await render(panel([modified, created], planRevert));

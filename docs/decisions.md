@@ -22091,12 +22091,14 @@ That accident was also the only thing that kept the tab current.
    (`showsListed`), wherever the diff came from: the version it was made from has to be the listed one. A diff
    that names none is shown and not reverted by. With an older daemon the version it was asked for stands in, for a
    diff that was read here and not for one kept from before. While they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
-   and "Revert all" leaves it out and counts it. A file over the read limit is never shown: its one readable
+   and "Revert all" leaves it out and counts it. A file whose changes were not near the view yet is in it, and the
+   question before a revert says how many of those there are. A file over the read limit is never shown: its one readable
    side would look like the whole change. The panel says so and draws no line, and Revert leaves the file as it
    is, from the IDE as well and also one the turn created. It is asked for once more with the next list, as it can
    have grown only for a moment. A first load, or a reload after a revert, still switches Revert off until it lands.
 5. **A diff is read when it nears the view**, within one panel height, still four at a time on one connection, over all
-   comparisons: who scrolls on fast waits for a free place, and the newest go first. Until then the
+   comparisons: who scrolls on fast waits for a free place, and the newest go first. A request without an answer
+   gives its place up after three seconds, so that a folder that hangs holds back no other. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
    IDE (`diffPages.ts`).
 6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes
@@ -23022,11 +23024,15 @@ cannot show a completed question the program is still waiting on.
 - With `hello.terminal_paste_ack`, use 10 for a single frame or 12 for the last. The daemon
   returns `PtyPasteResult` (kind 12) on that stream and sequence, with one byte, 1 for accepted
   into the queue or 0 for refused. Only this viewer's following typing waits, from the gesture
-  through the clipboard read and confirmation. An empty clipboard releases it. Drop it on
+  through the clipboard read and confirmation. An empty clipboard releases it. Where the browser refuses
+  the read, wait 1.5 seconds more for its own paste event, which some webviews deliver late. Drop the typing on
   cancellation, ten seconds without a clipboard result, refusal, loss of the viewer or 20 seconds
-  without confirmation. Ctrl+C discards held typing and interrupts without waiting for either
+  without confirmation. A paste event within 1.5 seconds of a cancelled paste does not say whether it is that
+  one or a new one from a menu: offer it in a notice and paste nothing unasked. Ctrl+C discards held typing and interrupts without waiting for either
   result. If the send window is full, remove the queued paste and its following keys and abort
   any unfinished reservation before sending the interrupt. A complete paste cannot be retracted.
+  Accepted into the queue is not written: with the viewer, the daemon drops what still waits there. So when a
+  viewer is lost, the app also drops the typing that has not gone out yet behind any paste it sent, and says so.
   Older daemons receive the previous format, at most one unmarked frame if they cannot assemble parts.
 - Remove control characters except tabs and line breaks before xterm adds brackets. Repeat the
   check on the assembled bytes in the daemon, keeping only an outer bracket pair. Older apps

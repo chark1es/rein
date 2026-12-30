@@ -165,6 +165,8 @@ type InputItem = {
   sent: number;
 };
 
+const isPaste = (item: InputItem): boolean => !item.seq && (item.pasted || item.chunks.length > 1);
+
 /** The send window is full for now; the same frame can go a moment later. */
 function sendWindowFull(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
@@ -303,6 +305,8 @@ export class TerminalController {
   private inputBusySince: number | null = null;
   /** Release a refused paste before sending another key. */
   private pasteAbort: number | null = null;
+  /** A whole paste went out to this viewer. That it was taken does not say it was written. */
+  private pasteSent = false;
   private pasting = false;
   private reading: InputItem[] | null = null;
   private confirmation: {
@@ -613,6 +617,7 @@ export class TerminalController {
         }
         const result = this.sendFrame(item.bytes, 0);
         if (result !== "sent") return result;
+        this.pasteSent ||= isPaste(item);
         this.inputBusySince = null;
         this.input.shift();
         continue;
@@ -640,6 +645,7 @@ export class TerminalController {
         if (item.paste && !item.sent) item.started = Date.now();
         this.inputBusySince = null;
         item.sent += 1;
+        if (item.sent === item.chunks.length) this.pasteSent ||= isPaste(item);
         if (item.paste && confirm && item.sent === item.chunks.length) {
           this.input.shift();
           // A query answer is independent of typing. Keep it moving
@@ -714,7 +720,7 @@ export class TerminalController {
 
   /** Where the first paste that waits stands in the input, or -1. */
   private pasteStart(): number {
-    return this.input.findIndex((item) => !item.seq && (item.pasted || item.chunks.length > 1));
+    return this.input.findIndex(isPaste);
   }
 
   /** Ctrl+C cancels a paste at any stage, including a full send window. */
@@ -1246,7 +1252,10 @@ export class TerminalController {
     // paste slot. Never send its tail, an abort or a queued Enter to the
     // replacement: another program may be asking there by now. That goes for a
     // paste that waits, or is still read, as well. Keep the keys typed before one.
-    const start = this.pasteStart();
+    // The daemon drops with the viewer what it had not written yet, also a paste it
+    // took: whatever is typed and still here came after that one.
+    const start = this.pasteSent ? this.input.findIndex((item) => !item.seq) : this.pasteStart();
+    this.pasteSent = false;
     if (this.input[0]?.sent) this.dropInput();
     else if (start >= 0 || this.reading) {
       if (this.reading) this.clipboard.cancel();
