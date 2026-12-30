@@ -38,16 +38,12 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     let mut preview = None;
     // A copy's filename can be unrelated to its identity. Only use that
     // fallback after a bounded read establishes that no record has an id.
-    loop {
-        let Some(record) = budget.next_preview::<TranscriptRecord>(
-            &mut records,
-            head,
-            cwd.usable.is_some(),
-            has_visible && session_id.is_some(),
-        )?
-        else {
-            break;
-        };
+    while let Some(record) = budget.next_preview::<TranscriptRecord>(
+        &mut records,
+        head,
+        cwd.usable.is_some(),
+        has_visible && session_id.is_some(),
+    )? {
         if budget.past_preview() && cwd.usable.is_none() && preview.is_none() {
             preview = Some((
                 cwd.missing.len(),
