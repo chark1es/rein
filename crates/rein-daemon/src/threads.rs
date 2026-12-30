@@ -2206,6 +2206,8 @@ struct ThreadRecord {
     /// (ADR-228). A usage limit reported now is about the work they stopped,
     /// so it never arms an automatic resume.
     stopped_since_turn: bool,
+    /// One background writer is retrying the person's Stop hold.
+    retrying_stop: bool,
     /// Approvals and questions whose session left the slot or whose turn
     /// settled (ADR-196): nothing can answer them any more. Each is resolved
     /// on every client by the record's next append, and stays here until an
@@ -10726,6 +10728,7 @@ impl ThreadManager {
             native_orphans: Vec::new(),
             ended_crons: None,
             stopped_since_turn: false,
+            retrying_stop: false,
             dropped_approvals: Vec::new(),
             withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
@@ -11128,6 +11131,7 @@ impl ThreadManager {
             native_orphans: Vec::new(),
             ended_crons: None,
             stopped_since_turn: false,
+            retrying_stop: false,
             dropped_approvals: Vec::new(),
             withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
@@ -11805,6 +11809,7 @@ impl ThreadManager {
             native_orphans: Vec::new(),
             ended_crons: None,
             stopped_since_turn: false,
+            retrying_stop: false,
             dropped_approvals: Vec::new(),
             withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
@@ -15891,41 +15896,71 @@ impl ThreadManager {
         observed: Option<&TurnId>,
     ) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        // The person's Stop: nothing rein would start on its own (a
-        // subagent's wake) starts here until they write again (ADR-225).
-        // Marked before the stop, so a wake that comes due while it lands
-        // is held back too, and taken back if the Stop is refused.
-        let previous = {
-            let mut record = handle.lock().await;
-            if stale_stop(&record, observed) {
-                return Ok(());
-            }
-            record.meta.restart.stopped_at.replace(self.now())
-        };
-        match self.request_stop(handle.clone(), None, observed).await {
-            Ok(true) => {}
-            // Another turn started between the two locks: leave it alone.
-            Ok(false) => {
-                handle.lock().await.meta.restart.stopped_at = previous;
-                return Ok(());
-            }
+        let mut record = handle.lock().await;
+        if stale_stop(&record, observed) {
+            return Ok(());
+        }
+        // Mark and target the turn under the same lock. A wake cannot
+        // slip in, and a stale Stop never marks the following turn.
+        let now = self.now();
+        let previous = record.meta.restart.stopped_at.replace(now);
+        match self.request_stop_locked(handle.clone(), record, None).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
             Err(error) => {
-                handle.lock().await.meta.restart.stopped_at = previous;
+                // A refused wait release. A new send or Stop may already
+                // have replaced this mark while we were away.
+                let mut record = handle.lock().await;
+                if record.meta.restart.stopped_at == Some(now) {
+                    record.meta.restart.stopped_at = previous;
+                }
                 return Err(error);
             }
         }
-        if previous.is_none() {
-            // Not every Stop writes the thread (one that lands while the
-            // turn is already stopping, say), and a restart must keep the
-            // mark.
-            let mut record = handle.lock().await;
-            if record.meta.restart.stopped_at.is_some()
-                && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
-            {
-                tracing::warn!(%thread_id, %error, "a Stop's mark was not saved");
+        // The cancel has already been requested. Keep the hold in force
+        // even if both the request's append and this save fail.
+        let mut record = handle.lock().await;
+        if record.meta.restart.stopped_at.is_some()
+            && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
+        {
+            if !record.retrying_stop {
+                record.retrying_stop = true;
+                self.retry_stop_hold(&handle);
             }
+            return Err(ManagerError::Internal(format!(
+                "Stop was requested, but the hold on automatic work could not be saved. The daemon will retry. Automatic work may resume after a restart. {error}"
+            )));
         }
         Ok(())
+    }
+
+    /// Only save the current row. A message that lifted the hold while
+    /// storage was unavailable must never have it put back by a retry.
+    fn retry_stop_hold(&self, handle: &ThreadHandle) {
+        let inner = Arc::downgrade(&self.inner);
+        let handle = Arc::downgrade(handle);
+        tokio::spawn(async move {
+            let mut delay = Duration::from_millis(50);
+            loop {
+                tokio::time::sleep(delay).await;
+                let (Some(inner), Some(handle)) = (inner.upgrade(), handle.upgrade()) else {
+                    return;
+                };
+                let mut record = handle.lock().await;
+                if inner.closed.load(Ordering::Relaxed)
+                    || record.closed
+                    || record.meta.restart.stopped_at.is_none()
+                    || inner
+                        .emit(&mut record, Vec::new(), Vec::new())
+                        .await
+                        .is_ok()
+                {
+                    record.retrying_stop = false;
+                    return;
+                }
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+        });
     }
 
     /// Stops the running turn for rein itself (a parent agent cancelling its
@@ -15959,22 +15994,35 @@ impl ThreadManager {
         restart: Option<&TurnId>,
         observed: Option<&TurnId>,
     ) -> Result<bool, ManagerError> {
-        let mut record = handle.lock().await;
+        let record = handle.lock().await;
         if stale_stop(&record, observed) {
             return Ok(false);
         }
+        self.request_stop_locked(handle.clone(), record, restart)
+            .await?;
+        Ok(true)
+    }
+
+    /// Returns true when the Stop request itself saved the thread row.
+    /// A cancellation is still sent even when that append is refused.
+    async fn request_stop_locked(
+        &self,
+        handle: ThreadHandle,
+        mut record: record_lock::RecordGuard<'_>,
+        restart: Option<&TurnId>,
+    ) -> Result<bool, ManagerError> {
         if let Some(expected) = restart
             && record
                 .active
                 .as_ref()
                 .is_none_or(|active| &active.turn_id != expected)
         {
-            return Ok(true);
+            return Ok(false);
         }
         let Some(active) = record.active.as_ref() else {
             let thread_id = record.meta.thread_id.clone();
             drop(record);
-            return self.stop_waiting(&handle, &thread_id).await.map(|()| true);
+            return self.stop_waiting(&handle, &thread_id).await.map(|()| false);
         };
         let dispatch = active.dispatch.clone();
         if dispatch.stopping.swap(true, Ordering::SeqCst) {
@@ -15983,9 +16031,13 @@ impl ThreadManager {
             }
             if restart.is_none() && !record.meta.restart.queue_held {
                 record.meta.restart.queue_held = true;
-                self.inner.emit(&mut record, vec![], vec![]).await?;
+                if let Err(error) = self.inner.emit(&mut record, vec![], vec![]).await {
+                    tracing::warn!(%error, "could not publish the stopped queue");
+                    return Ok(false);
+                }
+                return Ok(true);
             }
-            return Ok(true);
+            return Ok(false);
         }
         let turn_id = active.turn_id.clone();
         let outcome = dispatch.stop();
@@ -15999,7 +16051,7 @@ impl ThreadManager {
         if outcome == StopOutcome::StoppedBeforeSend || !live {
             drop(record);
             self.finish_stopped_turn(handle, turn_id).await;
-            return Ok(true);
+            return Ok(false);
         }
         let manager = self.clone();
         let target = handle.clone();
@@ -16033,6 +16085,7 @@ impl ThreadManager {
         });
         if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
             tracing::warn!(%error, "could not publish Stop request");
+            return Ok(false);
         }
         Ok(true)
     }
@@ -22278,6 +22331,7 @@ impl Inner {
                 native_orphans: Vec::new(),
                 ended_crons: None,
                 stopped_since_turn: false,
+                retrying_stop: false,
                 dropped_approvals: Vec::new(),
                 withdrawn_answers: VecDeque::new(),
                 closed_tools: HashSet::new(),
@@ -38489,6 +38543,60 @@ mod tests {
         );
         assert!(manager.inner.threads.lock().await.is_empty());
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_stop_cancels_warns_and_retries_the_hold() {
+        let workspace = tempfile::tempdir().unwrap();
+        let host = HostId::new("host_test");
+        let journal = FlakyJournal::in_memory().await;
+        let (fake, cancels) = FakeHarness::with_events(running_script())
+            .with_ignored_interrupt()
+            .with_interrupt_count();
+        let manager = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "work"))
+            .await
+            .unwrap();
+        let thread = &created.thread_id;
+        wait_for_running_turn(&mut events).await;
+        journal.fail_next_appends(usize::MAX);
+        let error = manager.interrupt(thread).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("hold on automatic work could not be saved")
+        );
+        assert!(wait_until(|| cancels.get() == 1).await);
+        assert!(manager.stopped_by_person(thread).await);
+        assert!(
+            journal.list_threads().await.unwrap()[0]
+                .restart
+                .stopped_at
+                .is_none()
+        );
+        // A repeat on the already stopping turn must still report the
+        // storage error. The adapter has no further event to send.
+        assert!(manager.interrupt(thread).await.is_err());
+        journal.fail_next_appends(0);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = journal.list_threads().await.unwrap().remove(0);
+                if row.restart.stopped_at.is_some() {
+                    assert!(row.restart.queue_held);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cancels.get(), 1);
+        manager.shutdown().await;
+        let reopened = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+        assert!(reopened.stopped_by_person(thread).await);
+        reopened.shutdown().await;
     }
 
     /// ADR-225: the person's message ends their Stop's hold only in the append
