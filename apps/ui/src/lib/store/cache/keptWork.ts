@@ -39,6 +39,8 @@ const MAX_DELAY_MS = 2_000;
 export const KEPT_WORK_RETRY_MS = 15_000;
 /** How often what is too old is looked for, also while the app stays open. */
 export const KEPT_WORK_EXPIRY_MS = 60 * 60 * 1000;
+/** How long a claim holds. A window that is gone by then never sent what it claimed. */
+export const CLAIM_MS = 10_000;
 /** Waits before each new try at a first read the store refused. */
 const READ_RETRY_MS = [1_000, 4_000, 15_000] as const;
 
@@ -49,6 +51,9 @@ type IndexRow = CacheRow & {
   revision: string;
   size: number;
   updatedAt: number;
+  /** The window sending it, and since when ({@link KeptWork.claim}). */
+  takenBy?: string;
+  takenAt?: number;
 };
 type WorkRow = CacheRow & { value: unknown };
 
@@ -278,6 +283,11 @@ export type KeptWork<T> = {
   remove: (owner: WorkOwner, parts: readonly string[]) => void;
   /** Whether the last value written is stored, so that a reload finds it. */
   holds: (owner: WorkOwner, parts: readonly string[]) => boolean;
+  /**
+   * Claims entries for this window, to hand them on: whether each is still its
+   * to give. Not when another window claimed or removed it first.
+   */
+  claim: (owner: WorkOwner, entries: readonly (readonly string[])[]) => Promise<boolean[]>;
   /** Writes what waits; settles once each write landed or was refused. */
   flush: () => Promise<void>;
 };
@@ -317,6 +327,14 @@ export function createKeptWork<T>(
   let timer: ReturnType<typeof setTimeout> | null = null;
   /** When the oldest value that waits was written, until the next flush. */
   let waitingSince: number | null = null;
+
+  /** Whether another window is handing a row on; it is looked at again once the claim is over. */
+  function isTaken(row: IndexRow): boolean {
+    const left = (row.takenAt ?? 0) + CLAIM_MS - Date.now();
+    if (!row.takenBy || row.takenBy === page || left <= 0) return false;
+    setTimeout(() => void changedElsewhere(row.key).catch(() => undefined), left);
+    return true;
+  }
 
   const keyOf = ({ hostKey }: WorkOwner, parts: readonly string[]) =>
     JSON.stringify([hostKey, kind, ...parts]);
@@ -402,7 +420,7 @@ export function createKeptWork<T>(
       const index = work(await backend.getAll("workIndex"));
       const found = index.flatMap((row) => {
         const at = row.hostKey === owner.hostKey && !isExpired(row) ? partsOf(row.key) : null;
-        return at && parts.every((part, place) => at.parts[place] === part)
+        return at && parts.every((part, place) => at.parts[place] === part) && !isTaken(row)
           ? [{ row, rest: at.parts.slice(parts.length) }]
           : [];
       });
@@ -436,7 +454,13 @@ export function createKeptWork<T>(
       await backend.get<IndexRow>("workIndex", key),
       await backend.get<WorkRow>("work", key),
     ]);
-    if (pending.has(key) || row?.revision === seen.get(key)?.revision) return;
+    if (pending.has(key)) return;
+    if (row && isTaken(row)) {
+      seen.delete(key);
+      onElsewhere?.(at.hostKey, at.parts, null);
+      return;
+    }
+    if (row?.revision === seen.get(key)?.revision) return;
     seen.delete(key);
     const value = stored ? parse(stored.value) : null;
     if (onElsewhere?.(at.hostKey, at.parts, value) && row) {
@@ -491,6 +515,35 @@ export function createKeptWork<T>(
     holds(owner, parts) {
       const key = keyOf(owner, parts);
       return !pending.has(key) && seen.has(key) && owner.stillWanted();
+    },
+    async claim(owner, entries) {
+      await flush();
+      const keys = entries.map((parts) => keyOf(owner, parts));
+      let mine = keys.map(() => true);
+      const claimed = await inTurn(async ({ backend, fence }) => {
+        const names = namesOf(owner);
+        await fence.openScopes(names);
+        return backend.change("workIndex", (rows) => {
+          if (!owner.stillWanted() || !fence.allows(rows, names)) return null;
+          const all = work(rows);
+          const found = keys.map((key) => all.find((row) => row.key === key));
+          mine = found.map((row, place) => {
+            // Never stored: no other window knows of it.
+            if (!row) return !seen.has(keys[place] ?? "");
+            const isFree = !row.takenBy || row.takenBy === page;
+            return isFree || Date.now() - (row.takenAt ?? 0) >= CLAIM_MS;
+          });
+          const put = found.flatMap((row, place) => {
+            if (!row || !mine[place]) return [];
+            seen.set(row.key, { revision: row.revision, owner });
+            const taken = { ...row, takenBy: page, takenAt: Date.now() };
+            return [{ store: "workIndex" as const, row: taken }];
+          });
+          return { put };
+        });
+      });
+      if (claimed) tellWindows(keys.filter((_, place) => mine[place]));
+      return mine;
     },
     flush,
   };

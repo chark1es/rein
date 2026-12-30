@@ -213,7 +213,9 @@
     "elsewhere_other": "{{count, number}} 条评论属于其他差异来源，因此列在这里，并注明各自写于哪个来源。",
     "hidden_other": "{{count, number}} 条评论位于此差异未显示的行中。",
     "added_other": "已将 {{count, number}} 条审阅评论添加到草稿",
-    "addedBody": "在输入框中按下“发送”后才会发送。"
+    "addedBody": "在输入框中按下“发送”后才会发送。",
+    "sentElsewhere": "已从其他窗口发送",
+    "sentElsewhereBody": "这些评论已在那个窗口的草稿中，或已在那里删除。"
   },
   "workspace": {
     "filter": "筛选 {{name}}",

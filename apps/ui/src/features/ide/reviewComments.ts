@@ -174,8 +174,13 @@ const kept = createKeptWork<KeptReview>("ide-review", {
 
 /** Whose each thread is, by {@link threadKey}, once the connection said so. */
 const owners = new Map<string, WorkOwner>();
-/** Comments that went to the composer, whose kept copy waits for the draft to be stored. */
-const leaving = new Set<string>();
+/**
+ * Comments that went to the composer, and what a reload has to find of each
+ * until the draft that has them is stored.
+ */
+const leaving = new Map<string, Work[]>();
+/** Comments being asked for ({@link claimReviewComments}): a second press sends none twice. */
+const claiming = new Set<string>();
 
 /** Keeps one entry of a thread, or stops keeping it (null). */
 function keep(thread: string | null, parts: readonly string[], value: KeptReview | null): void {
@@ -228,6 +233,7 @@ type Work = { thread: string | null; parts: string[]; again: () => void };
 /** Everything of the threads that a reload has to find again. */
 function work(): Work[] {
   return [
+    ...[...leaving.values()].flat(),
     ...[...byThread].flatMap(([thread, comments]) =>
       comments.flatMap((comment) => {
         const edit = edits[comment.id];
@@ -263,6 +269,7 @@ function keepEdit(id: string): void {
 
 function holdsWork(): boolean {
   return (
+    leaving.size > 0 ||
     [...byThread.values()].some((comments) => comments.length > 0) ||
     [...drafts.values()].some((draft) => draft.text.trim().length > 0)
   );
@@ -365,6 +372,7 @@ onWorkForgotten((left) => {
     if (!left(owner)) continue;
     owners.delete(thread);
     dropThread(thread);
+    for (const [id, [entry]] of [...leaving]) if (entry?.thread === thread) leaving.delete(id);
   }
   emit();
 });
@@ -527,8 +535,9 @@ export function editReviewComment(id: string, text: string | null): void {
 
 /**
  * Takes a comment out of the pane. Its kept copy goes with it, or `once` its
- * text is safe elsewhere: until then a restart brings the comment back. Only
- * this comment's copy goes, however late that is.
+ * text is safe elsewhere: until then a restart brings the comment back, and
+ * the page asks before it is left when it could not. Only this comment's copy
+ * goes, however late that is.
  */
 export function deleteReviewComment(id: string, once?: Promise<unknown>): void {
   const thread = threadOf(id);
@@ -537,9 +546,13 @@ export function deleteReviewComment(id: string, once?: Promise<unknown>): void {
     leaving.delete(id);
     keep(thread, ["edit", id], null);
     keep(thread, ["comment", id], null);
+    askBeforeLeaving(holdsWork());
   };
   if (once) {
-    leaving.add(id);
+    leaving.set(
+      id,
+      work().filter((entry) => entry.parts[0] !== "draft" && entry.parts[1] === id),
+    );
     void once.then(forget, () => undefined);
   } else forget();
   const { [id]: _edit, ...rest } = edits;
@@ -551,11 +564,50 @@ export function deleteReviewComment(id: string, once?: Promise<unknown>): void {
   emit();
 }
 
+/** The comments with these ids as they are now. */
+function commentsNow(ids: ReadonlySet<string>): ReviewComment[] {
+  return [...byThread.values()].flat().filter((comment) => ids.has(comment.id));
+}
+
+/**
+ * The ones of a thread's comments this window may send: another window on the
+ * same thread may be sending them, or have sent them already. Those go from the
+ * pane. Answers at once where no other window can know them.
+ */
+export function claimReviewComments(
+  comments: readonly ReviewComment[],
+): ReviewComment[] | Promise<ReviewComment[]> {
+  const asked = comments.filter((comment) => !claiming.has(comment.id));
+  const [first] = asked;
+  const thread = first ? threadKey(first.computer, first.threadId) : "";
+  const owner = owners.get(thread);
+  if (!first || !owner) return asked;
+  for (const { id } of asked) claiming.add(id);
+  return kept
+    .claim(
+      owner,
+      asked.map(({ id }) => [first.threadId, "comment", id]),
+    )
+    .catch(() => asked.map(() => true))
+    .then((mine) => {
+      for (const { id } of asked) claiming.delete(id);
+      const lost = asked.filter(({ id }, place) => !mine[place] && !(id in edits));
+      if (lost.length > 0) {
+        const gone = new Set(lost.map(({ id }) => id));
+        const left = (byThread.get(thread) ?? []).filter(({ id }) => !gone.has(id));
+        byThread.set(thread, left);
+        emit();
+      }
+      return commentsNow(new Set(asked.filter((_, place) => mine[place]).map(({ id }) => id)));
+    });
+}
+
 /** Tests share this module; clear it between cases. What is kept stays, as after a reload. */
 export function resetReviewComments(): void {
   void kept.flush();
   owners.clear();
   leaving.clear();
+  claiming.clear();
   byThread.clear();
   drafts.clear();
   edits = NO_EDITS;

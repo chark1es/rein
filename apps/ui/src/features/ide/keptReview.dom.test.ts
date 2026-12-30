@@ -10,6 +10,7 @@ import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import { reachDaemon } from "@/test/workOwner";
 import {
   addReviewComment,
+  claimReviewComments,
   deleteReviewComment,
   editReviewComment,
   listReviewComments,
@@ -222,6 +223,51 @@ describe("review comments kept on this device", () => {
     stored();
     await restart();
     expect(words()).toEqual(["Written since."]);
+  });
+
+  it("still count as unsaved when neither they nor the draft could be stored", async () => {
+    await open();
+    idb.failWrites("rein-kept-work", "work");
+    const { id } = addReviewComment(input);
+    let stored: () => void = () => undefined;
+    deleteReviewComment(id, new Promise<void>((resolve) => (stored = resolve)));
+    expect(words()).toEqual([]);
+    await settled();
+    expect(leave()).toBe(true);
+    stored();
+    await settled();
+    expect(leave()).toBe(false);
+  });
+
+  it("are sent from one window only", async () => {
+    await open();
+    addReviewComment(input);
+    addReviewComment({ ...input, text: "Second." });
+    await settled();
+
+    // Another window on the same thread, which shows both.
+    vi.resetModules();
+    const other = await import("./reviewComments");
+    const modules = {
+      ...(await import("@/lib/store/cache/keptWork")),
+      ...(await import("@/lib/store/cache/instance")),
+    };
+    await other.restoreReviewComments(reachDaemon(HOST, null, "local", modules), thread);
+    const there = () => other.listReviewComments(thread, HOST);
+    expect(there()).toHaveLength(2);
+
+    // Pressed in both at once: only one of them gets each.
+    const [first] = listReviewComments(thread, HOST);
+    if (!first) throw new Error("no comment");
+    const mine = claimReviewComments([first]);
+    // A second press while the first is asked sends nothing twice.
+    expect(claimReviewComments([first])).toEqual([]);
+    const [here, theirs] = await Promise.all([mine, other.claimReviewComments(there())]);
+    expect([...here, ...theirs].map((comment) => comment.text).sort()).toEqual([
+      "Keep it const.",
+      "Second.",
+    ]);
+    await vi.waitFor(() => expect([...words(), ...there()]).toHaveLength(2));
   });
 
   it("go at sign-out, and are not written back from the page", async () => {

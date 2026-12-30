@@ -66,6 +66,7 @@ import { DiffView } from "./DiffView";
 import { computeDiff } from "./diff";
 import { languageLabel } from "./language";
 import {
+  claimReviewComments,
   deleteReviewComment,
   type ReviewComment,
   sendCommentsToDraft,
@@ -405,22 +406,35 @@ export function IdePane() {
 
   /** Adds every pending comment to the thread's draft; sending stays manual. */
   const sendReviewComments = useCallback(
-    (comments: ReviewComment[]) => {
-      if (!workspace?.threadId || comments.length === 0) return;
-      sendCommentsToDraft({
-        host: workspace.host,
-        threadId: workspace.threadId,
-        comments,
-        read: readThreadDraft,
-        write: writeThreadDraft,
-        stored: (host, target, revision) =>
-          drafts.slots.kept({ scope: "thread", host, target }, revision),
-        remove: deleteReviewComment,
-      });
-      pushToast({
-        title: i18n.t("ide:comments.added", { count: comments.length }),
-        description: i18n.t("ide:comments.addedBody"),
-      });
+    (asked: ReviewComment[]) => {
+      const { host, threadId: target } = workspace ?? {};
+      if (!host || !target || asked.length === 0) return;
+      const send = (comments: ReviewComment[]) => {
+        if (comments.length === 0) {
+          pushToast({
+            title: i18n.t("ide:comments.sentElsewhere"),
+            description: i18n.t("ide:comments.sentElsewhereBody"),
+          });
+          return;
+        }
+        sendCommentsToDraft({
+          host,
+          threadId: target,
+          comments,
+          read: readThreadDraft,
+          write: writeThreadDraft,
+          stored: (_host, _thread, revision) =>
+            drafts.slots.kept({ scope: "thread", host, target }, revision),
+          remove: deleteReviewComment,
+        });
+        pushToast({
+          title: i18n.t("ide:comments.added", { count: comments.length }),
+          description: i18n.t("ide:comments.addedBody"),
+        });
+      };
+      const mine = claimReviewComments(asked);
+      if (Array.isArray(mine)) send(mine);
+      else void mine.then(send);
     },
     [workspace],
   );
