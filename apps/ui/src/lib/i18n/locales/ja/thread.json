@@ -676,6 +676,7 @@
     "previous": "前の一致",
     "next": "次の一致",
     "close": "検索を閉じる"
+    "said": "{{total}} 件中 {{current}} 件目",
   },
   "projectActions": {
     "title": "プロジェクトのアクション",

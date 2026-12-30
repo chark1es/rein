@@ -34,6 +34,7 @@ import { useTranslation } from "react-i18next";
 import { Tip } from "@/components/ui/tooltip";
 
 import { MemorySavedRow, memorySave } from "@/features/memory/MemorySavedRow";
+import { closeRevealedRow, useRevealed } from "@/features/threadFind/store";
 import type { ToolCall } from "@/gen";
 import { type AnsiRun, ansiOutput } from "@/lib/ansiOutput";
 import { setBounded } from "@/lib/boundedMap";
@@ -99,16 +100,21 @@ export function useOpenRow(
   const [, rerender] = useReducer((count: number) => count + 1, 0);
   let open = openRows.get(key);
   if (open === undefined) {
-    open = fallback();
+    open = fallback?.() ?? false;
     // A row opened by its fallback stays open until the person closes it,
     // even when what made the fallback true changes later.
     if (open) rememberRow(key, true);
   }
+  const chosen = open;
+  const revealed = useRevealed(key, hasMatch);
+  const shown = chosen || revealed;
   const toggle = () => {
-    rememberRow(key, !open);
+    if (revealed) closeRevealedRow(key);
+    // One that only find had opened was closed all along.
+    if (chosen || !shown) rememberRow(key, !shown);
     rerender();
   };
-  return [open, toggle] as const;
+  return [shown, toggle] as const;
 }
 
 function isFailed(toolCall: ToolCall): boolean {
@@ -342,12 +348,11 @@ export const ToolCard = memo(function ToolCard({
   toolCall: ToolCall;
   /** The thread and turn the call belongs to, so its open state is its own. */
   scope?: string;
-  /** Find in thread has its current match here: shown open while it does. */
+  /** Find in thread has its current match here: opened for it. */
   reveal?: boolean;
 }) {
-  const [remembered, toggle] = useOpenRow(callKey(scope, toolCall));
+  const [open, toggle] = useOpenRow(callKey(scope, toolCall), { hasMatch: reveal });
   const save = memorySave(toolCall);
-  const open = remembered || reveal;
   const rowId = useId();
   const detailId = useId();
   const failed = isFailed(toolCall);
@@ -420,7 +425,7 @@ type ToolGroupProps = {
   calls: ToolCall[];
   /** The thread and turn the calls belong to, so their open state is their own. */
   scope?: string;
-  /** The call find in thread is showing; its fold opens while it does. */
+  /** The call find in thread is showing; its fold opens for it. */
   reveal?: string | null;
 };
 
@@ -453,18 +458,18 @@ export const ToolGroup = memo(function ToolGroup({
   calls: ToolCall[];
   /** The thread and turn the calls belong to, so their open state is their own. */
   scope?: string;
-  /** The call find in thread is showing; its fold opens while it does. */
+  /** The call find in thread is showing; its fold opens for it. */
   reveal?: string | null;
 }) {
   const { t } = useTranslation("thread");
   // A lone call the person opened stays open when the next call arrives and
   // folds it: the fold starts open until the person closes it.
-  const [folded, toggle] = useOpenRow(
-    `${scope}|group|${calls[0]?.tool_call_id ?? ""}`,
-    () => calls.length > 1 && calls.some((call) => openRows.get(callKey(scope, call)) === true),
-  );
+  const [expanded, toggle] = useOpenRow(`${scope}|group|${calls[0]?.tool_call_id ?? ""}`, {
+    fallback: () =>
+      calls.length > 1 && calls.some((call) => openRows.get(callKey(scope, call)) === true),
+    hasMatch: calls.some((call) => call.tool_call_id === reveal),
+  });
   const listId = useId();
-  const expanded = folded || calls.some((call) => call.tool_call_id === reveal);
 
   const only = calls.length === 1 ? calls[0] : undefined;
   if (only) {

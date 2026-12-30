@@ -700,6 +700,7 @@
     "previous": "Previous match",
     "next": "Next match",
     "close": "Close find"
+    "said": "Match {{current}} of {{total}}",
   },
   "projectActions": {
     "title": "Project actions",

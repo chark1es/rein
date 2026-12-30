@@ -724,6 +724,7 @@
     "previous": "Coincidencia anterior",
     "next": "Coincidencia siguiente",
     "close": "Cerrar búsqueda"
+    "said": "Coincidencia {{current}} de {{total}}",
   },
   "projectActions": {
     "title": "Acciones del proyecto",

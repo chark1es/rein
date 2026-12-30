@@ -101,6 +101,32 @@ describe("ThreadFindBar", () => {
     root.remove();
   });
 
+  it("reads out a search and a step, never a count that grew by itself (ADR-315)", async () => {
+    const root = document.createElement("div");
+    root.innerHTML = '<div class="q-stream"></div>';
+    const view = render(<ThreadFindBar threadId="th" turns={turns} root={root} />);
+    act(() => openThreadFind("th", "needle"));
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe("Match 1 of 3");
+
+    let changes = 0;
+    const observer = new MutationObserver((records) => {
+      changes += records.length;
+    });
+    observer.observe(status, { childList: true, characterData: true, subtree: true });
+    for (let index = 0; index < 5; index += 1) {
+      const more = message(301, "needle ".repeat(index + 1));
+      view.rerender(<ThreadFindBar threadId="th" turns={[...turns, more]} root={root} />);
+    }
+    await act(async () => undefined);
+    expect(screen.getByText("1 of 8")).toBeTruthy();
+    expect(changes).toBe(0);
+
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    expect(status.textContent).toBe("Match 2 of 8");
+    observer.disconnect();
+  });
+
   it("leaves the reader where they scrolled while a reply streams", async () => {
     const rows = recordRows();
     const root = document.createElement("div");
