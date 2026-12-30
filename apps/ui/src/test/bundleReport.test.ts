@@ -255,6 +255,20 @@ console.log(typeof load);\n`,
     });
   }
 
+  it("rejects feature code pulled into startup by shell controls and account cleanup", () => {
+    const modules = [
+      "src/features/attachments/blobCache.ts",
+      "src/features/worktrees/RunSetup.tsx",
+      "src/features/mcp/store.ts",
+      "src/features/notifications/devicePush.ts",
+      "src/styles/threadDetails.css",
+      "src/lib/promptStash.ts",
+    ];
+    const result = report(startupWith(modules));
+    expect(result.status).toBe(1);
+    for (const path of modules) expect(result.err).toContain(path);
+  });
+
   it.each([
     ["the { ns } option", `export const label = () => i18n.t("page.label", { ns: "settings" });\n`],
     ["getFixedT", `export const t = i18n.getFixedT(null, "settings");\n`],
