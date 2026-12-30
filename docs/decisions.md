@@ -23958,8 +23958,10 @@ unmarked older partial clones and any folder with other entries for manual inspe
 Recheck Files access after waits and before creating, initializing or registering a project.
 
 Registry changes keep their arrival order. Clone cancellation has reserved capacity
-and can pass a waiting project list. If reading remote names takes more than 300 ms,
-return the registered projects and try the optional names again on the next request.
+and can pass a waiting project list. Read up to four remote names concurrently.
+After 300 ms return completed names and use the last known name for each unavailable
+project id. Keep those names in memory only. A successful read with no remote clears
+the previous name.
 
 Simultaneous identical editor reads and directory listings share only the running operation.
 A caller waiting for room has the same 15-second deadline as other reads.

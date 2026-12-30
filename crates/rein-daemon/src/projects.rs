@@ -109,6 +109,8 @@ pub struct ProjectService {
     host: HostId,
     home: PathBuf,
     projects: Mutex<Vec<Project>>,
+    // Remote names belong to the host and are never persisted in projects.json.
+    repository_names: std::sync::Mutex<BTreeMap<String, String>>,
     /// The managed folder the person chose; `None` is `~/rein`.
     managed_root: std::sync::Mutex<Option<PathBuf>>,
     clones: std::sync::Mutex<BTreeMap<String, CloneJob>>,
@@ -157,6 +159,7 @@ impl ProjectService {
             host,
             home,
             projects: Mutex::new(file.projects),
+            repository_names: Default::default(),
             unfinished: std::sync::Mutex::new(unfinished),
             managed_root: std::sync::Mutex::new(file.managed_root.map(PathBuf::from)),
             clones: std::sync::Mutex::new(BTreeMap::new()),
@@ -238,6 +241,32 @@ impl ProjectService {
     /// Registered projects, oldest first.
     pub async fn list(&self) -> Vec<Project> {
         self.projects.lock().await.clone()
+    }
+
+    pub(crate) fn known_repository(&self, id: &str) -> Option<String> {
+        lock(&self.repository_names).get(id).cloned()
+    }
+
+    pub(crate) fn remember_repository(&self, project: &Project) {
+        let mut names = lock(&self.repository_names);
+        if let Some(name) = &project.repo {
+            names.insert(project.id.clone(), name.clone());
+        } else {
+            names.remove(&project.id);
+        }
+    }
+
+    fn describe(&self, mut project: Project) -> Project {
+        if project.git {
+            match repo::read_key(Path::new(&project.path)) {
+                Ok(name) => {
+                    project.repo = name;
+                    self.remember_repository(&project);
+                }
+                Err(_) => project.repo = self.known_repository(&project.id),
+            }
+        }
+        project
     }
 
     /// Adds a project, creating or cloning its folder first when asked.
@@ -404,7 +433,7 @@ impl ProjectService {
         }) {
             let existing = existing.clone();
             drop(projects);
-            return Ok(repo::described(existing));
+            return Ok(self.describe(existing));
         }
         let mut next = projects.clone();
         next.push(project.clone());
@@ -420,7 +449,7 @@ impl ProjectService {
         // add, a finished clone and a clone that reopened a folder alike, so
         // a client groups it with the same repository on other computers
         // without listing again. The stored list keeps none; it is read anew.
-        Ok(repo::described(project))
+        Ok(self.describe(project))
     }
 
     fn check_checkout(&self, path: &Path) -> Result<(), ProtoError> {
@@ -1047,7 +1076,7 @@ impl ProjectService {
         self.save(&next)?;
         *projects = next;
         drop(projects);
-        Ok(repo::described(project))
+        Ok(self.describe(project))
     }
 
     /// Removes one project from the list. The folder is kept.
@@ -1061,6 +1090,7 @@ impl ProjectService {
         }
         self.save(&next)?;
         *projects = next;
+        lock(&self.repository_names).remove(project_id);
         Ok(())
     }
 
@@ -1834,6 +1864,44 @@ mod tests {
             let reopened = service(data.path(), home.path());
             assert_eq!(reopened.list().await.len(), 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shared_git_config_is_read_but_cannot_authorize_cleanup() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = canonical(home.path()).unwrap().join("checkout");
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        let config = data.path().join("shared");
+        std::os::unix::fs::symlink(&config, path.join(".git/config")).unwrap();
+        let service = service(data.path(), home.path());
+        let open = || {
+            service.add(
+                ProjectSource::Existing {
+                    path: path.display().to_string(),
+                },
+                None,
+            )
+        };
+        std::fs::write(
+            &config,
+            "[remote \"origin\"]\n url = https://github.com/acme/api\n",
+        )
+        .unwrap();
+        let project = open().await.unwrap();
+        assert_eq!(project.repo.as_deref(), Some("github.com/acme/api"));
+        assert_eq!(service.known_repository(&project.id), project.repo);
+        std::fs::write(&config, "[rein]\n incomplete = mine\n").unwrap();
+        assert_eq!(open().await.unwrap_err().code, ProtoErrorCode::Conflict);
+        assert!(!discard_partial(&Unfinished {
+            path: path.clone(),
+            owner: "mine".into(),
+            fresh: true
+        }));
+        std::fs::write(&config, vec![b' '; 1024 * 1024 + 1]).unwrap();
+        assert!(open().await.is_err());
+        assert!(config.is_file());
     }
 
     /// Every project the service hands back names its repository, the way a

@@ -3986,9 +3986,10 @@ pub(crate) fn read_bounded_following(path: &Path) -> Option<Vec<u8>> {
     read_metadata(path, true, MAX_METADATA_BYTES)
 }
 
-/// A repository configuration can contain many remotes and branches.
+/// Follow a shared Git config only to a bounded regular file. Cleanup
+/// uses `read_bounded` instead, as a link proves no ownership.
 pub(crate) fn read_config(path: &Path) -> Option<Vec<u8>> {
-    read_metadata(path, false, 1024 * 1024)
+    read_metadata(path, true, 1024 * 1024)
 }
 
 /// Reads a small regular file without ever blocking in `open`.
