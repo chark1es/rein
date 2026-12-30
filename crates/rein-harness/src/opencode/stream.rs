@@ -525,11 +525,21 @@ async fn reconcile_once(
     // fresh start. While active it may itself be waiting for an approval
     // lost during the gap, so continue through the normal permission reads.
     let mut turn_end = None;
+    let mut idle_read = None;
     if let Some(probe) = &probe {
-        if checking && !active.contains(&own) {
+        if !active.contains(&own) {
             let mut parser = lock(&ctx.parser);
-            if parser.turn_probe().as_ref() != Some(probe) || !parser.mark_ending(&own, probe) {
+            if parser.turn_probe().as_ref() != Some(probe) {
                 return Ok(Vec::new());
+            }
+            if checking {
+                parser.mark_ending(&own, probe);
+            } else {
+                // Sending into an idle inbox can start a separate execution.
+                // Hold admission until this result is applied or abandoned.
+                let read = Arc::new(());
+                parser.idle_read = Some((probe.clone(), Arc::downgrade(&read)));
+                idle_read = Some(read);
             }
         }
         turn_end = ctx.turn_history(&own, probe, Some(&mut active)).await?;
@@ -546,6 +556,9 @@ async fn reconcile_once(
                 }
                 return Ok(events);
             }
+        }
+        if turn_end.is_none() {
+            drop(idle_read.take());
         }
         if turn_end.is_none() && !active.contains(&own) {
             tracing::warn!(
@@ -2691,6 +2704,33 @@ mod tests {
         assert_eq!(server.count("/api/session/ses_own/message"), HISTORY_READS);
         assert!(ended(&events).is_empty(), "{events:?}");
         assert_eq!(lock(&ctx.parser).turn_probe(), Some(current));
+    }
+
+    #[tokio::test]
+    async fn idle_history_blocks_steering_only_until_the_read_is_abandoned() {
+        let reading = Arc::new(tokio::sync::Notify::new());
+        let notify = reading.clone();
+        let server = fake(Arc::new(move |path, _| match path {
+            "/api/session/active" => Reply::Json(200, json!({"data":{}})),
+            "/api/session/ses_own/message" => {
+                notify.notify_one();
+                Reply::Hang
+            }
+            _ => page(vec![]),
+        }))
+        .await;
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let ctx = history_context(parser, &server);
+        let mut read = Box::pin(reconcile_now(&ctx));
+        tokio::select! {
+            _ = reading.notified() => {},
+            _ = &mut read => panic!("expected a pending history read"),
+        }
+        assert!(lock(&ctx.parser).turn_ended());
+        drop(read);
+        assert!(!lock(&ctx.parser).turn_ended());
     }
 
     #[tokio::test]

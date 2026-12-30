@@ -144,6 +144,8 @@ pub struct OpenCodeParser {
     pub(super) admission: crate::admission::Admission,
     /// An inbox read cannot rule out a POST still on its way.
     pub(super) steer_write: std::sync::Weak<()>,
+    // A read of an idle turn can be cancelled by a reconnect or timeout.
+    pub(super) idle_read: Option<(TurnProbe, std::sync::Weak<()>)>,
     session_id: Option<String>,
     model: Option<String>,
     started: bool,
@@ -306,6 +308,7 @@ impl OpenCodeParser {
             declined_forms: Vec::new(),
             declining: HashMap::new(),
             admission: crate::admission::Admission::persistent_inbox(),
+            idle_read: None,
             steer_write: std::sync::Weak::new(),
             pending_limit: None,
             progress: crate::progress::ProgressThrottle::default(),
@@ -756,7 +759,11 @@ impl OpenCodeParser {
     /// written now would not join it, and OpenCode would run it as a turn of
     /// its own.
     pub(super) fn turn_ended(&self) -> bool {
-        self.ending || (self.turn_done && !self.admission.holds())
+        self.ending
+            || (self.turn_done && !self.admission.holds())
+            || self.idle_read.as_ref().is_some_and(|(probe, read)| {
+                read.upgrade().is_some() && self.turn_probe().as_ref() == Some(probe)
+            })
     }
 
     /// Stop accepting new steers before waiting for missing history. The
