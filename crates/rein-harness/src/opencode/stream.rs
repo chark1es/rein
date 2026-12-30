@@ -324,10 +324,10 @@ impl EventStream {
                     }
                     // An idle that asked for a reconcile while this one ran
                     // gets its own: this one may have read too early.
-                    if lock(&self.ctx.parser).take_reconcile_request() {
+                    if let Some(wait) = lock(&self.ctx.parser).take_reconcile_request() {
                         pending = Some(Box::pin(reconcile(
                             self.ctx.clone(),
-                            self.ctx.timing.settle,
+                            self.ctx.timing.settle.saturating_mul(wait),
                         )));
                     }
                     continue;
@@ -406,10 +406,12 @@ impl EventStream {
                     return Followed::Stop;
                 }
             }
-            if pending.is_none() && lock(&self.ctx.parser).take_reconcile_request() {
+            if pending.is_none()
+                && let Some(wait) = lock(&self.ctx.parser).take_reconcile_request()
+            {
                 pending = Some(Box::pin(reconcile(
                     self.ctx.clone(),
-                    self.ctx.timing.settle,
+                    self.ctx.timing.settle.saturating_mul(wait),
                 )));
             }
         }
@@ -475,21 +477,23 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
 
     // A terminal event without a reliable identity arrived. A busy
     // session still belongs to the newer turn. Recheck until idle or a
-    // fresh start, without blocking the stream or reading all approvals.
+    // fresh start. While active it may itself be waiting for an approval
+    // lost during the gap, so continue through the normal permission reads.
     if checking && let Some(probe) = &probe {
         if active.contains(&own) {
-            return Ok(lock(&ctx.parser).confirm_status(probe, true));
-        }
-        {
-            let mut parser = lock(&ctx.parser);
-            if parser.turn_probe().as_ref() != Some(probe) || !parser.mark_ending(&own, probe) {
-                return Ok(Vec::new());
+            lock(&ctx.parser).confirm_status(probe, true);
+        } else {
+            {
+                let mut parser = lock(&ctx.parser);
+                if parser.turn_probe().as_ref() != Some(probe) || !parser.mark_ending(&own, probe) {
+                    return Ok(Vec::new());
+                }
             }
+            if let Ok(Some(end)) = ctx.history_end(&own, Some(probe.since_ms)).await {
+                return Ok(lock(&ctx.parser).settle_from_history(probe, &end));
+            }
+            return Ok(lock(&ctx.parser).confirm_status(probe, false));
         }
-        if let Ok(Some(end)) = ctx.history_end(&own, Some(probe.since_ms)).await {
-            return Ok(lock(&ctx.parser).settle_from_history(probe, &end));
-        }
-        return Ok(lock(&ctx.parser).confirm_status(probe, false));
     }
 
     let mut turn_end = None;
@@ -2059,6 +2063,53 @@ mod tests {
             ended(&parser.push_value(&durable("session.execution.succeeded", 24))),
             [TurnStatus::Completed]
         );
+    }
+
+    #[tokio::test]
+    async fn a_busy_execution_still_recovers_an_approval_after_an_ambiguous_end() {
+        let fake = fake(Arc::new(|path, nth| match path {
+            "/api/event" => Reply::Events {
+                events: vec![connected(), own("session.execution.started"),
+                    json!({"type":"session.execution.succeeded","created":50,"data":{"sessionID":OWN}})],
+                hold: true,
+            },
+            "/api/session/active" => Reply::Json(200, json!({"data":{OWN:{"type":"running"}}})),
+            "/api/session/ses_own/permission" if nth > 1 => Reply::Json(200, json!({"data":[
+                {"id":"missed", "sessionID":OWN, "action":"edit", "resources":["a.rs"]}
+            ]})),
+            _ => Reply::Json(200, json!({"data":[]})),
+        })).await;
+        let mut running = follow_with(
+            &fake.url,
+            Some(100),
+            StreamTiming {
+                silence: Duration::from_secs(30),
+                ..timing()
+            },
+        );
+        let approved = |event: &HarnessEvent| {
+            matches!(event,
+            HarnessEvent::ApprovalRequested { approval_id, .. } if approval_id == "missed")
+        };
+        let events = collect(&mut running.rx, Duration::from_secs(5), approved).await;
+        assert!(events.iter().any(approved), "{events:?}");
+        assert!(ended(&events).is_empty());
+    }
+
+    #[test]
+    fn busy_checks_back_off_until_a_fresh_end() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let end = json!({"type":"session.execution.failed","created":50,"data":{"sessionID":OWN}});
+        parser.push_value(&end);
+        let probe = parser.turn_probe().unwrap();
+        for delay in [1, 2, 4, 8, 16, 16] {
+            assert_eq!(parser.take_reconcile_request(), Some(delay));
+            assert!(parser.confirm_status(&probe, true).is_empty());
+        }
+        parser.push_value(&end);
+        assert_eq!(parser.take_reconcile_request(), Some(1));
     }
 
     #[tokio::test]

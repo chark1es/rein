@@ -155,6 +155,7 @@ pub struct OpenCodeParser {
     sending: bool,
     sent: bool,
     status_errors: u8,
+    busy_checks: u8,
     /// The error of a failed step or compaction in this execution. Neither
     /// ends the execution (OpenCode may retry or continue), but a later
     /// `session.execution.failed` without an error of its own reports it.
@@ -262,6 +263,7 @@ impl OpenCodeParser {
             sending: false,
             sent: false,
             status_errors: 0,
+            busy_checks: 0,
             turn_error: None,
             turn_open: false,
             turn_generation: 0,
@@ -339,6 +341,7 @@ impl OpenCodeParser {
             // before the POST has even reached the server.
             self.require_history =
                 self.recovered && !self.execution_seen && self.messages.is_empty();
+            self.busy_checks = 0;
             self.unconfirmed = Some(value.clone());
             self.ending = true;
             return Vec::new();
@@ -538,6 +541,7 @@ impl OpenCodeParser {
             // idle check later can recover its real end from history, but
             // can never revive the discarded outcome.
             self.status_errors = 0;
+            self.busy_checks = (self.busy_checks + 1).min(4);
             self.require_history = true;
             self.ending = false;
             return Vec::new();
@@ -697,10 +701,13 @@ impl OpenCodeParser {
         Some(HarnessEvent::TextDelta { text })
     }
 
-    /// Whether the event stream should reconcile with OpenCode: it went idle
-    /// with a started execution and no end seen. Taking it clears it.
-    pub(super) fn take_reconcile_request(&mut self) -> bool {
-        std::mem::take(&mut self.wants_reconcile) || self.checking_end()
+    /// A fresh idle needs a prompt read. For a still-running execution
+    /// double the delay between checks, up to sixteen settle intervals.
+    pub(super) fn take_reconcile_request(&mut self) -> Option<u32> {
+        if std::mem::take(&mut self.wants_reconcile) {
+            return Some(1);
+        }
+        self.checking_end().then(|| 1 << self.busy_checks)
     }
 
     /// Settles the open turn `probe` from OpenCode's history: the same end
