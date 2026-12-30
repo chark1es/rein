@@ -5003,6 +5003,21 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     }
   });
 
+  it("offers no Stop for a thread that only waits while the link is down, however briefly", () => {
+    const waiting = {
+      agent_state: "waiting" as const,
+      active_turn_id: null,
+      waits: [{ kind: "pull_request", repository: "a/b", number: 1 }],
+    } as unknown as Partial<ThreadSummary>;
+    renderComposer({ ...runningTurn, ...waiting });
+    // There is no turn to name, but the request goes out at once.
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    cleanup();
+    mock.state.connection = { status: "degraded", downSince: Date.now() };
+    renderComposer({ ...runningTurn, ...waiting });
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+
   it("says at once when the client gave up", () => {
     mock.state.connection = { status: "offline" };
     renderComposer(runningTurn);

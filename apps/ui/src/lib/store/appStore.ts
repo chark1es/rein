@@ -6911,6 +6911,16 @@ export async function interruptThread(threadId: ThreadId): Promise<void> {
   // The Stop names the turn the person saw, so one resent after a dropped
   // connection never stops the turn that took its place (ADR-210).
   const turnId = observedTurn(threadId);
+  // One that names no turn (it only ends a wait) would wait for the reconnect
+  // and then stop whatever runs by then (ADR-297): it is not kept.
+  if (turnId === null && !connectionOnline(key)) {
+    pushToast({
+      variant: "error",
+      title: i18n.t("shell:threadActions.interrupt", { host: threadHost(threadId) }),
+      description: i18n.t("shell:errors.notConnected.hint"),
+    });
+    return;
+  }
   await runThreadAction(threadId, "interrupt", {
     type: "interrupt",
     thread_id: threadId,

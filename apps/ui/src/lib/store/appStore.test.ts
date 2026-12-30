@@ -1680,6 +1680,34 @@ describe("actions cut off by a dropped connection (ADR-210)", () => {
     expect(approvalStatus("thread_replayed")).toBe("resolved");
   });
 
+  it("send a Stop that names no turn only while the computer is connected (ADR-297)", async () => {
+    const link = (status: "online" | "degraded") => {
+      const state = getState();
+      store.setState({ ...state, connection: { ...state.connection, status } });
+    };
+    const before = getState().connection;
+    try {
+      // It only ends a wait: after a reconnect it would stop whatever runs then.
+      seedThread("thread_waits");
+      link("degraded");
+      await interruptThread("thread_waits");
+      expect(sentBodies()).toEqual([]);
+      expect(getState().pendingActions.thread_waits).toBeUndefined();
+      link("online");
+      await interruptThread("thread_waits");
+      expect(sentBodies()).toEqual([{ type: "interrupt", thread_id: "thread_waits" }]);
+
+      // One that names its turn is safe to hold.
+      fake.request.mockClear();
+      seedThread("thread_runs", { active_turn_id: "turn_seen" });
+      link("degraded");
+      await interruptThread("thread_runs");
+      expect(sentBodies()).toHaveLength(1);
+    } finally {
+      store.setState({ ...getState(), connection: before });
+    }
+  });
+
   it("name the turn a Stop is for", async () => {
     seedThread("thread_stop", { active_turn_id: "turn_seen" });
     await interruptThread("thread_stop");

@@ -1741,7 +1741,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // drop it from view. Enter never presses it: an empty box sends nothing.
   const hasContent =
     text.trim().length > 0 || attachments.tasks.length > 0 || references.length > 0;
-  const showStop = !hasContent && !editing && canStopTurn(summary, { stale, hostOnline });
+  // Without a turn to name, a Stop held for the reconnect could end another one.
+  const stopNow = online || !!summary.active_turn_id;
+  const showStop =
+    !hasContent && !editing && stopNow && canStopTurn(summary, { stale, hostOnline });
   const stopLabel = stopping ? t("thread:header.stopping") : t("thread:header.stop");
   const stopButton = showStop ? (
     <button
