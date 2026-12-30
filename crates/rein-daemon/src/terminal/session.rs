@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -277,6 +277,7 @@ pub struct Viewer {
     /// Maximum binary payload, excluding the frame header.
     payload_limit: usize,
     snapshot_parts: bool,
+    pub(crate) input_allowed: Box<dyn Fn() -> bool + Send + Sync>,
     /// Outstanding credit.
     pub credit: Mutex<Credit>,
     /// Wakes the viewer when an ack frees credit or the viewer is detached.
@@ -309,6 +310,7 @@ impl Viewer {
             }),
             snapshot_parts,
             tx,
+            input_allowed: Box::new(|| true),
             credit: Mutex::new(Credit::default()),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
@@ -1304,7 +1306,7 @@ impl Session {
     ///
     /// The thread is the only writer, so input reaches the shell in the order
     /// it was queued, and each marked reply is accepted, written and recorded
-    /// in one step here ([`write_input_locked`]). It holds the session only
+    /// in one step here ([`write_from_viewer`]). It holds the session only
     /// weakly while it waits and ends when the input closes.
     fn start_writer(self: &Arc<Self>) {
         let Some(writer) = lock(&self.pending_writer).take() else {
@@ -1388,7 +1390,7 @@ impl Session {
                 writer.write_all(&item.data)?;
                 writer.flush()
             }
-            InputSource::Viewer { id, reply } => {
+            InputSource::Viewer { id, owner, reply } => {
                 // Filter after assembly (a control can straddle frames) and
                 // off the connection task. Keys, mouse and replies are raw.
                 let cleaned;
@@ -1400,21 +1402,25 @@ impl Session {
                 } else {
                     (item.data.as_slice(), reply)
                 };
-                let legacy = if reply == QueryReply::Unpositioned {
-                    lock(&self.viewers)
-                        .get(&id)
-                        .map(|entry| Arc::clone(&entry.viewer))
-                } else {
-                    None
+                let Some(viewer) = owner.upgrade() else {
+                    return Ok(());
                 };
-                match write_input_locked(writer, &self.viewers, &self.answers, id, data, reply) {
+                match write_from_viewer(
+                    writer,
+                    &self.viewers,
+                    &self.answers,
+                    id,
+                    &viewer,
+                    data,
+                    reply,
+                ) {
                     Ok(true) => {
                         // No ordinal came back. Any completed query delivered to
                         // this owner could be the one it just answered. Retire
                         // those before the writer accepts a recovered reply,
                         // even if the owner disconnected during the PTY write.
-                        if let Some(owner) = legacy {
-                            self.retire_legacy_queries(&owner);
+                        if reply == QueryReply::Unpositioned {
+                            self.retire_legacy_queries(&viewer);
                         }
                         Ok(())
                     }
@@ -1989,11 +1995,14 @@ impl Session {
             self.winding_down.store(false, Ordering::SeqCst);
         }
         if let QueryReply::Paste { id, part } = reply {
-            return self.input.paste(viewer_id, id, part, data);
+            return self
+                .input
+                .paste(viewer_id, Arc::downgrade(&entry.viewer), id, part, data);
         }
         self.input.push(InputItem {
             source: InputSource::Viewer {
                 id: viewer_id,
+                owner: Arc::downgrade(&entry.viewer),
                 reply,
             },
             data: data.to_vec(),
@@ -2391,11 +2400,12 @@ fn terminal_exit(status: Option<portable_pty::ExitStatus>) -> TerminalExit {
 /// written: a failed write must leave no answer claimed and no legacy owner,
 /// or the shell never sees the answer and no viewer may send it again.
 /// Returns whether the frame was written.
-fn write_input_locked(
+fn write_from_viewer(
     writer: &Mutex<Option<Box<dyn Write + Send>>>,
     viewers: &Mutex<HashMap<ViewerId, ViewerEntry>>,
     answers: &Mutex<AnsweredQueries>,
     viewer_id: ViewerId,
+    viewer: &Arc<Viewer>,
     data: &[u8],
     reply: QueryReply,
 ) -> Result<bool, ViewerInputError> {
@@ -2405,26 +2415,47 @@ fn write_input_locked(
             "terminal input is closed",
         )));
     };
-    let viewer = lock(viewers)
-        .get(&viewer_id)
-        .map(|entry| Arc::clone(&entry.viewer));
-    let Some(viewer) = viewer else {
-        return Err(ViewerInputError::NotAttached);
-    };
     let accepted = if reply == QueryReply::No {
         None
     } else {
-        match accepts_reply(viewers, answers, viewer_id, &viewer, reply) {
+        match accepts_reply(viewers, answers, viewer_id, viewer, reply) {
             Some(accepted) => Some(accepted),
             None => return Ok(false),
         }
     };
+    // Neither the registry nor the viewer table may stay locked for
+    // the blocking PTY write. Recheck both after waiting in the queue.
+    if !(viewer.input_allowed)()
+        || !lock(viewers)
+            .get(&viewer_id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.viewer, viewer))
+    {
+        return Err(ViewerInputError::NotAttached);
+    }
     writer.write_all(data).map_err(ViewerInputError::Io)?;
     writer.flush().map_err(ViewerInputError::Io)?;
     if let Some(accepted) = accepted {
         commit_reply(viewers, answers, accepted);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+fn write_input_locked(
+    writer: &Mutex<Option<Box<dyn Write + Send>>>,
+    viewers: &Mutex<HashMap<ViewerId, ViewerEntry>>,
+    answers: &Mutex<AnsweredQueries>,
+    viewer_id: ViewerId,
+    data: &[u8],
+    reply: QueryReply,
+) -> Result<bool, ViewerInputError> {
+    let viewer = lock(viewers)
+        .get(&viewer_id)
+        .map(|entry| Arc::clone(&entry.viewer));
+    let Some(viewer) = viewer else {
+        return Err(ViewerInputError::NotAttached);
+    };
+    write_from_viewer(writer, viewers, answers, viewer_id, &viewer, data, reply)
 }
 
 /// A reply the arbitration accepted, committed once it is written.
@@ -2822,6 +2853,7 @@ enum InputSource {
     Viewer {
         /// The viewer.
         id: ViewerId,
+        owner: Weak<Viewer>,
         /// Which query it answers, if any.
         reply: QueryReply,
     },
@@ -2944,6 +2976,7 @@ impl InputState {
     fn paste(
         &mut self,
         viewer: ViewerId,
+        owner: Weak<Viewer>,
         id: u64,
         part: PastePart,
         data: &[u8],
@@ -2996,6 +3029,7 @@ impl InputState {
             self.items[index] = QueuedInput::Frame(InputItem {
                 source: InputSource::Viewer {
                     id: viewer,
+                    owner,
                     reply: QueryReply::Paste {
                         id,
                         part: PastePart::End,
@@ -3017,6 +3051,7 @@ impl InputQueue {
         }
         if let InputSource::Viewer {
             id,
+            ref owner,
             reply: QueryReply::No,
         } = item.source
         {
@@ -3035,7 +3070,7 @@ impl InputQueue {
                 return Err(ViewerInputError::Backpressure);
             }
             if let Some(part) = state.legacy_part(id, &item.data) {
-                let result = state.paste(id, 0, part, &item.data, Instant::now());
+                let result = state.paste(id, owner.clone(), 0, part, &item.data, Instant::now());
                 self.ready.notify_one();
                 return result;
             }
@@ -3060,6 +3095,7 @@ impl InputQueue {
     fn paste(
         &self,
         viewer: ViewerId,
+        owner: Weak<Viewer>,
         id: u64,
         part: PastePart,
         data: &[u8],
@@ -3068,7 +3104,7 @@ impl InputQueue {
         if let Some(reason) = &state.closed {
             return Err(ViewerInputError::Io(std::io::Error::other(reason.clone())));
         }
-        let result = state.paste(viewer, id, part, data, Instant::now());
+        let result = state.paste(viewer, owner, id, part, data, Instant::now());
         drop(state);
         self.ready.notify_one();
         result
@@ -4976,6 +5012,41 @@ mod tests {
         wait_for_bytes(&written, &expected).await;
     }
 
+    #[test]
+    fn queued_input_checks_the_original_viewer_and_current_grant_before_writing() {
+        for replace in [true, false] {
+            let session = output_session();
+            let allowed = Arc::new(AtomicBool::new(true));
+            let grant = Arc::clone(&allowed);
+            let mut original = viewer().0;
+            Arc::get_mut(&mut original).unwrap().input_allowed =
+                Box::new(move || grant.load(Ordering::SeqCst));
+            session.add_viewer(1, 80, 24, true, Arc::clone(&original));
+            session
+                .write_viewer_input(1, b"key", QueryReply::No)
+                .unwrap();
+            session
+                .write_viewer_input(1, b"paste", QueryReply::input(18))
+                .unwrap();
+            session
+                .write_viewer_input(1, b"\n", QueryReply::input(22))
+                .unwrap();
+            if replace {
+                session.add_viewer(1, 80, 24, true, viewer().0);
+            } else {
+                allowed.store(false, Ordering::SeqCst);
+            }
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let writer = recording_writer(&written);
+            for _ in 0..2 {
+                session
+                    .write_queued(&writer, session.input.next().unwrap())
+                    .unwrap();
+            }
+            assert!(lock(&written).is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn input_from_a_viewer_that_is_not_attached_is_refused() {
         let written = Arc::new(Mutex::new(Vec::new()));
@@ -5068,7 +5139,7 @@ mod tests {
     fn aborted_expired_and_refused_pastes_leave_no_prefix_and_reject_late_parts() {
         for reason in ["abort", "expired", "full"] {
             let queue = InputQueue::default();
-            let send = |part, data: &[u8]| queue.paste(1, 7, part, data);
+            let send = |part, data: &[u8]| queue.paste(1, Weak::new(), 7, part, data);
             send(PastePart::Begin, b"\x1b[200~x").expect("begin");
             queue
                 .push(InputItem {
@@ -5105,6 +5176,7 @@ mod tests {
             queue.push(InputItem {
                 source: InputSource::Viewer {
                     id: 1,
+                    owner: Weak::new(),
                     reply: QueryReply::No,
                 },
                 data: data.to_vec(),
@@ -5127,6 +5199,7 @@ mod tests {
                 queue.push(InputItem {
                     source: InputSource::Viewer {
                         id: 1,
+                        owner: Weak::new(),
                         reply: QueryReply::No,
                     },
                     data: data.to_vec(),
@@ -5150,11 +5223,12 @@ mod tests {
         let mut state = InputState::default();
         let start = Instant::now();
         state
-            .paste(1, 1, PastePart::Begin, b"one\n", start)
+            .paste(1, Weak::new(), 1, PastePart::Begin, b"one\n", start)
             .unwrap();
         state
             .paste(
                 1,
+                Weak::new(),
                 1,
                 PastePart::Continue,
                 b"two\n",
@@ -5165,6 +5239,7 @@ mod tests {
             state
                 .paste(
                     1,
+                    Weak::new(),
                     1,
                     PastePart::End,
                     b"three",
@@ -5175,8 +5250,12 @@ mod tests {
         assert!(state.items.is_empty());
         assert_eq!(state.bytes, 0);
         let queue = InputQueue::default();
-        queue.paste(1, 2, PastePart::Begin, b"one\n").unwrap();
-        queue.paste(1, 2, PastePart::End, b"two").unwrap();
+        queue
+            .paste(1, Weak::new(), 2, PastePart::Begin, b"one\n")
+            .unwrap();
+        queue
+            .paste(1, Weak::new(), 2, PastePart::End, b"two")
+            .unwrap();
         assert_eq!(queue.next().unwrap().data, b"one\ntwo");
     }
 

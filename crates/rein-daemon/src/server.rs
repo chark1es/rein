@@ -3685,11 +3685,16 @@ impl Connection {
                     let terminals = Arc::clone(&self.state.terminals);
                     let viewer_id = self.viewer_id;
                     let limit = self.frame_limit();
-                    let viewer = Viewer::for_connection(
+                    let mut viewer = Viewer::for_connection(
                         self.tx.clone(),
                         limit,
                         snapshot_parts.unwrap_or(false),
                     );
+                    let devices = Arc::clone(&self.state.devices);
+                    let origin = self.origin.clone();
+                    viewer.input_allowed = Box::new(move || {
+                        crate::remote::authorize_scope(&devices, &origin, PairScope::Terminal).is_ok()
+                    });
                     match tokio::task::spawn_blocking(move || {
                         terminals.attach(
                             &terminal_id,
