@@ -58,7 +58,7 @@ const RECOMMENDED_AGE_DAYS: i64 = 30;
 /// How many conversations a recommended project needs.
 const RECOMMENDED_CONVERSATIONS: u32 = 3;
 
-/// Remember a bounded number of failed revisions, only to give other
+/// Remember a bounded number of failed attempts, only to give other
 /// transcripts priority on the next attempt. Never treat a failure as a claim.
 const MAX_DEFERRED: usize = 2_000;
 
@@ -69,6 +69,42 @@ struct Candidate {
     path: PathBuf,
     size: u64,
     mtime: DateTime<Utc>,
+}
+
+/// Oldest attempt first. An unchanged failure moves to the back on
+/// every retry. Revisions absent from this list take priority.
+#[derive(Clone, Default)]
+struct RetryOrder(VecDeque<Candidate>);
+
+impl RetryOrder {
+    fn defer(&mut self, candidate: Candidate) {
+        if self.0.len() == MAX_DEFERRED {
+            self.0.pop_front();
+        }
+        self.0.push_back(candidate);
+    }
+
+    fn order(&self, candidates: &mut [Candidate]) {
+        if self.0.is_empty() {
+            return;
+        }
+        // Later occurrences replace earlier attempts at the same revision.
+        let last: HashMap<_, _> = self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, file)| (file, i))
+            .collect();
+        // If even the retry history fills up, continue after the last
+        // attempt instead of letting evicted newer files start over.
+        if last.len() == MAX_DEFERRED
+            && let Some(last) = self.0.back()
+            && let Some(index) = candidates.iter().position(|candidate| candidate == last)
+        {
+            candidates.rotate_left(index + 1);
+        }
+        candidates.sort_by_cached_key(|file| last.get(file).copied());
+    }
 }
 
 /// What a cheap head read of a transcript tells us before parsing it.
@@ -648,7 +684,7 @@ pub struct ImportService {
 }
 
 struct ImportState {
-    retry_last: Arc<HashSet<Candidate>>,
+    retry_last: Arc<RetryOrder>,
     progress: Option<ImportProgress>,
     running: bool,
 }
@@ -960,11 +996,7 @@ impl ImportRunner {
                 if !matches!(result, Ok(Imported::Created))
                     && (remaining > 0 || before == MAX_PROJECT_BYTES)
                 {
-                    let deferred = Arc::make_mut(&mut retry_last);
-                    if deferred.len() >= MAX_DEFERRED {
-                        deferred.clear();
-                    }
-                    deferred.insert(file.candidate);
+                    Arc::make_mut(&mut retry_last).defer(file.candidate);
                 }
                 progress.conversations_done += 1;
                 match result {
@@ -1199,7 +1231,7 @@ fn canonical(path: &str) -> PathBuf {
 #[derive(Default)]
 pub(crate) struct ImportedSources {
     /// Ordering hints only. A changed file regains its normal priority.
-    retry_last: Arc<HashSet<Candidate>>,
+    retry_last: Arc<RetryOrder>,
     /// Every claimed source key.
     keys: HashSet<String>,
     /// Every claim stored for each transcript path, oldest first.
@@ -1328,9 +1360,7 @@ fn scan_blocking(
 ) -> ScanOutcome {
     let mut warnings = Vec::new();
     let mut candidates = discover_all(claude_home, codex_home, &mut warnings);
-    if !imported.retry_last.is_empty() {
-        candidates.sort_by_key(|candidate| imported.retry_last.contains(candidate));
-    }
+    imported.retry_last.order(&mut candidates);
     let codex_names = Arc::new(names::CodexNames::new(codex_home));
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     // Claude keeps one folder per working directory, so once a project's quota
@@ -1807,6 +1837,37 @@ mod tests {
             Vec::new()
         });
         assert_eq!(warnings, ["Claude", "Codex"]);
+    }
+
+    #[test]
+    fn retries_rotate_past_a_full_batch_and_a_full_attempt_history() {
+        let batch = MAX_CONVERSATIONS_PER_PROJECT as usize;
+        for count in [batch + 1, MAX_DEFERRED + batch + 1] {
+            let candidates = (0..count)
+                .map(|n| Candidate {
+                    path: PathBuf::from(format!("{n}.jsonl")),
+                    source: ImportSource::ClaudeCode,
+                    mtime: Utc::now(),
+                    size: 10,
+                })
+                .collect::<Vec<_>>();
+            let mut attempts = RetryOrder::default();
+            let mut tried = HashSet::new();
+            for _ in 0..count.div_ceil(batch) {
+                let mut scan = candidates.clone();
+                attempts.order(&mut scan);
+                for file in scan.into_iter().take(batch) {
+                    tried.insert(file.path.clone());
+                    attempts.defer(file);
+                }
+            }
+            assert_eq!(tried.len(), count);
+            assert!(attempts.0.len() <= MAX_DEFERRED);
+            let mut scan = candidates.clone();
+            attempts.order(&mut scan);
+            // The next retry starts with the least recently tried file.
+            assert_eq!(scan[0], candidates[batch * count.div_ceil(batch) % count]);
+        }
     }
 
     #[test]

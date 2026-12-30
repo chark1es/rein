@@ -132,9 +132,10 @@ yet to be imported count toward these limits. Discovery
 looks past the first 200 records when it has seen only setup or commands.
 Command-only files leave room for older requests and are checked again on
 the next scan. If the full read or import fails, the daemon gives untried
-files priority over that file on the next project import. It remembers up
-to 2,000 such files until restart. A change in size or modification time
-restores normal priority. These files remain eligible for import.
+files priority on the next project import, then retries failures in order
+of their last attempt, oldest first. It remembers up to 2,000 failed
+attempts until restart. A change in size or modification time makes a
+file eligible as a new revision.
 
 Once a project's quota is full, the rest of its Claude Code transcripts are
 not read at all; one already imported is still recognised and keeps its place in
