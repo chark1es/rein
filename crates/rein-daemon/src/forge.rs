@@ -1946,6 +1946,21 @@ impl ForgeService {
         Ok(comment)
     }
 
+    // The account that chose the default branch must also publish it.
+    // A different account on the same forge cannot inherit this request.
+    fn open_account(
+        &self,
+        repo: &ForgeRepoRef,
+        original: Option<ForgeAccount>,
+    ) -> Result<ForgeAccount, ForgeServiceError> {
+        let Some(account) = original else {
+            return self.account_for(None, repo);
+        };
+        self.account_for(Some(&account.account_id), repo)?;
+        drop(self.current_account(&account)?);
+        Ok(account)
+    }
+
     /// Pushes a thread's branch and opens a PR.
     ///
     /// A forge that opens a PR and makes it a draft in two steps (GitCafe) can
@@ -1982,23 +1997,14 @@ impl ForgeService {
         draft: bool,
         expect: Option<&rein_protocol::GitTarget>,
         fork_prs: bool,
-        destination: Option<crate::git_actions::RemotePin>,
+        agent: Option<(crate::git_actions::RemotePin, ForgeAccount)>,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let meta = crate::git_actions::thread_info(manager, thread_id).await?;
         let workspace = PathBuf::from(meta.workspace_path);
         if let Some(expect) = expect {
             return self
                 .open_pinned_pr(
-                    &workspace,
-                    thread_id,
-                    repo,
-                    title,
-                    body,
-                    base,
-                    draft,
-                    expect,
-                    fork_prs,
-                    destination,
+                    &workspace, thread_id, repo, title, body, base, draft, expect, fork_prs, agent,
                 )
                 .await;
         }
@@ -2056,7 +2062,7 @@ impl ForgeService {
         draft: bool,
         expect: &rein_protocol::GitTarget,
         fork_prs: bool,
-        destination: Option<crate::git_actions::RemotePin>,
+        agent: Option<(crate::git_actions::RemotePin, ForgeAccount)>,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let mut expect = expect.clone();
         if expect.head_commit.is_none() {
@@ -2069,6 +2075,7 @@ impl ForgeService {
             );
         }
         let expect = &expect;
+        let (destination, original) = agent.unzip();
         let (pinned, destination) = {
             let workspace = workspace.to_path_buf();
             let expect = expect.clone();
@@ -2091,7 +2098,7 @@ impl ForgeService {
         // the parent; the session cache makes that free after the first ask.
         // With the Labs switch off the forge is never asked: the decision
         // below refuses any other repository.
-        let generation = self.account_for(None, &pinned.push_repo)?;
+        let generation = self.open_account(&pinned.push_repo, original)?;
         let info = if fork_prs && pinned.wants_parent(expect) {
             Some(
                 self.repo_info(Some(&generation.account_id), &pinned.push_repo)
@@ -3448,6 +3455,14 @@ pub(crate) mod tests {
         permission.check().unwrap();
         service.remove_account("acct").expect("remove");
         assert!(permission.check().is_err());
+        let mut other = account.clone();
+        other.account_id = "other".into();
+        service.accounts.write().unwrap().push(other);
+        assert_eq!(
+            service.open_account(&repo, None).unwrap().account_id,
+            "other"
+        );
+        assert!(service.open_account(&repo, Some(account)).is_err());
         assert_eq!(
             service.watched_prs(),
             vec![("other".to_owned(), repo, number)]

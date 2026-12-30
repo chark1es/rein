@@ -252,7 +252,7 @@ impl ForgeService {
             draft,
             Some(&push.expect),
             false,
-            Some(push.destination),
+            Some((push.destination, generation)),
         )
         .await
     }
