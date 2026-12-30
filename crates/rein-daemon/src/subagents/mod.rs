@@ -253,6 +253,15 @@ enum SpawnPurpose {
     Council,
 }
 
+struct Gap {
+    id: String,
+    run_from: Option<u64>,
+    cursor: u64,
+    through: u64,
+    next: Instant,
+    wait: Duration,
+}
+
 struct Inner {
     moves: moves::IncomingMoves,
     threads: Arc<ThreadManager>,
@@ -603,6 +612,7 @@ impl SubagentManager {
                 return;
             };
             let mut lagged = false;
+            let mut gaps = HashMap::<ThreadId, Gap>::new();
             let mut ticker = tokio::time::interval(tick_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
@@ -610,14 +620,29 @@ impl SubagentManager {
                 if inner.closed.load(Ordering::Relaxed) {
                     return;
                 }
+                let retry = gaps.values().map(|gap| gap.next).min();
                 tokio::select! {
+                    _ = async {
+                        match retry {
+                            Some(at)=>tokio::time::sleep(at.saturating_duration_since(Instant::now())).await,
+                            None=>std::future::pending().await,
+                        }
+                    } => inner.retry_gaps(&mut gaps).await,
                     item = events.recv() => match item {
                         Ok(event) => {
                             if lagged {
-                                inner.recover_gap(cursor, event.seq).await;
+                                inner.recover_gap(&mut gaps,cursor, event.seq).await;
                                 lagged = false;
                             }
-                            inner.handle_wire(&event).await;
+                            // The journal is the buffer for just this child. Other
+                            // runs still receive live rows and their usual ticks.
+                            if let Some(gap)=gaps.get_mut(&event.thread_id)
+                                && inner.same_run(&event.thread_id,gap).await {
+                                gap.through=event.seq;
+                            } else {
+                                gaps.remove(&event.thread_id);
+                                inner.handle_wire(&event).await;
+                            }
                             cursor = event.seq;
                         }
                         Err(broadcast::error::RecvError::Lagged(missed)) => {
@@ -626,7 +651,7 @@ impl SubagentManager {
                         }
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
-                    _ = ticker.tick(), if !lagged => inner.tick().await,
+                    _ = ticker.tick() => inner.tick().await,
                     Some(thread) = async {
                         match holders.as_mut() {
                             Some(holders) => holders.recv().await,
@@ -1841,7 +1866,7 @@ impl Inner {
     /// Only events strictly between the two received rows were lost.
     /// Re-read those in order, bounded by each unfinished local run's
     /// start. A later follow-up must never inherit its predecessor's end.
-    async fn recover_gap(&self, after: u64, before: u64) {
+    async fn recover_gap(&self, gaps: &mut HashMap<ThreadId, Gap>, after: u64, before: u64) {
         let runs: Vec<_> = self
             .records
             .lock()
@@ -1858,53 +1883,89 @@ impl Inner {
                 ))
             })
             .collect();
+        let through = before.saturating_sub(1);
         for (id, child, run_from) in runs {
-            let Ok(journal) = self.threads.turn_journal(&child).await else {
+            if let Some(gap) = gaps.get_mut(&child)
+                && gap.id == id
+                && gap.run_from == run_from
+            {
+                gap.through = through;
                 continue;
-            };
-            let mut cursor = after.max(run_from.unwrap_or_default());
-            while cursor < before.saturating_sub(1) {
-                let page = match journal
-                    .read_wire_page(&child, cursor, 128, 1024 * 1024)
-                    .await
-                {
-                    Ok(page) => page,
-                    Err(error) => {
-                        // Keep this child's cursor and the live event after
-                        // the gap. Neither can advance past an unread page.
-                        tracing::warn!(%child, %error, cursor, "retrying skipped child events");
-                        if self.closed.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        continue;
-                    }
-                };
-                if page.events.is_empty() {
-                    break;
-                }
-                for event in page.events {
-                    cursor = event.seq;
-                    if cursor >= before {
-                        break;
-                    }
-                    let current = self.records.lock().await.get(&id).is_some_and(|record| {
-                        !record.view.is_terminal()
-                            && !record.finalizing
-                            && record.run_from == run_from
-                            && record.view.child_thread_id.as_ref() == Some(&child)
-                    });
-                    if !current {
-                        cursor = before;
-                        break;
-                    }
-                    self.handle_wire(&event).await;
-                }
-                if !page.more {
-                    break;
-                }
+            }
+            let cursor = after.max(run_from.unwrap_or_default());
+            if cursor < through {
+                gaps.insert(
+                    child,
+                    Gap {
+                        id,
+                        run_from,
+                        cursor,
+                        through,
+                        next: Instant::now(),
+                        wait: Duration::from_millis(500),
+                    },
+                );
             }
         }
+        self.retry_gaps(gaps).await;
+    }
+
+    async fn same_run(&self, child: &ThreadId, gap: &Gap) -> bool {
+        self.records
+            .lock()
+            .await
+            .get(&gap.id)
+            .is_some_and(|record| {
+                !record.view.is_terminal()
+                    && !record.finalizing
+                    && record.run_from == gap.run_from
+                    && record.view.child_thread_id.as_ref() == Some(child)
+            })
+    }
+
+    // One bounded page per ready child, then yield to the live feed and
+    // timers. A permanent read error cannot keep the watcher in this loop.
+    async fn retry_gaps(&self, gaps: &mut HashMap<ThreadId, Gap>) {
+        let now = Instant::now();
+        for (child, gap) in gaps.iter_mut() {
+            if gap.next > now {
+                continue;
+            }
+            if !self.same_run(child, gap).await {
+                gap.cursor = gap.through;
+                continue;
+            }
+            let page = match self.threads.turn_journal(child).await {
+                Ok(journal) => journal
+                    .read_wire_page(child, gap.cursor, 128, 1024 * 1024)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let page = match page {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%child,%error,cursor=gap.cursor,"retrying skipped child events");
+                    gap.next = Instant::now() + gap.wait;
+                    gap.wait = (gap.wait * 2).min(Duration::from_secs(30));
+                    continue;
+                }
+            };
+            gap.wait = Duration::from_millis(500);
+            let empty = page.events.is_empty();
+            for event in page.events {
+                if event.seq > gap.through || !self.same_run(child, gap).await {
+                    gap.cursor = gap.through;
+                    break;
+                }
+                gap.cursor = event.seq;
+                self.handle_wire(&event).await;
+            }
+            if empty || !page.more {
+                gap.cursor = gap.through;
+            }
+        }
+        gaps.retain(|_, gap| gap.cursor < gap.through);
     }
 
     async fn handle_wire(&self, event: &WireEvent) {
@@ -4313,7 +4374,8 @@ mod tests {
             .lock()
             .await
             .insert("sa_1".into(), test_record(view));
-        inner.recover_gap(end - 1, end).await;
+        let mut gaps = HashMap::new();
+        inner.recover_gap(&mut gaps, end - 1, end).await;
         assert_eq!(state_of(&supervisor, "sa_1").await, SubagentState::Running);
         let pool = inner
             .threads
@@ -4326,20 +4388,24 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        let gap = inner.recover_gap(end - 1, end + 1);
-        tokio::pin!(gap);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut gap)
-                .await
-                .is_err()
-        );
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            inner.recover_gap(&mut gaps, end - 1, end + 1),
+        )
+        .await
+        .expect("the watcher must return to its other children");
+        assert_eq!(gaps[&child].cursor, end - 1);
+        assert_eq!(gaps[&child].wait, Duration::from_secs(1));
+        gaps.get_mut(&child).unwrap().next = Instant::now();
+        inner.retry_gaps(&mut gaps).await;
+        assert_eq!(gaps[&child].wait, Duration::from_secs(2));
         sqlx::query("ALTER TABLE unavailable RENAME TO daemon_wire_events")
             .execute(pool)
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), gap)
-            .await
-            .unwrap();
+        gaps.get_mut(&child).unwrap().next = Instant::now();
+        inner.retry_gaps(&mut gaps).await;
+        assert!(gaps.is_empty());
         assert_eq!(
             state_of(&supervisor, "sa_1").await,
             SubagentState::Completed
