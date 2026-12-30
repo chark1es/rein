@@ -467,7 +467,8 @@
     "linearIssue": "Linear の Issue",
     "jiraIssue": "Jira の Issue",
     "issueUnavailable": "Issue を取得できません",
-    "changeFailed": "リンクされた項目を変更できませんでした。"
+    "changeFailed": "リンクされた項目を変更できませんでした。",
+    "watchesUnavailable": "ウォッチ中のプルリクエストを読み込めませんでした。もう一度お試しください。"
   },
   "linkDialog": {
     "title": "プルリクエストをリンク",

@@ -236,6 +236,12 @@ impl LinearService {
             team_name: verified.name,
         };
         {
+            // Removal may have passed the team lookup. Keep the account
+            // through the local save so its cleanup always wins.
+            let accounts = self.accounts.read().unwrap_or_else(|e| e.into_inner());
+            if !accounts.iter().any(|a| a.account_id == mapping.account_id) {
+                return Err(ForgeError::NotConfigured("no such Linear connection".into()).into());
+            }
             let mut projects = self
                 .projects
                 .write()

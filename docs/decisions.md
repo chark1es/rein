@@ -22621,8 +22621,10 @@ waiting and before replying. An account-backed read verifies its account
 generation when publishing. Link changes keep their arrival order. Link
 lists wait only for preceding link changes. Within a connection, edits to
 one issue, pull request or device flow keep their order. A stack change
-reserves each named layer. Changes to credentials and project mappings
-stay in order with writes using them. Independent changes share the
+reserves each named layer. A project switch waits for earlier filings.
+Account changes keep their order with each other and precede later uses.
+Removal can interrupt work already using that account. Each further
+write checks the account again. Independent changes share the
 connection's existing budget and leave Stop and typing free. Account and
 mapping lists return the current snapshot, so a caller that needs to see
 a change requests the list after its answer. A connection must still have
@@ -24165,8 +24167,9 @@ the target branch named in a rebase instruction. A push
 leaves remarks in the queue. If the registry could not load, preserve
 guarded rows until the daemon can validate them. Retry on each scheduled
 poll and before changing a watch. A relink or settlement invalidates a
-load in progress. A person's edit
-removes the automatic guards.
+load in progress. If the load fails, the daemon answers a requested
+change with `pr_watches_unavailable` so the app can explain how to retry
+in the person's language. A person's edit removes the automatic guards.
 
 With Keep Awake enabled, a watched build counts as work for four minutes
 after its jobs last changed. Cap one continuous build at thirty minutes

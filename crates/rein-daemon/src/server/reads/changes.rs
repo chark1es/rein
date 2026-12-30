@@ -39,8 +39,7 @@ impl Object {
 #[derive(Default)]
 struct Change {
     writes: Vec<Object>,
-    // Two writes may use the same account or mapping concurrently, but
-    // changing that credential or mapping must stay in order with its uses.
+    // A use waits for preceding changes to its account or mapping.
     uses: Vec<Object>,
 }
 
@@ -148,12 +147,13 @@ impl Change {
     }
 
     fn conflicts(&self, earlier: &Self) -> bool {
+        // A destination switch waits for filings already using it. Account
+        // changes order with each other, but must be able to revoke access
+        // during a slow push or stack merge. Each effect rechecks its grant.
         self.writes.iter().any(|key| {
-            earlier
-                .writes
-                .iter()
-                .chain(&earlier.uses)
-                .any(|other| key.overlaps(other))
+            earlier.writes.iter().any(|other| key.overlaps(other))
+                || (matches!(key, Object::LinearProject(_) | Object::JiraProject(_))
+                    && earlier.uses.contains(key))
         }) || self
             .uses
             .iter()
@@ -225,7 +225,7 @@ mod tests {
     use Object::*;
 
     #[test]
-    fn edits_share_an_account_but_credential_changes_wait_for_every_user() {
+    fn independent_edits_can_share_an_account() {
         let changes = Changes::default();
         let account = || JiraAccount("site".into(), "me".into());
         let edit = |id: &str| {
@@ -242,19 +242,44 @@ mod tests {
         drop(again);
         let alias = edit("12345");
         assert_eq!(alias.before.len(), 2);
-        drop(alias);
-        let replace = changes.register(Change {
-            writes: vec![account()],
-            uses: vec![],
-        });
-        assert_eq!(replace.before.len(), 2);
-        let later = edit("OPS-3");
-        assert_eq!(later.before.len(), 1);
         drop((first, other));
-        assert!(replace.before.iter().all(|r| r.has_changed().is_err()));
-        assert!(later.before[0].has_changed().is_ok());
-        drop(replace);
-        assert!(later.before[0].has_changed().is_err());
+        assert!(alias.before.iter().all(|r| r.has_changed().is_err()));
+    }
+
+    #[test]
+    fn removal_passes_running_writes_but_later_uses_and_reconnects_wait() {
+        let accounts: [fn() -> Object; 3] = [
+            || ForgeAccount("a".into()),
+            || LinearAccount("a".into()),
+            || JiraAccount("site".into(), "me".into()),
+        ];
+        for account in accounts {
+            let changes = Changes::default();
+            let use_account = || {
+                changes.register(Change {
+                    writes: vec![],
+                    uses: vec![account()],
+                })
+            };
+            let change_account = || {
+                changes.register(Change {
+                    writes: vec![account()],
+                    uses: vec![],
+                })
+            };
+            let _running = use_account();
+            let removal = change_account();
+            assert!(removal.before.is_empty());
+            let later = use_account();
+            let reconnect = change_account();
+            for turn in [&later, &reconnect] {
+                assert_eq!(turn.before.len(), 1);
+                assert!(turn.before[0].has_changed().is_ok());
+            }
+            drop(removal);
+            assert!(later.before[0].has_changed().is_err());
+            assert!(reconnect.before[0].has_changed().is_err());
+        }
     }
 
     #[test]

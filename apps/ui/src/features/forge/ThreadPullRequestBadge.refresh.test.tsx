@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ForgePrSummary, ForgeRepoRef, ThreadPullRequest } from "@/gen";
+import { protoError, ReinRequestError } from "@/lib/client/errors";
 import type { EventEnvelope } from "@/lib/client/types";
 import { ensureNamespaces } from "@/lib/i18n";
 
@@ -11,6 +12,7 @@ const mock = vi.hoisted(() => {
   const state = {
     pulls: [] as ThreadPullRequest[],
     calls: 0,
+    watchError: null as Error | null,
   };
   return {
     state,
@@ -20,6 +22,7 @@ const mock = vi.hoisted(() => {
     },
     getClient: () => ({
       request: async (request: { type: string; thread_id?: string }) => {
+        if (request.type === "unwatch_pull_request" && state.watchError) throw state.watchError;
         if (request.type !== "list_thread_pull_requests") {
           throw new Error(`unexpected request ${request.type}`);
         }
@@ -31,7 +34,7 @@ const mock = vi.hoisted(() => {
         };
       },
     }),
-    pushToast: () => undefined,
+    pushToast: vi.fn(),
     emit: (envelope: EventEnvelope) => {
       for (const listener of listeners) listener(envelope);
     },
@@ -114,6 +117,8 @@ function openBadge(): void {
 
 beforeEach(() => {
   mock.state.calls = 0;
+  mock.state.watchError = null;
+  mock.pushToast.mockClear();
   mock.state.pulls = [pull("open", true)];
 });
 
@@ -123,6 +128,21 @@ afterEach(() => {
 });
 
 describe("the linked pull request badge follows the daemon", () => {
+  it("words the retry notice for unavailable watches in the app", async () => {
+    mock.state.watchError = new ReinRequestError(protoError("pr_watches_unavailable", "fallback"));
+    render(<ThreadPullRequestBadge threadId="th_1" />);
+    await screen.findByRole("button", { name: "Linked items" });
+    openBadge();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Stop watching/ }));
+    await waitFor(() =>
+      expect(mock.pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          description: "Could not load saved pull request watches. Try again.",
+        }),
+      ),
+    );
+  });
+
   it("re-reads after a wake message ends a watch", async () => {
     render(<ThreadPullRequestBadge threadId="th_1" />);
     const badge = await screen.findByRole("button", { name: "Linked items" });

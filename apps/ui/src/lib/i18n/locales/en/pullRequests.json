@@ -475,7 +475,8 @@
     "linearIssue": "Linear issue",
     "jiraIssue": "Jira issue",
     "issueUnavailable": "Issue unavailable",
-    "changeFailed": "The linked item did not change."
+    "changeFailed": "The linked item did not change.",
+    "watchesUnavailable": "Could not load saved pull request watches. Try again."
   },
   "linkDialog": {
     "title": "Link pull request",

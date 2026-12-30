@@ -16,6 +16,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { IssueApi, issueStateLabel } from "@/features/issues/store";
 import { notifyThreadIssueLinks, useThreadIssues } from "@/features/issues/threadLinks";
 import type { ThreadIssue, ThreadPullRequest } from "@/gen";
+import { ReinRequestError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { getClient, pushToast } from "@/lib/store/appStore";
@@ -123,7 +124,12 @@ export function ThreadPullRequestBadge({ threadId }: { threadId: string }) {
     } catch (cause) {
       pushToast({
         title: t("linked.changeFailed"),
-        description: cause instanceof Error ? cause.message : String(cause),
+        description:
+          cause instanceof ReinRequestError && cause.proto.code === "pr_watches_unavailable"
+            ? t("linked.watchesUnavailable")
+            : cause instanceof Error
+              ? cause.message
+              : String(cause),
         variant: "error",
       });
     } finally {

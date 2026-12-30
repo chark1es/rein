@@ -2553,6 +2553,8 @@ pub enum ProtoErrorCode {
     /// Nothing was created. The client can retry, or start from the local
     /// branch instead.
     OriginUnavailable,
+    /// Saved pull request watches could not be loaded. Retry the change.
+    PrWatchesUnavailable,
     /// An internal failure; retryable at the client's discretion.
     Internal,
 }
