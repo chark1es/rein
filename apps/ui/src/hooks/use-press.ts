@@ -127,7 +127,8 @@ function pointerOf(event: Event): number | "some" | null {
  * `asks`: this component is a request that comes by itself and may take another's
  * place under the pointer. Nobody has read it in its first moment, so a press that
  * begins then is not for it. In a list of them, say what stands above this one (as a
- * string): when that changes, it has moved to where another one was.
+ * string): when that changes, it has moved to where another one was. Add what it asks
+ * where that can change on the spot.
  */
 export function usePress({ asks = false }: { asks?: boolean | string } = {}) {
   const { t } = useTranslation("common");
