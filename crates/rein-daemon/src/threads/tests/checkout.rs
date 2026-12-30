@@ -109,7 +109,7 @@ impl Fixture {
         self.forget_checkout_of(thread_id).await;
         let path = self.meta(thread_id).await.workspace_path;
         self.manager
-            .note_minted(thread_id, &path, noted, None)
+            .note_minted(thread_id, &path, noted, None, None)
             .await;
     }
 
@@ -894,7 +894,7 @@ async fn an_older_versions_forks_know_their_source_s_worktree() {
         fixture.forget_checkout_of(thread_id).await;
     }
     fixture.update_older_row(&source, Utc::now()).await;
-    fixture.manager.note_forked_checkouts().await;
+    fixture.manager.note_forked_checkouts(None).await;
     let record = fixture.meta(&source).await.checkout;
     assert!(
         record
@@ -972,7 +972,7 @@ async fn a_fork_without_proof_of_its_worktree_is_refused() {
         for fork in &forks {
             fixture.forget_checkout_of(fork).await;
         }
-        fixture.manager.note_forked_checkouts().await;
+        fixture.manager.note_forked_checkouts(None).await;
     };
     let send = async |fixture: &mut Fixture, fork: &ThreadId| {
         let sent = fixture
@@ -1063,7 +1063,7 @@ async fn a_requested_worktree_without_a_record_is_no_ordinary_folder() {
         }
         fixture.forget_checkout_of(&fork).await;
         fixture.update_older_row(&source, Utc::now()).await;
-        fixture.manager.note_forked_checkouts().await;
+        fixture.manager.note_forked_checkouts(None).await;
     };
     forget(&fixture).await;
     for thread_id in [&source, &fork] {
@@ -2471,7 +2471,7 @@ mod pull_request {
         // As for a row from before the record, the time it was made does.
         let path = pull.path.to_str().expect("path").to_owned();
         pull.manager
-            .note_minted(&id, &path, chrono::Utc::now(), Some("rein/pr-7"))
+            .note_minted(&id, &path, chrono::Utc::now(), Some("rein/pr-7"), None)
             .await;
         assert_eq!(pull.send(&id).await, TurnStatus::Completed);
         assert_eq!(pull.ran().await, NOTHING);
@@ -2479,7 +2479,7 @@ mod pull_request {
         // The next look at the folder does not make it the project's own.
         handle.lock().await.meta.checkout = None;
         pull.manager
-            .note_minted(&id, &path, chrono::Utc::now(), Some("rein/pr-7"))
+            .note_minted(&id, &path, chrono::Utc::now(), Some("rein/pr-7"), None)
             .await;
         pull.manager.note_checkout(&id).await;
         let owner = handle

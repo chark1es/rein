@@ -74,6 +74,23 @@ struct Unfinished {
     fresh: bool,
 }
 
+/// A late reply has no authority to forget a clone. Its marker is still
+/// required before a retry can reclaim anything at the same path.
+pub(crate) struct PendingClones(std::sync::mpsc::Receiver<Unfinished>);
+
+impl PendingClones {
+    pub(crate) fn finish(self, service: &ProjectService) {
+        let mut records = lock(&service.unfinished);
+        let before = records.len();
+        for gone in self.0.try_iter() {
+            records.retain(|record| record != &gone);
+        }
+        if records.len() != before {
+            service.save_unfinished(&records);
+        }
+    }
+}
+
 /// One background clone.
 struct CloneJob {
     clone: ProjectClone,
@@ -127,19 +144,11 @@ impl ProjectService {
     pub fn open_with_home(data_dir: &Path, host: HostId, home: PathBuf) -> anyhow::Result<Self> {
         let path = data_dir.join(FILE);
         let file: ProjectsFile = crate::atomic_file::read_json(&path)?.unwrap_or_default();
-        let recorded: Vec<Unfinished> = std::fs::read(data_dir.join(UNFINISHED_FILE))
+        let unfinished: Vec<Unfinished> = std::fs::read(data_dir.join(UNFINISHED_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        // A record whose folder is gone has nothing left to reclaim; a folder
-        // made there later is someone else's.
-        let unfinished: Vec<Unfinished> = recorded
-            .iter()
-            .filter(|leftover| leftover.path.exists())
-            .cloned()
-            .collect();
-        let pruned = unfinished.len() != recorded.len();
-        let service = Self {
+        Ok(Self {
             path,
             host,
             home,
@@ -150,11 +159,35 @@ impl ProjectService {
             clone_events: broadcast::channel(256).0,
             stall_timeout: STALL_TIMEOUT,
             fs: None,
-        };
-        if pruned {
-            service.save_unfinished(&lock(&service.unfinished));
+        })
+    }
+
+    pub(crate) fn check_unfinished(
+        &self,
+        startup: &mut crate::fs::startup::StartupPaths,
+    ) -> PendingClones {
+        let (send, receive) = std::sync::mpsc::channel();
+        for leftover in lock(&self.unfinished).iter().cloned() {
+            let Some(path) = leftover.path.to_str() else {
+                continue;
+            };
+            let send = send.clone();
+            startup.also_check(
+                path.to_owned(),
+                Box::new(move |_, deadline| {
+                    if leftover
+                        .path
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        && leftover.path.parent().is_some_and(Path::is_dir)
+                        && Instant::now() < deadline
+                    {
+                        let _ = send.send(leftover);
+                    }
+                }),
+            );
         }
-        Ok(service)
+        PendingClones(receive)
     }
 
     /// Stops a clone after this long without progress instead of
@@ -2238,8 +2271,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn records_of_folders_that_are_gone_are_dropped_at_start() {
+    #[tokio::test]
+    async fn records_of_folders_that_are_gone_are_dropped_at_start() {
         let data = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let kept = home.path().join("rein/kept");
@@ -2255,6 +2288,21 @@ mod tests {
         drop(first);
 
         let reopened = service(data.path(), home.path());
+        let mut startup = crate::fs::startup::StartupPaths::default();
+        reopened.check_unfinished(&mut startup).finish(&reopened);
+        assert_eq!(lock(&reopened.unfinished).len(), 2, "no answers yet");
+
+        let pending = reopened.check_unfinished(&mut startup);
+        let (sent, received) = tokio::sync::oneshot::channel();
+        startup.also_check(
+            home.path().join("rein/gone").display().to_string(),
+            Box::new(move |_, _| {
+                let _ = sent.send(());
+            }),
+        );
+        startup.probe(std::iter::empty()).await;
+        received.await.expect("an import can check the same root");
+        pending.finish(&reopened);
         assert_eq!(
             *lock(&reopened.unfinished),
             vec![Unfinished {

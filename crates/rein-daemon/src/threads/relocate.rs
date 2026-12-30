@@ -337,10 +337,7 @@ impl ThreadManager {
             ));
         }
         if let Some(conflict) = self.inner.restore_conflict(Path::new(&meta.workspace_path)) {
-            return Err(ManagerError::Conflict(format!(
-                "{} is being rewound",
-                conflict.display()
-            )));
+            return Err(ManagerError::Conflict(conflict));
         }
         match (&record.active, own_turn) {
             (Some(active), Some(turn)) if &active.turn_id == turn => {}

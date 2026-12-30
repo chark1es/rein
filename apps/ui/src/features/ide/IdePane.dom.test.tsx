@@ -1377,6 +1377,7 @@ describe("comments sent while another computer comes to the front", () => {
       front: () => at.front,
       countOf: () => 2,
       hasThread: () => true,
+      mayTake: () => true,
       remember: () => undefined,
     });
     return at;

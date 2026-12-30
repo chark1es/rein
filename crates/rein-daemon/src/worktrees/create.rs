@@ -1234,6 +1234,15 @@ fn pending_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("worktrees-pending")
 }
 
+/// Check the local inventory before asking any thread about its workspace.
+pub(super) fn has_pending_creates(data_dir: &Path) -> bool {
+    std::fs::read_dir(pending_dir(data_dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+}
+
 /// The intent a create records before it changes anything in git.
 #[allow(clippy::too_many_arguments)]
 fn new_pending_record(
@@ -1396,10 +1405,7 @@ pub fn sweep_pending(data_dir: &Path, in_use: &[String]) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let in_use: Vec<PathBuf> = in_use
-        .iter()
-        .map(|path| git::norm(Path::new(path)))
-        .collect();
+    let checked = std::cell::OnceCell::<Vec<PathBuf>>::new();
     let mut swept = Vec::new();
     for entry in entries.flatten() {
         let record_file = entry.path();
@@ -1416,6 +1422,12 @@ pub fn sweep_pending(data_dir: &Path, in_use: &[String]) -> Vec<PathBuf> {
             );
             continue;
         };
+        let in_use = checked.get_or_init(|| {
+            in_use
+                .iter()
+                .map(|path| git::norm(Path::new(path)))
+                .collect()
+        });
         let path = git::norm(&record.path);
         let used = || {
             in_use
@@ -1758,14 +1770,14 @@ impl WorktreeCreator {
         let Some(in_use) = in_use else {
             return;
         };
-        let in_use: Vec<PathBuf> = in_use
-            .iter()
-            .map(|path| git::norm(Path::new(path)))
-            .collect();
         let created = self.pending.take_created();
         if created.is_empty() {
             return;
         }
+        let in_use: Vec<PathBuf> = in_use
+            .iter()
+            .map(|path| git::norm(Path::new(path)))
+            .collect();
         let _ = tokio::task::spawn_blocking(move || {
             for created in created {
                 let path = git::norm(&created.path);
@@ -7066,6 +7078,19 @@ exec git "$@"
                 .is_none(),
             "the record is retired"
         );
+    }
+
+    #[test]
+    fn a_missing_empty_or_temporary_only_inventory_needs_no_workspace_reads() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = pending_dir(data.path());
+        assert!(!has_pending_creates(data.path()));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!has_pending_creates(data.path()));
+        std::fs::write(dir.join("staged.tmp"), "").unwrap();
+        assert!(!has_pending_creates(data.path()));
+        std::fs::write(dir.join("pending.json"), "{}").unwrap();
+        assert!(has_pending_creates(data.path()));
     }
 
     /// A record with nothing left to remove is retired silently: it is not

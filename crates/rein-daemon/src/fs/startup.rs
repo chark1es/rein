@@ -27,10 +27,14 @@ pub(crate) struct StartupPaths {
     // opened on its own needs just the thread workspaces.
     pub(crate) folders: Option<Arc<crate::project_folders::ProjectFolderService>>,
     pub(crate) roots: HashSet<String>,
-    extra: HashMap<String, ExtraCheck>,
+    extra: HashMap<String, Vec<ExtraCheck>>,
     workspaces: HashSet<String>,
     ready: HashMap<String, Answer>,
     running: HashMap<String, tokio::sync::oneshot::Receiver<Option<Answer>>>,
+    // A sender dropped before the worker began does not mean the
+    // filesystem answered. Startup cleanup must skip those paths too.
+    unprobed: bool,
+    deadline: Option<Instant>,
 }
 
 fn configured() -> impl Iterator<Item = String> {
@@ -62,11 +66,15 @@ impl StartupPaths {
         }
     }
 
-    /// An interrupted import must check its project under the same
+    /// An interrupted import or clone checks its project under the same
     /// deadline as the workspace. Only registered paths survive finish.
     pub(crate) fn also_check(&mut self, path: String, check: ExtraCheck) {
         self.roots.insert(path.clone());
-        self.extra.insert(path, check);
+        self.extra.entry(path).or_default().push(check);
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline.unwrap_or_else(Instant::now)
     }
 
     pub(crate) async fn probe(
@@ -75,6 +83,7 @@ impl StartupPaths {
     ) -> HashMap<String, Facts> {
         self.workspaces.extend(workspaces.filter(|p| !p.is_empty()));
         self.roots.extend(self.workspaces.iter().cloned());
+        self.deadline = Some(Instant::now() + BUDGET);
         self.check(BUDGET, Self::inspect).await;
         self.ready
             .iter()
@@ -94,9 +103,20 @@ impl StartupPaths {
                 self.ready.insert(path.clone(), answer);
                 false
             }
-            Ok(None) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => false,
+            Ok(None) => false,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.unprobed = true;
+                false
+            }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => true,
         });
+    }
+
+    /// A pending create can be inside any checkout, including one reached
+    /// by a different spelling or through a symlink. Never probe it again
+    /// during the same startup while the first pass is still outstanding.
+    pub(crate) fn cleanup_deferred(&self) -> bool {
+        self.unprobed || !self.running.is_empty()
     }
 
     // Keep late replies for the next pass. The receiver doubles as a
@@ -142,9 +162,10 @@ impl StartupPaths {
                         };
                         if !send.is_closed() {
                             let answer = inspect(Path::new(&path), git);
-                            if let Some(check) = extra
-                                && Instant::now() < deadline
-                            {
+                            for check in extra.into_iter().flatten() {
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
                                 check(answer.as_ref().map(|a| a.root.as_path()), deadline);
                             }
                             let _ = send.send(answer);
@@ -244,6 +265,24 @@ impl StartupPaths {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn startup_cleanup_does_not_repeat_an_open_or_unattempted_probe() {
+        let mut checks = StartupPaths::default();
+        let (send, rx) = tokio::sync::oneshot::channel();
+        checks.running.insert("offline".into(), rx);
+        checks.collect();
+        assert!(checks.cleanup_deferred());
+        drop(send);
+        checks.collect();
+        assert!(checks.cleanup_deferred());
+        let mut checked = StartupPaths::default();
+        let (send, rx) = tokio::sync::oneshot::channel();
+        checked.running.insert("missing".into(), rx);
+        assert!(send.send(None).is_ok());
+        checked.collect();
+        assert!(!checked.cleanup_deferred());
+    }
 
     #[tokio::test]
     async fn pending_imports_share_the_workspace_deadline() {
