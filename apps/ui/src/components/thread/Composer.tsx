@@ -1752,12 +1752,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * What a press on Send, Save or Stop is a yes to: what the button does, with
    * this draft, its files and its chips, to this turn. A message being edited can
    * start, and a turn can end, while the button is down (ADR-322). Typing goes on the
-   * same draft: a phone's keyboard may put a word right as Send is touched.
+   * same draft: a phone's keyboard may put a word right as Send is touched. Save sends
+   * the message's own files along, which another device can change.
    */
   const about = (what: string) =>
     JSON.stringify([
-      [what, trayKey, running, summary.active_turn_id, goalTitle],
+      [what, trayKey, running, restart, summary.active_turn_id, goalTitle],
       [editing?.messageId, box.draft],
+      [editedMessage?.text, editedMessage?.attachments, editedMessage?.delivery_unknown],
       attachments.tasks.map((task) => task.key),
       references.map(referenceKey),
     ]);

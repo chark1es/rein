@@ -212,6 +212,46 @@ describe("the approve and deny shortcuts", () => {
     expect(answerApproval).toHaveBeenCalledExactlyOnceWith("t1", "ap", "approve");
   });
 
+  it("take no line for read that never showed, whatever the box became since", () => {
+    seed(item("command"));
+    render(<Page />);
+    // Straight to the end of 300 pixels, and then a wider window: 100, of which the
+    // box shows the last 60.
+    makeApprovalLong(300)(240);
+    const scroll = makeApprovalLong(100);
+    scroll(40);
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+    scroll(0);
+    press(approve);
+    expect(answerApproval).toHaveBeenCalledTimes(1);
+  });
+
+  it("take no line for read that something lay over", () => {
+    seed(item("command"));
+    render(<Page />);
+    const scroll = makeApprovalLong(110);
+    coverApproval(document.body.appendChild(document.createElement("div")));
+    scroll(50);
+    coverApproval(null);
+    scroll(0);
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+    scroll(50);
+    press(approve);
+    expect(answerApproval).toHaveBeenCalledTimes(1);
+  });
+
+  it("count the first lines as the wheel leaves them", () => {
+    seed(item("command"));
+    render(<Page />);
+    const scroll = makeApprovalLong(110);
+    fireEvent.wheel(screen.getByText("rm -rf build"));
+    scroll(50);
+    press(approve);
+    expect(answerApproval).toHaveBeenCalledTimes(1);
+  });
+
   it("deny a long command, and leave its button as it is, with lines still below", () => {
     seed(item("command"));
     render(<Page />);

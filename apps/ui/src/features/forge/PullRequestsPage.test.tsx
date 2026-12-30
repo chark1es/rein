@@ -3159,6 +3159,41 @@ describe("acting only on what was read", () => {
     await waitFor(() => expect(sent("forge_rerun_checks")).toHaveLength(1));
   });
 
+  it("re-runs nothing when other checks failed while the button was down", async () => {
+    const failing = (name: string) =>
+      act(() => {
+        const checks = mock.checksPayload(repo);
+        for (const listener of [...mock.state.listeners]) {
+          listener({
+            event: {
+              type: "forge_checks_updated",
+              repo,
+              number: 7,
+              checks: {
+                ...checks,
+                state: "failing",
+                failed: 1,
+                checks: checks.checks.map((check) => ({ ...check, name, status: "failure" })),
+                rerun: { supported: true, reason: null, at_head: true },
+              },
+            },
+          });
+        }
+      });
+    await openPr();
+    failing("lint");
+    await screen.findAllByText("lint");
+    await usable("Re-run failed");
+    const pressed = button("Re-run failed");
+    fireEvent.keyDown(pressed, { key: " " });
+    failing("deploy");
+    expect(screen.getAllByText("deploy").length).toBeGreaterThan(0);
+    expect(button("Re-run failed")).toBe(pressed);
+    fireEvent.click(pressed, { detail: 0 });
+    await settle();
+    expect(sent("forge_rerun_checks")).toEqual([]);
+  });
+
   it("asks once about checks that stay at another commit, and holds only the re-run", async () => {
     forge.checksHead = "9999999";
     await openPr();

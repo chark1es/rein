@@ -158,6 +158,21 @@ export function onTurnModes(listener: () => void): () => void {
   };
 }
 
+/**
+ * The computer in front can get its key only once it is known, and its threads' ids
+ * then change with it. What was held for a running turn goes along, or the stricter
+ * mode would be claimed for it. Another computer's turn has another name.
+ */
+function nameFront(unnamed: Slice["threads"] | undefined, { focus, threads }: Threads): void {
+  if (!focus || !unnamed) return;
+  for (const [id, turn] of [...turns]) {
+    const now = splitThreadId(id).machine === null ? threads[id] : undefined;
+    if (!now || !(turn.id ? now.active_turn_id === turn.id : now === unnamed[id])) continue;
+    const named = scopedThreadId(focus, id);
+    if (!turns.has(named)) turns.set(named, turn);
+  }
+}
+
 type Slice = { threads: Record<string, ThreadSummary>; logs: Record<string, ThreadLog> };
 type Threads = Slice & { focus: MachineKey | null; elsewhere: Record<MachineKey, Slice> };
 
@@ -184,6 +199,7 @@ export function watchTurnModes(store: {
       return;
     const before = maps;
     maps = new Map(slices.map(([key, { threads }]) => [key, threads]));
+    nameFront(before.get(""), state);
     for (const [key, { threads, logs }] of slices) {
       const old = before.get(key);
       if (old === threads) continue;
