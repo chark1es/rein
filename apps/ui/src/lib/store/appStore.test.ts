@@ -1181,6 +1181,34 @@ describe("idempotent starts (ADR-062)", () => {
       },
     );
 
+    it("looks for as long as the list takes to come", async () => {
+      vi.useFakeTimers();
+      try {
+        const { summary } = created("th_slow_list", "start-slow-list");
+        store.setState({ ...getState(), lastSyncAt: null, loadingThreads: true });
+        const started = startThread({ ...input, startId: "start-slow-list", sentTo: "run_0" });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(getState().pendingCreates).toMatchObject([{ startId: "start-slow-list" }]);
+        expect(lastToast()?.title).toBe("Still starting on start_host.");
+        // The connection goes once more before the list is there.
+        setConnection("offline");
+        await vi.advanceTimersByTimeAsync(60_000);
+        setConnection("online");
+        store.setState({
+          ...getState(),
+          lastSyncAt: 2,
+          loadingThreads: false,
+          threads: { ...getState().threads, th_slow_list: summary },
+        });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(await started).toEqual({ ok: true });
+        expect(getState().pendingCreates).toEqual([]);
+        expect(creates()).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("only looks for one that an older build saved, which names no run", async () => {
       const saved = { ...input, startId: "start-older-build", sentTo: "" };
       const { summary } = created("th_older_build", "start-older-build");

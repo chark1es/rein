@@ -7197,8 +7197,8 @@ export function threadPullRequestSettleSupported(state: AppState = getState()): 
  * is a start whose answer was lost sent again: an older daemon would make a
  * second thread.
  */
-export function startIdsSupported(state: AppState = getState()): boolean {
-  return state.threadLifecycle >= 5;
+export function startIdsOn(machine: MachineKey | null): boolean {
+  return (sliceFor(machine)?.threadLifecycle ?? 1) >= 5;
 }
 
 /**
@@ -10612,7 +10612,10 @@ export const WORKTREE_START_TIMEOUT_MS = 900_000;
  * that is already back, so a socket that keeps failing is not hammered.
  */
 export const START_RESEND_PAUSE_MS = 500;
-/** How long a start whose id may be forgotten waits for the thread list, to look for its thread. */
+/**
+ * How long a start whose id may be forgotten waits for the thread list, to look for its
+ * thread, before it says so and goes on waiting.
+ */
 const START_LOOK_MS = 10_000;
 
 /** Starts this client is running, by start id; a second caller joins. */
@@ -10724,7 +10727,7 @@ export function startThread(input: CreateThreadInput): Promise<StartThreadResult
       error: { code: "invalid_request", message: words.message, hint: words.hint },
     });
   }
-  const startId = input.startId ?? (startIdsSupported() ? newStartId() : undefined);
+  const startId = input.startId ?? (startIdsOn(input.machine ?? null) ? newStartId() : undefined);
   if (startId === undefined) return runStart(input, undefined);
   const running = activeStarts.get(startId);
   if (running) return running;
@@ -10928,10 +10931,18 @@ async function runStart(
   let sentTo = input.sentTo ?? null;
   let going = app.history;
   const isForgotten = () => sentTo !== null && !app.goesOnFrom(sentTo);
-  /** The thread may be there all the same: a gap that was only too long looks alike. */
+  /**
+   * The thread may be there all the same: a gap that was only too long looks alike. The
+   * computer's list says so, however long that takes to come.
+   */
   const lookForIt = async (why: ProtoError): Promise<StartThreadResult> => {
-    await untilOnline(key, START_LOOK_MS);
-    await untilListIsLive(key, START_LOOK_MS);
+    for (let isFirst = true; !listIsLive(key); isFirst = false) {
+      if (!isFirst) stillStarting(false);
+      await untilOnline(key, START_LOOK_MS);
+      await untilListIsLive(key, START_LOOK_MS);
+      // The computer is not kept here any more: no list will come.
+      if (!sliceFor(key)) break;
+    }
     const { threads = {}, pendingCreates = [] } = sliceFor(key) ?? {};
     if (!pendingCreates.some((pending) => pending.tempId === tempId)) return done();
     const made = Object.values(threads).find((thread) => thread.start_id === startId);
@@ -10940,6 +10951,9 @@ async function runStart(
     return done();
   };
   let lastError: ProtoError = clientProto("internal", "closed");
+  // Whether its computer knew the id. What the one in front knows says nothing of it, nor
+  // does what answers there later.
+  let isKeyed = false;
 
   for (;;) {
     if (!isItsComputer()) {
@@ -10997,8 +11011,7 @@ async function runStart(
     } catch (error) {
       const proto = toProtoError(error);
       const timedOut = clientSource(proto)?.kind === "requestTimeout";
-      // What the computer that answers there now supports says nothing of the first one.
-      const isKeyed = startId !== undefined && (startIdsSupported() || !isItsComputer());
+      isKeyed ||= startId !== undefined && (startIdsOn(key) || !isItsComputer());
       if (isKeyed && outcomeUnknown(error)) {
         if (!neverDispatched(error)) sentTo ??= going;
         lastError = proto;
@@ -11014,7 +11027,9 @@ async function runStart(
         await untilCreateReconciled(key, tempId);
         return done();
       }
-      return failStart(key, input, tempId, proto, keep);
+      // A daemon without start ids: it can have the start all the same.
+      const isUnknown = outcomeUnknown(error) && !neverDispatched(error);
+      return failStart(key, input, tempId, proto, keep, isUnknown);
     }
   }
 }

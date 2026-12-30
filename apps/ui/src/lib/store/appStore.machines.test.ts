@@ -3188,10 +3188,14 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
       const local = clientNamed("local");
       const answerLocal = fake.answerFor("local");
       let reply: (body: unknown) => void = () => undefined;
+      let lose: (error: unknown) => void = () => undefined;
       (local.request as ReturnType<typeof vi.fn>).mockImplementation(async (body: Body) => {
         local.requests.push(body);
-        if (body.type === "create_thread") return new Promise((resolve) => (reply = resolve));
-        return answerLocal(body);
+        if (body.type !== "create_thread") return answerLocal(body);
+        return new Promise((resolve, reject) => {
+          reply = resolve;
+          lose = reject;
+        });
       });
       const started = store.startThread({
         host: "host_desk" as never,
@@ -3223,8 +3227,22 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
         await started;
         await settle();
       };
-      return { tempId, upsert, answer };
+      return { tempId, startId, started, upsert, answer, lose: (error: unknown) => lose(error) };
     }
+
+    it("asks for a lost answer again, though the computer in front by then has an older rein", async () => {
+      const { startId, started, answer, lose } = await startThenLeave();
+      const { ReinRequestError, clientProto } = await import("@/lib/client/errors");
+      const starts = () =>
+        clientNamed("local").requests.filter((body) => body.type === "create_thread");
+      expect(store.getState().threadLifecycle).toBeLessThan(5);
+      expect(starts()).toHaveLength(1);
+      lose(new ReinRequestError(clientProto("internal", "closed")));
+      await vi.waitFor(() => expect(starts()).toHaveLength(2), { timeout: 3_000 });
+      expect(starts().map((body) => body.start_id)).toEqual([startId, startId]);
+      await answer();
+      expect(await started).toEqual({ ok: true });
+    });
 
     it.each(["its summary", "the answer"])(
       "keeps words typed while it started on its own computer, though %s comes with another in front",
