@@ -2605,6 +2605,10 @@ include_unstaged: boolean,
  */
 paths: Array<string> | null, 
 /**
+ * Chosen files the panel said would be taken whole in a staged-only commit. Older apps omit this.
+ */
+whole?: Array<string>, 
+/**
  * When no model can write the text (generation is off, the thread's
  * agent is not supported, or none is installed), write a plain one
  * from the change instead of answering empty. The reply says so.

@@ -473,25 +473,26 @@ describe("runGitChain", () => {
     });
   });
 
-  it("commits only the files the person chose", async () => {
+  it("describes and commits only the files the person chose", async () => {
     const commit = vi.fn(async () => COMMITTED);
-    await runGitChain(deps({ commit }), {
+    const generateCommitMessage = vi.fn(async () => ({ message: "x", fallback: false }));
+    await runGitChain(deps({ commit, generateCommitMessage }), {
       threadId: "th_1",
       action: "commit",
       status: STATUS,
-      message: "x",
       includeUnstaged: false,
       paths: ["a.ts", "b.ts"],
       whole: ["a.ts"],
     });
-    expect(commit).toHaveBeenCalledWith(
+    const target = { branch: "feature/widget", push_remote: null, push_url: null };
+    expect(generateCommitMessage).toHaveBeenCalledWith(
       "th_1",
-      "x",
       false,
-      { branch: "feature/widget", push_remote: null, push_url: null },
+      target,
       ["a.ts", "b.ts"],
       ["a.ts"],
     );
+    expect(commit).toHaveBeenCalledWith("th_1", "x", false, target, ["a.ts", "b.ts"], ["a.ts"]);
   });
 
   describe("the commit the person saw", () => {

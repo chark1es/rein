@@ -767,14 +767,23 @@ fn check_captured(
 fn generation_input<T>(
     workspace: &Path,
     expect: Option<&GitTarget>,
+    staged: Option<(&[String], &[String])>,
     collect: impl FnOnce() -> Result<T, GitActionError>,
 ) -> Result<T, GitActionError> {
-    let Some(expect) = expect else {
-        return collect();
+    let check = || -> Result<(), GitActionError> {
+        if let Some(expect) = expect {
+            check_target(workspace, expect, "generated")?;
+        }
+        if let Some((paths, whole)) = staged {
+            let chosen = validate_paths(workspace, paths)?;
+            let paths = selection_pathspecs(workspace, &chosen);
+            refuse_new_unstaged(workspace, &paths, whole, &CommitBudget::start())?;
+        }
+        Ok(())
     };
-    check_target(workspace, expect, "generated")?;
+    check()?;
     let input = collect()?;
-    check_target(workspace, expect, "generated")?;
+    check()?;
     Ok(input)
 }
 
@@ -784,11 +793,16 @@ pub async fn commit_input(
     thread_id: &ThreadId,
     include_unstaged: bool,
     paths: Option<Vec<String>>,
+    whole: Option<Vec<String>>,
     expect: Option<GitTarget>,
 ) -> Result<CommitInput, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     reads::read(false, move || {
-        generation_input(&workspace, expect.as_ref(), || {
+        let staged = paths
+            .as_deref()
+            .zip(whole.as_deref())
+            .filter(|_| !include_unstaged);
+        generation_input(&workspace, expect.as_ref(), staged, || {
             commit_input_blocking(&workspace, include_unstaged, paths.as_deref())
         })
     })
@@ -802,11 +816,16 @@ pub async fn fallback_commit_message(
     thread_id: &ThreadId,
     include_unstaged: bool,
     paths: Option<Vec<String>>,
+    whole: Option<Vec<String>>,
     expect: Option<GitTarget>,
 ) -> Result<Option<String>, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     reads::read(false, move || {
-        generation_input(&workspace, expect.as_ref(), || {
+        let staged = paths
+            .as_deref()
+            .zip(whole.as_deref())
+            .filter(|_| !include_unstaged);
+        generation_input(&workspace, expect.as_ref(), staged, || {
             let changes = commit_changes_blocking(&workspace, include_unstaged, paths.as_deref())?;
             Ok(fallback::commit_message(&changes))
         })
@@ -935,7 +954,7 @@ pub async fn pull_request_input(
 ) -> Result<PullRequestInput, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     reads::read(false, move || {
-        generation_input(&workspace, expect.as_ref(), || {
+        generation_input(&workspace, expect.as_ref(), None, || {
             pull_request_input_with(&workspace, base.as_deref(), base_remote.as_deref())
         })
     })

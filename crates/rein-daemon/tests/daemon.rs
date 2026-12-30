@@ -8369,6 +8369,7 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         thread_id: summary.thread_id.clone(),
         include_unstaged: true,
         paths: None,
+        whole: None,
         fallback,
         expect,
     };
@@ -8444,8 +8445,22 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         let error = client.request(request).await.unwrap_err();
         assert_eq!(error.code, rein_protocol::ProtoErrorCode::Conflict);
     }
-    assert_eq!(server.received_requests().await.unwrap().len(), before);
     git_in(repo.path(), &["switch", "feature"]);
+    // A selected file with unstaged edits the panel never warned about
+    // must not reach the provider, even on the expected branch.
+    let error = client
+        .request(ClientRequest::GenerateGitCommitMessage {
+            thread_id: summary.thread_id.clone(),
+            include_unstaged: false,
+            paths: Some(vec!["b.txt".into()]),
+            whole: Some(vec![]),
+            fallback: false,
+            expect: None,
+        })
+        .await
+        .expect_err("unseen unstaged edits");
+    assert_eq!(error.code, rein_protocol::ProtoErrorCode::Conflict);
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
     let refused = client
         .request(commit_text(true, None))
         .await

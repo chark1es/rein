@@ -371,6 +371,10 @@
       "bodyUnknownPr": "rein no pudo confirmar cuál es la rama predeterminada de {{repo}}, así que {{branch}} podría serlo. Esto envía los cambios directamente y después abre una pull request en {{into}}.",
       "newBranch": "Rama nueva",
       "createBranch": "Crear rama y abrir PR",
+      "commitFiles_one": "Si abres una PR, rein también hace commit de {{count, number}} archivo modificado o nuevo en la nueva rama.",
+      "commitFiles_many": "Si abres una PR, rein también hace commit de tus {{count, number}} archivos modificados y nuevos en la nueva rama.",
+      "commitFiles_other": "Si abres una PR, rein también hace commit de tus {{count, number}} archivos modificados y nuevos en la nueva rama.",
+      "commitFilesUnknown": "Si abres una PR, rein también hace commit de tus archivos modificados y nuevos en la nueva rama.",
       "localCommits_one": "Tu commit sin enviar va con ella. {{branch}} en este equipo también lo conserva.",
       "localCommits_many": "Tus {{count, number}} commits sin enviar van con ella. {{branch}} en este equipo también los conserva.",
       "localCommits_other": "Tus {{count, number}} commits sin enviar van con ella. {{branch}} en este equipo también los conserva."

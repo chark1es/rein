@@ -350,6 +350,24 @@ describe("GitActions button", () => {
     { branch: "main", remote_branch_exists: true, ahead: 2, ahead_of_default: null },
   );
 
+  it.each([true, false])("warns of the extra commit from Push (truncated %s)", async (cut) => {
+    // The same file is staged and unstaged. It counts once beside the new file.
+    const untracked = cut
+      ? { ...ON_MAIN.untracked, count: 300, truncated: true }
+      : ON_MAIN.untracked;
+    const words = cut
+      ? "also commits your changed and new files"
+      : "also commits your 2 changed and new files";
+    daemon({ status: { ...ON_MAIN, staged: ON_MAIN.unstaged, untracked } });
+    renderButton();
+    await screen.findByRole("button", { name: "Commit & push" });
+    fireEvent.click(screen.getByRole("button", { name: "Git action options" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^Push/ }));
+    await screen.findByRole("button", { name: "Create branch & open PR" });
+    expect(screen.getByText(/Your 2 unpushed commits go along/).textContent).toContain(words);
+    expect(writes()).toEqual([]);
+  });
+
   it("takes work off the default branch: new branch, commit, push and PR", async () => {
     daemon({ status: ON_MAIN });
     renderButton();
@@ -357,6 +375,7 @@ describe("GitActions button", () => {
     const name = (await screen.findByLabelText(/New branch/)) as HTMLInputElement;
     expect(name.value).toBe("rein/add-the-widget");
     expect(screen.getByText(/Your 2 unpushed commits go along/)).toBeTruthy();
+    expect(screen.queryByText(/also commits your/)).toBeNull();
     fireEvent.change(name, { target: { value: " widget " } });
     fireEvent.click(screen.getByRole("button", { name: "Create branch & open PR" }));
 

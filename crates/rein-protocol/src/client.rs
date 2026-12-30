@@ -2770,6 +2770,10 @@ pub enum ClientRequest {
         /// `GitCommit`.
         #[serde(default)]
         paths: Option<Vec<String>>,
+        /// Chosen files the panel said would be taken whole in a staged-only commit. Older apps omit this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        whole: Option<Vec<String>>,
         /// When no model can write the text (generation is off, the thread's
         /// agent is not supported, or none is installed), write a plain one
         /// from the change instead of answering empty. The reply says so.

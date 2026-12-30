@@ -366,6 +366,9 @@
       "bodyUnknownPr": "rein could not confirm which branch is the default of {{repo}}, so {{branch}} may be it. This pushes to it directly, and then opens a pull request into {{into}}.",
       "newBranch": "New branch",
       "createBranch": "Create branch & open PR",
+      "commitFiles_one": "If you open a PR, rein also commits {{count, number}} changed or new file on the new branch.",
+      "commitFiles_other": "If you open a PR, rein also commits your {{count, number}} changed and new files on the new branch.",
+      "commitFilesUnknown": "If you open a PR, rein also commits your changed and new files on the new branch.",
       "localCommits_one": "Your unpushed commit goes along. {{branch}} on this computer keeps it too.",
       "localCommits_other": "Your {{count, number}} unpushed commits go along. {{branch}} on this computer keeps them too."
     },

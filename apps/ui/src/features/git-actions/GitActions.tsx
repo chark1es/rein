@@ -312,8 +312,8 @@ function ThreadGitActions({
       // The one-click chain always gets words: a model's, or plain ones from
       // the change when no model can write them (generation off, an agent
       // rein does not run for text). The toast says which.
-      generateCommitMessage: (id, includeUnstaged, expect) =>
-        git.writeCommitMessage(id, includeUnstaged, null, true, expect),
+      generateCommitMessage: (id, includeUnstaged, expect, paths, whole) =>
+        git.writeCommitMessage(id, includeUnstaged, paths ?? null, true, expect, whole),
       commit: (id, message, includeUnstaged, expect, paths, whole) =>
         git.commit(id, message, includeUnstaged, paths ?? null, expect, whole),
       push: (id, setUpstream, expect) => git.push(id, setUpstream, expect),
@@ -901,6 +901,20 @@ function ThreadGitActions({
       ? confirmTarget.ahead
       : 0;
 
+  // Unlike Push, opening a PR on a new branch also commits the worktree.
+  // Count a partly staged file once, using the latest list while the question is open.
+  let commitsFiles: string | null = null;
+  if (branchFrom && confirming?.action === "push" && !confirmMoved) {
+    const work = status ?? confirming.status;
+    const lists = [work.staged, work.unstaged, work.untracked];
+    if (lists.some((list) => list.truncated || list.count !== list.paths.length)) {
+      commitsFiles = t("gitButton.confirm.commitFilesUnknown");
+    } else if (hasChanges(work)) {
+      const count = new Set(lists.flatMap((list) => list.paths)).size;
+      commitsFiles = t("gitButton.confirm.commitFiles", { count });
+    }
+  }
+
   const unread = !status && statusError === null;
   if (notRepository || (unread && notRepositories.has(thread)) || status?.missing_worktree) {
     return null;
@@ -1027,14 +1041,15 @@ function ThreadGitActions({
                 onType: (name: string) => branchName.type({ name }),
                 fieldLabel: t("gitButton.confirm.newBranch"),
                 actionLabel: t("gitButton.confirm.createBranch"),
-                ...(unpushed > 0
-                  ? {
-                      note: t("gitButton.confirm.localCommits", {
+                note: joinSentences([
+                  commitsFiles,
+                  unpushed > 0
+                    ? t("gitButton.confirm.localCommits", {
                         branch: confirmBranch,
                         count: unpushed,
-                      }),
-                    }
-                  : {}),
+                      })
+                    : null,
+                ]),
                 onCreate: (name: string) => {
                   setConfirming(null);
                   void continueOnNewBranch({ ...confirming, forge: branchFrom }, name);
