@@ -23964,13 +23964,16 @@ Before delivery check each part under the thread lock against its watch
 and account, including the account creation time for final notices. Check
 passes against the head, base, checked commit and revision of the jobs
 that decide the result. If the newest pass is retired before delivery,
-the next fresh passing read owes a replacement. Match a failure to its
+the next fresh passing read owes a replacement. Save that obligation
+before committing the queue removal. A failed removal can safely be
+retried with the old notice still queued. Match a failure to its
 attempt even after a base change and each approval to its run and
 environment. Progress elsewhere leaves them queued. Check conflicts and
 required rebases independently against the latest known condition and
 the target branch named in a rebase instruction. A push
 leaves remarks in the queue. If the registry could not load, preserve
-guarded rows until the daemon can validate them. A person's edit
+guarded rows until the daemon can validate them and refuse new watches
+while earlier registrations remain unrestored. A person's edit
 removes the automatic guards.
 
 With Keep Awake enabled, a watched build counts as work for four minutes

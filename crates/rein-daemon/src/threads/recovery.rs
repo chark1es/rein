@@ -20,6 +20,7 @@ impl Inner {
             active: None,
             last_turn_id: None,
             next_receipt: None,
+            pr_news_pruned: false,
             session: SessionSlot::None,
             session_gen: 0,
             session_idle: None,

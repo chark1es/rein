@@ -621,6 +621,7 @@ impl Forge for GitLabClient {
             approvals: Some(Vec::new()),
             workflows: crate::WorkflowRuns::NotApplicable,
             base_sha: None,
+            base_branch: optional_text(&mr, "target_branch"),
             ended: false,
             merge_queue: optional("merge train", self.merge_train_history(repo, number).await)?,
         })

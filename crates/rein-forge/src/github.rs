@@ -1644,6 +1644,7 @@ impl Forge for GitHubClient {
         Ok(PrWatchSignals {
             head_sha: optional_text(&pr["head"], "sha"),
             base_sha: optional_text(&pr["base"], "sha"),
+            base_branch: optional_text(&pr["base"], "ref"),
             ended: false,
             rebase_required,
             approvals,

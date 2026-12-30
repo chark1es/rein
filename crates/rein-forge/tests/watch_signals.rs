@@ -73,6 +73,7 @@ async fn github_without_the_extra_reads_knows_nothing_and_does_not_fail() {
         github_signals(&server).await.unwrap(),
         PrWatchSignals {
             workflows: rein_forge::WorkflowRuns::Unavailable,
+            base_branch: Some("main".into()),
             base_sha: Some(
                 serde_json::from_str::<Value>(GH_PR).unwrap()["base"]["sha"]
                     .as_str()
@@ -336,6 +337,7 @@ async fn gitlab_needs_a_rebase_when_it_says_so_or_the_merge_method_does() {
         let fields = json!({"detailed_merge_status": status, "diverged_commits_count": diverged});
         let server = gitlab(fields, merge_method, json!([])).await;
         let signals = gitlab_signals(&server).await;
+        assert_eq!(signals.base_branch.as_deref(), Some("main"));
         assert_eq!(
             signals.rebase_required, expected,
             "{status} {diverged} {merge_method}"
