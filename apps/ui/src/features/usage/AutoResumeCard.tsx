@@ -127,9 +127,14 @@ export function AutoResumeCards({
                 type="button"
                 className="q-resume-act primary"
                 disabled={state !== undefined}
-                {...press.button(JSON.stringify([schedule.thread_id, schedule.resume_at]), {
-                  onClick: () => void resumeNow(schedule.thread_id),
-                })}
+                // The request names the thread only: whatever waits there resumes.
+                {...press.button(
+                  JSON.stringify([
+                    [schedule.thread_id, schedule.schedule_id, schedule.resume_at],
+                    [schedule.prompt, schedule.mode_ceiling, schedule.failover],
+                  ]),
+                  { onClick: () => void resumeNow(schedule.thread_id) },
+                )}
               >
                 <SwapLabel
                   labels={[t("resume.resumeNow"), t("resume.resuming")]}

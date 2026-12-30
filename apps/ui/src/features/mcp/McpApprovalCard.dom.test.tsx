@@ -95,6 +95,19 @@ describe("a request that takes another's place under a finger", () => {
   });
 });
 
+describe("a request that changes under a held key", () => {
+  it("is not approved for another tool than the one it named", () => {
+    render(<McpApprovalCard />);
+    arrive(request("one", "read_file"));
+    const button = approve();
+    fireEvent.keyDown(button, { key: " " });
+    arrive(request("one", "delete_repo"));
+    expect(screen.getByText("github__delete_repo")).toBeTruthy();
+    fireEvent.click(approve(), { detail: 0 });
+    expect(answered).toEqual([]);
+  });
+});
+
 describe("a request nobody can answer", () => {
   it("leaves when it runs out, with no word from the computer", () => {
     render(<McpApprovalCard />);

@@ -61,9 +61,20 @@ export function QueuedTurn({
 }) {
   const { t } = useTranslation(["composer", "common"]);
   const press = usePress();
-  const about = (what: string) => JSON.stringify([message.message_id, what, message.text]);
-  const steers =
-    isTurnRunning(summary) && message.steerable && summary.turn_controls?.steer_ready !== false;
+  const running = isTurnRunning(summary);
+  const steers = running && message.steerable && summary.turn_controls?.steer_ready !== false;
+  // All of the message, which another device can change while a button is down; and
+  // for Send now the turn it goes to, which `sendQueuedNow` reads as it sends, and
+  // how it gets there.
+  const words = [message.text, message.attachments, message.delivery_unknown];
+  const about = {
+    remove: JSON.stringify([message.message_id, words]),
+    send: JSON.stringify([
+      [message.message_id, words],
+      [running, summary.active_turn_id],
+      [steers, steers && summary.turn_controls?.steer_mode],
+    ]),
+  };
   const sendTip = message.delivery_unknown
     ? t("queue.sendAgainTitle")
     : steers
@@ -94,7 +105,7 @@ export function QueuedTurn({
           <button
             type="button"
             className="q-btn ghost"
-            {...press.button(about("send"), {
+            {...press.button(about.send, {
               onClick: () => void sendQueuedNow(threadId, message.message_id),
             })}
           >
@@ -128,7 +139,7 @@ export function QueuedTurn({
           <button
             type="button"
             className="q-btn ghost"
-            {...press.button(about("remove"), {
+            {...press.button(about.remove, {
               onClick: () => void removeQueuedMessage(threadId, message.message_id),
             })}
           >

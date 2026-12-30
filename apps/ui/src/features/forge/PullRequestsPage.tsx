@@ -183,6 +183,7 @@ import { useTrackerReads } from "@/features/issues/useTrackerReads";
 import { useProjects } from "@/features/projects/store";
 import type {
   ForgeAccount,
+  ForgeCheckStatus,
   ForgeChecks,
   ForgeComment,
   ForgeCommentPage,
@@ -505,6 +506,9 @@ function PrRowsSkeleton({ rows }: { rows: number }) {
   );
 }
 
+/** What a re-run runs again (`ForgeCheckStatus::is_failure`). */
+const FAILED: ReadonlySet<ForgeCheckStatus> = new Set(["failure", "timed_out", "cancelled"]);
+
 /**
  * "View log" and "Re-run failed" under a checks list. View log is a link to
  * the forge's own log page. Re-run is the forge's API where it has one; where
@@ -549,9 +553,14 @@ function ChecksActions({
             disabled={blocked || held}
             busy={busy}
             // A yes to the failures of the commit that is shown, not of a later one.
-            {...press.button(JSON.stringify([checks.head_sha, checks.failed]), {
-              onClick: onRerun,
-            })}
+            {...press.button(
+              JSON.stringify([
+                [checks.repo, checks.number, checks.head_sha],
+                [checks.failed, rerun.kind === "ready" && rerun.head],
+                checks.checks.filter(({ status }) => FAILED.has(status)).map(({ name }) => name),
+              ]),
+              { onClick: onRerun },
+            )}
           >
             <SwapLabel
               on={busy ? 1 : 0}

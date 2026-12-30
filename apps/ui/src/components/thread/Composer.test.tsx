@@ -3593,6 +3593,30 @@ describe("follow-up behaviour and queued messages", () => {
     expect(mock.editQueuedMessage).not.toHaveBeenCalled();
   });
 
+  it("does not save over files that another device changed while the button was down", async () => {
+    const files = (id: string) => ({
+      ...queuedMessage("qm_one", "queued words"),
+      attachments: [{ id, name: "a.txt", mime: "text/plain", size: 1, local_path: "" }],
+    });
+    const view = render(showQueued({}, [files("one")]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    fireEvent.change(input, { target: { value: "better words" } });
+    const save = screen.getByRole("button", { name: "Save" });
+    fireEvent.keyDown(save, { key: " " });
+    view.rerender(showQueued({}, [files("two")]));
+    fireEvent.click(save, { detail: 0 });
+    await settleSends();
+    expect(mock.editQueuedMessage).not.toHaveBeenCalled();
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "better words", [
+        expect.objectContaining({ id: "two" }),
+      ]),
+    );
+  });
+
   it("ends an edit when the message starts and keeps the text when no draft existed", () => {
     writeThreadDraft(HOST, THREAD, "");
     flushDrafts();
