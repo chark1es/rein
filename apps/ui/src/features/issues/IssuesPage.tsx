@@ -1024,6 +1024,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
         current: accountsReady,
         kind: "linear",
         projectId: project.id,
+        expected: { account_id: mapping.account_id, team_id: mapping.team_id },
       });
     }
     const binding = jira?.bindings.find((candidate) => candidate.project_id === project.id);
@@ -1041,6 +1042,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
         current: accountsReady,
         kind: "jira",
         projectId: project.id,
+        expected: { account_id: binding.account_id, jira_project_id: binding.project.id },
       });
     }
   }

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ForgeIssueSummary, LinearIssueSummary } from "@/gen";
 import { ensureNamespaces, i18n, setLocalePreference } from "@/lib/i18n";
 
+import { JiraApi } from "./jira";
 import {
   forgeIssueRow,
   groupLabel,
@@ -137,5 +138,21 @@ describe("issue words in another language", () => {
     expect(relativeIssueAge("2026-03-10T09:00:00Z")).toBe("3小时前");
     // A month or more reads as the date, in the language's own order.
     expect(relativeIssueAge("2026-01-02T12:00:00Z")).toBe("2026/1/2");
+  });
+});
+
+describe("where a new Jira issue goes (ADR-324)", () => {
+  it("goes along only when it is given", async () => {
+    const sent: unknown[] = [];
+    const jira = new JiraApi(async (request) => {
+      sent.push(request);
+      return { type: "jira_issue", issue: {}, read_only: false } as never;
+    });
+    const issue = { title: "Overlap", body: "", labels: [], assignees: [] };
+    const expected = { account_id: "a", jira_project_id: "10000" };
+    await jira.create("proj_1", issue, null, expected);
+    await jira.create("proj_1", issue, null);
+    expect(sent[0]).toMatchObject({ type: "jira_create_issue", project_id: "proj_1", expected });
+    expect(sent[1]).not.toHaveProperty("expected");
   });
 });

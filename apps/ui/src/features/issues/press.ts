@@ -8,7 +8,12 @@ import { JiraApi } from "./jira";
 import { IssueApi } from "./store";
 
 /** What a change to an issue goes through: one client, held from the press to the answer. */
-export type IssuePress = { issues: IssueApi; jira: JiraApi };
+export type IssuePress = {
+  issues: IssueApi;
+  jira: JiraApi;
+  /** The daemon compares where a new issue was said to go (ADR-324). */
+  expects: boolean;
+};
 
 /** Requests that change an issue, or what it is linked to. Each is sent through a press. */
 export const ISSUE_WRITES: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]>([
@@ -28,7 +33,11 @@ export const ISSUE_WRITES: ReadonlySet<ClientRequest["type"]> = new Set<ClientRe
 /** The trackers through `client`, even if another one is in front by the time they are asked. */
 export function issueApis(client: ReinClient = getClient()): IssuePress {
   const request = (body: ClientRequest) => client.request(body);
-  return { issues: new IssueApi(request), jira: new JiraApi(request) };
+  return {
+    issues: new IssueApi(request),
+    jira: new JiraApi(request),
+    expects: client.issueCreateExpectations === true,
+  };
 }
 
 /**
