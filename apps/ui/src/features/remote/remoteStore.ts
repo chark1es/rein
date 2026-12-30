@@ -38,7 +38,11 @@ import {
   onRelayPresence,
   type RelayPresence,
 } from "@/lib/client/relayPresence";
-import { forgetMachineSessions, rotateDeviceIdentity } from "@/lib/client/secure";
+import {
+  forgetMachineSessions,
+  machineSessionKeys,
+  rotateDeviceIdentity,
+} from "@/lib/client/secure";
 import {
   hostEnabled,
   machineEnabled,
@@ -65,7 +69,7 @@ import {
   parsePairingUrl,
 } from "@/lib/platform/pairingUrl";
 import { takeOidcCallback } from "@/lib/platform/pending";
-import { onSecretNotSaved, onSecretSaved } from "@/lib/platform/secrets";
+import { letGoOfSecret, onSecretNotSaved, onSecretSaved } from "@/lib/platform/secrets";
 import {
   readSessionState,
   removeSessionState,
@@ -93,6 +97,9 @@ import {
   forgetRemovedMachines,
   forgetSavedTarget,
   forgetSavedThreads,
+  joinStoredAccount,
+  leaveSavedThreads,
+  signedOutElsewhere,
 } from "@/lib/store/cache/instance";
 import { onComputerNamed } from "@/lib/store/computerNamed";
 import { setAccountKeys } from "@/lib/store/keptComputers";
@@ -127,6 +134,7 @@ import {
   pollDeviceGrant,
   type RemoteCredentials,
   type RemovalReceipt,
+  readCredentialsFresh,
   startDeviceGrant,
   startLogin,
   writeCredentials,
@@ -142,6 +150,7 @@ import {
   clearRemovedMachines,
   removedMachines,
   removeMachineHere,
+  rereadRemovedMachines,
 } from "./removedMachines";
 import { clearSavedMachines, forgetSavedMachine, savedMachineIds } from "./savedMachines";
 import { CREDENTIALS_SECRET } from "./secretStore";
@@ -1032,6 +1041,12 @@ let forgetting: Promise<void> | null = null;
  */
 function forgetRevokedDevice(): Promise<void> {
   forgetting ??= (async () => {
+    // Another tab signed out before: the key and the codes compared with it are
+    // the next account's by now. If the key is refused, its own sign-in says so.
+    if (signedOutElsewhere()) {
+      await signOut();
+      return;
+    }
     // Read before sign-out forgets the active machine.
     const machineIds = knownMachineIds();
     // Connect dropped every link this device held with its registration; a
@@ -1145,6 +1160,26 @@ async function finishCallback(
 // Session
 // ---------------------------------------------------------------------------
 
+/**
+ * What this device stores is this sign-in's from here on. Another tab may be
+ * signed in to another account, or have signed that out since this one was
+ * loaded: its account ends here as a sign-out ends it, so that tab leaves alone
+ * what is stored from now on.
+ */
+async function takeStorage({ user, connectUrl }: RemoteCredentials): Promise<void> {
+  let stored: RemoteCredentials | null = null;
+  try {
+    stored = await readCredentialsFresh();
+  } catch {
+    // A store that cannot say so is about to be written all the same.
+  }
+  joinStoredAccount();
+  rereadRemovedMachines();
+  if (stored && (stored.user.id !== user.id || !sameConnectUrl(stored.connectUrl, connectUrl))) {
+    forgetAccountHere();
+  }
+}
+
 async function establish(
   connectUrl: string,
   tokens: {
@@ -1163,6 +1198,7 @@ async function establish(
     tokens: normalizeTokens(tokens),
     expires_at: Date.now() + Math.max(0, Number(tokens.expires_in) - 30) * 1_000,
   };
+  await takeStorage(credentials);
   await writeCredentials(credentials);
   setConnectClient(new ConnectClient(credentials));
   remoteStore.setState({
@@ -2190,6 +2226,40 @@ export async function signOut(): Promise<void> {
 export { onAccountTeardown } from "./accountTeardown";
 
 /**
+ * Forgets what this device keeps of the account: what this tab holds in memory
+ * and what is stored. Once another tab signed the device out, what is stored
+ * belongs to whoever signed in since, and only the memory goes (ADR-321). The
+ * steps that do not name both ask `signedOutElsewhere` themselves.
+ */
+function forgetAccountHere(): void {
+  const machineIds = knownMachineIds();
+  // Asked once, before the first step: forgetting the threads names a sign-out of this tab's own.
+  const isStoredHere = !signedOutElsewhere();
+  if (isStoredHere) {
+    // Saved threads belong to the account: none stay readable after leaving it,
+    // whether by signing out or by deleting the account (ADR-094).
+    void forgetSavedThreads();
+    // Drafts keep their references, but forget the file bytes.
+    forgetSpareBytes();
+    forgetMachineSessions(machineIds);
+  } else {
+    leaveSavedThreads();
+    // The trays in memory alone.
+    forgetSpareBytes(null);
+    for (const key of machineIds.flatMap(machineSessionKeys)) letGoOfSecret(key);
+  }
+  // What was searched for names threads of this account (ADR-321).
+  clearSearchHistory();
+  clearTicketMachines();
+  clearActiveRemote();
+  // Every computer of the account goes with it (ADR-115); removals were this
+  // account's choice on this device.
+  clearRemovedMachines();
+  clearSavedMachines();
+  resetSwitchGate();
+}
+
+/**
  * Forgets the connect session, the active machine and every machine's resume
  * tickets (the app's own and the side sessions'), and returns to local.
  */
@@ -2197,24 +2267,10 @@ function endLocalSession(): void {
   // Side sessions and their queued work go first, whether or not a page
   // shows them: none may outlive the account's credentials.
   runAccountTeardowns();
-  // Saved threads belong to the account: none stay readable after leaving it,
-  // whether by signing out or by deleting the account (ADR-094).
-  void forgetSavedThreads();
-  // Drafts keep their references, but forget the file bytes.
-  forgetSpareBytes();
-  // What was searched for names threads of this account (ADR-321).
-  clearSearchHistory();
-  forgetMachineSessions(knownMachineIds());
-  clearTicketMachines();
+  forgetAccountHere();
   claimedMachines.clear();
   resetConnectSession();
-  clearActiveRemote();
-  // Every computer of the account goes with it (ADR-115); removals were this
-  // account's choice on this device.
   forgetRemoteDescriptors();
-  clearRemovedMachines();
-  clearSavedMachines();
-  resetSwitchGate();
   remoteStore.setState({
     ...createInitialState(),
     phase: "signed_out",

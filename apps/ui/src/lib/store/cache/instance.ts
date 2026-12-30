@@ -34,6 +34,7 @@ import {
   dropWorkOrigins,
   forgetAllWork,
   forgetWorkOf,
+  leaveAllWork,
   startKeptWork,
   workAccount,
 } from "./keptWork";
@@ -240,6 +241,23 @@ export async function forgetSavedThreads(): Promise<void> {
     // Storage that refuses the delete refused the writes too.
   }
   await Promise.all([images, work]);
+}
+
+/**
+ * This tab's account ends after another tab signed it out: what is stored by now
+ * belongs to whoever signed in since. Only what this tab holds in memory goes.
+ */
+export function leaveSavedThreads(): void {
+  tellThreadsForgotten(() => true);
+  leaveAllWork();
+}
+
+/**
+ * Somebody signs in in this tab: what is stored is this tab's again, also when
+ * another one had signed it out. What it kept a pass for before stays refused.
+ */
+export function joinStoredAccount(): void {
+  knownMark = forgottenMark();
 }
 
 /**

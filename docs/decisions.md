@@ -23339,6 +23339,13 @@ deletes reads it again and decides.
   hello named. The record of the computer in use, which all tabs share, only says where a new tab starts.
 - **The account's list of computers counts for the account that was asked.** The question notes the generation of
   each database, and pruning compares it inside its own transaction.
+- **An account that ends takes only what is its own.** All windows share one storage. When another one signed the
+  device out before, what is stored belongs to whoever signed in since: a window whose session ends after that lets go
+  of what it holds in memory, and neither clears nor replaces the saved session, tickets, threads, edits, computers,
+  searches, files of drafts or alerts, nor does it make a new device key. One function forgets what is stored
+  (`forgetAccountHere`), and the teardowns that features register end what is in memory alone. A sign-in over another
+  account's session, without a sign-out, ends that account here first, so its window can tell. A window signed out
+  this way stays so until it is loaded again or somebody signs in there.
 - **A switched-off computer is disconnected, and its threads and unsent work stay.** Only Remove on this device
   deletes them.
 - **A waiting reply carries the pinned key and the journal it was written for.** Anywhere else it stays as Not

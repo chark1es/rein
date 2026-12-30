@@ -47,10 +47,17 @@ import { ensureDeviceIdentity, RelayMintError } from "@/lib/client/secure";
 import { loadTransportWasm } from "@/lib/client/wasm";
 import { MACHINES_FILTER_HEADERS, machinesFilter, PROOF_HEADERS } from "@/lib/legacy";
 import { base64UrlToHex } from "@/lib/platform/pairingUrl";
+import { signedOutElsewhere } from "@/lib/store/cache/instance";
 
 import { type DeviceLabel, deviceLabel, platformFromUserAgent } from "./deviceName";
 import { RemoteFailure } from "./remoteError";
-import { deleteSecret, getSecretStrict, readSecretFresh, setSecret } from "./secretStore";
+import {
+  deleteSecret,
+  getSecretStrict,
+  letGoOfSecret,
+  readSecretFresh,
+  setSecret,
+} from "./secretStore";
 
 const CREDENTIALS_KEY = "credentials";
 
@@ -299,9 +306,14 @@ function parseCredentials(raw: string | null): RemoteCredentials | null {
  *
  * Rejects when the secret store could not answer (ADR-100): that is not
  * "signed out", and the caller must not act as if it were.
+ *
+ * Another tab's sign-out signed this one out too, until it is loaded again or
+ * somebody signs in here: a session stored since is not this tab's.
  */
 export function readCredentials(): Promise<RemoteCredentials | null> {
-  return withCredentialsLock(async () => parseCredentials(await getSecretStrict(CREDENTIALS_KEY)));
+  return withCredentialsLock(async () =>
+    signedOutElsewhere() ? null : parseCredentials(await getSecretStrict(CREDENTIALS_KEY)),
+  );
 }
 
 /**
@@ -318,7 +330,7 @@ function withRefreshLock<T>(task: () => Promise<T>): Promise<T> {
 }
 
 /** The session another tab saved, read past this page's cache. */
-function readCredentialsFresh(): Promise<RemoteCredentials | null> {
+export function readCredentialsFresh(): Promise<RemoteCredentials | null> {
   return withCredentialsLock(async () => parseCredentials(await readSecretFresh(CREDENTIALS_KEY)));
 }
 
@@ -326,8 +338,12 @@ export function writeCredentials(credentials: RemoteCredentials): Promise<void> 
   return withCredentialsLock(() => setSecret(CREDENTIALS_KEY, JSON.stringify(credentials)));
 }
 
+/** Ends the stored session; only this page's copy of it once another tab signed out. */
 export function clearCredentials(): Promise<void> {
-  return withCredentialsLock(() => deleteSecret(CREDENTIALS_KEY));
+  return withCredentialsLock(async () => {
+    if (signedOutElsewhere()) letGoOfSecret(CREDENTIALS_KEY);
+    else await deleteSecret(CREDENTIALS_KEY);
+  });
 }
 
 /**
@@ -478,12 +494,13 @@ export class ConnectClient {
   /**
    * Stores this session's credentials unless the session has ended. The check
    * runs inside the credential queue, which is what makes it safe against a
-   * sign-out (see `withCredentialsLock`).
+   * sign-out (see `withCredentialsLock`). After one in another tab, the stored
+   * session is not this client's to replace.
    */
   private saveCredentials(): Promise<void> {
     const credentials = this.credentials;
     return withCredentialsLock(async () => {
-      if (this.closed) return;
+      if (this.closed || signedOutElsewhere()) return;
       await setSecret(CREDENTIALS_KEY, JSON.stringify(credentials));
     });
   }
@@ -533,8 +550,9 @@ export class ConnectClient {
     this.refreshing = withRefreshLock(async () => {
       // Another tab may have rotated the token while this one waited for the
       // lock, or since it loaded. Its saved session is the live one; a token
-      // it still has time on needs no refresh of its own.
-      if (shareSessionAcrossPages()) {
+      // it still has time on needs no refresh of its own. One saved after a
+      // sign-out is another sign-in's, and not this client's to use or to end.
+      if (shareSessionAcrossPages() && !signedOutElsewhere()) {
         const saved = await readCredentialsFresh();
         if (
           !this.closed &&

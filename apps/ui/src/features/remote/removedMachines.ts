@@ -73,9 +73,9 @@ export function addMachineBack(machineId: string): void {
   write(next);
 }
 
-/** Forgets every removal (sign-out). */
+/** Forgets every removal (sign-out), one another tab stored included. */
 export function clearRemovedMachines(): void {
-  if (removed.size > 0) write(new Set());
+  if (removed.size > 0 || read().size > 0) write(new Set());
 }
 
 export function onRemovedMachinesChange(listener: () => void): () => void {
@@ -87,7 +87,7 @@ export function useRemovedMachines(): ReadonlySet<string> {
   return useSyncExternalStore(onRemovedMachinesChange, removedMachines, removedMachines);
 }
 
-/** Test hook: re-reads the stored list. */
-export function rereadRemovedMachinesForTests(): void {
+/** Takes the stored list for this tab's: somebody signs in here (`joinStoredAccount`). */
+export function rereadRemovedMachines(): void {
   removed = read();
 }
