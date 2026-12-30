@@ -61,10 +61,37 @@ export function layerOpen(): boolean {
   return ui.paletteOpen || ui.shortcutsOpen || document.querySelector(OPEN_LAYER) !== null;
 }
 
-/** Whether something lies over the thread: a draft, a layer, the find bar. */
+/** The message box's own list of files, commands and pull requests. */
+const SUGGESTIONS = ".q-comp-menu, .q-comp-sheet";
+
+/** Whether something lies over the thread: a draft, a layer, the find bar, the suggestions. */
 function covered(threadId: string): boolean {
   const find = getThreadFind();
-  return getState().ui.newThreadOpen || (find.open && find.threadId === threadId) || layerOpen();
+  return (
+    getState().ui.newThreadOpen ||
+    (find.open && find.threadId === threadId) ||
+    document.querySelector(SUGGESTIONS) !== null ||
+    layerOpen()
+  );
+}
+
+/** What asks something of its own, or floats over the page: its buttons keep their keys. */
+const ASKS = ".q-ask, .q-notice-float, [data-sonner-toaster]";
+
+/** Whether the focus is in a request, a notice or a toast that is not `approvalId`'s card. */
+function answersAnother(approvalId: string): boolean {
+  const asks = focused()?.closest<HTMLElement>(ASKS);
+  return asks != null && asks.dataset.approvalAnswerable !== approvalId;
+}
+
+/**
+ * The approval of `threadId` whose card the person can see and answer now, or
+ * null. For a command that is chosen in a layer over it, read before that opens.
+ */
+export function approvalOnScreen(threadId: string): string | null {
+  const approvalId = answerableApprovalIn(getState().logs[threadId]);
+  if (!approvalId || getState().ui.newThreadOpen || !answerableCard(approvalId)) return null;
+  return approvalId;
 }
 
 /** The approval in `threadId` the shortcuts may answer right now, and how; or null. */
@@ -72,7 +99,8 @@ export function approvalForShortcut(
   threadId: string,
 ): { approvalId: string; answer: (decision: "approve" | "deny") => void } | null {
   const approvalId = answerableApprovalIn(getState().logs[threadId]);
-  if (!approvalId || inTextField() || covered(threadId) || !answerableCard(approvalId)) return null;
+  if (!approvalId || inTextField() || answersAnother(approvalId)) return null;
+  if (covered(threadId) || !answerableCard(approvalId)) return null;
   const answer = answers.get(approvalId);
   return answer ? { approvalId, answer } : null;
 }

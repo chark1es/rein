@@ -18,7 +18,10 @@ vi.mock("@/components/thread/lazyAnswers", async () => ({
 }));
 
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
+import { ComposerMenu } from "@/components/thread/ComposerMenu";
 import { focusOnOpen } from "@/features/composer/autofocus";
+import { McpApprovalCard } from "@/features/mcp/McpApprovalCard";
+import { applyMcpEvent, resetMcpStore } from "@/features/mcp/store";
 import { closeThreadFind, openThreadFind } from "@/features/threadFind/store";
 import type { HostSummary, ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -28,7 +31,7 @@ import { type ApprovalItem, createThreadLog, type ThreadLog } from "@/lib/store/
 import { installPopupStubs } from "@/test/popups";
 import { useKeyboardShortcuts } from "./use-keyboard-shortcuts";
 
-await ensureNamespaces(["thread"]);
+await ensureNamespaces(["thread", "composer", "library", "shell"]);
 
 const initial = getState();
 const approve = { key: "Enter", code: "Enter", ctrlKey: true };
@@ -211,6 +214,78 @@ describe("the approve and deny shortcuts", () => {
     document.body.insertAdjacentHTML("beforeend", layer);
     press(approve);
     expect(answerApproval).not.toHaveBeenCalled();
+  });
+
+  it("leave the floating card of a shared tool its own keys", () => {
+    seed(item("command"));
+    resetMcpStore();
+    render(
+      <>
+        <Page />
+        <McpApprovalCard />
+      </>,
+    );
+    act(() =>
+      applyMcpEvent({
+        type: "mcp_share_approval_requested",
+        approval: {
+          approval_id: "mcp",
+          machine: "atlas",
+          server: "github",
+          tool: "delete_repo",
+          arguments_preview: "{}",
+          requested_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+        },
+      }),
+    );
+    for (const name of ["Approve once", "Not now"]) {
+      screen.getByRole("button", { name }).focus();
+      press(approve);
+      press(deny);
+    }
+    expect(answerApproval).not.toHaveBeenCalled();
+    // The thread's own card still takes them.
+    screen.getByRole("button", { name: /^Approve(?! once)/ }).focus();
+    press(approve);
+    expect(answerApproval).toHaveBeenCalledExactlyOnceWith("t1", "ap", "approve");
+    act(() => resetMcpStore());
+  });
+
+  it.each([false, true])("never act under the message box's suggestions (phone: %s)", (isPhone) => {
+    seed(item("command"));
+    const view = render(
+      <>
+        <Page />
+        <ComposerMenu
+          kind="file"
+          rows={[{ kind: "file", id: "a.ts", path: "a.ts" }]}
+          activeIndex={0}
+          anchor={{ left: 0, bottom: 0 }}
+          loading={false}
+          error={null}
+          workspaceName="w"
+          query=""
+          isPhone={isPhone}
+          indexedCount={1}
+          truncated={false}
+          listId="list"
+          onSelect={() => undefined}
+          onHighlight={() => undefined}
+          onClose={() => undefined}
+        />
+      </>,
+    );
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+    // Nor does Escape hand the keyboard to the approval beneath them.
+    message().focus();
+    fireEvent.keyDown(message(), { key: "Escape" });
+    expect(document.activeElement).toBe(message());
+    message().blur();
+    view.rerender(<Page />);
+    press(approve);
+    expect(answerApproval).toHaveBeenCalledTimes(1);
   });
 
   it.each<[string, Partial<ThreadLog>]>([
