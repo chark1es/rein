@@ -397,6 +397,7 @@ pub(crate) struct PreparedRestore {
     restore_id: String,
     ops: Vec<RestoreOp>,
     backups: Vec<(PathBuf, Backup)>,
+    entries: Vec<RestoreRecordEntry>,
     record_path: PathBuf,
     left_alone: Vec<String>,
     /// The canonical root every backed-up path sits under, so a rollback can
@@ -413,6 +414,10 @@ pub(crate) struct PendingJournal {
 }
 
 impl PendingJournal {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The durable id the journal's restore commits with.
     pub(crate) fn restore_id(&self) -> &str {
         &self.restore_id
@@ -687,8 +692,9 @@ pub(crate) fn prepare_restore(
     let record_path = store
         .restore_journal_path(thread_id, &restore_id)
         .map_err(|error| format!("could not name the restore journal: {error}"))?;
-    write_record(store, &record_path, thread_id, &root, &repo, &ops, &backups)?;
+    let entries = write_record(store, &record_path, thread_id, &root, &repo, &ops, &backups)?;
     Ok(PreparedRestore {
+        entries,
         restore_id,
         ops,
         backups,
@@ -711,7 +717,7 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
             continue;
         }
         if let Err(error) = apply_op(op) {
-            let rollback_error = rollback(&prepared.backups[..=index], &prepared.root).err();
+            let rollback_error = rollback(prepared, index + 1).err();
             return match rollback_error {
                 // The record is this restore's only way back; keep it until
                 // the rollback itself is on disk, so the next startup can
@@ -841,7 +847,7 @@ pub(crate) fn finish_restore(prepared: &PreparedRestore) {
 /// The journal is kept when a file cannot be put back, so the next startup
 /// tries the rollback again instead of accepting a half-restored worktree.
 pub(crate) fn abort_restore(prepared: &PreparedRestore) -> Result<(), String> {
-    rollback(&prepared.backups, &prepared.root)?;
+    rollback(prepared, prepared.backups.len())?;
     remove_record(&prepared.record_path);
     Ok(())
 }
@@ -988,7 +994,7 @@ fn write_record(
     root: &Path,
     ops: &[RestoreOp],
     backups: &[(PathBuf, Backup)],
-) -> Result<(), String> {
+) -> Result<Vec<RestoreRecordEntry>, String> {
     let mut entries = Vec::with_capacity(backups.len());
     for (index, (_, backup)) in backups.iter().enumerate() {
         let backup = match backup {
@@ -1059,7 +1065,8 @@ fn write_record(
     let temporary = path.with_extension("json.tmp");
     write_durable(&temporary, &json)?;
     fs::rename(&temporary, path).map_err(|error| error.to_string())?;
-    sync_dir(parent)
+    sync_dir(parent)?;
+    Ok(record.entries)
 }
 
 /// An interrupted write can leave a mixture of original and applied files.
@@ -1067,7 +1074,16 @@ fn write_record(
 fn rollback_target(base: &Path, entry: &RestoreRecordEntry) -> Result<Option<PathBuf>, String> {
     let relative = normalize_relative(&entry.path)
         .map_err(|error| format!("{} cannot be put back: {error}", entry.path))?;
-    let absolute = base.join(relative);
+    rollback_path(base, base.join(relative), entry)
+}
+
+// Prepared paths are already absolute and checked against the workspace,
+// which can be a subdirectory of the repo that journal paths are relative to.
+fn rollback_path(
+    base: &Path,
+    absolute: PathBuf,
+    entry: &RestoreRecordEntry,
+) -> Result<Option<PathBuf>, String> {
     preflight_recorded_target(base, &absolute, &entry.path)?;
     let meta = absolute.symlink_metadata();
     let matches = |saved: &BackupRecord| match (saved, &meta) {
@@ -1539,16 +1555,15 @@ fn remove_record(path: &Path) {
 ///
 /// Every path is attempted, and the first failure is returned: the caller keeps
 /// the journal until the whole rollback is on disk.
-fn rollback(backups: &[(PathBuf, Backup)], root: &Path) -> Result<(), String> {
+fn rollback(prepared: &PreparedRestore, count: usize) -> Result<(), String> {
     let mut first_error = None;
-    for (path, backup) in backups {
-        let label = path.display().to_string();
-        // A folder on the way may have become a symlink since the journal was
-        // written. Nothing is put back through one: the bytes would land
-        // outside the worktree.
-        let restored = match preflight_recorded_target(root, path, &label) {
+    for ((path, backup), entry) in prepared.backups.iter().zip(&prepared.entries).take(count) {
+        // A later failed write or commit gives us no authority to overwrite
+        // an edit made after applying this path. Restore the other safe paths.
+        let restored = match rollback_path(&prepared.root, path.clone(), entry) {
             Err(error) => Err(error),
-            Ok(()) => match backup {
+            Ok(None) => continue,
+            Ok(Some(_)) => match backup {
                 Backup::File { bytes, mode } => write_replacing(path, bytes, *mode),
                 Backup::Absent => match path.symlink_metadata() {
                     Ok(_) => remove_file_durable(path),
@@ -2430,6 +2445,21 @@ mod tests {
 
         let error = read_pending_restore(&fixture.store, "restore_broken").unwrap_err();
         assert!(error.contains("not readable"), "{error}");
+    }
+
+    #[test]
+    fn a_live_abort_preserves_edits_after_application() {
+        let fixture = Fixture::new(&[("a.txt", "before a"), ("b.txt", "before b")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after a");
+        write(&fixture.repo, "b.txt", "after b");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        apply_restore(&prepared).unwrap();
+        write(&fixture.repo, "a.txt", "new work");
+        assert!(abort_restore(&prepared).unwrap_err().contains("a.txt"));
+        assert_eq!(read(&fixture.repo, "a.txt"), "new work");
+        assert_eq!(read(&fixture.repo, "b.txt"), "after b");
+        assert!(prepared.unresolved());
     }
 
     #[test]

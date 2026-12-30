@@ -25,7 +25,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 vi.mock("@/lib/platform/openExternal", () => ({ openExternalUrl }));
 
-import { clearCommitDraft } from "@/features/git-actions/store";
+import { clearCommitDraft, OPEN_PR_TIMEOUT_MS } from "@/features/git-actions/store";
 import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 import { formDrafts } from "@/lib/sideDrafts";
 
@@ -911,7 +911,7 @@ describe("CreatePullRequestDialog", () => {
       expect(request.mock.calls.some(([body]) => body.type === "forge_open_pr")).toBe(true),
     );
     const openCall = request.mock.calls.find(([body]) => body.type === "forge_open_pr");
-    expect(openCall?.[1]).toEqual({ timeoutMs: 240_000 });
+    expect(openCall?.[1]).toEqual({ timeoutMs: OPEN_PR_TIMEOUT_MS });
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
     expect(pushToast).toHaveBeenCalledWith({
       title: "Opened acme/widget#7.",

@@ -4552,7 +4552,7 @@ async fn compact_deltas_on(
 /// names it, so SQLite reads only summaries: left to itself it would walk
 /// every event below the horizon by key and parse each one. The newer-one
 /// probe is one index seek per summary.
-const REPLACED_SUMMARIES: &str = "SELECT old.seq FROM daemon_wire_events AS old
+const REPLACED_SUMMARIES: &str = "SELECT old.seq, old.thread_id FROM daemon_wire_events AS old
            INDEXED BY idx_daemon_wire_events_summaries
      WHERE json_extract(old.event_json, '$.type') = 'thread_upserted'
        AND old.seq <= ?1
@@ -4699,7 +4699,7 @@ pub(crate) async fn retry_meta(
     pool: &SqlitePool,
     id: &ThreadId,
 ) -> Result<ThreadMeta, JournalError> {
-    let row = sqlx::query("SELECT * FROM daemon_threads WHERE thread_id=?")
+    let row = sqlx::query("SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request, provider_turns_json FROM daemon_threads WHERE thread_id=?")
         .bind(id.as_str())
         .fetch_one(pool)
         .await?;
@@ -4741,15 +4741,57 @@ impl Journal for SqliteJournal {
 
     async fn compact_summaries(&self, through: u64, limit: usize) -> Result<u64, JournalError> {
         self.ensure_summary_index().await?;
-        let removed = sqlx::query(&format!(
-            "DELETE FROM daemon_wire_events WHERE seq IN ({REPLACED_SUMMARIES})"
-        ))
-        .bind(i64::try_from(through).unwrap_or(i64::MAX))
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .bind(serde_json::to_string(self.compaction_holds().as_ref())?)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
+        // One indexed lookup and decode per owner, even if that thread
+        // accounts for the entire batch. Keep the check and the deletion
+        // together. A damaged replacement must not fill every future batch.
+        let mut held = self.compaction_holds().as_ref().clone();
+        let mut removed = 0;
+        let mut remaining = limit;
+        while remaining > 0 {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let rows = sqlx::query(&format!(
+                "SELECT batch.thread_id, json_group_array(batch.seq) AS older,
+                    (SELECT event_json FROM daemon_wire_events AS latest
+                     WHERE latest.thread_id=batch.thread_id
+                       AND json_extract(latest.event_json, '$.type')='thread_upserted'
+                     ORDER BY latest.seq DESC LIMIT 1) AS replacement
+                 FROM ({REPLACED_SUMMARIES}) AS batch GROUP BY batch.thread_id"
+            ))
+            .bind(i64::try_from(through).unwrap_or(i64::MAX))
+            .bind(i64::try_from(remaining).unwrap_or(i64::MAX))
+            .bind(serde_json::to_string(&held)?)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut candidates = 0;
+            let mut deletions = Vec::new();
+            for row in rows {
+                let owner = ThreadId::new(row.try_get::<String, _>("thread_id")?);
+                let older: Vec<i64> = serde_json::from_str(row.try_get("older")?)?;
+                candidates += older.len();
+                if matches!(row.try_get::<&str,_>("replacement").ok()
+                    .and_then(|json|serde_json::from_str::<Event>(json).ok()),
+                    Some(Event::ThreadUpserted(summary)) if summary.thread_id==owner)
+                {
+                    deletions.extend(older);
+                } else {
+                    held.insert(owner);
+                }
+            }
+            if !deletions.is_empty() {
+                removed += sqlx::query(
+                    "DELETE FROM daemon_wire_events WHERE seq IN (SELECT value FROM json_each(?))",
+                )
+                .bind(serde_json::to_string(&deletions)?)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            }
+            tx.commit().await?;
+            if candidates < remaining {
+                break;
+            }
+            remaining -= deletions.len();
+        }
         WriteCounts::add(&self.counts.pruned_wire_events, removed);
         Ok(removed)
     }
@@ -6488,10 +6530,29 @@ impl Journal for SqliteJournal {
     }
 
     async fn replace_pr_watches(&self, watches: &[StoredPrWatch]) -> Result<(), JournalError> {
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query("DELETE FROM daemon_pr_watches")
-            .execute(&mut *transaction)
-            .await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Unreadable rows are not represented in a snapshot. Leave them
+        // byte-for-byte intact, including the grant, on every replacement.
+        let mut keep = Vec::new();
+        for row in sqlx::query(
+            "SELECT rowid, thread_id, account_id, forge, base_url, owner, repo, number,
+                    client_id, family, ceiling, watched_at, told
+             FROM daemon_pr_watches",
+        )
+        .fetch_all(&mut *transaction)
+        .await?
+        {
+            let id: i64 = row.try_get("rowid")?;
+            if pr_watch_from_row(row).is_err() {
+                keep.push(id);
+            }
+        }
+        sqlx::query(
+            "DELETE FROM daemon_pr_watches WHERE rowid NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&keep)?)
+        .execute(&mut *transaction)
+        .await?;
         for watch in watches {
             let ceiling = match watch.grant.as_ref().and_then(|grant| grant.ceiling) {
                 Some(ceiling) => Some(serde_json::to_string(&ceiling).map_err(|error| {
@@ -6532,7 +6593,16 @@ impl Journal for SqliteJournal {
         )
         .fetch_all(&self.reader)
         .await?;
-        rows.into_iter().map(pr_watch_from_row).collect()
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| match pr_watch_from_row(row) {
+                Ok(watch) => Some(watch),
+                Err(error) => {
+                    tracing::warn!(%error,"keeping an unreadable PR watch offline");
+                    None
+                }
+            })
+            .collect())
     }
 
     async fn upsert_issue_link(&self, link: &IssueLinkRecord) -> Result<(), JournalError> {
@@ -7730,7 +7800,8 @@ fn pr_watch_from_row(row: sqlx::sqlite::SqliteRow) -> Result<StoredPrWatch, Jour
                 })
                 .transpose()?,
         }),
-        _ => None,
+        (None, None) if ceiling.is_none() => None,
+        _ => return Err(JournalError::Migration("incomplete PR watch grant".into())),
     };
     let watched_at: String = row.try_get("watched_at")?;
     Ok(StoredPrWatch {
@@ -8365,6 +8436,26 @@ mod tests {
         summary.thread_id = ThreadId::new(thread_id);
         summary.title = title.into();
         Event::ThreadUpserted(summary)
+    }
+
+    #[tokio::test]
+    async fn a_bad_replacement_keeps_its_older_summary_without_blocking_other_owners() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        for id in ["bad", "good"] {
+            journal
+                .append(
+                    &meta(id),
+                    &[],
+                    &[summary_for(id, "first"), summary_for(id, "second")],
+                )
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE daemon_wire_events SET event_json=? WHERE seq=(SELECT max(seq) FROM daemon_wire_events WHERE thread_id='bad')")
+            .bind(r#"{"type":"thread_upserted"}"#).execute(&journal.pool).await.unwrap();
+        assert_eq!(journal.compact_summaries(100, 1).await.unwrap(), 1);
+        let counts:Vec<(String,i64)>=sqlx::query_as("SELECT thread_id,count(*) FROM daemon_wire_events GROUP BY thread_id ORDER BY thread_id").fetch_all(&journal.pool).await.unwrap();
+        assert_eq!(counts, vec![("bad".to_owned(), 2), ("good".to_owned(), 1)]);
     }
 
     #[tokio::test]

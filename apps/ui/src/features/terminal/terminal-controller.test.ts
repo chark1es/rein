@@ -544,6 +544,17 @@ describe("terminal controller query replies", () => {
     expect(after).toEqual(["terminal_close"]);
   });
 
+  it("reports a refused close even after the confirmed tab is gone", async () => {
+    toasts.pushed.length = 0;
+    const client = fakeClient([], { handler: null });
+    const { controller } = await startController([], 0, { client });
+    vi.spyOn(client, "request").mockRejectedValueOnce(new Error("offline"));
+    controller.close();
+    controller.dispose();
+    await Promise.resolve();
+    expect(toasts.pushed.at(-1)?.title).toBe(i18n.t("thread:terminal.endUnconfirmed"));
+  });
+
   it("leaves a late open running for another device when the view goes away", async () => {
     const requests: Array<Record<string, unknown>> = [];
     let answer: () => void = () => undefined;

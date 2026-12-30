@@ -415,13 +415,13 @@ fn range_diff(range: &[&str], index: Option<&git::ReadIndex>) -> &'static str {
     }
 }
 
-/// The options a plumbing read of the working tree needs to list what
-/// porcelain lists (`diff.ignoreSubmodules`, which porcelain applies by
-/// itself); none for a porcelain read.
-fn worktree_args(range: &[&str], index: Option<&git::ReadIndex>) -> &'static [&'static str] {
-    match index {
-        Some(read) if range.len() == 1 => read.worktree_args(),
-        _ => &[],
+/// Committed pointers are always reviewable. A working-tree comparison
+/// includes changed pointers but skips edits inside the nested repository.
+fn submodule_args(range: &[&str]) -> &'static [&'static str] {
+    if range.len() == 1 {
+        &["--ignore-submodules=dirty", "--submodule=short"]
+    } else {
+        &["--ignore-submodules=none", "--submodule=short"]
     }
 }
 
@@ -436,7 +436,7 @@ fn name_status(
         "-z",
         "--find-renames",
     ];
-    args.extend_from_slice(worktree_args(range, index));
+    args.extend_from_slice(submodule_args(range));
     args.extend_from_slice(range);
     args.push("--");
     let out = run_git_through(repo, index, &args)?;
@@ -499,7 +499,7 @@ fn num_stat(
     if ignore_cr {
         args.push("--ignore-cr-at-eol");
     }
-    args.extend_from_slice(worktree_args(range, index));
+    args.extend_from_slice(submodule_args(range));
     args.extend_from_slice(range);
     args.push("--");
     let out = run_git_through(repo, index, &args)?;
@@ -1554,7 +1554,7 @@ pub fn renamed_from_range(
         "-z",
         "--find-renames",
     ];
-    args.extend_from_slice(worktree_args(range, read_index.as_ref()));
+    args.extend_from_slice(submodule_args(range));
     args.extend_from_slice(range);
     args.push("--");
     let out = run_git_through(repo, read_index.as_ref(), &args)?;
@@ -2037,10 +2037,8 @@ mod tests {
         assert_eq!(counts.get("tab\tfile"), Some(&(1, 1, false)));
     }
 
-    /// Porcelain `git diff` hides a submodule `diff.ignoreSubmodules` ignores;
-    /// the branch review's plumbing read does too.
     #[test]
-    fn the_branch_review_follows_diff_ignore_submodules() {
+    fn the_branch_review_keeps_recorded_submodule_changes() {
         let dir = review_repo();
         let repo = dir.path();
         let nested = repo.join("nested");
@@ -2075,6 +2073,9 @@ mod tests {
         plain_git(repo, &["config", "diff.ignoreSubmodules", "all"]);
         let listed = listed_paths(repo, &range);
         assert_eq!(listed, porcelain(repo));
-        assert_eq!(listed, ["a.txt"]);
+        assert_eq!(listed, ["a.txt", "nested"]);
+        plain_git(repo, &["add", "nested"]);
+        plain_git(repo, &["commit", "-m", "Update submodule"]);
+        assert_eq!(listed_paths(repo, &[base.as_str(), "HEAD"]), ["nested"]);
     }
 }

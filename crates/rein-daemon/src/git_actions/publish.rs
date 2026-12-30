@@ -40,7 +40,12 @@ impl<'a> Publish<'a> {
         })
     }
 
-    fn send(&self, args: Vec<String>, limit: Duration) -> Result<(), GitActionError> {
+    fn send(
+        &self,
+        args: Vec<String>,
+        limit: Duration,
+        cancel: &Cancel,
+    ) -> Result<(), GitActionError> {
         let mut command = git::network_command(self.dir, true, self.default_ssh);
         command.args(args);
         if limit.is_zero() {
@@ -48,12 +53,15 @@ impl<'a> Publish<'a> {
         }
         self.pin.verify_push(self.dir, self.remote)?;
         crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
-        let output = git::run_raw_command_with_input(&mut command, None, limit);
+        let output = git::run_long_write(&mut command, cancel, limit);
+        if output.is_err() {
+            return Err(GitActionError::Git("Git stopped without confirming the push. It may have landed. Check the remote branch before trying again.".into()));
+        }
         self.pin.after_push(self.dir, self.remote)?;
         push_result(output)
     }
 
-    pub(super) fn run(self, limit: Duration) -> Result<(), GitActionError> {
+    pub(super) fn run(self, limit: Duration, cancel: &Cancel) -> Result<(), GitActionError> {
         let mut args = push_args(self.branch, self.remote, self.head);
         // Even an unpinned request names only the parent. Never let Git
         // publish a submodule ahead of the parent's pre-push hook.
@@ -66,7 +74,7 @@ impl<'a> Publish<'a> {
             }
             .into(),
         );
-        self.send(args, limit).map_err(|error| {
+        self.send(args, limit, cancel).map_err(|error| {
             if self.recurse && error.to_string().to_ascii_lowercase().contains("submodule") {
                 GitActionError::Conflict(format!("This push covers only the parent branch. Publish the listed submodule commits separately. {error}"))
             } else {

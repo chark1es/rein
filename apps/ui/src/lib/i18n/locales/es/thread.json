@@ -495,6 +495,8 @@
     "addToChat": "Añadir al chat",
     "quoted": "De la terminal ({{name}}):",
     "endTitle": "¿Finalizar {{name}}?",
+    "endChanged": "El terminal cambió. No se cerró ninguno.",
+    "endUnconfirmed": "No se pudo confirmar el cierre del terminal. Puede que siga en ejecución.",
     "endHint": "Se cerrará la sesión y se detendrán sus procesos en todos los dispositivos.",
     "end": "Finalizar terminal",
     "pasteUnconfirmed": "No se confirmó el pegado. Se descartó lo escrito después.",

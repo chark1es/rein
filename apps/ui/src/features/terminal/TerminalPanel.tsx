@@ -32,6 +32,7 @@ import {
   useKeybindingsVersion,
 } from "@/lib/keybindings";
 import { getClient, useApp } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { takeTerminalAttaches, useQueuedTerminalCount } from "./attachQueue";
 import { focusControlsHint, registerTerminalControls } from "./focus-controls";
@@ -125,10 +126,9 @@ export function TerminalPanel({
   const [tabs, setTabs] = useState<Tab[]>([]);
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
-  const [closing, setClosing] = useState<{
-    tab: Tab;
-    controller: TerminalController | undefined;
-  } | null>(null);
+  // Keys are assigned before the view mounts and never reused. A queued
+  // action gets a new key, even when its tab has the same label.
+  const [closing, setClosing] = useState<Pick<Tab, "key" | "terminal"> | null>(null);
   const [listed, setListed] = useState(false);
   const [activeKey, setActiveKey] = useState<string>("");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -383,9 +383,7 @@ export function TerminalPanel({
     controllers.current.delete(key);
   };
 
-  // A queued action can replace a tab while the dialog is open. A shell
-  // still opening has no id yet, so bind that confirmation to its controller.
-  const target = tabs.find((tab) => tab.key === closing?.tab.key);
+  const target = tabs.find((tab) => tab.key === closing?.key);
   useEffect(() => {
     if (hidden || !target) setClosing(null);
   }, [hidden, target]);
@@ -687,7 +685,7 @@ export function TerminalPanel({
                         className="q-ttab-x"
                         onClick={() => {
                           if (tab.ended) closeTab(tab);
-                          else setClosing({ tab, controller: controllers.current.get(tab.key) });
+                          else setClosing(tab);
                         }}
                       >
                         <XIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
@@ -786,7 +784,13 @@ export function TerminalPanel({
                       })
                     }
                     onTitle={(osc) => updateTab(tab.key, { osc })}
-                    onTerminal={(terminal) => updateTab(tab.key, { terminal, ended: false })}
+                    onTerminal={(terminal) => {
+                      updateTab(tab.key, { terminal, ended: false });
+                      // Remember the first id if the question preceded the open reply.
+                      setClosing((asked) =>
+                        asked?.key === tab.key && !asked.terminal ? { ...asked, terminal } : asked,
+                      );
+                    }}
                     onFind={isPhone ? undefined : openFind}
                     onFindResults={(results) => {
                       if (active) setFound(results);
@@ -804,6 +808,7 @@ export function TerminalPanel({
       </div>
       <ConfirmDialog
         open={!!target && !hidden}
+        about={closing?.key ?? ""}
         title={t("terminal.endTitle", { name: (target && labelOf(target)) || t("terminal.title") })}
         description={t("terminal.endHint")}
         confirmLabel={t("terminal.end")}
@@ -811,10 +816,15 @@ export function TerminalPanel({
           if (!open) setClosing(null);
         }}
         onConfirm={() => {
-          if (!closing || !target || hidden) return;
-          if (closing.tab.terminal) {
-            if (closing.tab.terminal !== target.terminal) return;
-          } else if (closing.controller !== controllers.current.get(target.key)) return;
+          if (
+            !closing ||
+            !target ||
+            hidden ||
+            (closing.terminal && closing.terminal !== target.terminal)
+          ) {
+            pushToast({ title: t("terminal.endChanged") });
+            return;
+          }
           closeTab(target);
         }}
       />

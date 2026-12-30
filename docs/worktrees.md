@@ -68,6 +68,8 @@ checkout never wait on a person or a dead connection (ADR-194):
 - an HTTPS transfer slower than 1000 bytes a second for 30 seconds is
   abandoned; a fetch that stalled or dropped (or lost a race for a
   remote-tracking ref to another fetch) runs once more without that limit.
+  One reset while receiving over HTTPS or SSH also gets a single retry
+  within the original deadline. Authentication and host-key errors do not.
   A push is never repeated (see [git-actions.md](git-actions.md));
 - credentials come from your credential helper as usual, but git never opens
   an askpass prompt and never waits at a terminal;

@@ -48,6 +48,15 @@ describe("the share sheet", () => {
     });
   });
 
+  it("writes and opens nothing once it was given up while the file was turned into text", async () => {
+    const shell = phoneShell("Mozilla/5.0 (Linux; Android 16) AppleWebKit");
+    const stopper = new AbortController();
+    const shared = shareFile(new File(["private"], "chat.json"), stopper.signal);
+    stopper.abort("closed");
+    expect(await shared).toBe("cancelled");
+    expect(shell.invoke).not.toHaveBeenCalled();
+  });
+
   it("offers files in a touch browser only where it can share them", async () => {
     const share = vi.fn(async () => undefined);
     vi.stubGlobal("matchMedia", () => ({ matches: true }));

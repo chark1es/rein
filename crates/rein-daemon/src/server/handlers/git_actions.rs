@@ -56,6 +56,7 @@ pub(crate) struct View(std::sync::Arc<std::sync::Mutex<std::collections::VecDequ
 
 #[derive(Clone)]
 struct Interest {
+    head: Option<std::sync::Arc<crate::fs::heads::Lease>>,
     workspace: String,
     thread: rein_protocol::ThreadId,
     paired: Option<rein_transport::server::SessionSender>,
@@ -66,8 +67,9 @@ impl View {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
-    pub(crate) fn arrive(
+    pub(crate) async fn arrive(
         &self,
+        fs: &std::sync::Arc<crate::fs::FsService>,
         workspace: Option<String>,
         request: &ClientRequest,
         tx: &crate::server::ReplySender,
@@ -88,6 +90,17 @@ impl View {
             | SetUpWorktree { .. } => return Some(workspace),
             _ => return None,
         };
+        let previous = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|item| item.workspace == workspace)
+            .and_then(|item| item.head.clone());
+        let head = match previous {
+            Some(lease) => Some(lease),
+            None => fs.watch_head(workspace.clone()).await,
+        };
         let mut recent = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if tx
             .paired
@@ -98,6 +111,7 @@ impl View {
         }
         recent.retain(|item| item.workspace != workspace);
         recent.push_front(Interest {
+            head,
             workspace,
             thread: thread.clone(),
             paired: tx.paired.clone(),
@@ -228,6 +242,7 @@ async fn run(
                 paths,
                 expect,
                 Some(naming(state)),
+                state.worktrees.staging_backups(),
             )
             .await?;
             crate::server::record_audit(
@@ -246,6 +261,7 @@ async fn run(
         ClientRequest::GitPush {
             thread_id,
             set_upstream,
+            long_push,
             expect,
         } => {
             let result = git_actions::push(
@@ -254,6 +270,7 @@ async fn run(
                 set_upstream,
                 expect,
                 Some(naming(state)),
+                long_push,
             )
             .await?;
             crate::server::record_audit(

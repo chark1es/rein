@@ -90,6 +90,9 @@ pub(super) struct ReservedRun {
     pub id: String,
     pub parent: ThreadId,
     pub child: Option<ThreadId>,
+    // None means an older or unreadable identity. Some(None) is a run
+    // known to have no local idempotency key.
+    pub request: Option<Option<String>>,
 }
 
 impl StoredRecord {
@@ -109,6 +112,18 @@ impl StoredRecord {
 #[derive(Clone, Debug)]
 pub struct SubagentStore {
     pool: SqlitePool,
+}
+
+fn request_json(record: &StoredRecord) -> String {
+    serde_json::to_string(
+        &record
+            .view
+            .launch
+            .request_id
+            .as_deref()
+            .filter(|_| record.origin.is_none()),
+    )
+    .expect("optional string")
 }
 
 impl SubagentStore {
@@ -157,6 +172,16 @@ impl SubagentStore {
         )
         .execute(&pool)
         .await?;
+        let has_key: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pragma_table_info('daemon_subagents') WHERE name='request_json'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        if has_key == 0 {
+            sqlx::query("ALTER TABLE daemon_subagents ADD COLUMN request_json TEXT")
+                .execute(&pool)
+                .await?;
+        }
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS daemon_subagents_parent_idx
              ON daemon_subagents (parent_thread_id, created_at)",
@@ -188,14 +213,14 @@ impl SubagentStore {
         sqlx::query(
             "INSERT INTO daemon_subagents
                 (subagent_id, parent_thread_id, child_thread_id, state, created_at, updated_at,
-                 record_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+                 record_json,request_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(subagent_id) DO UPDATE SET
                 parent_thread_id = excluded.parent_thread_id,
                 child_thread_id = excluded.child_thread_id,
                 state = excluded.state,
                 updated_at = excluded.updated_at,
-                record_json = excluded.record_json",
+                record_json = excluded.record_json, request_json=excluded.request_json",
         )
         .bind(record.view.subagent_id.as_str())
         .bind(record.view.parent_thread_id.as_str())
@@ -204,6 +229,7 @@ impl SubagentStore {
         .bind(record.view.created_at.to_rfc3339())
         .bind(record.updated_at().to_rfc3339())
         .bind(json)
+        .bind(request_json(record))
         .execute(executor)
         .await?;
         Ok(())
@@ -220,7 +246,7 @@ impl SubagentStore {
         reserved: &mut Vec<ReservedRun>,
     ) -> Result<Vec<StoredRecord>, sqlx::Error> {
         let rows = sqlx::query(
-            "SELECT subagent_id, parent_thread_id, child_thread_id, record_json FROM daemon_subagents ORDER BY created_at DESC",
+            "SELECT subagent_id, parent_thread_id, child_thread_id, request_json, record_json FROM daemon_subagents ORDER BY created_at DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -232,10 +258,20 @@ impl SubagentStore {
                 .ok()
                 .and_then(|json| serde_json::from_str::<StoredRecord>(json).ok())
             {
-                Some(record) if record.view.subagent_id.as_str() == id => records.push(record),
+                Some(record) if record.view.subagent_id.as_str() == id => {
+                    if matches!(row.try_get::<Option<&str>, _>("request_json"), Ok(None)) {
+                        sqlx::query("UPDATE daemon_subagents SET request_json=? WHERE subagent_id=? AND request_json IS NULL AND record_json=?")
+                            .bind(request_json(&record)).bind(&id).bind(row.try_get::<&str,_>("record_json")?).execute(&self.pool).await?;
+                    }
+                    records.push(record);
+                }
                 _ => {
                     tracing::warn!(%id, "reserving an unreadable subagent record");
                     reserved.push(ReservedRun {
+                        request: row
+                            .try_get::<&str, _>("request_json")
+                            .ok()
+                            .and_then(|encoded| serde_json::from_str(encoded).ok()),
                         id,
                         parent: ThreadId::new(row.try_get::<String, _>("parent_thread_id")?),
                         child: row
@@ -307,7 +343,10 @@ mod tests {
             result: None,
             remote: None,
             nested: None,
-            launch: Default::default(),
+            launch: rein_protocol::SubagentLaunch {
+                request_id: Some("repeat".into()),
+                ..Default::default()
+            },
         };
         store
             .upsert(&StoredRecord {
@@ -370,6 +409,14 @@ mod tests {
         assert_eq!(held[0].id, view.subagent_id.as_str());
         assert_eq!(held[0].parent, view.parent_thread_id);
         assert_eq!(held[0].child, view.child_thread_id);
+        assert_eq!(held[0].request, Some(Some("repeat".into())));
+        sqlx::query("UPDATE daemon_subagents SET request_json=NULL")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        held.clear();
+        assert!(store.restore(&mut held).await.unwrap().is_empty());
+        assert!(held[0].request.is_none());
         let mut cancelled = loaded[0].clone();
         cancelled.cancel_requested = true;
         cancelled.stop_owed = false;

@@ -1048,6 +1048,7 @@ impl PrLinkService {
         }
         {
             let mut watches = self.lock_watches();
+            watches.loaded = true;
             watches.quarantined = quarantined;
             for row in active {
                 let key = PrKey {
@@ -1117,6 +1118,22 @@ impl PrLinkService {
         // persist that snapshotted before an unwatch could write after the
         // unwatch's own persist and bring the removed watch back on restart.
         let _order = self.persist.lock().await;
+        if !self.lock_watches().loaded {
+            // A new, empty store needs no restore. A failed load of an
+            // existing one never authorizes replacing it from memory.
+            if !self
+                .journal
+                .pr_watches()
+                .await
+                .map_err(|e| PrLinkError::Journal(e.to_string()))?
+                .is_empty()
+            {
+                return Err(PrLinkError::Journal(
+                    "The previous PR watches could not be restored.".into(),
+                ));
+            }
+            self.lock_watches().loaded = true;
+        }
         let now = Utc::now();
         let rows: Vec<StoredPrWatch> = {
             let watches = self.lock_watches();
@@ -2619,6 +2636,7 @@ impl PrKey {
 
 #[derive(Default)]
 struct WatchRegistry {
+    loaded: bool,
     prs: HashMap<PrKey, WatchedPr>,
     quarantined: Vec<StoredPrWatch>,
     polling: HashSet<PrKey>,
@@ -4411,6 +4429,46 @@ pub(crate) mod tests {
         assert_eq!(pulls[0].number, 7);
         assert!(pulls[0].summary.is_some());
         assert!(!pulls[0].watching);
+    }
+
+    #[tokio::test]
+    async fn a_failed_watch_load_and_a_damaged_grant_never_clear_the_other_rows() {
+        let (first, _, sink) = service().await;
+        let good = thread("good");
+        let bad = thread("bad");
+        watched(&first, &sink, &good).await;
+        watched(&first, &sink, &bad).await;
+        let pool = first.journal.sql_pool().unwrap();
+        let (later, _, sink) = service_with_journal(first.journal.clone());
+        sink.add(&good);
+        sqlx::query("ALTER TABLE daemon_pr_watches RENAME TO unavailable")
+            .execute(pool)
+            .await
+            .unwrap();
+        later.restore_watches().await;
+        sqlx::query("ALTER TABLE unavailable RENAME TO daemon_pr_watches")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(later.save_watches().await.is_err());
+        sqlx::query("UPDATE daemon_pr_watches SET watched_at='invalid' WHERE thread_id=?")
+            .bind(bad.as_str())
+            .execute(pool)
+            .await
+            .unwrap();
+        later.restore_watches().await;
+        assert!(later.is_watched(&good));
+        assert!(!later.is_watched(&bad));
+        later.save_watches().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM daemon_pr_watches WHERE watched_at='invalid'"
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]
