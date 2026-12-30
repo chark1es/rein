@@ -442,7 +442,8 @@ look safe. If the registered service's executable or endpoint cannot be read,
 the update refuses unless `--force` is passed. The guard fails closed and is
 checked again immediately before the binary is replaced: a daemon that is
 running but does not answer its health check, or one whose health response
-omits `active_turns`, also blocks the update unless `--force` is passed.
+omits `active_turns`, also blocks the update unless `--force` is passed. When the daemon
+reports `restart_idle`, a busy answer blocks the update even with no active turn.
 `--rollback` uses the same guard. If a turn starts after the new binary is
 installed but before the restart, the update keeps the installed binary, skips
 the restart, and tells you to restart reind when the turn finishes with

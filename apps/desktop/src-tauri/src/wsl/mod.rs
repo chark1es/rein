@@ -95,10 +95,12 @@ enum InstallPolicy {
     /// download or interrupts an existing compatible daemon; installs only when
     /// `reind` is completely missing.
     StartOnly,
-    /// Used on explicit install/update and idle background upgrades: downloads
+    /// Used on explicit install/update: downloads
     /// the matching `desktop_version` (checking that a running daemon is idle
     /// before restarting it).
     InstallOrUpgrade,
+    /// Requires a fresh idle report from the daemon inside WSL.
+    BackgroundUpgrade,
     /// Explicit second action on a staged pre-proof daemon only.
     ConfirmLegacyRestart,
 }
@@ -918,6 +920,13 @@ impl WslManager {
             rt.probe = Some(probe.clone());
             return Err(reason);
         }
+        // The proof doesn't cover session work. Check the process inside
+        // WSL again after staging, even if the first probe was idle.
+        if local.restart_idle == Some(false)
+            || (policy == InstallPolicy::BackgroundUpgrade && !local.is_idle())
+        {
+            return Err(SERVICE_UNKNOWN.into());
+        }
         if h.running_installs.is_none() || local.running_installs.is_none() {
             // A same-version pre-proof installer ignores --bind. Even
             // explicit restart confirmation cannot make it move the unit.
@@ -1000,7 +1009,9 @@ impl WslManager {
         let has_binary = initial_probe.reind_path.is_some();
         let disk_needs_download = match policy {
             InstallPolicy::StartOnly => !has_binary,
-            InstallPolicy::InstallOrUpgrade | InstallPolicy::ConfirmLegacyRestart => !matches!(
+            InstallPolicy::InstallOrUpgrade
+            | InstallPolicy::BackgroundUpgrade
+            | InstallPolicy::ConfirmLegacyRestart => !matches!(
                 initial_probe.reind_version.as_deref(),
                 Some(ver) if !is_version_older(ver, &self.desktop_version)
             ),
@@ -1339,7 +1350,7 @@ impl WslManager {
             if let Err(error) = self.apply_distro(
                 generation,
                 &distro,
-                InstallPolicy::InstallOrUpgrade,
+                InstallPolicy::BackgroundUpgrade,
                 on_change,
             ) {
                 diagnostics::warn(&format!(
@@ -2292,6 +2303,7 @@ mod tests {
         version: String,
         active_turns: u64,
         running_installs: u64,
+        restart_idle: Option<bool>,
         uptime_ms: u64,
     }
 
@@ -2304,6 +2316,7 @@ mod tests {
                 version: version.to_owned(),
                 active_turns: 0,
                 running_installs: 0,
+                restart_idle: Some(true),
                 uptime_ms: 1000,
             }
         }
@@ -2428,7 +2441,7 @@ mod tests {
                     }),
                     stdout: format!(
                         "HTTP/1.1 200 OK\r\n\r\n{}",
-                        serde_json::json!({"status":"ok","version":live.version,"active_turns":live.active_turns,"running_installs": (!self.legacy.load(Ordering::SeqCst)).then_some(live.running_installs),"uptime_ms":live.uptime_ms})
+                        serde_json::json!({"status":"ok","version":live.version,"active_turns":live.active_turns,"restart_idle":live.restart_idle,"running_installs": (!self.legacy.load(Ordering::SeqCst)).then_some(live.running_installs),"uptime_ms":live.uptime_ms})
                     ),
                     ..Default::default()
                 });
@@ -2704,6 +2717,7 @@ mod tests {
                     active_turns: r.active_turns,
                     running_installs: Some(r.running_installs),
                     open_terminals: None,
+                    restart_idle: r.restart_idle,
                     uptime_ms: r.uptime_ms,
                 })
         }
@@ -2741,6 +2755,7 @@ mod tests {
                     active_turns: r.active_turns,
                     running_installs: Some(r.running_installs),
                     open_terminals: None,
+                    restart_idle: None,
                     uptime_ms: r.uptime_ms,
                 })
             } else {
@@ -3200,6 +3215,7 @@ mod tests {
                 active_turns: 0,
                 running_installs: Some(0),
                 open_terminals: None,
+                restart_idle: None,
                 uptime_ms: 9999,
             }),
         );
@@ -3737,6 +3753,7 @@ mod tests {
                 active_turns: 0,
                 running_installs: Some(0),
                 open_terminals: None,
+                restart_idle: None,
                 uptime_ms: 500,
             }),
         );
@@ -3820,6 +3837,7 @@ mod tests {
                 active_turns: 0,
                 running_installs: Some(0),
                 open_terminals: None,
+                restart_idle: None,
                 uptime_ms: 100,
             }),
         );
@@ -4139,7 +4157,8 @@ mod tests {
         assert!(still_installing.contains("1 install(s)"));
         assert_eq!(runner.probe_port_health(47801).unwrap().version, "2.6.0");
 
-        // Harness install finishes -> commits the ALREADY-STAGED binary with 0 re-downloads!
+        // The install ends but a session keeps working or the replacement
+        // process is too old to tell. Neither permits a background restart.
         runner
             .distro_listeners
             .lock()
@@ -4147,6 +4166,30 @@ mod tests {
             .get_mut("rein-test-1")
             .unwrap()
             .running_installs = 0;
+        let restart_idle = |idle| {
+            runner
+                .distro_listeners
+                .lock()
+                .unwrap()
+                .get_mut("rein-test-1")
+                .unwrap()
+                .restart_idle = idle;
+        };
+        for idle in [Some(false), None] {
+            restart_idle(idle);
+            assert_eq!(
+                mgr.apply_distro(
+                    mgr.generation(),
+                    "rein-test-1",
+                    InstallPolicy::BackgroundUpgrade,
+                    &|_| {},
+                )
+                .unwrap_err(),
+                SERVICE_UNKNOWN
+            );
+            assert_eq!(runner.probe_port_health(47801).unwrap().version, "2.6.0");
+        }
+        restart_idle(Some(true));
         runner.legacy.store(true, Ordering::SeqCst);
         assert!(
             mgr.install_distro("rein-test-1", &|_| {})

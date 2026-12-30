@@ -668,6 +668,11 @@ async fn a_background_agent_keeps_the_daemon_busy_after_its_turn_ends() {
         .unwrap();
     assert_eq!(health["active_turns"], 0);
     assert_eq!(health["restart_idle"], false);
+    assert!(
+        rein_daemon::update::check_daemon_idle(daemon.addr, false, false)
+            .await
+            .is_err()
+    );
     daemon.stop().await;
 }
 

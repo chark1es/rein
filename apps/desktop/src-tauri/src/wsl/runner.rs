@@ -93,15 +93,17 @@ pub struct HealthInfo {
     /// Terminals whose shell still runs; `None` from a daemon that does not
     /// say, and in a loopback proof.
     pub open_terminals: Option<u64>,
+    /// Only a full health report from a recent daemon covers session work.
+    pub restart_idle: Option<bool>,
     pub uptime_ms: u64,
 }
 
 impl HealthInfo {
-    /// Whether a restart nobody asked for would end nothing: no turn, no
-    /// install (an older daemon does not count them, so it never qualifies)
-    /// and no terminal, which only its tab's X closes (ADR-258).
+    /// A background upgrade needs confirmation from a daemon that can
+    /// also see work left running in a session after a turn (ADR-304).
     pub fn is_idle(&self) -> bool {
-        self.active_turns == 0
+        self.restart_idle == Some(true)
+            && self.active_turns == 0
             && self.running_installs == Some(0)
             && self.open_terminals.unwrap_or(0) == 0
     }
@@ -165,6 +167,7 @@ fn health_from_json(parsed: &serde_json::Value) -> Option<HealthInfo> {
         active_turns,
         running_installs,
         open_terminals,
+        restart_idle: parsed.get("restart_idle").and_then(|v| v.as_bool()),
         uptime_ms,
     })
 }
@@ -917,6 +920,7 @@ mod tests {
                 active_turns: 1,
                 running_installs: Some(2),
                 open_terminals: None,
+                restart_idle: None,
                 uptime_ms: 4200,
             })
         );
@@ -933,7 +937,10 @@ mod tests {
             .replace("\"running_installs\":2,", "\"running_installs\":0,");
         let is_idle = |raw: &str| parse_healthz_response(raw).unwrap().is_idle();
         assert!(!is_idle(ok));
-        assert!(is_idle(&idle), "a daemon that does not count terminals");
+        assert!(!is_idle(&idle), "an older daemon cannot confirm idle");
+        let idle = idle.replace("\"uptime_ms\"", "\"restart_idle\":true,\"uptime_ms\"");
+        assert!(is_idle(&idle));
+        assert!(!is_idle(&idle.replace("true", "false")));
         let terminals = |count: u64| {
             idle.replace(
                 "\"uptime_ms\"",
@@ -970,6 +977,7 @@ mod tests {
                 active_turns: 0,
                 running_installs: Some(0),
                 open_terminals: None,
+                restart_idle: None,
                 uptime_ms: 500,
             })
         );

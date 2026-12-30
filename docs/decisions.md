@@ -6723,9 +6723,9 @@ skipped, never taken for "none".
 `takeover::decide`:
 
 - a leftover is stopped and this app's own daemon started: at once when it is idle, else in the
-  background once it is (polled every 15 s); the old daemon is used meanwhile. Idle means no turn, no
-  harness install and no terminal whose shell still runs, because only its tab's X ends a terminal
-  (ADR-258); a daemon that does not report one of them is judged by the others. A dev server therefore
+  background once it is (polled every 15 s). The old daemon is used meanwhile. A replacement needs
+  a confirmed idle report covering background work (ADR-304), turns, harness installs and terminals
+  whose shells still run (ADR-258). A daemon too old to confirm this stays up. A dev server therefore
   keeps an old daemon until it is stopped or the app quits, which is better than ending it unasked. An
   update of a daemon in WSL checks the same before its restart. A missed answer is never taken for idle, at the first
   check or later: only an idle answer, a free port, or four silent checks in a row with the port
@@ -14556,7 +14556,8 @@ into a WSL computer were not translated.
    and resolves its actual loopback bind through the process's listening descriptors, independently
    of the desktop port. Unknown unit state defers changes. The committing shell rechecks the
    service identity before either restart or `service install`, which can itself restart the unit.
-   A fresh sample from the verified process must show zero turns and harness installs. A service
+   A fresh sample from the verified process must show zero turns and harness installs. Respect a
+   busy `restart_idle` report and require an explicit idle answer for background upgrades. A service
    moving from another port uses the in-distro socket so a Windows listener cannot speak for it.
    A pre-proof daemon without an install count requires separate per-distribution user confirmation
    after staging and a fresh zero turn count from that exact process. Automatic updates defer.
