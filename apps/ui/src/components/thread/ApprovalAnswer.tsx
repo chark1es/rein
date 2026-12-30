@@ -1,3 +1,5 @@
+import "@/styles/viewParts.css";
+
 import { useId } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -22,7 +24,7 @@ export function QuestionFields({
   disabled: boolean;
   onSend: (optionId: string) => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const baseId = useId();
   return (
     <div className="q-ask-qs">
@@ -47,7 +49,6 @@ export function QuestionFields({
                       className="q-btn secondary q-ask-opt"
                       aria-pressed={picked}
                       disabled={disabled}
-                      title={option.description ?? undefined}
                       onClick={() => {
                         if (draft.oneTap) {
                           const optionId = draft.optionId({ index, key });

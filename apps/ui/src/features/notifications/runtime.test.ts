@@ -200,6 +200,8 @@ type TestState = RuntimeState & { journalId?: string };
 type Harness = {
   runtime: NotificationRuntime;
   shown: NotificationMessage[];
+  /** The keys of the alerts taken away again. */
+  dismissed: string[];
   emit: (event: Event, replayed?: boolean) => void;
   place: (threadId: ThreadId) => void;
   updateState: (patch: Partial<TestState>) => void;
@@ -217,11 +219,13 @@ function harness(options: {
   permission?: () => Promise<NotificationPermissionState>;
 }): Harness {
   const shown: NotificationMessage[] = [];
+  const dismissed: string[] = [];
   const channel: NotificationChannel = {
     kind: "desktop",
     permission: options.permission ?? (async () => "granted"),
     requestPermission: async () => "granted",
     show: (message) => shown.push(message),
+    dismiss: (key) => dismissed.push(key),
     onClick: () => () => undefined,
   };
 
@@ -299,6 +303,7 @@ function harness(options: {
   return {
     runtime,
     shown,
+    dismissed,
     emit: (event, replayed = false) => {
       seq += 1;
       for (const listener of eventListeners) listener({ seq, event, replayed });
@@ -1062,6 +1067,78 @@ describe("notification runtime wiring", () => {
     h.emit(approvalRequested("thr_child"));
     await vi.advanceTimersByTimeAsync(5_000);
     expect(h.shown).toHaveLength(0);
+  });
+});
+
+describe("an alert whose thread is opened on another device", () => {
+  const OTHER = scopedThreadId("vps", THREAD);
+  const at = (minute: number) => `2026-11-21T00:0${minute}:00Z`;
+  const rows = (visited: Partial<Record<ThreadId, string>>) =>
+    Object.fromEntries(
+      [THREAD, OTHER].map((id) => [
+        id,
+        threadSummary(id, {
+          last_activity: at(3),
+          ...(visited[id] ? { last_visited_at: visited[id] } : {}),
+        }),
+      ]),
+    );
+
+  /** Two computers' threads of one id, each with an approval alert on screen. */
+  async function alerted() {
+    vi.useFakeTimers();
+    const h = harness({ threads: rows({ [THREAD]: at(1) }) });
+    h.runtime.start();
+    h.emit(approvalRequested(THREAD));
+    h.emit(approvalRequested(OTHER));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(2);
+    return h;
+  }
+
+  it("goes on a later visit, once, and the other computer's stays", async () => {
+    const h = await alerted();
+    h.updateState({ threads: rows({ [THREAD]: at(4) }) });
+    h.updateState({ threads: rows({ [THREAD]: at(5) }) });
+    expect(h.dismissed).toEqual([`thread:${THREAD}`]);
+  });
+
+  it("stays through the visit it had, an older one and one from before it was raised", async () => {
+    const h = await alerted();
+    for (const visit of [at(1), at(0), at(2)]) {
+      h.updateState({ threads: rows({ [THREAD]: visit }) });
+    }
+    expect(h.dismissed).toEqual([]);
+  });
+
+  it("stays when the thread's first summary comes after it, and goes on the next visit", async () => {
+    vi.useFakeTimers();
+    const h = harness({ threads: {} });
+    h.runtime.start();
+    h.emit(approvalRequested(THREAD));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(1);
+    // Opened yesterday; the alert is not read by that.
+    h.updateState({ threads: rows({ [THREAD]: at(1) }) });
+    h.updateState({ threads: rows({ [THREAD]: at(1) }) });
+    expect(h.dismissed).toEqual([]);
+    h.updateState({ threads: rows({ [THREAD]: at(5) }) });
+    expect(h.dismissed).toEqual([`thread:${THREAD}`]);
+  });
+
+  it("counts from the newer alert when one replaced it", async () => {
+    const h = await alerted();
+    h.updateState({
+      threads: { [THREAD]: threadSummary(THREAD, { last_activity: at(6) }) },
+    });
+    h.emit(approvalRequested(THREAD, "ap_2"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    h.updateState({
+      threads: {
+        [THREAD]: threadSummary(THREAD, { last_activity: at(6), last_visited_at: at(5) }),
+      },
+    });
+    expect(h.dismissed).toEqual([]);
   });
 });
 

@@ -1,3 +1,6 @@
+import "@/styles/panels.css";
+import "@/styles/viewParts.css";
+
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -58,7 +61,7 @@ import {
   useSubagentStore,
 } from "@/features/subagents/subagentStore";
 import type { SubagentView, ThreadSummary } from "@/gen";
-import { glyphForAgentState } from "@/lib/agent";
+import { glyphForAgentState } from "@/lib/agentGlyph";
 import {
   harnessLabel,
   harnessSeed,
@@ -134,15 +137,15 @@ function phoneState(view: SubagentView): string {
           turn: view.progress.turns_started + 1,
           cap: view.budget.max_turns,
         })
-      : i18n.t("thread:subagents.state.awaiting_approval");
+      : i18n.t("threadShell:subagents.state.awaiting_approval");
   }
   if (view.state === "failed" || view.state === "budget_exceeded") {
-    return view.result?.error ?? i18n.t(`thread:subagents.state.${view.state}`);
+    return view.result?.error ?? i18n.t(`threadShell:subagents.state.${view.state}`);
   }
   const tokens = formatTokens(view.progress.tokens);
   if (view.state === "completed") return i18n.t("thread:subagents.phone.doneTokens", { tokens });
-  if (view.state === "cancelled") return i18n.t("thread:subagents.state.cancelled");
-  if (view.state === "starting") return i18n.t("thread:subagents.state.starting");
+  if (view.state === "cancelled") return i18n.t("threadShell:subagents.state.cancelled");
+  if (view.state === "starting") return i18n.t("threadShell:subagents.state.starting");
   return i18n.t("thread:subagents.phone.runningTokens", { tokens });
 }
 
@@ -158,7 +161,7 @@ function PhoneSubagent({
   parentThreadId: string;
   onReview: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const hosts = useApp((state) => state.hosts);
   const machine = subagentMachine(view, via);
   const computer = subagentComputer(machine, hosts);
@@ -227,7 +230,7 @@ function PhoneSubagent({
         )}
         {waiting ? (
           <button type="button" className="q-btn primary sm" onClick={onReview}>
-            {t("approval.phone.review")}
+            {t("threadShell:approval.phone.review")}
           </button>
         ) : null}
       </div>
@@ -251,7 +254,7 @@ function PhoneNativeSubagent({
   onReview: () => void;
   onTranscript: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const waiting = row.status === "waiting";
   const failed = row.status === "failed";
   const native = row.source.kind === "native" ? row.source.subagent : null;
@@ -303,7 +306,7 @@ function PhoneNativeSubagent({
         ) : null}
         {waiting ? (
           <button type="button" className="q-btn primary sm" onClick={onReview}>
-            {t("approval.phone.review")}
+            {t("threadShell:approval.phone.review")}
           </button>
         ) : null}
       </div>
@@ -330,7 +333,7 @@ export function PhonePanelSheet({
   onClose: () => void;
   onReview?: () => void;
 }) {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["thread", "threadShell", "common"]);
   const threadHostName = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
   const [tab, setTab] = useState(initialTab);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -411,10 +414,10 @@ export function PhonePanelSheet({
         onOpenChangeComplete={(shown) => (shown ? undefined : onClose())}
       >
         <SheetContent size="large" initialFocus="content">
-          <SheetTitle className="sr-only">{t("panel.label")}</SheetTitle>
+          <SheetTitle className="sr-only">{t("threadShell:panel.label")}</SheetTitle>
           <div className="flex h-11 shrink-0 items-center px-2">
             <span className="w-16 shrink-0" />
-            <span className="min-w-0 flex-1 truncate text-center text-lg font-semibold">
+            <span className="min-w-0 flex-1 truncate text-center text-lg font-semibold" dir="auto">
               {thread.title}
             </span>
             <SheetClose className="hit-area relative inline-flex h-11 min-w-16 shrink-0 items-center justify-end rounded-md ps-3 pe-2 text-lg text-accent-tx outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring">
@@ -448,7 +451,7 @@ export function PhonePanelSheet({
               {/* Always a segment: with nothing open it lists the thread's dev
                   servers or says why it can't (none running, the tunnel off,
                   a computer to update), ADR-158. */}
-              <TabsTab value="preview">{t("panel.preview")}</TabsTab>
+              <TabsTab value="preview">{t("threadShell:panel.preview")}</TabsTab>
               <TabsTab value="subagents">
                 {t("panel.subagents")}
                 {subagents.total > 0 ? (

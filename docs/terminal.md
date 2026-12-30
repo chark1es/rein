@@ -51,6 +51,11 @@ device waits behind it. If the sending device disconnects before it finishes, or
 in the 1 MiB input queue, including any brackets. With an older daemon it must fit in one message
 (just under 512 KiB). Split longer text into smaller pastes (ADR-307).
 
+An updated app waits for the daemon to accept the paste before sending what you type after it,
+including Enter. If the paste is refused or the connection ends before confirmation, rein drops
+those waiting keys and shows a notice. The clipboard stays as it was. Check the line before
+trying again, since the shell might have received a paste whose confirmation was lost.
+
 When several devices view one terminal, a question the program asks the terminal (its cursor
 position, its colours) gets one answer, even when a device falls behind and gets a new copy of the
 screen (ADR-192, ADR-307). When you finish dragging a divider, rein sends the new grid size to the
@@ -80,8 +85,9 @@ applies to the next character you type or arrow you tap, so `Ctrl` then `c` inte
 - `path:line` (also `path(line,column)` and Python's `File "path", line n`) opens the file in the IDE
   at that line, when the file is in the thread's workspace. Paths with spaces can be quoted, with
   the position inside or outside the quotes (`"my dir/index.ts:12"` or `"my dir/index.ts":12`).
-  Paths are read against the workspace, not
-  the folder you have changed to, and files Git ignores are not linked. The phone has no IDE, so it
+  Paths are read against the workspace root. Files Git ignores are not linked. A full path under
+  a workspace whose name has spaces is read whole, without quotes too. Signs such as `#`, `?`, `%` and
+  brackets are part of a name. The phone has no IDE, so it
   links no files.
 - Select output and choose **Add to chat** to put it in the thread's draft as a code block. In the IDE,
   where the composer is not on screen, a short notice says so.

@@ -28,7 +28,7 @@ vi.mock("./blobCache", async (original) => ({
 
 import { MessageAttachments } from "./MessageAttachments";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "thread"]);
 
 beforeAll(installPopupStubs);
 afterEach(cleanup);

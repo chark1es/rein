@@ -3,7 +3,12 @@ import type { IBufferLine, ILink, ILinkProvider, Terminal } from "@xterm/xterm";
 import { previewLinkOpens } from "@/features/preview/previewLink";
 import { isLocalLink, openLocalLink } from "@/lib/browserLinks";
 import type { ReinClient } from "@/lib/client/client";
-import { parseLocalRef, workspaceRelative } from "@/lib/fileRefs";
+import {
+  isWindowsDrivePath,
+  type LocalRef,
+  parseLocalRef,
+  workspaceRelative,
+} from "@/lib/fileRefs";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { openInIde } from "@/lib/store/appStore";
 
@@ -33,6 +38,8 @@ export type FileMention = {
   /** Where the text that names it starts, and its length. */
   start: number;
   length: number;
+  /** What the same text names if this file does not exist. */
+  otherwise?: FileMention[];
 };
 
 /**
@@ -44,19 +51,74 @@ export function fileTokens(text: string) {
 }
 
 // Search for the *delimiter*, never a greedy path at each possible start.
-const POSITION = /:(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\)/;
+const POSITION = /:(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\)(?!\w|[.\\/-]\w)/;
 const AFTER_QUOTE = /:(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\)|, line (\d+)/y;
 
-function localPath(path: string) {
-  // A quoted relative filename with spaces is unambiguous here. Markdown
-  // needs a slash to tell it apart from prose.
-  const bare = /\s/.test(path) && !/[/:]/.test(path) && !/^[\\~?#]/.test(path);
-  return parseLocalRef(bare ? `./${path}` : path);
+/**
+ * The file a path in the output names, or null for an address and the like. It
+ * stands there as it is: `#`, `?` and `%20` are part of a name here, where in a
+ * Markdown link they are not.
+ */
+function terminalRef(path: string): LocalRef | null {
+  const plain = path.replace(/[#?%]/g, "_");
+  const bare = /\s/.test(plain) && !/[/:]/.test(plain) && !/^[\\~]/.test(plain);
+  const ref = parseLocalRef(bare ? `./${plain}` : plain);
+  return ref && { ...ref, path };
+}
+
+/**
+ * `at run (src/a.ts:1:2)`, `[src/a.ts:3]`: what opens before the path and
+ * closes after the line is not part of it. `app/[id]/(shop)` closes its own.
+ */
+function insideBrackets(written: string): string {
+  let closed = 0;
+  for (let index = written.length - 1; index >= 0; index -= 1) {
+    const sign = written[index] ?? "";
+    if (")]}".includes(sign)) closed += 1;
+    else if ("([{".includes(sign)) {
+      if (closed === 0) return written.slice(index + 1);
+      closed -= 1;
+    }
+  }
+  return written;
+}
+
+/** A place in a file under the workspace, whose name may have spaces. Bounded: prose goes on. */
+const BELOW_ROOT =
+  /^([\\/][^"'`<>|*:\t]{0,300}?[^\s"'`<>|*:])(?::(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\))(?!\w|[.\\/-]\w)/;
+
+/**
+ * Positions written as a full path with spaces in it, which the patterns above
+ * end at. Only the known folder says where such a path starts.
+ */
+function spacedMentions(text: string, workspace: string): FileMention[] {
+  const windows = isWindowsDrivePath(workspace);
+  const plain = (value: string) =>
+    windows ? value.replaceAll("\\", "/").replace(/[A-Z]/g, (c) => c.toLowerCase()) : value;
+  const root = plain(workspace.trim()).replace(/\/+$/, "");
+  if (!root) return [];
+  const line = plain(text);
+  const starts: number[] = [];
+  for (let at = line.indexOf(`${root}/`); at >= 0; at = line.indexOf(`${root}/`, at + 1)) {
+    // The end of a longer path is another folder.
+    if (!/[\w.~"\x27\x60\\/-]/.test(line[at - 1] ?? "")) starts.push(at);
+  }
+  return starts.flatMap((start, index) => {
+    const below = start + root.length;
+    const match = BELOW_ROOT.exec(text.slice(below, starts[index + 1]));
+    const at = Number.parseInt(match?.[2] ?? match?.[3] ?? "", 10);
+    if (!match || !at) return [];
+    const path = text.slice(start, below + (match[1] ?? "").length);
+    if (!path.includes(" ")) return [];
+    return [{ path, line: at, start, length: root.length + match[0].length }];
+  });
 }
 
 /** The file positions `text` names, whether or not the files exist. */
-export function fileMentions(text: string): FileMention[] {
-  const found: FileMention[] = [];
+export function fileMentions(text: string, workspace = ""): FileMention[] {
+  const spaced = spacedMentions(text, workspace);
+  const found: FileMention[] = [...spaced];
+  let current = 0;
   for (const token of fileTokens(text)) {
     let start = token.index;
     let end = start + token[0].length;
@@ -68,25 +130,30 @@ export function fileMentions(text: string): FileMention[] {
     const position = after ?? POSITION.exec(word);
     if (!position) continue;
     let path = after ? word : word.slice(0, position.index);
-    if (!quoted && /[?*]/.test(path)) continue;
+    if (!quoted && path.includes("*")) continue;
     if (after) {
       end += after[0].length;
       if (after[3] && text.slice(start - 5, start) === "File ") start -= 5;
     } else if (quoted) {
       if (position.index + position[0].length !== word.length) continue;
     } else {
-      // `at run (src/a.ts:1:2)`, `[src/a.ts:3]`: discard an unmatched opener.
-      const open = Math.max(path.lastIndexOf("("), path.lastIndexOf("["), path.lastIndexOf("{"));
-      const close = Math.max(path.lastIndexOf(")"), path.lastIndexOf("]"), path.lastIndexOf("}"));
+      const inside = insideBrackets(path);
       end = start + position.index + position[0].length;
-      if (open > close) {
-        start += open + 1;
-        path = path.slice(open + 1);
-      }
+      start += path.length - inside.length;
+      path = inside;
     }
     const line = Number(position[1] ?? position[2] ?? position[3]);
-    if (!line || !Number.isSafeInteger(line) || /^[\d.]*$/.test(path) || !localPath(path)) continue;
-    found.push({ path, line, start, length: end - start });
+    if (!line || !Number.isSafeInteger(line) || /^[\d.]*$/.test(path) || !terminalRef(path)) continue;
+    const mention = { path, line, start, length: end - start };
+    let within = spaced[current];
+    while (within && start >= within.start + within.length) within = spaced[++current];
+    if (within && end > within.start) {
+      // Never link a suffix of the workspace. A separate file after
+      // prose is a fallback if the whole name does not exist.
+      const name = within.start + workspace.trim().length + 1;
+      const prose = text.slice(name, end).search(/\s/);
+      if (prose >= 0 && start > name + prose) (within.otherwise ??= []).push(mention);
+    } else found.push(mention);
   }
   return found;
 }
@@ -152,8 +219,15 @@ export function terminalFileLinks(
     return files;
   };
 
+  const linksFor = async (mention: FileMention, places: Place[]): Promise<ILink[]> => {
+    const link = await linkFor(mention, places);
+    if (link) return [link];
+    const rest = await Promise.all((mention.otherwise ?? []).map((each) => linkFor(each, places)));
+    return rest.filter((each): each is ILink => each !== null);
+  };
+
   const linkFor = async (mention: FileMention, places: Place[]): Promise<ILink | null> => {
-    const ref = localPath(mention.path);
+    const ref = terminalRef(mention.path);
     const path = ref ? workspaceRelative(ref, where.workspace) : null;
     const start = places[mention.start];
     const end = places[mention.start + mention.length - 1];
@@ -170,13 +244,13 @@ export function terminalFileLinks(
   return {
     provideLinks(y, callback) {
       const { text, places } = logicalLine(term, y);
-      const mentions = fileMentions(text);
+      const mentions = fileMentions(text, where.workspace);
       if (mentions.length === 0) {
         callback(undefined);
         return;
       }
-      void Promise.all(mentions.map((mention) => linkFor(mention, places))).then((links) =>
-        callback(links.filter((link): link is ILink => link !== null)),
+      void Promise.all(mentions.map((mention) => linksFor(mention, places))).then((links) =>
+        callback(links.flat()),
       );
     },
   };

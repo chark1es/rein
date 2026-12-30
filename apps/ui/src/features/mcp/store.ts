@@ -1,113 +1,46 @@
-/**
- * The MCP servers surface state.
- *
- * The daemon owns every decision: this module only sends typed `McpRequest`
- * values, keeps the last `McpServerView` list, and applies the transient
- * `McpServerStatus` / `McpToolCalled` events. Toggles are optimistic because a
- * switch must feel immediate; a failed request rolls the matrix back and says
- * what happened in a toast.
- */
-import { useEffect, useState, useSyncExternalStore } from "react";
+/** Editing, signing in and testing tools load with the MCP page. */
+import { useEffect, useState } from "react";
 import type {
-  Event,
   HarnessKind,
   HostId,
-  McpCaller,
   McpConflictResolution,
   McpEnabledMatrix,
   McpImportPreview,
-  McpRequest,
   McpServerInput,
   McpServerPatch,
   McpServerView,
-  McpShareApproval,
   McpSharePolicy,
   McpSignIn,
   McpSyncResolution,
-  McpSyncStatus,
   McpTestCallResult,
   McpToolInfo,
-  ProtoError,
-  ResponseBody,
 } from "@/gen";
-import type { ReinClient } from "@/lib/client/client";
 import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
+import { getClient, pushToast } from "@/lib/store/appStore";
 import { mcpServerChanged, normaliseMcpName } from "./editor";
+import { type Hub, loadMcpServers, replaceServer, sortServers, state, thisHub } from "./inventory";
 import { MCP_HARNESSES } from "./status";
 
-export type McpState = {
-  servers: McpServerView[];
-  loading: boolean;
-  refreshing: boolean;
-  /** Why the list could not load, kept as sent so a client error relabels. */
-  error: ProtoError | null;
-  /** Which request failed, worded by the page as `library:errors.actions.<kind>`. */
-  errorAction: McpAction | null;
-  /** Wall-clock time of the last authoritative list or status event. */
-  checkedAt: number | null;
-  /** Recent live tool calls, newest first. */
-  activity: McpToolActivity[];
-  /** In-flight mutations, keyed by `name:kind`. */
-  pending: Record<string, boolean>;
-  /** Shared tool calls waiting for this machine's decision, oldest first. */
-  approvals: McpShareApproval[];
-  /** MCP sync between the account's machines (ADR-136); null until read. */
-  sync: McpSyncStatus | null;
-};
-
-/** A request whose failure the MCP page shows in its error banner. */
-export type McpAction = "listServers";
-
-export type McpToolActivity = {
-  id: string;
-  server: string;
-  tool: string;
-  qualifiedName: string;
-  caller: McpCaller;
-  ok: boolean;
-  durationMs: number;
-  error: string | null;
-  at: string;
-};
-
-const MAX_ACTIVITY = 40;
-
-const initialState: McpState = {
-  servers: [],
-  loading: false,
-  refreshing: false,
-  error: null,
-  errorAction: null,
-  checkedAt: null,
-  activity: [],
-  pending: {},
-  approvals: [],
-  sync: null,
-};
-
-let state: McpState = initialState;
-const listeners = new Set<() => void>();
-
-function set(patch: Partial<McpState>): void {
-  state = { ...state, ...patch };
-  for (const listener of listeners) listener();
-}
-
-export function getMcpState(): McpState {
-  return state;
-}
-
-/** Test seam: replace the protocol client with a deterministic responder. */
-let requester: ((request: McpRequest) => Promise<ResponseBody>) | null = null;
-
-export function setMcpRequesterForTests(
-  next: ((request: McpRequest) => Promise<ResponseBody>) | null,
-): void {
-  requester = next;
-}
+export {
+  applyMcpEvent,
+  ensureMcpEvents,
+  getMcpState,
+  loadMcpApprovals,
+  loadMcpServers,
+  loadMcpSync,
+  localHostId,
+  type McpAction,
+  type McpState,
+  type McpToolActivity,
+  pendingMcpApprovals,
+  resetMcpStore,
+  respondMcpApproval,
+  setMcpRequesterForTests,
+  stopMcpEvents,
+  useMcp,
+} from "./inventory";
 
 /** Test seam: whether the daemon answers `create`/`update`; null asks the client. */
 let editsForTests: boolean | null = null;
@@ -130,151 +63,6 @@ export function mcpEditsSupported(): boolean {
   }
 }
 
-/**
- * Bumped whenever another computer comes to the front (ADR-115): what was
- * read, or is put back, for the computer before it says nothing about this one.
- */
-let hubGeneration = 0;
-
-/**
- * The computer in front as a request starts. All of that request goes there,
- * however many steps it takes, and nothing it brings back or puts back reaches
- * the list of another computer that came to the front meanwhile (ADR-265).
- */
-function thisHub() {
-  const generation = hubGeneration;
-  let app: ReinClient | null = null;
-  try {
-    app = requester ? null : getClient();
-  } catch {
-    // No client yet: `send` says so, where its caller hears it.
-  }
-  const inFront = () => generation === hubGeneration;
-  return {
-    inFront,
-    send: async (
-      request: McpRequest,
-      options: { timeoutMs?: number } = {},
-    ): Promise<ResponseBody> => {
-      if (requester) return requester(request);
-      return (app ?? getClient()).request({ type: "mcp", request }, options);
-    },
-    set: (patch: Partial<McpState>) => {
-      if (inFront()) set(patch);
-    },
-  };
-}
-
-type Hub = ReturnType<typeof thisHub>;
-
-/** The list was asked for, so the next computer's is read as well. */
-let listWanted = false;
-/** The generation a list read is on its way for. */
-let listReading: number | null = null;
-
-export function resetMcpStore(): void {
-  state = initialState;
-  listWanted = false;
-  listReading = null;
-  for (const listener of listeners) listener();
-}
-
-/** Subscribes one component to a slice of the MCP surface. */
-export function useMcp<T>(selector: (value: McpState) => T): T {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => selector(state),
-    () => selector(state),
-  );
-}
-
-function sortServers(servers: McpServerView[]): McpServerView[] {
-  return [...servers].sort((left, right) => left.name.localeCompare(right.name));
-}
-
-function sortApprovals(approvals: McpShareApproval[]): McpShareApproval[] {
-  return [...approvals].sort((left, right) => {
-    const byTime = Date.parse(left.requested_at) - Date.parse(right.requested_at);
-    return byTime === 0 ? left.approval_id.localeCompare(right.approval_id) : byTime;
-  });
-}
-
-/** Approvals that have not already expired locally. */
-export function pendingMcpApprovals(
-  approvals: McpShareApproval[] = state.approvals,
-  now: number = Date.now(),
-): McpShareApproval[] {
-  return approvals.filter((approval) => {
-    const expires = Date.parse(approval.expires_at);
-    return Number.isNaN(expires) || expires > now;
-  });
-}
-
-function replaceServer(server: McpServerView): McpServerView[] {
-  const exists = state.servers.some((entry) => entry.name === server.name);
-  return sortServers(
-    exists
-      ? state.servers.map((entry) => (entry.name === server.name ? server : entry))
-      : [...state.servers, server],
-  );
-}
-
-/** Lists every server, keeping the previous rows on screen while refreshing. */
-export async function loadMcpServers(options: { force?: boolean } = {}): Promise<void> {
-  listWanted = true;
-  const generation = hubGeneration;
-  if (listReading === generation && (state.loading || !options.force)) return;
-  listReading = generation;
-  const hub = thisHub();
-  hub.set({
-    loading: state.servers.length === 0,
-    refreshing: state.servers.length > 0,
-    error: null,
-    errorAction: null,
-  });
-  try {
-    const response = await hub.send({ type: "list_servers" });
-    if (response.type !== "mcp_servers") {
-      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
-      throw new Error(`The daemon answered \`${response.type}\`, not the server list.`);
-    }
-    hub.set({
-      servers: sortServers(response.servers),
-      loading: false,
-      refreshing: false,
-      error: null,
-      errorAction: null,
-      checkedAt: Date.now(),
-    });
-  } catch (error) {
-    hub.set({
-      loading: false,
-      refreshing: false,
-      error: toProtoError(error),
-      errorAction: "listServers",
-    });
-  } finally {
-    if (listReading === generation) listReading = null;
-  }
-}
-
-/**
- * Reads where MCP sync stands. A daemon from before sync answers with an
- * error; the page then shows nothing about sync.
- */
-export async function loadMcpSync(): Promise<void> {
-  const hub = thisHub();
-  try {
-    const response = await hub.send({ type: "sync_status" });
-    if (response.type === "mcp_sync_status") hub.set({ sync: response.status });
-  } catch {
-    // Older daemon: no sync to show.
-  }
-}
-
 /** Settles one sync conflict; the list is read again after. */
 export async function resolveMcpSync(
   conflictId: string,
@@ -291,7 +79,7 @@ export async function resolveMcpSync(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.syncResolveFailed"),
+      title: i18n.t("library:mcp.syncResolveFailed"),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
@@ -327,7 +115,7 @@ export async function confirmMcpMachine(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.syncConfirmFailed"),
+      title: i18n.t("library:mcp.syncConfirmFailed"),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
@@ -353,8 +141,8 @@ export type McpSaveResult =
 function saveFailedToast(name: string, error: unknown): void {
   const proto = toProtoError(error);
   pushToast({
-    title: i18n.t("shell:mcp.saveFailed", { name }),
-    description: joinSentences([proto.message, i18n.t("shell:mcp.nothingChanged"), proto.hint]),
+    title: i18n.t("library:mcp.saveFailed", { name }),
+    description: joinSentences([proto.message, i18n.t("library:mcp.nothingChanged"), proto.hint]),
     variant: "error",
   });
 }
@@ -539,8 +327,12 @@ export async function removeMcpServer(name: string): Promise<boolean> {
     const proto = toProtoError(error);
     hub.set({ servers: before });
     pushToast({
-      title: i18n.t("shell:mcp.removeFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.stillConfigured"), proto.hint]),
+      title: i18n.t("library:mcp.removeFailed", { name }),
+      description: joinSentences([
+        proto.message,
+        i18n.t("library:mcp.stillConfigured"),
+        proto.hint,
+      ]),
       variant: "error",
     });
     return false;
@@ -617,8 +409,8 @@ export async function setMcpEnabled(
     const proto = toProtoError(error);
     hub.set({ servers: replaceServer({ ...current, enabled: before }) });
     pushToast({
-      title: i18n.t(enabled ? "shell:mcp.turnOnFailed" : "shell:mcp.turnOffFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.switchBack"), proto.hint]),
+      title: i18n.t(enabled ? "library:mcp.turnOnFailed" : "library:mcp.turnOffFailed", { name }),
+      description: joinSentences([proto.message, i18n.t("library:mcp.switchBack"), proto.hint]),
       variant: "error",
     });
     return false;
@@ -841,7 +633,7 @@ export async function applyMcpImport(
     // Servers saved before the one that failed are not in the error reply.
     void loadMcpServers({ force: true });
     pushToast({
-      title: i18n.t("shell:mcp.importFailed"),
+      title: i18n.t("library:mcp.importFailed"),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
@@ -878,15 +670,15 @@ export async function resolveMcpConflict(
     pushToast(
       purpose === "import"
         ? {
-            title: i18n.t("shell:mcp.importFailed"),
+            title: i18n.t("library:mcp.importFailed"),
             description: joinSentences([proto.message, proto.hint]),
             variant: "error",
           }
         : {
-            title: i18n.t("shell:mcp.resolveFailed", { name }),
+            title: i18n.t("library:mcp.resolveFailed", { name }),
             description: joinSentences([
               proto.message,
-              i18n.t("shell:mcp.conflictOpen"),
+              i18n.t("library:mcp.conflictOpen"),
               proto.hint,
             ]),
             variant: "error",
@@ -914,8 +706,8 @@ export async function shareMcpServer(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.shareFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.stillLocal"), proto.hint]),
+      title: i18n.t("library:mcp.shareFailed", { name }),
+      description: joinSentences([proto.message, i18n.t("library:mcp.stillLocal"), proto.hint]),
       variant: "error",
     });
     return false;
@@ -932,8 +724,8 @@ export async function unshareMcpServer(name: string, machine: HostId): Promise<b
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.unshareFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.stillReachable")]),
+      title: i18n.t("library:mcp.unshareFailed", { name }),
+      description: joinSentences([proto.message, i18n.t("library:mcp.stillReachable")]),
       variant: "error",
     });
     return false;
@@ -954,8 +746,8 @@ export async function loadMcpTools(name: string): Promise<McpToolInfo[]> {
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.toolsFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.stillStarting"), proto.hint]),
+      title: i18n.t("library:mcp.toolsFailed", { name }),
+      description: joinSentences([proto.message, i18n.t("library:mcp.stillStarting"), proto.hint]),
       variant: "error",
     });
     return [];
@@ -980,192 +772,10 @@ export async function testMcpTool(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.callFailed", { tool: `${name}__${tool}` }),
-      description: joinSentences([proto.message, proto.hint ?? i18n.t("shell:mcp.checkServer")]),
+      title: i18n.t("library:mcp.callFailed", { tool: `${name}__${tool}` }),
+      description: joinSentences([proto.message, proto.hint ?? i18n.t("library:mcp.checkServer")]),
       variant: "error",
     });
     return null;
   }
-}
-
-/** Re-reads the shared calls waiting for this machine's decision. */
-export async function loadMcpApprovals(): Promise<void> {
-  const hub = thisHub();
-  try {
-    const response = await hub.send({ type: "pending_approvals" });
-    if (!hub.inFront()) return;
-    if (response.type !== "mcp_approvals") {
-      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
-      throw new Error(`The daemon answered \`${response.type}\`, not the pending approvals.`);
-    }
-    hub.set({ approvals: sortApprovals(response.approvals) });
-  } catch (error) {
-    if (!hub.inFront()) return;
-    // The inbox must not block on a nicety; the event stream will repair it.
-    const proto = toProtoError(error);
-    pushToast({
-      title: i18n.t("shell:mcp.approvalsFailed"),
-      description: joinSentences([proto.message, proto.hint]),
-      variant: "error",
-    });
-  }
-}
-
-/**
- * Approves or denies one shared tool call.
- *
- * The card disappears immediately; a rejection restores it so the owner never
- * believes a call ran when it did not.
- */
-export async function respondMcpApproval(
-  approvalId: string,
-  decision: "approve" | "deny" | "cancel",
-): Promise<boolean> {
-  const before = state.approvals;
-  const hub = thisHub();
-  hub.set({
-    approvals: state.approvals.filter((approval) => approval.approval_id !== approvalId),
-  });
-  try {
-    await hub.send({ type: "respond_approval", approval_id: approvalId, decision });
-    return true;
-  } catch (error) {
-    const proto = toProtoError(error);
-    // Restored only while the same computer is in front: its cards are not
-    // another computer's to show.
-    hub.set({ approvals: before });
-    pushToast({
-      title: i18n.t("shell:mcp.answerFailed"),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.callBlocked"), proto.hint]),
-      variant: "error",
-    });
-    return false;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Transient daemon events
-// ---------------------------------------------------------------------------
-
-let unsubscribe: (() => void) | null = null;
-let unsubscribeReady: (() => void) | null = null;
-let unsubscribeClient: (() => void) | null = null;
-
-/** Subscribes to hub events once; call from the surface's first mount. */
-export function ensureMcpEvents(): void {
-  if (unsubscribe) return;
-  const attach = (client: ReturnType<typeof getClient>) => {
-    unsubscribe?.();
-    unsubscribeReady?.();
-    unsubscribe = client.onEvent(({ event }) => applyMcpEvent(event));
-    // Approvals are transient. Re-read them after every handshake so a
-    // reconnect never loses a call that is still waiting; before the first
-    // handshake the ready callback does the read.
-    unsubscribeReady = client.onReady(() => {
-      void loadMcpApprovals();
-      void loadMcpSync();
-      if (listWanted) void loadMcpServers({ force: true });
-    });
-  };
-  attach(getClient());
-  // The hub is the computer in front's (ADR-115): another computer coming to
-  // the front brings its own servers and approvals, read on its handshake.
-  // The previous computer's go at once (with the needs-you count they make),
-  // so nothing pressed there can reach the wrong daemon; a computer that has
-  // not answered yet shows none until its handshake reads them.
-  unsubscribeClient = onClientChange((client) => {
-    hubGeneration += 1;
-    set({ ...initialState, loading: listWanted });
-    attach(client);
-  });
-  if (getState().connection.status === "online") {
-    void loadMcpApprovals();
-    void loadMcpSync();
-  }
-}
-
-export function stopMcpEvents(): void {
-  unsubscribe?.();
-  unsubscribe = null;
-  unsubscribeReady?.();
-  unsubscribeReady = null;
-  unsubscribeClient?.();
-  unsubscribeClient = null;
-}
-
-/** Applies one event; exported so tests do not need a socket. */
-export function applyMcpEvent(event: Event): void {
-  if (event.type === "mcp_sync_changed") {
-    set({ sync: event.status });
-    // A finished sync (or a settled conflict) may have brought, changed or
-    // removed servers.
-    if (event.status.state !== "syncing") {
-      void loadMcpServers({ force: true });
-    }
-    return;
-  }
-  if (event.type === "mcp_apps_changed") {
-    // Another client of this computer (a phone, another window) turned a
-    // server's apps on or off (ADR-149): the switch shows it, so its next
-    // click sends the opposite. Events come only from the computer in front
-    // (`ensureMcpEvents`), whose list this is; a server it does not list
-    // yet brings its switch when the list is read.
-    const server = state.servers.find((entry) => entry.name === event.server);
-    if (server && server.apps_enabled !== event.enabled) {
-      set({ servers: replaceServer({ ...server, apps_enabled: event.enabled }) });
-    }
-    return;
-  }
-  if (event.type === "mcp_server_status") {
-    const server = state.servers.find((entry) => entry.name === event.server);
-    if (!server) return;
-    const { sign_in: _, ...rest } = server;
-    set({
-      servers: replaceServer({
-        ...rest,
-        status: event.status,
-        tool_count: event.tool_count,
-        last_error: event.message,
-        ...(event.sign_in ? { sign_in: event.sign_in } : {}),
-      }),
-      checkedAt: Date.parse(event.at) || Date.now(),
-    });
-    return;
-  }
-  if (event.type === "mcp_share_approval_requested") {
-    const approvals = state.approvals.filter(
-      (approval) => approval.approval_id !== event.approval.approval_id,
-    );
-    set({ approvals: sortApprovals([...approvals, event.approval]) });
-    return;
-  }
-  if (event.type === "mcp_share_approval_resolved") {
-    set({
-      approvals: state.approvals.filter((approval) => approval.approval_id !== event.approval_id),
-    });
-    return;
-  }
-  if (event.type === "mcp_tool_called") {
-    const activity: McpToolActivity = {
-      id: `${event.server}:${event.tool}:${event.at}:${state.activity.length}`,
-      server: event.server,
-      tool: event.tool,
-      qualifiedName: event.qualified_name,
-      caller: event.caller,
-      ok: event.ok,
-      durationMs: Number(event.duration_ms),
-      error: event.error,
-      at: event.at,
-    };
-    set({ activity: [activity, ...state.activity].slice(0, MAX_ACTIVITY) });
-    const server = state.servers.find((entry) => entry.name === event.server);
-    if (server && event.ok) {
-      set({ checkedAt: Date.parse(event.at) || Date.now() });
-    }
-  }
-}
-
-/** The host id this daemon runs on, or null while connecting. */
-export function localHostId(): HostId | null {
-  return getState().localHostId;
 }

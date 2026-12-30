@@ -1,6 +1,9 @@
+import "@/styles/conversation.css";
+
 import { TriangleAlertIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -206,7 +209,7 @@ export function RewindDialog({
             {t("common:cancel")}
           </Button>
           <Button disabled={submitting || blocked} onClick={() => void submit()}>
-            {submitting ? t("rewind.submitting") : t("rewind.submit")}
+            <SwapLabel labels={[t("rewind.submit"), t("rewind.submitting")]} on={submitting} />
           </Button>
         </DialogFooter>
       </DialogContent>

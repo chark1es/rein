@@ -2,28 +2,49 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-  DEMO_CONNECT_URL,
-  demoNavigation,
-  enterDemoMode,
-  exitDemoMode,
-  isDemoConnectUrl,
-  isDemoMode,
-  settleDemoStorage,
-  takeDemoReturnUrl,
-} from "./demoMode";
+import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
+import { isDemoConnectUrl } from "./demoMode";
 
-let restart: ReturnType<typeof vi.spyOn>;
+/** What a page's storage is reached by, as the browser gives it to a new one. */
+const AREAS = ["localStorage", "sessionStorage", "indexedDB", "BroadcastChannel"] as const;
+let given: Array<[string, PropertyDescriptor | undefined]>;
+let idb: FakeIndexedDb;
+let restarts = 0;
+
+function newPage(): void {
+  for (const [name, descriptor] of given) {
+    if (descriptor) Object.defineProperty(window, name, descriptor);
+    else Reflect.deleteProperty(window, name);
+  }
+  Reflect.deleteProperty(window, Symbol.for("rein.storageNamespace"));
+}
+
+/** The app starts: a new page, over what this device has stored. */
+async function start() {
+  newPage();
+  vi.resetModules();
+  const demo = await import("./demoMode");
+  vi.spyOn(demo.demoNavigation, "restart").mockImplementation(() => {
+    restarts += 1;
+  });
+  demo.settleDemoStorage();
+  return demo;
+}
 
 beforeEach(() => {
+  idb = fakeIndexedDb();
+  vi.stubGlobal("indexedDB", idb.factory);
+  given = AREAS.map((name) => [name, Object.getOwnPropertyDescriptor(window, name)]);
+  restarts = 0;
   localStorage.clear();
   sessionStorage.clear();
-  restart = vi.spyOn(demoNavigation, "restart").mockImplementation(() => undefined);
 });
 
 afterEach(() => {
+  newPage();
   localStorage.clear();
   sessionStorage.clear();
+  vi.unstubAllGlobals();
 });
 
 describe("the demo relay URL", () => {
@@ -62,68 +83,126 @@ describe("the demo relay URL", () => {
   });
 });
 
+/** Opens a database, as a feature that keeps something does. */
+function database(name: string): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const opening = indexedDB.open(name, 1);
+    opening.onsuccess = () => resolve(opening.result);
+    opening.onerror = () => reject(opening.error);
+  });
+}
+
 describe("entering and leaving demo mode", () => {
-  it("runs the demo from the next start and puts the real storage back after it", () => {
+  it("runs from the next start, and leaves the real session as it was", async () => {
     localStorage.setItem("rein.theme", "dark");
     localStorage.setItem("rein.remote.active", '{"machineId":"real"}');
-
-    expect(enterDemoMode("https://relay.example.net")).toBe(true);
-    expect(restart).toHaveBeenCalledTimes(1);
+    const before = await start();
+    expect(before.enterDemoMode("https://relay.example.net")).toBe(true);
+    expect(restarts).toBe(1);
     // The switch takes effect on the next start, not in the page that made it.
-    expect(isDemoMode()).toBe(false);
+    expect(before.isDemoMode()).toBe(false);
 
-    settleDemoStorage();
-    expect(isDemoMode()).toBe(true);
-
-    // The demo writes over the real session's settings and adds its own.
+    const demo = await start();
+    expect(demo.isDemoMode()).toBe(true);
+    // The other tab is still the real session, whatever the record says now.
+    expect(before.isDemoMode()).toBe(false);
     localStorage.setItem("rein.theme", "light");
     localStorage.removeItem("rein.remote.active");
     localStorage.setItem("rein.drafts.thr_a", "demo draft");
+    demo.exitDemoMode();
+    expect(restarts).toBe(2);
 
-    exitDemoMode();
-    expect(restart).toHaveBeenCalledTimes(2);
-    settleDemoStorage();
-
-    expect(isDemoMode()).toBe(false);
-    expect(localStorage.getItem("rein.theme")).toBe("dark");
-    expect(localStorage.getItem("rein.remote.active")).toBe('{"machineId":"real"}');
-    expect(localStorage.getItem("rein.drafts.thr_a")).toBeNull();
-    expect(localStorage.getItem("rein.demo")).toBeNull();
-    expect(localStorage.length).toBe(2);
+    const after = await start();
+    expect(after.isDemoMode()).toBe(false);
+    expect({ ...localStorage }).toEqual({
+      "rein.theme": "dark",
+      "rein.remote.active": '{"machineId":"real"}',
+    });
     // The relay URL typed before the demo comes back once.
-    expect(takeDemoReturnUrl()).toBe("https://relay.example.net");
-    expect(takeDemoReturnUrl()).toBeNull();
+    expect(after.takeDemoReturnUrl()).toBe("https://relay.example.net");
+    expect(after.takeDemoReturnUrl()).toBeNull();
   });
 
-  it("does not remember the demo URL as the relay to return to", () => {
-    enterDemoMode(DEMO_CONNECT_URL);
-    settleDemoStorage();
-    exitDemoMode();
-    settleDemoStorage();
-    expect(takeDemoReturnUrl()).toBeNull();
+  it("shows nothing kept of the real computers, and sends none of its replies", async () => {
+    const before = await start();
+    const refusal = { computer: "machine:m_1", since: 1, name: "studio", host: "h", left: true };
+    localStorage.setItem("rein.refused.computers", JSON.stringify({ "machine:m_1": refusal }));
+    localStorage.setItem(
+      "rein.heldReplies.v1.h.t_1.c_1",
+      JSON.stringify({
+        clientMessageId: "c_1",
+        text: "for studio",
+        attachments: [],
+        at: "2026-01-01T00:00:00.000Z",
+        since: Date.now(),
+        daemonMachineId: null,
+        maybeSent: false,
+        maybeSentUnkeyed: false,
+        status: "waiting",
+      }),
+    );
+    (await database("rein-kept-work")).close();
+    before.enterDemoMode(null);
+
+    const demo = await start();
+    expect(demo.isDemoMode()).toBe(true);
+    const { refusalOf } = await import("@/lib/store/refusals");
+    const { readAllHeldReplies } = await import("@/lib/store/heldReplies");
+    expect(refusalOf("machine:m_1")).toBeNull();
+    expect(readAllHeldReplies()).toEqual([]);
+    expect(await indexedDB.databases()).toEqual([]);
+    // What the demo keeps goes to a database of its own, which goes with it.
+    (await database("rein-kept-work")).close();
+    expect(idb.databases.size).toBe(2);
+    demo.exitDemoMode();
+
+    await start();
+    expect(localStorage.getItem("rein.heldReplies.v1.h.t_1.c_1")).toContain("for studio");
+    await vi.waitFor(() => expect([...idb.databases.keys()]).toEqual(["rein-kept-work"]));
   });
 
-  it("forgets a switch that never started", () => {
-    enterDemoMode(null);
-    exitDemoMode();
-    settleDemoStorage();
-    expect(isDemoMode()).toBe(false);
+  it("puts the real session back that an older build's demo wrote over", async () => {
+    localStorage.setItem("rein.theme", "light");
+    localStorage.setItem("rein.drafts.thr_a", "demo draft");
+    const snapshot = { "rein.theme": "dark" };
+    localStorage.setItem(
+      "rein.demo",
+      JSON.stringify({ phase: "active", previousConnectUrl: null, snapshot }),
+    );
+    // The app was updated while the demo ran: it goes on, beside the real session.
+    const demo = await start();
+    expect(demo.isDemoMode()).toBe(true);
+    expect(localStorage.length).toBe(0);
+    demo.exitDemoMode();
+    await start();
+    expect({ ...localStorage }).toEqual({ "rein.theme": "dark" });
+  });
+
+  it("does not remember the demo URL as the relay to return to", async () => {
+    const before = await start();
+    before.enterDemoMode(before.DEMO_CONNECT_URL);
+    (await start()).exitDemoMode();
+    expect((await start()).takeDemoReturnUrl()).toBeNull();
+  });
+
+  it("forgets a switch that never started", async () => {
+    const before = await start();
+    before.enterDemoMode(null);
+    before.exitDemoMode();
+    expect((await start()).isDemoMode()).toBe(false);
     expect(localStorage.getItem("rein.demo")).toBeNull();
   });
 
-  it("does nothing on a start with no switch pending", () => {
+  it("does nothing on a start with no switch pending", async () => {
     localStorage.setItem("rein.theme", "dark");
-    settleDemoStorage();
-    expect(isDemoMode()).toBe(false);
-    expect(localStorage.getItem("rein.theme")).toBe("dark");
-    expect(localStorage.length).toBe(1);
+    expect((await start()).isDemoMode()).toBe(false);
+    expect({ ...localStorage }).toEqual({ "rein.theme": "dark" });
   });
 
-  it("ignores a damaged record", () => {
+  it("ignores a damaged record", async () => {
     localStorage.setItem("rein.demo", "{not json");
-    settleDemoStorage();
-    expect(isDemoMode()).toBe(false);
+    expect((await start()).isDemoMode()).toBe(false);
     localStorage.setItem("rein.demo", '{"phase":"sideways"}');
-    expect(isDemoMode()).toBe(false);
+    expect((await start()).isDemoMode()).toBe(false);
   });
 });

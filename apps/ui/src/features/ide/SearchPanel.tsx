@@ -1,5 +1,5 @@
 import { CaseSensitiveIcon, RegexIcon, SearchIcon } from "lucide-react";
-import { type CSSProperties, memo, useEffect, useMemo, useRef } from "react";
+import { type CSSProperties, memo, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 
@@ -149,6 +149,13 @@ export function SearchPanel({ search, onQuery, onOption, onRun, onOpen }: Search
     input.current?.focus();
   }, []);
 
+  // Another search's matches start at their top.
+  const list = useRef<HTMLDivElement | null>(null);
+  const { stale } = search;
+  useLayoutEffect(() => {
+    if (!stale && list.current) list.current.scrollTop = 0;
+  }, [stale]);
+
   return (
     <section
       aria-label={t("search.label")}
@@ -259,7 +266,7 @@ export function SearchPanel({ search, onQuery, onOption, onRun, onOpen }: Search
         </div>
       ) : null}
 
-      <div className="q-scroll">
+      <div ref={list} className="q-scroll" aria-busy={stale || undefined}>
         {search.results.length === 0 && !search.running ? (
           <p
             className="q-faint"
@@ -268,7 +275,10 @@ export function SearchPanel({ search, onQuery, onOption, onRun, onOpen }: Search
             {search.searchId ? t("search.noMatches") : t("search.intro")}
           </p>
         ) : null}
-        <SearchResults results={search.results} onOpen={onOpen} />
+        {/* The last search's matches hold the place, and open nothing. */}
+        <div inert={stale} className="q-search-results">
+          <SearchResults results={search.results} onOpen={onOpen} />
+        </div>
       </div>
 
       <div

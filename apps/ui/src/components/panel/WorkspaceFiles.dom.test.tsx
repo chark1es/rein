@@ -20,6 +20,9 @@ const daemon = vi.hoisted(() => ({
   hold: null as Promise<void> | null,
   ready: new Set<() => void>(),
   events: new Set<(envelope: { event: unknown }) => void>(),
+  /** Whether git badges come after the listing, and the id each listing asked with. */
+  late: false,
+  ids: [] as Array<{ path: string; id: string | undefined }>,
   /** Workspaces watched now, and what tells their views that changes were missed. */
   watched: [] as Array<{ workspace: string; missed: (() => void) | undefined }>,
 }));
@@ -34,43 +37,56 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
     daemon.events.add(listener);
     return () => daemon.events.delete(listener);
   },
-  getClient: () => ({
-    get fsFindFiles() {
-      return daemon.finds;
-    },
-    request: async (body: { type: string; path?: string; query?: string }) => {
-      if (body.type === "fs_find_files") {
-        daemon.queries.push(body.query ?? "");
-        return { type: "fs_files", ...daemon.found };
-      }
-      const entry = (path: string, kind: FileEntry["kind"]): FileEntry => ({
-        name: path.split("/").at(-1) ?? path,
-        path,
-        kind,
-        size_bytes: 1,
-        modified_at: null,
-        git_status: path === "main.ts" ? "modified" : null,
-      });
-      const folder = body.path ?? "";
-      const held = daemon.hold;
-      daemon.hold = null;
-      daemon.listed.push(folder);
-      await held;
-      const inside = daemon.folders[folder];
-      if (inside === null) throw new ReinRequestError(protoError("not_found", "no such folder"));
-      return {
-        type: "fs_listing",
-        listing: {
-          workspace: "/work",
-          path: body.path,
-          entries: inside
-            ? inside.map((name) => entry(folder ? `${folder}/${name}` : name, "file"))
-            : [entry("services", "directory"), entry("main.ts", "file")],
-          truncated: false,
-        },
-      };
-    },
-  }),
+  getClient: () => client,
+}));
+
+/** One client, as the app keeps. */
+const client = vi.hoisted(() => ({
+  get fsFindFiles() {
+    return daemon.finds;
+  },
+  get workspaceUpdatesSupported() {
+    return daemon.late;
+  },
+  request: async (body: {
+    type: string;
+    path?: string;
+    query?: string;
+    listing_id?: string;
+  }): Promise<unknown> => {
+    if (body.type === "fs_find_files") {
+      daemon.queries.push(body.query ?? "");
+      return { type: "fs_files", ...daemon.found };
+    }
+    const entry = (path: string, kind: FileEntry["kind"]): FileEntry => ({
+      name: path.split("/").at(-1) ?? path,
+      path,
+      kind,
+      size_bytes: 1,
+      modified_at: null,
+      git_status: path === "main.ts" && !daemon.late ? "modified" : null,
+    });
+    const folder = body.path ?? "";
+    const held = daemon.hold;
+    daemon.hold = null;
+    daemon.listed.push(folder);
+    daemon.ids.push({ path: folder, id: body.listing_id });
+    // As it was when asked for: a slow answer is an old one.
+    const inside = daemon.folders[folder];
+    await held;
+    if (inside === null) throw new ReinRequestError(protoError("not_found", "no such folder"));
+    return {
+      type: "fs_listing",
+      listing: {
+        workspace: "/work",
+        path: body.path,
+        entries: inside
+          ? inside.map((name) => entry(folder ? `${folder}/${name}` : name, "file"))
+          : [entry("services", "directory"), entry("main.ts", "file")],
+        truncated: false,
+      },
+    };
+  },
 }));
 
 vi.mock("@/lib/client/fsWatch", () => ({
@@ -83,7 +99,9 @@ vi.mock("@/lib/client/fsWatch", () => ({
   },
 }));
 
+import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 import {
+  BADGES_LATE_MS,
   FIND_REFRESH_MS,
   forgetKeptTrees,
   TREE_REFRESH_MS,
@@ -100,6 +118,8 @@ beforeEach(() => {
   daemon.folders = {};
   daemon.listed.length = 0;
   daemon.hold = null;
+  daemon.late = false;
+  daemon.ids.length = 0;
   clearWorkspaceFilesCache();
   forgetKeptTrees();
   takePendingIdePath();
@@ -289,13 +309,13 @@ describe("the Files tree beside a working agent (ADR-294)", () => {
     daemon.listed.length = 0;
     fireEvent.click(screen.getByText("services"));
     await waitFor(() => expect(daemon.listed).toEqual(["services"]));
+    daemon.folders = { services: ["old.ts", "new.ts"] };
     await changed("services/new.ts");
     await wait();
     // Not beside the first: the older answer could land last.
     expect(daemon.listed).toEqual(["services"]);
     await act(async () => answer());
     await screen.findByTitle("services/old.ts");
-    daemon.folders = { services: ["old.ts", "new.ts"] };
     await screen.findByTitle("services/new.ts");
     await wait();
     expect(daemon.listed).toEqual(["services", "services"]);
@@ -370,5 +390,100 @@ describe("the Files tree beside a working agent (ADR-294)", () => {
     expect(screen.queryByTitle("main.ts")).toBeNull();
     await act(async () => answer());
     await screen.findByTitle("main.ts");
+  });
+});
+
+describe("git badges that come after the listing (ADR-301)", () => {
+  type Badge = [string, "modified" | "untracked"];
+  const send = (id: string | undefined, badges: Badge[], where = {}) =>
+    act(async () => {
+      deliverWorkspaceUpdate(client, {
+        kind: "folder_badges",
+        workspace: "/work",
+        path: "",
+        listing_id: id ?? "",
+        badges,
+        ...where,
+      });
+    });
+  const letters = () =>
+    ["main.ts", "services"].map((name) => screen.getByTitle(name).textContent?.at(-1));
+  const readAgain = () =>
+    act(async () => {
+      for (const listener of [...daemon.ready]) listener();
+    });
+  const M: Badge[] = [["main.ts", "modified"]];
+
+  beforeEach(() => {
+    daemon.late = true;
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("puts them on the rows of the listing they are for, and only there", async () => {
+    await show();
+    const id = daemon.ids.at(-1)?.id;
+    expect(id).toBeTruthy();
+    expect(screen.getByTitle("main.ts").textContent).toBe("main.ts");
+    // Not of this listing, folder, workspace or connection.
+    await send(`${id}0`, M);
+    await send(id, M, { path: "services" });
+    await send(id, M, { workspace: "/other" });
+    await act(async () => {
+      deliverWorkspaceUpdate(
+        {},
+        { kind: "folder_badges", workspace: "/work", path: "", listing_id: id ?? "", badges: M },
+      );
+    });
+    expect(screen.getByTitle("main.ts").textContent).toBe("main.ts");
+    const boxes = screen.getByTitle("main.ts").children.length;
+    await send(id, [...M, ["services", "untracked"], ["gone.ts", "modified"]]);
+    expect(letters()).toEqual(["M", "U"]);
+    expect(screen.queryByTitle("gone.ts")).toBeNull();
+    // The letter came into a place that was there.
+    expect(screen.getByTitle("main.ts").children.length).toBe(boxes);
+  });
+
+  it("holds the ones that are faster than their listing", async () => {
+    let answer: () => void = () => undefined;
+    daemon.hold = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    render(files());
+    await waitFor(() => expect(daemon.ids).toHaveLength(1));
+    await send(daemon.ids[0]?.id, M);
+    await act(async () => answer());
+    expect((await screen.findByTitle("main.ts")).textContent).toBe("main.tsM");
+  });
+
+  it("keeps the badges of a folder read again until the new ones are in", async () => {
+    await show();
+    const first = daemon.ids.at(-1)?.id;
+    await send(first, M);
+    await readAgain();
+    expect(daemon.ids.at(-1)?.id).not.toBe(first);
+    expect(screen.getByTitle("main.ts").textContent).toBe("main.tsM");
+    // The earlier listing's have nothing to say any more.
+    await send(first, [["services", "untracked"]]);
+    expect(screen.getByTitle("services").textContent).toBe("services");
+    await send(daemon.ids.at(-1)?.id, [["services", "untracked"]]);
+    expect(screen.getByTitle("main.ts").textContent).toBe("main.ts");
+    expect(screen.getByTitle("services").textContent).toBe("servicesU");
+  });
+
+  it("lets them go when the folder is clean by now, which nobody says", async () => {
+    await show();
+    await send(daemon.ids.at(-1)?.id, M);
+    vi.useFakeTimers();
+    await readAgain();
+    expect(screen.getByTitle("main.ts").textContent).toBe("main.tsM");
+    await act(async () => vi.advanceTimersByTimeAsync(BADGES_LATE_MS));
+    expect(screen.getByTitle("main.ts").textContent).toBe("main.ts");
+  });
+
+  it("asks an older daemon for nothing more, and takes the badges it sends along", async () => {
+    daemon.late = false;
+    await show();
+    expect(daemon.ids.every(({ id }) => id === undefined)).toBe(true);
+    expect(screen.getByTitle("main.ts").textContent).toBe("main.tsM");
   });
 });

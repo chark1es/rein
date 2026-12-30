@@ -168,6 +168,12 @@ impl GitHubClient {
         full_sha(expected)?;
         let read = self.lifecycle(repo, number).await?;
         guard(&read.lifecycle, expected, action)?;
+        if matches!(
+            action,
+            ForgePrLifecycleAction::EnableAutoMerge { .. } | ForgePrLifecycleAction::JoinMergeQueue
+        ) {
+            self.require_reviews(repo, number).await?;
+        }
         let id = text(&read.pull, "id");
         let head = &read.lifecycle.head_sha;
         let mut outcome = ForgePrActionOutcome::done(action.kind());

@@ -5,6 +5,9 @@ package dev.spwnd.rein
  * can check them (ADR-221).
  */
 object ActivityRules {
+  /** A stalled page must never hold the starting window indefinitely. */
+  fun keepSplash(drawn: Boolean, elapsedMs: Long): Boolean = !drawn && elapsedMs < 1_500L
+
   /** `Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`. */
   const val FLAG_LAUNCHED_FROM_HISTORY = 0x00100000
 

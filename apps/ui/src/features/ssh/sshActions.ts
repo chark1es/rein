@@ -17,6 +17,7 @@ import {
   sliceFor,
   store,
 } from "@/lib/store/appStore";
+import { tellThreadsForgotten } from "@/lib/store/cache/forgotten";
 import { sshMachineKey } from "@/lib/store/machines";
 
 import { sshSessionKey } from "./sshClient";
@@ -116,6 +117,7 @@ export function waitForSshHello(
  */
 async function forgetLocally(id: string): Promise<void> {
   const key = sshMachineKey(id);
+  tellThreadsForgotten((target) => target === key);
   await forgetSavedThreadsOf(key);
   forgetPendingPairing(id);
   forgetSecret(sshSessionKey(id));

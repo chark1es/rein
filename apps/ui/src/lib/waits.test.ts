@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ThreadSummary, ThreadWait } from "@/gen";
-import { glyphForThread } from "./agent";
+import { glyphForThread } from "./agentGlyph";
 import {
   canStopWaiting,
   clipLabel,

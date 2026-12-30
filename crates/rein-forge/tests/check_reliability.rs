@@ -87,6 +87,90 @@ async fn github_checks(server: &MockServer) -> rein_forge::Result<rein_protocol:
 }
 
 #[tokio::test]
+async fn a_dismissal_after_three_hundred_reviews_still_replaces_an_approval() {
+    let server = MockServer::start().await;
+    mount_get(&server, format!("{GH_BASE}/pulls/42"), ok(GH_PR)).await;
+    let route = format!("{GH_BASE}/pulls/42/reviews");
+    for page in 1..=4 {
+        let state = if page == 4 { "DISMISSED" } else { "APPROVED" };
+        let rows =
+            vec![json!({"state":state,"user":{"login":"pat"}}); if page == 4 { 1 } else { 100 }];
+        let mut response = ResponseTemplate::new(200).set_body_json(rows);
+        if page < 4 {
+            response = response.insert_header(
+                "link",
+                format!("<{}{route}?page={}>; rel=\"next\"", server.uri(), page + 1).as_str(),
+            );
+        }
+        let mock = Mock::given(method("GET")).and(path(route.clone()));
+        let mock = if page == 1 {
+            mock.and(query_param("per_page", "100"))
+        } else {
+            mock.and(query_param("page", page.to_string()))
+        };
+        mock.respond_with(response).expect(1).mount(&server).await;
+    }
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let pr = client
+        .get_pr(&repo(ForgeKind::GitHub, &server.uri()), 42)
+        .await
+        .unwrap();
+    assert_eq!(
+        pr.reviewers[0].state,
+        rein_protocol::ForgeReviewState::Dismissed
+    );
+}
+
+#[tokio::test]
+async fn one_pr_read_shares_the_first_snapshot_and_rechecks_the_head() {
+    let server = github_server(ok(GH_RUNS), ok(GH_STATUS_VERCEL)).await;
+    mount_get(&server, format!("{GH_BASE}/pulls/42/reviews"), ok("[]")).await;
+    mount_get(&server, format!("{GH_BASE}/issues/42/comments"), ok("[]")).await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": false}, "nodes": []
+            }}}}
+        })))
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let repo = repo(ForgeKind::GitHub, &server.uri());
+    rein_forge::pr_snapshot(async {
+        client.get_pr(&repo, 42).await.unwrap();
+        let (discussion, checks) = tokio::join!(
+            client.list_comments(&repo, 42),
+            client.list_checks(&repo, 42)
+        );
+        assert!(!discussion.unwrap().has_more);
+        checks.unwrap();
+    })
+    .await;
+    let requests = server.received_requests().await.unwrap();
+    let count = |suffix: &str| {
+        requests
+            .iter()
+            .filter(|request| request.url.path().ends_with(suffix))
+            .count()
+    };
+    assert_eq!(count("pulls/42"), 1);
+    assert_eq!(count("pulls/42/reviews"), 1);
+    assert_eq!(count("pulls/42/comments"), 0);
+    client.get_pr(&repo, 42).await.unwrap();
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().ends_with("pulls/42"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn github_failed_check_runs_read_fails_the_list_instead_of_passing_on_the_statuses() {
     // CI is still running, but the check-runs read hit a 502. The only thing
     // left is a green Vercel status: returning it would be "Passing".

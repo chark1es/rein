@@ -35,7 +35,10 @@
     "assigneePlaceholder": "姓名或邮箱",
     "submit": "创建议题",
     "submitting": "正在创建…",
-    "leftOut": "议题已创建，但跟踪器未采用部分标签或负责人"
+    "leftOut": "议题已创建，但跟踪器未采用部分标签或负责人",
+    "targetChanged": "此项目创建议题的位置已更改，因此未发送任何内容。请检查目标，然后重新创建议题。",
+    "useTarget": "使用 {{target}}",
+    "checking": "正在确认此项目在哪里创建议题…"
   },
   "projects": {
     "label": "项目",
@@ -97,7 +100,8 @@
     "writeComment": "写评论",
     "sending": "正在发送…",
     "comment": "评论",
-    "rejected": "跟踪器未接受此操作。"
+    "rejected": "跟踪器未接受此操作。",
+    "notReadYet": "仍在读取，因此未发送任何内容。请稍后重试。"
   },
   "jira": {
     "readOnly": "此 Jira 项目未关联到这里的项目，因此其议题为只读。请在 设置 → 源代码管理与议题 中为项目选择它。",

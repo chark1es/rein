@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DRAFT_MAX_AGE_MS } from "./drafts";
 import { createSideDrafts } from "./sideDrafts";
+import { endRefusals, noteRefusal } from "./store/refusals";
 
 const PREFIX = "rein.test-side.v1.";
 const text = (value: unknown) => (typeof value === "string" ? value : null);
@@ -47,6 +48,25 @@ describe("side drafts", () => {
     expect(drafts.read(["h", "t"])).toBeNull();
     expect(drafts.read(["h", "broken"])).toBeNull();
     expect(window.localStorage.length).toBe(0);
+  });
+
+  it("of a form outlive the month while the computer it is about refuses this device", async () => {
+    const updatedAt = Date.now() - DRAFT_MAX_AGE_MS - 1_000;
+    const kept = (key: string) =>
+      window.localStorage.setItem(
+        `rein.form-draft.v1.${key}`,
+        JSON.stringify({ value: { text: "typed" }, updatedAt }),
+      );
+    kept("side-reply.host_orion.t_1");
+    kept("open-pr.repo.host_orion.t_1");
+    kept("side-reply.host_nova.t_1");
+    noteRefusal("machine:orion", { name: "orion", host: "host_orion" });
+    vi.resetModules();
+    const { formDrafts } = await import("./sideDrafts");
+    expect(formDrafts.read(["side-reply", "host_orion", "t_1"])).toEqual({ text: "typed" });
+    expect(formDrafts.read(["open-pr", "repo", "host_orion", "t_1"])).toEqual({ text: "typed" });
+    expect(formDrafts.read(["side-reply", "host_nova", "t_1"])).toBeNull();
+    endRefusals(() => true);
   });
 
   it("stay in memory when storage refuses them", () => {

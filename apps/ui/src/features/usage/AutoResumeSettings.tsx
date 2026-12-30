@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { SwapLabel, SwapText } from "@/components/common/SwapLabel";
+import { HeldGroup, LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
   type FieldSpec,
@@ -11,7 +12,8 @@ import {
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import type { AccountLimitsInterval, AutoResumePolicy } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
-import { formatDuration, formatNumber } from "@/lib/i18n";
+import { formatNumber } from "@/lib/i18n";
+import { formatDuration } from "@/lib/i18n/durations";
 import { setGroupLimitsByProvider, useGroupLimitsByProvider } from "./limitDisplay";
 import {
   accountLimitsSettingsResource,
@@ -159,23 +161,29 @@ export function AutoResumeSettings() {
 
 type PolicyField = keyof AutoResumePolicy;
 
+/** What a new computer has, drawn until the ones in scope have answered. */
+const NEW_POLICY: ScopedAutoResumePolicy = {
+  failover: false,
+  max_wait_ms: 6 * 60 * 60_000,
+  // The daemon's own words, which are not translated: they fill the same lines.
+  prompt:
+    "The usage limit reset. Continue the work from where you stopped; do not repeat completed steps.",
+  jitter_ms: 5_000,
+  observed: 0,
+};
+
 function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy> }) {
   const { t } = useTranslation(["settings", "common"]);
-  const { value: policy, saving, error, mixed } = scoped;
+  const { value: stored, saving, error, mixed } = scoped;
   // Only the fields edited here: every other field shows the latest policy,
   // so a change made on another device since shows as soon as it is read.
   const [edits, setEdits] = useState<Partial<AutoResumePolicy>>({});
 
-  if (!policy) {
-    return error ? (
-      <p className="q-danger text-xs mt-2">{errorWords(error).message}</p>
-    ) : (
-      <LoadingState label={t("common:loading")}>
-        <Skeleton className="h-3 w-60 rounded-sm" />
-        <Skeleton className="mt-4 h-30 rounded-md" />
-      </LoadingState>
-    );
+  if (!stored && error) {
+    return <p className="q-danger text-xs mt-2">{errorWords(error).message}</p>;
   }
+  const held = stored === null;
+  const policy = stored ?? NEW_POLICY;
 
   const draft: ScopedAutoResumePolicy = { ...policy, ...edits };
   const edited = Object.keys(edits) as PolicyField[];
@@ -205,20 +213,26 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
     <>
       <p className="lead">{t("resume.lead")}</p>
 
-      <div className="q-group">
+      <HeldGroup waiting={held} label={t("common:loading")}>
         <h2>{t("resume.policy")}</h2>
         <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
         <div className="q-field">
           <div className="lab">
             <div className="t">{t("resume.automatically")}</div>
             <div className="s">
-              {draft.failover ? t("resume.failoverHint") : t("resume.sameModelHint")}
+              <SwapText
+                texts={[t("resume.sameModelHint"), t("resume.failoverHint")]}
+                on={draft.failover}
+              />
             </div>
           </div>
           <div className="ctl">
             {differs("failover") ? <MixedLabel /> : null}
             <span className="q-faint" style={{ fontSize: 12 }}>
-              {draft.failover ? t("resume.failoverFirst") : t("resume.sameModel")}
+              <SwapLabel
+                labels={[t("resume.sameModel"), t("resume.failoverFirst")]}
+                on={draft.failover}
+              />
             </span>
             <Toggle
               checked={draft.failover}
@@ -284,28 +298,35 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
           </div>
           <div className="ctl">
             {differs("prompt") ? <MixedLabel /> : null}
-            <textarea
-              value={draft.prompt}
-              aria-label={t("resume.prompt")}
-              rows={1}
-              ref={(node) => {
-                // Grows with its text instead of showing a resize grip.
-                if (node) {
-                  node.style.height = "auto";
-                  node.style.height = `${node.scrollHeight}px`;
-                }
-              }}
-              onChange={(event) => patch({ prompt: event.target.value })}
-              className="q-input"
-              style={{ padding: "8px 10px", resize: "none", overflow: "hidden" }}
-            />
+            {/* Never shorter than the daemon's own prompt, so another one that is
+                read later, or typed, does not pull up what stands under it. */}
+            <span className="q-input-room">
+              <span className="q-input q-swap-i" data-text={NEW_POLICY.prompt} aria-hidden />
+              <textarea
+                value={draft.prompt}
+                aria-label={t("resume.prompt")}
+                rows={1}
+                ref={(node) => {
+                  // Grows with its text instead of showing a resize grip.
+                  if (node) {
+                    node.style.height = "auto";
+                    node.style.height = `${node.scrollHeight}px`;
+                  }
+                }}
+                onChange={(event) => patch({ prompt: event.target.value })}
+                className="q-input"
+              />
+            </span>
           </div>
         </div>
         <div className="q-savebar">
           <span className="note">
-            {t("resume.observed", { count: policy.observed })}
-            {" · "}
-            {policy.failover ? t("resume.failoverOn") : t("resume.failoverOff")}
+            <SwapText
+              texts={[t("resume.failoverOff"), t("resume.failoverOn")].map(
+                (state) => `${t("resume.observed", { count: policy.observed })} · ${state}`,
+              )}
+              on={policy.failover}
+            />
           </span>
           <button
             type="button"
@@ -321,10 +342,10 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
             disabled={saving || edited.length === 0}
             onClick={save}
           >
-            {saving ? t("common:saving") : t("resume.savePolicy")}
+            <SwapLabel labels={[t("resume.savePolicy"), t("common:saving")]} on={saving} />
           </button>
         </div>
-      </div>
+      </HeldGroup>
     </>
   );
 }

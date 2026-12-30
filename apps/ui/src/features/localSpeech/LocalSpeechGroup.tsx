@@ -1,3 +1,5 @@
+import "@/styles/projectDialogs.css";
+
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -81,6 +83,7 @@ function ModelRow({
   const busy = useLocalSpeech((state) => state.busy);
   const downloading = view.download?.model_id === model.id;
   const picked = view.selected === model.id;
+  const saved = downloading ? 0 : (model.partial_bytes ?? 0);
   const failure = view.failure?.model_id === model.id ? view.failure.message : null;
   const about = t("localSpeech.about", {
     size: formatBytes(model.size_bytes),
@@ -92,7 +95,12 @@ function ModelRow({
       <div className="lab">
         <div className="t">{model.name}</div>
         <div className="s">{about}</div>
-        {picked ? <div className="s">{t("localSpeech.inUse")}</div> : null}
+        {saved > 0 ? (
+          <div className="s">{t("localSpeech.saved", { size: formatBytes(saved) })}</div>
+        ) : null}
+        {picked && model.state === "ready" ? (
+          <div className="s">{t("localSpeech.inUse")}</div>
+        ) : null}
         {downloading ? <DownloadProgress view={view} name={model.name} /> : null}
         {failure ? (
           <p className="q-danger mt-1 mx-0 mb-0 text-xs" role="alert">
@@ -137,16 +145,22 @@ function ModelRow({
             className="q-btn"
             // One download runs at a time.
             disabled={busy || view.download !== null}
-            aria-label={t("localSpeech.downloadLabel", {
-              model: model.name,
-              size: formatBytes(model.download_bytes),
-            })}
+            aria-label={
+              saved > 0
+                ? t("localSpeech.resumeLabel", { model: model.name })
+                : t("localSpeech.downloadLabel", {
+                    model: model.name,
+                    size: formatBytes(model.download_bytes),
+                  })
+            }
             onClick={() => void downloadSpeechModel(model.id)}
           >
-            {t("localSpeech.download", { size: formatBytes(model.download_bytes) })}
+            {saved > 0
+              ? t("localSpeech.resume")
+              : t("localSpeech.download", { size: formatBytes(model.download_bytes) })}
           </button>
         )}
-        {model.state !== "absent" && !downloading ? (
+        {(model.state !== "absent" || saved > 0) && !downloading ? (
           <button
             type="button"
             className="q-btn ghost"
@@ -199,6 +213,7 @@ export function LocalSpeechGroup() {
   const view = useLocalSpeech((state) => state.view);
   const error = useLocalSpeech((state) => state.error);
   const picked = useLocalSpeech(pickedSpeechModel);
+  const busy = useLocalSpeech((state) => state.busy);
   const [removing, setRemoving] = useState<LocalSpeechModel | null>(null);
 
   const running = Boolean(view?.download);
@@ -208,7 +223,13 @@ export function LocalSpeechGroup() {
     return () => window.clearInterval(timer);
   }, [running, online]);
 
-  if (!online) return null;
+  // What is open stays through a drop (ADR-297); its actions name a failure.
+  const gone = useApp(
+    ({ connection }) =>
+      connection.status === "offline" ||
+      (connection.status !== "online" && connection.lastConnectedAt === null),
+  );
+  if (gone) return null;
   if (!view) {
     if (!error || error.code === "unsupported") return null;
     return (
@@ -224,6 +245,24 @@ export function LocalSpeechGroup() {
     <div className="q-group">
       <h2>{t("localSpeech.title")}</h2>
       <p className="desc">{view.supported ? t("localSpeech.lead") : t("localSpeech.noRuntime")}</p>
+      {view.choice_required ||
+      (view.selected !== null && (!view.supported || picked?.state !== "ready")) ? (
+        <div className="q-field">
+          <p className="lab" role="alert">
+            {t("localSpeech.paused")}
+          </p>
+          <div className="ctl">
+            <button
+              type="button"
+              className="q-btn"
+              disabled={busy}
+              onClick={() => void pickSpeechModel(null, null)}
+            >
+              {t("localSpeech.useGenerator")}
+            </button>
+          </div>
+        </div>
+      ) : null}
       {view.supported
         ? view.models.map((model) => (
             <ModelRow
@@ -246,15 +285,21 @@ export function LocalSpeechGroup() {
         open={removing !== null}
         title={t("localSpeech.removeTitle", { model: removing?.name ?? "" })}
         description={joinSentences([
-          t("localSpeech.removeBody", { size: formatBytes(removing?.size_bytes ?? 0) }),
-          removing && removing.id === view.selected ? t("localSpeech.removePicked") : null,
+          removing?.state === "absent"
+            ? t("localSpeech.removeSaved", { size: formatBytes(removing.partial_bytes ?? 0) })
+            : t("localSpeech.removeBody", {
+                size: formatBytes((removing?.size_bytes ?? 0) + (removing?.partial_bytes ?? 0)),
+              }),
+          removing && removing.state !== "absent" && removing.id === view.selected
+            ? t("localSpeech.removePicked")
+            : null,
         ])}
         confirmLabel={t("common:remove")}
         onOpenChange={(open) => {
           if (!open) setRemoving(null);
         }}
         onConfirm={() => {
-          if (removing) void removeSpeechModel(removing.id);
+          if (removing) void removeSpeechModel(removing);
         }}
       />
     </div>

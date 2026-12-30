@@ -1,3 +1,5 @@
+import "@/styles/panels.css";
+import "@/styles/viewParts.css";
 import "@xterm/xterm/css/xterm.css";
 import "./terminal.css";
 
@@ -112,7 +114,7 @@ export function TerminalPanel({
   hidden?: boolean;
   onClose: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const client = getClient();
   const isPhone = useIsPhone();
   const online = useApp((state) => state.connection.status === "online");
@@ -450,7 +452,7 @@ export function TerminalPanel({
   return (
     <section
       ref={sectionRef}
-      aria-label={t("terminal.panel")}
+      aria-label={t("threadShell:terminal.panel")}
       className={cn("q-term", hidden && "hidden")}
     >
       <div className={cn("q-term-main", !isPhone && "with-side")}>
@@ -460,11 +462,11 @@ export function TerminalPanel({
               <button
                 type="button"
                 className="navbtn"
-                aria-label={t("terminal.back")}
+                aria-label={t("threadShell:terminal.back")}
                 onClick={onClose}
               >
                 <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
-                {t("terminal.thread")}
+                {t("threadShell:terminal.thread")}
               </button>
               <span className="ttl">{t("terminal.title")}</span>
               {/* With other shells, "+" lists them; with only the default it
@@ -625,7 +627,7 @@ export function TerminalPanel({
                 variant="bare"
                 aria-label={t("terminal.tabs")}
                 aria-keyshortcuts={controlsBinding ? ariaKeyShortcut(controlsBinding) : undefined}
-                title={
+                aria-description={
                   controlsBinding
                     ? t("terminal.controlsHint", { shortcut: chordText(controlsBinding) })
                     : undefined
@@ -634,6 +636,10 @@ export function TerminalPanel({
               >
                 {tabs.map((tab) => {
                   const label = labelOf(tab);
+                  const tabTip = t("terminal.tabTip", {
+                    title: tab.osc ?? (label || t("terminal.title")),
+                    host: hostName,
+                  });
                   return (
                     <div
                       key={tab.key}
@@ -643,36 +649,38 @@ export function TerminalPanel({
                       }}
                       className={cn("q-ttab-wrap q-ttab-row", tab.key === activeKey && "sel")}
                     >
-                      <TabsTab
-                        value={tab.key}
-                        className="q-ttab-v"
-                        aria-description={
-                          tab.failure === "closed"
-                            ? t("terminal.closedAway")
-                            : tab.failure
-                              ? t("terminal.failed")
-                              : undefined
-                        }
-                        title={t("terminal.tabTip", {
-                          title: tab.osc ?? (label || t("terminal.title")),
-                          host: hostName,
-                        })}
+                      <Tip
+                        lazy
+                        label={tabTip}
+                        command={tab.key === activeKey ? "terminal.focusControls" : undefined}
                       >
-                        {tab.failure ? (
-                          <CircleAlertIcon
-                            className="q-icon s14 q-danger"
-                            strokeWidth={1.5}
-                            aria-hidden
-                          />
-                        ) : (
-                          <TerminalIcon
-                            className="q-icon s14 q-faint"
-                            strokeWidth={1.5}
-                            aria-hidden
-                          />
-                        )}
-                        <span className="q-ttab-label">{label || "…"}</span>
-                      </TabsTab>
+                        <TabsTab
+                          value={tab.key}
+                          className="q-ttab-v"
+                          aria-description={
+                            tab.failure === "closed"
+                              ? t("terminal.closedAway")
+                              : tab.failure
+                                ? t("terminal.failed")
+                                : undefined
+                          }
+                        >
+                          {tab.failure ? (
+                            <CircleAlertIcon
+                              className="q-icon s14 q-danger"
+                              strokeWidth={1.5}
+                              aria-hidden
+                            />
+                          ) : (
+                            <TerminalIcon
+                              className="q-icon s14 q-faint"
+                              strokeWidth={1.5}
+                              aria-hidden
+                            />
+                          )}
+                          <span className="q-ttab-label">{label || "…"}</span>
+                        </TabsTab>
+                      </Tip>
                       <button
                         type="button"
                         aria-label={t("terminal.close", { name: label || t("terminal.title") })}

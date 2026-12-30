@@ -3,8 +3,10 @@
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { usePanelChanges } from "./usePanelChanges";
+
+await ensureNamespaces(["thread"]);
 
 const mock = vi.hoisted(() => ({
   state: {

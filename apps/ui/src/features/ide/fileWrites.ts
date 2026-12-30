@@ -61,6 +61,17 @@ export function isOutdated(file: string, begun: number): boolean {
   return begun < (known.get(file) ?? 0);
 }
 
+/**
+ * A tab's unsaved text came back after a restart. It may have been on its way
+ * to the disk then, with nobody left to hear the answer: a file that holds
+ * exactly this text is the tab's own save.
+ */
+export function mayHaveBeenSent(file: string, content: string): void {
+  const writes = files.get(file) ?? { newest: null, lost: [], doubt: false, changed: false };
+  writes.lost.push(content);
+  files.set(file, writes);
+}
+
 /** Whether a write to the file is out. */
 export function isWriting(file: string): boolean {
   return (files.get(file)?.newest ?? null) !== null;

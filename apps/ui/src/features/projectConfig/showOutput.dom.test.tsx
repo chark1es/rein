@@ -8,6 +8,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ProjectActionRun, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 
 // Every request waits forever: the shell renders from the store alone.
@@ -59,6 +60,8 @@ import { getState, store } from "@/lib/store/appStore";
 import { createThreadLog } from "@/lib/store/projection";
 import { hasQueuedTerminal, resetTerminalAttachesForTests } from "../terminal/attachQueue";
 import { showRunOutput } from "./notices";
+
+await ensureNamespaces(["thread"]);
 
 const thread = {
   thread_id: "thread_1",

@@ -89,14 +89,6 @@ pub(super) async fn handle(
                 .await
                 .map(|()| ResponseBody::Ack)
         }
-        ClientRequest::BrowseDirectories { host, path } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
-            projects
-                .browse(path.as_deref())
-                .map(|listing| ResponseBody::Directories { listing })
-        }
         ClientRequest::StartProjectClone {
             host,
             url,

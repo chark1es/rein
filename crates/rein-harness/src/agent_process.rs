@@ -14,6 +14,13 @@
 //! other process it starts (terminals, git, dev servers, previews): only
 //! agents are moved.
 
+use std::time::Duration;
+
+use rein_protocol::HarnessKind;
+use tokio::sync::Semaphore;
+
+use crate::HarnessError;
+
 /// An agent tree's OOM score adjustment: well above an ordinary process's 0,
 /// below the 1000 that would make it the only candidate.
 pub const AGENT_OOM_SCORE_ADJ: i32 = 300;
@@ -318,12 +325,164 @@ impl Drop for LedgerEntry {
 
 tokio::task_local! {
     static FAMILY: String;
+    static LAUNCH: std::sync::Arc<dyn Send + Sync>;
 }
 
 /// Run adapter startup with the root thread's budget, including a native
 /// fork's separately spawned startup task. No environment key can override it.
 pub async fn in_family<F: std::future::Future>(id: String, start: F) -> F::Output {
     FAMILY.scope(id, start).await
+}
+
+/// Keep the daemon's CLI update permit through startup and through any
+/// outstanding system call if the caller cancels startup (ADR-305).
+pub async fn in_launch<F: std::future::Future>(
+    family: String,
+    permit: impl Send + Sync + 'static,
+    start: F,
+) -> F::Output {
+    LAUNCH
+        .scope(std::sync::Arc::new(permit), in_family(family, start))
+        .await
+}
+
+/// Slow calls leave the normal launch queue, but still count against a
+/// hard limit on blocking workers. Neither queue waits indefinitely.
+struct LaunchPool {
+    slots: Semaphore,
+    workers: Semaphore,
+    wait: Duration,
+    slow: Duration,
+    deadline: Duration,
+}
+
+static LAUNCHES: LaunchPool = LaunchPool {
+    slots: Semaphore::const_new(8),
+    workers: Semaphore::const_new(16),
+    wait: Duration::from_secs(3),
+    slow: Duration::from_secs(1),
+    deadline: Duration::from_secs(15),
+};
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Prepare,
+    Spawn,
+}
+
+impl LaunchPool {
+    async fn run<T: Send + 'static>(
+        &'static self,
+        harness: HarnessKind,
+        stage: Stage,
+        launch: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, HarnessError> {
+        let (slot, worker) = tokio::time::timeout(self.wait, async {
+            let slot = self.slots.acquire().await.expect("launch slots stay open");
+            let worker = self
+                .workers
+                .acquire()
+                .await
+                .expect("launch workers stay open");
+            (slot, worker)
+        })
+        .await
+        .map_err(|_| HarnessError::Spawn {
+            harness,
+            message:
+                "All agent launch workers are busy. Check for disconnected folders and try again."
+                    .into(),
+        })?;
+        let family = FAMILY.try_with(Clone::clone).ok();
+        // A folder check cannot launch a child. Only a spawn in progress
+        // must keep the CLI update permit after a timeout (ADR-305).
+        let permit = match stage {
+            Stage::Prepare => None,
+            Stage::Spawn => LAUNCH.try_with(std::sync::Arc::downgrade).ok(),
+        };
+        let (send, mut receive) = tokio::sync::oneshot::channel();
+        let task = tokio::task::spawn_blocking(move || {
+            let _worker = worker;
+            let _permit = match permit {
+                Some(weak) => match weak.upgrade() {
+                    Some(permit) => Some(permit),
+                    None => return,
+                },
+                None => None,
+            };
+            if send.is_closed() {
+                return;
+            }
+            let result = match family {
+                Some(family) => FAMILY.sync_scope(family, launch),
+                None => launch(),
+            };
+            // After cancellation the worker drops the supervised child here.
+            // If cancellation races a successful send, the receiver owns it.
+            let _ = send.send(result);
+        });
+        let deadline = tokio::time::Instant::now() + self.deadline;
+        let received = match tokio::time::timeout(self.slow, &mut receive).await {
+            Ok(result) => result,
+            Err(_) => {
+                drop(slot);
+                tokio::time::timeout_at(deadline, receive).await.map_err(|_| HarnessError::Spawn {
+                    harness,
+                    message: "Starting the agent timed out. Check that the working folder and the agent program are accessible, then try again.".into(),
+                })?
+            }
+        };
+        match received {
+            Ok(result) => Ok(result),
+            Err(_) => {
+                if let Err(error) = task.await
+                    && error.is_panic()
+                {
+                    std::panic::resume_unwind(error.into_panic());
+                }
+                Err(HarnessError::Spawn {
+                    harness,
+                    message: "The agent launch worker stopped. Try again.".into(),
+                })
+            }
+        }
+    }
+}
+
+/// Run launch preparation that cannot start a child.
+pub(crate) async fn prepare<T: Send + 'static>(
+    harness: HarnessKind,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, HarnessError> {
+    LAUNCHES.run(harness, Stage::Prepare, work).await
+}
+
+/// A process launch keeps the thread's resource family and update permit.
+pub(crate) async fn on_worker<T: Send + 'static>(
+    harness: HarnessKind,
+    launch: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, HarnessError> {
+    LAUNCHES.run(harness, Stage::Spawn, launch).await
+}
+
+/// Check the folder off the async workers too. Even a stat can block on
+/// a disconnected mount.
+pub(crate) async fn check_workspace(
+    harness: rein_protocol::HarnessKind,
+    path: &std::path::Path,
+) -> Result<(), crate::HarnessError> {
+    let workspace = path.to_owned();
+    if prepare(harness, move || workspace.is_dir()).await? {
+        Ok(())
+    } else {
+        Err(crate::HarnessError::Spawn {
+            harness,
+            message: format!(
+                "workspace {} is not a directory on this host",
+                path.display()
+            ),
+        })
+    }
 }
 
 /// A supervised agent whose workload lives until it is reaped or dropped.
@@ -528,6 +687,117 @@ mod tests {
         assert!(command.get_envs().any(|(name, set)| {
             name == "REIN_PAIRING_PSK" && set == Some(std::ffi::OsStr::new(&value))
         }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stalled_folder_leaves_room_for_a_healthy_one_and_releases_its_update_permit() {
+        static POOL: LaunchPool = LaunchPool {
+            slots: Semaphore::const_new(1),
+            workers: Semaphore::const_new(2),
+            wait: Duration::from_secs(1),
+            slow: Duration::from_millis(10),
+            deadline: Duration::from_millis(500),
+        };
+        let (entered, blocked) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let (permit, released) = tokio::sync::oneshot::channel::<()>();
+        let stuck = tokio::spawn(in_launch(
+            "stalled".into(),
+            permit,
+            POOL.run(HarnessKind::Acp, Stage::Prepare, move || {
+                entered.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            }),
+        ));
+        blocked.await.unwrap();
+        assert_eq!(
+            POOL.run(HarnessKind::Acp, Stage::Spawn, || 42)
+                .await
+                .unwrap(),
+            42
+        );
+        assert!(
+            stuck
+                .await
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+        assert!(released.await.is_err());
+        assert_eq!(POOL.workers.available_permits(), 1);
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_launch_pool_explains_the_wait_and_never_starts_the_queued_process() {
+        static FULL: LaunchPool = LaunchPool {
+            slots: Semaphore::const_new(1),
+            workers: Semaphore::const_new(0),
+            wait: Duration::from_millis(10),
+            slow: Duration::from_secs(1),
+            deadline: Duration::from_secs(2),
+        };
+        let (permit, released) = tokio::sync::oneshot::channel::<()>();
+        let error = in_launch(
+            "queued".into(),
+            permit,
+            FULL.run(HarnessKind::Acp, Stage::Spawn, || panic!("no worker")),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("launch workers are busy"));
+        assert_eq!(FULL.slots.available_permits(), 1);
+        assert!(released.await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_launch_keeps_the_permit_until_the_late_child_is_dropped() {
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        let (entered, blocked) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let (permit, mut released) = oneshot::channel::<()>();
+        let (started, pid) = oneshot::channel();
+        let task = tokio::spawn(in_launch(
+            "blocked-launch".into(),
+            permit,
+            on_worker(HarnessKind::Acp, move || {
+                entered.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5))
+                    .expect("the runtime stayed responsive");
+                let mut command = std::process::Command::new("sh");
+                command.args(["-c", "exec sleep 60"]);
+                let child = spawn(command).unwrap();
+                assert!(child.workload().upgrade().is_some());
+                started.send(child.id().unwrap()).unwrap();
+                child
+            }),
+        ));
+        blocked.await.unwrap();
+        // A timer and the cancelling task both need the only async worker.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        assert!(matches!(
+            released.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        release.send(()).unwrap();
+        let pid = pid.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), released)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            tokio::task::spawn_blocking(move || gone_within(pid as i32, Duration::from_secs(5)))
+                .await
+                .unwrap()
+        );
     }
 
     #[cfg(unix)]

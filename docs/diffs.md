@@ -102,8 +102,9 @@ on lines the diff does not show) are listed below the diff with the source each 
 so nothing is silently moved to a line it never described. Edit or delete one in place. The pane
 header counts the thread's pending comments, so switching files or modes never hides one. A comment you
 are still writing waits on its file and scope while you look at others, and so does an unsaved edit of a
-saved one. Comments live in page memory for the thread; a reload clears them, while diff contents are
-always re-read from git.
+saved one. All of these are kept on this device until you send or delete them, so a reload or a
+restart brings them back ([what is kept](#what-is-kept-on-this-device)); diff contents are always
+re-read from git. Two windows on one thread show the same comments, and only one of them can send each.
 
 **Send to agent** appends one plain-text context block per comment to the thread's composer draft:
 
@@ -116,6 +117,36 @@ Comment: Use the injected clock here.
 
 It writes the draft and nothing else. The composer shows the text, and nothing reaches the agent
 until you press Send. The comments then leave the pane. One whose edit is still open goes as the edit reads.
+Their kept copies go only once the draft is stored, so a restart in between loses neither.
+
+While an input method composes a word, its own `Enter` and `Escape` never add, save or drop a comment.
+
+## What is kept on this device
+
+Unsaved file edits and review comments you have not sent are kept on this device, for the computer
+and workspace (or thread) they belong to. After a reload or a restart, open the IDE again and they
+are there once the computer answers.
+
+- **An edit never overwrites a newer file by itself.** It comes back as an unsaved tab and its file is
+  read. If the file changed meanwhile, or is no text file any more, the tab says so, and saving asks
+  which side to keep, as for any other conflict. If the file already holds your text, the tab is
+  simply saved.
+- **Another branch is named.** When the folder is on another branch than the one you began an edit on, a
+  line above the editor says both.
+- **They go when you save, send, close without saving or delete them.** Signing out forgets all of them,
+  and removing a computer on this device forgets that computer's, in every window. So does a month
+  without a change, also while the app stays open.
+- **A computer that refuses this device hides them.** The notice after the thread list offers them for
+  copying or discarding. After 7 days the version an edit was based on goes, and the lines a comment
+  quotes; your words stay. If the computer accepts this device again, such an edit is a conflict.
+- **A computer removed from your account on another device** keeps your words here too. The same notice
+  says that it is no longer in your account, and offers them for up to 30 days.
+- **Some work is not kept:** edits past about 20 million characters in all, storage that is full or
+  blocked, a file another window has other unsaved text for, a computer you added over SSH, and
+  anything that may hold a secret, by the file's name or by what the text says. It stays in the
+  window, and a browser asks before you close or reload the page. It also asks when what you typed a
+  moment ago is still being stored. That is rare: it is stored at once when the pointer leaves the page,
+  a shortcut begins, or the window loses the focus. The desktop and phone apps have no such question.
 
 ## Reading the pane
 
@@ -156,8 +187,9 @@ until you press Send. The comments then leave the pane. One whose edit is still 
   final newline changes the last line, which is marked `No newline at end of file`. The lists
   use git's numstat only where it provably is the pane's count: the run that counts a CR change
   and the run that ignores it (which also hides a final-newline change) agree, and the total is
-  within the pane's edit budget for the file's size (past it the pane draws every middle line
-  removed and added). Both runs ask git for a shortest diff (`--diff-algorithm=minimal`), whatever
+  within the pane's edit budget for the file's size. Lines found on just one side cost no
+  budget, so even a large rewrite can keep its unchanged lines (ADR-306).
+  Both runs ask git for a shortest diff (`--diff-algorithm=minimal`), whatever
   algorithm the user configured, and a file with a UTF-8 byte-order mark on either side (found
   with one `git grep` per side; git counts the mark, the pane decodes it away) is never taken from
   git. Every other text file is re-counted from its two sides, streamed one file
@@ -171,7 +203,8 @@ until you press Send. The comments then leave the pane. One whose edit is still 
   a rename that kept every line (with its line-ending change, if any); and, for a turn with no
   pre-turn snapshot, that there is no earlier version to compare with — with no rows and no
   counts, never drawn as an added file.
-- The counts in the diff bar are the lines of the diff on screen. A list's counts (a turn's, read
+- An older daemon may count an entire rewrite in file lists and Changes headers. The IDE
+  diff bar counts the lines on screen. A list's counts (a turn's, read
   when the turn was listed) stand in only for a file with no text diff to count. A Branch or
   Commits list kept after switching to Uncommitted or Turn lends nothing to that diff: its rename
   and counts are used only while the diff on screen is the comparison the list describes.

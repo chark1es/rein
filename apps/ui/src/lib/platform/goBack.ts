@@ -21,7 +21,7 @@ import {
 import { navigate } from "@/lib/store/appStore";
 import { backHeld, closeTopLayer, hasOpenLayer } from "./backStack";
 import { isConversationWindow } from "./conversationWindow";
-import { tauriInternals } from "./tauri";
+import { isIosApp } from "./tauri";
 
 type BackWindow = Window & { __reinBack?: () => boolean };
 
@@ -106,13 +106,6 @@ export function canGoBack(): boolean {
   if (walking) return false;
   if (hasOpenLayer()) return true;
   return !backHeld() && (entryBehind() !== null || screenAbove() !== null);
-}
-
-/** The iPhone or iPad app. An iPad may name itself a Mac, which has no touch screen. */
-function isIosApp(): boolean {
-  if (!tauriInternals()) return false;
-  const { userAgent, maxTouchPoints } = window.navigator;
-  return /iPhone|iPad|iPod/.test(userAgent) || (/Macintosh/.test(userAgent) && maxTouchPoints > 1);
 }
 
 /**

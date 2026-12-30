@@ -91,7 +91,7 @@ vi.mock("./terminal-controller", async () => {
 
 import { TerminalView } from "./TerminalView";
 
-await ensureNamespaces(["commands", "settings"]);
+await ensureNamespaces(["commands", "settings", "thread"]);
 
 const client = {
   onStatus: () => () => undefined,

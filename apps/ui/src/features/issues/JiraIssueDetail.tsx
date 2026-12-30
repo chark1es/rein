@@ -4,6 +4,8 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ForgeMarkdown } from "@/components/thread/ForgeMarkdown";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { mayNotRead } from "@/features/forge/pageMemory";
+import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import type {
   ForgeIssueCapabilities,
   ForgeIssueUpdate,
@@ -15,8 +17,9 @@ import type {
 import { toProtoError } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
 import type { FormDraft } from "@/lib/sideDrafts";
-import { getClient, pushToast } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/store/appStore";
 
+import { joined, useCommentPages } from "./commentPages";
 import {
   type IssueField,
   type IssueSave,
@@ -24,11 +27,11 @@ import {
   UnsavedEdits,
   useIssueEdits,
 } from "./issueEdits";
-import { JiraApi } from "./jira";
+import type { JiraApi } from "./jira";
+import type { IssuesMemory } from "./pageMemory";
+import { type IssuePress, issueApis, useIssuePress } from "./press";
 import { type IssueRow, issueError, relativeIssueAge } from "./store";
 import { useReadAgain } from "./useTrackerReads";
-
-const defaultApi = () => new JiraApi((request) => getClient().request(request));
 
 /** Jira has one assignee, whose name may have a comma in it. */
 const onePerson = (text: string): string[] => (text.trim() ? [text.trim()] : []);
@@ -45,11 +48,14 @@ function issueText(issue: JiraIssue): IssueText {
 
 /** Comments already shown keep their place when a page repeats one. */
 function withComments(issue: JiraIssue, more: JiraIssueComment[]): JiraIssue {
-  const seen = new Set(issue.comments.map((comment) => comment.id));
-  return {
-    ...issue,
-    comments: [...issue.comments, ...more.filter((comment) => !seen.has(comment.id))],
-  };
+  return { ...issue, comments: joined(issue.comments, more) };
+}
+
+/** What a change answers with, which has the first comments only, with those on screen. */
+function changed(now: JiraIssue | null, answer: JiraIssue): JiraIssue {
+  if (!now) return answer;
+  const { comments, comments_next_cursor } = withComments(now, answer.comments);
+  return { ...answer, comments, comments_next_cursor };
 }
 
 /**
@@ -64,48 +70,76 @@ export function JiraIssueDetail({
   host,
   row,
   capabilities,
+  held = false,
   threadId,
   linked,
   fallback,
+  memory,
   session = 0,
   interrupted,
   onChanged,
   onLinkChange,
-  api = defaultApi,
+  reader: given,
+  api,
 }: {
   /** The computer the issue is read from. */
   host: HostId;
   row: IssueRow;
   capabilities: ForgeIssueCapabilities;
+  /** What the account may do was not read on this visit yet: nothing is changed. */
+  held?: boolean;
   threadId: string | null;
   linked: boolean;
-  /** Shown while the issue is read. */
+  /** Shown while the issue is read and nothing is known of it. */
   fallback: ReactNode;
+  /** What an earlier visit read. */
+  memory?: IssuesMemory;
   /** The page's read of its trackers: a new one asks again for an issue that failed. */
   session?: number;
   /** Whether the connection cut a failed read off (`useTrackerReads`). */
   interrupted?: () => boolean;
   onChanged: () => void;
   onLinkChange: () => void;
+  /** The computer the page was opened on; the one in front otherwise. */
+  reader?: JiraApi;
+  /** A test's own reader, which also takes the changes. */
   api?: () => JiraApi;
 }) {
   const { t } = useTranslation(["issues", "common"]);
-  const [issue, setIssue] = useState<JiraIssue | null>(null);
-  const [readOnly, setReadOnly] = useState(true);
+  // One computer for as long as the pane is there: the cursors are its own.
+  const [reader] = useState(() => given ?? api?.() ?? issueApis().jira);
+  const detailKey = `${row.key}:${row.accountId}`;
+  const [kept] = useState(() => memory?.details.get(detailKey));
+  const [issue, setIssue] = useState<JiraIssue | null>(kept?.jira ?? null);
+  const [readOnly, setReadOnly] = useState(kept?.readOnly ?? true);
+  const [answers, setAnswers] = useState(false);
+  /** The last read answered, so what is shown can be worked on. */
+  const fresh = answers && !held;
+  /** One read of this visit did: the fields are there, if only to be read. */
+  const [opened, setOpened] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [retries, setRetries] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [visibility, setVisibility] = useState<JiraCommentVisibility | null>(null);
+  const pages = useCommentPages();
   const [commentError, setCommentError] = useState<string | null>(null);
   const hintId = useId();
+  const pressed = useIssuePress(fresh);
+  const press = (): Pick<IssuePress, "jira"> | null => {
+    const go = pressed();
+    // A test, or a page with its own reader, gives its own.
+    return go && (api ? { jira: api() } : go);
+  };
   const again = useReadAgain(session, error !== null);
 
-  const canWrite = !readOnly && capabilities.write;
+  const canWrite = opened && !readOnly && capabilities.write;
   const editable: IssueField[] = canWrite ? ["title", "labels", "assignees"] : [];
   if (canWrite && issue?.description_editable) editable.push("body");
   const edits = useIssueEdits({
     host,
     row,
-    tracker: issue ? issueText(issue) : null,
+    tracker: issue && fresh ? issueText(issue) : null,
     editable,
     people: onePerson,
   });
@@ -117,42 +151,68 @@ export function JiraIssueDetail({
     setVisibility(null);
   }
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `api` is a factory; the issue is read again when it is another one, or when another pane saved it
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the issue is read again when it is another one, or when another pane saved it
   useEffect(() => {
     let cancelled = false;
-    setIssue(null);
-    setError(null);
-    api()
-      .read(row.accountId, row.id, null)
-      .then((result) => {
+    setLoading(true);
+    setAnswers(false);
+    const read = (cursor: string | null) => reader.read(row.accountId, row.id, cursor);
+    const commentPage = async (from: ReturnType<typeof read>) => {
+      const page = (await from).issue;
+      return { comments: page.comments, next: page.comments_next_cursor };
+    };
+    const detail = read(null);
+    Promise.all([detail, pages.reread(commentPage(detail), (cursor) => commentPage(read(cursor)))])
+      .then(([result, page]) => {
         if (cancelled) return;
-        setIssue(result.issue);
+        setIssue({ ...result.issue, comments: page.comments, comments_next_cursor: page.next });
         setReadOnly(result.readOnly);
+        setError(null);
+        setLoading(false);
+        setAnswers(true);
+        setOpened(true);
       })
       .catch((cause: unknown) => {
         if (cancelled) return;
         interrupted?.();
+        if (mayNotRead(cause)) {
+          memory?.details.delete(detailKey);
+          setIssue(null);
+        }
         setError(issueError(cause));
+        setLoading(false);
       });
     return () => {
       cancelled = true;
+      pages.stop();
     };
-  }, [row.accountId, row.id, again, savedElsewhere]);
+  }, [row.accountId, row.id, again, savedElsewhere, retries, pages, reader]);
+  useEffect(() => {
+    if (fresh && issue) memory?.details.set(detailKey, { jira: issue, comments: [], readOnly });
+  }, [fresh, issue, readOnly, memory, detailKey]);
 
-  if (error) {
+  // It stays until the next answer, and its button says that one is on its way.
+  const failure = error ? (
+    <p className="q-danger" role="alert">
+      {error}{" "}
+      <ActButton className="q-link" busy={loading} onClick={() => setRetries((value) => value + 1)}>
+        {t("common:retry")}
+      </ActButton>
+    </p>
+  ) : null;
+  if (!issue) {
+    if (!failure) return fallback;
     return (
       <div className="q-issues-detail-inner">
         <h2>{row.title}</h2>
-        <p className="q-danger" role="alert">
-          {error}
-        </p>
+        {failure}
       </div>
     );
   }
-  if (!issue) return fallback;
 
   const { summary } = issue;
-  const canComment = !readOnly && capabilities.comments;
+  const known = issueText(issue);
+  const canComment = opened && !readOnly && capabilities.comments;
   const needsAudience = summary.service_desk;
 
   const run = async (action: () => Promise<void>) => {
@@ -166,16 +226,27 @@ export function JiraIssueDetail({
     }
   };
 
+  /** Sends one change, unless the issue is being read again by now. */
+  const act = async (action: (go: Pick<IssuePress, "jira">) => Promise<void>) => {
+    const go = press();
+    if (go) return run(() => action(go));
+    pushToast({
+      title: t("detail.rejected"),
+      description: t("detail.notReadYet"),
+      variant: "error",
+    });
+  };
+
   // A field shows what Jira saved, unless it holds an edit that was not sent.
   const update = (change: Partial<ForgeIssueUpdate>, sent: FormDraft) =>
-    run(async () => {
-      const updated = await api()
+    act(async (go) => {
+      const updated = await go.jira
         .update(row.accountId, row.id, change)
         .catch((cause: unknown) => {
           if (toProtoError(cause).code === "conflict") edits.refused();
           throw cause;
         });
-      setIssue(updated);
+      setIssue((now) => changed(now, updated));
       edits.saved(sent);
       onChanged();
     });
@@ -184,33 +255,42 @@ export function JiraIssueDetail({
   };
 
   const move = (transitionId: string) =>
-    run(async () => {
-      setIssue(await api().transition(row.accountId, row.id, transitionId));
+    act(async (go) => {
+      const moved = await go.jira.transition(row.accountId, row.id, transitionId);
+      setIssue((now) => changed(now, moved));
       edits.saved({});
       onChanged();
     });
 
   const loadMore = () =>
-    run(async () => {
-      const result = await api().read(row.accountId, row.id, issue.comments_next_cursor);
-      setIssue((current) =>
-        current
-          ? {
-              ...withComments(current, result.issue.comments),
-              comments_next_cursor: result.issue.comments_next_cursor,
-            }
-          : current,
-      );
-    });
+    run(() =>
+      pages.more(
+        () => reader.read(row.accountId, row.id, issue.comments_next_cursor),
+        (result) =>
+          setIssue((current) =>
+            current
+              ? {
+                  ...withComments(current, result.issue.comments),
+                  comments_next_cursor: result.issue.comments_next_cursor,
+                }
+              : current,
+          ),
+      ),
+    );
 
   const audienceMissing = needsAudience && visibility === null;
 
   const post = async () => {
     if (!comment.trim() || audienceMissing) return;
+    const go = press();
+    if (!go) {
+      setCommentError(t("detail.notReadYet"));
+      return;
+    }
     setBusy(true);
     setCommentError(null);
     try {
-      const posted = await api().comment(
+      const posted = await go.jira.comment(
         row.accountId,
         row.id,
         comment,
@@ -230,10 +310,10 @@ export function JiraIssueDetail({
   };
 
   const toggleLink = () =>
-    run(async () => {
+    act(async (go) => {
       if (!threadId) return;
-      if (linked) await api().unlinkIssue(threadId, row.scope, row.id);
-      else await api().linkIssue(threadId, row.accountId, row.scope, row.id);
+      if (linked) await go.jira.unlinkIssue(threadId, row.scope, row.id);
+      else await go.jira.linkIssue(threadId, row.accountId, row.scope, row.id);
       onLinkChange();
     });
 
@@ -245,7 +325,11 @@ export function JiraIssueDetail({
         : t("detail.comment");
 
   return (
-    <article className="q-issues-detail-inner" aria-label={t("detail.label")}>
+    <article
+      className="q-issues-detail-inner"
+      aria-label={t("detail.label")}
+      aria-busy={loading || undefined}
+    >
       <header className="q-issues-detail-head">
         <span
           className={`q-issue-state ${summary.status_category === "done" ? "q-faint" : "q-ok"}`}
@@ -264,10 +348,9 @@ export function JiraIssueDetail({
         >
           <ExternalLinkIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         </a>
-        <button
-          type="button"
+        <ActButton
           className="q-btn ghost"
-          disabled={!threadId || busy}
+          disabled={!threadId || busy || !fresh}
           title={threadId ? undefined : t("detail.linkNeedsThread")}
           onClick={() => void toggleLink()}
         >
@@ -276,15 +359,17 @@ export function JiraIssueDetail({
           ) : (
             <LinkIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           )}
-          {linked ? t("detail.unlink") : t("detail.link")}
-        </button>
+          <SwapLabel on={linked ? 1 : 0} labels={[t("detail.link"), t("detail.unlink")]} />
+        </ActButton>
       </header>
+      {failure}
       {readOnly ? <p className="q-issues-note">{t("jira.readOnly")}</p> : null}
       {canWrite ? (
         <input
           className="q-issue-title-input"
           aria-label={t("detail.titleLabel")}
-          value={edits.text("title")}
+          value={edits.text("title", known.title)}
+          readOnly={!fresh}
           onChange={(event) => edits.type("title", event.target.value)}
           onBlur={() => save(edits.leave("title"))}
         />
@@ -311,7 +396,8 @@ export function JiraIssueDetail({
           className="q-issue-body-input"
           aria-label={t("detail.descriptionLabel")}
           rows={8}
-          value={edits.text("body")}
+          value={edits.text("body", known.body)}
+          readOnly={!fresh}
           onChange={(event) => edits.type("body", event.target.value)}
           onBlur={() => save(edits.leave("body"))}
         />
@@ -327,7 +413,8 @@ export function JiraIssueDetail({
             <label>
               <span>{t("detail.labels")}</span>
               <input
-                value={edits.text("labels")}
+                value={edits.text("labels", known.labels)}
+                readOnly={!fresh}
                 onChange={(event) => edits.type("labels", event.target.value)}
                 onBlur={() => save(edits.leave("labels"))}
                 placeholder={t("detail.labelsPlaceholder")}
@@ -336,21 +423,22 @@ export function JiraIssueDetail({
             <label>
               <span>{t("create.assignee")}</span>
               <input
-                value={edits.text("assignees")}
+                value={edits.text("assignees", known.assignees)}
+                readOnly={!fresh}
                 onChange={(event) => edits.type("assignees", event.target.value)}
                 onBlur={() => save(edits.leave("assignees"))}
                 placeholder={t("create.assigneePlaceholder")}
               />
             </label>
           </div>
-          <UnsavedEdits edits={edits} busy={busy} onSave={save} />
+          <UnsavedEdits edits={edits} busy={busy || !fresh} onSave={save} />
           {issue.transitions.length > 0 ? (
             <div className="q-issues-actions">
               <ChipSelect
                 label={t("jira.status")}
                 value=""
                 placeholder={t("jira.moveTo")}
-                disabled={busy}
+                disabled={busy || !fresh}
                 options={issue.transitions.map((step) => ({
                   value: step.id,
                   label: step.status_name,
@@ -399,14 +487,13 @@ export function JiraIssueDetail({
           </div>
         ))}
         {issue.comments_next_cursor ? (
-          <button
-            type="button"
+          <ActButton
             className="q-btn ghost"
-            disabled={busy}
+            disabled={busy || !fresh}
             onClick={() => void loadMore()}
           >
             {t("detail.loadMoreComments")}
-          </button>
+          </ActButton>
         ) : null}
         {canComment ? (
           <div className="q-issues-comment-form">
@@ -449,14 +536,14 @@ export function JiraIssueDetail({
                 </p>
               </>
             ) : null}
-            <button
-              type="button"
+            <ActButton
               className="q-btn secondary"
-              disabled={busy || !comment.trim() || audienceMissing}
+              busy={busy}
+              disabled={!fresh || !comment.trim() || audienceMissing}
               onClick={() => void post()}
             >
-              {busy ? t("detail.sending") : sendLabel}
-            </button>
+              <SwapLabel on={busy ? 1 : 0} labels={[sendLabel, t("detail.sending")]} />
+            </ActButton>
           </div>
         ) : null}
       </section>

@@ -9,7 +9,7 @@ import { setToolCallMode } from "@/lib/toolCallMode";
 import { resetOpenRows } from "./ToolCard";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 const summary: ThreadSummary = {
   thread_id: "thread_1",

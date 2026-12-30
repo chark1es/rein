@@ -1,6 +1,7 @@
 import { GitForkIcon } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
 
+import { Tip } from "@/components/ui/tooltip";
 import type { ThreadSummary } from "@/gen";
 import { openThread, useApp } from "@/lib/store/appStore";
 
@@ -21,19 +22,20 @@ export function ThreadForkLine({ summary }: { summary: ThreadSummary }) {
     <div className="q-fork-line">
       <GitForkIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       {origin ? (
-        <button
-          type="button"
-          className="q-fork-link"
-          onClick={() => openThread(origin.thread_id)}
-          title={t("fork.open", { title: origin.title })}
-        >
-          <Trans
-            t={t}
-            i18nKey="fork.from"
-            values={{ title: origin.title }}
-            components={{ name: <span /> }}
-          />
-        </button>
+        <Tip lazy label={t("fork.open", { title: origin.title })}>
+          <button
+            type="button"
+            className="q-fork-link"
+            onClick={() => openThread(origin.thread_id)}
+          >
+            <Trans
+              t={t}
+              i18nKey="fork.from"
+              values={{ title: origin.title }}
+              components={{ name: <bdi /> }}
+            />
+          </button>
+        </Tip>
       ) : (
         <span>{t("fork.gone")}</span>
       )}

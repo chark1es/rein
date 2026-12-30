@@ -17,6 +17,7 @@ import type {
   WebhookFilterOp,
 } from "@/gen";
 import { activeLocale, i18n } from "@/lib/i18n";
+import { sameJson } from "@/lib/store/threadList";
 
 export type ScheduleKind = ScheduleSpec["kind"];
 export type ScheduleField =
@@ -169,6 +170,126 @@ export function draftOf(task: ScheduleTask): ScheduleDraft {
     destination: task.destination,
     enabled: task.enabled,
   };
+}
+
+/**
+ * What of a task is taken or kept as one: fields that only mean something
+ * together, such as a schedule with its time zone and filters, or a harness
+ * with its model.
+ */
+const DRAFT_PARTS = {
+  name: ["name"],
+  schedule: ["schedule", "timezone", "webhook_filters"],
+  destination: ["destination"],
+  workspace: ["host", "workspace_path"],
+  agent: ["harness", "agent_id", "model", "reasoning_effort", "fast"],
+  permissions: ["runtime_mode"],
+  prompt: ["prompt"],
+  enabled: ["enabled"],
+} as const satisfies Record<string, readonly (keyof ScheduleDraft)[]>;
+
+export type DraftPart = keyof typeof DRAFT_PARTS;
+const PARTS = Object.keys(DRAFT_PARTS) as DraftPart[];
+
+/** Whether two drafts agree on `part`. Unset, null and empty are one answer. */
+function samePart(a: ScheduleDraft, b: ScheduleDraft, part: DraftPart): boolean {
+  return DRAFT_PARTS[part].every((field) => sameJson(a[field] || null, b[field] || null));
+}
+
+/** `into` with the `part` of `from`; a field `from` leaves out is left out. */
+function withPart(into: ScheduleDraft, from: ScheduleDraft, part: DraftPart): ScheduleDraft {
+  const next: Record<string, unknown> = { ...into };
+  for (const field of DRAFT_PARTS[part]) {
+    if (from[field] === undefined) delete next[field];
+    else next[field] = from[field];
+  }
+  return next as ScheduleDraft;
+}
+
+/** An open editor: what it shows, and the saved task its changes were made to. */
+export type ScheduleForm = {
+  base: ScheduleDraft;
+  draft: ScheduleDraft;
+  /** How often the saved task's harness and model were taken over. */
+  agentTaken: number;
+};
+
+export function formFor(draft: ScheduleDraft): ScheduleForm {
+  return { base: draft, draft, agentTaken: 0 };
+}
+
+/**
+ * The form after the saved task changed: what the person left alone follows it,
+ * what they changed stays theirs. `sent` is what this form saved, when the
+ * change is its own: what was not written since is then left alone too.
+ */
+export function followTask(
+  form: ScheduleForm,
+  saved: ScheduleDraft,
+  sent: ScheduleDraft | null = null,
+): ScheduleForm {
+  let next = form;
+  for (const part of PARTS) {
+    if (samePart(form.draft, saved, part)) {
+      if (!samePart(form.base, saved, part)) {
+        next = { ...next, base: withPart(next.base, saved, part) };
+      }
+    } else if (samePart(form.draft, sent ?? form.base, part)) {
+      next = {
+        base: withPart(next.base, saved, part),
+        draft: withPart(next.draft, saved, part),
+        agentTaken: next.agentTaken + (part === "agent" ? 1 : 0),
+      };
+    } else if (sent) {
+      // Written after the save was sent, over what the save made of it.
+      next = { ...next, base: withPart(next.base, saved, part) };
+    }
+  }
+  return next;
+}
+
+/**
+ * What a save sends. Only what the person changed comes from the form (as
+ * `filled`, the form with what its pickers stand for); the rest is the task as
+ * it is now, so a save never undoes a pause made somewhere else. `conflicts`
+ * names what both changed, except where `told` already showed them that.
+ */
+export function draftToSave(
+  form: ScheduleForm,
+  filled: ScheduleDraft,
+  now: ScheduleDraft,
+  told: ScheduleDraft | null,
+): { draft: ScheduleDraft; conflicts: DraftPart[] } {
+  let draft = now;
+  const conflicts: DraftPart[] = [];
+  for (const part of PARTS) {
+    if (samePart(form.draft, form.base, part)) continue;
+    draft = withPart(draft, filled, part);
+    const known =
+      samePart(form.base, now, part) ||
+      samePart(filled, now, part) ||
+      (told !== null && samePart(told, now, part));
+    if (!known) conflicts.push(part);
+  }
+  return { draft, conflicts };
+}
+
+/** The changed parts in the editor's words, as one list. */
+export function describeParts(parts: readonly DraftPart[]): string {
+  const t = i18n.getFixedT(null, "settings");
+  const words: Record<DraftPart, string> = {
+    name: t("textGeneration.name"),
+    schedule: t("schedules.editor.schedule"),
+    destination: t("schedules.editor.destination"),
+    workspace: t("schedules.editor.workspace"),
+    agent: t("schedules.editor.harness"),
+    permissions: t("threads.permissions"),
+    prompt: t("schedules.editor.prompt"),
+    enabled: t("schedules.editor.enabled"),
+  };
+  return new Intl.ListFormat(activeLocale(), { type: "conjunction" }).format(
+    parts.map((part) => words[part]),
+  );
 }
 
 /**

@@ -4,7 +4,7 @@ import "./memoryText.css";
 import type { TFunction } from "i18next";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -21,8 +21,8 @@ import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
-
 import { sendMemoryTo } from "./store";
+
 import {
   downloadBase64,
   downloadBlob,
@@ -202,7 +202,7 @@ export function ImportMemoryDialog({
         </DialogBody>
         <DialogFooter>
           <Button variant={report ? "default" : "ghost"} onClick={onClose}>
-            {report ? t("common:done") : t("common:cancel")}
+            <SwapLabel labels={[t("common:cancel"), t("common:done")]} on={report !== null} />
           </Button>
         </DialogFooter>
       </DialogContent>

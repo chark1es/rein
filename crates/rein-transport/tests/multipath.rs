@@ -1165,7 +1165,67 @@ fn an_older_daemon_dropping_a_stale_resume_ends_the_session_as_expired() {
 }
 
 #[test]
-fn once_a_ticket_was_presented_any_reject_ends_the_session() {
+fn a_busy_resume_keeps_the_ticket_and_delivers_queued_frames_on_retry() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Direct);
+    let ticket = harness.engine.ticket().unwrap();
+    harness.send("before");
+    harness.peer.withhold_welcome = true;
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.state(), TransportSessionState::Degraded);
+    harness.send("waiting");
+    let busy = Packet {
+        kind: PacketKind::Reject,
+        session_id: CLIENT_SESSION,
+        body: vec![rein_transport::wire::RejectReason::Busy as u8],
+    }
+    .encode();
+    let effects = harness.engine.on_packet(path, &busy, harness.now).unwrap();
+    harness.apply(effects, harness.now);
+    assert_eq!(harness.engine.ticket(), Some(ticket));
+    // The close after an explicit Busy is not a silent refusal either.
+    let effects = harness.engine.on_path_closed(path, harness.now);
+    harness.apply(effects, harness.now);
+    harness.peer.withhold_welcome = false;
+    tick_until(&mut harness, 6_000, |h| {
+        h.engine.active_path() == Some(path)
+    });
+    harness.advance(harness.now + 500);
+    assert_eq!(harness.engine.ticket(), Some(ticket));
+    assert_eq!(harness.peer_texts(), vec!["before", "waiting"]);
+}
+
+#[test]
+fn a_busy_first_attempt_with_a_saved_ticket_stays_retryable() {
+    let (client, daemon) = identities();
+    let ticket = rein_transport::session::ResumeTicket {
+        session_id: CLIENT_SESSION,
+        token: DAEMON_TOKEN,
+    };
+    let mut harness = Harness::start(
+        config(&client, &daemon, Some(ticket)),
+        &[TransportPathKind::Direct],
+        Peer::new(daemon, client.public().noise_public),
+    );
+    let path = harness.paths[0];
+    harness.engine.on_path_open(path, 0).unwrap();
+    let busy = Packet {
+        kind: PacketKind::Reject,
+        session_id: CLIENT_SESSION,
+        body: vec![rein_transport::wire::RejectReason::Busy as u8],
+    }
+    .encode();
+    let effects = harness.engine.on_packet(path, &busy, 1).unwrap();
+    assert!(
+        effects.iter().any(
+            |effect| matches!(effect, Effect::Closed { reason } if reason == "daemon is busy")
+        )
+    );
+    assert_eq!(harness.engine.ticket(), Some(ticket));
+}
+
+#[test]
+fn a_definitive_rejection_of_the_current_ticket_ends_the_session() {
     use rein_transport::wire::RejectReason;
     for (reject, expected) in [
         (RejectReason::NotPaired, SESSION_EXPIRED_REASON),

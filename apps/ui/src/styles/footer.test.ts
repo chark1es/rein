@@ -1,16 +1,17 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
+import { quietCss } from "@/test/sheets";
+
 /**
  * The footer under the composer is one row on the desktop and the phone
  * (ThreadContextBar, UsageFooter). jsdom lays nothing out, so this pins the
  * rules that keep it one row instead.
  */
 describe("the footer row's layout", () => {
-  const css = readFileSync(new URL("./quiet.css", import.meta.url), "utf8").replace(
-    /\/\*[\s\S]*?\*\//g,
-    "",
-  );
+  const plain = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const css = plain(readFileSync(new URL("./conversation.css", import.meta.url), "utf8"));
+  const every = plain(quietCss());
   const rule = (selector: string, from = 0) => {
     const start = css.indexOf(`${selector} {`, from);
     expect(start, `${selector} is missing`).toBeGreaterThan(-1);
@@ -33,7 +34,7 @@ describe("the footer row's layout", () => {
       expect(rule(row)).toMatch(/white-space: nowrap/);
     }
     // No rule anywhere lets the footer wrap again, the phone's included.
-    expect(css).not.toMatch(/\.q-usage-foot[^{]*\{[^}]*flex-wrap: wrap/);
-    expect(css).not.toMatch(/\.q-usage-foot > \.q-ctxmeter \{[^}]*flex-basis/);
+    expect(every).not.toMatch(/\.q-usage-foot[^{]*\{[^}]*flex-wrap: wrap/);
+    expect(every).not.toMatch(/\.q-usage-foot > \.q-ctxmeter \{[^}]*flex-basis/);
   });
 });

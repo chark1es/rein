@@ -3,6 +3,7 @@ import type { ILink, Terminal } from "@xterm/xterm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FsListing } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const opened = vi.hoisted(() => ({
   local: vi.fn((_uri: string, _thread?: string) => true),
@@ -24,6 +25,8 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 
 import { fileMentions, fileTokens, openTerminalLink, terminalFileLinks } from "./terminal-links";
 import { terminalBlock } from "./terminal-quote";
+
+await ensureNamespaces(["thread"]);
 
 beforeEach(() => {
   opened.local.mockClear();
@@ -64,6 +67,10 @@ describe("file positions in output", () => {
     ['"src/試 験.ts":4:2', "src/試 験.ts", 4, '"src/試 験.ts":4:2'],
     ["'my file.ts'(2,5)", "my file.ts", 2, "'my file.ts'(2,5)"],
     ['"src/my file.ts(2,5)"', "src/my file.ts", 2, '"src/my file.ts(2,5)"'],
+    ["at Page (app/[id]/(shop)/page.tsx:9:1)", "app/[id]/(shop)/page.tsx", 9, null],
+    ["app/(shop)/a(1).tsx(12,5): error", "app/(shop)/a(1).tsx", 12, "app/(shop)/a(1).tsx(12,5)"],
+    ['"src/my #1.ts":7', "src/my #1.ts", 7, '"src/my #1.ts":7'],
+    ["src/100%25/what?#1.ts:7", "src/100%25/what?#1.ts", 7, "src/100%25/what?#1.ts:7"],
   ])("finds the one in %s", (text, path, line, linked) => {
     const [found, ...rest] = fileMentions(text);
     expect(rest).toEqual([]);
@@ -79,6 +86,49 @@ describe("file positions in output", () => {
     expect(fileMentions(`${run} src/a.ts:1`)).toEqual([
       { path: "src/a.ts", line: 1, start: length + 1, length: 10 },
     ]);
+  });
+
+  it.each([
+    [
+      "at /work/My App/src/x.ts:12:5: error",
+      "/work/My App",
+      "/work/My App/src/x.ts",
+      12,
+      "/work/My App/src/x.ts:12:5",
+    ],
+    [
+      "(/work/My App/my file.ts:3)",
+      "/work/My App/",
+      "/work/My App/my file.ts",
+      3,
+      "/work/My App/my file.ts:3",
+    ],
+    [
+      "See /work/My App/a.ts(4,2).",
+      "/work/My App",
+      "/work/My App/a.ts",
+      4,
+      "/work/My App/a.ts(4,2)",
+    ],
+    [
+      "c:/My App\\src\\x.rs:9: warning",
+      "C:\\My App",
+      "c:/My App\\src\\x.rs",
+      9,
+      "c:/My App\\src\\x.rs:9",
+    ],
+    [
+      "/work/My App/readme, /work/My App/b.ts:2",
+      "/work/My App",
+      "/work/My App/b.ts",
+      2,
+      "/work/My App/b.ts:2",
+    ],
+  ])("takes a path under a folder with spaces whole, in %s", (text, root, path, line, linked) => {
+    const [found, ...rest] = fileMentions(text, root);
+    expect(rest).toEqual([]);
+    expect(found).toMatchObject({ path, line });
+    expect(text.slice(found?.start, (found?.start ?? 0) + (found?.length ?? 0))).toBe(linked);
   });
 
   it.each([
@@ -134,8 +184,13 @@ function filesClient(files: string[]) {
   return { client, asked };
 }
 
-function linksOn(term: Terminal, client: ReinClient, y = 1): Promise<ILink[] | undefined> {
-  const provider = terminalFileLinks(term, { client, host: "host_1", workspace: "/repo" });
+function linksOn(
+  term: Terminal,
+  client: ReinClient,
+  y = 1,
+  workspace = "/repo",
+): Promise<ILink[] | undefined> {
+  const provider = terminalFileLinks(term, { client, host: "host_1", workspace });
   return new Promise((resolve) => provider.provideLinks(y, resolve));
 }
 
@@ -179,6 +234,44 @@ describe("terminal file links", () => {
     // A file outside is not looked up at all.
     expect(asked).toEqual(["src"]);
     expect(await linksOn(screen("all good", 80), client)).toBeUndefined();
+  });
+});
+
+describe("terminal file links in a folder with spaces", () => {
+  const links = (text: string, files: string[], cols = 200, y = 1) =>
+    linksOn(screen(text, cols), filesClient(files).client, y, "/work/My App");
+  const open = (link: ILink | undefined) => {
+    opened.ide.mockClear();
+    link?.activate({} as MouseEvent, "");
+    return opened.ide.mock.calls[0];
+  };
+
+  it("opens the file it names, not the one a part of its path would name", async () => {
+    const files = ["src/x.ts", "App/src/x.ts"];
+    const found = await links("err /work/My App/src/x.ts:12", files, 12, 2);
+    expect(found).toHaveLength(1);
+    expect(found?.[0]?.range).toEqual({ start: { x: 5, y: 1 }, end: { x: 4, y: 3 } });
+    expect(open(found?.[0])).toEqual(["src/x.ts", 12]);
+  });
+
+  it.each(["a#1.ts", "a?.ts", "a%20b.ts", "a(1)/b.ts", "[id].ts"])(
+    "reads %s as the name it is",
+    async (name) => {
+      const files = [`src/${name}`, "src/a", "src/a b.ts"];
+      const found = await links(`/work/My App/src/${name}:7`, files);
+      expect(found).toHaveLength(1);
+      expect(open(found?.[0])).toEqual([`src/${name}`, 7]);
+    },
+  );
+
+  it("links nothing for a missing one, even if a part of its path exists", async () => {
+    expect(await links("/work/My App/src/gone.ts:12", ["App/src/gone.ts"])).toEqual([]);
+  });
+
+  it("still links a file named after prose about the folder", async () => {
+    const found = await links("/work/My App/docs says so, see src/x.ts:7", ["src/x.ts"]);
+    expect(found).toHaveLength(1);
+    expect(open(found?.[0])).toEqual(["src/x.ts", 7]);
   });
 });
 

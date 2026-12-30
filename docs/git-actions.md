@@ -8,6 +8,19 @@ host that runs the thread. There is no cached guess and no sample row.
 
 ## The git button
 
+When another app changes the workspace through a git action, an app viewing
+that workspace can refresh as soon as the daemon signals the change. Focus
+and manual refresh still pick up changes made outside rein.
+
+Push, pull and opening a pull request check the branch and unfinished git
+operations without listing every changed file first. Git still checks whether
+a pull can fast-forward safely. If a push succeeds and the following status
+read fails, the daemon reports that the push landed and marks the status
+unavailable. The app then says that the push worked. It keeps the last known
+changes, marks them as from before the push, and offers nothing decided from
+them. It asks again a few times by itself, then on focus, when the menu opens
+and with the panel's refresh button.
+
 The button reads the workspace's status (and, for a pull request, the forge)
 and offers one action. It decides from one record only, the status's
 **push target**, which the daemon resolves once per status:
@@ -190,21 +203,37 @@ pull request…*, *Writing pull request…*, *Opening pull request…*):
    described under *Pull request*. It is linked to the thread, and the toast
    has a **View** action.
 
-**The chain is pinned.** It is decided from one status, and every write in it
-(`GitCommit`, `GitPush`, `ForgeOpenPr`) carries that status's branch and, when
-the chain pushes, its push target's remote and push URL as `expect` (the open
-also carries the repository it opens on, see *Forks*); a
-commit-only chain pins only the branch, so a remote it never uses cannot stop
-it. The daemon refuses the write before it changes anything when the
-workspace no longer matches: another branch is checked out (an agent or a
-terminal switched it while the message was being written), a push would now go
-to a different remote, or the remote now pushes to a different URL. With a pin,
-`ForgeOpenPr` opens only on the repository the pinned remote's push URL names
-(or, for a fork, the main project the pin names) and refuses any other, so one
-click can never publish the branch to two repositories or move its upstream. A confirmation or a dialog that continues a
-chain carries the same status and pin; it never re-decides from a newer one. The refusal names what moved
-("the workspace is now on main, not feature, so nothing was committed"). The
-panel's own buttons send no `expect`: they act on whatever is checked out.
+**The chain is pinned.** Each step carries the branch and latest commit
+shown when you confirmed it. A push or pull request also carries the remote
+and push URL. The pull request names its destination repository (see *Forks*).
+A commit-only chain ignores remote changes. When a commit succeeds, the next
+step expects that exact commit, even if a hook created another one after it.
+
+The daemon reserves the checkout for one Git action at a time and checks
+the pin before staging, committing or pushing, including after looking up a
+fork's parent. A changed branch or tip returns a conflict. If Git cannot
+read the configuration used to decide where to push, the action stops.
+If the checkout changed after staging, review the index before trying again.
+
+A status with `head_commit` supports this check. An empty value means the
+branch has no commits yet. Older apps can still send a pin without the
+commit id. The daemon checks the branch and any named remote and URL, then
+guards against changes during the action. A request without a pin starts
+from the checkout as the daemon finds it.
+
+**Nothing goes on unseen.** The push question, the panel and the pull request
+dialog hold the status they were opened with. When the branch, its latest
+commit or the place a push goes to is another one by then, they say which,
+turn their buttons off and offer **Look again**, which shows the workspace as
+it is now. What you typed is kept. Changed files of the same commit are simply
+shown: a commit takes the files as they are when it is made. A chain that
+waited for a message goes on after another look at the same branch and remote;
+on another one it ends, and the panel offers its own buttons. If the daemon
+refuses a step because the workspace moved, the toast says what changed and
+offers the same look, never a retry. The panel's own Commit, Push and Commit &
+push carry the same pin.
+
+With a daemon that names no commit, branch and remote are checked as before.
 
 The chain stops at the first step that fails. The toast names the step
 (*Commit failed*, *Push failed*, *Could not open the pull request*), quotes
@@ -290,8 +319,11 @@ A daemon older than these actions does not send `can_pull` or
 ### When the status is read
 
 The status is re-read when the thread's activity changes (after a short
-settle), when the window regains focus, when the chevron menu opens and after
-every chain. The forge is asked again when the branch or push remote changes,
+settle), when the window regains focus, when the chevron menu opens, after
+every chain, and at once when the daemon says that a git action in another app
+changed the workspace. Such a hint also asks the forge, and an older read
+still on its way is dropped. After a reconnect the status is read again, since
+hints are not repeated; a daemon without them leaves the rest as it was. The forge is asked again when the branch or push remote changes,
 when the window regains focus, when the menu opens and after a chain; never on
 a timer. An answer read for another branch is never shown: until the forge
 answers for the branch now checked out, the button waits rather than offering
@@ -421,6 +453,12 @@ the commit is refused before anything is staged, naming the git version.
 
 ## Push
 
+The destination shown for a push must be the only one Git will write to.
+If a remote has several push addresses, choose a remote with one destination.
+rein checks the resolved addresses again before a push and after fetching
+for a pull. Restacking uses the same check and checkout reservation. Opening
+a pull request holds the reservation until the forge answers.
+
 **Push** publishes the current branch under its own name on the push remote:
 an explicit `branch.<name>.pushRemote`, then `remote.pushDefault`; else the
 branch's remote when the branch tracks the same-name branch there (git's
@@ -500,9 +538,8 @@ question is a dry run of the exact refspec and remote the real push will use, so
 a separate `pushurl` or an `insteadOf` rewrite cannot make it ask a different
 repository. It does not trust the local remote-tracking ref: a branch deleted on
 the forge leaves a stale `refs/remotes/<remote>/<branch>` until a prune, and the
-pull request would otherwise name a head branch that no longer exists. It also
-names every destination, so a branch up to date on one remote but missing on
-another is still pushed. The check runs no hook, including a submodule's
+pull request would otherwise name a head branch that no longer exists.
+The check runs no hook, including a submodule's
 (`--no-verify` and `--recurse-submodules=no`): it cannot block or delay the
 open, and it cannot push an unpublished submodule commit as a side effect. When
 the branch does need a push, the real push runs the pre-push hook as usual, and

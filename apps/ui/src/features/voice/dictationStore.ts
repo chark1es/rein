@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 
+import { onAccountTeardown } from "@/features/remote/accountTeardown";
 import type { DictationSettings, ProtoError } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { dismissToast, getClient, useApp } from "@/lib/store/appStore";
@@ -121,6 +122,8 @@ type FailedRecording = {
   id: number;
   recording: Blob;
   scope: string;
+  /** Which text of that scope it was spoken for: a queued message's id, or null for its draft. */
+  draft: string | null;
   keptAt: number;
   timer: ReturnType<typeof setTimeout>;
   /** The failure toast offering Try again, closed when the recording goes. */
@@ -146,7 +149,11 @@ function expired(kept: FailedRecording): boolean {
  * one. Answers its id, or `null` when it is too large for the host to ever
  * transcribe (it is not kept).
  */
-export function keepFailedRecording(recording: Blob, scope: string): number | null {
+export function keepFailedRecording(
+  recording: Blob,
+  scope: string,
+  draft: string | null = null,
+): number | null {
   dropFailedRecording();
   if (recording.size > MAX_DICTATION_BYTES) return null;
   const id = nextRecordingId++;
@@ -154,6 +161,7 @@ export function keepFailedRecording(recording: Blob, scope: string): number | nu
     id,
     recording,
     scope,
+    draft,
     keptAt: Date.now(),
     timer: setTimeout(() => {
       if (failedRecording === kept) dropFailedRecording();
@@ -196,6 +204,11 @@ export function dropFailedRecording(scope?: string): void {
   changed();
 }
 
+/** Which text of its scope the kept recording was spoken for. */
+export function failedRecordingDraft(): string | null {
+  return failedRecording?.draft ?? null;
+}
+
 /** Whether a failed recording is kept, and for which draft. */
 export function failedRecordingScope(): string | null {
   const kept = failedRecording;
@@ -217,3 +230,6 @@ export function useKeptRecording(scope: string): boolean {
     () => false,
   );
 }
+
+// Only a window that loaded this feature can have account data to forget.
+onAccountTeardown(dropFailedRecording);

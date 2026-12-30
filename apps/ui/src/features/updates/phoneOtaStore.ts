@@ -22,6 +22,7 @@ import {
   type OtaStatus,
   phoneOtaBridge,
 } from "@/lib/platform/phoneOta";
+import { holdsTypedWords } from "@/lib/platform/typedWords";
 import { pushToast } from "@/lib/toast";
 
 /** The staged update already announced, so a reload does not announce it again. */
@@ -144,7 +145,11 @@ export async function startPhoneOta(
   await refresh();
   // From now on a staged interface also arrives at a safe return to the app,
   // not only at a cold start or a tap on Restart.
-  stopSafeApply = watchSafeApply({ document, apply: () => void applyAtSafeReturn() });
+  stopSafeApply = watchSafeApply({
+    document,
+    apply: () => void applyAtSafeReturn(),
+    holdsWords: holdsTypedWords,
+  });
 }
 
 /**

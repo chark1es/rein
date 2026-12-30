@@ -1,8 +1,8 @@
 import { ArrowDownToLineIcon, CircleAlertIcon } from "lucide-react";
 import type { CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
-
 import { Popover } from "@/components/common/Popover";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { formatNumber } from "@/lib/i18n";
 
 import { canCheck, type UpdatePill, updatePill } from "./appUpdateLogic";
@@ -142,7 +142,10 @@ function PillBody({
           disabled={held}
           onClick={requestAppRestart}
         >
-          {pill.kind === "ready" ? t("update.restart") : t("common:tryAgain")}
+          <SwapLabel
+            labels={[t("common:tryAgain"), t("update.restart")]}
+            on={pill.kind === "ready"}
+          />
         </button>
       ) : pill.kind === "not-applied" ? (
         // Checks again; the download that follows ends in "Restart to update".
@@ -160,7 +163,10 @@ function PillBody({
           className="q-btn secondary q-upd-btn"
           onClick={() => void downloadAppUpdate()}
         >
-          {pill.kind === "available" ? t("update.download") : t("common:retry")}
+          <SwapLabel
+            labels={[t("common:retry"), t("update.download")]}
+            on={pill.kind === "available"}
+          />
         </button>
       )}
     </div>

@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { closeThreadFind, openThreadFind } from "@/features/threadFind/store";
+import { ensureNamespaces } from "@/lib/i18n";
 import { clearDrawings, DIAGRAM_MAX_CHARS, type Drawing } from "@/lib/mermaid/drawings";
 import { setTheme } from "@/lib/store/appStore";
 
@@ -19,6 +20,8 @@ vi.mock("@/lib/mermaid/draw", () => {
 
 import { Markdown } from "./Markdown";
 import { MessageThreadContext } from "./MessageMedia";
+
+await ensureNamespaces(["thread"]);
 
 const SOURCE = "flowchart LR\n  A --> B";
 const FENCE = `\`\`\`mermaid\n${SOURCE}\n\`\`\``;

@@ -143,6 +143,7 @@
     "model": "Modelo",
     "permissions": "Permisos",
     "permissionMode": "Modo de permisos",
+    "changingTo": "Cambiando a {{mode}}…",
     "agentManagesMode": "{{mode}} · el agente gestiona su propio modo.",
     "effort": "Esfuerzo de razonamiento",
     "speed": "Velocidad",
@@ -214,6 +215,7 @@
       "textPlaceholder": "Escribe una etiqueta y pulsa Intro",
       "surface": "Superficie de dibujo de {{name}}",
       "saveFailed": "No se pudo guardar el dibujo. Inténtalo de nuevo o cancela.",
+      "unreadable": "Esta imagen no se puede abrir aquí, así que no se puede dibujar en ella. Al cancelar, sigue adjunta tal como está.",
       "tooLarge": "La imagen dibujada ocuparía {{size}}, más del límite de {{limit}}, así que no se guardó. Tus marcas siguen aquí; Cancelar deja la imagen como estaba."
     }
   },

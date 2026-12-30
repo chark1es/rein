@@ -6,14 +6,13 @@
  * person would see. It needs a Chromium (see chromiumSweep.ts).
  */
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { type Browser, chromium, type Page } from "playwright-core";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
-import { sweepChromium, sweepOrSkip, uiRoot } from "@/test/chromiumSweep";
+import { sweepChromium, sweepOrSkip } from "@/test/chromiumSweep";
+import { quietCss } from "@/test/sheets";
 
-const css = readFileSync(join(uiRoot, "src/styles/quiet.css"), "utf8");
+const css = quietCss();
 
 const BODY = `
   <button id="off" role="switch" aria-checked="false"><span id="off-thumb">.</span></button>

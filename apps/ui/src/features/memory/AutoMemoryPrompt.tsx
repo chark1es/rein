@@ -18,7 +18,6 @@ import type { MemorySettingsView } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { pushToast } from "@/lib/toast";
-
 import { importSummary } from "./MemoryTransfer";
 import { sendMemoryTo, useMemory } from "./store";
 import { importMemory } from "./textStore";

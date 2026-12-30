@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { Component, type ReactNode, Suspense } from "react";
+import { Component, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /*
@@ -22,6 +22,19 @@ vi.mock("@/components/pages/SettingsPage", () => {
 vi.mock("@/features/threads/ThreadExtrasDialogs", () => new Promise(() => undefined));
 vi.mock("@/features/newThread/NewThreadView", () => new Promise(() => undefined));
 vi.mock("@/components/thread/ThreadPane", () => new Promise(() => undefined));
+vi.mock("@/features/mcp/McpPage", () => ({ McpPage: () => <p>servers page</p> }));
+vi.mock("@/features/skills/SkillsPage", () => ({ SkillsPage: () => <p>skills page</p> }));
+
+/** Set by a test whose texts do not arrive. */
+const texts = vi.hoisted(() => ({ load: null as (() => Promise<void>[]) | null }));
+vi.mock("@/lib/i18n", async (original) => {
+  const actual = await original<typeof import("@/lib/i18n")>();
+  return {
+    ...actual,
+    namespaceLoads: (names: Parameters<typeof actual.namespaceLoads>[0]) =>
+      texts.load?.() ?? actual.namespaceLoads(names),
+  };
+});
 
 import "@/lib/i18n";
 import {
@@ -32,7 +45,10 @@ import {
 import { closeSideChatAsk, openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openMoveThread } from "@/features/threads/extras";
 import { askToRunSetup } from "@/features/worktrees/worktreeSetup";
+import { recoverFromStaleChunks } from "@/lib/platform/staleChunks";
 import {
+  LibraryPage,
+  LoadedPane,
   lazyPane,
   NewThreadView,
   PaneLoadBoundary,
@@ -41,6 +57,7 @@ import {
   ThreadExtrasDialogs,
   ThreadPane,
   UsagePage,
+  warmOn,
 } from "./lazyPanes";
 
 afterEach(() => {
@@ -240,6 +257,32 @@ function Broken(): never {
   throw new Error("a bug in the screen");
 }
 
+describe("two screens shown one after the other in the same place", () => {
+  it("opens Skills for the first time after MCP servers was opened twice", async () => {
+    const servers = render(<LibraryPage path="/library" />);
+    await screen.findByText("servers page");
+    servers.unmount();
+    // Its code is in by now: it draws at once. Skills has not been asked for yet.
+    const view = render(<LibraryPage path="/library" />);
+    expect(screen.getByText("servers page")).toBeTruthy();
+    view.rerender(<LibraryPage path="/library/skills" />);
+    expect(await screen.findByText("skills page")).toBeTruthy();
+  });
+
+  it("loads the next pane given to it, and forgets the last one's failure", async () => {
+    const first = lazyPane(async () => Hello);
+    await first.preload();
+    const second = lazyPane(async () => () => <p>second</p>);
+    const show = (pane: typeof first) => (
+      <LoadedPane pane={pane} props={{}} fallback={<p>arriving</p>} />
+    );
+    const view = render(show(first));
+    expect(screen.getByText("loaded")).toBeTruthy();
+    view.rerender(show(second));
+    expect(await screen.findByText("second")).toBeTruthy();
+  });
+});
+
 describe("Retry on a screen that did not load", () => {
   function mount(load: () => Promise<typeof Hello | undefined>) {
     const pane = lazyPane(load);
@@ -253,13 +296,29 @@ describe("Retry on a screen that did not load", () => {
         )}
       >
         {(attempt) => (
-          <Suspense key={attempt} fallback={null}>
-            <pane.current />
-          </Suspense>
+          <LoadedPane key={attempt} pane={pane} props={{}} fallback={<p>arriving</p>} />
         )}
       </PaneLoadBoundary>,
     );
   }
+
+  it("draws the screen as soon as its code is there, not 300 ms after its skeleton", async () => {
+    // React keeps a Suspense fallback it has shown for at least 300 ms, so
+    // the screen must not come out of one (ADR-299).
+    const started = performance.now();
+    mount(() => new Promise((resolve) => setTimeout(() => resolve(Hello), 20)));
+    expect(screen.getByText("arriving")).toBeTruthy();
+    await screen.findByText("loaded", undefined, { interval: 5 });
+    expect(performance.now() - started).toBeLessThan(250);
+    expect(screen.queryByText("arriving")).toBeNull();
+  });
+
+  it("draws a screen whose code is already in on its first render", async () => {
+    const pane = lazyPane(async () => Hello);
+    await pane.preload();
+    render(<LoadedPane pane={pane} props={{}} fallback={<p>arriving</p>} />);
+    expect(screen.getByText("loaded")).toBeTruthy();
+  });
 
   it("imports again and draws the screen when the code arrives this time", async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -287,6 +346,38 @@ describe("Retry on a screen that did not load", () => {
     await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
   });
 
+  it("reloads for no text of a screen that was only fetched ahead", async () => {
+    // Its code fails first, its texts later, each telling the window as Vite does.
+    const reload = vi.fn();
+    const host = {
+      addEventListener: window.addEventListener.bind(window),
+      removeEventListener: window.removeEventListener.bind(window),
+      sessionStorage: window.sessionStorage,
+      location: { reload },
+    };
+    window.sessionStorage.clear();
+    const stop = recoverFromStaleChunks(host);
+    const fail = async (after: number) => {
+      await new Promise((resolve) => setTimeout(resolve, after));
+      const error = new Error("404");
+      window.dispatchEvent(
+        Object.assign(new Event("vite:preloadError", { cancelable: true }), { payload: error }),
+      );
+      throw error;
+    };
+    texts.load = () => [fail(20)];
+    const pane = lazyPane(() => fail(0) as Promise<never>, ["ide"]);
+    await expect(pane.preload()).rejects.toThrow("404");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(reload).not.toHaveBeenCalled();
+    // Opened, the same is worth one.
+    await expect(pane.retry()).rejects.toThrow("404");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(reload).toHaveBeenCalledTimes(1);
+    texts.load = null;
+    stop();
+  });
+
   it("leaves any other failure to the boundary above", async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     const pane = lazyPane(async () => Broken);
@@ -295,11 +386,7 @@ describe("Retry on a screen that did not load", () => {
       render(
         <Outer onError={(error) => caught.push(error)}>
           <PaneLoadBoundary retry={pane.retry} failed={() => <p>load failed</p>}>
-            {() => (
-              <Suspense fallback={null}>
-                <pane.current />
-              </Suspense>
-            )}
+            {() => <LoadedPane pane={pane} props={{}} fallback={null} />}
           </PaneLoadBoundary>
         </Outer>,
       );
@@ -325,3 +412,25 @@ class Outer extends Component<
     return this.state.failed ? <p>outer caught it</p> : this.props.children;
   }
 }
+
+describe("warming a screen from the control that opens it", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("loads the code when a pointer or the focus reaches it, and survives a failure", async () => {
+    const preload = vi.fn(async () => {
+      throw new Error("offline");
+    });
+    const warm = warmOn(preload);
+    warm.onPointerEnter();
+    warm.onFocus();
+    await Promise.resolve();
+    expect(preload).toHaveBeenCalledTimes(2);
+  });
+
+  it("loads nothing ahead of a press for someone who saves data", () => {
+    vi.stubGlobal("navigator", { connection: { saveData: true } });
+    const preload = vi.fn(async () => undefined);
+    warmOn(preload).onPointerEnter();
+    expect(preload).not.toHaveBeenCalled();
+  });
+});

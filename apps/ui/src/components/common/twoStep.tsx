@@ -9,6 +9,8 @@ import {
   useState,
 } from "react";
 
+import { focusPlace } from "@/lib/focus";
+
 /**
  * How long nobody may press before the second press counts. Longer than a
  * double click or a double tap; every press inside it starts it again.
@@ -43,7 +45,8 @@ export function useTwoStep<Step extends string>(shown = "") {
   };
 
   const disarm = useCallback(() => {
-    // Cancel goes away with this: the focus stays with the question's button.
+    // Cancel goes away with this: the focus goes back to the button it was
+    // pressed for, whose next press only asks again.
     if (cancel.current !== null && cancel.current === document.activeElement) {
       asking.current?.focus();
     }
@@ -52,8 +55,12 @@ export function useTwoStep<Step extends string>(shown = "") {
 
   useEffect(() => {
     void shown;
-    disarm();
-  }, [shown, disarm]);
+    // What it is about changed: the focus stays beside the button, not on it.
+    if (cancel.current !== null && cancel.current === document.activeElement) {
+      focusPlace(asking.current);
+    }
+    setArmed(null);
+  }, [shown]);
   useEffect(
     () => () => {
       if (pause.current !== null) clearTimeout(pause.current);

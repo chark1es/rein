@@ -12,6 +12,8 @@
  * WebKit sends `touchcancel` and the swipe ends.
  */
 
+import { haptic } from "./haptic";
+
 /** How far from the left edge a swipe may begin. */
 export const EDGE_PX = 24;
 /** How far a finger moves before its direction is judged. */
@@ -50,6 +52,7 @@ type Swipe = {
   trail: Point[];
   /** Drawn once the drag is known to be a swipe back. */
   chevron: HTMLElement | null;
+  signalled: boolean;
   /** Stops listening on the element the finger went down on. */
   release: () => void;
 };
@@ -183,6 +186,7 @@ export function installEdgeSwipe({
       time: event.timeStamp,
       trail: [{ x: touch.clientX, time: event.timeStamp }],
       chevron: null,
+      signalled: false,
       release: () => {
         target.removeEventListener("touchmove", onMove as EventListener);
         target.removeEventListener("touchend", onEnd as EventListener);
@@ -211,6 +215,10 @@ export function installEdgeSwipe({
     }
     follow(swipe.trail, { x: touch.clientX, time: event.timeStamp });
     drawChevron(swipe.chevron, dx);
+    if (dx >= COMMIT_PX && !swipe.signalled) {
+      swipe.signalled = true;
+      haptic("selection");
+    }
   };
 
   const onEnd = (event: TouchEvent) => {

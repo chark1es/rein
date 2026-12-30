@@ -23,7 +23,7 @@ import { MessageAttachments } from "./MessageAttachments";
 import { createUploadSnapshot } from "./upload";
 import type { AttachmentDraft } from "./use-attachments";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "thread"]);
 
 beforeAll(installPopupStubs);
 afterEach(cleanup);
@@ -73,5 +73,35 @@ describe("attachments while their bytes load", () => {
     );
     // Upload progress is the action the person started, so it stays words.
     expect(screen.getByText(/Uploading/)).toBeTruthy();
+  });
+});
+
+describe("a picture this browser cannot read", () => {
+  const file = new File(["<html>"], "shot.png", { type: "image/png" });
+  const task = (previewUrl: string) =>
+    ({
+      key: "k1",
+      file,
+      snapshot: createUploadSnapshot(file.size),
+      failure: null,
+      invalid: null,
+      previewUrl,
+    }) as unknown as AttachmentDraft;
+  const tray = (previewUrl: string) => (
+    <AttachmentTray tasks={[task(previewUrl)]} onRemove={vi.fn()} onRetry={vi.fn()} />
+  );
+  const draw = () => screen.queryByRole("button", { name: "Draw on shot.png" });
+
+  it("offers no drawing on it, until another file takes its place", () => {
+    const view = render(tray("blob:broken"));
+    expect(draw()).not.toBeNull();
+    fireEvent.error(view.container.querySelector("img") as HTMLImageElement);
+    expect(draw()).toBeNull();
+    expect(view.container.querySelector("img")).toBeNull();
+    expect(screen.getByText("shot.png")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Remove shot.png" })).toBeTruthy();
+
+    view.rerender(tray("blob:good"));
+    expect(draw()).not.toBeNull();
   });
 });

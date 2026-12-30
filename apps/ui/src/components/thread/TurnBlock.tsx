@@ -1,3 +1,5 @@
+import "@/styles/threadDetails.css";
+
 import type { TFunction } from "i18next";
 import {
   CheckIcon,
@@ -16,7 +18,10 @@ import {
 import { memo, type ReactNode, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
+import { HeldButton } from "@/components/ui/tips";
+import { Tip } from "@/components/ui/tooltip";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
 import { goalPromptKind, isGoalPromptItem } from "@/features/goals/goalItems";
@@ -28,11 +33,11 @@ import { ReadAloudButton } from "@/features/voice/ReadAloudButton";
 import type { AgentState, PlanStep, ProviderRetry, ThreadSummary } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { useSmoothText } from "@/hooks/use-smooth-text";
-import { agentStateIsActive, glyphForAgentState } from "@/lib/agent";
+import { agentStateIsActive, glyphForAgentState } from "@/lib/agentGlyph";
 import { harnessLabel } from "@/lib/entities";
 import { forkableTurn } from "@/lib/fork";
 import { absoluteTime } from "@/lib/format";
-import { formatDuration } from "@/lib/i18n";
+import { formatDuration } from "@/lib/i18n/durations";
 import { forkThread } from "@/lib/store/appStore";
 import type {
   HarnessSwitchItem,
@@ -43,10 +48,12 @@ import type {
   ToolItem,
   TurnItem,
 } from "@/lib/store/projection";
-import { harnessUpdateWait, isLegacyHookNotice, localizeThreadError } from "@/lib/threadErrors";
+import { harnessUpdateWait, isLegacyHookNotice } from "@/lib/threadErrors";
+import { localizeThreadError } from "@/lib/threadErrorText";
 import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
+import { AnsweredQuestion } from "./AnsweredQuestion";
 import { CompactionRow } from "./CompactionRow";
 import { Markdown } from "./Markdown";
 import { MessageCopyButton, MessageShareButton } from "./MessageActions";
@@ -117,9 +124,11 @@ function TurnMenu({
   const { t } = useTranslation("thread");
   return (
     <Menu>
-      <MenuTrigger className={className} aria-label={label} title={label}>
-        <MoreHorizontalIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-      </MenuTrigger>
+      <Tip lazy label={label}>
+        <MenuTrigger className={className} aria-label={label}>
+          <MoreHorizontalIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        </MenuTrigger>
+      </Tip>
       <MenuContent align="end" className="w-44">
         <MenuItem icon={<GitForkIcon />} onSelect={() => void forkThread(threadId, turnId)}>
           {t("turn.forkFromHere")}
@@ -158,7 +167,7 @@ function GoalPromptRow({ item, at }: { item: MessageItem; at: string }) {
             aria-expanded={open}
             onClick={() => setOpen((value) => !value)}
           >
-            {open ? t("turn.goalPrompt.hide") : t("turn.goalPrompt.show")}
+            <SwapLabel labels={[t("turn.goalPrompt.show"), t("turn.goalPrompt.hide")]} on={open} />
           </button>
         ) : null}
         <span className="when">{absoluteTime(at)}</span>
@@ -203,16 +212,15 @@ const UserMessage = memo(function UserMessage({
         {item.text ? <MessageCopyButton text={item.text} /> : null}
         <span>{absoluteTime(at)}</span>
         {onEdit ? (
-          <button
-            type="button"
+          <HeldButton
             className="q-btn ghost q-edit-here q-inline-end"
-            disabled={Boolean(editDisabledReason)}
-            title={editDisabledReason ?? t("turn.editHint")}
+            reason={editDisabledReason ?? null}
+            tip={t("turn.editHint")}
             onClick={() => onEdit(item)}
           >
             <PencilLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             {t("turn.editFromHere")}
-          </button>
+          </HeldButton>
         ) : null}
       </div>
     </div>
@@ -428,7 +436,9 @@ const Item = memo(function Item({
     case "tool":
       return <ToolCard toolCall={item.toolCall} scope={toolScope(threadId, turnId)} />;
     case "approval":
-      return null;
+      return item.answers ? (
+        <AnsweredQuestion item={item} answers={item.answers} scope={toolScope(threadId, turnId)} />
+      ) : null;
     case "limit":
       return <LimitItemView resetAt={item.resetAt} autoResume={item.autoResume} />;
     case "delegated":
@@ -662,10 +672,11 @@ function TurnBlockView({
       toolGroup.push(item);
       continue;
     }
-    // An approval renders nothing here (it has its own card), and neither
-    // does a reply with no words (a blank line a harness sent between two
-    // tool calls), so neither splits one run of calls into two folds.
-    if (item.kind === "approval") continue;
+    // An approval renders nothing here (it has its own card) until it is a
+    // question with an answer, and neither does a reply with no words (a blank
+    // line a harness sent between two tool calls), so neither splits one run
+    // of calls into two folds.
+    if (item.kind === "approval" && !item.answers) continue;
     if (item.kind === "message" && item.role === "assistant" && item.text.trim() === "") continue;
     // The wait for an update is over once its turn has ended (ADR-227).
     if (item.kind === "error" && turn.status !== "running" && harnessUpdateWait(item.message)) {

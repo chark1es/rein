@@ -4,7 +4,10 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetTurnDiffs } from "@/features/changes/diffCache";
 import type { ClientRequest, FsTurnChanges, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { type DiffsWanted, REFRESH_MS, usePanelChanges } from "./usePanelChanges";
+
+await ensureNamespaces(["thread"]);
 
 type Tool = { kind: "tool"; toolCall: { status: string } };
 

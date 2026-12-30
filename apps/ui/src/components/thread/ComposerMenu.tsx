@@ -141,7 +141,7 @@ type MenuRowProps = {
   /** How many rows there are, when not all are drawn. */
   total: number | undefined;
   onSelect: (index: number) => void;
-  onPoint: (index: number) => void;
+  onPoint: (index: number, event: MouseEvent) => void;
 };
 
 /**
@@ -164,13 +164,7 @@ const MenuRow = memo(function MenuRow({
     "aria-selected": active,
     "aria-setsize": total,
     "aria-posinset": total === undefined ? undefined : index + 1,
-    // A pointer that moved picks the row. One at rest does not: rows that open
-    // or scroll under it would otherwise change what Enter inserts. Some
-    // browsers report that as a move by nothing.
-    onMouseMove: (event: MouseEvent) => {
-      if (active || (event.movementX === 0 && event.movementY === 0)) return;
-      onPoint(index);
-    },
+    onMouseMove: (event: MouseEvent) => onPoint(index, event),
     onMouseDown: (event: MouseEvent) => event.preventDefault(),
     onClick: () => onSelect(index),
   } as const;
@@ -290,11 +284,22 @@ export function ComposerMenu({
     if (total === undefined || scrollHeight - scrollTop - clientHeight > MENU_PAGE_MARGIN) return;
     setDrawn({ list: listKey, count: wanted + MENU_PAGE });
   };
-  const handlers = useLatest({ onSelect, onHighlight });
+  const handlers = useLatest({ onSelect, onHighlight, activeIndex });
   const select = useCallback((index: number) => handlers.current.onSelect(index), []);
   /** The highlight came from the pointer: its row is under it, and stays there. */
   const pointed = useRef(false);
-  const point = useCallback((index: number) => {
+  /** Where the pointer last was, on the screen. */
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  // A pointer that moved picks the row. One at rest does not: rows that open or
+  // scroll under it would otherwise change what Enter inserts. Some browsers
+  // report that as a move to the same place, so the first report says only
+  // where the pointer is; `movementX` is not filled in everywhere.
+  const point = useCallback((index: number, event: MouseEvent) => {
+    const before = pointer.current;
+    const now = { x: event.screenX, y: event.screenY };
+    pointer.current = now;
+    if (before === null || (before.x === now.x && before.y === now.y)) return;
+    if (handlers.current.activeIndex === index) return;
     pointed.current = true;
     handlers.current.onHighlight(index);
   }, []);

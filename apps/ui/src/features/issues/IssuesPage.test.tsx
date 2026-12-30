@@ -16,6 +16,7 @@ import type {
   ResponseBody,
   SavedIssueFilter,
 } from "@/gen";
+import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { goBack } from "@/lib/platform/goBack";
 
@@ -117,7 +118,10 @@ const mock = vi.hoisted(() => {
     localHostId: "host_local",
     /** Whether the client in use finished its handshake. */
     handshaken: true,
-    ui: { selectedThreadId: "th_1" },
+    ui: {
+      selectedThreadId: "th_1",
+      route: { kind: "inbox" } as { kind: string; surface?: string },
+    },
     // The project list has been read; the page waits for it before listing.
     loaded: true,
     projects: [
@@ -596,6 +600,7 @@ const mock = vi.hoisted(() => {
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   getClient: () => mock.inUse.client,
+  getState: () => mock.state,
   onClientChange: (listener: () => void) => mock.follow(mock.changed, listener),
   currentConnectionReady: () =>
     mock.state.handshaken ? { machineId: null, daemonMachineId: null } : null,
@@ -610,6 +615,7 @@ vi.mock("@/features/projects/store", () => ({
 import { pushToast } from "@/lib/store/appStore";
 import { IssuesPage } from "./IssuesPage";
 import { forgetIssueEdits } from "./issueEdits";
+import { resetIssuesMemory } from "./pageMemory";
 import { issueCapabilitiesFor, linearIssueRow } from "./store";
 
 // The screen's own production preload list, not a hand-written superset.
@@ -679,6 +685,8 @@ beforeEach(() => {
   // Hidden projects and account choices are stored per browser; a test that
   // hides one must not change what the next test sees.
   window.localStorage.clear();
+  resetIssuesMemory();
+  mock.state.ui.route = { kind: "inbox" };
   mock.request.mockReset();
   mock.request.mockImplementation(mock.defaultRequest);
   resetTracker();
@@ -1242,6 +1250,40 @@ describe("the Issues page", () => {
     ).toBe(true);
   });
 
+  it("keeps the loaded comments through the read after a refused edit, and when it fails", async () => {
+    resetTracker({ commentsCursor: "2" });
+    await openIssue();
+    fireEvent.click(await screen.findByRole("button", { name: "Load more comments" }));
+    await screen.findByText("Also on Linux.");
+    const refuse = (failing: string | null) =>
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        if (request.type === "forge_update_issue") {
+          throw new ReinRequestError(protoError("conflict", "Somebody changed the title."));
+        }
+        if (request.type === failing) throw new Error("the tracker is briefly unavailable");
+        return mock.defaultRequest(request);
+      });
+    const reads = () => requestsOfType("forge_get_issue").length;
+    const edit = (title: string) => {
+      const field = screen.getByLabelText("Issue title");
+      fireEvent.change(field, { target: { value: title } });
+      fireEvent.blur(field);
+    };
+    refuse(null);
+    const before = reads();
+    edit("Mine");
+    await waitFor(() => expect(reads()).toBe(before + 1));
+    await waitFor(() => expect(screen.getByRole("article").getAttribute("aria-busy")).toBeNull());
+    expect(screen.getByText("Reproduced.")).toBeTruthy();
+    expect(screen.getByText("Also on Linux.")).toBeTruthy();
+
+    refuse("forge_get_issue");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/briefly unavailable/)).toBeTruthy();
+    expect(screen.getByText("Also on Linux.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+
   it("offers no reason or mentions filter where the tracker cannot honour them", async () => {
     const gitlabRepo: ForgeRepoRef = {
       forge: "gitlab",
@@ -1269,7 +1311,8 @@ describe("the Issues page", () => {
     render(<IssuesPage />);
     await screen.findByText("#12");
     expect(screen.queryByRole("radio", { name: "Mentioning me" })).toBeNull();
-    await openIssue();
+    fireEvent.click(screen.getByRole("button", { name: /Dark mode flickers/ }));
+    await screen.findByLabelText("Issue title");
     expect(screen.queryByLabelText("Close reason")).toBeNull();
   });
 
@@ -1277,6 +1320,8 @@ describe("the Issues page", () => {
     for (const forge of ["gitlab", "gitea", "azure_devops"] as const) {
       mock.request.mockClear();
       cleanup();
+      // Each is a computer of its own: the rows of the one before would be drawn first.
+      resetIssuesMemory();
       const base =
         forge === "gitlab"
           ? "https://gitlab.com"
@@ -1659,6 +1704,84 @@ describe("issue paging", () => {
     mock.state.failPage2 = false;
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
     expect(await screen.findByText("Stale page row")).toBeTruthy();
+  });
+
+  describe("behind an issue that is changed", () => {
+    /** Three pages of one row each, and what was read of them. */
+    function threePages() {
+      resetTracker({ hasMore: { widget: true } });
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        const answer = await mock.defaultRequest(request);
+        if (request.type !== "forge_list_issues" || answer.type !== "forge_issues") return answer;
+        const summary = mock.issue(request.repo, `Row ${request.page}`).summary;
+        return request.page === 1
+          ? { ...answer, has_more: true }
+          : {
+              ...answer,
+              issues: [{ ...summary, number: 100 + request.page }],
+              has_more: request.page < 4,
+            };
+      });
+    }
+    const pagesRead = () =>
+      requestsOfType("forge_list_issues").map((value) =>
+        value.type === "forge_list_issues" ? value.page : null,
+      );
+    const more = () => fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    /** Saves another title, which reads the list again. */
+    function rename(title: string) {
+      const field = screen.getByLabelText("Issue title");
+      fireEvent.change(field, { target: { value: title } });
+      fireEvent.blur(field);
+    }
+    async function openWithPages() {
+      threePages();
+      await openIssue();
+      more();
+      await screen.findByText("Row 2");
+      more();
+      await screen.findByText("Row 3");
+      expect(pagesRead()).toEqual([1, 2, 3]);
+    }
+
+    it("reads as many pages again, with the rows on screen until then", async () => {
+      await openWithPages();
+      let release = () => {};
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mock.state.page1Gate = { repo: "widget", promise };
+      rename("Another title");
+      await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 1]));
+      expect(screen.getByText("Row 3")).toBeTruthy();
+      release();
+      await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 1, 2, 3]));
+      await act(async () => undefined);
+      expect(screen.getAllByText("Row 3")).toHaveLength(1);
+    });
+
+    it("keeps a page that was on its way when the list was read again", async () => {
+      await openWithPages();
+      let release = () => {};
+      mock.state.page2Gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      more();
+      await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 4]));
+      rename("Another title");
+      await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 4, 1, 2]));
+      release();
+      await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 4, 1, 2, 3, 4]));
+      expect(await screen.findAllByText("Row 4")).toHaveLength(1);
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Load more" })).toBeNull());
+    });
+
+    it("reads no tracker again for a link", async () => {
+      await openWithPages();
+      fireEvent.click(screen.getByRole("button", { name: /Link to this thread/ }));
+      expect(await screen.findByRole("button", { name: /Unlink/ })).toBeTruthy();
+      expect(pagesRead()).toEqual([1, 2, 3]);
+    });
   });
 
   it("drops a page that arrives after its project is hidden", async () => {
@@ -2520,6 +2643,85 @@ describe("filing an issue", () => {
     expect(requestsOfType("forge_create_issue")).toHaveLength(0);
   });
 
+  /** The project's Linear team, as it is mapped by now. */
+  const team = (id: string, name: string) => [
+    { ...ENG_TEAM.mappings[0], team_id: id, team_key: name.slice(0, 3), team_name: name },
+  ];
+  const openLinear = async () => {
+    render(<IssuesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Overlap" } });
+    return dialog;
+  };
+  const create = (dialog: HTMLElement) =>
+    within(dialog).getByRole<HTMLButtonElement>("button", { name: "Create issue" });
+
+  it("sends nothing to a team an earlier visit left, and asks about the one there is now", async () => {
+    resetTracker({ ...ENG_TEAM, repos: {} });
+    await openLinear();
+    cleanup();
+
+    mock.state.mappings = team("team_2", "Design");
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "linear_project_teams") await answered;
+      return mock.defaultRequest(request);
+    });
+    const dialog = await openLinear();
+    expect(create(dialog).disabled).toBe(true);
+    // Enter in the title goes the same way as the button.
+    fireEvent.keyDown(within(dialog).getByLabelText("Title"), { key: "Enter" });
+    await act(async () => answer());
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("has changed");
+    expect(create(dialog).disabled).toBe(true);
+    expect(requestsOfType("linear_create_issue")).toHaveLength(0);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Use / }));
+    await waitFor(() => expect(create(dialog).disabled).toBe(false));
+    fireEvent.click(create(dialog));
+    await waitFor(() => expect(requestsOfType("linear_create_issue")).toHaveLength(1));
+  });
+
+  it("files with the computer that checked the team, whichever is in front by then", async () => {
+    resetTracker({ ...ENG_TEAM, repos: {} });
+    const dialog = await openLinear();
+    await waitFor(() => expect(create(dialog).disabled).toBe(false));
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "linear_project_teams") await answered;
+      return mock.defaultRequest(request);
+    });
+    fireEvent.click(create(dialog));
+    const other = vi.fn(mock.defaultRequest);
+    act(() => {
+      mock.inUse.client = { ...mock.client, request: other };
+      for (const listener of [...mock.changed]) listener();
+    });
+    await act(async () => answer());
+    await waitFor(() => expect(requestsOfType("linear_create_issue")).toHaveLength(1));
+    expect(other.mock.calls.some(([request]) => request.type === "linear_create_issue")).toBe(
+      false,
+    );
+  });
+
+  it("asks again when the team changed while the dialog was open", async () => {
+    resetTracker({ ...ENG_TEAM, repos: {} });
+    const dialog = await openLinear();
+    await waitFor(() => expect(create(dialog).disabled).toBe(false));
+    mock.state.mappings = team("team_2", "Design");
+    fireEvent.click(create(dialog));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("nothing was sent");
+    expect(requestsOfType("linear_create_issue")).toHaveLength(0);
+    expect(within(dialog).getByLabelText<HTMLInputElement>("Title").value).toBe("Overlap");
+  });
+
   it("is not offered by a daemon or tracker that cannot file one", async () => {
     // An older daemon sends no `create` field at all.
     const older = issueCapabilities();
@@ -2636,5 +2838,187 @@ describe("Jira on the issues page", () => {
     expect(await screen.findByText("GitHub · alice")).toBeTruthy();
     expect(screen.queryByText("unknown request")).toBeNull();
     expect(screen.queryByText(/^Jira/)).toBeNull();
+  });
+});
+
+describe("a change that is no longer about what is on screen", () => {
+  it("is not sent once another computer is in front", async () => {
+    mock.state.linked = false;
+    await openIssue();
+    const other = vi.fn(mock.defaultRequest);
+    // The page has not drawn that yet: its buttons are still on.
+    mock.inUse.client = { ...mock.client, request: other };
+    vi.mocked(pushToast).mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Close issue" }));
+    fireEvent.click(screen.getByRole("button", { name: /Link/ }));
+    fireEvent.change(screen.getByLabelText("New comment"), { target: { value: "Here" } });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    fireEvent.change(screen.getByLabelText("Issue title"), { target: { value: "Another" } });
+    fireEvent.blur(screen.getByLabelText("Issue title"));
+    await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(4));
+    for (const request of [mock.request, other]) {
+      const types = request.mock.calls.map(([body]) => (body as ClientRequest).type);
+      for (const write of ["forge_update_issue", "link_issue", "forge_comment_issue"]) {
+        expect(types).not.toContain(write);
+      }
+    }
+    // The words are still there.
+    expect(screen.getByLabelText<HTMLTextAreaElement>("New comment").value).toBe("Here");
+  });
+
+  describe("asks one computer for every page, whichever is in front by the next", () => {
+    /** Another computer comes to the front as `first` answers; the page has not drawn that yet. */
+    function switchAfter(first: (request: ClientRequest) => boolean, refuse = false) {
+      const other = vi.fn(mock.defaultRequest);
+      mock.request.mockClear();
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        if (refuse && request.type === "forge_update_issue") {
+          throw new ReinRequestError(protoError("conflict", "Somebody changed the title."));
+        }
+        const answer = await mock.defaultRequest(request);
+        if (first(request)) mock.inUse.client = { ...mock.client, request: other };
+        return answer;
+      });
+      const field = screen.getByLabelText("Issue title");
+      fireEvent.change(field, { target: { value: "Mine" } });
+      fireEvent.blur(field);
+      return other;
+    }
+
+    it("for an issue's comments", async () => {
+      resetTracker({ commentsCursor: "2" });
+      await openIssue();
+      fireEvent.click(await screen.findByRole("button", { name: "Load more comments" }));
+      await screen.findByText("Also on Linux.");
+      const other = switchAfter(
+        (request) => request.type === "forge_list_issue_comments" && request.cursor === null,
+        true,
+      );
+      await waitFor(() =>
+        expect(
+          requestsOfType("forge_list_issue_comments").map(
+            (value) => value.type === "forge_list_issue_comments" && value.cursor,
+          ),
+        ).toEqual([null, "2"]),
+      );
+      expect(other).not.toHaveBeenCalled();
+    });
+
+    it("for the list", async () => {
+      resetTracker({ hasMore: { widget: true } });
+      await openIssue();
+      fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+      await screen.findByText("Stale page row");
+      const other = switchAfter(
+        (request) => request.type === "forge_list_issues" && request.page === 1,
+      );
+      await waitFor(() =>
+        expect(
+          requestsOfType("forge_list_issues").map(
+            (value) => value.type === "forge_list_issues" && value.page,
+          ),
+        ).toEqual([1, 2]),
+      );
+      expect(other).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe("a second visit", () => {
+  /** Holds one request type until it is let go. */
+  function hold(type: ClientRequest["type"]) {
+    const waiting: Array<() => void> = [];
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === type) await new Promise<void>((resolve) => waiting.push(resolve));
+      return mock.defaultRequest(request);
+    });
+    return () =>
+      act(async () => {
+        for (const go of waiting.splice(0)) go();
+      });
+  }
+
+  it("draws the last rows, filter and search at once, and says they are read again", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("#12");
+    fireEvent.click(screen.getByRole("radio", { name: "Closed" }));
+    await screen.findByText("#12");
+    cleanup();
+
+    const go = hold("forge_list_issues");
+    render(<IssuesPage />);
+    expect(screen.getByText("#12")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Closed" }).getAttribute("aria-checked")).toBe("true");
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Refreshing…"));
+    await waitFor(() => expect(requestsOfType("forge_list_issues").length).toBeGreaterThan(2));
+    await go();
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    expect(screen.getByText("#12")).toBeTruthy();
+  });
+
+  it("shows an issue read before at once, with nothing to change until it is read again", async () => {
+    await openIssue();
+    cleanup();
+    const go = hold("forge_get_issue");
+    render(<IssuesPage />);
+    fireEvent.click(screen.getByRole("button", { name: /Dark mode flickers/ }));
+    expect(screen.getByText("The list flashes.")).toBeTruthy();
+    expect(screen.queryByLabelText("Issue title")).toBeNull();
+    expect(screen.queryByLabelText("New comment")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Close issue" })).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: /Link/ }).disabled).toBe(true);
+    await go();
+    expect(await screen.findByLabelText("Issue title")).toBeTruthy();
+  });
+
+  it("opens an issue never read before with its row's title", async () => {
+    render(<IssuesPage />);
+    const row = await screen.findByRole("button", { name: /Dark mode flickers/ });
+    hold("forge_get_issue");
+    fireEvent.click(row);
+    expect(screen.getByRole("heading", { name: "Dark mode flickers" })).toBeTruthy();
+  });
+
+  it("drops rows of an account that may do something else now", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("#12");
+    cleanup();
+    mock.state.accounts = [account({ scopes: ["read"] })];
+    hold("forge_list_issues");
+    render(<IssuesPage />);
+    expect(screen.getByText("#12")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText("#12")).toBeNull());
+  });
+
+  it.each([
+    ["keeps the open issue when only the layout changes", "issues", true],
+    ["starts at the list after a visit elsewhere", "usage", false],
+  ])("%s", async (_what, surface, kept) => {
+    await openIssue();
+    mock.state.ui.route = { kind: "placeholder", surface };
+    cleanup();
+    render(<IssuesPage />);
+    const title = () => screen.queryByRole("heading", { name: "Dark mode flickers" });
+    expect(title() !== null).toBe(kept);
+  });
+
+  it("asks at most four projects for their remote at once", async () => {
+    resetTracker({
+      projects: Array.from({ length: 9 }, (_, index) => ({
+        id: `proj_${index}`,
+        host: "host_local",
+        path: `/work/${index}`,
+        name: `p${index}`,
+        created_at: "2026-01-01T00:00:00Z",
+        git: true,
+      })),
+    });
+    const go = hold("forge_detect_repo");
+    render(<IssuesPage />);
+    await waitFor(() => expect(requestsOfType("forge_detect_repo")).toHaveLength(4));
+    await act(async () => undefined);
+    expect(requestsOfType("forge_detect_repo")).toHaveLength(4);
+    await go();
+    await waitFor(() => expect(requestsOfType("forge_detect_repo")).toHaveLength(8));
   });
 });

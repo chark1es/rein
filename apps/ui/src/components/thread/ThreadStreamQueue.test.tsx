@@ -116,7 +116,7 @@ vi.mock("@tanstack/react-virtual", () => ({
 
 import { ThreadStream } from "./ThreadStream";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 describe("ThreadStream queue rows", () => {
   afterEach(() => cleanup());

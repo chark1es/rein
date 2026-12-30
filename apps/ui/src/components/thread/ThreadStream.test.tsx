@@ -6,7 +6,7 @@ import type { StreamTurn } from "@/lib/store/projection";
 import { nextTurnIndex, PendingTurn, ThreadReceipt } from "./ThreadStream";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 const usage: Usage = {
   input_tokens: 0,

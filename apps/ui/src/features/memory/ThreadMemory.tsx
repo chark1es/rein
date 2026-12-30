@@ -3,6 +3,7 @@ import { BookMarkedIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import type { Memory, MemoryInjection } from "@/gen";
@@ -10,16 +11,10 @@ import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatNumber } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { markNotRelevant, setThreadMemoryDisabled } from "./changes";
 import { reasonLabel } from "./labels";
 import { openMemory } from "./routes";
-import {
-  loadThreadMemory,
-  markNotRelevant,
-  setThreadMemoryDisabled,
-  useMemory,
-  useMemoryCanWrite,
-  useMemoryOn,
-} from "./store";
+import { loadThreadMemory, useMemory, useMemoryCanWrite, useMemoryOn } from "./store";
 
 /**
  * The thread's quiet memory indicator under the composer: how many memories
@@ -51,7 +46,11 @@ function Indicator({ threadId }: { threadId: string }) {
     <Popover>
       <PopoverTrigger className={cn("q-mem-ind", view?.disabled && "off")} aria-label={label}>
         <BookMarkedIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        <span className="lbl">{view?.disabled ? t("thread.offShort") : t("thread.short")}</span>
+        <SwapLabel
+          className="lbl"
+          labels={[t("thread.short"), t("thread.offShort")]}
+          on={view?.disabled === true}
+        />
         {view && !view.disabled && count > 0 ? (
           <span className="q-num ct">{formatNumber(count)}</span>
         ) : null}

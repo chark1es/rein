@@ -70,3 +70,23 @@ describe("the Android app's permissions", () => {
     );
   });
 });
+
+describe("keeping the Android page alive", () => {
+  it("handles display and navigation changes in the same activity", () => {
+    const changes = MANIFEST.match(/android:configChanges="([^"]+)"/)?.[1]?.split("|");
+    expect(changes).toEqual(expect.arrayContaining(["density", "layoutDirection", "navigation"]));
+  });
+
+  it("puts the task away before the default Back could finish it on Android 8 to 11", () => {
+    const source = readFileSync(
+      resolve(
+        __dirname,
+        "../../../../mobile/native/android/app/src/main/java/dev/spwnd/rein/MainActivity.kt",
+      ),
+      "utf8",
+    );
+    expect(source).toMatch(
+      /SDK_INT < Build.VERSION_CODES.S && moveTaskToBack\(true\)\) return\s+isEnabled = false/,
+    );
+  });
+});

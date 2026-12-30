@@ -7,7 +7,6 @@
  */
 
 import { useSyncExternalStore } from "react";
-import { clearBlobCache } from "@/features/attachments/blobCache";
 import {
   DEMO_CONNECT_URL,
   enterDemoMode,
@@ -19,8 +18,7 @@ import {
 import {
   deregisterDeviceAlertsOnSignOut,
   forgetDeviceAlertsOfDeletedAccount,
-} from "@/features/notifications/devicePush";
-import { dropFailedRecording } from "@/features/voice/dictationStore";
+} from "@/features/notifications/pushRegistration";
 import type {
   ConnectDevice,
   ConnectDeviceKind,
@@ -33,7 +31,7 @@ import type {
   PairScope,
   ProviderInfo,
 } from "@/gen";
-import { CREDENTIALS_CHANGED_EVENT } from "@/lib/client/client";
+import { CREDENTIALS_CHANGED_EVENT, NETWORK_CHANGED_EVENT } from "@/lib/client/client";
 import { createMachineClient, MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
 import {
   onRelayMachineRenamed,
@@ -52,6 +50,7 @@ import {
 } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import { APP_REDIRECT } from "@/lib/legacy";
+import { haptic } from "@/lib/platform/haptic";
 import {
   hostedKeepsOwnRelay,
   hostedRelayUrl,
@@ -74,6 +73,7 @@ import {
 } from "@/lib/platform/sessionState";
 import { listenOnShell } from "@/lib/platform/tauri";
 import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
+import { clearSearchHistory } from "@/lib/searchHistory";
 import { forgetSpareBytes } from "@/lib/spareBytes";
 import {
   bringMachineToFront,
@@ -88,12 +88,15 @@ import {
   restartConnection,
 } from "@/lib/store/appStore";
 import {
+  type AskedAccount,
+  askedAccount,
   forgetRemovedMachines,
   forgetSavedTarget,
   forgetSavedThreads,
 } from "@/lib/store/cache/instance";
 import { onComputerNamed } from "@/lib/store/computerNamed";
 import { LOCAL_MACHINE, machineIdOf as machineIdOfKey, machineKeyFor } from "@/lib/store/machines";
+import { runAccountTeardowns } from "./accountTeardown";
 import {
   type ActiveRemote,
   clearActiveRemote,
@@ -133,7 +136,13 @@ import { connectionOf, keyForMachine, ownMachineIdOf } from "./machineStatus";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
 import { DEFAULT_PAIR_SCOPES, orderedScopes } from "./pairingScopes";
 import { type RemoteError, RemoteFailure, remoteErrorText, toRemoteError } from "./remoteError";
-import { addMachineBack, clearRemovedMachines, removeMachineHere } from "./removedMachines";
+import {
+  addMachineBack,
+  clearRemovedMachines,
+  removedMachines,
+  removeMachineHere,
+} from "./removedMachines";
+import { clearSavedMachines, forgetSavedMachine, savedMachineIds } from "./savedMachines";
 import { CREDENTIALS_SECRET } from "./secretStore";
 import {
   currentConnectClient,
@@ -141,6 +150,7 @@ import {
   resetConnectSession,
   setConnectClient,
 } from "./session";
+import { clearTicketMachines, ticketMachineIds } from "./sessionTickets";
 import {
   noteMachineSwitch,
   noteMachines,
@@ -968,10 +978,17 @@ async function consumePendingDeepLinks(): Promise<void> {
   if (oidc) await finishCallback(new URLSearchParams(oidc), { deepLink: true });
 }
 
-/** Connect machines whose resume tickets were issued to the current key. */
+/**
+ * Connect machines whose resume tickets were issued to the current key, also
+ * before the account was read: the ones this device keeps a ticket for, the
+ * ones dialed from the last launch's record, and the ones removed here since.
+ */
 function knownMachineIds(): string[] {
   const state = remoteStore.getState();
   const ids = new Set([...state.machines, ...state.linkedMachines].map((machine) => machine.id));
+  for (const id of [...ticketMachineIds(), ...savedMachineIds(), ...removedMachines()]) {
+    ids.add(id);
+  }
   const active = readActiveRemote();
   if (active) ids.add(active.machineId);
   return [...ids];
@@ -1178,6 +1195,8 @@ export async function refresh(): Promise<boolean> {
   const syncSession = librarySyncSessionOf(client);
   const syncRead = syncSession.generation;
   try {
+    // Settings alone shows them: nothing else waits for this read.
+    const pairingsRead = client.listPairings().catch(() => [] as PairingInfo[]);
     const mePromise = client.me();
     const rest = Promise.all([
       client.machines(),
@@ -1185,7 +1204,6 @@ export async function refresh(): Promise<boolean> {
       // rows; the full list feeds the machine picker. Presence is an extra: a
       // proof or relay failure here must not throw away the account refresh.
       client.linkedMachines().catch(() => null as LinkedMachines | null),
-      client.listPairings().catch(() => [] as PairingInfo[]),
     ]);
     // `/v1/me` may fail first (a revoked device), or say this device waits for
     // approval; either way `rest` is never awaited, and its own refusal must
@@ -1196,6 +1214,7 @@ export async function refresh(): Promise<boolean> {
     // one of them, or a sign-out). Writing this answer now would put a
     // signed-out store back to signed in with no credentials behind it.
     if (currentConnectClient() !== client) return false;
+    if (read.seq <= lastClaimRead) return againAfterClaim(refresh);
     if (read.seq <= lastRemovalRead) return true;
     const device =
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
@@ -1219,13 +1238,14 @@ export async function refresh(): Promise<boolean> {
       });
       return true;
     }
-    const [machines, linked, pairings] = await rest;
+    const [machines, linked] = await rest;
     if (currentConnectClient() !== client) return false;
+    if (read.seq <= lastClaimRead) return againAfterClaim(refresh);
     if (read.seq <= lastRemovalRead) return true;
     const fresh = machineReadIsFresh(read);
     if (fresh) {
       noteMachines(machines);
-      forgetGoneMachines(machines, linked);
+      forgetGoneMachines(machines, linked, read.account);
       refreshActiveAddresses(machines);
       followTrustedKey(client, machines, me.devices);
     }
@@ -1238,7 +1258,6 @@ export async function refresh(): Promise<boolean> {
       requireDeviceApproval,
       ...librarySync(),
       ...(fresh ? machinesPatch(machines, linked, read) : {}),
-      pairings,
       activeMachineId: remoteStore.getState().activeMachineId,
       lastSyncAt: Date.now(),
       error: errorAfterRead(),
@@ -1247,6 +1266,9 @@ export async function refresh(): Promise<boolean> {
     if (fresh) leaveSwitchedOffMachine();
     // A device that never began its allowlist begins it now (`verified.ts`).
     void ensureVerifiedBegun(client).catch(() => undefined);
+    const pairings = await pairingsRead;
+    if (currentConnectClient() !== client) return false;
+    if (read.seq > lastRemovalRead) patch({ pairings });
     return true;
   } catch (error) {
     // Same as above: a session that already ended has no error to show.
@@ -1297,7 +1319,27 @@ let machineReadApplied = 0;
 // A full refresh also carries devices and pairings. Discard the whole answer
 // if it predates a confirmed removal, even if its machine list is ignored.
 let lastRemovalRead = 0;
+// The same for one asked for before a pairing was claimed: it does not know
+// that computer is linked, so it is read again instead (ADR-297).
+let lastClaimRead = 0;
+/** Computers claimed since the start, as the claim answered them. */
+const claimedMachines = new Map<string, MachineSummary>();
 let switchChanges = 0;
+
+/**
+ * Asks again for an answer a claim outdated. Whoever waited for the first one
+ * is not kept waiting for this: it is the newer pairing's, and an older code
+ * check that ends here must not hang on it.
+ */
+function againAfterClaim(read: () => Promise<boolean>): boolean {
+  void read();
+  return true;
+}
+
+function noteClaim(machine: MachineSummary): void {
+  lastClaimRead = machineReadsStarted;
+  claimedMachines.set(machine.id, machine);
+}
 
 /**
  * Presence pushes, numbered as they arrive (ADR-092). A machine read that
@@ -1320,11 +1362,14 @@ type MachineRead = {
   switchChanges: number;
   presencePushes: number;
   namePushes: number;
+  /** Whose computers it asks for, by what this device keeps for them. */
+  account: AskedAccount | null;
 };
 
 function startMachineRead(): MachineRead {
   machineReadsStarted += 1;
-  return { seq: machineReadsStarted, switchChanges, presencePushes, namePushes };
+  const account = askedAccount();
+  return { seq: machineReadsStarted, switchChanges, presencePushes, namePushes, account };
 }
 
 /**
@@ -1454,9 +1499,16 @@ function machineReadIsFresh(read: MachineRead): boolean {
  * (ADR-094). Only a complete answer prunes: without the linked list a
  * machine this device reaches through a link could look removed.
  */
-function forgetGoneMachines(machines: MachineSummary[], linked: LinkedMachines | null): void {
+function forgetGoneMachines(
+  machines: MachineSummary[],
+  linked: LinkedMachines | null,
+  asked: AskedAccount | null,
+): void {
   if (linked === null || !linked.supported) return;
-  forgetRemovedMachines([...machines, ...linked.machines].map((machine) => machine.id));
+  forgetRemovedMachines(
+    [...machines, ...linked.machines].map((machine) => machine.id),
+    asked,
+  );
 }
 
 /**
@@ -1511,8 +1563,8 @@ function patchHostSwitch(machineId: string, hostId: string, enabled: boolean): v
 
 /**
  * Leaves the active machine when its main host is switched off, from here or
- * from another device. This is the same clean disconnect as Disconnect, and it
- * also keeps a saved choice from reconnecting to it on the next start.
+ * from another device. It only disconnects, which also keeps a saved choice
+ * from reconnecting to it on the next start; nothing is forgotten.
  *
  * Only a switch Connect confirmed counts. While this device's own change to
  * the main host is still in flight the session stays, so a refused change
@@ -1534,7 +1586,13 @@ function leaveMachine(machineId: string, name: string): void {
   if (mockFixtures) {
     patch({ activeMachineId: null });
   } else {
-    forgetMachine();
+    // Off is not removed: this tab lets go of it, and everything kept of it
+    // stays, for when it is switched on again.
+    releaseMachine(machineKeyFor(machineId));
+    if (readActiveRemote()?.machineId === machineId) clearActiveRemote();
+    if (getRemoteState().activeMachineId === machineId) {
+      patch({ active: null, activeMachineId: null });
+    }
   }
   pushToast({
     variant: "info",
@@ -1569,11 +1627,12 @@ export async function refreshMachines(): Promise<boolean> {
       client.linkedMachines().catch(() => null as LinkedMachines | null),
     ]);
     if (currentConnectClient() !== client) return false;
+    if (read.seq <= lastClaimRead) return againAfterClaim(refreshMachines);
     // A newer read or a switch flipped here since this one started already
     // says more; this answer would only take it back.
     if (!machineReadIsFresh(read)) return true;
     noteMachines(machines);
-    forgetGoneMachines(machines, linked);
+    forgetGoneMachines(machines, linked, read.account);
     refreshActiveAddresses(machines);
     patch({
       ...machinesPatch(machines, linked, read),
@@ -1656,7 +1715,17 @@ export function refreshPresenceSoon(): void {
   const now = Date.now();
   if (now - lastMachineSync < MACHINE_SYNC_MIN_GAP_MS) return;
   lastMachineSync = now;
-  void refreshMachines();
+  readMachinesAgain();
+}
+
+/**
+ * Reads the machine list again, or the whole account when it was never read:
+ * after a start without a network the devices, which name each computer's
+ * daemon key, are missing too (ADR-297).
+ */
+function readMachinesAgain(): void {
+  if (getRemoteState().lastSyncAt === null) void refresh();
+  else void refreshMachines();
 }
 
 /**
@@ -1722,12 +1791,15 @@ function startMachineSync(): void {
     const now = Date.now();
     if (now - lastMachineSync < MACHINE_SYNC_MIN_GAP_MS) return;
     lastMachineSync = now;
-    void refreshMachines();
+    readMachinesAgain();
   };
   const timer = setInterval(tick, MACHINE_SYNC_MS);
   // A shell without the page events (a test harness) still gets the timer.
   if (typeof window.addEventListener === "function") {
     window.addEventListener("focus", tick);
+    // The network is back: a list that could not be read is read now.
+    window.addEventListener("online", tick);
+    window.addEventListener(NETWORK_CHANGED_EVENT, tick);
     window.addEventListener("pagehide", () => clearInterval(timer), { once: true });
   }
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", tick);
@@ -2104,18 +2176,7 @@ export async function signOut(): Promise<void> {
   await clearCredentials();
 }
 
-/** What else ends with the account on this device (side sessions, ADR-138). */
-const accountTeardowns = new Set<() => void>();
-
-/**
- * Runs `teardown` whenever this device leaves the account (sign-out or
- * account deletion), before the app reconnects. Features loaded later
- * register here, so nothing of the account keeps running in them.
- */
-export function onAccountTeardown(teardown: () => void): () => void {
-  accountTeardowns.add(teardown);
-  return () => accountTeardowns.delete(teardown);
-}
+export { onAccountTeardown } from "./accountTeardown";
 
 /**
  * Forgets the connect session, the active machine and every machine's resume
@@ -2124,29 +2185,24 @@ export function onAccountTeardown(teardown: () => void): () => void {
 function endLocalSession(): void {
   // Side sessions and their queued work go first, whether or not a page
   // shows them: none may outlive the account's credentials.
-  for (const teardown of [...accountTeardowns]) {
-    try {
-      teardown();
-    } catch {
-      // One feature's cleanup never keeps the person signed in.
-    }
-  }
+  runAccountTeardowns();
   // Saved threads belong to the account: none stay readable after leaving it,
   // whether by signing out or by deleting the account (ADR-094).
   void forgetSavedThreads();
-  // Images downloaded for the account go with it too, and so do the file
-  // bytes kept with drafts; the drafts keep their references.
-  clearBlobCache();
+  // Drafts keep their references, but forget the file bytes.
   forgetSpareBytes();
-  // A recording kept for dictation's Try again was said in this account.
-  dropFailedRecording();
+  // What was searched for names threads of this account (ADR-321).
+  clearSearchHistory();
   forgetMachineSessions(knownMachineIds());
+  clearTicketMachines();
+  claimedMachines.clear();
   resetConnectSession();
   clearActiveRemote();
   // Every computer of the account goes with it (ADR-115); removals were this
   // account's choice on this device.
   forgetRemoteDescriptors();
   clearRemovedMachines();
+  clearSavedMachines();
   resetSwitchGate();
   remoteStore.setState({
     ...createInitialState(),
@@ -2648,8 +2704,10 @@ export async function activateMachine(machineId: string): Promise<boolean> {
  * computer comes to the front. It stays on the account and on every other
  * device; Settings → Hosts offers to add it back.
  */
-export function forgetMachine(): void {
-  const machineId = readActiveRemote()?.machineId;
+export function forgetMachine(
+  /** The one the person was shown: another tab may use another one. */
+  machineId = getRemoteState().activeMachineId ?? readActiveRemote()?.machineId,
+): void {
   if (!machineId) {
     clearActiveRemote();
     patch({ active: null, activeMachineId: null });
@@ -2664,6 +2722,7 @@ export function forgetMachine(): void {
  * in the background. Its saved threads go with it (ADR-094).
  */
 export function removeMachine(machineId: string): void {
+  forgetSavedMachine(machineId);
   removeMachineHere(machineId);
   void forgetSavedTarget(`machine:${machineId}`);
   releaseMachine(machineKeyFor(machineId));
@@ -2847,6 +2906,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
     // its seed must never see a link this claim made.
     await ensureVerifiedBegun(client);
     const answer = await client.claimPairing(raw, await thisDeviceName());
+    noteClaim(answer.machine);
     const machine = answer.machine;
     const active: ActiveRemote = {
       connectUrl: client.connectUrl,
@@ -3012,6 +3072,7 @@ export async function pairByCode(code: string): Promise<boolean> {
     // its seed must never see a link this claim made.
     await ensureVerifiedBegun(client);
     const answer = await client.claimPairingCode(code, await thisDeviceName());
+    noteClaim(answer.machine);
     const machine = answer.machine;
     const daemonNoiseKey = base64UrlToHex(answer.daemon_noise_public_key);
     const active: ActiveRemote = {
@@ -3087,7 +3148,16 @@ export async function confirmPairingSas(): Promise<boolean> {
       (approved ? state.sasConfirm === null : state.sasConfirm?.attempt === pending.attempt);
     return ours && state.activeMachineId === pending.active.machineId;
   };
-  const { device, codeChecks } = remoteStore.getState();
+  const { device, codeChecks, machines, linkedMachines } = remoteStore.getState();
+  // The claim linked this device on the relay; the lists here may be from before it.
+  const claimedId = pending.active.machineId;
+  const linked =
+    machines.find((machine) => machine.id === claimedId) ?? claimedMachines.get(claimedId);
+  if (linked) {
+    const withIt = (list: MachineSummary[]) =>
+      list.some((machine) => machine.id === claimedId) ? list : [...list, linked];
+    patch({ machines: withIt(machines), linkedMachines: withIt(linkedMachines) });
+  }
   // The demo must leave nothing behind that would outlive it (ADR-069).
   if (!mockFixtures && device) {
     addVerified(device.id, pending.active.machineId, pending.active.daemonNoiseKey);
@@ -3129,6 +3199,7 @@ export async function confirmPairingSas(): Promise<boolean> {
     return false;
   }
   if (outcome === "timedOut") {
+    haptic("error");
     patch({
       sasConfirm: { ...pending, waiting: false },
       error: { kind: "notApproved", params: { name: pending.machineName } },
@@ -3140,6 +3211,7 @@ export async function confirmPairingSas(): Promise<boolean> {
   patch({ sasConfirm: null });
   await refresh();
   if (!stillCurrent()) return false;
+  haptic("success");
   pushToast({
     variant: "success",
     title: i18n.t("shell:remoteToasts.paired", { name: pending.machineName }),
@@ -3387,6 +3459,7 @@ async function applyRemoval(receipt: RemovalReceipt): Promise<void> {
   const removed = new Set(receipt.revoked_device_ids);
   const machineId = receipt.machine_id;
   if (machineId) {
+    claimedMachines.delete(machineId);
     for (const claim of pendingClaims) claim.add(machineId);
     if (pendingPairing()?.payload.machineId === machineId) pendingPairingRaw = null;
   }
@@ -3421,6 +3494,7 @@ async function applyRemoval(receipt: RemovalReceipt): Promise<void> {
   noteMachines(machines);
   releaseMachine(machineKeyFor(machineId));
   forgetRemoteDescriptor(machineId);
+  forgetSavedMachine(machineId);
   forgetMachineSessions([machineId]);
   forgetVerifiedMachine(machineId);
   void forgetSavedTarget(`machine:${machineId}`);

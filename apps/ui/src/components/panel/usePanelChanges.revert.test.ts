@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { requestChangesTurn } from "@/features/changes/store";
 import type { ClientRequest, FsTurnChanges, ResponseBody, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { usePanelChanges } from "./usePanelChanges";
+
+await ensureNamespaces(["thread"]);
 
 /**
  * The selected turn and the list Revert acts on must never disagree, and a
@@ -135,6 +138,9 @@ function select(turnId: string) {
 }
 
 afterEach(() => {
+  // A panel left mounted would take the next test's requested turn: it is
+  // handed out once, and the app never has two panels.
+  cleanup();
   mock.sent = [];
   mock.state.focus = "A";
   mock.firstDelete = null;

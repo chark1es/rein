@@ -15,16 +15,23 @@ that holds the conversation. Ask a full-access agent to find it with
 `conversation_import_scan`. The first call lists projects. A second call
 with the chosen `project_key` lists individual sessions. Pass that key and
 the exact `session_id` to `conversation_import`. Omitting the ID picks the
-most recent session in the project.
+most recent session in the project. Named imports use the newest matching
+Codex rewind. If the full transcript names another session or project,
+rein stops before creating a thread or sending the optional prompt.
 
 A new thread starts with approvals required. An optional `prompt` continues
 the conversation, so finish any work in the original app first. Repeating
 the import reuses the thread but sends the prompt again. Omit the prompt
-when checking whether the import succeeded.
+when checking whether the import succeeded. For a named session the imported
+history is a snapshot. A second import does not append messages written later
+in the original app.
 
 The agent import tool skips sessions already used by rein, including those retired by a
 worktree move, rewind or provider switch. This history begins when the updated daemon first
 opens the journal. It cannot recover session IDs that had already been discarded.
+A project scan reads the ownership list once. In the transaction that creates
+the thread, rein checks the provider and session ID from the full transcript
+against both active and retired sessions.
 
 ## Where conversations come from
 
@@ -33,10 +40,17 @@ opens the journal. It cannot recover session IDs that had already been discarded
   resolves it (a `~` is expanded; a relative value is taken from the process's
   working directory) and an override that cannot be resolved is reported in the
   import list instead of being ignored.
-- **Codex** reads `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl`, defaulting
-  to `~/.codex/sessions`. `CODEX_HOME` is resolved the same way.
+- **Codex** reads `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl` and
+  `.jsonl.zst` rollouts, defaulting to `~/.codex/sessions`. `CODEX_HOME` is
+  resolved the same way. Compressed history needs the `zstd` command on
+  the daemon's PATH. If it is missing, the scan warns and plain rollouts
+  remain available. To name a conversation, rein looks up the latest nonblank
+  name saved for that exact session ID in the last 4 MiB of
+  `<CODEX_HOME>/session_index.jsonl`. Without a match it uses the first
+  request. A later import leaves the existing thread's name alone.
 
-Conversations are grouped by the folder they ran in. A git checkout groups all of
+rein scans both folders together and sorts the combined results by last write
+time, newest first. Conversations are grouped by the folder they ran in. A git checkout groups all of
 its conversations, including those in linked worktrees, under the main checkout;
 a GitHub `origin` names the group `owner/name`. Folders that are not git
 repositories are listed under "Other folders". Conversations under
@@ -63,6 +77,12 @@ Import is best effort and keeps the useful conversation without tool noise:
 - the conversation's title and working folder, and its model when the transcript
   records one.
 
+Leading Claude commands and context blocks do not take the first request’s
+place in a long conversation. If a conversation exceeds 200 visible
+messages, a notice at each gap names
+the omitted message numbers and the original total. These notices remain in
+the thread after a restart. Search and agent handoffs skip them.
+
 Tool calls, attachments, reasoning and harness setup context are left out. For
 Codex, a turn's canonical user event wins: when its text matches a response copy
 that names a valid turn id, every response copy with that id is dropped — the
@@ -75,29 +95,51 @@ indentation and trailing newline included; only the comparison used for dedupe
 is trimmed. A rewound Codex rollout declares a byte prefix of the rollout it
 replaced, and that prefix streams before the rollout's own records, so the
 original request and reply stay in the imported conversation; when the prefix
-cannot be read the rollout is imported on its own. For Claude Code, a whole
-harness element is recognised by its
-content block — a command or notification must be complete, so a prompt that
+is missing the rollout is imported on its own. Offsets for compressed history
+count decoded bytes. A corrupt or truncated compressed stream, including a
+rewind base, stops that import before a thread is created. Both the decoded
+rollout and its inherited history count toward the project byte limit.
+
+For Claude Code, rein recognises a harness element by its content block.
+A command or notification must be complete, so a prompt that
 merely begins with `<task-notification` is still a prompt. Slash commands and
 `!` shell commands are kept exactly as typed, while their output, background
 task notices and interruption markers are not. A conversation that only ran
 commands is skipped; one whose person asked something is kept even when no reply
-arrived yet.
+arrived yet. A request queued while Claude was answering stays where it was
+written. Errors marked by Claude as synthetic stay out of the transcript
+and the handoff. A reply without model information is still kept. For a title,
+rein prefers a saved custom or AI title (up to 200 characters), then the
+first real request. It skips complete leading system reminders and IDE
+context when naming the thread and keeps them in the message.
 
 Malformed records are ignored, and unreadable or empty conversations are skipped.
 Records are streamed one at a time: a record larger than the text worth keeping
 is read past its attachment or tool output, so a short prompt is never lost to a
 screenshot beside it. Discovery reads the same streamed records, so a prompt
-sharing a record with a multi-megabyte attachment is still offered. A conversation is skipped with a warning when its
-transcript is over 4 GiB, when the kept text and metadata need more than 32 MiB,
-when any single record is longer than 48 MiB — the person's text, a tool result
-or an attachment alike, not only user text — or when it has more than 100,000
-records. Retention stops the moment that limit is crossed: the kept window and a
-turn's pending text are released at once, so one oversized conversation cannot
-grow memory toward the size of its file. Each import attempt reads at most 100
-conversations and 4 GiB per project, newest first, and only counts conversations
-that are not already imported and whose head showed a visible message. Once a
-project's quota is full, the rest of that project's Claude Code transcripts are
+sharing a record with a multi-megabyte attachment is still offered. A conversation
+is skipped with a warning when its transcript is over 4 GiB, when the kept text
+and metadata need more than 32 MiB, when any single record is longer than
+48 MiB (including a tool result or attachment), or when it has more than 100,000
+message records. Setup and accounting records do not use the message allowance.
+A separate ceiling of 1,000,000 lines bounds decoding work, including malformed
+lines and any inherited rollout history. Retention stops the moment the kept
+text limit is crossed. The kept window and a turn's pending text are released
+at once, so one oversized conversation cannot grow memory toward the size of
+its file.
+
+Each import attempt reads at most 100 conversations and 4 GiB per project,
+newest first. Only conversations with a visible request or reply that have
+yet to be imported count toward these limits. Discovery
+looks past the first 200 records when it has seen only setup or commands.
+Command-only files leave room for older requests and are checked again on
+the next scan. If the full read or import fails, the daemon gives untried
+files priority on the next project import, then retries failures in order
+of their last attempt, oldest first. It remembers up to 2,000 failed
+attempts until restart. A change in size or modification time makes a
+file eligible as a new revision.
+
+Once a project's quota is full, the rest of its Claude Code transcripts are
 not read at all; one already imported is still recognised and keeps its place in
 the project's count, including one that names no session id. A path-keyed
 transcript counts only while its size and content fingerprint still match what

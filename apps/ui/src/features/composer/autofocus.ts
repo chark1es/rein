@@ -1,10 +1,14 @@
 /**
  * When a message box may take the focus by itself (ADR-295): when a person
  * opens a thread or a side chat, and when they start typing with the focus
- * nowhere. It never takes it from something that uses the keyboard: a field,
- * a terminal, a dialog, a menu, an approval, an embedded page, or a control
- * reached with the keys.
+ * nowhere. The thread's box also takes it from a button that was only clicked,
+ * once the window comes back to it or the press closed the panel (ADR-319).
+ * It never takes it from something that uses the keyboard: a field, a terminal,
+ * a dialog, a menu, an approval, an embedded page, or a control reached with
+ * the keys.
  */
+import { isAltGraph } from "@/lib/keybindings";
+import { OPEN_LAYER } from "@/lib/openLayer";
 
 /** How long after a press or a key something that opens still answers it, in ms. */
 export const PERSON_MS = 1_500;
@@ -15,29 +19,55 @@ const CLOSING_MS = 600;
 const person = { at: Number.NEGATIVE_INFINITY, pointer: false, focusedByPointer: false };
 
 if (typeof document !== "undefined") {
+  // What had the focus when the window lost it, until the person does something.
+  let left: Element | null = null;
   const note = (pointer: boolean) => () => {
     person.at = performance.now();
     person.pointer = pointer;
+    left = null;
   };
   const quiet = { capture: true, passive: true } as const;
   document.addEventListener("pointerdown", note(true), quiet);
+  // A press on what has focus already moves none, and is the pointer's all the same.
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      const active = document.activeElement;
+      if (!nowhere(active) && event.target instanceof Node && active?.contains(event.target)) {
+        person.focusedByPointer = true;
+      }
+    },
+    quiet,
+  );
   // A click is later than its press: a long press, or a drag that ended here.
   document.addEventListener("click", note(true), quiet);
   document.addEventListener("keydown", note(false), quiet);
+  // The window that comes back focuses the same element again. That is nobody's
+  // doing, and the last key was the one that left (Alt+Tab).
+  window.addEventListener("blur", () => {
+    left = document.activeElement;
+  });
   document.addEventListener(
     "focusin",
-    () => {
-      person.focusedByPointer = person.pointer;
+    (event) => {
+      const back = event.target === left && event.relatedTarget === null;
+      left = null;
+      if (!back) person.focusedByPointer = person.pointer;
     },
     quiet,
   );
 }
 
-const OPEN_LAYER =
-  '[aria-modal="true"], :is([role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"])[data-open]';
+/** An approval's card whose shortcuts work: it needs no caret beside it. */
+const WAITS = "[data-approval-answerable]";
 /** Whatever has focus in here is using it. */
 const HOLDS =
   'input, textarea, select, [contenteditable=""], [contenteditable="true"], iframe, webview, .terminal-surface, [role="dialog"], [role="alertdialog"], [role="menu"], .q-ask';
+
+/** Rows picked in the thread list: the keys act on them. */
+const PICKED = ".q-row.picked";
+/** A control that only presses: arrow keys do nothing on it, as they do on a tab or a row. */
+const PRESSES = 'button:not([role]), a[href]:not([role]), [role="button"]';
 
 function nowhere(element: Element | null): boolean {
   return element === null || element === document.body || !element.isConnected;
@@ -50,6 +80,21 @@ function holds(element: Element | null): boolean {
 /** A desktop with a mouse: on touch, focus would open the keyboard over the thread. */
 function finePointer(): boolean {
   return typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches;
+}
+
+/** The focus rein took for a thread that opened, and what was there to be read then. */
+let taken: { field: HTMLTextAreaElement; after: number; text: string } | null = null;
+
+/**
+ * Lets go of a box that has the focus only because rein put it there: nothing
+ * was pressed since, and nothing written. An approval that arrives calls this,
+ * so its shortcuts work for somebody who only opened the thread (ADR-310).
+ */
+export function giveFocusBack(): void {
+  const mine = taken;
+  taken = null;
+  if (!mine || person.at !== mine.after || document.activeElement !== mine.field) return;
+  if (mine.field.value === mine.text) mine.field.blur();
 }
 
 function take(field: HTMLTextAreaElement): void {
@@ -83,11 +128,51 @@ export function focusOnOpen(
     const box = field();
     if (!box || holds(active)) return;
     if (beside && !nowhere(active) && !person.focusedByPointer) return;
+    // The card may have come while this waited.
+    if (!beside && document.querySelector(WAITS)) return;
     take(box);
+    taken = { field: box, after: person.at, text: box.value };
   };
   if (beside) frame = requestAnimationFrame(attempt);
   else attempt();
   return () => cancelAnimationFrame(frame);
+}
+
+/** The box of the thread on screen, and whether that thread waits for an answer. */
+type ThreadBox = { field: () => HTMLTextAreaElement | null; waits: () => boolean };
+let threadBox: ThreadBox | null = null;
+
+/**
+ * Focuses the box of the thread on screen, where opening the thread would have:
+ * not over an approval that waits, a dialog or a menu, nor over a selection.
+ */
+export function focusThreadBox(): void {
+  const box = threadBox?.field();
+  if (!box || !finePointer() || threadBox?.waits()) return;
+  if (document.querySelector(`${OPEN_LAYER}, ${WAITS}, ${PICKED}`)) return;
+  if (window.getSelection()?.isCollapsed === false) return;
+  take(box);
+  if (document.activeElement === box) taken = { field: box, after: person.at, text: box.value };
+}
+
+/** Runs `then` in the next frame, unless the person did something else by then. */
+function nextFrame(then: () => void): number {
+  const cause = person.at;
+  return requestAnimationFrame(() => {
+    if (person.at === cause) then();
+  });
+}
+
+/**
+ * For a press on `button` that closed what had the focus. A click leaves the
+ * button focused, or in WebKit nothing at all, and what is pasted then goes
+ * nowhere. Pressed with the keys, the button keeps the focus.
+ */
+export function focusAfterPress(button: Element): void {
+  nextFrame(() => {
+    const active = document.activeElement;
+    if (nowhere(active) || (active === button && person.focusedByPointer)) focusThreadBox();
+  });
 }
 
 /** Focuses `field` if the focus is nowhere: what held it went away. */
@@ -98,18 +183,21 @@ export function focusIfNowhere(field: HTMLTextAreaElement | null): void {
 /** Whether a key press writes a character. Space scrolls, so it does not count. */
 function writes(event: KeyboardEvent): boolean {
   if (event.isComposing || event.keyCode === 229 || event.key === " ") return false;
-  const altGr = event.getModifierState?.("AltGraph") ?? false;
-  if (!altGr && (event.ctrlKey || event.metaKey || event.altKey)) return false;
+  if (!isAltGraph(event) && (event.ctrlKey || event.metaKey || event.altKey)) return false;
   return [...event.key].length === 1;
 }
 
 /**
- * Sends what the person types to `field` while nothing else holds focus: the
- * box takes it before the character lands, so the browser writes it there.
- * A button in the thread that a click left focused holds nothing. Returns the
- * undo.
+ * Makes `field` the box of the thread on screen: what the person types while
+ * nothing else holds focus goes there. The box takes it before the character
+ * lands, so the browser writes it there. A button in the thread that a click
+ * left focused holds nothing; nor does any other, once the window comes back.
+ * Returns the undo.
  */
-export function typeInto(field: () => HTMLTextAreaElement | null): () => void {
+export function typeInto(
+  field: () => HTMLTextAreaElement | null,
+  waits: () => boolean = () => false,
+): () => void {
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.defaultPrevented || !writes(event) || !finePointer()) return;
     const box = field();
@@ -122,6 +210,24 @@ export function typeInto(field: () => HTMLTextAreaElement | null): () => void {
     if (document.querySelector(OPEN_LAYER)) return;
     take(box);
   };
+  let frame = 0;
+  const onReturn = () => {
+    cancelAnimationFrame(frame);
+    // A click that brought the window back decides itself where the focus goes.
+    frame = nextFrame(() => {
+      const active = document.activeElement;
+      if (nowhere(active) || holds(active) || !person.focusedByPointer) return;
+      if (active?.matches(PRESSES)) focusThreadBox();
+    });
+  };
+  const mine: ThreadBox = { field, waits };
+  threadBox = mine;
   window.addEventListener("keydown", onKeyDown);
-  return () => window.removeEventListener("keydown", onKeyDown);
+  window.addEventListener("focus", onReturn);
+  return () => {
+    cancelAnimationFrame(frame);
+    if (threadBox === mine) threadBox = null;
+    window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("focus", onReturn);
+  };
 }

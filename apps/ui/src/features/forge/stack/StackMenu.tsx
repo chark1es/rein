@@ -13,6 +13,7 @@ import { useTranslation } from "react-i18next";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import type { ForgePrStack, ForgePrSummary } from "@/gen";
+import type { Press } from "../reads";
 import { isStack, needsRestack } from "./model";
 import { StackDialog } from "./StackDialog";
 import "./stack.css";
@@ -26,24 +27,37 @@ import { useStack } from "./useStack";
 export function StackMenu({
   summary,
   accountId,
+  about = "",
+  held = false,
+  partialReviews = false,
+  press,
   onOpenPr,
   onChanged,
 }: {
   summary: ForgePrSummary;
   /** The account the page reads this repository with. */
   accountId: string | null;
+  /** The commit, base and round on screen: the stack was read for these. */
+  about?: string;
+  /** Nothing may be done now, so nothing is offered either. */
+  held?: boolean;
+  /** Not every review could be read: a merge waits, a restack does not. */
+  partialReviews?: boolean;
+  /** Asked when a change is sent: what it goes through, or null while it may not be done. */
+  press: (action: "restack" | "merge") => Pick<Press, "api"> | null;
   onOpenPr: (number: number) => void;
   /** Layers were rebased or merged, this one perhaps among them. */
   onChanged: () => void;
 }) {
   const { t } = useTranslation("pullRequests");
   const { repo, number, state } = summary;
-  const { stack, error, reload } = useStack(
+  const { stack, current, error, reload } = useStack(
     repo,
     number,
     accountId,
     state === "open" || state === "draft",
     `${summary.updated_at} ${summary.head_sha ?? ""} ${summary.base_branch}`,
+    about,
   );
   // The stack as it was when the dialog opened. The dialog confirms that one,
   // and outlives this pull request's own merge to say what happened.
@@ -66,7 +80,14 @@ export function StackMenu({
           </button>
         </Tip>
       ) : stack && isStack(stack) ? (
-        <Layers stack={stack} number={number} onOpenPr={onOpenPr} onAsk={ask} />
+        <Layers
+          stack={stack}
+          number={number}
+          held={held || !current}
+          partialReviews={partialReviews}
+          onOpenPr={onOpenPr}
+          onAsk={ask}
+        />
       ) : null}
       {asked ? (
         <StackDialog
@@ -75,6 +96,9 @@ export function StackMenu({
           stack={asked.stack}
           number={number}
           accountId={accountId}
+          held={held}
+          partialReviews={partialReviews}
+          press={() => press(asked.action)}
           onOpenChange={setAsking}
           onSettled={() => {
             reload();
@@ -89,11 +113,15 @@ export function StackMenu({
 function Layers({
   stack,
   number,
+  held,
+  partialReviews,
   onOpenPr,
   onAsk,
 }: {
   stack: ForgePrStack;
   number: number;
+  held: boolean;
+  partialReviews: boolean;
   onOpenPr: (number: number) => void;
   onAsk: (action: "restack" | "merge", stack: ForgePrStack) => void;
 }) {
@@ -130,7 +158,7 @@ function Layers({
         <MenuSeparator />
         <MenuItem
           icon={<ListRestartIcon />}
-          disabled={!stack.complete}
+          disabled={held || !stack.complete}
           description={
             !stack.complete
               ? t("stack.incomplete")
@@ -144,11 +172,13 @@ function Layers({
         </MenuItem>
         <MenuItem
           icon={<GitMergeIcon />}
-          disabled={!stack.complete || stack.merged_base !== null}
+          disabled={held || partialReviews || !stack.complete || stack.merged_base !== null}
           description={
             stack.merged_base !== null
               ? t("stack.restackFirst", { number: stack.merged_base })
-              : null
+              : partialReviews
+                ? t("reviewsPartial.held")
+                : null
           }
           onSelect={() => onAsk("merge", stack)}
         >

@@ -1,0 +1,185 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { drafts } from "@/lib/drafts";
+import { ensureNamespaces } from "@/lib/i18n";
+import { pushStash, readStashes, stashKey } from "@/lib/promptStash";
+import { approvalDrafts, formDrafts, queuedEdits } from "@/lib/sideDrafts";
+import { getState, store } from "@/lib/store/appStore";
+import { createKeptWork, resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
+import {
+  endRefusals,
+  noteAccepted,
+  noteLeft,
+  noteRefusal,
+  noteReplaced,
+  REFUSED_KEEP_MS,
+} from "@/lib/store/refusals";
+import { fakeIndexedDb } from "@/test/indexedDb";
+import { installPopupStubs } from "@/test/popups";
+import { reachDaemon } from "@/test/workOwner";
+import { HiddenComputers } from "./HiddenComputers";
+
+const ORION = "machine:m_orion";
+const about = { name: "orion", host: "host_orion" };
+const initial = getState();
+
+beforeAll(async () => {
+  installPopupStubs();
+  await ensureNamespaces(["shell", "common", "sidebar"]);
+});
+beforeEach(() => {
+  // orion is kept connected behind the computer in front.
+  store.setState({
+    ...initial,
+    focus: "local",
+    elsewhere: { [ORION]: { connection: { status: "offline" }, logs: {}, localHostId: null } },
+  } as never);
+});
+afterEach(() => {
+  cleanup();
+  endRefusals(() => true);
+  drafts.clearThreadDraft("host_orion", "t_1");
+  drafts.flush();
+  store.setState(initial);
+});
+
+describe("a computer that refuses this device (ADR-297)", () => {
+  it("says that its threads are hidden and why, until it accepts this device", () => {
+    const { container } = render(<HiddenComputers />);
+    expect(container.textContent).toBe("");
+    act(() => noteRefusal(ORION, about));
+    expect(container.textContent).toContain("orion no longer accepts this device");
+    expect(container.textContent).toContain("Its threads are hidden");
+    act(() => noteAccepted(ORION));
+    expect(container.textContent).toBe("");
+  });
+
+  it("offers what was written for it, also once the rest was deleted", async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    drafts.writeThreadDraft("host_orion", "t_1", "Use the other API");
+    drafts.flush();
+    noteRefusal(ORION, about, Date.now() - REFUSED_KEEP_MS);
+    const { container } = render(<HiddenComputers />);
+    expect(container.textContent).toContain("Its saved threads were deleted after 7 days.");
+
+    fireEvent.click(screen.getByRole("button", { name: "1 unsent" }));
+    expect(await screen.findByText("Use the other API")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith("Use the other API");
+    // Copying keeps it; only Discard throws it away.
+    expect(drafts.readThreadDraft("host_orion", "t_1")).toBe("Use the other API");
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(screen.queryByText("Use the other API")).toBeNull());
+    expect(drafts.readThreadDraft("host_orion", "t_1")).toBe("");
+  });
+
+  it("offers an unsaved edit and an unsent comment, with the file each is about", async () => {
+    await resetKeptWorkForTests();
+    vi.stubGlobal("indexedDB", fakeIndexedDb().factory);
+    const plain = {
+      maxChars: 1_000,
+      sizeOf: (text: string) => text.length,
+      split: (text: string, [about = ""]: readonly string[]) => ({
+        about,
+        text,
+        more: null,
+        origin: null,
+      }),
+      join: ({ text }: { text: string }) => text,
+    };
+    const edits = createKeptWork<string>("ide-edit", plain);
+    const comments = createKeptWork<string>("ide-review", plain);
+    const owner = reachDaemon("journal:orion", ORION);
+    edits.write(owner, ["src/a.ts"], "let x = 2;");
+    comments.write(owner, ["src/b.ts"], "Why not const?");
+    await Promise.all([edits.flush(), comments.flush()]);
+    noteRefusal(ORION, { name: "orion", host: null });
+    render(<HiddenComputers />);
+    fireEvent.click(await screen.findByRole("button", { name: "2 unsent" }));
+    expect(await screen.findByText("Why not const?")).toBeTruthy();
+    expect(screen.getByText(/src\/a\.ts/)).toBeTruthy();
+    fireEvent.click(screen.getAllByRole("button", { name: "Discard" })[0] as HTMLElement);
+    await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(1));
+    vi.unstubAllGlobals();
+  });
+
+  it("offers every other kind of words, and discards the one asked for", async () => {
+    const answer = ["host_orion", "t_1", "approval_1"];
+    const queued = ["host_orion", "t_1"];
+    const side = ["side-reply", "host_orion", "t_2"];
+    const pull = ["open-pr", "github:repo", "host_orion", "t_1"];
+    const stash = stashKey("new-thread", "host_orion", "~/code");
+    approvalDrafts.write(answer, {
+      answers: [{ picked: ["q1.o1"], text: "The second one" }],
+      feedback: "",
+    });
+    queuedEdits.write(queued, { messageId: "m", originalText: "Do it", text: "Do it twice" });
+    formDrafts.write(side, { text: "And the tests?" });
+    formDrafts.write(pull, { title: "Fix the race", base: "main" });
+    pushStash(stash, { text: "Later: the docs", attachments: [], references: [], at: 1 });
+    // Another computer's, and what nobody wrote.
+    formDrafts.write(["side-reply", "host_nova", "t_9"], { text: "for nova" });
+    approvalDrafts.write(["host_orion", "t_3", "approval_2"], {
+      answers: [{ picked: ["q1.o1"], text: "" }],
+      feedback: "",
+    });
+    noteRefusal(ORION, about);
+    render(<HiddenComputers />);
+    fireEvent.click(await screen.findByRole("button", { name: "5 unsent" }));
+    for (const text of ["The second one", "Do it twice", "And the tests?", "Fix the race"]) {
+      expect(await screen.findByText(text)).toBeTruthy();
+    }
+    expect(screen.getByText("Stashed prompt")).toBeTruthy();
+
+    for (let left = 4; left >= 0; left -= 1) {
+      fireEvent.click(screen.getAllByRole("button", { name: "Discard" })[0] as HTMLElement);
+      await waitFor(() => expect(screen.queryAllByRole("listitem")).toHaveLength(left));
+    }
+    expect([approvalDrafts.read(answer), queuedEdits.read(queued)]).toEqual([null, null]);
+    expect([formDrafts.read(side), formDrafts.read(pull)]).toEqual([null, null]);
+    expect(readStashes(stash)).toEqual([]);
+    expect(formDrafts.read(["side-reply", "host_nova", "t_9"])).toEqual({ text: "for nova" });
+    formDrafts.write(["side-reply", "host_nova", "t_9"], null);
+    approvalDrafts.write(["host_orion", "t_3", "approval_2"], null);
+  });
+
+  it("offers a draft whose pairing was replaced, until that computer is paired again", async () => {
+    drafts.writeThreadDraft("host_orion", "t_1", "Use the other API");
+    drafts.flush();
+    const { container } = render(<HiddenComputers />);
+    act(() => noteReplaced("paired:key_a", about));
+    expect(container.textContent).toContain("orion was replaced by another pairing");
+    // The account's list says nothing about it.
+    act(() => noteLeft(() => false));
+    fireEvent.click(screen.getByRole("button", { name: "1 unsent" }));
+    expect(await screen.findByText(/or pair with orion again/)).toBeTruthy();
+    act(() => endRefusals((target) => target === "paired:key_a"));
+    expect(container.textContent).toBe("");
+  });
+
+  it("names one that left the account only while something for it is unsent", async () => {
+    drafts.writeThreadDraft("host_orion", "t_1", "Use the other API");
+    drafts.flush();
+    store.setState({ ...getState(), elsewhere: {} });
+    const { container } = render(<HiddenComputers />);
+    const known = { target: ORION, name: "orion", host: "host_orion" };
+    act(() => noteLeft((target) => target === ORION, [known]));
+    expect(container.textContent).toContain("orion is no longer in your account");
+    expect(container.textContent).not.toContain("accepts this device");
+    fireEvent.click(screen.getByRole("button", { name: "1 unsent" }));
+    expect(await screen.findByText(/or orion is back in your account/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(screen.queryByText("Use the other API")).toBeNull());
+    cleanup();
+    expect(render(<HiddenComputers />).container.textContent).toBe("");
+  });
+
+  it("leaves the reason of the computer in front to the connection notice", () => {
+    store.setState({ ...getState(), focus: ORION, elsewhere: {} });
+    noteRefusal(ORION, about);
+    const { container } = render(<HiddenComputers />);
+    expect(container.textContent).toBe("");
+  });
+});

@@ -7,7 +7,8 @@ import type { AccountLimit, AccountLimitDetailCode, AccountLimitSource, LimitWin
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteDateTime, absoluteTime } from "@/lib/format";
-import { formatList, formatRelativeTime } from "@/lib/i18n";
+import { formatList } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 

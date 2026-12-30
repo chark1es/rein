@@ -89,6 +89,12 @@ pub fn pr_context_for_agent(
     let _ = writeln!(out, "- State: {state} · Diff: {diff} across {files}");
     write_head(&mut out, pr);
 
+    if pr.summary.reviews_incomplete == Some(true) {
+        let _ = writeln!(
+            out,
+            "- Some reviews were unavailable. The review verdict is unknown."
+        );
+    }
     let reviews = review_lines(pr);
     if !reviews.is_empty() {
         let _ = writeln!(out, "- Reviews: {}", reviews.join(", "));
@@ -364,6 +370,7 @@ mod tests {
 
     fn summary() -> ForgePrSummary {
         ForgePrSummary {
+            reviews_incomplete: None,
             repo: repo(),
             number: 42,
             title: "Fix the widget".into(),

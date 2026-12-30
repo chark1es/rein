@@ -1,37 +1,12 @@
 {
-  "glyph": {
-    "queued": "キュー待ち",
-    "scheduled": "自動再開を予定",
-    "unreachable": "ホストに到達不能",
-    "thinking": "思考中",
-    "searching": "検索中",
-    "reading": "読み取り中",
-    "editing": "編集中",
-    "runningTool": "ツールを実行中",
-    "runningNamed": "{{tool}} を実行中",
-    "needsApproval": "承認が必要",
-    "limited": "制限中",
-    "limitedNeedsYou": "制限中 · 対応待ち",
-    "failed": "失敗",
-    "done": "完了",
-    "doneUnread": "完了 · 未読",
-    "idle": "待機中",
-    "idlePinned": "待機中 · 固定",
-    "settled": "整理済み",
-    "lastSeenRunning": "最後に確認したときは実行中",
-    "waiting": "待機中"
-  },
   "header": {
     "view": "表示",
     "switchView": "表示を切り替え",
-    "thread": "スレッド",
     "toggleTerminal": "ターミナルの表示を切り替え",
     "terminal": "ターミナル",
     "rightPanel": "右パネル",
     "doneAge": "完了 · {{when}}",
     "actions": "スレッドの操作",
-    "back": "受信トレイに戻る",
-    "inbox": "受信トレイ",
     "panels": "変更とサブエージェント",
     "stop": "停止",
     "stopping": "停止中…",
@@ -49,12 +24,9 @@
     "waitingOn": "待機中 · {{what}}"
   },
   "pane": {
-    "loading": "スレッドを読み込み中",
     "waitingFor": "{{host}} の {{harness}} を待っています…",
     "waitingNote": "スレッドはデーモン上にあります。まだ何も届いていません。最初のトークンが届くとこの枠が置き換わります。",
     "loadFailed": "このスレッドを読み込めませんでした",
-    "drawFailed": "このスレッドを表示できませんでした",
-    "drawFailedBody": "この端末での描画中に問題が発生しました。スレッド自体はホスト上で無事です。",
     "stillActive": "{{message}} ホスト上ではまだ実行中の可能性があります。",
     "notFound": "整理されたか、デーモンが再起動した可能性があります。ホスト上ではまだ実行中の可能性があります。",
     "nothingLost": "向こうではまだ実行中の可能性があります。このデバイス上で失われたものはありません。",
@@ -62,14 +34,10 @@
     "unreachable": "このデバイスから {{host}} に到達できません。",
     "readingAsOf": "ターンは向こうでまだ実行中の可能性があります。表示しているのは {{time}} 時点の内容です。",
     "stale": "内容が古い可能性があります。",
-    "details": "詳細",
-    "thread": "スレッド",
-    "error": "エラー",
     "host": "ホスト",
     "lastSeen": "最終確認",
     "status": "状態",
     "lastEvent": "最後のイベント",
-    "copyDiagnostics": "診断情報をコピー",
     "emptyTitle": "まだ何も届いていません",
     "emptyFinished": "スレッドは {{host}} で完了しています。下で返信すると次のターンが始まります。",
     "emptyIdle": "スレッドは {{host}} で待機中です。下で返信すると次のターンが始まります。"
@@ -105,19 +73,6 @@
     "contextRecovered": "コンテキストがいっぱいになったため、直近の履歴を引き継いで新しいセッションを開始しました。",
     "switched": "{{from}} から {{to}} に切り替えました",
     "retryable": "コンポーザーからターンを再試行できます。",
-    "errors": {
-      "contextTooLarge": "メッセージと添付ファイルが大きすぎます。メッセージを短くするか、添付ファイルを減らすか、コンテキストウィンドウが大きいモデルを選んでください。",
-      "contextApproval": "コンテキストがいっぱいです。保留中のリクエストに回答するか、閉じてからもう一度お試しください。",
-      "contextBusy": "コンテキストがいっぱいです。バックグラウンドの作業が終わるのを待つか、作業を停止してからもう一度お試しください。",
-      "routedWithoutModel": "この harness は現在 {{profile}} を経由しています。そのモデルを選んでください。",
-      "routedWithoutModelHint": "スレッドのモデル選択からモデルを選び、もう一度送信してください。",
-      "cronsEnded_other": "エージェントのセッションが終了し、保持していた {{count, number}} 件のスケジュール済みジョブ (CronCreate または /loop) も停止しました。",
-      "cronsEndedCeiling_other": "アイドル状態のエージェントのセッションを {{hours, number}} 時間後に終了したため、保持していた {{count, number}} 件のスケジュール済みジョブ (CronCreate または /loop) も停止しました。",
-      "cronsEndedHint": "これらはそのセッション内にだけ存在していました。まだ必要な場合は、エージェントにもう一度スケジュールするよう依頼してください。",
-      "harnessUpdating": "このコンピューターで {{harness}} を更新しています。更新が終わるとこのターンが始まります。",
-      "harnessUpdateTooLong": "このコンピューターでの {{harness}} の更新がまだ続いているため、このターンは始まりませんでした。",
-      "harnessUpdateTooLongHint": "更新が終わったら、もう一度メッセージを送信してください。"
-    },
     "failed": "ターンが失敗しました。これ以降は実行されていません。",
     "interrupted": "ターンが中断されました。これ以降は実行されていません。",
     "paused": "{{time}} で一時停止 · 再接続すると追いつきます",
@@ -145,17 +100,20 @@
       "turn": "ゴール · {{turn}}/{{cap}} ターン目",
       "cleared": "ゴールを解除",
       "other": "ゴール"
+    },
+    "errors": {
+      "contextTooLarge": "メッセージと添付ファイルが大きすぎます。メッセージを短くするか、添付ファイルを減らすか、コンテキストウィンドウが大きいモデルを選んでください。",
+      "contextApproval": "コンテキストがいっぱいです。保留中のリクエストに回答するか、閉じてからもう一度お試しください。",
+      "contextBusy": "コンテキストがいっぱいです。バックグラウンドの作業が終わるのを待つか、作業を停止してからもう一度お試しください。",
+      "routedWithoutModel": "この harness は現在 {{profile}} を経由しています。そのモデルを選んでください。",
+      "routedWithoutModelHint": "スレッドのモデル選択からモデルを選び、もう一度送信してください。",
+      "cronsEnded_other": "エージェントのセッションが終了し、保持していた {{count, number}} 件のスケジュール済みジョブ (CronCreate または /loop) も停止しました。",
+      "cronsEndedCeiling_other": "アイドル状態のエージェントのセッションを {{hours, number}} 時間後に終了したため、保持していた {{count, number}} 件のスケジュール済みジョブ (CronCreate または /loop) も停止しました。",
+      "cronsEndedHint": "これらはそのセッション内にだけ存在していました。まだ必要な場合は、エージェントにもう一度スケジュールするよう依頼してください。",
+      "harnessUpdating": "このコンピューターで {{harness}} を更新しています。更新が終わるとこのターンが始まります。",
+      "harnessUpdateTooLong": "このコンピューターでの {{harness}} の更新がまだ続いているため、このターンは始まりませんでした。",
+      "harnessUpdateTooLongHint": "更新が終わったら、もう一度メッセージを送信してください。"
     }
-  },
-  "rewind": {
-    "notLoaded": "スレッドはまだ読み込まれていません。",
-    "unsupported": "{{harness}} は自身の履歴からターンを削除できません。",
-    "unsupportedUnnamed": "このエージェントは自身の履歴からターンを削除できません。",
-    "approval": "先に保留中の承認に応答してください。",
-    "delivery": "メッセージがエージェントに届いている可能性があります。先に再送信するか破棄してください。",
-    "queued": "実行待ちのメッセージがあります。先に完了させてください。",
-    "running": "現在のターンが終わるのを待つか、先に停止してください。",
-    "resume": "先に自動再開を取り消してください。"
   },
   "tool": {
     "status": {
@@ -164,10 +122,6 @@
       "failed": "失敗",
       "denied": "拒否"
     },
-    "passed": "{{passed, number}} 件成功",
-    "passedFailed": "{{passed, number}} 件成功 · {{failed, number}} 件失敗",
-    "files_other": "{{count, number}} 件のファイル",
-    "matches_other": "{{count, number}} 件一致",
     "calls_other": "{{count, number}} 件のツール呼び出し",
     "failedCount": "{{count, number}} 件失敗",
     "runningNow": "{{tool}} を実行中",
@@ -176,46 +130,9 @@
     "noOutput": "まだ出力はありません。",
     "noOutputDone": "出力はありません。"
   },
-  "approval": {
-    "label": "承認リクエスト",
-    "theHost": "ホスト",
-    "agent": "エージェント",
-    "fromSubagent": "サブエージェント「{{name}}」からの確認",
-    "fromSubagentUnnamed": "サブエージェントからの確認",
-    "fromSubagentOn": "{{computer}} のサブエージェント「{{name}}」からの確認",
-    "fromSubagentUnnamedOn": "{{computer}} のサブエージェントからの確認",
-    "wants": {
-      "command": "{{host}} の {{harness}} がコマンドの実行を求めています",
-      "file_change": "{{host}} の {{harness}} がファイルの変更を求めています",
-      "permission": "{{host}} の {{harness}} が権限の使用を求めています",
-      "plan": "{{host}} の {{harness}} がプランを書き終えました。確認してください",
-      "question": "{{host}} の {{harness}} から質問があります",
-      "commandShort": "{{host}} の {{harness}} が実行を求めています"
-    },
-    "more_other": "他 {{count, number}} 件",
-    "now": "今",
-    "reconnect": "承認または拒否するには再接続してください。それまで何も実行されません。",
-    "mayNotHaveSent": "回答が送信されなかった可能性があります。届いていればこのカードは消えます。残っている場合はもう一度回答してください。",
-    "deny": "拒否",
-    "approve": "承認",
-    "approving": "承認中…",
-    "ownAnswer": "または自分の言葉で回答",
-    "typeAnswer": "回答を入力",
-    "answerTo": "回答: {{question}}",
-    "planFeedback": "変更してほしい点(任意)",
-    "skip": "スキップ",
-    "keepPlanning": "計画を続ける",
-    "sendAnswer": "回答を送信",
-    "approvePlan": "プランを承認",
-    "phone": {
-      "details": "詳細",
-      "review": "確認",
-      "runCommandOn": "{{host}} でコマンドを実行",
-      "reviewRequestOn": "{{host}} のリクエストを確認",
-      "folder": "フォルダー",
-      "asked": "リクエスト日時"
-    },
-    "plainForm": "完全なフォームを読み込めませんでした。ここからでも回答できます。"
+  "announce": {
+    "finished": "エージェントが完了しました。",
+    "step": "{{tool}} を実行中"
   },
   "guest": {
     "requests": "ゲストのリクエスト",
@@ -240,8 +157,6 @@
     "loading": "{{name}} を読み込み中…",
     "previewFailed": "{{message}} 接続を確認するか、元のファイルをダウンロードしてください。",
     "loadFailed": "ファイルを読み込めませんでした。",
-    "cancelled": "ダウンロードはキャンセルされました。",
-    "stalled": "デーモンがファイルの送信を停止しました。",
     "notSavedOffline": "オフライン用に保存されていません",
     "viewerHint": "ピンチまたはダブルタップで拡大します。左右にスワイプすると他の画像、下にスワイプすると閉じます。",
     "position": "{{index, number}} / {{count, number}}",
@@ -299,17 +214,13 @@
     "ownModel": "エージェントが選ぶモデル"
   },
   "panel": {
-    "label": "スレッドパネル",
     "tabs": "パネル",
     "changes": "変更",
     "files": "ファイル",
-    "preview": "プレビュー",
-    "browser": "ブラウザ",
     "previewHint": "HTML ファイルをプレビュー",
     "subagents": "サブエージェント",
     "needsYou": "対応待ち",
     "close": "パネルを閉じる",
-    "resize": "パネルのサイズを変更",
     "sideChat": "サイドチャット",
     "maximize": "パネルを最大化",
     "restore": "パネルを元に戻す",
@@ -391,16 +302,6 @@
     }
   },
   "subagents": {
-    "state": {
-      "starting": "起動中",
-      "running": "実行中",
-      "awaiting_approval": "承認が必要",
-      "scheduled": "スケジュール済み",
-      "completed": "完了",
-      "failed": "失敗",
-      "cancelled": "キャンセル済み",
-      "budget_exceeded": "予算超過"
-    },
     "tokens": "{{tokens}} トークン",
     "turnOf": "ターン {{turn, number}}/{{cap, number}}",
     "waitingOnYou": "対応待ち",
@@ -418,16 +319,6 @@
     "avatar": "サブエージェント",
     "finished_other": "完了済み · {{count, number}}",
     "native": {
-      "status": {
-        "label": "状態",
-        "starting": "起動中",
-        "running": "実行中",
-        "waiting": "承認が必要",
-        "scheduled": "スケジュール済み",
-        "completed": "完了",
-        "failed": "失敗",
-        "stopped": "停止済み"
-      },
       "toolUses_other": "ツール呼び出し {{count, number}} 回",
       "background": "バックグラウンド",
       "foreground": "フォアグラウンド",
@@ -515,23 +406,15 @@
       "placeholder": "次に何をさせますか？",
       "send": "フォローアップを送信",
       "native": "{{harness}} は自身のサブエージェントをスレッド内で実行します。追加の依頼はスレッドにメッセージしてください。"
-    },
-    "remote": {
-      "unreachable": "{{name}} に接続できません"
     }
   },
   "terminal": {
-    "panel": "ターミナルパネル",
-    "back": "スレッドに戻る",
-    "thread": "スレッド",
     "title": "ターミナル",
     "tabs": "ターミナル",
     "new": "新しいターミナル",
     "chooseShell": "シェルを選択",
     "controlsHint": "{{shortcut}} でターミナルからここにフォーカスを移動",
     "reachControls": "<kbd/> でターミナルの操作へ移動",
-    "reachControlsText": "{{shortcut}} でターミナルの操作へ移動",
-    "setControls": "Shift+Tab でターミナルの操作へ移動 · 設定 → ショートカットでショートカットを設定できます",
     "defaultShell": "デフォルトのシェル",
     "defaultHint": "デフォルト",
     "tabTip": "{{host}} の {{title}}",
@@ -580,19 +463,6 @@
     "pasteFailed": "クリップボードを読み取れません",
     "pasteFailedHint": "rein にクリップボードの使用を許可するか、キーボードのクリップボードから貼り付けてください。"
   },
-  "wait": {
-    "pullRequest": "#{{number}}",
-    "subagents_other": "サブエージェント {{count, number}} 件",
-    "task": {
-      "command": "バックグラウンドコマンド",
-      "monitor": "モニター",
-      "agent": "バックグラウンドエージェント",
-      "other": "バックグラウンド作業"
-    },
-    "wakeup": "{{time}} に再開",
-    "more": "{{what}} +{{count, number}}",
-    "title": "待機中: {{what}}"
-  },
   "toolCallModes": {
     "all": "すべて表示",
     "allHint": "すべてのツール呼び出しを、連続ごとに 1 行にまとめて表示します。開くと呼び出しを確認できます。",
@@ -618,7 +488,6 @@
     "noFinishedTurn": "サイドチャットは完了したターンから始まります。最初の回答が終わってから質問してください。",
     "lead": "このスレッドに書き足さずに質問できます。サイドチャットはこれまでの会話を参照し、同じエージェントで動きます。元のスレッドは作業を続けます。",
     "ask": "質問する",
-    "askTitle": "サイドで質問する",
     "placeholder": "知りたいことは？",
     "addToChat": "チャットに追加",
     "followUp": "サイドチャットで返信",
@@ -650,15 +519,9 @@
     "unseen": "rein はすべてを確認できませんでした。中に別のリポジトリの worktree があれば、一緒に失われます。"
   },
   "worktreeSetup": {
-    "menu": "セットアップを実行…",
-    "held": "未実行: フォークのコードです",
-    "running": "セットアップを実行しています…",
-    "title": "このフォークのセットアップを実行しますか？",
     "about": "スレッド: {{title}}。",
     "body": "このコードは他の人のフォークのものです。チェックアウトフック、サブモジュール、rein.json のセットアップが、今回と、この worktree を再びチェックアウトするたびに、このコンピューターで実行されます。Git LFS のファイルが取得され、以後 git はここでフォークのフックとフィルターを実行します。プロジェクトのエージェント設定も有効になります。その設定、フック、権限ルール、プラグイン、MCP サーバーは、確認なしにコマンドを実行できます。スレッドの整理時に実行されるアクションも同様です。",
-    "run": "セットアップを実行",
-    "done": "フォークのセットアップを実行しました",
-    "failed": "セットアップを実行できませんでした"
+    "run": "セットアップを実行"
   },
   "message": {
     "copy": "メッセージをコピー",
@@ -676,6 +539,7 @@
     "label": "スレッド内を検索",
     "placeholder": "スレッド内を検索",
     "count": "{{current}} / {{total}}",
+    "said": "{{total}} 件中 {{current}} 件目",
     "none": "一致なし",
     "previous": "前の一致",
     "next": "次の一致",
@@ -709,7 +573,6 @@
       "inThreads_other": "{{count, number}} 件のスレッド"
     },
     "reviewDialog": {
-      "title": "rein.json を確認",
       "description": "これらのコマンドは {{computer}} 上であなたのアカウントで実行されます。承認するとアクションメニューから実行でき、記載のあるものは自動でも実行されます。",
       "loading": "rein.json を読み込み中",
       "gone": "このフォルダーには rein.json がありません。",
@@ -746,17 +609,6 @@
       "duplicate_action": "名前が重複しています",
       "too_many_actions": "アクションが 50 を超えています"
     }
-  },
-  "attachmentsBlocked": {
-    "uploading": "添付ファイルのアップロードが終わるまでお待ちください。",
-    "failed": "失敗した添付ファイルを再試行するか、削除してください。",
-    "tooMany_other": "1 件のメッセージに添付できるのは {{max}} 件までです。送信前に {{count, number}} 件削除してください。",
-    "removeFailed": "添付できなかったファイルを削除してください。",
-    "checking": "添付ファイルがまだコンピューター上にあるか確認しています…"
-  },
-  "attachmentsLeftOut": {
-    "title_other": "{{count, number}} 件のファイルを添付できませんでした",
-    "description": "1 つのメッセージに添付できるのは {{max}} 件までです。追加するには 1 件削除してください。"
   },
   "compaction": {
     "running": "会話を圧縮しています…",

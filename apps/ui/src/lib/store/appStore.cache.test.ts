@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientRequest, Event, ResponseBody, ThreadSummary } from "@/gen";
+import type { ClientRequest, Event, QueuedMessage, ResponseBody, ThreadSummary } from "@/gen";
 import type { CursorSeed, EventEnvelope, ReadyInfo } from "@/lib/client/types";
 
 import { memoryBackend } from "./cache/backend";
@@ -338,6 +338,60 @@ describe("boot from saved threads", () => {
     expect(state.lastSyncAt).toBeNull();
     // Where the reader left the old computer's threads goes with them.
     expect(places.recallPlace("host_a", "t1")).toBeUndefined();
+  });
+});
+
+describe("the first frame (ADR-297)", () => {
+  const titles = (app: AppStore) =>
+    Object.values(app.getState().threads).map((thread) => thread.title);
+
+  it("has the saved threads before anything connects, put there once", async () => {
+    const app = await import("./appStore");
+    app.setThreadCacheForTests(await savedCache());
+    await app.primeSavedThreads();
+    expect(titles(app)).toEqual(["Saved one", "Saved two"]);
+    expect(app.getState().loadingThreads).toBe(false);
+
+    const shown = app.getState().threads;
+    app.startConnection();
+    await flush();
+    expect(app.getState().threads).toBe(shown);
+    await expect(fake.seeds[0]).resolves.toEqual({ journalId: "jrn_a", seq: 40 });
+  });
+
+  it("never waits long for a slow store, and shows its threads when they come", async () => {
+    const cache = await savedCache();
+    const saved = await cache.loadTarget("machine:m_1");
+    let answer: (value: typeof saved) => void = () => undefined;
+    const reads = vi.spyOn(cache, "loadTarget").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const app = await import("./appStore");
+    app.setThreadCacheForTests(cache);
+    vi.useFakeTimers();
+    const primed = app.primeSavedThreads();
+    await vi.advanceTimersByTimeAsync(150);
+    await primed;
+    expect(titles(app)).toEqual([]);
+
+    app.startConnection();
+    answer(saved);
+    await flush();
+    expect(titles(app)).toEqual(["Saved one", "Saved two"]);
+    // The read already under way was enough.
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows nothing saved for a computer with no identity yet", async () => {
+    fake.config.remote = false;
+    fake.active.current = null;
+    const app = await import("./appStore");
+    app.setThreadCacheForTests(await savedCache());
+    await app.primeSavedThreads();
+    expect(titles(app)).toEqual([]);
   });
 });
 
@@ -789,10 +843,37 @@ describe("saving a live view", () => {
     expect(await cache.loadTarget("machine:m_1")).toBeNull();
   });
 
-  it("forgets a daemon that refused this device", async () => {
+  it("hides what is saved of a daemon that refuses this device, and deletes nothing (ADR-297)", async () => {
     const cache = await savedCache();
     const app = await boot(cache);
     expect(app.getState().savedData).not.toBeNull();
+    const { clientProto } = await import("@/lib/client/errors");
+    const stopped = {
+      status: "offline",
+      attempt: 0,
+      transport: "mock",
+      lastConnectedAt: null,
+      lastEventAt: null,
+      latencyMs: null,
+    };
+    // Switched off for the account says nothing about this device.
+    fake.handlers.status?.({ ...stopped, error: clientProto("forbidden", "relayHostDisabled") });
+    await flush();
+    expect(app.getState().savedData).not.toBeNull();
+
+    fake.handlers.status?.({ ...stopped, error: clientProto("unauthorized", "unauthorized") });
+    await flush();
+    expect(app.getState().savedData).toBeNull();
+    expect(app.getState().threads).toEqual({});
+    expect(await cache.loadTarget("machine:m_1")).not.toBeNull();
+    expect(await cache.loadHost("journal:jrn_a")).not.toBeNull();
+  });
+
+  it("keeps a daemon that revoked this device hidden at the next start, until it accepts it", async () => {
+    const cache = await savedCache();
+    let app = await boot(cache);
+    expect(app.getState().savedData).not.toBeNull();
+    const { clientProto } = await import("@/lib/client/errors");
     fake.handlers.status?.({
       status: "offline",
       attempt: 0,
@@ -800,13 +881,30 @@ describe("saving a live view", () => {
       lastConnectedAt: null,
       lastEventAt: null,
       latencyMs: null,
-      error: { code: "unauthorized", message: "revoked", hint: null },
+      error: clientProto("forbidden", "forbidden"),
     });
     await flush();
+    expect(app.getState().threads).toEqual({});
+
+    vi.resetModules();
+    // What the last run left in storage, which these tests do not have.
+    const { noteRefusal } = await import("./refusals");
+    noteRefusal("machine:m_1", { name: "atlas", host: null });
+    app = await boot(cache);
     expect(app.getState().savedData).toBeNull();
     expect(app.getState().threads).toEqual({});
-    expect(await cache.loadTarget("machine:m_1")).toBeNull();
-    expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+    // Its cursor is not used either.
+    expect(await fake.seeds.at(-1)).toBeNull();
+    expect(await cache.loadTarget("machine:m_1")).not.toBeNull();
+
+    // Accepted: the saved list stands in while the live one is on its way.
+    fake.answers.set("list_threads", () => new Promise(() => undefined));
+    connect(ready());
+    await flush();
+    expect(Object.values(app.getState().threads).map((thread) => thread.title)).toEqual([
+      "Saved one",
+      "Saved two",
+    ]);
   });
 });
 
@@ -939,6 +1037,26 @@ describe("identity edges (round 2)", () => {
     connect(ready({ journalId: "jrn_b", resumedFrom: null }));
     await flush();
     expect(app.getState().logs.t1).toBeUndefined();
+  });
+});
+
+describe("two tabs with a computer each", () => {
+  it("keeps saving the computer this one is connected to, whichever the other picked", async () => {
+    vi.useFakeTimers();
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("machine:m_2", { ...SAVED_HOST, hostKey: "journal:jrn_b" });
+    const app = await boot(cache);
+    connect(ready({ daemonMachineId: "m_1" }));
+    await flush();
+    // The other tab picks its own computer; then this one reconnects.
+    fake.active.current = { machineId: "m_2" };
+    connect(ready({ reconnected: true, daemonMachineId: null }));
+    await flush();
+    app.store.setState({ ...app.getState(), threads: { t9: summary("t9") } });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect((await cache.loadTarget("machine:m_1"))?.hostKey).toBe("journal:jrn_a");
+    expect((await cache.loadTarget("machine:m_2"))?.hostKey).toBe("journal:jrn_b");
   });
 });
 
@@ -1696,6 +1814,183 @@ describe("following only the threads on this device (ADR-114)", () => {
     expect(after).toHaveLength(app.OPEN_LOGS_MAX + app.WARM_PREFETCH_MAX);
     expect(after).not.toContain("w20");
     expect(after).toContain("w26");
+  });
+});
+
+describe("a reconnect that replayed the gap (ADR-297)", () => {
+  /** The thread's journal: `get_thread` answers what is after `since_seq`. */
+  const rows = [
+    { seq: 41, event: started("t1", "u1") },
+    { seq: 42, event: started("t1", "u2") },
+    { seq: 43, event: started("t1", "u3") },
+  ];
+  let head = 41;
+
+  /** t1 open and live at 41 on a daemon that filters, as `followed` says. */
+  async function openThread(): Promise<AppStore> {
+    head = 41;
+    fake.client.threadWatch = true;
+    fake.answers.set("get_thread", (body) => {
+      const events = rows.filter(({ seq }) => seq > Number(body.since_seq) && seq <= head);
+      return page("t1", events, events.at(-1)?.seq ?? Number(body.since_seq));
+    });
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null, followedThreads: [] }));
+    await flush();
+    app.openThread("t1");
+    await flush();
+    expect(app.getState().logs.t1).toMatchObject({ loaded: true, nextSeq: 41 });
+    fake.request.mockClear();
+    return app;
+  }
+
+  /** The replay lands in the event queue, then the handshake ends. */
+  function resume(app: AppStore, info: Partial<ReadyInfo>, replay: number[] = [42]): void {
+    head = 42;
+    for (const row of rows.filter(({ seq }) => replay.includes(seq))) {
+      app.enqueueEventForTests({ ...row, replayed: true });
+    }
+    connect(ready({ reconnected: true, resumedFrom: 41, followedThreads: ["t1"], ...info }));
+  }
+
+  function turns(app: AppStore): string[] {
+    return (app.getState().logs.t1?.turns ?? []).map((each) => each.id);
+  }
+
+  it("shows the replayed text at once and reads nothing", async () => {
+    const app = await openThread();
+    resume(app, {});
+    // Already folded when the handshake ends, before any answer.
+    expect(turns(app)).toEqual(["u1", "u2"]);
+    await flush();
+    expect(sent("get_thread")).toEqual([]);
+    expect(app.getState().logs.t1?.cached).toBeUndefined();
+
+    live(app, { seq: 43, event: started("t1", "u3") });
+    expect(turns(app)).toEqual(["u1", "u2", "u3"]);
+  });
+
+  it.each([
+    ["the daemon skipped the gap", { resumedFrom: null, snapshotRequired: true }, [], 0],
+    ["the subscribe was refused", { resumedFrom: null }, [], 41],
+    ["the subscribe did not name the thread", { followedThreads: [] }, [], 41],
+    ["the daemon restarted", { daemonBootId: "boot_b" }, [42], 42],
+    ["the daemon names no run", { daemonBootId: null }, [42], 42],
+  ] as Array<[string, Partial<ReadyInfo>, number[], number]>)(
+    "still reads the thread when %s",
+    async (_why, info, replay, since) => {
+      const app = await openThread();
+      resume(app, info, replay);
+      await flush();
+      expect(sent("get_thread")[0]).toMatchObject({ thread_id: "t1", since_seq: since });
+      expect(turns(app)).toEqual(["u1", "u2"]);
+      expect(app.getState().logs.t1?.cached).toBeUndefined();
+    },
+  );
+
+  it("reads from before the hole when the daemon never confirmed it followed the thread", async () => {
+    fake.answers.set("watch_threads", () => {
+      throw new Error("socket closed");
+    });
+    const app = await openThread();
+    // 42 was left out of the live stream, so the resume starts after it.
+    resume(app, { resumedFrom: 42 }, [43]);
+    head = 43;
+    // The replayed 43 is not folded over the missing 42.
+    expect(app.getState().logs.t1?.nextSeq).toBe(41);
+    await flush();
+    expect(sent("get_thread")[0]).toMatchObject({ thread_id: "t1", since_seq: 41 });
+    expect(turns(app)).toEqual(["u1", "u2", "u3"]);
+  });
+
+  it("reads an open thread again when its connection was replaced", async () => {
+    const app = await openThread();
+    app.restartConnection();
+    head = 42;
+    connect(ready({ resumedFrom: null, followedThreads: ["t1"] }));
+    await flush();
+    expect(sent("get_thread")[0]).toMatchObject({ thread_id: "t1", since_seq: 41 });
+    expect(turns(app)).toEqual(["u1", "u2"]);
+  });
+
+  it("reads a log that was already stale before the drop", async () => {
+    const app = await openThread();
+    const log = app.getState().logs.t1 as ThreadLog;
+    app.store.setState({ ...app.getState(), logs: { t1: { ...log, cached: true } } });
+    resume(app, {});
+    await flush();
+    expect(sent("get_thread")[0]).toMatchObject({ thread_id: "t1", since_seq: 41 });
+    expect(turns(app)).toEqual(["u1", "u2"]);
+  });
+
+  it("keeps the events of a log that was still loading for that load", async () => {
+    const app = await openThread();
+    const loading = app.loadThread("t1", 41);
+    resume(app, {});
+    await loading;
+    await flush();
+    expect(turns(app)).toEqual(["u1", "u2"]);
+    expect(app.getState().logs.t1).toMatchObject({ loaded: true, loading: false, nextSeq: 42 });
+  });
+});
+
+describe("queued messages across a new session (ADR-297)", () => {
+  const row = (id: string) =>
+    ({ message_id: id, text: id, attachments: [] }) as unknown as QueuedMessage;
+  const listed = (queued: number, revision: number) => {
+    fake.answers.set("list_threads", () => ({
+      type: "threads",
+      threads: [{ ...summary("t1"), queued_count: queued, queue_revision: revision }],
+    }));
+  };
+  const ids = (app: AppStore) => app.getState().queues.t1?.queued.map((each) => each.message_id);
+
+  /** t1 with one queued row at revision 9. */
+  async function waiting(): Promise<AppStore> {
+    listed(1, 9);
+    fake.answers.set("get_thread_queue", () => ({
+      type: "thread_queue",
+      queued: [row("q_old")],
+      total: 1,
+      next_offset: 1,
+      revision: 9,
+    }));
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    expect(ids(app)).toEqual(["q_old"]);
+    return app;
+  }
+
+  it("keeps the rows until the restarted daemon answers, whose revisions start lower", async () => {
+    const app = await waiting();
+    const empty = vi.fn();
+    const stop = app.store.subscribe(() => {
+      if (!ids(app)?.length) empty();
+    });
+    listed(1, 1);
+    fake.answers.set("get_thread_queue", () => ({
+      type: "thread_queue",
+      queued: [row("q_new")],
+      total: 1,
+      next_offset: 1,
+      revision: 1,
+    }));
+    connect(ready({ reconnected: true, resumedFrom: 41, daemonBootId: "boot_b" }));
+    expect(ids(app)).toEqual(["q_old"]);
+    await flush();
+    expect(ids(app)).toEqual(["q_new"]);
+    expect(app.getState().queues.t1?.revision).toBe(1);
+    expect(empty).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("drops the rows of a thread with nothing waiting any more", async () => {
+    const app = await waiting();
+    listed(0, 1);
+    connect(ready({ reconnected: true, resumedFrom: 41, daemonBootId: "boot_b" }));
+    await flush();
+    expect(app.getState().queues.t1).toBeUndefined();
   });
 });
 

@@ -533,6 +533,8 @@
       "enabledHint": "暂停的任务会保留历史记录和 URL。",
       "enabledLabel": "任务已启用",
       "fixFields": "请修正标出的字段后再保存。",
+      "conflict": "打开后这些内容也在别处被更改：{{parts}}。再次保存会用你的版本替换。",
+      "savedBefore": "已保存。此后的更改尚未保存。",
       "save": "保存任务"
     },
     "webhook": {
@@ -2195,7 +2197,11 @@
     "progress": "{{received}} / {{total}}",
     "finishing": "正在校验并解压…",
     "cancelLabel": "取消下载 {{model}}",
-    "failed": "下载失败，相关文件已删除：{{reason}}",
+    "failed": "下载失败。{{reason}}",
+    "saved": "已在此主机上保存 {{size}}。",
+    "resume": "继续下载",
+    "resumeLabel": "继续下载 {{model}}",
+    "removeSaved": "这将删除未完成的下载并释放 {{size}}。下次下载将从头开始。",
     "use": "使用",
     "useLabel": "使用 {{model}} 听写",
     "stop": "停止使用",
@@ -2203,7 +2209,9 @@
     "removeLabel": "移除 {{model}}",
     "removeTitle": "移除 {{model}}？",
     "removeBody": "这会从主机上删除该模型，并释放 {{size}}。你可以重新下载。",
-    "removePicked": "之后主机上的听写会改回生成器（如果已设置），录音会发送给它。",
+    "removePicked": "听写将暂停，直到你重新下载模型或选择其他转录方式。",
+    "paused": "本地模型或其设置不可用，听写已暂停。请恢复模型、选择其他模型，或选择将录音发送给已配置的生成器。",
+    "useGenerator": "使用生成器",
     "languageHint": "指定语言有助于识别较短的录音。",
     "detect": "自动检测",
     "status": "在此录音，并由主机自己用 {{model}} 转写。文字返回后音频即被删除。",
@@ -2265,7 +2273,13 @@
       "top_level": "仅顶层",
       "none": "不检出"
     },
-    "withdraw": "撤销批准"
+    "withdraw": "撤销批准",
+    "conflict": {
+      "title": "已在其他设备上更改",
+      "body": "{{setting}} 现在是 {{theirs}}。要替换为 {{yours}} 吗？",
+      "inherited": "继承",
+      "replace": "替换"
+    }
   },
   "capture": {
     "title": "窗口截取",

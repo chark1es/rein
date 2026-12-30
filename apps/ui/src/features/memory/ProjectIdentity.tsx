@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -25,13 +26,8 @@ import type {
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatNumber } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
-import {
-  applyProjectAction,
-  loadProjectNotes,
-  useMemory,
-  useMemoryCanWrite,
-  useMemoryProjects,
-} from "./store";
+import { applyProjectAction, loadProjectNotes } from "./changes";
+import { useMemory, useMemoryCanWrite, useMemoryProjects } from "./store";
 
 /**
  * Project identity on the Memory page (ADR-247): the suggestions rein makes
@@ -178,7 +174,7 @@ export function MoveNotesDialog({ open, onClose }: { open: boolean; onClose: () 
     }
     let live = true;
     setNotes(null);
-    loadProjectNotes(from)
+    loadProjectNotes(from, () => !live)
       .then((loaded) => {
         if (!live) return;
         setNotes(loaded);
@@ -281,7 +277,10 @@ export function MoveNotesDialog({ open, onClose }: { open: boolean; onClose: () 
                         setPicked(all ? new Set() : new Set(notes.map((memory) => memory.id)))
                       }
                     >
-                      {all ? t("projects.move.none") : t("projects.move.all")}
+                      <SwapLabel
+                        labels={[t("projects.move.all"), t("projects.move.none")]}
+                        on={all}
+                      />
                     </button>
                   </legend>
                   <ul>

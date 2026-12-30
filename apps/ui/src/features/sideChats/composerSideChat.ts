@@ -9,7 +9,8 @@ import { i18n } from "@/lib/i18n";
 import { getState, openWhereStarted, screenMark, threadTarget } from "@/lib/store/appStore";
 import { stableThreadId } from "@/lib/store/machines";
 import { pushToast } from "@/lib/toast";
-import { openSideChatAsk, showSideChat } from "./sideChatStore";
+import { showSideChat } from "./navigation";
+import { openSideChatAsk } from "./sideChatStore";
 import { parseSideChatCommand, sideChatStart } from "./sideChats";
 
 /**

@@ -1,6 +1,6 @@
 import type { Project, ThreadSummary } from "@/gen";
 import { projectKey, projectName } from "@/lib/grouping";
-import { paletteScore } from "@/lib/palette";
+import { paletteScorer } from "@/lib/palette";
 
 /** One place a new thread can start: a registered project, or a folder threads already ran in. */
 export type ChooserProject = {
@@ -106,8 +106,9 @@ export function chooserRows(
     const at = Math.min(1, rows.length);
     return [...rows.slice(0, at), chat, ...rows.slice(at), add];
   }
+  const scoreOf = paletteScorer(query);
   const ranked = projects
-    .map((project) => ({ project, score: paletteScore(project.name, query, [project.path]) }))
+    .map((project) => ({ project, score: scoreOf(project.name, [project.path]) }))
     .filter((entry) => entry.score > 0)
     .sort((left, right) => right.score - left.score)
     .map(
@@ -115,7 +116,7 @@ export function chooserRows(
     );
   return [
     ...ranked,
-    ...(paletteScore(words.chat, query, words.chatKeywords) > 0 ? [chat] : []),
-    ...(paletteScore(words.add, query, words.addKeywords) > 0 ? [add] : []),
+    ...(scoreOf(words.chat, words.chatKeywords) > 0 ? [chat] : []),
+    ...(scoreOf(words.add, words.addKeywords) > 0 ? [add] : []),
   ];
 }

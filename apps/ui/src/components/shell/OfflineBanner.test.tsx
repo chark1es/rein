@@ -314,7 +314,7 @@ describe("connection banner (ADR-092)", () => {
       lastClose: { code: 4401, reason: "bad token" },
     });
     const { rerender } = render(<OfflineBanner beside="threads" />);
-    expect(text()).toBe("atlas no longer accepts this device");
+    expect(text()).toBe("atlas no longer accepts this device · its threads are hidden here");
     expect(screen.getByRole("button", { name: "Open settings" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Details" })).toBeTruthy();
     // The sidebar's generic notice stands down for it: one place only.
@@ -352,6 +352,23 @@ describe("connection banner (ADR-092)", () => {
     mock.state.noComputer = true;
     rerender(<OfflineBanner />);
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("can be put away for one problem, and speaks up for the next (ADR-299)", () => {
+    connection({ error: clientProto("internal", "noAnswer") as ProtoError });
+    const { rerender } = render(<OfflineBanner />);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("status")).toBeNull();
+    // Still the same outage: it stays away.
+    connection({ error: clientProto("internal", "noAnswer") as ProtoError, attempt: 9 });
+    rerender(<OfflineBanner />);
+    expect(screen.queryByRole("status")).toBeNull();
+    // The link came back and dropped again.
+    connection({ status: "online", downSince: null });
+    rerender(<OfflineBanner />);
+    connection({ error: clientProto("internal", "noAnswer") as ProtoError });
+    rerender(<OfflineBanner />);
+    expect(screen.queryByRole("status")).not.toBeNull();
   });
 
   it("wakes the client the moment rein-connect says the computer is back", () => {

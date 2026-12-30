@@ -3,9 +3,12 @@
  * Windows desktop so a person can install rein headless into every WSL
  * distribution in one click alongside their agents and phone setup.
  */
-import { CheckIcon, LoaderCircleIcon } from "lucide-react";
+
+import { CheckIcon } from "lucide-react";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { cn } from "@/lib/utils";
 import { useWslDetail } from "./WslFallbackNotice";
 import { installAllWsl, installWslDistro, startWslStore, useWsl } from "./wslStore";
@@ -40,10 +43,10 @@ export function WslWelcomeSection() {
             disabled={busy || anyInstalling}
             onClick={() => void installAllWsl()}
           >
-            {anyInstalling ? (
-              <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-            ) : null}
-            {anyInstalling ? t("welcome:wsl.installing") : t("settings:wsl.installAll")}
+            <SwapLabel
+              labels={[t("settings:wsl.installAll"), t("welcome:wsl.installing")]}
+              on={anyInstalling}
+            />
           </button>
         ) : null}
       </div>

@@ -22,7 +22,7 @@ import { DICTATE_EVENT, DictationButton } from "./DictationButton";
 import { resetHostDictationForTests } from "./dictationStore";
 import { resetDictationPreferenceForTests, setDictationPreference } from "./engine";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "thread"]);
 
 type Handler = ((event: never) => void) | null;
 
@@ -272,5 +272,130 @@ describe("dictation in the composer", () => {
     expect(mocks.toast).toHaveBeenCalledWith(
       expect.objectContaining({ variant: "error", title: "Couldn't transcribe" }),
     );
+  });
+});
+
+const elsewhere = vi.fn();
+/** One box that holds the draft, or a queued message opened over it. */
+function QueueComposer({ message, dialog = false }: { message: string | null; dialog?: boolean }) {
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+  const [texts, setTexts] = useState<Record<string, string>>({ draft: "my draft", qm: "queued" });
+  const shown = message ?? "draft";
+  return (
+    <>
+      <textarea aria-label="draft" ref={ref} value={texts[shown]} readOnly />
+      <input aria-label="other field" />
+      <DictationButton
+        scope="host/a"
+        draft={message}
+        onElsewhere={elsewhere}
+        target={ref}
+        onChange={(value) => setTexts((current) => ({ ...current, [shown]: value }))}
+        disabled={false}
+        active
+      />
+      {dialog ? <div role="dialog" aria-modal="true" /> : null}
+    </>
+  );
+}
+
+describe("dictation and what the person does meanwhile", () => {
+  const box = () => screen.getByLabelText<HTMLTextAreaElement>("draft");
+  const start = () => fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+  const stop = () => fireEvent.click(screen.getByRole("button", { name: "Stop and transcribe" }));
+
+  /** Animation frames that wait, as a browser's do, for what was rendered. */
+  const holdFrames = () => {
+    const waiting: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) =>
+      waiting.push(callback),
+    );
+    const run = () =>
+      act(() => {
+        for (const callback of waiting.splice(0)) callback(0);
+      });
+    return { run };
+  };
+
+  afterEach(() => elsewhere.mockReset());
+
+  it.each([
+    ["opens", null, "qm"],
+    ["closes", "qm", null],
+  ])("never puts words into another message when a queued one %s", (_, from, to) => {
+    const view = render(<QueueComposer message={from} />);
+    start();
+    act(() => FakeRecognition.last?.say("spoken words"));
+    view.rerender(<QueueComposer message={to} />);
+    // The recording goes on: the thread is the same.
+    expect(FakeRecognition.last?.aborted).toBe(false);
+    const before = box().value;
+    stop();
+    expect(box().value).toBe(before);
+    expect(elsewhere).toHaveBeenCalledExactlyOnceWith("spoken words");
+  });
+
+  it("leaves Escape to a dialog over the box and to an input method", () => {
+    const view = render(<QueueComposer message={null} dialog />);
+    start();
+    expect(fireEvent.keyDown(window, { key: "Escape" })).toBe(true);
+    view.rerender(<QueueComposer message={null} />);
+    expect(fireEvent.keyDown(window, { key: "Escape", keyCode: 229 })).toBe(true);
+    expect(FakeRecognition.last?.aborted).toBe(false);
+    expect(fireEvent.keyDown(window, { key: "Escape" })).toBe(false);
+    expect(FakeRecognition.last?.aborted).toBe(true);
+  });
+
+  it("never takes the focus from the field the person went on to", () => {
+    render(<QueueComposer message={null} />);
+    start();
+    act(() => FakeRecognition.last?.say("spoken words"));
+    const frames = holdFrames();
+    const other = screen.getByLabelText("other field");
+    other.focus();
+    stop();
+    frames.run();
+    expect(box().value).toBe("my draft spoken words");
+    expect(document.activeElement).toBe(other);
+  });
+
+  it("puts the words where the person left the caret, and at the end if they never were there", () => {
+    const say = () => {
+      start();
+      act(() => FakeRecognition.last?.say("spoken words"));
+      stop();
+    };
+    render(<QueueComposer message={null} />);
+    say();
+    expect(box().value).toBe("my draft spoken words");
+    cleanup();
+
+    render(<QueueComposer message={null} />);
+    box().focus();
+    box().setSelectionRange(2, 2);
+    // On to the mic, as a click does.
+    screen.getByRole("button", { name: "Dictate" }).focus();
+    say();
+    expect(box().value).toBe("my spoken words draft");
+    cleanup();
+
+    // The very start is a place too, for somebody who went there.
+    render(<QueueComposer message={null} />);
+    box().focus();
+    box().setSelectionRange(0, 0);
+    screen.getByRole("button", { name: "Dictate" }).focus();
+    say();
+    expect(box().value).toBe("spoken words my draft");
+  });
+
+  it("puts the caret after the words when the focus is nowhere else", () => {
+    render(<QueueComposer message={null} />);
+    start();
+    act(() => FakeRecognition.last?.say("spoken words"));
+    const frames = holdFrames();
+    stop();
+    frames.run();
+    expect(document.activeElement).toBe(box());
+    expect(box().selectionStart).toBe("my draft spoken words".length);
   });
 });

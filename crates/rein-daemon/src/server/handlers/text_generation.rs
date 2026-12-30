@@ -247,9 +247,11 @@ pub(crate) async fn off_loop(
                 .await?;
             Ok(ResponseBody::PromptEnhanced { text })
         }
-        ClientRequest::TranscribeAudio { blob, path } => {
-            transcribe(state, origin, blob, path).await
-        }
+        ClientRequest::TranscribeAudio {
+            blob,
+            path,
+            local_only,
+        } => transcribe(state, origin, blob, path, local_only).await,
         ClientRequest::VoiceWords {
             request: VoiceWordsRequest::Clean { path, text },
         } => super::voice_words::clean(state, origin, path, text).await,
@@ -265,6 +267,7 @@ async fn transcribe(
     origin: &SessionOrigin,
     blob: rein_protocol::AttachmentId,
     path: Option<String>,
+    local_only: bool,
 ) -> Result<ResponseBody, ProtoError> {
     use crate::blobs::BlobError;
     use crate::text_generation::{DictationError, MAX_RECORDING_BYTES};
@@ -288,7 +291,7 @@ async fn transcribe(
     {
         // A speech model picked on this computer transcribes here, and only
         // here: when it cannot, nothing goes to the text generator instead.
-        Ok((info, bytes)) if state.local_speech.is_selected() => (
+        Ok((info, bytes)) if local_only || state.local_speech.is_selected() => (
             info.size,
             state
                 .local_speech

@@ -1,10 +1,13 @@
 import { CircleAlertIcon, CopyIcon, RefreshCwIcon, RotateCcwIcon } from "lucide-react";
 import { Component, type ErrorInfo, type ReactNode, useEffect, useState } from "react";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { i18n } from "@/lib/i18n";
 import { noteRenderCrash } from "@/lib/renderHealth";
 import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
+// By hand here: the shared block itself may be what failed to draw.
+import "@/components/common/EmptyState.css";
 
 /*
  * Containment for render errors outside the thread pane (which has its own
@@ -62,7 +65,10 @@ export function CopyDetailsButton({ details }: { details: () => string }) {
     <>
       <button type="button" className="q-btn ghost" onClick={copy} aria-live="polite">
         <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        {state === "copied" ? i18n.t("common:crash.copied") : i18n.t("common:crash.copyDetails")}
+        <SwapLabel
+          labels={[i18n.t("common:crash.copyDetails"), i18n.t("common:crash.copied")]}
+          on={state === "copied"}
+        />
       </button>
       {state === "manual" ? (
         <div className="w-full basis-full text-start" data-crash-details>
@@ -123,15 +129,13 @@ export class AppErrorBoundary extends Component<{ children: ReactNode }, AppStat
     return (
       <div className="q-app q-app-failed" style={{ height: "100%" }}>
         <div className="q-center-empty">
-          <div className="q-empty w-fit max-w-115" style={{ padding: 0 }} role="alert">
+          <div className="q-empty q-state" role="alert">
             <span className="q-danger">
               <CircleAlertIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
             </span>
-            <h3 style={{ fontSize: 16, lineHeight: "24px", marginTop: 10 }}>
-              {i18n.t("common:crash.appTitle")}
-            </h3>
-            <p className="m-0">{i18n.t("common:crash.appBody")}</p>
-            <div className="flex flex-wrap justify-center gap-2">
+            <h3>{i18n.t("common:crash.appTitle")}</h3>
+            <p>{i18n.t("common:crash.appBody")}</p>
+            <div className="q-state-actions">
               <button type="button" className="q-btn primary" onClick={this.retry}>
                 <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 {i18n.t("common:crash.tryAgain")}
@@ -234,15 +238,13 @@ export class RegionBoundary extends Component<RegionProps, RegionState> {
         data-region-failed={this.props.region}
       >
         <div className="q-center-empty">
-          <div className="q-empty w-fit max-w-115" style={{ padding: 0 }} role="alert">
-            <span className="q-faint">
-              <CircleAlertIcon className="q-icon s18" strokeWidth={1.5} aria-hidden />
+          <div className="q-empty q-state" role="alert">
+            <span className="q-danger">
+              <CircleAlertIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
             </span>
-            <h3 style={{ fontSize: 14, lineHeight: "20px", marginTop: 6 }}>
-              {i18n.t("common:crash.regionTitle")}
-            </h3>
-            <p className="m-0">{i18n.t("common:crash.regionBody")}</p>
-            <div className="flex flex-wrap justify-center gap-2">
+            <h3>{i18n.t("common:crash.regionTitle")}</h3>
+            <p>{i18n.t("common:crash.regionBody")}</p>
+            <div className="q-state-actions">
               {this.props.onBack ? (
                 <button type="button" className="q-btn secondary" onClick={this.props.onBack}>
                   {i18n.t("common:back")}

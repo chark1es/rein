@@ -64,6 +64,7 @@ import type {
   Transport,
   TransportHandlers,
 } from "./types";
+import { deliverWorkspaceUpdate } from "./workspaceUpdates";
 import { WebSocketTransport } from "./ws";
 
 /** Requests only a daemon that reports `hello.account_limits` understands. */
@@ -119,6 +120,17 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "run_project_action",
   "list_project_action_runs",
 ]);
+
+function needsLocalSpeechGuard(body: ClientRequest): boolean {
+  return (
+    (body.type === "transcribe_audio" && body.local_only === true) ||
+    (body.type === "local_speech" && body.request.type === "remove")
+  );
+}
+
+function removesPartialDownload(body: ClientRequest): boolean {
+  return body.type === "local_speech" && body.request.type === "remove_partial";
+}
 
 /** The project's other folders, and a start that names some (`hello.project_folders`, ADR-278). */
 function needsProjectFolders(body: ClientRequest): boolean {
@@ -897,7 +909,9 @@ const UNKNOWN_OUTCOME_KINDS = new Set([
  *
  * A permission mode change is not here: it is never resent. A copy of a
  * raise that never arrived would still land after a change made meanwhile
- * on another device, so its outcome is left unknown instead.
+ * on another device, so its outcome is left unknown instead. Nor is `snooze`:
+ * the daemon takes no snooze inside `once`, and a bare second copy would put
+ * a thread back to sleep that was woken elsewhere since.
  */
 const ONCE_ACTIONS = new Set<ClientRequest["type"]>([
   "pin_thread",
@@ -1333,6 +1347,12 @@ export class ReinClient {
   private latencyTimer: ReturnType<typeof setInterval> | null = null;
   /** Kept in the background (ADR-115): slower liveness, no latency refresh. */
   private background = false;
+  /** Set while the app is put away; see {@link holdRetries}. */
+  private retryNeeded: (() => boolean) | null = null;
+  /** A dial was due and held back. */
+  private retryHeld = false;
+  /** What needs the connection meanwhile; see {@link needLink}. */
+  private linkUsers = 0;
   /** When the shown latency was last measured (ms). */
   private latencyAt = 0;
   /** The transport reports its own round trip, so no request is spent on it. */
@@ -1498,6 +1518,14 @@ export class ReinClient {
   private homeWidgetsSupported = false;
   /** Whether the daemon runs speech models itself (`hello.local_speech`). */
   private localSpeechSupported = false;
+  private localSpeechPartials = false;
+  private localSpeechGuard = false;
+
+  /** Check before uploading, and again at request time after a reconnect. */
+  get keepsSpeechLocal(): boolean {
+    return this.localSpeechGuard;
+  }
+
   private readonly homeWidgetsListeners = new Set<(view: HomeWidgetsView) => void>();
   /** Whether the daemon lets its agents use this app's browser (`hello.browser_agent`, ADR-148). */
   private browserAgentSupported = false;
@@ -1544,6 +1572,7 @@ export class ReinClient {
   private threadTailSupported = false;
   terminalPaste = false;
   terminalPasteAck = false;
+  workspaceUpdatesSupported = false;
   /**
    * Whether a Stop naming its turn and an approval answer may be resent after
    * a drop (`hello.idempotent_actions`, ADR-210).
@@ -2303,8 +2332,14 @@ export class ReinClient {
     if (body.type === "app_appearance" && !this.appAppearanceSupported) {
       throw new ReinRequestError(clientProto("unsupported", "appAppearanceUnsupported"));
     }
-    if (body.type === "local_speech" && !this.localSpeechSupported) {
+    if (
+      (body.type === "local_speech" && !this.localSpeechSupported) ||
+      (removesPartialDownload(body) && !this.localSpeechPartials)
+    ) {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechUnsupported"));
+    }
+    if (needsLocalSpeechGuard(body) && !this.localSpeechGuard) {
+      throw new ReinRequestError(clientProto("unsupported", "localSpeechGuardUnsupported"));
     }
     if (body.type === "server_browser" && !this.serverBrowserSupported) {
       throw new ReinRequestError(clientProto("unsupported", "serverBrowserUnsupported"));
@@ -2522,6 +2557,9 @@ export class ReinClient {
 
     const id = ++this.frameId;
     const frame: ClientFrame = { id, body };
+    if (frame.body.type === "git_status" && this.workspaceUpdatesSupported) {
+      frame.body = { ...frame.body, updates: true };
+    }
     if (body.type === "subscribe") {
       // Remember the request so a late answer (after the request's own
       // timeout) can still close the replay at the boundary it names.
@@ -2618,6 +2656,7 @@ export class ReinClient {
 
   private openSocket(): void {
     if (this.stopped || this.fatal) return;
+    this.retryHeld = false;
     // A new socket is a new daemon connection: the old one's state is gone.
     this.endSession();
 
@@ -2661,6 +2700,9 @@ export class ReinClient {
       },
       onTransportStatus: (status) => {
         if (current()) this.handleTransportStatus(status);
+      },
+      onSlept: () => {
+        if (current()) this.wake({ redial: true, resume: true });
       },
       onError: (failure) => {
         if (!current()) return;
@@ -2811,6 +2853,8 @@ export class ReinClient {
       this.localServersSupported = hello.local_servers ?? false;
       this.homeWidgetsSupported = hello.home_widgets ?? false;
       this.localSpeechSupported = hello.local_speech ?? false;
+      this.localSpeechPartials = hello.local_speech_partials ?? false;
+      this.localSpeechGuard = hello.local_speech_guard ?? false;
       this.browserAgentSupported = hello.browser_agent ?? false;
       this.serverBrowserSupported = hello.server_browser ?? false;
       this.appAppearanceSupported = hello.app_appearance ?? false;
@@ -2837,6 +2881,7 @@ export class ReinClient {
       this.threadTailSupported = hello.thread_tail ?? false;
       this.terminalPaste = hello.terminal_paste ?? false;
       this.terminalPasteAck = hello.terminal_paste_ack ?? false;
+      this.workspaceUpdatesSupported = hello.workspace_updates ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;
 
@@ -3314,6 +3359,11 @@ export class ReinClient {
         return;
       }
       emit(this.availableListeners, frame.available_version);
+      return;
+    }
+
+    if (frame.kind === "folder_badges" || frame.kind === "git_status_changed") {
+      if (this.workspaceUpdatesSupported) deliverWorkspaceUpdate(this, frame);
       return;
     }
 
@@ -3808,6 +3858,11 @@ export class ReinClient {
    */
   private retryImmediately(pathsSuspect = false): void {
     if (this.stopped || this.fatal || this.suspended || this.socketOpen) return;
+    // Put away: the network may come and go, and nobody is waiting.
+    if (this.retriesHeld()) {
+      this.retryHeld ||= this.transport === null;
+      return;
+    }
     // A wake during the very first connect is not a retry: nothing has failed
     // yet, and turning `connecting` into `degraded` would flash the reconnect
     // banner while the first socket is still opening. Once the client has
@@ -3889,6 +3944,18 @@ export class ReinClient {
         status: "offline",
         attempt: this.attempt,
         error: this.snapshot.error ?? clientProto("internal", "offline"),
+        downSince: this.snapshot.downSince ?? Date.now(),
+        nextRetryAt: null,
+      });
+      return;
+    }
+
+    if (this.retriesHeld()) {
+      this.retryHeld = true;
+      this.setSnapshot({
+        status: "degraded",
+        attempt: this.attempt,
+        latencyMs: null,
         downSince: this.snapshot.downSince ?? Date.now(),
         nextRetryAt: null,
       });
@@ -4065,6 +4132,41 @@ export class ReinClient {
       this.probeLink(LIVENESS_DEAD_MS);
     }
     if (this.livenessTimer) this.scheduleLiveness();
+  }
+
+  /**
+   * The app is put away (ADR-221, ADR-297): with `needed` set, a connection
+   * that is down is not dialed again, whatever wakes it, unless `needed()`
+   * says something still waits for it or an upload is running. The dial under
+   * way finishes, and an open connection stays. `null` is the app coming
+   * back: a dial that was held starts at once.
+   */
+  holdRetries(needed: (() => boolean) | null): void {
+    this.retryNeeded = needed;
+    if (this.retriesHeld()) {
+      if (!this.reconnectTimer) return;
+      this.clearReconnect();
+      this.retryHeld = true;
+      this.patchSnapshot({ nextRetryAt: null });
+      return;
+    }
+    if (this.retryHeld) this.retryImmediately(true);
+  }
+
+  /** Something needs this connection until the returned function is called (an upload). */
+  needLink(): () => void {
+    this.linkUsers += 1;
+    if (this.retryHeld) this.retryImmediately(true);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.linkUsers -= 1;
+    };
+  }
+
+  private retriesHeld(): boolean {
+    return this.retryNeeded !== null && this.linkUsers === 0 && !this.retryNeeded();
   }
 
   /** Whether this connection is kept in the background (ADR-115). */

@@ -186,7 +186,9 @@ describe("Move to computer", () => {
     act(() => connect(false));
     rerender(<ComputerMoveBanner id="here" move={moved} />);
     expect(moveBlockReason(moved)).toBe("This thread continues on Studio");
-    expect(screen.getByText("Open it there").hasAttribute("disabled")).toBe(true);
+    const go = screen.getByText("Open it there");
+    expect(go.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(go);
     expect(openThread).not.toHaveBeenCalled();
     act(() => connect(true));
     expect(openThread).toHaveBeenCalledWith(scopedThreadId(destination, "there"));

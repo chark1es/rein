@@ -6,11 +6,12 @@
 //! without sending the audio anywhere. Nothing is bundled and nothing
 //! downloads until a person asks for it. See `docs/local-speech.md`.
 //!
-//! Everything lives in `<data_dir>/local-speech`:
+//! The marker for a previous choice lives beside `<data_dir>/local-speech`. Inside it:
 //!
 //! - `settings.json`: the picked model and language.
 //! - `models/<id>/`: one finished model.
 //! - `runtime/<version>/`: the program, there while any model is.
+//! - `partial/<id>/`: pinned downloads kept across restarts.
 //! - `tmp/`: downloads and recordings in progress. It is emptied on start, and
 //!   each download and recording deletes its own part when it ends.
 //!
@@ -24,6 +25,7 @@ mod engine;
 mod tests;
 mod wav;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -44,12 +46,15 @@ use download::disk;
 const DIR: &str = "local-speech";
 /// The settings file inside it.
 const SETTINGS: &str = "settings.json";
+/// Distinguish a missing choice after local use from a fresh installation.
+const CHOSEN: &str = "local-speech-chosen";
 /// Finished models.
 const MODELS: &str = "models";
 /// The program, by version.
 const RUNTIME: &str = "runtime";
 /// Work in progress.
 const TMP: &str = "tmp";
+const PARTIAL: &str = "partial";
 
 /// How long one transcription may take, waiting for another included. A
 /// client waits a little longer than this for the answer.
@@ -145,7 +150,8 @@ impl From<LocalSpeechError> for ProtoError {
 /// What a person picked.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Saved {
-    #[serde(default)]
+    // Require the field. Only an explicit null permits a generator.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     model: Option<String>,
     #[serde(default)]
     language: Option<String>,
@@ -164,8 +170,11 @@ struct Active {
 #[derive(Default)]
 struct State {
     saved: Saved,
+    choice_required: bool,
     download: Option<Active>,
     failure: Option<LocalSpeechFailure>,
+    /// Counted on open and when a writer stops, never on each progress read.
+    partial_bytes: HashMap<&'static str, u64>,
 }
 
 /// What one download fetches.
@@ -178,6 +187,7 @@ struct Job {
     runtime: Option<Runtime>,
     received: Arc<AtomicU64>,
     staging: PathBuf,
+    partial: PathBuf,
 }
 
 /// The computer's speech models.
@@ -191,6 +201,8 @@ pub struct LocalSpeechService {
     /// Waiting for it is only allowed before taking `state`: a transcription
     /// reads `state` while it holds this. With `state` held, only try.
     files: Arc<tokio::sync::RwLock<()>>,
+    /// A retry waits for a cancelled writer to finish closing its files.
+    downloads: tokio::sync::Mutex<()>,
     /// One transcription at a time: each uses half the processor.
     turn: tokio::sync::Semaphore,
 }
@@ -234,6 +246,12 @@ impl LocalSpeechService {
         runtime: Option<Runtime>,
     ) -> Self {
         remove_tree(&root.join(TMP));
+        let cache = root.join(PARTIAL);
+        prune_downloads(&cache, &models, runtime.as_ref());
+        let partial_bytes = models
+            .iter()
+            .map(|model| (model.id, saved_bytes(&cache, model.id)))
+            .collect();
         // A program from another version of rein is no use to this one.
         if let Ok(entries) = std::fs::read_dir(root.join(RUNTIME)) {
             for entry in entries.flatten() {
@@ -246,18 +264,26 @@ impl LocalSpeechService {
             }
         }
         let path = root.join(SETTINGS);
-        let saved = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, path = %path.display(), "ignoring unreadable local speech settings");
-                Saved::default()
-            }),
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(%error, path = %path.display(), "could not read the local speech settings");
-                }
-                Saved::default()
+        let marker = root.with_file_name(CHOSEN);
+        let choice = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Saved>(&bytes).map_err(std::io::Error::other),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && matches!(marker.try_exists(), Ok(false)) =>
+            {
+                Ok(Saved::default())
             }
+            Err(error) => Err(error),
         };
+        let choice_required = choice.is_err();
+        let saved = choice.unwrap_or_else(|error| {
+            tracing::warn!(%error, path = %path.display(), "dictation paused until a choice is made");
+            Saved::default()
+        });
+        // Older installations have a settings file but no marker yet.
+        if (saved.model.is_some() || choice_required) && !marker.exists() {
+            let _ = crate::text_generation::write_atomic(&marker, &[]);
+        }
         Self {
             root,
             http,
@@ -265,9 +291,12 @@ impl LocalSpeechService {
             runtime,
             state: Mutex::new(State {
                 saved,
+                choice_required,
+                partial_bytes,
                 ..State::default()
             }),
             files: Arc::new(tokio::sync::RwLock::new(())),
+            downloads: tokio::sync::Mutex::new(()),
             turn: tokio::sync::Semaphore::new(1),
         }
     }
@@ -329,6 +358,11 @@ impl LocalSpeechService {
                 .iter()
                 .map(|model| {
                     let size = model.size();
+                    let partial_bytes = state
+                        .partial_bytes
+                        .get(model.id)
+                        .copied()
+                        .filter(|size| *size > 0);
                     let (state, model_bytes) = match (self.has_model(model), has_runtime) {
                         (true, true) => (LocalSpeechModelState::Ready, 0),
                         (true, false) => (LocalSpeechModelState::NeedsRuntime, 0),
@@ -347,11 +381,13 @@ impl LocalSpeechService {
                         picks_language: model.kind == ModelKind::Whisper,
                         size_bytes: size,
                         download_bytes: model_bytes + runtime_size,
+                        partial_bytes,
                         state,
                     }
                 })
                 .collect(),
             selected: state.saved.model.clone(),
+            choice_required: state.choice_required,
             language: state.saved.language.clone(),
             download: state.download.as_ref().map(|active| LocalSpeechDownload {
                 model_id: active.model.to_owned(),
@@ -366,7 +402,8 @@ impl LocalSpeechService {
     /// run any more: the recording then fails rather than going to a service
     /// the person did not pick.
     pub fn is_selected(&self) -> bool {
-        self.lock().saved.model.is_some()
+        let state = self.lock();
+        state.choice_required || state.saved.model.is_some()
     }
 
     /// Starts downloading a model, with the program when it is missing.
@@ -402,6 +439,7 @@ impl LocalSpeechService {
         });
         let job = Job {
             id: uuid,
+            partial: self.root.join(PARTIAL).join(model.id),
             model,
             with_model,
             runtime,
@@ -417,18 +455,37 @@ impl LocalSpeechService {
         Ok(view)
     }
 
-    /// Stops the running download, whose files are then deleted.
+    /// Stops the download. Downloading the same model resumes it.
     pub fn cancel_download(&self) -> LocalSpeechView {
         let mut state = self.lock();
-        state.download = None;
+        if let Some(active) = state.download.take() {
+            // The last write may still be flushing. The writer recounts
+            // once its files have closed, also after a failed download.
+            let size = state.partial_bytes.entry(active.model).or_default();
+            *size = (*size).max(active.received.load(Ordering::Relaxed));
+        }
         self.view_of(&state)
     }
 
     async fn run_download(self: Arc<Self>, job: Job, mut stopped: oneshot::Receiver<()>) {
-        let fetched = tokio::select! {
-            // Ends when the sender is dropped: a cancel.
-            _ = &mut stopped => None,
-            result = self.fetch_all(&job) => Some(result),
+        let _writer = self.downloads.lock().await;
+        // Serialise creation with Remove. A cancelled job may still have
+        // been waiting behind another writer when its files were removed.
+        let service = Arc::clone(&self);
+        let id = job.id;
+        let partial = job.partial.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            let state = service.lock();
+            if state.download.as_ref().is_none_or(|active| active.id != id) {
+                return None;
+            }
+            Some(prepare_download(&service.root, &partial))
+        })
+        .await;
+        let fetched = match prepared {
+            Ok(Some(Ok(()))) => Some(self.fetch_all(&job, &mut stopped).await),
+            Ok(result) => result,
+            Err(error) => Some(Err(LocalSpeechError::Local(error.to_string()))),
         };
         let job = Arc::new(job);
         let unpacked = match fetched {
@@ -458,6 +515,8 @@ impl LocalSpeechService {
         let finished = tokio::task::spawn_blocking(move || {
             if let Some(ready) = ready {
                 service.finish_download(&finishing, ready);
+            } else {
+                service.refresh_saved_bytes(&mut service.lock(), finishing.model.id);
             }
             remove_tree(&finishing.staging);
             service.drop_unused_runtime();
@@ -470,7 +529,29 @@ impl LocalSpeechService {
         }
     }
 
-    async fn fetch_all(&self, job: &Job) -> Result<(), LocalSpeechError> {
+    async fn fetch_file(
+        &self,
+        job: &Job,
+        file: &catalog::RemoteFile,
+        into: &Path,
+        stopped: &mut oneshot::Receiver<()>,
+    ) -> Result<(), LocalSpeechError> {
+        let cached = job.partial.join(download::key(file));
+        download::fetch(&self.http, file, &cached, &job.received, stopped).await?;
+        // Stage only files verified during this attempt. Keep the cached
+        // link until the whole model is installed. Some volumes lack links.
+        let to = into.join(file.name);
+        if tokio::fs::hard_link(&cached, &to).await.is_err() {
+            tokio::fs::copy(&cached, &to).await.map_err(disk)?;
+        }
+        Ok(())
+    }
+
+    async fn fetch_all(
+        &self,
+        job: &Job,
+        stopped: &mut oneshot::Receiver<()>,
+    ) -> Result<(), LocalSpeechError> {
         // Each holds only downloaded files until everything has arrived.
         let model = job.staging.join(MODELS);
         let runtime = job.staging.join(RUNTIME);
@@ -480,23 +561,23 @@ impl LocalSpeechService {
         }
         if let Some(program) = &job.runtime {
             for file in &program.archives {
-                download::fetch(&self.http, file, &archives.join(file.name), &job.received).await?;
+                self.fetch_file(job, file, &archives, stopped).await?;
             }
-            let detector = &program.detector;
-            download::fetch(
-                &self.http,
-                detector,
-                &runtime.join(detector.name),
-                &job.received,
-            )
-            .await?;
+            self.fetch_file(job, &program.detector, &runtime, stopped)
+                .await?;
         }
         if job.with_model {
             for file in &job.model.files {
-                download::fetch(&self.http, file, &model.join(file.name), &job.received).await?;
+                self.fetch_file(job, file, &model, stopped).await?;
             }
         }
         Ok(())
+    }
+
+    fn refresh_saved_bytes(&self, state: &mut State, id: &'static str) {
+        state
+            .partial_bytes
+            .insert(id, saved_bytes(&self.root.join(PARTIAL), id));
     }
 
     /// Puts a finished download in place, unless it was cancelled meanwhile.
@@ -513,6 +594,7 @@ impl LocalSpeechService {
             .as_ref()
             .is_none_or(|active| active.id != job.id)
         {
+            self.refresh_saved_bytes(&mut state, job.model.id);
             return;
         }
         let result = ready.and_then(|_files| {
@@ -522,8 +604,10 @@ impl LocalSpeechService {
             if job.with_model {
                 install(&job.staging.join(MODELS), &self.model_dir(job.model.id))?;
             }
+            remove_tree(&job.partial);
             Ok(())
         });
+        self.refresh_saved_bytes(&mut state, job.model.id);
         state.download = None;
         if let Err(error) = result {
             tracing::warn!(%error, model = job.model.id, "a speech model download failed");
@@ -553,6 +637,16 @@ impl LocalSpeechService {
     /// # Errors
     /// While the model downloads, or while a recording is transcribed.
     pub fn remove(&self, id: &str) -> Result<LocalSpeechView, LocalSpeechError> {
+        self.remove_files(id, true)
+    }
+
+    /// Delete only the retry cache, even if another app finished the download
+    /// and picked the model while the confirmation was on screen.
+    pub(crate) fn remove_partial(&self, id: &str) -> Result<LocalSpeechView, LocalSpeechError> {
+        self.remove_files(id, false)
+    }
+
+    fn remove_files(&self, id: &str, installed: bool) -> Result<LocalSpeechView, LocalSpeechError> {
         let model = self.model(id)?.id;
         let mut state = self.lock();
         if state
@@ -564,20 +658,24 @@ impl LocalSpeechService {
                 "the speech model is still downloading".into(),
             ));
         }
-        let files = self.files.try_write().map_err(|_| {
-            LocalSpeechError::Busy("a recording is being transcribed right now".into())
-        })?;
-        // First, so a failure below never leaves a deleted model picked.
-        if state.saved.model.as_deref() == Some(model) {
-            let saved = Saved {
-                model: None,
-                ..state.saved.clone()
-            };
-            self.save(&saved)?;
-            state.saved = saved;
-        }
-        let dir = self.model_dir(model);
-        if dir.exists() {
+        let files = if installed {
+            Some(self.files.try_write().map_err(|_| {
+                LocalSpeechError::Busy("a recording is being transcribed right now".into())
+            })?)
+        } else {
+            None
+        };
+        // Only Configure may change where recordings go. A missing selected
+        // model pauses dictation until it is restored or the person chooses.
+        let cache = self.root.join(PARTIAL);
+        let partial = is_directory(&cache).then(|| cache.join(model));
+        for dir in partial
+            .into_iter()
+            .chain(installed.then(|| self.model_dir(model)))
+        {
+            if !dir.try_exists().map_err(disk)? {
+                continue;
+            }
             // Moved aside first: a deletion that stops half-way leaves no
             // half model, only something the next start clears.
             let gone = self
@@ -588,12 +686,16 @@ impl LocalSpeechService {
             std::fs::rename(&dir, &gone).map_err(disk)?;
             remove_tree(&gone);
         }
+        state.partial_bytes.remove(model);
         if state
             .failure
             .as_ref()
             .is_some_and(|failure| failure.model_id == model)
         {
             state.failure = None;
+        }
+        if !installed {
+            return Ok(self.view_of(&state));
         }
         drop(files);
         drop(state);
@@ -633,6 +735,7 @@ impl LocalSpeechService {
         };
         self.save(&saved)?;
         state.saved = saved;
+        state.choice_required = false;
         Ok(self.view_of(&state))
     }
 
@@ -640,6 +743,10 @@ impl LocalSpeechService {
         let bytes = serde_json::to_vec_pretty(saved)
             .map_err(|error| LocalSpeechError::Local(error.to_string()))?;
         std::fs::create_dir_all(&self.root).map_err(disk)?;
+        if saved.model.is_some() {
+            crate::text_generation::write_atomic(&self.root.with_file_name(CHOSEN), &[])
+                .map_err(disk)?;
+        }
         crate::text_generation::write_atomic(&self.root.join(SETTINGS), &bytes).map_err(disk)
     }
 
@@ -657,7 +764,15 @@ impl LocalSpeechService {
             .map_err(|_| LocalSpeechError::Timeout)?
             .map_err(|error| LocalSpeechError::Local(error.to_string()))?;
         let _files = self.files.read().await;
-        let saved = self.lock().saved.clone();
+        let saved = {
+            let state = self.lock();
+            if state.choice_required {
+                return Err(LocalSpeechError::Local(
+                    "could not read the dictation choice. Choose again in Settings → Voice".into(),
+                ));
+            }
+            state.saved.clone()
+        };
         let model = self
             .model(saved.model.as_deref().ok_or(LocalSpeechError::NotReady)?)?
             .clone();
@@ -745,6 +860,91 @@ fn unpack_runtime(job: &Job) -> Result<(), LocalSpeechError> {
         Err(LocalSpeechError::Local(
             "the download did not hold the speech program".into(),
         ))
+    }
+}
+
+fn saved_bytes(cache: &Path, model: &str) -> u64 {
+    let dir = cache.join(model);
+    if !is_directory(cache) || !is_directory(&dir) {
+        return 0;
+    }
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| file.path().symlink_metadata().ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+fn is_directory(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+}
+
+fn prepare_download(root: &Path, partial: &Path) -> Result<(), LocalSpeechError> {
+    std::fs::create_dir_all(root).map_err(disk)?;
+    for path in [root.join(PARTIAL).as_path(), partial] {
+        match std::fs::create_dir(path) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists && is_directory(path) => {}
+            Err(error) => return Err(disk(error)),
+        }
+    }
+    Ok(())
+}
+
+/// Retain at most one file per pinned artifact per model. Never carry
+/// over a file from a retired catalog entry or follow a link in the cache.
+fn prune_downloads(root: &Path, models: &[Model], runtime: Option<&Runtime>) {
+    if !is_directory(root) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = std::fs::remove_file(dir);
+            continue;
+        }
+        let Some(model) = models.iter().find(|model| entry.file_name() == model.id) else {
+            remove_tree(&dir);
+            continue;
+        };
+        let expected: std::collections::HashMap<_, _> = model
+            .files
+            .iter()
+            .chain(
+                runtime
+                    .into_iter()
+                    .flat_map(|runtime| runtime.archives.iter().chain([&runtime.detector])),
+            )
+            .map(|file| (download::key(file), file.size))
+            .collect();
+        if let Ok(files) = std::fs::read_dir(dir) {
+            for file in files.flatten() {
+                let size = expected.get(file.file_name().to_string_lossy().as_ref());
+                let Ok(meta) = file.path().symlink_metadata() else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    remove_tree(&file.path());
+                    continue;
+                }
+                // A crash between publication and cleanup can leave a link
+                // to an installed file. Only the cache name may go.
+                #[cfg(unix)]
+                let linked = std::os::unix::fs::MetadataExt::nlink(&meta) != 1;
+                #[cfg(not(unix))]
+                let linked = false;
+                if !meta.is_file() || linked || !size.is_some_and(|size| meta.len() <= *size) {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        }
     }
 }
 

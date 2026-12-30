@@ -2,6 +2,7 @@ import { XIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
+import { Tip } from "@/components/ui/tooltip";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import { cn } from "@/lib/utils";
 import { type IdeTab, isDirty } from "./tabs";
@@ -61,28 +62,29 @@ export function TabStrip({
                 dirty && "dirty",
               )}
             >
-              <TabsTab
-                value={tab.path}
-                draggable
-                onDragStart={(event) => {
-                  event.dataTransfer.setData("text/plain", tab.path);
-                  event.dataTransfer.effectAllowed = "move";
-                }}
-                className="q-etab"
-                title={tab.path}
-              >
-                <span className="q-mono" style={{ fontSize: 12 }}>
-                  {tab.name}
-                </span>
-                {dirty ? (
-                  <span
-                    role="img"
-                    aria-label={t("tabs.unsaved")}
-                    title={t("tabs.unsaved")}
-                    className="dirty"
-                  />
-                ) : null}
-              </TabsTab>
+              <Tip lazy label={tab.path}>
+                <TabsTab
+                  value={tab.path}
+                  draggable
+                  onDragStart={(event) => {
+                    event.dataTransfer.setData("text/plain", tab.path);
+                    event.dataTransfer.effectAllowed = "move";
+                  }}
+                  className="q-etab"
+                >
+                  <span className="q-mono" style={{ fontSize: 12 }}>
+                    {tab.name}
+                  </span>
+                  {dirty ? (
+                    <span
+                      role="img"
+                      aria-label={t("tabs.unsaved")}
+                      title={t("tabs.unsaved")}
+                      className="dirty"
+                    />
+                  ) : null}
+                </TabsTab>
+              </Tip>
               <button
                 type="button"
                 aria-label={t("tabs.close", { name: tab.name })}

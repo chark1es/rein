@@ -2,7 +2,9 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
+import { drafts } from "@/lib/drafts";
 import { getState, store } from "@/lib/store/appStore";
+import { endRefusals, noteLeft } from "@/lib/store/refusals";
 import { installPopupStubs } from "@/test/popups";
 import { threadSummary } from "@/test/threadSummary";
 import { PhoneInbox } from "./PhoneInbox";
@@ -41,6 +43,25 @@ describe("the phone home with no computer (ADR-083)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Add a computer" }));
     expect(getState().ui.route).toEqual({ kind: "placeholder", surface: "add", path: "/add" });
+  });
+
+  it("still offers what was written for the last computer, which left the account", () => {
+    store.setState({
+      ...getState(),
+      noComputer: true,
+      focus: null,
+      loadingThreads: false,
+      ui: { ...getState().ui, route: { kind: "inbox" } },
+    });
+    drafts.writeThreadDraft("host_atlas", "t_1", "Use the other API");
+    drafts.flush();
+    noteLeft(() => true, [{ target: "machine:m_atlas", name: "atlas", host: "host_atlas" }]);
+    render(<PhoneInbox />);
+    expect(screen.getByRole("heading", { name: "No computer connected" })).toBeTruthy();
+    expect(screen.getByText("atlas is no longer in your account")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "1 unsent" })).toBeTruthy();
+    drafts.clearThreadDraft("host_atlas", "t_1");
+    endRefusals(() => true);
   });
 
   it("leaves an automatic reconnect to the shell icon", () => {

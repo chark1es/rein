@@ -1,0 +1,1082 @@
+/*
+ * What opens beside or under a thread: the right panel and its phone sheet,
+ * the IDE, the terminal and the preview.
+ * Loads with them, not at startup (docs/performance.md).
+ */
+
+.q-skel-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+}
+.q-skel-row-text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+.q-snoozed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 16px;
+  border-top: 1px solid var(--line);
+  color: var(--fg-2);
+  flex: none;
+  width: 100%;
+  text-align: left;
+}
+.q-prov {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.q-change-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--fg-2);
+  background: var(--bg-sunk);
+  flex: none;
+}
+.q-change-banner .grow {
+  flex: 1;
+}
+.q-diff-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  min-height: 36px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-diff-bar .grow {
+  flex: 1;
+}
+.q-diff-scope {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-diff-comments {
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.q-diff-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+/* Every row is as wide as the longest line, so an added or removed line keeps
+   its colour across the whole row when the pane scrolls sideways. */
+.q-diff-lines {
+  width: max-content;
+  min-width: 100%;
+}
+.q-diff-note {
+  margin: 0;
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-3);
+  padding: 5px 16px;
+  font-size: 12px;
+}
+.q-diff-files {
+  width: 248px;
+  flex: none;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  border-right: 1px solid var(--line);
+  background: var(--bg);
+}
+.q-diff-files-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-diff-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--fg-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.q-diff-file .badge {
+  width: 12px;
+  flex: none;
+  font: 11px var(--mono);
+  text-align: center;
+}
+.q-diff-file .counts {
+  flex: none;
+  font: 10.5px var(--mono);
+}
+.q-diff-files-note {
+  margin: 0;
+  padding: 8px 12px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-3);
+}
+.q-review-row {
+  /* Starts where the code does: two number columns and the sign. */
+  padding: 4px 16px 8px 104px;
+  background: var(--bg-sunk);
+}
+.q-review-note {
+  max-width: 640px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-raised);
+  font: 12px / 18px var(--font-sans);
+  color: var(--fg-2);
+}
+.q-review-note.editing {
+  border-color: var(--line-2);
+}
+.q-review-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 4px;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-review-note textarea:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -1px;
+}
+.q-review-text {
+  margin: 0;
+  white-space: pre-wrap;
+  color: var(--fg);
+}
+.q-review-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 6px;
+}
+.q-review-hidden {
+  padding: 12px 0 16px;
+}
+.q-review-hidden .q-review-row {
+  background: transparent;
+  padding-left: 16px;
+}
+.q-review-hidden .q-review-meta {
+  padding: 0 16px;
+}
+
+/* Inspector */
+.q-tree {
+  padding: 14px 12px 16px 16px;
+}
+.q-node {
+  position: relative;
+  display: flex;
+  gap: 10px;
+  padding: 10px 10px 10px 8px;
+  border-radius: 8px;
+  width: 100%;
+  text-align: left;
+}
+.q-kids {
+  padding-left: 30px;
+  position: relative;
+  margin: 0;
+  list-style: none;
+}
+.q-kids > .q-node::before {
+  content: "";
+  position: absolute;
+  left: -14px;
+  top: 0;
+  height: 19px;
+  width: 11px;
+  border-left: 1px solid var(--line-2);
+  border-bottom: 1px solid var(--line-2);
+  border-bottom-left-radius: 6px;
+}
+/* Deeper rows (.kid2) follow every direct child and hang under the last
+   one, so a direct child's spine runs on only to a later direct child, and
+   the last one carries a line from its glyph down to the rows under it. */
+.q-kids > .q-node:not(.kid2):has(~ .q-node:not(.kid2))::after,
+.q-kids > .q-node.kid2:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: -14px;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--line-2);
+}
+.q-kids > .q-node:not(.kid2):has(+ .kid2)::after {
+  content: "";
+  position: absolute;
+  left: 16px;
+  top: 30px;
+  bottom: 0;
+  border-left: 1px solid var(--line-2);
+}
+.q-node.parent::after {
+  content: "";
+  position: absolute;
+  left: 16px;
+  top: 30px;
+  bottom: 0;
+  border-left: 1px solid var(--line-2);
+}
+.q-node .gl {
+  width: 16px;
+  display: grid;
+  place-items: center;
+  height: 18px;
+  flex: none;
+}
+.q-node .bd {
+  flex: 1;
+  min-width: 0;
+}
+.q-node .t span:first-child {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-node .prog {
+  height: 3px;
+  border-radius: 4px;
+  background: var(--fill-2);
+  margin-top: 8px;
+  overflow: hidden;
+}
+.q-node .prog i {
+  display: block;
+  height: 100%;
+  background: var(--fg-2);
+  border-radius: 4px;
+}
+.q-insp-sec {
+  border-top: 1px solid var(--line);
+  padding: 14px 16px;
+}
+/* On a desktop the terminal list is a column at the inline end, spanning the
+   header's row and the output's. In the DOM it comes between the two, so
+   keyboard focus reaches it before xterm, which keeps Tab for itself. The
+   column narrows to 128px on a narrow panel; it is not hidden. */
+.q-term-main.with-side {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(128px, 20%, 168px);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.q-term-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  padding: 0 8px 0 12px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.q-term-side {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-inline-start: 1px solid var(--line);
+}
+.q-term-main.with-side > .q-term-head {
+  grid-area: 1 / 1;
+}
+.q-term-main.with-side > .q-term-side {
+  grid-area: 1 / 2 / 3 / 3;
+}
+.q-term-main.with-side > .q-term-out {
+  grid-area: 2 / 1;
+}
+/* Same height and hairline as the main header so the two read as one rule. */
+.q-term-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: 36px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.q-term-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.q-ttabs-v {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px 6px;
+}
+.q-ttab-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-inline-end: 4px;
+  border-radius: 6px;
+  transition: background var(--duration-micro);
+}
+.q-ttab-v {
+  flex: 1;
+  justify-content: flex-start;
+  gap: 8px;
+  height: 28px;
+  padding-block: 0;
+  padding-inline: 8px 4px;
+  border-radius: 6px;
+  color: var(--fg-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.q-ttab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-ttab-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.q-ttab-x {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--fg-3);
+  opacity: 0;
+  transition: opacity var(--duration-micro) var(--ease-enter);
+}
+/* A touch screen has no hover to reveal it, and a hidden control must not
+   take a tap, so every row of the terminal list shows its close control.
+   `any-pointer` also catches touchscreen laptops and tablets with a
+   trackpad, whose primary pointer is fine. */
+@media (any-pointer: coarse), (hover: none) {
+  .q-ttab-row > .q-ttab-x {
+    opacity: 1;
+  }
+}
+.q-term-meta {
+  min-width: 0;
+  margin-right: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.q-term-meta .q-num {
+  font-variant-numeric: tabular-nums;
+}
+/* The way out of xterm (ADR-063): quiet, and the first thing to give way on a
+   narrow panel. */
+.q-term-hint {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-inline-end: 6px;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.q-term-hint > kbd {
+  vertical-align: top;
+}
+
+.q-term-body {
+  flex: 1;
+  overflow: auto;
+  padding: 10px 16px;
+  font: 12.5px / 19px var(--mono);
+  white-space: pre;
+  color: var(--fg);
+}
+.q-ebar .grow {
+  flex: 1;
+}
+.q-statusbar .grow {
+  flex: 1;
+}
+.q-ph-sum .grow {
+  flex: 1;
+}
+
+/* As tall as the side panel's toolbar (.q-rp-bar), so the two rules meet
+   in one line where the editor and the panel touch. */
+.q-etabs {
+  display: flex;
+  align-items: flex-end;
+  height: 44px;
+  border-bottom: 1px solid var(--line);
+  padding: 0 8px;
+  gap: 2px;
+  /* Fills the row so its rule runs to the panel edge. */
+  flex: 1;
+  min-width: 0;
+}
+/* The wrapper is the tab's shape, so the close control sits inside the
+   selected tab rather than hanging off its edge. */
+.q-etab-wrap {
+  position: relative;
+  gap: 2px;
+  height: 30px;
+  padding-inline-end: 6px;
+  border-radius: 6px 6px 0 0;
+}
+.q-etab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 100%;
+  padding: 0 4px 0 12px;
+  border-radius: 6px 6px 0 0;
+  color: var(--fg-2);
+  font-size: 13px;
+  position: relative;
+}
+.q-ebar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-sunk);
+  flex: none;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+/* Bottom bars are 44px like the sidebar's footer, so the bars that sit side
+   by side (sidebar, editor, right panel) share one top edge. */
+.q-statusbar {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 0 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--fg-3);
+  background: var(--bg);
+  flex: none;
+}
+.q-ftree.fill {
+  width: 100%;
+  border-right: 0;
+}
+/* The selected tab shows its ×, like the active terminal, unless the
+   unsaved dot stands in for it (below). */
+.q-ttab-wrap:hover .q-ttab-x,
+.q-ttab-wrap:focus-within .q-ttab-x,
+.q-etab-wrap.sel > .q-ttab-x {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .q-hover-row:hover {
+    background: var(--hover);
+  }
+}
+
+/* Library */
+.q-mrow {
+  display: flex;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  width: 100%;
+  align-items: flex-start;
+  text-align: left;
+}
+@media (hover: hover) {
+  .q-mrow:hover {
+    background: var(--hover);
+  }
+}
+.q-mrow.sel {
+  background: var(--sel);
+}
+.q-agentchg .t {
+  font-weight: 600;
+  line-height: 16px;
+}
+
+@media (max-width: 639px) {
+  .q-prov {
+    font-size: 14px;
+  }
+  .q-ph-term-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 16px 10px;
+    font-size: 13px;
+    color: var(--fg-2);
+    flex: none;
+    min-width: 0;
+  }
+  .q-ph-term-meta .grow {
+    flex: 1;
+  }
+}
+.q-ph-seg {
+  padding: 0 16px 10px;
+}
+.q-ph-node {
+  align-items: flex-start;
+}
+.q-ph-node .q-ph-node-gl {
+  padding-top: 3px;
+  width: 16px;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.q-ph-node .q-ph-node-t {
+  font-weight: 500;
+}
+.q-ph-node.kid {
+  padding-left: 36px;
+}
+.q-term-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+  flex: none;
+}
+.q-keybar {
+  display: flex;
+  gap: 6px;
+  padding: 8px 16px;
+  overflow-x: auto;
+  border-top: 1px solid var(--line);
+  background: var(--bg-side);
+}
+@media (min-width: 640px) {
+  .q-term-note,
+  .q-keybar {
+    display: none;
+  }
+}
+.q-key {
+  height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--bg-raised);
+  box-shadow:
+    0 1px 0 var(--line-2),
+    inset 0 0 0 1px var(--line);
+  font-size: 14px;
+  font-weight: 500;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+.q-key svg {
+  width: 16px;
+  height: 16px;
+}
+/* New terminal: "+" opens the default shell, the chevron picks another.
+   The two read as one control. Their hit areas grow away from each other so
+   neither covers the other: the "+" into the empty head before it, the 16 px
+   chevron into the head's 8 px end padding after it (24 px wide).
+   Both keep the usual height, and on touch the 44 px one. */
+.q-term-new {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.q-term-new > .q-ibtn {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+.q-term-new > .q-ibtn::after {
+  inset-inline-start: auto;
+  inset-inline-end: 0;
+  width: max(100%, 2rem);
+  translate: 0 -50%;
+}
+.q-term-new > .q-ibtn.q-term-new-more::after {
+  inset-inline-start: 0;
+  inset-inline-end: auto;
+  /* The 8 px is .q-term-side-head's end padding. */
+  width: calc(100% + 8px);
+}
+@media (pointer: coarse), (max-width: 639px) {
+  .q-term-new > .q-ibtn::after {
+    width: max(100%, 2.75rem);
+    height: max(100%, 2.75rem);
+  }
+  .q-term-new > .q-ibtn.q-term-new-more::after {
+    width: calc(100% + 8px);
+  }
+}
+.q-ws-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.q-tchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 10px 0 9px;
+  border-radius: 6px;
+  background: var(--bg-raised);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  font-weight: 500;
+  max-width: 340px;
+  min-width: 0;
+  flex: 0 1 auto;
+  transition: background var(--duration-micro);
+}
+@media (hover: hover) {
+  .q-tchip:hover {
+    background: var(--hover);
+  }
+}
+
+.q-rp-body {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+}
+.q-rp-by {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px 8px;
+  font-size: 12px;
+  color: var(--fg-2);
+  line-height: 18px;
+}
+.q-flist {
+  padding: 0 8px 10px;
+}
+.q-fr {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--fg-3);
+  text-align: left;
+}
+@media (hover: hover) {
+  .q-fr:hover {
+    background: var(--hover);
+  }
+}
+.q-fr.sel {
+  background: var(--sel);
+}
+.q-fr .p span {
+  color: var(--fg-3);
+}
+
+@media (max-width: 639px) {
+  /* A phone wraps code instead of scrolling it sideways. */
+  .q-diff-lines {
+    width: auto;
+  }
+  .q-review-row {
+    padding-left: 16px;
+  }
+}
+.q-rp-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 44px;
+  padding: 0 12px 0 16px;
+  border-top: 1px solid var(--line);
+}
+.q-rp .q-tree {
+  padding: 12px 12px 16px 16px;
+}
+.q-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--fg-3);
+  background: var(--bg-raised);
+  box-shadow: inset 0 0 0 1px var(--input);
+}
+.q-filter input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--fg);
+}
+.q-filter input::placeholder {
+  color: var(--fg-3);
+}
+.q-filter input:focus-visible {
+  outline: none;
+}
+.q-filter:focus-within {
+  box-shadow:
+    inset 0 0 0 1px var(--focus),
+    0 0 0 3px color-mix(in oklch, var(--focus) 25%, transparent);
+}
+/* A 44px bottom bar like the others; its two lines are set tight to fit. */
+.q-agentchg {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 44px;
+  padding: 0 12px 0 16px;
+  border-top: 1px solid var(--line);
+  text-align: left;
+  transition: background var(--duration-micro);
+}
+@media (hover: hover) {
+  .q-agentchg:hover {
+    background: var(--hover);
+  }
+}
+
+/* Preview: an HTML file in a sandboxed frame, never a second app window */
+.q-pv {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.q-pv-bar {
+  gap: 8px;
+}
+.q-pv .q-pv-bar .grow {
+  flex: 1;
+}
+.q-pv-name {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--fg-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* A Markdown file in the Preview tab (ADR-110). */
+.q-pv-md {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 20px 24px;
+  padding-inline-end: max(0px, calc(20px - var(--bar-room)));
+}
+.q-pv-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+.q-pv-note {
+  flex: none;
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-sunk);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-3);
+}
+.q-pv-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  background: #fff;
+}
+/* A link clicked in the page asks first; the frame can forge anything inside. */
+.q-pv-link {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-sunk);
+}
+.q-pv-link-t {
+  min-width: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: none) {
+  .q-pv-link {
+    min-height: 48px;
+  }
+}
+.q-pv-state {
+  padding: 20px 16px;
+}
+.q-pv-state-t {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
+}
+.q-pv-via {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-pv-phone-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+.q-ph-sheet .q-pv-body,
+[data-slot="drawer-content"] .q-pv-body {
+  overflow: hidden;
+}
+/* Sits in the tabs' own 30px band, so its text shares their line. */
+.q-etabs-note {
+  font-size: 12px;
+  line-height: 30px;
+  align-self: flex-end;
+  padding-right: 8px;
+}
+/* The last search's matches, until the running one has its first. */
+.q-search-results[inert] {
+  opacity: 0.55;
+}
+.q-ide-empty {
+  flex: 1;
+  display: grid;
+  place-items: center;
+}
+.q-ide-empty .box {
+  width: 420px;
+}
+.q-ide-hint {
+  font-size: 12px;
+  color: var(--fg-2);
+  line-height: 18px;
+  padding: 16px;
+}
+.q-ph-sum {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 16px 14px;
+}
+.q-ph-chg {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 0 14px;
+  margin: 4px 0 14px;
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 16px;
+  font-weight: 500;
+  width: 100%;
+  text-align: left;
+}
+.q-ph-diff {
+  margin: 0 16px 22px;
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.q-ph-note {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-3);
+  padding: 0 32px;
+  margin: -6px 0 24px;
+}
+.q-ph-desktop-only {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-3);
+  padding: 8px 32px 24px;
+}
+.q-node.q-sub-node {
+  min-width: 0;
+}
+/* A row is the select button plus its actions (ADR-156). */
+.q-node.q-sub-node {
+  padding: 0;
+  align-items: stretch;
+}
+.q-sub-pick {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 10px 10px 10px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  text-align: start;
+}
+.q-sub-pick .bd {
+  display: flex;
+  flex-direction: column;
+}
+.q-sub-acts {
+  display: flex;
+  align-items: flex-start;
+  padding: 8px 6px 0 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--duration-micro) var(--ease-enter);
+}
+@media (pointer: coarse) {
+  .q-sub-acts {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+/* The right panel's Side chat tab. */
+.q-side-ask {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  padding-inline-end: max(0px, calc(16px - var(--bar-room)));
+}
+.q-side-ask-note {
+  margin: 0;
+  font-size: 12px;
+}
+.q-side-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.q-side-chat {
+  padding: 12px 16px;
+  padding-inline-end: max(0px, calc(16px - var(--bar-room)));
+}
+.q-side-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.q-side-turn:last-of-type {
+  border-bottom: 0;
+}
+.q-side-q {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-sunk);
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  font-size: 13px;
+}
+.q-side-err {
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+.q-side-reply {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 8px 12px 10px 16px;
+  border-top: 1px solid var(--line);
+  flex: none;
+}
+
+/* The phone pass: phone.css for the parts above. */
+
+@media (max-width: 639px) {
+  /* A subagent row's actions in the phone sheet (open, stop, review): they
+     wrap under each other instead of running past a nested row's edge, and
+     each takes the width its label needs, so Spanish fits as English does. */
+  .q-ph-sa-acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+  }
+}

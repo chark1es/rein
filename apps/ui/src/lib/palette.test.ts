@@ -1,16 +1,35 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { fold, paletteScore } from "./palette";
+import { fold, paletteScorer } from "./palette";
+
+const paletteScore = (value: string, search: string, keywords?: string[]) =>
+  paletteScorer(search)(value, keywords);
 
 describe("fold", () => {
   it("reads the same whether or not the text is plain ASCII", () => {
     expect(fold("Plain TEXT, 1-2\n")).toBe("plain text, 1-2\n");
     expect(fold("Configuración É")).toBe("configuracion e");
     expect(fold("が")).toBe("が");
+    // A phone's apostrophe is code's.
+    expect(fold("Don’t")).toBe(fold("don't"));
   });
 });
 
-describe("paletteScore", () => {
+describe("paletteScorer", () => {
+  it("folds what was typed once, however many rows it ranks", () => {
+    const normalize = vi.spyOn(String.prototype, "normalize");
+    try {
+      const score = paletteScorer("Fórk");
+      const read = normalize.mock.calls.length;
+      expect(read).toBeGreaterThan(0);
+      expect(["Fork", "Fork thread", "Deny"].map((row) => score(row))).toEqual([1, 1, 0]);
+      // The rows are plain ASCII, so any more would be the query again.
+      expect(normalize.mock.calls.length).toBe(read);
+    } finally {
+      normalize.mockRestore();
+    }
+  });
+
   it("ranks a prefix above a word start above a substring", () => {
     const prefix = paletteScore("Deny pending command", "den");
     const wordStart = paletteScore("Open the IDE", "ide");

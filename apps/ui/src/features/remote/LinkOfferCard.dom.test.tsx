@@ -96,6 +96,18 @@ describe("a pairing link waiting for a yes (ADR-230)", () => {
     expect(screen.queryByRole("heading")).toBeNull();
   });
 
+  it("never hands the button of one link to the next", () => {
+    render(<LinkOfferCard />);
+    offer(DIRECT);
+    const connect = screen.getByRole("button", { name: "Connect" });
+    act(() => connect.focus());
+    // Another link arrives while the focus is on Connect.
+    offer({ ...DIRECT, raw: `${DIRECT.raw}2`, address: "203.0.113.9:47800" });
+    expect(screen.getByRole("heading", { name: "Connect to 203.0.113.9:47800?" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Connect" })).not.toBe(connect);
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it("forgets the link on Don't connect, changing nothing", () => {
     render(<LinkOfferCard />);
     offer(DIRECT);

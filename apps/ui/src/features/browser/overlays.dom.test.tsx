@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 import { watchOverlays } from "./BrowserPane";
 import { noticeOverPage } from "./noticeCover";
+
+await ensureNamespaces(["thread"]);
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 

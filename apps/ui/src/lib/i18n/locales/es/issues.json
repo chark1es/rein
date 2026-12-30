@@ -35,7 +35,10 @@
     "assigneePlaceholder": "Nombre o correo",
     "submit": "Crear issue",
     "submitting": "Creando…",
-    "leftOut": "El issue se creó, pero el gestor omitió algunas etiquetas o asignados"
+    "leftOut": "El issue se creó, pero el gestor omitió algunas etiquetas o asignados",
+    "targetChanged": "Ha cambiado el lugar donde este proyecto crea los issues, así que no se envió nada. Revisa el destino y vuelve a crear el issue.",
+    "useTarget": "Usar {{target}}",
+    "checking": "Comprobando dónde crea los issues este proyecto…"
   },
   "projects": {
     "label": "Proyectos",
@@ -97,7 +100,8 @@
     "writeComment": "Escribe un comentario",
     "sending": "Enviando…",
     "comment": "Comentar",
-    "rejected": "El gestor no aceptó el cambio."
+    "rejected": "El gestor no aceptó el cambio.",
+    "notReadYet": "Aún se está leyendo, así que no se envió nada. Inténtalo de nuevo en un momento."
   },
   "jira": {
     "readOnly": "Este proyecto de Jira no está asociado a ningún proyecto de aquí, así que sus issues son de solo lectura. Elígelo para un proyecto en Ajustes → Control de versiones e incidencias.",
