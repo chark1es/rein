@@ -55,17 +55,16 @@ function answerableCard(approvalId: string): boolean {
   );
 }
 
-/** Whether something lies over the thread: a draft, a dialog, a sheet, a menu, the find bar. */
-function covered(threadId: string): boolean {
+/** Whether a dialog, a sheet or a menu is open over the page, the palette included. */
+export function layerOpen(): boolean {
   const { ui } = getState();
+  return ui.paletteOpen || ui.shortcutsOpen || document.querySelector(OPEN_LAYER) !== null;
+}
+
+/** Whether something lies over the thread: a draft, a layer, the find bar. */
+function covered(threadId: string): boolean {
   const find = getThreadFind();
-  return (
-    ui.newThreadOpen ||
-    ui.paletteOpen ||
-    ui.shortcutsOpen ||
-    (find.open && find.threadId === threadId) ||
-    document.querySelector(OPEN_LAYER) !== null
-  );
+  return getState().ui.newThreadOpen || (find.open && find.threadId === threadId) || layerOpen();
 }
 
 /** The approval in `threadId` the shortcuts may answer right now, and how; or null. */

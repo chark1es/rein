@@ -310,6 +310,7 @@ Desktop and browser notifications, and when they stay quiet, are in
 - Every command is a chord: `⌘` on macOS, `Ctrl` on Windows and Linux, plus one key, optionally with `⇧` or `⌥`. There are no single-key shortcuts and no `G`-sequences, so typing never runs a command. The one exception is `⌥↑` (edit the newest queued message), which acts only when the caret is at the very start of the composer, where the key has no other use.
 - `⌘/` opens the shortcut sheet. Shortcuts are discoverable in tooltips and the palette; no hidden modes.
 - A command that does not apply right now (approve with nothing pending, settle with no thread) leaves the key alone, so the browser or the focused editor still gets it. Code editors and the terminal handle their own chords first.
+- A shortcut never reaches what lies behind an open dialog, sheet or menu, nor the thread under a new-thread draft. Over them work only the palette, the shortcut sheet, the theme, the appearance reset and Undo. From the palette, a shortcut that goes to another page or thread works too, and closes it.
 - Every shortcut is remappable in Settings → Shortcuts (stored per device). A new binding must include `⌘`/`Ctrl` and may not collide with another command. The registry in `apps/ui/src/lib/keybindings.ts` is the default.
 - On the web build, browser-reserved combinations (`⌘N`, `⌘T`, `⌘W`, `Ctrl⇧N` in some browsers) cannot be intercepted; use the palette there.
 

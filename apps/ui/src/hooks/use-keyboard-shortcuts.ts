@@ -56,7 +56,7 @@ import { mergedRows } from "@/lib/store/machines";
 import { resetAppearance } from "@/lib/theme/appearance";
 import { moveClosed } from "@/lib/threadMenu";
 import { releaseUndoShortcut, undoClaimsShortcut, undoLatestThreadAction } from "@/lib/threadUndo";
-import { approvalForShortcut, leaveFieldForApproval } from "./approvalShortcut";
+import { approvalForShortcut, layerOpen, leaveFieldForApproval } from "./approvalShortcut";
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -103,14 +103,49 @@ function stepThread(state: State, direction: 1 | -1): boolean {
   return true;
 }
 
+/** What works over an open dialog, sheet or menu: it acts on nothing behind it. */
+const OVER_LAYERS: ReadonlySet<CommandId> = new Set<CommandId>([
+  "palette.toggle",
+  "shortcuts.open",
+  "theme.toggle",
+  "appearance.reset",
+  // The Undo notice's, which stands above every layer.
+  "thread.undo",
+]);
+
+/** What the palette gives way to: it closes as the page changes. */
+const LEAVES_PALETTE: ReadonlySet<CommandId> = new Set<CommandId>([
+  "thread.new",
+  "settings.open",
+  "nav.inbox",
+  "nav.pulls",
+  "nav.issues",
+  "nav.usage",
+  "nav.tools",
+  "thread.next",
+  "thread.previous",
+  "thread.recent",
+]);
+
+/** Whether `id` acts on something the person can reach now, not on what lies behind a layer. */
+function inReach(id: CommandId, state: State): boolean {
+  if (OVER_LAYERS.has(id)) return true;
+  if (state.ui.paletteOpen) return LEAVES_PALETTE.has(id);
+  return !layerOpen();
+}
+
 /**
  * Runs one command. Returns false when it does not apply right now, so the
  * key press is left alone (for example Cmd+Enter with nothing to approve).
  */
 export function runCommand(id: CommandId, state: State = getState()): boolean {
-  const thread = targetThread(state);
-  const openId = openThreadRoute(state);
-  const inThreadView = state.ui.route.kind === "thread" || state.ui.route.kind === "ide";
+  if (!inReach(id, state)) return false;
+  // A draft takes the thread's place on screen: nothing reaches the thread under it.
+  const threadRoute = state.ui.route.kind === "thread" || state.ui.route.kind === "ide";
+  const inThreadView = threadRoute && !state.ui.newThreadOpen;
+  const hidden = threadRoute && !inThreadView;
+  const thread = hidden ? undefined : targetThread(state);
+  const openId = hidden ? null : openThreadRoute(state);
   switch (id) {
     case "palette.toggle":
       // The start screen's draft is the home view and stays under the
@@ -158,7 +193,7 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       return true;
     case "thread.recent": {
       if (isConversationWindow()) return false;
-      const current = state.ui.route.kind === "ide" ? state.ui.selectedThreadId : openId;
+      const current = threadRoute ? (openThreadRoute(state) ?? state.ui.selectedThreadId) : null;
       const last = recentThreads(mergedRows(state).threads, current, state.focus).last;
       if (!last) return false;
       askRowReveal(last.thread_id);
@@ -278,7 +313,6 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       toggleTerminal();
       return true;
     case "terminal.focusControls":
-      if (state.ui.paletteOpen || state.ui.shortcutsOpen) return false;
       return focusTerminalControls();
     case "panel.changes":
       if (!inThreadView) return false;
@@ -299,7 +333,6 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
     case "thread.find":
       // The IDE's editor keeps its own find; this is the conversation's.
       if (!openId || state.ui.layout.view === "ide") return false;
-      if (state.ui.paletteOpen || state.ui.shortcutsOpen) return false;
       openThreadFind(openId);
       return true;
     case "nav.back":
