@@ -1193,12 +1193,25 @@ impl ApprovalRequest {
     }
 }
 
+// The ordinary question card journals its answer and sends one answer to
+// every question in the batch. A single secret makes that unsafe for all.
+pub(super) fn asks_for_secret(method: &str, params: &Value) -> bool {
+    method == "item/tool/requestUserInput"
+        && params["questions"]
+            .as_array()
+            .is_some_and(|questions| questions.iter().any(|q| q["isSecret"] == true))
+}
+
 /// Normalises a server-initiated Codex request into an approval.
 ///
 /// Returns `None` for server requests the adapter does not implement (dynamic
 /// tools, attestation, ChatGPT token refresh); the session answers those with a
-/// JSON-RPC `method not found` error so Codex does not hang.
+/// JSON-RPC `method not found` error so Codex does not hang. A secret
+/// question also returns `None` and gets a private-card instruction.
 pub fn approval_from_request(method: &str, params: &Value) -> Option<ApprovalRequest> {
+    if asks_for_secret(method, params) {
+        return None;
+    }
     match method {
         "item/commandExecution/requestApproval" => {
             let item_id = params["itemId"].as_str()?;
@@ -1499,6 +1512,12 @@ pub fn approval_response(
     decision: ApprovalDecision,
     option_id: Option<&str>,
 ) -> Value {
+    if asks_for_secret(method, params) {
+        return json_rpc_error(
+            rpc_id,
+            "Use Rein's request_secret tool for private input if available. Never ask for secrets in chat or ordinary questions.",
+        );
+    }
     // A command or patch option that is itself a denial or a cancel decides
     // so, whatever decision an older client sent with it. (A question's
     // option is its answer text, and is never read that way.)
@@ -1910,6 +1929,36 @@ mod tests {
                     && tool_call.summary == "/workspace/a.rs"
         ));
         assert_eq!(parser.touched_paths(), ["/workspace/a.rs".to_string()]);
+    }
+
+    #[test]
+    fn a_secret_anywhere_in_a_codex_batch_never_opens_an_ordinary_question() {
+        let method = "item/tool/requestUserInput";
+        let mut params = json!({"itemId":"ask","questions":[
+            {"id":"a","question":"Which account?"},
+            {"id":"b","question":"PIN?","isSecret":true}
+        ]});
+        assert!(approval_from_request(method, &params).is_none());
+        let frame = approval_response(
+            &json!(23),
+            method,
+            &params,
+            ApprovalDecision::Approve,
+            Some("private-input"),
+        );
+        assert_eq!(frame["id"], 23);
+        assert!(
+            frame["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("request_secret")
+        );
+        assert!(!frame.to_string().contains("private-input"));
+        params["questions"][1]["isSecret"] = json!(false);
+        assert_eq!(
+            approval_from_request(method, &params).unwrap().kind,
+            ApprovalKind::Question
+        );
     }
 
     #[test]

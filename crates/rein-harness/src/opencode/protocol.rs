@@ -151,6 +151,10 @@ pub struct OpenCodeParser {
     tool_calls: HashMap<String, ToolMeta>,
     finished_tools: HashSet<String>,
     reply: Vec<TextBlock>,
+    // A gap can hide a pending steer's delivery and the execution boundary.
+    // Keep new replies out of the original's prefix and retired ids until
+    // history places them. If history never does, publish them at the end.
+    unplaced: Option<Vec<TextBlock>>,
     may_have_missed_start: bool,
     touched: Vec<String>,
     last_turn: Option<TurnReport>,
@@ -264,6 +268,7 @@ impl OpenCodeParser {
             tool_calls: HashMap::new(),
             finished_tools: HashSet::new(),
             reply: Vec::new(),
+            unplaced: None,
             may_have_missed_start: false,
             touched: Vec::new(),
             last_turn: None,
@@ -386,7 +391,9 @@ impl OpenCodeParser {
         if event_type == "session.execution.started" {
             self.execution = data["executionID"].as_str().map(str::to_owned);
         }
-        if let Some(message) = data["assistantMessageID"].as_str() {
+        if let Some(message) = data["assistantMessageID"].as_str()
+            && self.unplaced.is_none()
+        {
             self.messages.insert(message.to_owned());
         }
         let mut events = Vec::new();
@@ -435,6 +442,7 @@ impl OpenCodeParser {
         }
         events.extend(self.on_event(event_type, data, created));
         self.admission.observe(receipts, &mut events);
+        self.flush_at_completion(&mut events);
         events
     }
 
@@ -487,6 +495,11 @@ impl OpenCodeParser {
         {
             return false;
         }
+        // The live end may belong to a later steer. Settle the posted
+        // prompt from its own saved outcome before replaying the inbox.
+        if self.unplaced.is_some() && self.prompt_id.is_some() {
+            return true;
+        }
         let data = &value["data"];
         if self
             .sequence(value)
@@ -526,8 +539,22 @@ impl OpenCodeParser {
     /// the last retired execution for the prompt we posted or saw live.
     /// A known message outweighs the clock, including after a backwards jump.
     pub(super) fn open_history_end(&self, messages: &[Value], since: i64) -> Option<HistoryEnd> {
+        let segments = saved_executions(messages);
+        if let Some(prompt) = self.prompt_id.as_deref()
+            && let Some(segment) = segments
+                .iter()
+                .rev()
+                .take_while(|segment| !self.seen_execution(segment))
+                .find(|segment| {
+                    segment[1..]
+                        .iter()
+                        .any(|m| m["type"] == "user" && m["id"] == prompt)
+                })
+        {
+            return super::stream::history_end(segment, None);
+        }
         let mut fallback = None;
-        for (index, segment) in saved_executions(messages).into_iter().rev().enumerate() {
+        for (index, segment) in segments.into_iter().rev().enumerate() {
             let idle = &segment[0];
             let body = &segment[1..];
             if self.seen_execution(segment) {
@@ -536,11 +563,7 @@ impl OpenCodeParser {
             let execution = idle["executionID"].as_str().zip(self.execution.as_deref());
             let mut ids = body.iter().filter_map(|m| m["id"].as_str());
             if execution.map_or_else(
-                || {
-                    ids.any(|id| {
-                        self.prompt_id.as_deref() == Some(id) || self.messages.contains(id)
-                    })
-                },
+                || ids.any(|id| self.messages.contains(id)),
                 |(id, own)| id == own,
             ) {
                 return super::stream::history_end(segment, None);
@@ -625,6 +648,7 @@ impl OpenCodeParser {
             created_ms(event),
         ));
         self.admission.observe_end(&mut events, from_history);
+        self.flush_at_completion(&mut events);
         events
     }
 
@@ -681,6 +705,7 @@ impl OpenCodeParser {
             self.retired.extend(self.messages.drain());
         }
         self.retired.extend(self.prompt_id.take());
+        self.unplaced = None;
         self.reset_turn();
         self.sent = true;
         self.turn_seq = None;
@@ -775,6 +800,13 @@ impl OpenCodeParser {
     /// A block in progress may have lost more than its end.
     pub(super) fn reconnected(&mut self) -> Option<TurnProbe> {
         let probe = self.turn_probe()?;
+        if self.prompt_id.is_some() && self.admission.pending_ids().next().is_some() {
+            for block in self.unplaced.get_or_insert_default() {
+                if !block.ended && block.resumed.last().is_some_and(|part| !part.is_empty()) {
+                    block.resumed.push(String::new());
+                }
+            }
+        }
         // The gap may also have covered the start of a new block.
         self.may_have_missed_start = true;
         if let Some(last) = self.reply.last_mut().filter(|block| !block.ended)
@@ -783,6 +815,33 @@ impl OpenCodeParser {
             last.resumed.push(String::new());
         }
         Some(probe)
+    }
+
+    pub(super) fn flush_unplaced(&mut self) -> Option<HarnessEvent> {
+        let text: String = self
+            .unplaced
+            .take()?
+            .into_iter()
+            .flat_map(|block| block.resumed)
+            .collect();
+        (!text.is_empty()).then_some(HarnessEvent::TextDelta { text })
+    }
+
+    fn flush_at_completion(&mut self, events: &mut Vec<HarnessEvent>) {
+        if self.unplaced.is_some()
+            && let Some(index) = events
+                .iter()
+                .position(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+            && let Some(text) = self.flush_unplaced()
+        {
+            events.insert(index, text);
+        }
+    }
+
+    pub(super) fn close_inbox(&mut self) -> Vec<HarnessEvent> {
+        let mut events = self.admission.close();
+        self.flush_at_completion(&mut events);
+        events
     }
 
     /// No complete copy arrived. Keep the live deltas we actually received.
@@ -870,7 +929,7 @@ impl OpenCodeParser {
                     message: "OpenCode stopped, but its history did not confirm the pending steer. Check the session before sending it again.".into(),
                 });
             }
-            events.extend(self.admission.close());
+            events.extend(self.close_inbox());
         }
         events
     }
@@ -968,6 +1027,19 @@ impl OpenCodeParser {
                         matches = false;
                         tracing::warn!("opencode history differs from the streamed reply");
                         continue;
+                    }
+                    // The page may be older than the live tail. Use the
+                    // same ordered fragment check as for a shown prefix.
+                    if let Some(blocks) = &mut self.unplaced
+                        && let Some(at) = blocks
+                            .iter()
+                            .position(|block| block.matches(message, *ordinal))
+                    {
+                        if blocks[at].suffix(text).is_none() {
+                            matches = false;
+                            continue;
+                        }
+                        blocks.remove(at);
                     }
                     let offset = self.reply.get_mut(index).map_or(0, |block| {
                         block.resumed.clear();
@@ -1411,6 +1483,35 @@ impl OpenCodeParser {
         let after_gap = std::mem::take(&mut self.may_have_missed_start);
         let message = data["assistantMessageID"].as_str().unwrap_or_default();
         let ordinal = data["ordinal"].as_u64().unwrap_or_default();
+        if !message.is_empty()
+            && !self.messages.contains(message)
+            && let Some(blocks) = &mut self.unplaced
+        {
+            let index = blocks
+                .iter()
+                .position(|b| b.matches(message, ordinal))
+                .unwrap_or_else(|| {
+                    blocks.push(TextBlock {
+                        message: message.to_owned(),
+                        ordinal,
+                        resumed: vec![String::new()],
+                        ..TextBlock::default()
+                    });
+                    blocks.len() - 1
+                });
+            let block = &mut blocks[index];
+            if !block.ended {
+                if ended {
+                    if block.suffix(text).is_some() {
+                        block.resumed = vec![text.to_owned()];
+                        block.ended = true;
+                    }
+                } else if let Some(piece) = block.resumed.last_mut() {
+                    piece.push_str(text);
+                }
+            }
+            return self.progress.tick().into_iter().collect();
+        }
         let mut events = Vec::new();
         if !self
             .reply

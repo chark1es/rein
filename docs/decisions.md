@@ -23313,6 +23313,8 @@ turn, because every place rein keeps is a row, and a turn is one row.
 - **An answered question keeps its answer as it was read,** labels and typed words, in its place in the turn.
   The raw answer names suggestions by opaque ids and is not kept. The saved copy goes through the same
   redaction as the question. Nothing of a permission or a withdrawn question is kept.
+  If Codex marks any question in a batch `isSecret`, Rein declines the batch before opening
+  a card and directs the agent to `request_secret` (ADR-151).
 - **What Find opens is not the person's choice.** It is not remembered, and closing a row closes it under the
   match until the next step.
 - **One region reads the thread out,** from the log. Virtual rows cannot: they are not there while the reader

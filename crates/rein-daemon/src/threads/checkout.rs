@@ -77,6 +77,25 @@ async fn a_start_waits_for_setup_even_when_it_takes_longer_than_a_folder_check()
     assert!(start.await.is_ok());
 }
 
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_stalled_environment_check_bounds_the_next_start_without_unlocking_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let creator = WorktreeCreator::new(
+        dir.path().to_owned(),
+        Arc::new(crate::worktrees::settings::WorktreeSettingsStore::in_memory()),
+    );
+    let inspection = creator.try_inspect_folder(dir.path()).unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(16), creator.hold_for_start(dir.path()))
+        .await
+        .expect("the retry must finish")
+        .unwrap_err();
+    assert!(error.contains("folder check"));
+    assert!(creator.try_inspect_folder(dir.path()).is_none());
+    drop(inspection);
+    assert!(creator.hold_for_start(dir.path()).await.is_ok());
+}
+
 /// Told that a thread's worktree is being checked out at its path again, and that
 /// it is back, so what forgot the folder (the IDE roots, Settings → Worktrees)
 /// learns it again. Must not wait.
@@ -712,7 +731,7 @@ impl Inner {
     ) -> Result<Result<Option<git::HeldEnvironment>, String>, FolderBusy> {
         let folder = std::path::PathBuf::from(&handle.read().await.meta.workspace_path);
         let _hold = match self.worktrees.get() {
-            Some(creator) => Some(creator.try_hold_folder(&folder).ok_or(FolderBusy)?),
+            Some(creator) => Some(creator.try_inspect_folder(&folder).ok_or(FolderBusy)?),
             None => None,
         };
         let (folder, foreign, own) = {

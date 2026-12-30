@@ -2008,13 +2008,17 @@ fn spawn_stdout_reader(
                             return;
                         }
                     } else {
-                        let frame = json!({
-                            "id": rpc_id,
-                            "error": {
-                                "code": -32601,
-                                "message": format!("rein does not implement {method}"),
-                            }
-                        });
+                        let frame = if protocol::asks_for_secret(method, &params) {
+                            approval_response(rpc_id, method, &params, ApprovalDecision::Deny, None)
+                        } else {
+                            json!({
+                                "id": rpc_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": format!("rein does not implement {method}"),
+                                }
+                            })
+                        };
                         if let Ok(bytes) = encode_frame(frame) {
                             let _ = stdin_tx.send(bytes).await;
                         }

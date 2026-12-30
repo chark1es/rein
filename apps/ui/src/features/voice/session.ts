@@ -131,9 +131,9 @@ export type DictationSession = {
 export function transientTranscribeError(error: ProtoError): boolean {
   const client = clientSource(error);
   if (client) {
-    return !["unauthorized", "forbidden", "sessionExpired", "relaySignedOut", "notPaired"].includes(
-      client.kind,
-    );
+    // A restarted daemon expires the transport and reconnects immediately.
+    if (client.kind === "sessionExpired") return error.code === "internal";
+    return !["unauthorized", "forbidden", "relaySignedOut", "notPaired"].includes(client.kind);
   }
   if (error.code === "conflict") return true; // The original destination can be restored.
   return ["internal", "rate_limited", "origin_unavailable", "delivery_unclear"].includes(
