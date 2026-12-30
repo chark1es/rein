@@ -90,6 +90,14 @@ const WITH_PR: ForgeContext = { kind: "ready", repo: REPO, openPr: PR };
 const NONE: ForgeContext = { kind: "none" };
 
 describe("resolveQuickAction", () => {
+  it("keeps a locked status readable and disables every write", () => {
+    const locked = status({ index_lock: "/repo/.git/index.lock", staged: ONE, can_pull: true });
+    expect(resolveQuickAction(locked, READY)).toMatchObject({ hint: "indexLocked" });
+    for (const item of buildMenuItems(locked, READY, false)) {
+      expect(item.disabledReason).toBe("indexLocked");
+    }
+  });
+
   const cases: Array<[string, GitThreadStatus | null, ForgeContext, unknown]> = [
     ["no status yet", null, READY, { kind: "hint", hint: "loading" }],
     ["detached HEAD", status({ branch: null }), READY, { kind: "hint", hint: "detached" }],

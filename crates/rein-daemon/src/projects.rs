@@ -171,6 +171,12 @@ impl ProjectService {
         self
     }
 
+    /// The daemon checks project and thread roots together under one deadline.
+    pub(crate) fn with_startup_fs(mut self, fs: Arc<crate::fs::FsService>) -> Self {
+        self.fs = Some(fs);
+        self
+    }
+
     fn authorise_all(fs: &crate::fs::FsService, projects: &[Project]) {
         for project in projects {
             if let Err(error) = fs.allow_root(&project.path) {

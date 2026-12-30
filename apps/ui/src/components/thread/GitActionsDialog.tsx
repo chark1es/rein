@@ -43,6 +43,7 @@ import {
   isConflict,
   NO_MESSAGE,
   pinAfterCommit,
+  unconfirmedPush,
 } from "@/features/git-actions/chain";
 import {
   type CommitSelection,
@@ -454,14 +455,17 @@ export function GitActionsDialog({
   };
 
   const failed = (step: "commit" | "push", cause: unknown) => {
-    const reason = describeError(cause);
+    const uncertain = step === "push" && unconfirmedPush(cause);
+    const reason = uncertain
+      ? `${shownError(describeError(cause), t)} ${t("git.pushUnconfirmed")}`
+      : describeError(cause);
     if (shown.current) {
       setError(reason);
       // Refused: find out what is different, and say so beside git's reason.
-      if (isConflict(cause)) void refresh(false);
+      if (uncertain || isConflict(cause)) void refresh(false);
     } else {
       pushToast({
-        title: t(`gitButton.failed.${step}`),
+        title: uncertain ? t("git.unconfirmed") : t(`gitButton.failed.${step}`),
         description: shownError(reason, t),
         variant: "error",
       });
@@ -472,7 +476,7 @@ export function GitActionsDialog({
    * What a write goes out for: the branch, commit and remote on screen. Null
    * while something newer waits to be looked at, or nothing was read yet.
    */
-  const seen = newer || unread || !status ? null : status;
+  const seen = newer || unread || !status || status.index_lock ? null : status;
 
   const committed = (result: GitCommitResult, at: GitThreadStatus, sent: SentCommitDraft) => {
     statusSeq.current += 1;
@@ -714,6 +718,11 @@ export function GitActionsDialog({
                 </LoadingState>
               ) : null}
               <div className="q-git-notes">
+                {status?.index_lock ? (
+                  <p className="q-git-note" role="status">
+                    {t("git.indexLocked", { path: status.index_lock })}
+                  </p>
+                ) : null}
                 {newer ? (
                   <p className="q-git-note" role="status">
                     {t(`git.moved.${newer.moved}`)}{" "}
@@ -1106,7 +1115,8 @@ export function CreatePullRequestDialog({
   const press = usePress();
   const goesTo = status ? placeText(t, status) : null;
   const create = async () => {
-    if (!repo || moved || nowhere || !startGitAction(thread, "opening_pr")) return;
+    if (!repo || moved || nowhere || status?.index_lock || !startGitAction(thread, "opening_pr"))
+      return;
     const sent = written.read();
     const pin: GitTarget | null = target
       ? {
@@ -1153,7 +1163,11 @@ export function CreatePullRequestDialog({
       onPushed?.();
       onOpenChange(false);
     } catch (cause) {
-      const reason = describeError(cause);
+      const uncertain = unconfirmedPush(cause);
+      if (uncertain) onPushed?.();
+      const reason = uncertain
+        ? `${shownError(describeError(cause), t)} ${t("git.pushUnconfirmed")}`
+        : describeError(cause);
       if (shown.current) {
         setError(reason);
         if (pin && isConflict(cause)) {
@@ -1162,7 +1176,7 @@ export function CreatePullRequestDialog({
         }
       } else {
         pushToast({
-          title: t("gitButton.failed.pr"),
+          title: uncertain ? t("git.unconfirmed") : t("gitButton.failed.pr"),
           description: shownError(reason, t),
           variant: "error",
         });
@@ -1203,7 +1217,13 @@ export function CreatePullRequestDialog({
           </DialogDescription>
         </DialogHeader>
         <DialogBody>
-          {goesTo ? <p className="q-git-note q-git-place">{goesTo}</p> : null}
+          {status?.index_lock ? (
+            <p className="q-git-note" role="status">
+              {t("git.indexLocked", { path: status.index_lock })}
+            </p>
+          ) : goesTo ? (
+            <p className="q-git-note q-git-place">{goesTo}</p>
+          ) : null}
           {nowhere && status ? (
             <p className="q-git-note" role="status">
               <NoDestination status={status} />
@@ -1299,7 +1319,13 @@ export function CreatePullRequestDialog({
               { onClick: () => void create() },
             )}
             disabled={
-              running || nowhere || moved !== null || !repo || !title.trim() || !base.trim()
+              running ||
+              nowhere ||
+              !!status?.index_lock ||
+              moved !== null ||
+              !repo ||
+              !title.trim() ||
+              !base.trim()
             }
           >
             <SwapLabel labels={[t("pullRequest.open"), t("pullRequest.opening")]} on={busy} />

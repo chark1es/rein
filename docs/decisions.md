@@ -22596,7 +22596,20 @@ its thread before recovery writes anything. A failed database query still fails 
 
 The daemon logs the affected ID and retries recovery on the next start. Repairing the stored
 data needs no separate change to a quarantine list. An unfinished lifecycle upgrade runs again
-until every row can be migrated.
+under the original time anchor. It records the IDs that finished so healthy logs can use
+their snapshots even while one thread needs repair.
+
+Read supervisor ownership before releasing parked prompts, restoring PR watches or taking
+the snapshot protection list. Store the request ID separately from each supervisor record.
+An unreadable older record with no independent key blocks keyed retries by its parent.
+PR watch replacement preserves unreadable rows. A failed initial read cannot authorize
+a replacement of existing watches.
+
+Before deleting an old summary, decode the newest one for its owner. Only known terminal
+workflow states qualify for pruning. A missing mount cannot retire checkout tracking.
+Record a worktree as kept before starting recursive deletion so interruption leaves the
+surviving files alone. Live restore rollback uses the same content, mode and link checks
+as recovery after restart.
 
 Absence from the live list cannot prove deletion. The recovery registry keeps the IDs,
 workspace, project, parent and readable counts of pending messages and claims. The supervisor
@@ -22627,6 +22640,25 @@ Workflow steps keep their checkpoints and pending stops while their targets cann
 Pull request watches stay dormant and an explicit removal also removes a dormant watch.
 A move with an outgoing attempt must record whether publication may have started. Only a
 departing attempt can be awaiting confirmation.
+
+### The interface
+
+One line per app, not per computer, says how many conversations could not be read, and opens a dialog
+with a part for each computer. The number comes with the hello and with every thread list, so late.
+Under the sidebar's list, where other late notices are, it would push up the folded sections, which stand
+at the list's bottom. So it takes the free room above them, and when the threads fill that, it stands past the
+end of the list, where only the scrolled length grows. When it goes, its room there stays until the list is
+scrolled up far enough to do without it. The phone's inbox has it in the room every list
+keeps beside New thread. The line keeps its height for any number and any language.
+
+No event says that another device repaired one. The dialog reads its list when it opens, when the
+computer is back and when the number changes, and reads the thread list again if the two disagree. A warm
+resume (ADR-114) keeps a list only while the number is the same. A **Try again** without an answer is not
+repeated: it worked only if the conversation itself can be read. Not being among the damaged ones is no
+proof, since the computer may have gone back to a backup without it. Its result holds for that run of the
+daemon, as the next start reads every conversation again.
+The export counts the rows left out from the sequences that a page's `note` names in brackets, as the
+protocol has no field for them. A change of that note's form needs one in the interface.
 
 ## ADR-303: Share reconnect work without carrying access across sessions
 
@@ -23182,6 +23214,68 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
 - A comment kept until reload is also lost when another tab stores a change to a review, as any setting
   storage refused is.
 - The forges' own trimming of a review's text, and a guest's, are the daemon's and stay as they are.
+
+## ADR-311: Git writes use the checkout and branch the person confirmed
+
+**Status** Accepted. Extends ADR-125, ADR-194, ADR-207, ADR-208 and ADR-301.
+
+### Context
+
+Two branches can point at the same commit. A terminal can switch between them
+while a dialog is open. A hook can also stage unrelated changes before
+rejecting a commit. Restoring the entire index would lose that work, while
+leaving it untouched can lose a person's earlier selection of hunks.
+
+### Decision
+
+Compare the captured branch, tip and applicable remote with the confirmation.
+Check again at the write, including the first attempt. Push one explicit object
+to the named branch. Never repeat a real push after an uncertain result.
+Record the original commit with a transaction-specific reflog action. Enable
+reflogs for that command even where logging is off. A hook can amend the
+commit, so a match on its parent alone is insufficient. The app pins any
+subsequent push to the original ID.
+Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
+A forge request after a push retains its own time allowance.
+
+For a rejected commit, compare four versions of the index. Start with the
+original, predict what add would stage without hooks, then inspect the real
+post-add result and the latest index. With no staging or rejecting hooks,
+use the post-add result as the prediction. Each batch pays for a config
+probe and two path lookups, then one real add. With post-index-change,
+pre-commit, prepare-commit-msg, commit-msg or configured hooks, add one
+configuration read and one private add per batch from then on. Check the
+real index again before staging. Make external filters unavailable and required for
+the prediction so only the real add runs them. If Git needs a filter, leave
+the index alone after failure.
+Keep newer staging. Restore only unambiguous entries on a private copy with
+hooks disabled, verify the result, then recheck the index and checkout under
+the index lock before installing it. Compare intent-to-add separately from
+empty blobs. For incomplete recovery keep the latest three original indexes
+per checkout in the data directory, expiring after 28 days. Give a command
+to inspect one. Never install one automatically.
+Show changed submodule pointers even if the repository's display settings
+would hide what the commit includes.
+
+Admit at most eight shared Git read jobs at a time across workspaces. Passive
+jobs take at most four slots. A blocking worker owns its slot until it exits.
+Passive status reads back off on the actual worktree's index lock and never
+install their private refresh. A persistent lock leaves status readable with
+writes disabled. Cache up to 16 validated private refreshes within 32 MiB.
+Check the original index bytes and stamp, preserve the private mtime and let
+Git recheck working files on every read. Disable reuse when ctime is
+untrusted or stat checks are minimal. Watch the directory containing HEAD for clients
+that already request Git status updates. A switch or an index unlock prompts
+a new read. Focus refresh remains available when watching fails.
+
+### Consequences
+
+An external writer can still race Git between a final check and the command.
+The checks narrow that window. They do not create a transaction with another
+program. Unsupported staging states and an interrupted push can require a
+person to check the index or remote. Long pushes require the optional
+`long_push` flag in both the hello and request. Older clients keep their
+existing time limits. A lost push reply prompts a fresh status read.
 
 ## ADR-320: Styles and texts only a later screen uses are not in the first load
 

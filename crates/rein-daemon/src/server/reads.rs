@@ -795,23 +795,43 @@ impl Connection {
                         handlers::worktrees::handle_deferred(&state, deferred).await
                     }
                     Task::Request(body) if handlers::git_actions::defers_reply(&body) => {
-                        let change = view.arrive(workspace, &body, &gate.tx);
+                        let change = view.arrive(&state.fs, workspace, &body, &gate.tx).await;
+                        let push = matches!(body, ClientRequest::GitPush { .. });
+                        let started = std::time::Instant::now();
                         let result =
-                            handlers::git_actions::handle_deferred(&state, &origin, body).await?;
+                            handlers::git_actions::handle_deferred(&state, &origin, body).await;
                         if let Some(path) = change {
-                            let _ = state.fs.git_changes.send((viewer, path));
+                            // An older dialog may no longer be awaiting the reply.
+                            // Notify its own status reader too after a late or
+                            // uncertain push, so the next choice uses fresh refs.
+                            let source = if push
+                                && (result.is_err()
+                                    || started.elapsed() >= Duration::from_secs(180))
+                            {
+                                u64::MAX
+                            } else {
+                                viewer
+                            };
+                            let _ = state.fs.git_changes.send((source, path));
                         }
-                        Ok(result)
+                        result
                     }
                     Task::Request(body) if handlers::forge::defers_reply(&body) => {
+                        let opening = matches!(body, ClientRequest::ForgeOpenPr { .. });
                         let work = handlers::forge::handle_deferred(&state, &origin, body);
-                        if let handlers::forge::Account::Inferred(selected) = &gate.account {
-                            crate::forge::OPEN_ACCOUNT
-                                .scope(selected.clone(), work)
-                                .await
-                        } else {
-                            work.await
+                        let result =
+                            if let handlers::forge::Account::Inferred(selected) = &gate.account {
+                                crate::forge::OPEN_ACCOUNT
+                                    .scope(selected.clone(), work)
+                                    .await
+                            } else {
+                                work.await
+                            };
+                        // The push can land even if creation on the forge failed.
+                        if opening && let Some(path) = workspace {
+                            let _ = state.fs.git_changes.send((u64::MAX, path));
                         }
+                        result
                     }
                     Task::Request(body) if handlers::pr_stacks::defers_reply(&body) => {
                         handlers::pr_stacks::handle_deferred(&state, &origin, body).await

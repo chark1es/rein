@@ -2270,6 +2270,10 @@ pub enum ClientRequest {
         /// Open as a draft.
         #[serde(default)]
         draft: bool,
+        /// Allow long pre-push hooks with hello.long_push.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        long_push: bool,
         /// The branch and remote the client decided from; the daemon refuses
         /// the open (and its push) when the workspace no longer matches. `None` skips the
         /// check (the panel's own buttons act on whatever is checked out).
@@ -2618,6 +2622,10 @@ pub enum ClientRequest {
         /// Create an upstream on `origin` when the branch has none.
         #[serde(default)]
         set_upstream: bool,
+        /// Allow long pre-push hooks with hello.long_push.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        long_push: bool,
         /// The branch and remote the client decided from; the daemon refuses
         /// the write when the workspace no longer matches. `None` skips the
         /// check (the panel's own buttons act on whatever is checked out).

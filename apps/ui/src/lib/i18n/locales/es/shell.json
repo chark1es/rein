@@ -922,5 +922,11 @@
     "side": "Mensaje del chat lateral",
     "form": "Escrito en un formulario",
     "discard": "Descartar"
+  },
+  "unreadable": {
+    "line_one": "No se pudo leer {{count, number}} conversación",
+    "line_many": "No se pudieron leer {{count, number}} conversaciones",
+    "line_other": "No se pudieron leer {{count, number}} conversaciones",
+    "title": "Conversaciones que no se pudieron leer"
   }
 }

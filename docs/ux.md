@@ -298,6 +298,12 @@ The diagram names where a thread is listed, not every fact it carries: a pinned 
 - **Subagent limit.** **Settings → Threads → Subagents** limits how many subagents each thread may have at work at once, 1 to 50, off by default and per computer (ADR-273). A Delegate past it is refused inside the dialog, which keeps what was typed. A computer whose rein predates it shows no control, only a note to update.
 - **Older daemons.** A paired or relayed daemon older than ADR-056 (`hello.thread_lifecycle` below 2) sends only the legacy tab. The list derives its sections from that tab, the pin and the snooze; pin, settle, un-settle and snooze go through its `set_thread_tab` and `snooze` requests; undoing a settle moves the thread back to the tab it was in (Working, Done, or pinned in Working), and that move, like the settle, holds until its next turn starts, because the old requests cannot clear a move by hand. Such a daemon records no visits, so its rows say Done rather than Unread and carry no blue dot for it; Auto-settle behavior and the daemon settings are hidden with a short "Update rein on this machine" note.
 
+**Conversations that could not be read** (ADR-302). While a computer that gives this device full access
+has some, one line in `fg-3` says how many: above the folded sections while there is free room, else
+after the end of the list, and on the phone beside New thread. It has no colour and no icon, since nothing is
+lost and nothing is urgent. Its arrival, another number and its end move nothing. The dialog it opens is
+described in [computers.md](computers.md).
+
 ### Notifications
 
 Desktop and browser notifications, and when they stay quiet, are in

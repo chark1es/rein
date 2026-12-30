@@ -475,6 +475,8 @@
     "addToChat": "Add to chat",
     "quoted": "From the terminal ({{name}}):",
     "endTitle": "End {{name}}?",
+    "endChanged": "The terminal changed. Nothing was closed.",
+    "endUnconfirmed": "Couldn’t confirm that the terminal ended. It may still be running.",
     "endHint": "This ends the shell and its running jobs on every device.",
     "end": "End terminal",
     "pasteUnconfirmed": "Paste unconfirmed. Input typed after it was discarded.",

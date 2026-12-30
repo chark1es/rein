@@ -27,10 +27,12 @@ mod find;
 pub mod git;
 pub mod git_diff;
 mod guard;
+pub(crate) mod heads;
 pub mod line_count;
 pub mod paths;
 pub mod search;
 pub mod snapshots;
+pub(crate) mod startup;
 pub mod text;
 pub mod trash;
 pub mod watcher;
@@ -138,6 +140,7 @@ pub struct FsService {
     trash: trash::TrashStore,
     audit_lock: Mutex<()>,
     search_seq: AtomicU64,
+    heads: heads::Heads,
     pub(crate) git_changes: tokio::sync::broadcast::Sender<(u64, String)>,
     /// One `git status` per repository at a time for folder listings, shared
     /// by every listing it covers (ADR-125). Exact: a listing never gets
@@ -199,6 +202,7 @@ impl FsService {
             trash,
             audit_lock: Mutex::new(()),
             search_seq: AtomicU64::new(0),
+            heads: Default::default(),
             git_changes: tokio::sync::broadcast::channel(64).0,
             statuses: Arc::new(Coalescer::new(Duration::ZERO, 64)),
             files: Arc::default(),
@@ -214,14 +218,28 @@ impl FsService {
     /// [`FsService::workspace`], which canonicalises their input and compares it
     /// against this list.
     pub fn allow_root(&self, path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
-        self.allow_checked(path.as_ref(), false)
+        let canonical = Self::check_root(path.as_ref())?;
+        self.register_root(canonical.clone());
+        Ok(canonical)
     }
 
+    /// The same for a folder that a request chose as a project: it still has to be
+    /// the folder that was checked, and the request still has to be allowed.
     pub(crate) fn allow_project(&self, path: &Path) -> Result<PathBuf, FsError> {
-        self.allow_checked(path, true)
+        let canonical = Self::check_root(path)?;
+        let mut roots = self
+            .roots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if crate::service::strip_verbatim_prefix(canonical.clone()) != path {
+            return Err(FsError::Conflict("The project folder changed.".into()));
+        }
+        check_permission()?;
+        Self::add_root(&mut roots, canonical.clone());
+        Ok(canonical)
     }
 
-    fn allow_checked(&self, path: &Path, project: bool) -> Result<PathBuf, FsError> {
+    fn check_root(path: &Path) -> Result<PathBuf, FsError> {
         let canonical = path
             .canonicalize()
             .map_err(|error| FsError::NotFound(format!("workspace root: {error}")))?;
@@ -231,22 +249,21 @@ impl FsService {
                 canonical.display()
             )));
         }
+        Ok(canonical)
+    }
+
+    fn register_root(&self, canonical: PathBuf) {
         let mut roots = self
             .roots
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if project {
-            if crate::service::strip_verbatim_prefix(canonical.clone()) != path {
-                return Err(FsError::Conflict("The project folder changed.".into()));
-            }
-            check_permission()?;
-        }
+        Self::add_root(&mut roots, canonical);
+    }
+
+    fn add_root(roots: &mut Vec<Root>, canonical: PathBuf) {
         if !roots.iter().any(|root| root.canonical == canonical) {
-            roots.push(Root {
-                canonical: canonical.clone(),
-            });
+            roots.push(Root { canonical });
         }
-        Ok(canonical)
     }
 
     /// Authorises every root named in `REIN_WORKSPACE_ROOTS` (`:`-separated).
@@ -339,9 +356,14 @@ impl FsService {
                     move || {
                         let root = key.clone();
                         async move {
-                            tokio::task::spawn_blocking(move || Arc::new(git::status_map(&root)))
-                                .await
-                                .unwrap_or_default()
+                            tokio::task::spawn_blocking(
+                                crate::git_actions::reads::admitted(true, move || {
+                                    Arc::new(git::status_map(&root))
+                                })
+                                .await,
+                            )
+                            .await
+                            .unwrap_or_default()
                         }
                     },
                 )
