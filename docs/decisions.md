@@ -22567,8 +22567,19 @@ every push, including on Windows. Hooks see the ID as the source ref.
    release or the cancel that always follows ends the press.
 8. **A commit takes only what it was sent with.** Its draft is cleared field by
    field: a message changed since the press stays, the files left out of this
-   commit do not. Those belong to a workspace and branch, and are dropped on a
-   fresh status that names another branch, never on an old or missing one.
+   commit do not. A commit the header's button wrote the message for used none
+   of the draft, and leaves it. The files left out belong to a workspace and
+   branch, and are dropped on a fresh status that names another branch, never on
+   an old or missing one; the panel names those that are in the commit again.
+9. **A file left out is never taken without a word.** A list cut short, or an
+   older daemon, gives no way to name the rest of the files. The commit and the
+   generated message then wait, and the person goes back to the staged files or
+   takes everything on purpose. The header's button takes every file, so it
+   opens the panel while anything that changed is left out.
+10. **A lost answer is no look.** After a push, a commit or an opened pull
+   request nobody confirmed, the status is read again like a hint: another
+   branch, commit or remote waits for **Look again**, and the text written for
+   the old one goes nowhere.
 
 Rejected: taking a newer status into an open question and saying so
 afterwards, because a press can already be on its way; and holding every
