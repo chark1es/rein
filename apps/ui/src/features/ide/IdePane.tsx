@@ -247,11 +247,16 @@ export function IdePane() {
   }, [pendingIdePath, pendingIdeLine, openForTyping, sessionReady]);
 
   // The panel's tree highlights the file the editor is showing, and its question before a
-  // revert names the files that neither the editor nor the diff has shown.
-  const ideDiffPath = panel === "diff" ? (state.diff?.path ?? null) : null;
+  // revert names the files that neither the editor nor the diff has shown: one that is
+  // still loading, or that could not be read or drawn, is not on screen.
+  const { diff } = state;
+  const hasDiff = diff && !state.diffLoading && !state.diffError && !diff.binary && !diff.too_large;
+  const hasText = active && !active.loading && !active.error && !active.binary && !active.truncated;
+  const ideShownPath =
+    panel === "diff" ? (hasDiff ? diff.path : null) : hasText ? active.path : null;
   useEffect(() => {
-    setIdeActivePath(ideActivePath, ideDiffPath);
-  }, [ideActivePath, ideDiffPath]);
+    setIdeActivePath(ideActivePath, ideShownPath);
+  }, [ideActivePath, ideShownPath]);
 
   useEffect(() => () => setIdeActivePath(null), []);
 
