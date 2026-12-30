@@ -191,6 +191,19 @@ async fn opening_fetches_nothing() {
 }
 
 #[tokio::test]
+async fn unreadable_settings_never_authorise_sending_audio_to_a_generator() {
+    let fixture = Fixture::new().await;
+    std::fs::create_dir_all(fixture.root()).unwrap();
+    for bytes in ["{", "{}", r#"{"model":1}"#] {
+        std::fs::write(fixture.root().join(SETTINGS), bytes).unwrap();
+        let service = fixture.open();
+        assert!(service.is_selected() && service.view().choice_required);
+        service.configure(None, None).unwrap();
+        assert!(!service.is_selected());
+    }
+}
+
+#[tokio::test]
 async fn a_model_downloads_is_picked_and_goes_with_its_program() {
     let fixture = Fixture::new().await;
     fixture.serve_all_but(&[]).await;
@@ -230,8 +243,19 @@ async fn a_model_downloads_is_picked_and_goes_with_its_program() {
     assert_eq!(view.language.as_deref(), Some("ja"));
     assert_eq!(state_of(&view, "one"), LocalSpeechModelState::Ready);
 
+    // A confirmation opened before installation must not remove a model
+    // another device subsequently finished and picked.
+    let view = reopened.remove_partial("one").unwrap();
+    assert_eq!(state_of(&view, "one"), LocalSpeechModelState::Ready);
+    assert_eq!(view.selected.as_deref(), Some("one"));
     let view = reopened.remove("one").expect("it is removed");
-    assert_eq!(view.selected, None);
+    assert_eq!(view.selected.as_deref(), Some("one"));
+    assert!(fixture.open().is_selected());
+    std::fs::remove_file(fixture.root().join(SETTINGS)).unwrap();
+    let missing = fixture.open();
+    assert!(missing.is_selected() && missing.view().choice_required);
+    missing.configure(None, None).unwrap();
+    assert!(!fixture.open().is_selected());
     assert_eq!(state_of(&view, "one"), LocalSpeechModelState::Absent);
     fixture.assert_clean().await;
 }
@@ -342,7 +366,7 @@ async fn cancelling_keeps_verified_files_until_the_model_is_removed() {
     assert_eq!(std::fs::read(&encoder).unwrap(), ENCODER);
     assert_eq!(reopened.view().models[0].partial_bytes, Some(saved));
     assert_eq!(
-        reopened.remove("one").unwrap().models[0].partial_bytes,
+        reopened.remove_partial("one").unwrap().models[0].partial_bytes,
         None
     );
     assert!(!partial.exists());

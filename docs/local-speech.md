@@ -35,8 +35,9 @@ the files. You can cancel during that wait.
   supports it. A file that fails its digest check is discarded.
 - **Remove** asks first, says how much space it frees, and deletes the model and any saved
   download. You can also remove an unfinished download on its own. Removing the last
-  model deletes the program too. If the model was in use, dictation on the host goes back to the
-  generator in **On the host**, when one is set up.
+  model deletes the program too. If the model was in use or rein cannot read your choice,
+  host dictation pauses until you restore the model, pick another one or choose **Use the generator**.
+  Removing an unfinished download never removes a model installed in the meantime.
 - **Stop using** keeps the model and goes back to the generator.
 
 Downloading, picking and removing need the `admin` scope. Reading the list needs `view`.
@@ -84,6 +85,7 @@ Everything is in `<data_dir>/local-speech`:
 | Path                 | What it holds                                               |
 | -------------------- | ----------------------------------------------------------- |
 | `settings.json`      | The model in use and the language.                          |
+| `local-chosen`       | Guards against a lost settings file after choosing a model. |
 | `models/<id>/`       | One model.                                                  |
 | `runtime/<version>/` | The program, its libraries and the voice detector.          |
 | `partial/<id>/`      | Files saved for a retry, cleared on installation or removal. |

@@ -46,6 +46,8 @@ use download::disk;
 const DIR: &str = "local-speech";
 /// The settings file inside it.
 const SETTINGS: &str = "settings.json";
+/// Distinguish a missing choice after local use from a fresh installation.
+const CHOSEN: &str = "local-chosen";
 /// Finished models.
 const MODELS: &str = "models";
 /// The program, by version.
@@ -148,7 +150,8 @@ impl From<LocalSpeechError> for ProtoError {
 /// What a person picked.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Saved {
-    #[serde(default)]
+    // Require the field. Only an explicit null permits a generator.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     model: Option<String>,
     #[serde(default)]
     language: Option<String>,
@@ -167,6 +170,7 @@ struct Active {
 #[derive(Default)]
 struct State {
     saved: Saved,
+    choice_required: bool,
     download: Option<Active>,
     failure: Option<LocalSpeechFailure>,
     /// Counted on open and when a writer stops, never on each progress read.
@@ -260,18 +264,26 @@ impl LocalSpeechService {
             }
         }
         let path = root.join(SETTINGS);
-        let saved = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, path = %path.display(), "ignoring unreadable local speech settings");
-                Saved::default()
-            }),
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(%error, path = %path.display(), "could not read the local speech settings");
-                }
-                Saved::default()
+        let marker = root.join(CHOSEN);
+        let choice = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Saved>(&bytes).map_err(std::io::Error::other),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && matches!(marker.try_exists(), Ok(false)) =>
+            {
+                Ok(Saved::default())
             }
+            Err(error) => Err(error),
         };
+        let choice_required = choice.is_err();
+        let saved = choice.unwrap_or_else(|error| {
+            tracing::warn!(%error, path = %path.display(), "dictation paused until a choice is made");
+            Saved::default()
+        });
+        // Older installations have a settings file but no marker yet.
+        if (saved.model.is_some() || choice_required) && !marker.exists() {
+            let _ = crate::text_generation::write_atomic(&marker, &[]);
+        }
         Self {
             root,
             http,
@@ -279,6 +291,7 @@ impl LocalSpeechService {
             runtime,
             state: Mutex::new(State {
                 saved,
+                choice_required,
                 partial_bytes,
                 ..State::default()
             }),
@@ -374,6 +387,7 @@ impl LocalSpeechService {
                 })
                 .collect(),
             selected: state.saved.model.clone(),
+            choice_required: state.choice_required,
             language: state.saved.language.clone(),
             download: state.download.as_ref().map(|active| LocalSpeechDownload {
                 model_id: active.model.to_owned(),
@@ -388,7 +402,8 @@ impl LocalSpeechService {
     /// run any more: the recording then fails rather than going to a service
     /// the person did not pick.
     pub fn is_selected(&self) -> bool {
-        self.lock().saved.model.is_some()
+        let state = self.lock();
+        state.choice_required || state.saved.model.is_some()
     }
 
     /// Starts downloading a model, with the program when it is missing.
@@ -622,6 +637,16 @@ impl LocalSpeechService {
     /// # Errors
     /// While the model downloads, or while a recording is transcribed.
     pub fn remove(&self, id: &str) -> Result<LocalSpeechView, LocalSpeechError> {
+        self.remove_files(id, true)
+    }
+
+    /// Delete only the retry cache, even if another app finished the download
+    /// and picked the model while the confirmation was on screen.
+    pub(crate) fn remove_partial(&self, id: &str) -> Result<LocalSpeechView, LocalSpeechError> {
+        self.remove_files(id, false)
+    }
+
+    fn remove_files(&self, id: &str, installed: bool) -> Result<LocalSpeechView, LocalSpeechError> {
         let model = self.model(id)?.id;
         let mut state = self.lock();
         if state
@@ -633,21 +658,21 @@ impl LocalSpeechService {
                 "the speech model is still downloading".into(),
             ));
         }
-        let files = self.files.try_write().map_err(|_| {
-            LocalSpeechError::Busy("a recording is being transcribed right now".into())
-        })?;
-        // First, so a failure below never leaves a deleted model picked.
-        if state.saved.model.as_deref() == Some(model) {
-            let saved = Saved {
-                model: None,
-                ..state.saved.clone()
-            };
-            self.save(&saved)?;
-            state.saved = saved;
-        }
+        let files = if installed {
+            Some(self.files.try_write().map_err(|_| {
+                LocalSpeechError::Busy("a recording is being transcribed right now".into())
+            })?)
+        } else {
+            None
+        };
+        // Only Configure may change where recordings go. A missing selected
+        // model pauses dictation until it is restored or the person chooses.
         let cache = self.root.join(PARTIAL);
         let partial = is_directory(&cache).then(|| cache.join(model));
-        for dir in partial.into_iter().chain([self.model_dir(model)]) {
+        for dir in partial
+            .into_iter()
+            .chain(installed.then(|| self.model_dir(model)))
+        {
             if !dir.try_exists().map_err(disk)? {
                 continue;
             }
@@ -668,6 +693,9 @@ impl LocalSpeechService {
             .is_some_and(|failure| failure.model_id == model)
         {
             state.failure = None;
+        }
+        if !installed {
+            return Ok(self.view_of(&state));
         }
         drop(files);
         drop(state);
@@ -707,6 +735,7 @@ impl LocalSpeechService {
         };
         self.save(&saved)?;
         state.saved = saved;
+        state.choice_required = false;
         Ok(self.view_of(&state))
     }
 
@@ -714,6 +743,9 @@ impl LocalSpeechService {
         let bytes = serde_json::to_vec_pretty(saved)
             .map_err(|error| LocalSpeechError::Local(error.to_string()))?;
         std::fs::create_dir_all(&self.root).map_err(disk)?;
+        if saved.model.is_some() {
+            crate::text_generation::write_atomic(&self.root.join(CHOSEN), &[]).map_err(disk)?;
+        }
         crate::text_generation::write_atomic(&self.root.join(SETTINGS), &bytes).map_err(disk)
     }
 
@@ -731,7 +763,15 @@ impl LocalSpeechService {
             .map_err(|_| LocalSpeechError::Timeout)?
             .map_err(|error| LocalSpeechError::Local(error.to_string()))?;
         let _files = self.files.read().await;
-        let saved = self.lock().saved.clone();
+        let saved = {
+            let state = self.lock();
+            if state.choice_required {
+                return Err(LocalSpeechError::Local(
+                    "could not read the dictation choice. Choose again in Settings → Voice".into(),
+                ));
+            }
+            state.saved.clone()
+        };
         let model = self
             .model(saved.model.as_deref().ok_or(LocalSpeechError::NotReady)?)?
             .clone();

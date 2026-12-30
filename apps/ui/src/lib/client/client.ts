@@ -120,6 +120,10 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "list_project_action_runs",
 ]);
 
+function removesPartialDownload(body: ClientRequest): boolean {
+  return body.type === "local_speech" && body.request.type === "remove_partial";
+}
+
 /** The project's other folders, and a start that names some (`hello.project_folders`, ADR-278). */
 function needsProjectFolders(body: ClientRequest): boolean {
   return (
@@ -933,7 +937,10 @@ function onceRequestType(body: ClientRequest): ClientRequest["type"] {
 /** Reads that can wait behind a large, partially reassembled reply. */
 function bulkRead(type: ClientRequest["type"]): boolean {
   return (
-    type === "get_thread" || type === "list_threads" || type === "get_blob" || type === "fs_download"
+    type === "get_thread" ||
+    type === "list_threads" ||
+    type === "get_blob" ||
+    type === "fs_download"
   );
 }
 
@@ -1495,6 +1502,7 @@ export class ReinClient {
   private homeWidgetsSupported = false;
   /** Whether the daemon runs speech models itself (`hello.local_speech`). */
   private localSpeechSupported = false;
+  private localSpeechPartials = false;
   private readonly homeWidgetsListeners = new Set<(view: HomeWidgetsView) => void>();
   /** Whether the daemon lets its agents use this app's browser (`hello.browser_agent`, ADR-148). */
   private browserAgentSupported = false;
@@ -2298,7 +2306,10 @@ export class ReinClient {
     if (body.type === "app_appearance" && !this.appAppearanceSupported) {
       throw new ReinRequestError(clientProto("unsupported", "appAppearanceUnsupported"));
     }
-    if (body.type === "local_speech" && !this.localSpeechSupported) {
+    if (
+      (body.type === "local_speech" && !this.localSpeechSupported) ||
+      (removesPartialDownload(body) && !this.localSpeechPartials)
+    ) {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechUnsupported"));
     }
     if (body.type === "server_browser" && !this.serverBrowserSupported) {
@@ -2806,6 +2817,7 @@ export class ReinClient {
       this.localServersSupported = hello.local_servers ?? false;
       this.homeWidgetsSupported = hello.home_widgets ?? false;
       this.localSpeechSupported = hello.local_speech ?? false;
+      this.localSpeechPartials = hello.local_speech_partials ?? false;
       this.browserAgentSupported = hello.browser_agent ?? false;
       this.serverBrowserSupported = hello.server_browser ?? false;
       this.appAppearanceSupported = hello.app_appearance ?? false;

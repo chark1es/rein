@@ -85,6 +85,10 @@ pub struct LocalSpeechView {
     /// The model dictation uses. `None` leaves dictation to the text
     /// generator in [`crate::DictationSettings`].
     pub selected: Option<String>,
+    /// Dictation is blocked because the saved choice could not be read.
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub choice_required: bool,
     /// The spoken language, for a model that takes one; `None` detects it.
     pub language: Option<String>,
     /// The download running now.
@@ -105,9 +109,14 @@ pub enum LocalSpeechRequest {
         /// The model to download.
         model_id: String,
     },
-    /// Stop the running download and delete what it fetched.
+    /// Stop the running download and keep its progress.
     CancelDownload,
-    /// Delete one model's files. It stops being used if it was picked.
+    /// Delete only an unfinished download, even if the model is now installed.
+    RemovePartial {
+        /// The unfinished download to delete.
+        model_id: String,
+    },
+    /// Delete one model's files without changing the dictation choice.
     Remove {
         /// The model to delete.
         model_id: String,
@@ -130,6 +139,7 @@ impl LocalSpeechRequest {
             Self::Status => PairScope::View,
             Self::Download { .. }
             | Self::CancelDownload
+            | Self::RemovePartial { .. }
             | Self::Remove { .. }
             | Self::Configure { .. } => PairScope::Admin,
         }
@@ -148,6 +158,9 @@ mod tests {
                 model_id: "m".into(),
             },
             LocalSpeechRequest::CancelDownload,
+            LocalSpeechRequest::RemovePartial {
+                model_id: "m".into(),
+            },
             LocalSpeechRequest::Remove {
                 model_id: "m".into(),
             },

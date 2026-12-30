@@ -118,7 +118,7 @@ describe("LocalSpeechGroup", () => {
     answer = view();
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Remove SMALL" })).toBeNull());
-    expect(sent()).toEqual([{ type: "remove", model_id: "small" }]);
+    expect(sent()).toEqual([{ type: "remove_partial", model_id: "small" }]);
   });
 
   it("says why a download failed and offers it again", async () => {
@@ -140,10 +140,21 @@ describe("LocalSpeechGroup", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove SMALL" }));
     const dialog = await screen.findByRole("alertdialog");
     expect(dialog.textContent).toContain("100.0 MiB");
-    expect(dialog.textContent).toContain("goes back to the generator");
+    expect(dialog.textContent).toContain("Dictation pauses");
     expect(sent()).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(sent()).toEqual([{ type: "remove", model_id: "small" }]));
+  });
+
+  it("requires a new choice when the saved local choice cannot be read", async () => {
+    await show(view({ choice_required: true }));
+    expect(hostCanTranscribe(answer, true)).toBe(false);
+    expect(screen.getByRole("alert").textContent).toContain("Dictation paused");
+    expect(sent()).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Use the generator" }));
+    await waitFor(() =>
+      expect(sent()).toEqual([{ type: "configure", model_id: null, language: null }]),
+    );
   });
 
   it("stays hidden for a daemon without local speech", async () => {
