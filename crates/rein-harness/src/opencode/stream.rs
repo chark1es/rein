@@ -1404,6 +1404,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconnecting_mid_steer_preserves_the_original_then_the_steer_once() {
+        for ended_live in [false, true] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_post(100, Some("prompt".into()));
+            parser.posted();
+            parser.admission.begin("follow".into(), "tag".into());
+            parser.reconnected();
+            let mut events = parser.push_value(&ev(
+                "session.text.delta",
+                json!({"sessionID":OWN,"assistantMessageID":"late","delta":"tail"}),
+            ));
+            if ended_live {
+                events.extend(parser.push_value(&ev(
+                    "session.text.ended",
+                    json!({"sessionID":OWN,"assistantMessageID":"late","text":"second tail"}),
+                )));
+            }
+            events.extend(parser.push_value(&own("session.execution.succeeded")));
+            let ctx = idle_history(parser, vec![
+                idle("succeeded", 300),
+                json!({"type":"assistant","id":"late","content":[{"type":"text","text":"second tail"}]}),
+                json!({"type":"user","id":"follow"}),
+                json!({"type":"idle","id":"original","outcome":"succeeded","time":{"created":200}}),
+                json!({"type":"assistant","id":"early","content":[{"type":"text","text":"first"}]}),
+                json!({"type":"user","id":"prompt"}),
+            ]).await;
+            events.extend(reconcile_now(&ctx).await.unwrap());
+            events.extend(reconcile_now(&ctx).await.unwrap());
+            let visible: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::TextDelta { text } => Some(text.as_str()),
+                    HarnessEvent::SteerReceipt {
+                        steer_id,
+                        accepted: true,
+                    } => Some(steer_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(visible, ["first", "tag", "second tail"]);
+            assert_eq!(ended(&events), [TurnStatus::Completed]);
+        }
+    }
+
+    #[tokio::test]
     async fn a_later_unrelated_execution_does_not_hide_the_open_one() {
         let mut parser = OpenCodeParser::new();
         parser.adopt_session(OWN);

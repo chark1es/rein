@@ -998,7 +998,7 @@ impl HarnessSession for OpenCodeSession {
                     let mut parser = lock(&parser);
                     stops.fetch_add(1, Ordering::SeqCst);
                     if parser.admission.holds() {
-                        parser.admission.close()
+                        parser.close_inbox()
                     } else {
                         Vec::new()
                     }
@@ -2344,8 +2344,11 @@ async fn report_exit(
     events_tx: &mpsc::Sender<HarnessEvent>,
     message: String,
 ) {
-    let tail = lock(parser).flush_resumed_text();
-    if let Some(tail) = tail {
+    let tails = {
+        let mut parser = lock(parser);
+        [parser.flush_resumed_text(), parser.flush_unplaced()]
+    };
+    for tail in tails.into_iter().flatten() {
         let _ = events_tx.send(tail).await;
     }
     let _ = events_tx
