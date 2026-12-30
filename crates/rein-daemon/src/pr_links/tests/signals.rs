@@ -1112,6 +1112,37 @@ async fn restart_does_not_repeat_an_accepted_approval() {
 }
 
 #[tokio::test]
+async fn workflows_without_jobs_neither_retire_nor_repeat_a_failure() {
+    use crate::threads::LinkFactsSource;
+    use rein_forge::{WorkflowRun, WorkflowRuns};
+
+    let (service, source, sink) = watching(|_| {}).await;
+    let failed = check("failed", ForgeCheckStatus::Failure, Some(true), Some(3));
+    set_checks(&source, "sha-1", vec![failed.clone()]);
+    service.poll_once().await;
+    let part = sink.last_news.lock().unwrap()[0].clone();
+    assert!(part.text.contains("Checks failed"));
+    for run in ["123", "456"] {
+        source.set(|state| {
+            state.checks = checks("sha-1", vec![]);
+            state.signals.workflows = WorkflowRuns::Unfinished(vec![WorkflowRun {
+                id: run.into(),
+                name: "queued".into(),
+                url: None,
+            }]);
+        });
+        service.poll_once().await;
+        assert!(service.current_news(&thread("th_signals"), &part));
+    }
+    source.set(|state| {
+        state.checks = checks("sha-1", vec![failed]);
+        state.signals.workflows = WorkflowRuns::Unfinished(vec![]);
+    });
+    service.poll_once().await;
+    assert_eq!(messages(&sink).len(), 1);
+}
+
+#[tokio::test]
 async fn losing_a_jobless_workflow_needs_a_real_report_before_one_completion() {
     use rein_forge::{WorkflowRun, WorkflowRuns};
     let failed = check("failed", ForgeCheckStatus::Failure, Some(false), Some(3));

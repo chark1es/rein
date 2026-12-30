@@ -3452,16 +3452,15 @@ impl ThreadWatch {
             // empty check page cannot retire an outstanding failure either.
             let unknown_holds = snapshot.summary.repo.forge == rein_protocol::ForgeKind::GitHub
                 && snapshot.signals.approvals.is_none();
-            let missing_jobs = !has_reported_checks(&snapshot.checks)
-                && previous.checked == current.checked
-                && previous.base == current.base;
+            let missing_jobs = !snapshot.has_job_report() && previous.checked == current.checked;
             current.facts.extend(
                 previous
                     .facts
                     .iter()
                     .filter(|fact| match fact {
                         CiFact::Approval(_) => unknown_holds,
-                        CiFact::Failure(_) | CiFact::Finished(..) => missing_jobs,
+                        CiFact::Failure(_) => missing_jobs,
+                        CiFact::Finished(..) => missing_jobs && snapshot.synthetic == 0,
                         _ => false,
                     })
                     .cloned(),
@@ -3847,40 +3846,26 @@ impl WatchedPr {
             // watcher already knows stay its baseline.
             // A remembered failure can keep a completion due, but only
             // an actual job in this read can establish that CI finished.
-            let reported = next
-                .checks
-                .checks
-                .iter()
-                .take(next.checks.checks.len().saturating_sub(next.synthetic))
-                .any(|check| check.expected != Some(true));
+            let reported = next.has_job_report();
             let mut failure_seen = has_open_failure(&next.checks)
                 || (prior_failure
                     && matches!(
                         next.signals.workflows,
                         rein_forge::WorkflowRuns::Unavailable
                     ));
-            if !new_head
-                && !has_reported_checks(&next.checks)
-                && has_reported_checks(&baseline.checks)
-            {
-                if baseline.synthetic == 0 {
-                    next.checks = baseline.checks.clone();
-                    failure_seen = watch.seen.failure_seen;
-                } else {
-                    let mut jobs = baseline.checks.checks.clone();
-                    jobs.truncate(jobs.len().saturating_sub(baseline.synthetic));
-                    if jobs.iter().any(|check| check.expected != Some(true)) {
-                        next.checks = rein_forge::finish_checks(
-                            &next.summary.repo,
-                            next.summary.number,
-                            next.checks.head_sha.clone(),
-                            jobs,
-                        );
-                        // Remember identities, but an empty read cannot announce a pass.
-                        next.checks.state = ForgeChecksState::Unknown;
-                        failure_seen = watch.seen.failure_seen;
-                    }
-                }
+            if !new_head && !reported && baseline.has_job_report() {
+                // Remember actual job identities, and only the workflow
+                // placeholders from this read. Never carry a cancelled run.
+                let mut jobs = baseline.jobs().to_vec();
+                jobs.extend_from_slice(&next.checks.checks[next.jobs().len()..]);
+                next.checks = rein_forge::finish_checks(
+                    &next.summary.repo,
+                    next.summary.number,
+                    next.checks.head_sha.clone(),
+                    jobs,
+                );
+                next.checks.state = ForgeChecksState::Unknown;
+                failure_seen = watch.seen.failure_seen;
             }
             // Every push to the base branch makes the forge work the merge
             // out again, and until then it cannot say. That takes back
@@ -4022,6 +4007,18 @@ struct PrSnapshot {
     /// snapshot that was just read, and in one an older daemon stored.
     #[serde(default)]
     memory: WatchMemory,
+}
+
+impl PrSnapshot {
+    /// Job rows from the forge, before adding workflows waiting for jobs.
+    fn jobs(&self) -> &[ForgeCheck] {
+        let rows = &self.checks.checks;
+        &rows[..rows.len().saturating_sub(self.synthetic)]
+    }
+
+    fn has_job_report(&self) -> bool {
+        self.jobs().iter().any(|job| job.expected != Some(true))
+    }
 }
 
 /// What changed between two snapshots that is worth waking the agent for.
