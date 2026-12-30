@@ -7,7 +7,7 @@ const PASTE_EVENT_WAIT_MS = 150;
 /** A clipboard read belongs to one gesture in one terminal, including its phone key row. */
 export class TerminalClipboard {
   private finish: ((cancelled: boolean) => void) | null = null;
-  private sent: string | null = null;
+  private sent = false;
 
   constructor(private readonly paste: (text: string) => void) {}
 
@@ -19,14 +19,12 @@ export class TerminalClipboard {
    * unfiltered clipboard bytes. This covers context menus and middle click. */
   bind(surface: HTMLElement): () => void {
     const native = (event: ClipboardEvent) => {
-      const text = event.clipboardData?.getData("text/plain");
-      const duplicate =
-        this.sent !== null && text?.replaceAll("\r\n", "\n") === this.sent.replaceAll("\r\n", "\n");
-      this.finish?.(false);
-      if (text === undefined) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (!duplicate && text) this.paste(text);
+      if (this.sent) return;
+      this.finish?.(false);
+      const text = event.clipboardData?.getData("text/plain");
+      if (text) this.paste(text);
     };
     const drag = (event: DragEvent) => {
       const transfer = event.dataTransfer;
@@ -63,8 +61,8 @@ export class TerminalClipboard {
       document.removeEventListener("visibilitychange", visibility);
       document.removeEventListener("focusin", focus, true);
       area.removeEventListener("blur", blur, true);
-      const pending = this.sent === null;
-      this.sent = null;
+      const pending = !this.sent;
+      this.sent = false;
       if (cancelled && pending) {
         pushToast({ title: i18n.t("thread:terminal.pasteCancelled") });
       }
@@ -81,9 +79,9 @@ export class TerminalClipboard {
     };
     // Some webviews deliver the native paste after keyup, even after
     // the asynchronous fallback has finished. Only a new gesture is a
-    // reason to accept another identical paste.
+    // reason to accept another paste, even if the clipboard changed.
     const nextGesture = () => {
-      if (this.sent !== null) finish();
+      if (this.sent) finish();
     };
     const read = async () => {
       let text: string;
@@ -109,7 +107,7 @@ export class TerminalClipboard {
       ) {
         return cancel();
       }
-      this.sent = text;
+      this.sent = !!text;
       if (!input || !text) finish();
       if (text) this.paste(text);
     };
