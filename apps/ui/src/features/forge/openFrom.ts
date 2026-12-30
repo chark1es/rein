@@ -23,6 +23,8 @@ export type OpenSource =
   | { kind: "reading" }
   /** Not even the branch could be read. */
   | { kind: "failed"; error: string }
+  /** Git, or a crash of it, holds a lock on the checkout: it is only shown. */
+  | { kind: "locked"; status: GitThreadStatus; path: string }
   /** It pushes to another repository, or the daemon cannot say to which. */
   | { kind: "elsewhere"; status: GitThreadStatus }
   | {
@@ -43,6 +45,7 @@ async function sourceOf(
   repo: ForgeRepoRef,
   by: ReinClient,
 ): Promise<OpenSource> {
+  if (status.index_lock) return { kind: "locked", status, path: status.index_lock };
   if (!namesDestination(status)) return { kind: "ready", status, pin: null, by };
   const target = status.push_target ?? null;
   const pin = chainTarget(status, "pr");

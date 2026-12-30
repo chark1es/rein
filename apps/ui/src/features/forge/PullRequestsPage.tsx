@@ -1441,7 +1441,7 @@ function OpenPrButton({
     open && from ? { threadId: from.thread_id, workspace: from.workspace_path } : null,
     repo,
   );
-  const status = source.kind === "ready" || source.kind === "elsewhere" ? source.status : null;
+  const status = "status" in source ? source.status : null;
   /** The thread's own word can be older than its checkout. */
   const strayed = status !== null && status.branch !== head?.branch;
   const sendable = source.kind === "ready" && !strayed && moved === null ? source : null;
@@ -1600,6 +1600,13 @@ function OpenPrButton({
                 {t("open.notRead", {
                   error: source.error === NO_MESSAGE ? t("dialogs:git.failed") : source.error,
                 })}{" "}
+                <button type="button" className="q-link" onClick={lookAgain}>
+                  {t("common:retry")}
+                </button>
+              </>
+            ) : source.kind === "locked" ? (
+              <>
+                {t("dialogs:git.indexLocked", { path: source.path })}{" "}
                 <button type="button" className="q-link" onClick={lookAgain}>
                   {t("common:retry")}
                 </button>

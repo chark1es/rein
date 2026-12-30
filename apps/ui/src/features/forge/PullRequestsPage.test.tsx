@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { savePromptModel } from "@/features/text-generation/promptModel";
@@ -1414,6 +1414,28 @@ describe("a pull request being written", () => {
     await act(async () => answer());
     // B's own answer is shown, not a reading that never ends.
     await screen.findByText(/^feat\/b · aaaaaaa/);
+    await readable();
+  });
+
+  it("explains a lock on the checkout, and never calls it another repository", async () => {
+    let locked = true;
+    withThreads([a("feat/a")], (request) => {
+      if (request.type !== "git_status") return null;
+      const status = statusOf(request.thread_id);
+      const index_lock = "/code/widget/.git/index.lock";
+      return { type: "git_status", status: locked ? { ...status, index_lock } : status };
+    });
+    render(<PullRequestsPage />);
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
+    await act(async () => undefined);
+    fireEvent.click(button());
+    const why = await screen.findByText(/Git status is read-only/);
+    expect(why.textContent).toContain("/code/widget/.git/index.lock");
+    expect(screen.queryByText(/not to this repository/)).toBeNull();
+    expect(submit().disabled).toBe(true);
+
+    locked = false;
+    fireEvent.click(within(why).getByRole("button", { name: "Retry" }));
     await readable();
   });
 
