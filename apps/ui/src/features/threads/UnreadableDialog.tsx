@@ -345,7 +345,6 @@ function Conversation({
   const [answer, setAnswer] = useState<{ boot: string | null; tried: Tried } | null>(null);
   const tried = answer?.boot === boot ? answer.tried : null;
   const isReadable = tried?.to === "readable";
-  const isListed = useApp((state) => thread.thread_id in (sliceFor(machine, state)?.threads ?? {}));
 
   const exporting = useRef<AbortController | null>(null);
   // Closed, or gone with its list: the file is not made for nobody.
@@ -369,11 +368,14 @@ function Conversation({
     setAnswer(null);
     try {
       const { file, leftOut } = await readExport(app, thread, stopper.signal, exportLimit());
-      // It has everything now: only closing, or losing access, still ends it.
-      unwatch();
+      // Still watched, though every row is here: a device whose access was taken away
+      // first sees its connection end, and only later why.
       const end = await handOver(file, stopper.signal);
       if (end === "failed") setExported(t("unreadable.notSaved"));
-      else if (end === "saved") {
+      // Not closed by the person, so it says why there is no file.
+      else if (end === "cancelled" && stopper.signal.reason === "connection") {
+        setExported(t("unreadable.exportLost", { name: computer }));
+      } else if (end === "saved") {
         setExported(
           leftOut > 0
             ? t("unreadable.exportedWithout", { count: leftOut })
@@ -499,16 +501,15 @@ function Conversation({
         </div>
         <div className="flex shrink-0 flex-wrap justify-end gap-2">
           {isReadable ? (
-            isListed ? (
-              <button
-                type="button"
-                className="q-btn secondary"
-                aria-describedby={title}
-                onClick={openIt}
-              >
-                {t("unreadable.open")}
-              </button>
-            ) : null
+            // Also one that no thread list has, such as a subagent's: it is read by its id.
+            <button
+              type="button"
+              className="q-btn secondary"
+              aria-describedby={title}
+              onClick={openIt}
+            >
+              {t("unreadable.open")}
+            </button>
           ) : (
             <>
               {button("export", exportFile)}

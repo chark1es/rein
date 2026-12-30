@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { renderHook } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DamagedThread } from "@/gen";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
@@ -16,6 +17,8 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   retryThreadList: fake.retryThreadList,
 }));
 
+import { getState, store } from "@/lib/store/appStore";
+import { useIsRepaired } from "./repaired";
 import { handOver, readExport, rowsLeftOut, TooLarge, tryAgain } from "./unreadableWork";
 
 const thread: DamagedThread = {
@@ -141,6 +144,21 @@ describe("trying a conversation again", () => {
     fake.request.mockResolvedValueOnce({ type: "ack" });
     expect(await tryAgain("local", "t_1")).toEqual({ to: "readable" });
     expect(fake.retryThreadList).toHaveBeenCalledWith("local");
+  });
+
+  it("remembers for that run of the daemon that it takes no message yet", async () => {
+    const before = getState();
+    store.setState({ ...before, focus: "local", daemonBootId: "first" });
+    const isRepaired = (boot: string, id: string) =>
+      renderHook(() => useIsRepaired(boot, id)).result.current;
+    fake.request.mockResolvedValueOnce({ type: "ack" });
+    await tryAgain("local", "t_kept");
+    fake.request.mockRejectedValueOnce(refusal("conflict", "Restart rein to reload it."));
+    await tryAgain("local", "t_not");
+    store.setState(before);
+    expect(isRepaired("first", "t_kept")).toBe(true);
+    expect(isRepaired("second", "t_kept")).toBe(false);
+    expect(isRepaired("first", "t_not")).toBe(false);
   });
 
   it("says that it still cannot be read, and leaves the list alone", async () => {

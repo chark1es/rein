@@ -18,6 +18,14 @@ const fake = vi.hoisted(() => ({
   clients: {} as Record<string, unknown>,
   openThread: vi.fn(),
   saveFile: vi.fn(),
+  /** "native" is a phone app, whose share sheet takes the file. */
+  route: null as "native" | null,
+  shareFile: vi.fn(),
+}));
+vi.mock("@/lib/platform/share", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform/share")>()),
+  shareRoute: () => fake.route,
+  shareFile: fake.shareFile,
 }));
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
@@ -125,6 +133,8 @@ afterEach(() => {
   vi.restoreAllMocks();
   fake.openThread.mockClear();
   fake.saveFile.mockClear();
+  fake.shareFile.mockReset();
+  fake.route = null;
   act(() => store.setState(initial));
 });
 
@@ -271,6 +281,18 @@ describe("the dialog", () => {
     fireEvent.click(within(item).getByRole("button", { name: "Open" }));
     expect(fake.openThread).toHaveBeenCalledWith("t_1");
     await waitFor(() => expect(document.querySelector(".q-unreadable")).toBeNull());
+  });
+
+  it("opens one that no thread list has, such as a subagent's", async () => {
+    connect(1);
+    computer("local", [saved("t_child")]);
+    show();
+    await openIt();
+    const item = await row("Conversation t_child");
+    fireEvent.click(within(item).getByRole("button", { name: "Try again" }));
+    fireEvent.click(await within(item).findByRole("button", { name: "Open" }));
+    expect(getState().threads.t_child).toBeUndefined();
+    expect(fake.openThread).toHaveBeenCalledWith("t_child");
   });
 
   it("says so when it still cannot be read, and keeps both actions", async () => {
@@ -425,6 +447,33 @@ describe("exporting from the dialog", () => {
     await within(item).findByText("Exported. 2 rows could not be read and are not in the file.");
     expect(fake.saveFile).toHaveBeenCalledTimes(1);
     expect(fake.saveFile.mock.calls[0]?.[1]).toBe("Conversation t_1.json");
+  });
+
+  it("shares nothing when the connection ends while the phone prepares the file", async () => {
+    connect(1);
+    const desk = computer("local", [saved("t_1")]);
+    desk.answer.export_damaged_thread = () => whole;
+    fake.route = "native";
+    // Every row is here, and the file is being turned into text, until it is given up.
+    const givenUp = vi.fn();
+    fake.shareFile.mockImplementation(
+      (_file: File, signal: AbortSignal) =>
+        new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            givenUp();
+            resolve("cancelled");
+          });
+        }),
+    );
+    show();
+    await openIt();
+    const item = await row("Conversation t_1");
+    fireEvent.click(within(item).getByRole("button", { name: "Export" }));
+    await waitFor(() => expect(fake.shareFile).toHaveBeenCalledTimes(1));
+    // All that a device sees at first when its access is taken away.
+    act(() => desk.end());
+    expect(givenUp).toHaveBeenCalledTimes(1);
+    await within(item).findByText(/^The connection to Desk was lost, so no file was saved\./);
   });
 
   it("saves nothing once the dialog closed or the connection went", async () => {

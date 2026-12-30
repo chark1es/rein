@@ -22656,7 +22656,11 @@ computer is back and when the number changes, and reads the thread list again if
 resume (ADR-114) keeps a list only while the number is the same. A **Try again** without an answer is not
 repeated: it worked only if the conversation itself can be read. Not being among the damaged ones is no
 proof, since the computer may have gone back to a backup without it. Its result holds for that run of the
-daemon, as the next start reads every conversation again.
+daemon, as the next start reads every conversation again. The app that asked keeps that with the run's id, and
+says over the message box that messages wait for the next start. No other app knows: a summary does not say
+that a conversation is open for reading only.
+An export ends with the connection up to the moment its file is handed over, also when every row is there: a
+device whose access was taken away first sees only that its connection ended.
 The export counts the rows left out from the sequences that a page's `note` names in brackets, as the
 protocol has no field for them. A change of that note's form needs one in the interface.
 
