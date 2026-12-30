@@ -2424,6 +2424,7 @@ fn stage_and_commit(
         None => Ok(()),
     };
     only_chosen()?;
+    recheck()?;
     check()?;
     if let Err(error) = git_write_input(
         workspace,
@@ -2866,14 +2867,22 @@ fn staged_snapshot(
 
     // Without rename detection each raw record is metadata NUL path NUL.
     // Check the very same snapshot for staged paths outside a subfolder.
-    if !prefix.is_empty() {
-        for path in staged.split(|byte| *byte == 0).skip(1).step_by(2) {
-            if !path.starts_with(prefix.as_bytes()) {
-                return Err(GitActionError::InvalidRequest(format!(
-                    "the index has staged changes outside this workspace ({}); commit or unstage them there first",
-                    String::from_utf8_lossy(path)
-                )));
-            }
+    for path in staged.split(|byte| *byte == 0).skip(1).step_by(2) {
+        if std::str::from_utf8(path).is_err() {
+            let folder = path
+                .iter()
+                .rposition(|b| *b == b'/')
+                .map(|slash| String::from_utf8_lossy(&path[..slash]).into_owned())
+                .unwrap_or_else(|| "the repository root".to_owned());
+            return Err(GitActionError::InvalidRequest(format!(
+                "a staged file in {folder} has a name that is not UTF-8 and cannot be shown. Rename it or commit it with Git first."
+            )));
+        }
+        if !path.starts_with(prefix.as_bytes()) {
+            return Err(GitActionError::InvalidRequest(format!(
+                "the index has staged changes outside this workspace ({}); commit or unstage them there first",
+                String::from_utf8_lossy(path)
+            )));
         }
     }
     Ok(staged)

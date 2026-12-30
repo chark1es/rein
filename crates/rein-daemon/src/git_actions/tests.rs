@@ -3502,6 +3502,52 @@ mod lock_retry_unix {
     }
 
     #[test]
+    fn a_first_attempt_refuses_extra_staging_after_the_snapshot() {
+        let repo = Repo::new();
+        repo.write("a.txt", "approved\n");
+        repo.git(&["add", "a.txt"]);
+        repo.write("b.txt", "late\n");
+        let head = repo.head();
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("git");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ngit \"$@\" || exit $?\ncase \" $* \" in *' --no-abbrev --no-renames --no-relative '*) git -C '{}' add b.txt;; esac\n",
+                repo.path().display()
+            ),
+        );
+        let error = with_git(fake, || {
+            commit_blocking(repo.path(), "Approved", false, None)
+        })
+        .unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+        assert_eq!(repo.head(), head);
+        assert_eq!(repo.git(&["show", ":b.txt"]), "late");
+    }
+
+    #[test]
+    fn a_whole_index_commit_refuses_a_name_the_dialog_cannot_show() {
+        use std::os::unix::ffi::OsStrExt;
+        for include in [true, false] {
+            let repo = Repo::new();
+            let head = repo.head();
+            std::fs::create_dir(repo.path().join("hidden")).unwrap();
+            let bad = std::ffi::OsStr::from_bytes(b"hidden/bad\xff");
+            std::fs::write(repo.path().join(bad), "unseen").unwrap();
+            if !include {
+                repo.git(&["add", "hidden"]);
+            }
+            let error = commit_blocking(repo.path(), "Everything", include, None).unwrap_err();
+            assert!(
+                error.to_string().contains("UTF-8") && error.to_string().contains("hidden"),
+                "{error}"
+            );
+            assert_eq!(repo.head(), head);
+        }
+    }
+
+    #[test]
     fn a_switch_after_staging_stops_the_initial_commit_without_a_lock_retry() {
         let repo = Repo::new();
         repo.git(&["branch", "other"]);
