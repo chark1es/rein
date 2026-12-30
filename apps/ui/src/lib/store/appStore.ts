@@ -154,7 +154,13 @@ import {
 } from "./cache/instance";
 import { noteWorkOwner } from "./cache/keptWork";
 import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
-import { type HeldStatus, readAllHeldReplies, removeHeldReply, saveHeldReply } from "./heldReplies";
+import {
+  type ComputerIdentity,
+  type HeldStatus,
+  readAllHeldReplies,
+  removeHeldReply,
+  saveHeldReply,
+} from "./heldReplies";
 import { knownNotKept } from "./keptMachines";
 import {
   defaultNewThreadMachine,
@@ -2830,6 +2836,25 @@ type BackgroundMachine = {
 const background = new Map<MachineKey, BackgroundMachine>();
 /** The hello of the client in front, kept for when it moves to the back. */
 let frontReady: ReadyInfo | null = null;
+/** The computer each connection's last hello came from. */
+const reachedBy = new WeakMap<ReinClient, ComputerIdentity>();
+
+/**
+ * The computer a reply to `machine` is for: the one its connection reached, or
+ * before a hello the one whose saved threads are shown.
+ */
+function identityOf(machine: MachineKey | null): ComputerIdentity {
+  const app = outboxClient(machine);
+  const reached = app ? reachedBy.get(app) : undefined;
+  if (reached) return reached;
+  if (machine === null || machine === getState().focus) {
+    return { target: cacheTargetKey, hostKey: viewHostKey };
+  }
+  return {
+    target: cacheTargetFor(machine),
+    hostKey: getState().elsewhere[machine]?.savedData?.hostKey ?? null,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Which threads each computer streams (ADR-114, per computer by ADR-115)
@@ -3278,7 +3303,12 @@ function wireClient(app: ReinClient): void {
     // too: the replayed hello's would undo a newer push (ADR-140).
     if (replayingReady) return;
     // It accepts this device: what was hidden of it may be used from here on.
-    noteAccepted(app === client ? frontKey() : (clientKeys.get(app) ?? LOCAL_MACHINE));
+    const answered = app === client ? frontKey() : (clientKeys.get(app) ?? LOCAL_MACHINE);
+    reachedBy.set(app, {
+      target: cacheTargetFor(answered),
+      hostKey: hostKeyFor(info.journalId ?? null, info.daemonMachineId),
+    });
+    noteAccepted(answered);
     noteHostLoad(app, machineOfClient(app), info.hostLoad ?? null);
     if (app !== client) {
       backgroundReady(app, info);
@@ -8156,6 +8186,8 @@ type OutboxEntry = {
   since: number;
   /** The daemon the message was written for, when the client knew it. */
   daemonMachineId: string | null;
+  /** The computer it was written for, as its connection named it. */
+  identity: ComputerIdentity;
   /**
    * Whether an earlier attempt may have reached a daemon: its answer was
    * lost after the frame was written. See [`mayResend`].
@@ -8226,6 +8258,26 @@ function mayResend(entry: OutboxEntry, deduplicates: boolean): boolean {
   return !entry.maybeSent || (deduplicates && !entry.maybeSentUnkeyed);
 }
 
+/**
+ * Whether the connection to an entry's computer still reaches that computer. A
+ * direct pairing is `local` whichever computer it is with, so its pinned key and
+ * its journal say; where the pairing is pinned, not knowing is a no.
+ */
+function reachesItsComputer(entry: OutboxEntry): boolean {
+  const id = entry.daemonMachineId;
+  // The daemon that computer's own connection reached, from its hello.
+  const reached = sliceFor(entry.machine)?.daemonMachineId ?? null;
+  if (id && reached && reached !== id) return false;
+  const { target, hostKey } = entry.identity;
+  const now = identityOf(entry.machine);
+  const isJournal = hostKey !== null && hostKey === now.hostKey;
+  const areJournals = hostKey?.startsWith("journal:") && now.hostKey?.startsWith("journal:");
+  if (areJournals && !isJournal) return false;
+  if (target === now.target) return true;
+  // An older build noted no more than the daemon's own id.
+  return (target === null || now.target === null) && (isJournal || (id !== null && id === reached));
+}
+
 /** Messages waiting for an answer, oldest first, across threads. */
 const outbox: OutboxEntry[] = [];
 /** Threads whose outbox is being worked through now (`pumpKey`). */
@@ -8275,6 +8327,7 @@ function persistHeld(
     since: entry.since,
     daemonMachineId: entry.daemonMachineId,
     ...(entry.machine !== null ? { machine: entry.machine } : {}),
+    identity: entry.identity,
     maybeSent: entry.maybeSent || inFlight !== undefined,
     maybeSentUnkeyed: entry.maybeSentUnkeyed || (inFlight !== undefined && !inFlight.deduplicates),
     status,
@@ -8637,9 +8690,7 @@ async function pumpOutbox(
         keepUnsent(entry, "uncertain");
         continue;
       }
-      // The daemon that computer's own connection reached, from its hello.
-      const reached = sliceFor(machine)?.daemonMachineId ?? null;
-      if (entry.daemonMachineId && reached && reached !== entry.daemonMachineId) {
+      if (!reachesItsComputer(entry)) {
         // That way in now reaches another daemon, which has no such thread.
         report(entry, "queued");
         keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
@@ -8860,6 +8911,7 @@ export async function sendMessage(
     observedTurn,
     since: Date.now(),
     daemonMachineId: slice.daemonMachineId,
+    identity: identityOf(machine),
     maybeSent: false,
     maybeSentUnkeyed: false,
     host: slice.threads[threadId]?.host ?? "",
@@ -8928,6 +8980,8 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     observedTurn: undefined,
     since: Date.now(),
     daemonMachineId: sliceFor(machine)?.daemonMachineId ?? entry.daemonMachineId,
+    // The person asks for it on the computer they look at now.
+    identity: identityOf(machine),
     held: true,
   });
   return true;
@@ -9091,6 +9145,11 @@ function takeBackHeld(tries: number): void {
         since:
           reply.status === "waiting" && reply.since + OUTBOX_GIVE_UP_MS <= now ? now : reply.since,
         daemonMachineId: reply.daemonMachineId,
+        // An account's computer is named by its key already.
+        identity: reply.identity ?? {
+          target: machine !== null && machineIdOf(machine) ? machine : null,
+          hostKey: null,
+        },
         maybeSent: reply.maybeSent,
         maybeSentUnkeyed: reply.maybeSentUnkeyed,
         host,

@@ -1,0 +1,224 @@
+// @vitest-environment jsdom
+/**
+ * Replies that wait on this device and are sent by themselves (ADR-093,
+ * ADR-321): only to the computer they were written for, and by one window.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
+
+type Listener = (value: unknown) => void;
+type Body = Record<string, unknown> & { type: string };
+
+const fake = vi.hoisted(() => {
+  const config = {
+    remote: false,
+    secure: true,
+    localSecure: true,
+    mock: false,
+    pairing: null as string | null,
+  };
+  const pinned: { current: string | null } = { current: "key_a" };
+  /** Whether the daemons reached know a repeat by its id. */
+  const daemon = { deduplicates: true, answer: async (): Promise<unknown> => undefined };
+  const makeClient = () => {
+    const sent: Body[] = [];
+    const listeners = { status: [] as Listener[], ready: [] as Listener[] };
+    const none = () => () => undefined;
+    return {
+      sent,
+      listeners,
+      request: async (body: Body) => {
+        if (body.type === "list_threads") return { type: "threads", threads: [] };
+        if (body.type !== "send_message") return { type: "ack" };
+        sent.push(body);
+        return daemon.answer();
+      },
+      onStatus: (listener: Listener) => {
+        listeners.status.push(listener);
+        return () => undefined;
+      },
+      onReady: (listener: Listener) => {
+        listeners.ready.push(listener);
+        return () => undefined;
+      },
+      onEvent: none,
+      onHostUpdateAvailable: none,
+      onHostLoad: none,
+      onThreadGroupsChanged: none,
+      onMachineAppearance: none,
+      start: () => undefined,
+      stop: () => undefined,
+      seedCursor: () => undefined,
+      followThreads: () => undefined,
+      cursor: () => ({ journalId: null, seq: 0 }),
+      get clientMessageIds() {
+        return daemon.deduplicates;
+      },
+      threadWatch: false,
+      threadTail: false,
+    };
+  };
+  const made: ReturnType<typeof makeClient>[] = [];
+  return { config, pinned, daemon, makeClient, made };
+});
+
+vi.mock("@/lib/client/config", () => ({
+  createClientFromEnv: () => {
+    const client = fake.makeClient();
+    fake.made.push(client);
+    return client;
+  },
+  readBootConfig: () => ({ ...fake.config }),
+}));
+
+vi.mock("@/lib/client/secure", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/client/secure")>()),
+  pinnedDaemonKey: () => fake.pinned.current,
+}));
+
+vi.mock("@/lib/platform/phoneStart", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform/phoneStart")>()),
+  needsComputer: () => false,
+}));
+
+const HELD = "rein.heldReplies.v1.";
+const accepted = { type: "message_accepted", queued_message_id: null, unrecorded: false };
+
+/** A window of the app: its own copy of the modules over the storage all of them share. */
+async function openWindow() {
+  vi.resetModules();
+  const app = await import("./appStore");
+  app.startConnection();
+  const client = () => {
+    const made = fake.made.at(-1);
+    if (!made) throw new Error("no client");
+    return made;
+  };
+  let own = client();
+  return {
+    app,
+    /** What its connection was asked to send. */
+    sent: () => own.sent.map((body) => body.text),
+    /** The window rebuilds its connection, as it does for another pairing. */
+    restart: () => {
+      app.restartConnection();
+      own = client();
+    },
+    /** The daemon answers: online, then its hello. */
+    connect: (journalId: string | null) => {
+      const online = { status: "online", attempt: 0, transport: "mock", lastConnectedAt: 1 };
+      for (const listener of own.listeners.status) listener({ ...online, error: null });
+      for (const listener of own.listeners.ready) {
+        listener({
+          reconnected: false,
+          hosts: [],
+          localHostId: "host",
+          daemonTimezone: "",
+          threadLifecycle: 3,
+          serverVersion: "test",
+          selfUpdate: null,
+          deviceId: "dev",
+          daemonMachineId: null,
+          journalId,
+          snapshotRequired: false,
+          resumedFrom: null,
+          followedThreads: null,
+          daemonBootId: null,
+        });
+      }
+    },
+    rows: () => app.getState().logs.t_1?.pending ?? [],
+  };
+}
+
+/** Long enough for whatever is going to be sent to be sent. */
+const settled = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+/** A reply an earlier run of the app left waiting. */
+function keep(reply: Record<string, unknown> = {}): void {
+  localStorage.setItem(
+    `${HELD}host.t_1.c_1`,
+    JSON.stringify({
+      clientMessageId: "c_1",
+      text: "still to send",
+      attachments: [],
+      at: "2026-01-01T00:00:00.000Z",
+      since: Date.now(),
+      daemonMachineId: null,
+      machine: "local",
+      identity: { target: "paired:key_a", hostKey: null },
+      maybeSent: false,
+      maybeSentUnkeyed: false,
+      status: "waiting",
+      ...reply,
+    }),
+  );
+}
+
+let idb: FakeIndexedDb;
+
+beforeEach(() => {
+  localStorage.clear();
+  fake.made.length = 0;
+  fake.pinned.current = "key_a";
+  fake.daemon.deduplicates = true;
+  fake.daemon.answer = async () => accepted;
+  idb = fakeIndexedDb();
+  vi.stubGlobal("indexedDB", idb.factory);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("the computer a waiting reply is for", () => {
+  it("is not the one that took its place in the pairing", async () => {
+    const page = await openWindow();
+    expect(await page.app.sendMessage("t_1", "for the first computer")).toBe("queued");
+    // Paired with another computer, which names neither itself nor a journal.
+    fake.pinned.current = "key_b";
+    page.restart();
+    page.connect(null);
+    await settled();
+    expect(page.sent()).toEqual([]);
+
+    // Nor after the app was closed and opened again.
+    const later = await openWindow();
+    later.connect(null);
+    await settled();
+    expect(later.sent()).toEqual([]);
+    const [kept] = Object.keys(localStorage).filter((key) => key.startsWith(HELD));
+    expect(localStorage.getItem(kept ?? "")).toContain("for the first computer");
+  });
+
+  it("is still the same one after a restart of the app", async () => {
+    const page = await openWindow();
+    expect(await page.app.sendMessage("t_1", "for this computer")).toBe("queued");
+    const later = await openWindow();
+    later.connect("jrn_a");
+    await vi.waitFor(() => expect(later.sent()).toEqual(["for this computer"]));
+  });
+
+  it("is told by the journal where no pairing is pinned", async () => {
+    fake.pinned.current = null;
+    keep({ identity: { target: null, hostKey: "journal:jrn_a" } });
+    const other = await openWindow();
+    other.connect("jrn_b");
+    await settled();
+    expect(other.sent()).toEqual([]);
+    expect(other.rows()).toMatchObject([{ text: "still to send", unsent: true }]);
+    // The person's own Retry is for the computer they are on.
+    other.app.retryUnsentMessage("t_1", other.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(other.sent()).toEqual(["still to send"]));
+  });
+
+  it("is not guessed for a reply an older build kept without it", async () => {
+    keep({ identity: undefined });
+    const page = await openWindow();
+    page.connect("jrn_a");
+    await settled();
+    expect(page.sent()).toEqual([]);
+    expect(page.rows()).toMatchObject([{ text: "still to send", unsent: true, uncertain: false }]);
+  });
+});

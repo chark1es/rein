@@ -30,6 +30,14 @@ export const HELD_REPLY_RESEND_MS = 7 * 24 * 60 * 60 * 1000;
 /** Where a held reply stood when it was last written. */
 export type HeldStatus = "waiting" | "gaveUp" | "refused" | "uncertain";
 
+/**
+ * The computer behind a connection, as this device knows it without asking the
+ * computer in use now: what its data is kept under (`machine:<id>`, or a direct
+ * pairing's `paired:<pinned key>`), and the journal its hello named. Null for
+ * what was not known.
+ */
+export type ComputerIdentity = { target: string | null; hostKey: string | null };
+
 /** One held reply, as stored. */
 export type HeldReply = {
   /** The client message id it is sent under. */
@@ -47,6 +55,12 @@ export type HeldReply = {
    * read as the computer in front at the start.
    */
   machine?: string;
+  /**
+   * Whom it was written for. `machine` alone does not say for a direct pairing:
+   * that is `local`, whichever computer it is with. Missing on a reply an older
+   * build kept.
+   */
+  identity?: ComputerIdentity;
   maybeSent: boolean;
   maybeSentUnkeyed: boolean;
   status: HeldStatus;
@@ -112,6 +126,12 @@ function parseKey(key: string): { host: string; threadId: ThreadId; id: string |
   }
 }
 
+function isIdentity(value: unknown): value is ComputerIdentity {
+  if (typeof value !== "object" || value === null) return false;
+  const { target, hostKey } = value as Partial<ComputerIdentity>;
+  return [target, hostKey].every((name) => name === null || typeof name === "string");
+}
+
 function isHeldReply(value: unknown): value is HeldReply {
   if (typeof value !== "object" || value === null) return false;
   const reply = value as Partial<HeldReply>;
@@ -124,6 +144,7 @@ function isHeldReply(value: unknown): value is HeldReply {
     typeof reply.maybeSent === "boolean" &&
     typeof reply.maybeSentUnkeyed === "boolean" &&
     (reply.machine === undefined || typeof reply.machine === "string") &&
+    (reply.identity === undefined || isIdentity(reply.identity)) &&
     (reply.steer === undefined || typeof reply.steer === "boolean") &&
     (reply.observedTurn === undefined ||
       reply.observedTurn === null ||
