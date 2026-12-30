@@ -21,6 +21,7 @@ import {
   remoteDescriptor,
   writeActiveRemote,
 } from "@/features/remote/active";
+import { forgetSavedMachine } from "@/features/remote/savedMachines";
 import { leftAloneList } from "@/features/rewind/left-alone";
 import { type CarriedDraft, copyDraft } from "@/features/threads/draftGroupDrop";
 import { getThreadSettings } from "@/features/threads/settings";
@@ -62,6 +63,7 @@ import {
   withAvailableVersion,
 } from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
+import { deviceRefused } from "@/lib/client/connectionStatus";
 import { clientProto, clientSource, toProtoError } from "@/lib/client/errors";
 import { setFrameFront, setFrameMachine } from "@/lib/client/frames";
 import { relayLink, reportedSlow, SLOW_RTT_MS } from "@/lib/client/linkPace";
@@ -3127,6 +3129,8 @@ function wireClient(app: ReinClient): void {
     if (app !== client) {
       const key = clientKeys.get(app);
       const entry = key === undefined ? undefined : background.get(key);
+      const refusedBefore =
+        key !== undefined && deviceRefused(getState().elsewhere[key]?.connection);
       patchBackground(app, (slice) => ({
         connection,
         ...(entry?.warm.length && limitThreadReads(connection)
@@ -3134,6 +3138,9 @@ function wireClient(app: ReinClient): void {
           : {}),
       }));
       if (connection.status === "online" && key !== undefined) leaveSleepingFront(key);
+      if (key !== undefined && deviceRefused(connection) && !refusedBefore) {
+        forgetRefusedBackground(key, app);
+      }
       return;
     }
     if (connection.status === "online") frontSettled = true;
@@ -3767,6 +3774,8 @@ function showSavedOf(key: MachineKey, app: ReinClient, target: string, found: Sa
     showSavedInFront(app, target, found);
     return;
   }
+  // It refused this device while the list was read.
+  if (deviceRefused(getState().elsewhere[key]?.connection)) return;
   const info = background.get(key)?.ready;
   // Its hello named another journal since: those rows are not its own (ADR-094).
   if (info && hostKeyFor(info.journalId ?? null, info.daemonMachineId) !== found.hostKey) return;
@@ -4665,6 +4674,7 @@ async function showSavedThreads(
  */
 function showSavedInFront(app: ReinClient, target: string, saved: SavedHost): boolean {
   if (app !== client || liveHostKey !== null || cacheTargetKey !== target) return false;
+  if (deviceRefused(getState().connection)) return false;
   // Already there since before the first render.
   if (viewHostKey !== saved.hostKey || getState().savedData?.savedAt !== saved.savedAt) {
     putSavedInFront(saved);
@@ -4839,9 +4849,44 @@ async function showSavedHost(hostKey: string): Promise<void> {
   });
 }
 
+/**
+ * The same for a computer in the background: its saved threads and images, its
+ * place in the next launch's list and its rows go. It stays listed, saying why
+ * it cannot be reached, and what the person wrote for it stays on its rows.
+ */
+function forgetRefusedBackground(key: MachineKey, app: ReinClient): void {
+  const entry = background.get(key);
+  if (entry?.client !== app) return;
+  const { target, hostKey } = saveScopeOf(key);
+  const host = hostKey ?? getState().elsewhere[key]?.savedData?.hostKey ?? null;
+  if (target !== null) void forgetSavedTarget(target);
+  if (host !== null) void forgetSavedHost(host);
+  forgetSavedMachineOf(key);
+  Object.assign(entry, {
+    ready: null,
+    listed: false,
+    listedBoot: null,
+    opened: [],
+    warm: [],
+    reread: [],
+    saved: newSavedMarks(),
+  } satisfies Partial<BackgroundMachine>);
+  patchBackground(app, (slice) => {
+    const empty = dropSliceView(slice);
+    return { ...empty, logs: withHeldRows(key, empty.logs ?? {}), loadingThreads: false };
+  });
+}
+
+/** A computer that refused this device is not dialed at the next launch before the account is read. */
+function forgetSavedMachineOf(key: MachineKey | undefined): void {
+  const machine = key === undefined ? null : machineIdOf(key);
+  if (machine !== null) forgetSavedMachine(machine);
+}
+
 /** Forgets what was saved from a daemon that refused this device. */
 function forgetRefusedHost(app: ReinClient): void {
   if (app !== client) return;
+  forgetSavedMachineOf(clientKeys.get(app));
   const hostKey = shownHostKey();
   if (cacheTargetKey !== null) void forgetSavedTarget(cacheTargetKey);
   if (hostKey !== null) void forgetSavedHost(hostKey);

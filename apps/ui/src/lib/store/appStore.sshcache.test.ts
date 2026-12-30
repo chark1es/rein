@@ -369,6 +369,59 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     }
   });
 
+  it("forgets a computer in the background that refuses this device", async () => {
+    const { saveImage, loadSavedImage, replaceSavedImages } = await import("./cache/instance");
+    const { ImageCache } = await import("./cache/imageCache");
+    const { memoryBackend } = await import("./cache/backend");
+    const { saveMachines, savedMachineIds } = await import("@/features/remote/savedMachines");
+    replaceSavedImages(
+      new ImageCache(memoryBackend(), { totalBytes: 100, imageBytes: 100, maxAgeMs: 60_000 }),
+    );
+    await vi.waitFor(async () =>
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+    );
+    const { savedThreadsEpoch } = await import("./cache/instance");
+    const image = { hostKey: "journal:jrn_laptop", id: "img", thumbnail: true };
+    await saveImage(
+      image,
+      { bytes: new Uint8Array(3), mime: "image/png" },
+      savedThreadsEpoch(image),
+    );
+    const descriptor = {
+      connectUrl: "https://connect.example",
+      machineId: "m_laptop",
+      machineName: "Laptop",
+      daemonNoiseKey: "key",
+      addresses: [],
+      online: true,
+      relay: true,
+    };
+    saveMachines({ userId: "u", deviceId: "d", connectUrl: "https://connect.example" }, [
+      { descriptor, accountTrusted: true },
+    ]);
+
+    for (const listener of clientNamed("laptop").handlers.status) {
+      listener({
+        ...online(),
+        status: "offline",
+        error: { code: "unauthorized", message: "revoked", hint: null },
+      });
+    }
+    await flush();
+    expect(store.getState().elsewhere[LAPTOP]).toMatchObject({
+      threads: {},
+      logs: {},
+      loadingThreads: false,
+      connection: { error: { code: "unauthorized" } },
+    });
+    await vi.waitFor(async () => expect(await savedTitles("jrn_laptop")).toBeNull());
+    expect(await cache.loadTarget(LAPTOP)).toBeNull();
+    expect(await loadSavedImage(image)).toBeNull();
+    expect(savedMachineIds()).toEqual([]);
+    // The others keep theirs.
+    expect(store.getState().threads.t_1?.title).toBe("On the desktop");
+  });
+
   it("goes on saving a computer after another one was removed", async () => {
     await vi.waitFor(async () =>
       expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
