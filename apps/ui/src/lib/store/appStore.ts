@@ -8868,9 +8868,11 @@ const otherComputer = (): string => i18n.t("shell:composerToasts.otherComputer")
 
 /**
  * Whether the daemon there said nothing that tells it from another one of the same host
- * name: too old to name its journal, and at a plain address.
+ * name: too old to name its journal, and at a plain address. One that this device added
+ * over SSH, runs in WSL or is itself is told by its way in.
  */
 function isUnnamed(machine: MachineKey | null): boolean {
+  if ((proofsOf(machine ?? getState().focus ?? frontKey()) ?? []).length > 0) return false;
   const app = outboxClient(machine);
   const reached = app ? reachedBy.get(app) : undefined;
   return reached !== undefined && reached.target === null && reached.hostKey === null;
@@ -9434,7 +9436,8 @@ async function pumpOutbox(
         // The connection was away meanwhile, and nobody can say that it is the same one.
         const host = hostLabel(machine, threadId) || entry.host;
         report(entry, "queued");
-        keepUnsent(entry, "gaveUp", i18n.t("shell:composerToasts.tooOldToName", { host }));
+        const why = i18n.t("shell:composerToasts.tooOldToName", { host });
+        keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp", why);
         continue;
       }
       if (!reachesItsComputer(entry)) {
