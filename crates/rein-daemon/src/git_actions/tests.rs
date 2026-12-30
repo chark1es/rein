@@ -3067,6 +3067,26 @@ mod lock_retry_unix {
     }
 
     #[test]
+    fn a_failed_config_or_ref_read_cannot_redirect_a_push_to_origin() {
+        let (repo, _bare) = repo_with_remote();
+        let scratch = tempfile::tempdir().unwrap();
+        let fake = scratch.path().join("git");
+        for exit in ["exit 128", "echo broken >&2; exit 1"] {
+            executable(
+                &fake,
+                &format!(
+                    "#!/bin/sh\ncase \" $* \" in *' config --get '*|*' --verify --quiet '*) {exit};; esac\nexec git \"$@\"\n"
+                ),
+            );
+            with_git(fake.clone(), || {
+                assert!(push_blocking(repo.path(), true).is_err());
+                assert!(checked_ref(repo.path(), "refs/heads/main").is_err());
+            });
+            assert!(repo.git(&["ls-remote", "origin"]).is_empty());
+        }
+    }
+
+    #[test]
     fn a_switch_after_staging_stops_the_initial_commit_without_a_lock_retry() {
         let repo = Repo::new();
         repo.git(&["branch", "other"]);

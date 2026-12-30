@@ -1519,8 +1519,9 @@ pub(crate) fn resolve_push_repo(
 ) {
     let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
     target.repo = effective_push_url(workspace, &target.remote)
-        .and_then(detect)
-        .or_else(|| configured_push_url(workspace, &target.remote).and_then(detect))
+        .and_then(|url| {
+            detect(url).or_else(|| configured_push_url(workspace, &target.remote).and_then(detect))
+        })
         .map(|remote| remote.repo);
     if !fork_prs {
         target.counts_unknown = false;
@@ -1705,15 +1706,10 @@ fn configured_fetch_url(workspace: &Path, remote: &str) -> Option<String> {
 /// else `remote.<name>.url`.
 fn configured_push_url(workspace: &Path, remote: &str) -> Option<String> {
     validate_remote(remote).ok()?;
-    ["pushurl", "url"].into_iter().find_map(|key| {
-        git_opt(
-            workspace,
-            &["config", "--get", &format!("remote.{remote}.{key}")],
-            STATUS_TIMEOUT,
-        )
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-    })
+    match raw_config(workspace, &format!("remote.{remote}.pushurl")).ok()? {
+        Some(value) => Some(value),
+        None => raw_config(workspace, &format!("remote.{remote}.url")).ok()?,
+    }
 }
 
 /// A remote's push URL as git resolves it for a push, unredacted.
@@ -2777,12 +2773,12 @@ fn revert_in_progress(workspace: &Path) -> bool {
 /// fork` leaves it) is pushed to `origin`, the forge remote in every layout
 /// rein creates; without `origin`, the branch's remote, else the only remote.
 fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError> {
-    let remotes = remote_names(workspace);
+    let remotes = parse_remotes(&git_text(workspace, &["remote"], STATUS_TIMEOUT)?);
     let config = [
-        raw_config(workspace, &format!("branch.{branch}.pushRemote")),
-        raw_config(workspace, "remote.pushDefault"),
-        branch_config(workspace, branch, "remote"),
-        branch_config(workspace, branch, "merge"),
+        raw_config(workspace, &format!("branch.{branch}.pushRemote"))?,
+        raw_config(workspace, "remote.pushDefault")?,
+        raw_config(workspace, &format!("branch.{branch}.remote"))?.filter(|v| v != "."),
+        raw_config(workspace, &format!("branch.{branch}.merge"))?,
     ];
     choose_remote(&remotes, branch, config)
 }
@@ -2790,7 +2786,7 @@ fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError>
 // A status needs just these four values. Git normalises section and key
 // case but preserves the branch name. The last value wins, as with --get.
 fn push_config(workspace: &Path, branch: &str) -> Option<[Option<String>; 4]> {
-    let (status, out, _) = git::run_raw_command_with_input(
+    let (status, out, stderr) = git::run_raw_command_with_input(
         git::command(workspace).args([
             "config",
             "-z",
@@ -2801,7 +2797,7 @@ fn push_config(workspace: &Path, branch: &str) -> Option<[Option<String>; 4]> {
         STATUS_TIMEOUT,
     )
     .ok()?;
-    if !status.success() && status.code() != Some(1) {
+    if !status.success() && (status.code() != Some(1) || !out.is_empty() || !stderr.is_empty()) {
         return None;
     }
     let keys = [
@@ -2811,11 +2807,10 @@ fn push_config(workspace: &Path, branch: &str) -> Option<[Option<String>; 4]> {
         format!("branch.{branch}.merge"),
     ];
     let mut result = [None, None, None, None];
-    for line in String::from_utf8_lossy(&out).split('\0') {
+    for line in std::str::from_utf8(&out).ok()?.split('\0') {
         let (key, value) = line.split_once('\n').unwrap_or((line, ""));
         if let Some(i) = keys.iter().position(|k| k == key) {
-            let value = value.trim();
-            result[i] = (!value.is_empty() && (i < 2 || value != ".")).then(|| value.to_owned());
+            result[i] = (i < 2 || value != ".").then(|| value.to_owned());
         }
     }
     Some(result)
@@ -2864,13 +2859,12 @@ fn choose_remote(
     }
 }
 
-/// A config value as set, trimmed; `None` only when unset or empty. Unlike
+/// A config value as set. Only Git's missing-key exit means unset. Unlike
 /// [`branch_config`], `.` is kept, so an explicit `pushRemote = .` is refused
 /// instead of being read as unset.
-fn raw_config(workspace: &Path, key: &str) -> Option<String> {
-    git_opt(workspace, &["config", "--get", key], STATUS_TIMEOUT)
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+fn raw_config(workspace: &Path, key: &str) -> Result<Option<String>, GitActionError> {
+    optional_answer(workspace, &["config", "--get", key], STATUS_TIMEOUT)
+        .map_err(GitActionError::Git)
 }
 
 /// Whether a push to `remote` should set the branch's upstream.
@@ -2881,32 +2875,30 @@ fn raw_config(workspace: &Path, key: &str) -> Option<String> {
 /// as before). A branch that tracks another remote (`feature` tracking
 /// `upstream/main` in a fork, pushed to `origin`) keeps the upstream someone
 /// chose.
-fn should_set_upstream(workspace: &Path, branch: &str, remote: &str) -> bool {
-    if branch_config(workspace, branch, "merge").is_none() {
-        return true;
-    }
-    // A branch that tracks a local branch (`remote = .`, from
-    // `git switch -c feature main`) tracks no remote at all: re-point it.
-    match raw_config(workspace, &format!("branch.{branch}.remote")).as_deref() {
-        None | Some(".") => true,
-        Some(tracked) => tracked == remote,
-    }
+fn should_set_upstream(
+    workspace: &Path,
+    branch: &str,
+    remote: &str,
+    skip_existing: bool,
+) -> Result<bool, GitActionError> {
+    let merge = raw_config(workspace, &format!("branch.{branch}.merge"))?;
+    let tracked = raw_config(workspace, &format!("branch.{branch}.remote"))?;
+    Ok(match (tracked.as_deref(), merge.as_deref()) {
+        (_, None) | (None | Some("."), _) => true,
+        (Some(tracked), Some(merge)) => {
+            tracked == remote && (!skip_existing || merge != format!("refs/heads/{branch}"))
+        }
+    })
 }
 
-/// The commit `<remote>/<branch>` points at, when the remote branch exists.
-fn remote_branch_head(workspace: &Path, remote: &str, branch: &str) -> Option<String> {
-    git_opt(
+fn checked_ref(workspace: &Path, reference: &str) -> Result<bool, GitActionError> {
+    optional_answer(
         workspace,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/remotes/{remote}/{branch}"),
-        ],
+        &["rev-parse", "--verify", "--quiet", reference],
         STATUS_TIMEOUT,
     )
-    .map(|value| value.trim().to_owned())
-    .filter(|value| !value.is_empty())
+    .map(|value| value.is_some())
+    .map_err(GitActionError::Git)
 }
 
 /// Whether every push destination already has this branch at `HEAD`.
@@ -3099,7 +3091,7 @@ fn push_pinned(
     validate_branch(&branch)?;
     let remote = push_remote(workspace, &branch)?;
     validate_remote(&remote)?;
-    if remote_branch_head(workspace, &remote, &branch).is_none() && !set_upstream {
+    if !set_upstream && !checked_ref(workspace, &format!("refs/remotes/{remote}/{branch}"))? {
         return Err(GitActionError::InvalidRequest(format!(
             "branch {branch} has no upstream branch on {remote}; push with set_upstream to create {remote}/{branch}"
         )));
@@ -3107,7 +3099,7 @@ fn push_pinned(
     // An upstream on another remote is someone's choice (a fork's branch
     // tracking `upstream/main`); rewriting it would move where `git pull` and
     // the next status read look. Within the same remote it is re-pointed.
-    let set_upstream = set_upstream && should_set_upstream(workspace, &branch, &remote);
+    let set_upstream = set_upstream && should_set_upstream(workspace, &branch, &remote, false)?;
     if let Some(expect) = expect {
         check_target(workspace, expect, "pushed")?;
     }
@@ -3652,13 +3644,13 @@ fn create_branch_blocking(workspace: &Path, name: &str) -> Result<(), GitActionE
             "the workspace has a detached HEAD; check out a branch first".into(),
         ));
     };
-    if ref_exists(workspace, &format!("refs/heads/{name}")) {
+    if checked_ref(workspace, &format!("refs/heads/{name}"))? {
         return Err(GitActionError::InvalidRequest(format!(
             "a branch named {name} already exists; choose another name"
         )));
     }
     if let Some(target) = &status.push_target
-        && ref_exists(workspace, &format!("refs/remotes/{}/{name}", target.remote))
+        && checked_ref(workspace, &format!("refs/remotes/{}/{name}", target.remote))?
     {
         return Err(GitActionError::InvalidRequest(format!(
             "{} already has a branch named {name}; choose another name",
@@ -4008,20 +4000,7 @@ fn push_pr_checked(
     }
     // As for every push: never re-point an upstream on another remote, and
     // nothing to do when it already names the pushed branch.
-    let target = format!("{remote}/{branch}");
-    let set_upstream = git_opt(
-        workspace,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-        STATUS_TIMEOUT,
-    )
-    .as_deref()
-        != Some(target.as_str())
-        && should_set_upstream(workspace, branch, remote);
+    let set_upstream = should_set_upstream(workspace, branch, remote, true)?;
     unchanged()?;
     run_push_with(
         workspace,
