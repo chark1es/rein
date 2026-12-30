@@ -1073,6 +1073,9 @@ pub enum ManagerError {
     /// The request conflicts with current state.
     #[error("{0}")]
     Conflict(String),
+    /// A scheduled prompt must never cross a provider switch.
+    #[error("The thread's harness or agent changed. Update the task before sending its prompt.")]
+    ScheduledProviderChanged,
     /// Current state refuses the request, with the advice that fits it.
     ///
     /// A conflict from a state a person can clear keeps its own hint instead of
@@ -1181,6 +1184,9 @@ impl ManagerError {
                 message,
                 "Wait for the current turn to finish or interrupt it first",
             ),
+            Self::ScheduledProviderChanged => {
+                ProtoError::plain(ProtoErrorCode::Conflict, self.to_string())
+            }
             Self::Refused { message, hint } => ProtoError {
                 code: ProtoErrorCode::Conflict,
                 message,
@@ -13354,9 +13360,7 @@ impl ThreadManager {
                 .as_ref()
                 .is_none_or(|(harness, agent)| meta.harness != *harness || &meta.agent_id != agent)
             {
-                return Err(ManagerError::Conflict(
-                    "The thread's harness or agent changed. Update the task before sending its prompt.".into(),
-                ));
+                return Err(ManagerError::ScheduledProviderChanged);
             }
             check_thread_controls(
                 meta.harness,

@@ -60,7 +60,9 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, 
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::journal::{Journal, JournalError, ScheduledRun};
-use crate::threads::{Clock, CreatedThread, NewThread, ScheduledRunPlace, ThreadManager};
+use crate::threads::{
+    Clock, CreatedThread, ManagerError, NewThread, ScheduledRunPlace, ThreadManager,
+};
 
 /// How many runs one task keeps.
 pub const HISTORY_LIMIT: usize = 100;
@@ -1836,7 +1838,7 @@ impl ScheduleService {
         }
         let departed = self.departed_thread(&task).await;
         let result = match (&departed, place) {
-            (Some(_), _) => Err(THREAD_DEPARTED.to_owned()),
+            (Some(_), _) => Err(ManagerError::Conflict(THREAD_DEPARTED.to_owned())),
             (None, Some(place)) => {
                 self.start_in_place(&task, prompt, place, &reservation.launch)
                     .await
@@ -1848,6 +1850,9 @@ impl ScheduleService {
         // slot (ADR-250).
         let after = match &departed {
             Some(_) => AfterRun::Pause(Pause::ThreadDeparted),
+            None if matches!(result, Err(ManagerError::ScheduledProviderChanged)) => {
+                AfterRun::Pause(Pause::ProviderChanged(task.updated_at))
+            }
             None => AfterRun::Advance,
         };
         let (thread_id, outcome, detail) = match result {
@@ -1864,7 +1869,7 @@ impl ScheduleService {
                 } else {
                     self.busy_thread(&task).await
                 };
-                (target, ScheduleRunOutcome::Failed, Some(error))
+                (target, ScheduleRunOutcome::Failed, Some(error.to_string()))
             }
         };
         let run = ScheduleRun {
@@ -1906,7 +1911,7 @@ impl ScheduleService {
         prompt: String,
         place: OwnedSemaphorePermit,
         launch: &str,
-    ) -> Result<StartedRun, String> {
+    ) -> Result<StartedRun, ManagerError> {
         let start = self.start_thread(task, prompt, launch);
         tokio::pin!(start);
         tokio::select! {
@@ -1943,7 +1948,7 @@ impl ScheduleService {
         task: &ScheduleTask,
         prompt: String,
         launch: &str,
-    ) -> Result<StartedRun, String> {
+    ) -> Result<StartedRun, ManagerError> {
         #[cfg(test)]
         {
             let stall = lock(&self.inner.test.stall_starts)
@@ -1999,22 +2004,19 @@ impl ScheduleService {
                 .map(|accepted| StartedRun {
                     thread_id: accepted.thread_id,
                     waits: accepted.queued_message_id.is_some(),
-                })
-                .map_err(|error| error.to_string());
+                });
         }
         let (thread_id, turn_id) = if let Some(thread_id) = kept {
             let accepted = manager
                 .send_scheduled_fresh(thread_id, prompt, Some(task.runtime_mode), &run, launch)
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             (accepted.thread_id, accepted.turn_id)
         } else {
             let CreatedThread {
                 thread_id, turn_id, ..
             } = manager
                 .create_thread_for_work(open(prompt), Some(task.runtime_mode), None)
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             (thread_id, turn_id)
         };
         // The next slot has to know this turn from the person's (ADR-268). The
@@ -2640,6 +2642,7 @@ impl ScheduleService {
                     && task.next_run_at == run.scheduled_for
                     && !matches!(self.advance(task, now), Ok(Some(_)))
             }
+            Pause::ProviderChanged(version) => task.enabled && task.updated_at == version,
             Pause::ThreadDeparted => {
                 task.enabled
                     && run.thread_id.is_some()
@@ -3003,6 +3006,8 @@ enum Pause {
     NoNextSlot,
     /// The thread it continues moved to another computer (ADR-250).
     ThreadDeparted,
+    /// The receiving thread switched away from this revision's provider.
+    ProviderChanged(DateTime<Utc>),
 }
 
 /// A run whose journal write failed, waiting for its own retry deadline.

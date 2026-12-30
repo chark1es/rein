@@ -5333,6 +5333,29 @@ async fn an_unaccepted_manual_request_survives_without_spending_the_clock_slot()
 }
 
 #[tokio::test]
+async fn a_wakeup_for_a_different_provider_is_paused_after_one_failure() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let id = a_finished_thread(&f).await;
+    let original = wakeup_for(&f, &id, 10).await;
+    let mut draft = original.draft();
+    f.service.delete(&original.task_id).await.unwrap();
+    draft.harness = HarnessKind::Codex;
+    let wake = f
+        .service
+        .create_for_thread(draft, id.clone())
+        .await
+        .unwrap();
+    f.clock.advance(chrono::Duration::minutes(11));
+    f.service.run_due_settled().await;
+    let paused = f.journal.schedule(&wake.task_id).await.unwrap().unwrap();
+    assert!(!paused.enabled && !paused.once_consumed);
+    assert!(f.service.wakeups_for(&id).is_empty());
+    f.clock.advance(chrono::Duration::hours(2));
+    f.service.run_due_settled().await;
+    assert_eq!(f.service.runs(&wake.task_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn an_existing_thread_cannot_take_a_task_for_another_provider() {
     for destination in [
         ScheduleDestination::ContinueThread,
@@ -5346,6 +5369,9 @@ async fn an_existing_thread_cannot_take_a_task_for_another_provider() {
         let task = f.service.create_for_thread(task, id.clone()).await.unwrap();
         let error = f.service.run_now(&task.task_id).await.unwrap_err();
         assert!(error.to_string().contains("harness or agent"), "{error}");
+        let paused = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+        assert!(!paused.enabled);
+        assert!(paused.next_run_at.is_none());
         assert_eq!(prompts.get().len(), 1);
         assert_eq!(f.manager.thread_queue_len(&id).await, Some(0));
     }

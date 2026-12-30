@@ -226,6 +226,7 @@ impl From<ManagerError> for SubagentError {
         match error {
             ManagerError::NotFound(message) => Self::NotFound(message),
             ManagerError::Conflict(message) => Self::Conflict(message),
+            ManagerError::ScheduledProviderChanged => Self::Conflict(error.to_string()),
             ManagerError::Refused { message, .. } => Self::Conflict(message),
             ManagerError::Forbidden(message) | ManagerError::InvalidRequest(message) => {
                 Self::Invalid(message)
