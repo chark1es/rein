@@ -1188,9 +1188,10 @@ describe("idempotent starts (ADR-062)", () => {
         const { summary } = created("th_slow_list", "start-slow-list");
         store.setState({ ...getState(), lastSyncAt: null, loadingThreads: true });
         const started = startThread({ ...input, startId: "start-slow-list", sentTo: "run_0" });
+        await vi.advanceTimersByTimeAsync(10_500);
+        expect(lastToast()?.title).toBe("Still starting on start_host.");
         await vi.advanceTimersByTimeAsync(60_000);
         expect(getState().pendingCreates).toMatchObject([{ startId: "start-slow-list" }]);
-        expect(lastToast()?.title).toBe("Still starting on start_host.");
         // The connection goes once more before the list is there.
         setConnection("offline");
         await vi.advanceTimersByTimeAsync(60_000);

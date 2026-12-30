@@ -3195,6 +3195,7 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
   });
 
   it("stores an edit of another folder again after a sign-out, which nobody opened since", async () => {
+    const first = workspace.path;
     try {
       await edit("a.ts", "one\n", "mine\n");
       for (const root of roots) act(() => root.unmount());
@@ -3209,9 +3210,9 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
       act(() => hello());
       window.dispatchEvent(new Event("pagehide"));
       await settled();
-      expect(rows()).toEqual([expect.stringContaining('"/work","a.ts"')]);
+      expect(rows()).toEqual([expect.stringContaining(`"${first}","a.ts"`)]);
     } finally {
-      workspace.path = "/work";
+      workspace.path = first;
     }
   });
 
