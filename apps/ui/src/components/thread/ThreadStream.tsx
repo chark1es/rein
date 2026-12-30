@@ -34,6 +34,7 @@ import {
 } from "@/lib/store/streamPlaces";
 import { cn } from "@/lib/utils";
 import { QueuedTurn } from "./QueuedTurn";
+import { ReadingAnchor } from "./readingAnchor";
 import { StreamFollow } from "./streamFollow";
 import { measuredOrViewport } from "./streamRect";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
@@ -471,6 +472,15 @@ export function ThreadStream({
   }, [follow]);
 
   // A new row or token also pins while following, before any size settles.
+  // Away from the end, the line being read stays when a panel or the window
+  // makes the text wrap anew.
+  const [reading] = useState(() => new ReadingAnchor(() => follow.following));
+  useLayoutEffect(() => {
+    const [scroller, column] = [scrollRef.current, columnRef.current];
+    if (!scroller || !column) return;
+    return reading.attach(scroller, column);
+  }, [reading]);
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: signature is the content fingerprint that retriggers the tail follow
   useEffect(() => {
     if (rows.length > 0) follow.request();
@@ -497,7 +507,8 @@ export function ThreadStream({
   const stopPlacing = useCallback(() => {
     cancelAnimationFrame(placing.current);
     placing.current = 0;
-  }, []);
+    reading.release();
+  }, [reading]);
   useEffect(() => stopPlacing, [stopPlacing]);
 
   const goToTurn = useCallback(
