@@ -5852,6 +5852,13 @@ impl ThreadRecord {
             self.branch = branch;
         }
         let (ceiling, grant) = self.bind_peer_grant(ceiling, grant);
+        // Keep the cap even after the adapter takes the prompt and its
+        // queue claim disappears. A continuation is still this work.
+        self.meta.restart.authority = Some(crate::journal::TurnAuthority(
+            turn_id.clone(),
+            ceiling,
+            grant.clone(),
+        ));
         let item_id = assistant_item_id(&turn_id);
         let dispatch = Arc::new(TurnDispatch::new_for_work(
             turn_id.clone(),
@@ -13502,8 +13509,33 @@ impl ThreadManager {
         thread_id: &ThreadId,
         text: String,
         attachments: Vec<AttachmentId>,
-        work: SendWork,
+        mut work: SendWork,
     ) -> Result<AcceptedMessage, ManagerError> {
+        if let Some((turn, _)) = &work.restart_of {
+            // Explicit Continue, automatic restart and a recovered answer
+            // all take their authority from the interrupted turn. Do this
+            // before session checks, even for a native resume. The append
+            // rechecks the same turn id after every await.
+            let handle = self.inner.handle(thread_id).await?;
+            let record = handle.read().await;
+            let restart = &record.meta.restart;
+            if restart
+                .interrupted
+                .as_ref()
+                .is_none_or(|mark| &mark.turn_id != turn)
+            {
+                return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
+            }
+            match &restart.authority {
+                Some(crate::journal::TurnAuthority(id, ceiling, grant)) if id == turn => {
+                    work.ceiling = *ceiling;
+                    work.grant = grant.clone();
+                }
+                // A legacy turn or a missing association is never proof
+                // that the sender allowed the current thread mode.
+                _ => work.ceiling = Some(RuntimeMode::ApprovalRequired),
+            }
+        }
         let mut files_in_use = false;
         if attachments.is_empty() {
             return self
@@ -28506,14 +28538,16 @@ impl Inner {
                             active.provider_inside = true;
                         }
                     } else {
+                        let ceiling = record.session.ceiling_for(generation);
+                        let grant = record.session.grant_for(generation);
                         let dispatch = record.begin_turn_for_work(
                             now,
                             UserInput {
                                 text: String::new(),
                                 attachments: Vec::new(),
                             },
-                            None,
-                            None,
+                            ceiling,
+                            grant,
                         );
                         // Nothing is written for this turn: the provider holds
                         // its prompt already, so the turn is on the wire and
@@ -31021,10 +31055,14 @@ impl Inner {
         // policy resume below is a new prompt, but it continues that turn and
         // must not run with more autonomy than it had. Captured before
         // `clear_pause` forgets the pause.
-        let ceiling = record
+        let live = record
             .scheduled_limit
             .as_ref()
             .and_then(|scheduled| scheduled.ceiling);
+        let ceiling = match (live, schedule.mode_ceiling) {
+            (Some(cap), Some(stored)) => Some(cap.clamped_to(stored)),
+            _ => live.or(schedule.mode_ceiling),
+        };
         let prompt = schedule.prompt.clone();
         let now = self.now();
         record.clear_pause();

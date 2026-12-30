@@ -1779,7 +1779,7 @@ impl ScheduleService {
             let CreatedThread {
                 thread_id, turn_id, ..
             } = manager
-                .create_thread(open(prompt))
+                .create_thread_for_work(open(prompt), Some(task.runtime_mode), None)
                 .await
                 .map_err(|error| error.to_string())?;
             (thread_id, turn_id)

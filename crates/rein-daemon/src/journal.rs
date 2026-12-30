@@ -628,9 +628,21 @@ pub struct ThreadMeta {
     pub instructions: crate::instructions::InstructionDelivery,
 }
 
+/// Saved in the append that starts a turn. The tuple always includes the
+/// ceiling, even when explicitly uncapped. An older record has no tuple.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnAuthority(
+    pub rein_protocol::TurnId,
+    pub Option<rein_protocol::RuntimeMode>,
+    pub Option<rein_protocol::WorkGrant>,
+);
+
 /// What restarts of rein left on a thread (ADR-117).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestartRecord {
+    /// Whose work a continuation of the last start still is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<TurnAuthority>,
     /// Stop keeps the queue paused across daemon restarts (ADR-182), and so
     /// does a second turn in a row that failed without working (ADR-251).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -796,14 +796,9 @@ async fn a_message_sent_just_before_a_restart_still_reaches_the_agent() {
     )
     .await;
     let mut events = first.subscribe();
-    let created = first
-        .create_thread(new_thread(
-            host.clone(),
-            workspace.path(),
-            "build the parser",
-        ))
-        .await
-        .expect("create");
+    let mut request = new_thread(host.clone(), workspace.path(), "build the parser");
+    request.runtime_mode = RuntimeMode::FullAccess;
+    let created = first.create_thread(request).await.expect("create");
     tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
         .await
         .expect("first turn");
@@ -814,10 +809,11 @@ async fn a_message_sent_just_before_a_restart_still_reaches_the_agent() {
     let (fake, held) = fake.with_sent_prompts();
     let second = open_test_manager_with_journal(fake, host.clone(), Arc::clone(&journal)).await;
     second
-        .send_message(
+        .send_message_at_most(
             &created.thread_id,
             "now delete the old lexer".into(),
             Vec::new(),
+            Some(RuntimeMode::ApprovalRequired),
         )
         .await
         .expect("send");
@@ -828,6 +824,7 @@ async fn a_message_sent_just_before_a_restart_still_reaches_the_agent() {
     drop(gate);
 
     let (fake, prompts) = finishing_fake(HarnessKind::ClaudeCode, true).with_sent_prompts();
+    let (fake, settings) = fake.with_session_settings();
     let third = open_test_manager_with_journal(fake, host, Arc::clone(&journal)).await;
     let mut events = third.subscribe();
     assert_eq!(third.continue_restarted_threads().await, 1);
@@ -838,6 +835,17 @@ async fn a_message_sent_just_before_a_restart_still_reaches_the_agent() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].starts_with(RESTART_UNDELIVERED_PROMPT), "{sent:?}");
     assert!(sent[0].contains("now delete the old lexer"), "{sent:?}");
+    assert!(
+        settings.get().iter().any(|step| matches!(
+            step,
+            rein_harness::SettingChange::Started {
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                ..
+            }
+        )),
+        "the continued prompt keeps its own cap: {:?}",
+        settings.get()
+    );
     third.shutdown().await;
 }
 
@@ -980,4 +988,29 @@ async fn a_restart_keeps_the_owners_question_for_exactly_one_message() {
         gate.release();
         last.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn an_older_restart_mark_cannot_authorize_the_threads_full_mode() {
+    let stopped = cut_short(HarnessKind::ClaudeCode, true, true).await;
+    let mut meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
+    meta.restart.authority = None;
+    meta.runtime_mode = RuntimeMode::FullAccess;
+    stopped.journal.upsert_thread(&meta).await.unwrap();
+    let (fake, settings) = running_fake(HarnessKind::ClaudeCode, true).with_session_settings();
+    let manager = reopen(fake, &stopped, true).await;
+    let mut events = manager.subscribe();
+    manager
+        .continue_thread(&stopped.thread_id, &stopped.turn_id)
+        .await
+        .unwrap();
+    wait_for_running_turn(&mut events).await;
+    assert!(settings.get().iter().any(|step| matches!(
+        step,
+        rein_harness::SettingChange::Started {
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            ..
+        }
+    )));
+    manager.shutdown().await;
 }
