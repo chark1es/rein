@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect } from "react";
+import { memo, type ReactNode, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common/EmptyState";
 import { NoComputer } from "@/components/inbox/NoComputer";
@@ -69,6 +69,7 @@ import { setRestartConfirming, useAppUpdate } from "@/features/updates/appUpdate
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
 import { ensureWorkflowEvents } from "@/features/workflows/store";
 import { WslFallbackNotice } from "@/features/wsl/WslFallbackNotice";
+import type { ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { keepFocus } from "@/lib/focus";
@@ -77,6 +78,7 @@ import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
 import { goUp, leavePage } from "@/lib/platform/goBack";
 import {
+  type AppState,
   closeAddProject,
   closeLinkPullRequest,
   closeNewThread,
@@ -92,6 +94,7 @@ import {
   setView,
   useApp,
 } from "@/lib/store/appStore";
+import { shownThreads } from "@/lib/store/pendingPatches";
 import { activeThread } from "@/lib/thread-selection";
 
 /**
@@ -223,21 +226,87 @@ export function AppShell() {
   );
 }
 
-function ShellLayout() {
-  const { t } = useTranslation(["sidebar", "thread"]);
-  const route = useApp((state) => state.ui.route);
-  const layout = useApp((state) => state.ui.layout);
-  const threads = useApp((state) => state.threads);
-  const selectedThreadId = useApp((state) => state.ui.selectedThreadId);
+/** The thread the IDE, the right panel and the dialogs follow, worked out once per thread list. */
+let followed: {
+  threads: Record<string, ThreadSummary>;
+  selectedId: string | null;
+  thread: ThreadSummary | null;
+} | null = null;
+
+function followedThread(state: AppState): ThreadSummary | null {
+  const threads = shownThreads(state);
+  const selectedId = state.ui.selectedThreadId;
+  if (followed?.threads !== threads || followed.selectedId !== selectedId) {
+    followed = { threads, selectedId, thread: activeThread(threads, selectedId) };
+  }
+  return followed.thread;
+}
+
+/*
+ * The layout draws again for its own reasons (a panel's width, the open
+ * thread's state). What it holds reads the store itself, so none of it draws
+ * again with it unless what it is given changed (ADR-114).
+ */
+const ShownSidebar = memo(Sidebar);
+const ShownRail = memo(SidebarRail);
+const ShownInbox = memo(PhoneInbox);
+const ShownThread = memo(ThreadPane);
+const ShownIde = memo(IdePane);
+const ShownPanel = memo(RightPanel);
+const ShownDraft = memo(NewThreadView);
+const ShownStart = memo(InboxDetailEmpty);
+const ShownSettings = memo(SettingsPage);
+const ShownSurface = memo(Surface);
+
+/**
+ * Each dialog and sheet in its own boundary, shared by both layouts. It reads
+ * which of them are open, so opening one draws no page.
+ */
+const ShellDialogs = memo(function ShellDialogs({
+  thread,
+  routeKey,
+}: {
+  thread: ThreadSummary | null;
+  routeKey: string;
+}) {
   const paletteOpen = useApp((state) => state.ui.paletteOpen);
   const chooserOpen = useApp((state) => state.ui.newThreadChooserOpen);
   const shortcutsOpen = useApp((state) => state.ui.shortcutsOpen);
   const unpinOpen = useApp((state) => state.ui.unpinConfirm !== null);
+  const linkPrOpen = useApp((state) => state.ui.linkPrOpen);
   const sharing = useGuest().dialogThreadId !== null;
   const snoozing = useCustomSnooze() !== null;
   const arranging = useArrangeOpen();
+  return (
+    <>
+      {guard("new-thread-dialog", chooserOpen, <NewThreadDialog />, closeNewThreadChooser)}
+      {guard("guest-share", sharing, <GuestShareDialog />, closeGuestShare)}
+      {guard("command-palette", paletteOpen, <CommandPalette />, closePalette)}
+      {guard("harness-switch", routeKey, <HarnessSwitchCommand />)}
+      {guard(
+        "link-pull-request",
+        linkPrOpen,
+        <LinkPullRequestDialog open={linkPrOpen} thread={thread} onClose={closeLinkPullRequest} />,
+        closeLinkPullRequest,
+      )}
+      {guard("shortcuts", shortcutsOpen, <ShortcutsDialog />, closeShortcuts)}
+      {guard("unpin-confirm", unpinOpen, <UnpinConfirmDialog />, () =>
+        setUi({ unpinConfirm: null }),
+      )}
+      {guard("custom-snooze", snoozing, <CustomSnoozeDialog />, closeCustomSnooze)}
+      {guard("thread-arrangement", arranging, <ThreadArrangementSheet />, closeArrange)}
+      {guard("thread-extras", routeKey, <ThreadExtrasDialogs />)}
+      {guard("project-config-review", routeKey, <ProjectConfigReviewDialog />)}
+    </>
+  );
+});
+
+function ShellLayout() {
+  const { t } = useTranslation(["sidebar", "thread"]);
+  const route = useApp((state) => state.ui.route);
+  const layout = useApp((state) => state.ui.layout);
+  const thread = useApp(followedThread);
   const updating = useAppUpdate((view) => view.confirming);
-  const linkPrOpen = useApp((state) => state.ui.linkPrOpen);
   /** The new-thread draft takes the main view, like T3 Code's draft chat. */
   const draftOpen = useApp((state) => state.ui.newThreadOpen);
   // A window for one conversation: no sidebar, no draft, and no page but the
@@ -317,12 +386,11 @@ function ShellLayout() {
     (route.surface === "pairing" || route.surface === "add" || route.surface === "approve");
   const surface =
     route.kind === "hosts" ? (
-      <SettingsPage section="hosts" />
+      <ShownSettings section="hosts" />
     ) : route.kind === "placeholder" ? (
-      <Surface surface={route.surface} path={route.path} />
+      <ShownSurface surface={route.surface} path={route.path} />
     ) : null;
   const ide = layout.view === "ide" && !isPhone && !away && (isThread || route.kind === "ide");
-  const thread = activeThread(threads, selectedThreadId);
   const preview = useApp((state) => state.ui.preview);
   const previewExpanded = useApp((state) => state.ui.previewExpanded);
   const panelMaximized = useApp((state) => state.ui.panelMaximized);
@@ -358,34 +426,6 @@ function ShellLayout() {
     else if (expandedPreview) collapsePreview();
     else setView("thread");
   });
-  // Each dialog and sheet in its own boundary, shared by both layouts.
-  const dialogs = (
-    <>
-      {guard("new-thread-dialog", chooserOpen, <NewThreadDialog />, closeNewThreadChooser)}
-      {guard("guest-share", sharing, <GuestShareDialog />, closeGuestShare)}
-      {guard("command-palette", paletteOpen, <CommandPalette />, closePalette)}
-      {guard("harness-switch", routeKey, <HarnessSwitchCommand />)}
-      {guard(
-        "link-pull-request",
-        linkPrOpen,
-        <LinkPullRequestDialog
-          open={linkPrOpen}
-          thread={thread ?? null}
-          onClose={closeLinkPullRequest}
-        />,
-        closeLinkPullRequest,
-      )}
-      {guard("shortcuts", shortcutsOpen, <ShortcutsDialog />, closeShortcuts)}
-      {guard("unpin-confirm", unpinOpen, <UnpinConfirmDialog />, () =>
-        setUi({ unpinConfirm: null }),
-      )}
-      {guard("custom-snooze", snoozing, <CustomSnoozeDialog />, closeCustomSnooze)}
-      {guard("thread-arrangement", arranging, <ThreadArrangementSheet />, closeArrange)}
-      {guard("thread-extras", routeKey, <ThreadExtrasDialogs />)}
-      {guard("project-config-review", routeKey, <ProjectConfigReviewDialog />)}
-    </>
-  );
-
   if (isPhone) {
     return (
       <div className="q-app q-ph" style={{ flexDirection: "column", height: "100%", minHeight: 0 }}>
@@ -431,17 +471,17 @@ function ShellLayout() {
             {ownWait ? (
               <WaitingForApproval wait={ownWait} />
             ) : drafting ? (
-              <NewThreadView />
+              <ShownDraft />
             ) : away ? (
               <ConversationWindowAway />
             ) : route.kind === "ide" ? (
               <PhoneIdeNotice />
             ) : isThread ? (
               <ThreadErrorBoundary threadId={route.threadId}>
-                <ThreadPane threadId={route.threadId} />
+                <ShownThread threadId={route.threadId} />
               </ThreadErrorBoundary>
             ) : (
-              (surface ?? <PhoneInbox />)
+              (surface ?? <ShownInbox />)
             )}
           </RegionBoundary>
         </div>
@@ -449,7 +489,7 @@ function ShellLayout() {
           ? null
           : guard("phone-nav", routeKey, <PhoneNav />)}
 
-        {dialogs}
+        <ShellDialogs thread={thread} routeKey={routeKey} />
       </div>
     );
   }
@@ -457,12 +497,12 @@ function ShellLayout() {
   const main = ownWait ? (
     <WaitingForApproval wait={ownWait} />
   ) : drafting ? (
-    <NewThreadView />
+    <ShownDraft />
   ) : away ? (
     <ConversationWindowAway />
   ) : maximizedPanel ? (
     <main className="q-main q-rp-max">
-      <RightPanel thread={maximizedPanel} ide={ide} maximized />
+      <ShownPanel thread={maximizedPanel} ide={ide} maximized />
     </main>
   ) : expandedPreview ? (
     <PreviewPanel
@@ -473,10 +513,10 @@ function ShellLayout() {
       variant="full"
     />
   ) : ide ? (
-    <IdePane />
+    <ShownIde />
   ) : isThread ? (
     <ThreadErrorBoundary threadId={route.threadId}>
-      <ThreadPane threadId={route.threadId} />
+      <ShownThread threadId={route.threadId} />
     </ThreadErrorBoundary>
   ) : surface ? (
     surface
@@ -487,7 +527,7 @@ function ShellLayout() {
       <NoComputer />
     </main>
   ) : (
-    <InboxDetailEmpty />
+    <ShownStart />
   );
 
   const panelBeside = Boolean(showPanel && thread && !maximizedPanel);
@@ -508,7 +548,7 @@ function ShellLayout() {
         pane={
           sidebarOpen ? (
             <RegionBoundary region="sidebar">
-              <Sidebar />
+              <ShownSidebar />
             </RegionBoundary>
           ) : null
         }
@@ -534,7 +574,7 @@ function ShellLayout() {
           pane={
             panelBeside && thread ? (
               <RegionBoundary region="panel" resetKey={thread.thread_id}>
-                <RightPanel thread={thread} ide={ide} />
+                <ShownPanel thread={thread} ide={ide} />
               </RegionBoundary>
             ) : null
           }
@@ -545,7 +585,7 @@ function ShellLayout() {
           onWidth={setPanelWidth}
         >
           <div className="flex min-h-0 min-w-0 flex-1">
-            {dedicated ? null : guard("sidebar-rail", "", <SidebarRail />)}
+            {dedicated ? null : guard("sidebar-rail", "", <ShownRail />)}
             <div className="q-pane-host">
               {guard(
                 "notices",
@@ -566,7 +606,7 @@ function ShellLayout() {
         </ShellSplit>
       </ShellSplit>
 
-      {dialogs}
+      <ShellDialogs thread={thread} routeKey={routeKey} />
       {/* Windows only: the window's own minimize, maximize and close (ADR-131). */}
       {guard("window-controls", "", <WindowControls />)}
     </div>

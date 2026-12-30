@@ -22143,6 +22143,51 @@ list.
 A turn is still one row, so a turn with hundreds of replies mounts all of them. Splitting it needs a
 profile first: saved places, Find, the timeline and the turn shortcuts all count rows as turns.
 
+## ADR-296: Thread actions show at the press
+
+**Status:** accepted. Extends ADR-056, ADR-110, ADR-115 and ADR-146.
+
+### Context
+
+Settle, pin, snooze, rename and archive changed the list only when the daemon's new summary arrived, a
+full round trip after the press. On a relay every triage step waited, "settle and next" waited before it
+moved on, and a bulk action moved its rows one round trip at a time. Dragging already showed its result
+early, through one overlay for the whole list.
+
+### Decision
+
+- **A pending patch replaces the drag overlay.** Each computer's copy of the store holds patches by
+  thread (`pendingPatches`). A patch names only the fields its action changes. `threads` stays exactly
+  what the daemon said, so saving, watching and replaying never see a guess. Readers that draw a thread's
+  place, name, group or unread mark go through `shownThreads`, `mergedRows` or `summaryOf`.
+- **A patch ends in one of four ways:** the summary shows the change, the summary changes one of the same
+  fields to something else (the newer word wins), the request is refused, or four seconds pass after the
+  answer with no summary. When the answer is lost, the action may have landed, so the patch waits for the
+  summary too.
+- **Presses on one thread keep their order.** Some requests wait before they go: a bulk action lets a few
+  out at a time, and an Undo follows the answer of what it undoes. Every change of a thread's place, name
+  or group takes its place in that thread's line at the press (`threadTurns.ts`), so a later press never
+  goes past an earlier one, while other threads go side by side. A Stop, a message and the model and
+  permission choices do not use the line: they go straight out, in the order they were pressed.
+- **Nothing shows early where it could be a lie.** The computer must be online, and a settle, archive or
+  snooze the daemon may refuse waits for the answer. A settle that shows early gives way if the agent
+  starts to work, and anything that hides a thread gives way the moment the thread newly needs the person.
+- **"Settle and next" moves on at the press.** A refusal comes back to the thread, unless the person has
+  gone somewhere else, a new-thread draft included. A lost answer is not a refusal.
+- **Undo comes with the action.** It shows the old place at once and sends its requests after the action's
+  own answer. A patch over a field an earlier patch still holds is not judged until that one ends, so an
+  Undo never reads as done before the action it undoes was seen.
+- **Bulk actions show together,** with at most four requests waiting on each computer. Pins carry order
+  keys picked at the press, so the order they land in does not matter. Joining a group still goes one by
+  one, because a group lists its threads in the order they joined.
+- **An ungroup goes by the daemon's join times only.** A join still on its way shows with this device's
+  time, which must never be the cutoff: that thread is taken out by itself once its join is answered.
+
+### Consequences
+
+A row can move and come back when a daemon refuses for a reason its summary does not show. The daemon
+needs no change, and one from before ADR-056 shows its answer as before.
+
 ## ADR-299: Nothing on screen moves by itself
 
 **Status:** accepted. Extends ADR-072, ADR-102, ADR-114 and ADR-131, and replaces where ADR-092's desktop

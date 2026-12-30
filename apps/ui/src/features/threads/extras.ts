@@ -18,6 +18,7 @@ import { joinSentences } from "@/lib/i18n/sentences";
 import {
   getClient,
   getState,
+  inThreadTurn,
   sliceFor,
   threadTarget,
   upsertThreadOn,
@@ -90,10 +91,10 @@ function target(threadId: ThreadId) {
 export async function regenerateTitle(threadId: ThreadId): Promise<boolean> {
   try {
     const { key, threadId: own, client } = target(threadId);
-    const response = await client.request({
-      type: "regenerate_thread_title",
-      thread_id: own,
-    });
+    // After a rename still on its way, which would otherwise win over it.
+    const response = await inThreadTurn([threadId], () =>
+      client.request({ type: "regenerate_thread_title", thread_id: own }),
+    );
     if (response.type === "thread_renamed") upsert(key, response.summary);
     return true;
   } catch (error) {

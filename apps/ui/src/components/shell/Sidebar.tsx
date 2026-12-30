@@ -26,7 +26,7 @@ import {
   WifiOffIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
@@ -96,7 +96,9 @@ import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
 import { useWorkflows, useWorkflowsOn } from "@/features/workflows/store";
 import { useInboxInput } from "@/hooks/use-inbox-input";
+import { useKeptScroll } from "@/hooks/use-kept-scroll";
 import { useInboxNow, useNow } from "@/hooks/use-now";
+import { useRowReveal } from "@/hooks/use-row-reveal";
 import { errorWords } from "@/lib/client/errors";
 import { harnessLabel, machineSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
@@ -838,8 +840,14 @@ function ThreadsSidebar() {
               : null
       : null;
 
+  // Settings takes the sidebar over; coming back lands where the list was left.
+  const list = useRef<HTMLDivElement | null>(null);
+  useKeptScroll(list, "sidebar", "data-thread-id");
+  const side = useRef<HTMLElement | null>(null);
+  useRowReveal(side, revealId);
+
   return (
-    <nav className="q-side" aria-label={t("label")}>
+    <nav ref={side} className="q-side" aria-label={t("label")}>
       <div className="q-side-hd">
         <div className="q-side-top">
           <span className="q-word">rein</span>
@@ -877,7 +885,7 @@ function ThreadsSidebar() {
         </div>
       </div>
 
-      <div className="q-side-list q-scroll">
+      <div ref={list} className="q-side-list q-scroll">
         {noComputer ? // The main pane says "No computer connected" and offers Add a computer,
         // and the footer names the state; projects and threads live on a
         // computer, so there is nothing to list or add here yet.

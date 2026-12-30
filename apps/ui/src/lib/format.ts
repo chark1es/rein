@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import type { ToolStats } from "@/gen";
-import { activeLocale, formatNumber, i18n, useActiveLocale } from "@/lib/i18n";
+import { formatDateTime, formatNumber, i18n, useActiveLocale } from "@/lib/i18n";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -17,25 +17,19 @@ export function relativeAge(iso: string, now = Date.now()): string {
 }
 
 export function absoluteTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "—";
-  return new Intl.DateTimeFormat(activeLocale(), {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(date);
+  return formatDateTime(iso, { hour: "2-digit", minute: "2-digit", hour12: false }) || "—";
 }
 
 export function absoluteDateTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "—";
-  return new Intl.DateTimeFormat(activeLocale(), {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(date);
+  return (
+    formatDateTime(iso, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }) || "—"
+  );
 }
 
 /** A token count, compact for the active language ("12.3K", "1.2万"). */

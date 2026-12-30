@@ -17,7 +17,8 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | React Compiler coverage | `apps/ui/src/reactCompilerCoverage.test.ts` | The compiler bails out of a component in a covered file, skips one marked `"use memo"`, or a component or hook in a covered file has no directive (ADR-215). |
 | Thread views released | `apps/ui/scripts/memory-retention.mjs` (`bun run --cwd apps/ui memory`, CI on the site's mock build) | After six demo threads are opened for eight rounds and a forced garbage collection, live DOM nodes grew by more than 1,500 or the JS heap by more than 4 MB (ADR-215). |
 | Chunk import cycles | `chunkCycleGuardPlugin` in `apps/ui/vite.config.ts`, tested by `apps/ui/src/chunkCycles.test.ts` | The built chunks import each other in a cycle; `vite build` fails. |
-| Sidebar rows | `apps/ui/src/components/inbox/ThreadRow.renders.dom.test.tsx` | Any thread row redraws for 20 tokens and 100 terminal chunks through the client or for another computer's stream, the sidebar redraws for that stream, or one thread's change or a selection change redraws a row it does not concern. |
+| Shell around the pages | `apps/ui/src/components/shell/AppShell.renders.dom.test.tsx` | Another thread's summary changing, or opening the palette, draws the sidebar, the page, the thread or the right panel again from the root. |
+| Sidebar rows | `apps/ui/src/components/inbox/ThreadRow.renders.dom.test.tsx` | Any thread row redraws for 20 tokens and 100 terminal chunks through the client or for another computer's stream, the sidebar redraws for that stream, or one thread's change, a selection change or half a minute passing redraws a row it does not concern. |
 | Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream; a split resumed from its checkpoint differs from a full one, character by character; a delta re-reads lines it already read; or a run of 50,000 `]` takes 5 s to parse. |
 | Streaming reveal | `apps/ui/src/hooks/use-smooth-text.dom.test.tsx` | A streaming reply hands Markdown a new text more than 30 times a second on a 120 Hz display, or a big open block is typed out instead of shown as it arrives. |
 | Layout shifts | `apps/ui/src/styles/layoutShift.sweep.test.ts` | In Chromium with classic scrollbars, a button, tab, row or heading moves by itself while a main route loads at desktop or phone width; or the thread header moves through a commit or an approval, anything moves when the link drops and returns, a dialog's title moves as it fills in, or centred content moves when a scrollbar appears (ADR-299). Routes not there yet are listed in the test as `MAY_STILL_SHIFT`. |
@@ -83,12 +84,24 @@ otherwise load it lazily (see below).
   one page instead of hundreds. The newest turns always include any card still waiting for an
   answer, and the compaction that folds streamed pieces holds the journal's writer for tens of
   milliseconds per batch. An older daemon sends the whole thread, as before.
+- **A search far back takes few round trips.** Find reads older pages until its text turns up, and
+  each page asks for twice as many turns as the last (20, 40, 80, then 160). On a slow link the pages
+  stay at 20, so a changed query does not wait behind a long answer.
 - **Rows redraw only when they change.** Each turn row is memoised and the store keeps the thread
   map's identity for events that only change a log, so a streamed token redraws its own turn and
   nothing else. Components read the fields they draw (`useApp((state) => state.threads)`, never the
   whole state); the inbox reads through `useInboxInput`.
   The client tracks the last incoming frame privately and publishes latency in whole milliseconds.
   The sidebar budget sends 20 text updates and 100 binary frames through the client.
+- **The shell does not follow the thread list.** `AppShell` selects the one thread its panel and
+  dialogs follow, its dialogs read their own open flags, and the sidebar, page, panel and thread it
+  holds are memoised. So another thread's news, or opening the palette, draws no page.
+- **A row's age ticks alone.** Rows take no clock. Each age and "wakes in" label reads one shared
+  half-minute clock (`useClockText`) and draws again only when its own words change.
+- **Rows out of sight are not laid out.** `.q-inbox .q-row` has `content-visibility: auto`, its
+  contents at the height in `--q-row-h` inside the row's padding, and
+  `styles/threadRowHeight.sweep.test.ts` compares rows that were never drawn with the same rows drawn. The rule is off while a row is dragged. Sort stamps and folded search fields are
+  kept per summary, so one thread's news or one typed letter does not read every thread again.
 - **Sidebar rows are memoised too.** A row takes its thread, host and computer by identity and opens
   or reads ahead by its own thread id, and a list's drag handlers are one stable object, so one
   thread's change redraws one row and a selection change redraws two. The inbox reads the merged

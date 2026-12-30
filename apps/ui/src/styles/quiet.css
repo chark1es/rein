@@ -1016,6 +1016,9 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-row {
   /* The state slot's width; line 2 pulls back by it (see .q-row-l2). */
   --q-row-st-w: 14px;
+  /* The height inside a thread row's padding (two lines and the gap between
+     them), for the rows out of sight (see .q-inbox .q-row). */
+  --q-row-h: 37px;
   display: flex;
   gap: 10px;
   width: 100%;
@@ -7830,6 +7833,7 @@ html.q-scanning #root {
 }
 .q-ph-pg .q-row {
   --q-row-st-w: 20px;
+  --q-row-h: 45px;
   padding: 12px 16px 13px;
   gap: 12px;
   min-height: 66px;
@@ -9311,6 +9315,17 @@ button.q-upd-notes {
 .q-inbox {
   position: relative;
 }
+/* A thread row out of sight is not laid out or painted. Its padding stays and
+   its contents stand at the height given, which must be their own, or the list
+   moves as rows come into sight (threadRowHeight.sweep.test.ts). Only a dragged row draws
+   outside itself (its shadow), so every row is drawn while one is dragged. */
+.q-inbox .q-row {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto var(--q-row-h);
+}
+.q-inbox.dragging .q-row {
+  content-visibility: visible;
+}
 .q-inbox.dragging {
   user-select: none;
   cursor: grabbing;
@@ -10188,6 +10203,12 @@ button.q-upd-notes {
   font-weight: 500;
   color: var(--fg-3);
   white-space: nowrap;
+  /* Room for the ⋯, kept while it is hidden, so the words never move. It covers
+     a count instead, as it does a project folder's (groupHeading.test.ts). */
+  margin-inline-end: 26px;
+}
+.q-tg-ph .q-tg-urg {
+  margin-inline-end: 0;
 }
 .q-tg-urg.needsYou,
 .q-tg-urg.unread {
@@ -10244,13 +10265,6 @@ button.q-upd-notes {
 .q-tg-h:focus-within .q-tg-more,
 .q-tg-more[data-state="open"] {
   opacity: 1;
-}
-/* The ⋯ never covers a folded group's status or count: they make room. */
-.q-tg-h:hover .q-tg-urg,
-.q-tg-h:focus-within .q-tg-urg,
-.q-tg-h:hover .q-tg-ct,
-.q-tg-h:focus-within .q-tg-ct {
-  margin-inline-end: 26px;
 }
 @media (hover: hover) {
   .q-tg-more:hover {
