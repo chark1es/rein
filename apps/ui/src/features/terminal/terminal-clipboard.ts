@@ -35,6 +35,8 @@ export class TerminalClipboard {
   private finish: ((cancelled: boolean, text?: string) => void) | null = null;
   /** A pointer or menu gesture came since: a paste event may be of another paste now. */
   private hadGesture = false;
+  /** Reading was refused, so only the browser's own event can still bring the paste. */
+  private isRefused = false;
   /** Ends the wait for an event of a gesture that is over with. */
   private late: (() => void) | null = null;
   /** That gesture was cancelled, so nothing of it was pasted. */
@@ -44,6 +46,8 @@ export class TerminalClipboard {
   constructor(
     private readonly paste: (text: string) => void,
     private readonly reserve?: () => (text: string | null) => void,
+    /** Whether something was typed behind the paste that is reserved. */
+    private readonly hasKeys?: () => boolean,
   ) {}
 
   /** The terminal is hidden, closed or cut off, or something else is done in it. */
@@ -73,8 +77,10 @@ export class TerminalClipboard {
       event.stopImmediatePropagation();
       this.withdraw();
       const text = event.clipboardData?.getData("text/plain") ?? "";
-      // The keys that were held are not for that one.
-      if (this.finish && this.hadGesture) this.giveWay();
+      // The keys that were held are not for that one. After a refusal it can also come
+      // from a native menu, which sends nothing else: nobody can tell, so it goes alone.
+      const isUnsure = this.hadGesture || (this.isRefused && this.hasKeys?.());
+      if (this.finish && isUnsure) this.giveWay();
       if (this.finish) this.finish(false, text);
       else if (this.late) {
         const wasCancelled = this.lateCancelled;
@@ -166,12 +172,12 @@ export class TerminalClipboard {
     this.late?.();
     if (document.hidden) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let isRefused = false;
+    this.isRefused = false;
     this.hadGesture = false;
     // A read that succeeds after a gesture is still this paste, with its keys.
     const stop = onGesture(() => {
       this.hadGesture = true;
-      if (isRefused) this.giveWay();
+      if (this.isRefused) this.giveWay();
     });
     const resolve = this.reserve?.() ?? ((text: string | null) => text && this.paste(text));
     const finish = (cancelled = false, text?: string) => {
@@ -207,8 +213,8 @@ export class TerminalClipboard {
         if (input) {
           if (this.hadGesture) return this.giveWay();
           // Where reading is refused, the browser's own event is the only way to paste,
-          // and it can be late. The press, with the keys behind it, waits for it.
-          isRefused = true;
+          // and it can be late. Keys typed by then are dropped, whatever comes.
+          this.isRefused = true;
           clearTimeout(timer);
           timer = setTimeout(cancel, LATE_PASTE_MS);
           return;

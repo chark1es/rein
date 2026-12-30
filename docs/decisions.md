@@ -23081,7 +23081,8 @@ cannot show a completed question the program is still waiting on.
   through the clipboard read and confirmation. An empty clipboard releases it. Where the browser refuses
   the read, wait 1.5 seconds more for its own paste event, which some webviews deliver late. A paste event
   after a pointer or menu gesture is another paste, from the press on: the typing is not for that one, and a
-  refused read waits no longer. A read that succeeds all the same is still the first paste. Drop the typing on
+  refused read waits no longer. After a refusal that holds for every paste event, as a native menu can send
+  nothing else: with typing held, paste the text alone and drop the typing. A read that succeeds all the same is still the first paste. Drop the typing on
   cancellation, ten seconds without a clipboard result, refusal, loss of the viewer or 20 seconds
   without confirmation. A paste event within 1.5 seconds of a cancelled paste does not say whether it is that
   one or a new one from a menu: offer it in a notice and paste nothing unasked. The offer
