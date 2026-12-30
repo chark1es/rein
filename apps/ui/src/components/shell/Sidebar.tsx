@@ -54,8 +54,8 @@ import {
 import { SidebarHarnessPill } from "@/features/harnesses/SidebarHarnessPill";
 import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
 import { usePendingMcpApprovals } from "@/features/mcp/approvals";
+import { loadMcpServers, useMcp } from "@/features/mcp/inventory";
 import { serverStatus } from "@/features/mcp/status";
-import { loadMcpServers, useMcp } from "@/features/mcp/store";
 import { useMemory } from "@/features/memory/store";
 import {
   ProjectActions,
@@ -90,7 +90,7 @@ import {
   pickMachine,
   useRemote,
 } from "@/features/remote/remoteStore";
-import { loadSkills, useSkills } from "@/features/skills/store";
+import { loadSkills, useSkills } from "@/features/skills/inventory";
 import { useInGroups } from "@/features/threads/groups";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
@@ -129,6 +129,7 @@ import {
 import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
 import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
+import { HiddenComputers } from "./HiddenComputers";
 import { hostStatus } from "./hostStatus";
 import { McpApprovalsAway } from "./McpApprovalNotice";
 import { useSidebarOfflineNotice } from "./useConnectionProblem";
@@ -960,6 +961,8 @@ function ThreadsSidebar() {
           />
         )}
       </div>
+
+      {noComputer ? null : <HiddenComputers />}
 
       {/* With the other late notices, so only the end of the list gives way and
           no row moves under the pointer. */}

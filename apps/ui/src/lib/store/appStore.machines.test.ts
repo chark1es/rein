@@ -1186,6 +1186,7 @@ describe("every computer at once (ADR-115)", () => {
   });
 
   it("opens a side chat named by a notification on its own computer", async () => {
+    const { openThreadOrSideChat } = await import("@/features/sideChats/navigation");
     const sideChats = await import("@/features/sideChats/sideChatStore");
     const side = { ...thread("t_side", "host_laptop"), side_chat_of: "t_1" };
     const laptop = clientNamed("laptop");
@@ -1193,7 +1194,7 @@ describe("every computer at once (ADR-115)", () => {
       listener({ seq: 20, event: { type: "thread_upserted", ...side } } as EventEnvelope);
     await settle();
 
-    sideChats.openThreadOrSideChat(scopedThreadId(LAPTOP, "t_side"));
+    openThreadOrSideChat(scopedThreadId(LAPTOP, "t_side"));
     const state = store.getState();
     expect(state.focus).toBe(LAPTOP);
     expect(state.ui.route.kind).toBe("thread");
@@ -3270,6 +3271,25 @@ describe("replies held across a restart (ADR-093, ADR-115)", () => {
         expect.objectContaining({ steer: false, text: "use the other API" }),
       ]);
     });
+  });
+
+  it("offers a reply its computer never took, and forgets it only when asked (ADR-297)", async () => {
+    holdReply("host_laptop", "t_1", {
+      clientMessageId: "c_laptop",
+      text: "kept for the laptop",
+      machine: LAPTOP,
+      status: "gaveUp",
+    });
+    await boot();
+    // The laptop is not even connected.
+    expect(store.undeliveredReplies("local")).toEqual([]);
+    const [reply] = store.undeliveredReplies(LAPTOP);
+    expect(reply).toMatchObject({ text: "kept for the laptop" });
+    const stored = () => window.localStorage.getItem("rein.heldReplies.v1.host_laptop.t_1");
+    expect(stored()).toContain("kept for the laptop");
+    store.discardUndeliveredReply(LAPTOP, reply?.id ?? "");
+    expect(store.undeliveredReplies(LAPTOP)).toEqual([]);
+    expect(stored()).toBeNull();
   });
 
   it("reads a reply kept before computers were told apart as the one in front's", async () => {

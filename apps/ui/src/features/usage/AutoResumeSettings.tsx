@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { SwapLabel } from "@/components/common/SwapLabel";
+import { SwapLabel, SwapText } from "@/components/common/SwapLabel";
 import { HeldGroup, LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -219,13 +219,19 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
           <div className="lab">
             <div className="t">{t("resume.automatically")}</div>
             <div className="s">
-              {draft.failover ? t("resume.failoverHint") : t("resume.sameModelHint")}
+              <SwapText
+                texts={[t("resume.sameModelHint"), t("resume.failoverHint")]}
+                on={draft.failover}
+              />
             </div>
           </div>
           <div className="ctl">
             {differs("failover") ? <MixedLabel /> : null}
             <span className="q-faint" style={{ fontSize: 12 }}>
-              {draft.failover ? t("resume.failoverFirst") : t("resume.sameModel")}
+              <SwapLabel
+                labels={[t("resume.sameModel"), t("resume.failoverFirst")]}
+                on={draft.failover}
+              />
             </span>
             <Toggle
               checked={draft.failover}
@@ -291,28 +297,35 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
           </div>
           <div className="ctl">
             {differs("prompt") ? <MixedLabel /> : null}
-            <textarea
-              value={draft.prompt}
-              aria-label={t("resume.prompt")}
-              rows={1}
-              ref={(node) => {
-                // Grows with its text instead of showing a resize grip.
-                if (node) {
-                  node.style.height = "auto";
-                  node.style.height = `${node.scrollHeight}px`;
-                }
-              }}
-              onChange={(event) => patch({ prompt: event.target.value })}
-              className="q-input"
-              style={{ padding: "8px 10px", resize: "none", overflow: "hidden" }}
-            />
+            {/* Never shorter than the daemon's own prompt, so another one that is
+                read later, or typed, does not pull up what stands under it. */}
+            <span className="q-input-room">
+              <span className="q-input q-swap-i" data-text={NEW_POLICY.prompt} aria-hidden />
+              <textarea
+                value={draft.prompt}
+                aria-label={t("resume.prompt")}
+                rows={1}
+                ref={(node) => {
+                  // Grows with its text instead of showing a resize grip.
+                  if (node) {
+                    node.style.height = "auto";
+                    node.style.height = `${node.scrollHeight}px`;
+                  }
+                }}
+                onChange={(event) => patch({ prompt: event.target.value })}
+                className="q-input"
+              />
+            </span>
           </div>
         </div>
         <div className="q-savebar">
           <span className="note">
-            {t("resume.observed", { count: policy.observed })}
-            {" · "}
-            {policy.failover ? t("resume.failoverOn") : t("resume.failoverOff")}
+            <SwapText
+              texts={[t("resume.failoverOff"), t("resume.failoverOn")].map(
+                (state) => `${t("resume.observed", { count: policy.observed })} · ${state}`,
+              )}
+              on={policy.failover}
+            />
           </span>
           <button
             type="button"

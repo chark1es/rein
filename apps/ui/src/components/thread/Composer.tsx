@@ -206,20 +206,6 @@ function resizeBox(element: HTMLTextAreaElement, measure: () => string): void {
   element.style.marginBottom = "";
 }
 
-/**
- * Makes the box as tall as its text, up to its cap. Put away while a card over
- * it is answered, or for the terminal (quiet.css), it measures as nothing and
- * keeps the height it had.
- */
-function fitBox(element: HTMLTextAreaElement, phone: boolean): void {
-  if (boxSizesItself(element, phone)) return;
-  const before = element.style.height;
-  resizeBox(element, () => {
-    const { scrollHeight } = element;
-    return scrollHeight === 0 ? before : `${Math.min(scrollHeight, boxCap(element, phone))}px`;
-  });
-}
-
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
 function removeSentReferences(key: string, sent: readonly ComposerReference[]): void {
   if (sent.length === 0) return;
@@ -310,8 +296,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
   const rootRef = useRef<HTMLFieldSetElement | null>(null);
   const isPhone = useIsPhone();
-  /** For the frame callbacks that size the box after the render that asked. */
-  const phoneRef = useLatest(isPhone);
   /**
    * The revision of the text this composer is showing: set when the draft is
    * loaded, when it is written, and when another tab's change is adopted.
@@ -542,11 +526,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     editLookedFor.current = null;
     setEditing(null);
     setUi({ queuedEdit: null });
-    requestAnimationFrame(() => {
-      const element = ref.current;
-      if (!element) return;
-      fitBox(element, phoneRef.current);
-    });
   }, [summary.host, summary.thread_id, editor.reset, box.show]);
 
   useEffect(() => showComposer(summary.host, summary.thread_id), [summary.host, summary.thread_id]);
@@ -670,8 +649,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   );
   const suggestion = useOfferedSuggestion(summary, {
     empty: text.length === 0 && attachments.attachments.length === 0 && references.length === 0,
-    blocked:
-      editing !== null || running || !reachable || sending || onItsWay || newThreadOpen,
+    blocked: editing !== null || running || !reachable || sending || onItsWay || newThreadOpen,
   });
   /**
    * Why Send (or an edit's Save) is off although there is something to send,
@@ -771,6 +749,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     return element.scrollHeight === 0 ? null : `${Math.min(shown, boxCap(element, isPhone))}px`;
   };
 
+  /**
+   * Makes the box as tall as its text, up to its cap: the one rule for it,
+   * whatever put the text there. Put away while a card over it is answered, or
+   * for the terminal (quiet.css), it measures as nothing and keeps the height
+   * it had.
+   */
   const autosize = () => {
     const element = ref.current;
     if (!element || boxSizesItself(element, isPhone)) return;
@@ -792,6 +776,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // layout's own switch caused is only noted, so the two never chase each
   // other.
   const autosizeRef = useLatest(autosize);
+  // The next thread's draft has its own height, once it is in the box.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
+  useLayoutEffect(() => {
+    const frame = requestAnimationFrame(() => autosizeRef.current());
+    return () => cancelAnimationFrame(frame);
+  }, [summary.host, summary.thread_id]);
   /** The phone's mic, whose width changes while it listens (its timer). */
   const micRef = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
@@ -934,7 +924,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (!element) return;
       element.focus();
       element.setSelectionRange(element.value.length, element.value.length);
-      fitBox(element, phoneRef.current);
+      autosizeRef.current();
     });
   }, [composerRestores, summary.thread_id, attachments.restore]);
 

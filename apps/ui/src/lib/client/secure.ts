@@ -2233,12 +2233,12 @@ export function noSecurePathClose(detail: string | null | undefined): {
  *
  * `ReinClient` treats 4401 and 4403 as fatal, so a stale resume token or a
  * stale one-time PSK must not immediately become fatal while a fresh session
- * can still be attempted. 4403 is only for a device the daemon says it
- * revoked: what is saved of the computer is deleted then (`deviceRevoked`).
+ * can still be attempted. Neither deletes anything: a refusal comes before
+ * the encryption, so it proves nothing (`keptDataAccess`).
  *
  * "handshake failed" is a failed connection, tried again: the daemon also
- * answers it when several opens of one device are pending at once, and nothing
- * in it tells that from a handshake it could not read.
+ * answers it when several opens of one device are pending at once. So is every
+ * reason this engine does not know, such as a newer daemon's `Busy`.
  */
 function closeCodeFor(
   reason: string,

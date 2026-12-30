@@ -3,8 +3,8 @@
  * from `slot.ts`, which also loads the uploads, so a list of drafts needs none
  * of that.
  */
+import { stashKey } from "@/lib/draftContents";
 import { type DraftChoices, type DraftTarget, normalizeWorkspace } from "@/lib/drafts";
-import { stashKey } from "@/lib/promptStash";
 
 /** Where a draft is: a thread's composer, or a project's next thread. */
 export type DraftSlot = DraftTarget;

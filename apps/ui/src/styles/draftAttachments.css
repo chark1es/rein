@@ -1,0 +1,215 @@
+/* Threads and pull requests a draft refers to (ADR-119). */
+.q-comp-refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+.q-comp-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  max-width: 240px;
+  min-width: 0;
+  padding: 0 2px 0 8px;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-comp-ref > .q-icon {
+  flex: none;
+  color: var(--fg-3);
+}
+.q-comp-ref-x {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  color: var(--fg-3);
+}
+.q-comp-ref-x:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+.q-comp-ref-x:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -1px;
+}
+.q-comp-ref-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 280px;
+  font-size: 12px;
+  line-height: 17px;
+}
+.q-comp-ref-card .t {
+  font-weight: 500;
+}
+.q-comp-ref-card .m {
+  opacity: 0.72;
+}
+
+/* Draft attachments above a composer's textarea. */
+.q-att-tray {
+  margin: 0 0 10px;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.q-att-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.q-att {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 44px;
+  max-width: 260px;
+  min-width: 0;
+  padding: 0 30px 0 6px;
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1px var(--line);
+  overflow: hidden;
+}
+.q-att.bad {
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--danger) 45%, transparent);
+}
+.q-att-ic {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  background: var(--fill);
+  color: var(--fg-2);
+  overflow: hidden;
+}
+.q-att.bad .q-att-ic {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.q-att-ic img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+/* An image chip opens the drawing editor; the pencil says so on hover/focus. */
+button.q-att-ic.q-att-edit {
+  position: relative;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+}
+button.q-att-ic.q-att-edit:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-att-edit-badge {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: color-mix(in oklch, var(--bg) 55%, transparent);
+  color: var(--fg);
+  opacity: 0;
+  transition: opacity var(--duration-micro) ease;
+}
+button.q-att-edit:hover .q-att-edit-badge,
+button.q-att-edit:focus-visible .q-att-edit-badge {
+  opacity: 1;
+}
+@media (hover: none) {
+  .q-att-edit-badge {
+    inset: auto 1px 1px auto;
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+    opacity: 1;
+  }
+}
+.q-att-tx {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+.q-att-nm {
+  font-size: 13px;
+  line-height: 17px;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-att-meta {
+  font-size: 12px;
+  line-height: 15px;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.q-att.bad .q-att-meta {
+  color: var(--danger);
+}
+.q-att-x {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-top: -10px;
+  border-radius: 9999px;
+  color: var(--fg-3);
+  transition:
+    background var(--duration-micro),
+    color var(--duration-micro);
+}
+@media (hover: hover) {
+  .q-att-x:hover {
+    background: var(--fill-2);
+    color: var(--fg);
+  }
+}
+.q-att-x:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+/* Progress grows from the left by scale, never by animating width. */
+.q-att-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent);
+  transform-origin: left;
+  transition: transform var(--duration-popup) var(--ease-enter);
+}
+@media (pointer: coarse) {
+  .q-att-x {
+    width: 32px;
+    height: 32px;
+    margin-top: -16px;
+    right: 2px;
+  }
+  .q-att {
+    padding-right: 36px;
+  }
+}
+.q-ph-composer .q-att-tray {
+  margin: 0;
+}

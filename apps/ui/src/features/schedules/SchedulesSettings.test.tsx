@@ -118,6 +118,18 @@ describe("scheduled tasks settings", () => {
     expect(screen.getByText(/Never run/)).toBeTruthy();
   });
 
+  it("says why the tasks could not be read where they would stand, under their heading", async () => {
+    setSchedulesRequesterForTests(() => Promise.reject(new Error("the disk is full")));
+    render(<SchedulesSettings />);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("the disk is full");
+    expect(alert.closest(".q-group")).toBe(
+      screen.getByRole("heading", { name: "Tasks" }).closest(".q-group"),
+    );
+    // Not known to be empty, so not said.
+    expect(screen.queryByText(/No scheduled tasks yet/)).toBeNull();
+  });
+
   it("runs a task now and shows the fresh outcome", async () => {
     const requests: string[] = [];
     setSchedulesRequesterForTests((request) => {

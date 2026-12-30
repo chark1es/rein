@@ -665,7 +665,7 @@ The desktop's floating notice (called the banner below) and the phone's line und
 | `host_unreachable` | transient | “Can't reach **atlas**” | Retry now |
 | `approval_pending` | transient | “Waiting for **atlas** to let this device in” | Retry now |
 | `signed_out` | blocked | “Sign in again to reach **atlas**” | Sign in (Settings → Account) |
-| `auth_expired` | blocked | “**atlas** no longer accepts this device” | Open settings (Hosts & devices) |
+| `auth_expired` | blocked | “**atlas** no longer accepts this device · its threads are hidden here” (a computer in the background says it after the thread list, with **n unsent** for what was written for it; ADR-297) | Open settings (Hosts & devices) |
 | `host_disabled` | blocked | “**atlas** is switched off” | Open settings |
 | `unsupported_version` | blocked | “**atlas** runs a rein version this app can't use” | Retry now (after updating) |
 
@@ -706,7 +706,8 @@ reports `degraded` it is re-dialing inside its resume grace, so the client shows
 leaves it alone. Any frame that arrives after a probe went out proves the link, so a
 slow answer never closes a working connection. A rein-connect restart (close 1012) retries after
 0–3 s without growing the backoff. A sign-out with no other path stops retrying until this device
-signs in again or the person presses Retry. **Retry now** keeps showing the problem, with
+signs in again or the person presses Retry. A computer that refuses this device is asked again by
+itself, at most every 10 minutes while the app is in view (ADR-297). **Retry now** keeps showing the problem, with
 "retrying", until the attempt succeeds. A failure seen now (rein-connect not answering) wins over
 presence read earlier, and a hop known only from stale evidence shows as not checked. Beside the
 thread list, a blocked reason shows in the banner and the sidebar's generic notice stands down. While the

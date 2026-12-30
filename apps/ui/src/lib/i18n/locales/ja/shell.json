@@ -553,6 +553,7 @@
       "unsupportedVersionUnnamed": "コンピューターの rein のバージョンはこのアプリでは使えません"
     },
     "offlineSince": "{{time}} から",
+    "threadsHidden": "スレッドは非表示になっています",
     "savedThreads": "保存済みのスレッドを表示中",
     "savedThreadsAt": "{{time}} 時点のスレッドを表示中",
     "savedFrom": "{{time}} に保存したスレッドを表示中",
@@ -609,6 +610,7 @@
       "hostDisabled1": "設定 → ホストとデバイス で {{name}} をオンに戻してください。",
       "signedOut1": "このデバイスで rein-connect にもう一度サインインしてください。スレッドはそのまま残ります。",
       "authExpired1": "設定 → ホストとデバイス から、このデバイスを {{name}} ともう一度ペアリングしてください。",
+      "authExpired2": "それまでは、このデバイスに保存された {{name}} の内容は表示されません。rein は自動で {{name}} に再接続を試み、このデバイスが受け付けられるとすべて表示します。7 日たつと保存済みのスレッドと画像は削除されますが、あなたが書いた内容は残ります。",
       "approvalPending1": "コードの確認が表示されている {{name}} で、このデバイスを許可してください。",
       "unsupportedVersion1": "{{name}} とこのデバイスの rein を更新し、同じバージョンにしてください。"
     },
@@ -871,5 +873,16 @@
     "choose": "プロジェクトを選ぶ",
     "leftOut_other": "共有した {{count, number}} 件を追加できませんでした",
     "leftOutBody": "rein が一度に受け取れるのは、画像、テキストファイル、PDF、圧縮ファイルを合わせて {{max}} 件まで、1 件あたり {{size}} までです。"
+  },
+  "hiddenComputer": {
+    "hidden": "受け付けられるまで、スレッドは表示されません。",
+    "deleted": "保存済みのスレッドは 7 日後に削除されました。",
+    "unsent_other": "未送信 {{count, number}} 件",
+    "title": "{{name}} に未送信",
+    "body": "{{name}} には届いていません。必要なものはコピーしてください。破棄するか、{{name}} がこのデバイスを再び受け付けるまで、ここに残ります。",
+    "empty": "ここにはもう何もありません。",
+    "reply": "返信",
+    "draft": "下書き",
+    "discard": "破棄"
   }
 }

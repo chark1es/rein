@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button } from "@/components/ui/button";
-import { SkeletonFields } from "@/components/ui/skeleton";
+import { LoadingAnnouncement, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
   type FieldSpec,
@@ -519,6 +519,12 @@ function Storage({
   memoryOn: boolean;
 }) {
   const { t } = useTranslation(["memory", "common"]);
+  const counts = (active: number, suggested: number, archived: number) =>
+    t("settings.counts", {
+      active: formatNumber(active),
+      suggested: formatNumber(suggested),
+      archived: formatNumber(archived),
+    });
   const [stats, setStats] = useState<MemoryStats | null>(null);
   const [statsError, setStatsError] = useState<ProtoError | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -556,19 +562,23 @@ function Storage({
         <div className="lab">
           <div className="t">{t("settings.onDisk")}</div>
           <div className="s">
-            {stats
-              ? t("settings.counts", {
-                  active: formatNumber(stats.active),
-                  suggested: formatNumber(stats.suggested),
-                  archived: formatNumber(stats.archived + stats.superseded),
-                })
-              : statsError
-                ? errorWords(statsError).message
-                : t("loading")}
+            {/* The room of the counts, which wrap on a phone, before they are read. */}
+            <SwapText
+              texts={[
+                stats
+                  ? counts(stats.active, stats.suggested, stats.archived + stats.superseded)
+                  : statsError
+                    ? errorWords(statsError).message
+                    : "",
+                counts(100, 10, 10),
+              ]}
+              on={0}
+            />
+            {stats || statsError ? null : <LoadingAnnouncement label={t("loading")} />}
           </div>
         </div>
         <div className="ctl q-num">
-          {stats ? storageSize(stats.storage_bytes, formatNumber) : null}
+          {stats ? storageSize(stats.storage_bytes, formatNumber) : "\u00a0"}
         </div>
       </div>
       <MemoryTransferRows

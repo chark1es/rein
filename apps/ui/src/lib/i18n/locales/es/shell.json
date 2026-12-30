@@ -589,6 +589,7 @@
       "unsupportedVersionUnnamed": "Tu ordenador usa una versión de rein que esta app no puede usar"
     },
     "offlineSince": "desde las {{time}}",
+    "threadsHidden": "sus hilos están ocultos aquí",
     "savedThreads": "mostrando hilos guardados",
     "savedThreadsAt": "mostrando hilos de las {{time}}",
     "savedFrom": "mostrando hilos guardados de las {{time}}",
@@ -645,6 +646,7 @@
       "hostDisabled1": "Vuelve a activar {{name}} en Ajustes → Hosts y dispositivos.",
       "signedOut1": "Vuelve a iniciar sesión en rein-connect en este dispositivo. Tus hilos siguen donde están.",
       "authExpired1": "Vuelve a vincular este dispositivo con {{name}} desde Ajustes → Hosts y dispositivos.",
+      "authExpired2": "Hasta entonces, lo que este dispositivo guardó de {{name}} sigue oculto. rein vuelve a preguntar a {{name}} por su cuenta y lo muestra todo en cuanto acepte este dispositivo. Pasados 7 días se borran los hilos y las imágenes guardados; lo que escribiste se conserva.",
       "approvalPending1": "Aprueba este dispositivo en {{name}}, donde se muestra la comprobación del código.",
       "unsupportedVersion1": "Actualiza rein en {{name}} y en este dispositivo para que ambos usen la misma versión."
     },
@@ -933,5 +935,18 @@
     "leftOut_many": "{{count, number}} elementos compartidos no se añadieron",
     "leftOut_other": "{{count, number}} elementos compartidos no se añadieron",
     "leftOutBody": "rein acepta hasta {{max}} imágenes, archivos de texto, PDF o archivos comprimidos a la vez, de hasta {{size}} cada uno."
+  },
+  "hiddenComputer": {
+    "hidden": "Sus hilos están ocultos hasta que lo acepte.",
+    "deleted": "Sus hilos guardados se borraron a los 7 días.",
+    "unsent_one": "{{count, number}} sin enviar",
+    "unsent_many": "{{count, number}} sin enviar",
+    "unsent_other": "{{count, number}} sin enviar",
+    "title": "Sin enviar a {{name}}",
+    "body": "{{name}} no llegó a recibir esto. Copia lo que aún necesites. Se queda aquí hasta que lo descartes o {{name}} vuelva a aceptar este dispositivo.",
+    "empty": "Aquí ya no queda nada.",
+    "reply": "Respuesta",
+    "draft": "Borrador",
+    "discard": "Descartar"
   }
 }

@@ -9,6 +9,7 @@
  * with the threads (`keptWork.ts`).
  */
 
+import { endRefusals, expiredTargets, targetExpired } from "../refusals";
 import { IMAGES, indexedDbBackend } from "./backend";
 import {
   DESKTOP_IMAGE_LIMITS,
@@ -203,6 +204,7 @@ export function savedThreadsEpoch({ target, hostKey }: SaveScope = {}): number {
 export async function forgetSavedThreads(): Promise<void> {
   epoch += 1;
   markForgotten();
+  endRefusals((target) => target.startsWith("machine:"));
   const work = forgetAllWork();
   // Both start now, whoever waits for this; the images not only through hosts
   // still saved.
@@ -228,6 +230,7 @@ export async function forgetSavedTarget(target: string): Promise<void> {
   forget(targetEpochs, target);
   if (connected !== undefined) forget(hostEpochs, connected);
   reached.delete(target);
+  endRefusals((refused) => refused === target);
   const work = forgetWorkOf(target, connected ?? null);
   const cache = savedThreads();
   try {
@@ -237,6 +240,26 @@ export async function forgetSavedTarget(target: string): Promise<void> {
     // Storage that refuses the delete refused the writes too.
   }
   await work;
+}
+
+/**
+ * Deletes what has been hidden long enough: the threads and images of
+ * computers that refused this device all that time (`keptDataAccess`). Their
+ * records stay, so nothing of them is shown or kept until one is accepted.
+ */
+export async function forgetLongRefused(): Promise<void> {
+  const expired = expiredTargets();
+  if (expired.length === 0) return;
+  for (const target of expired) forget(targetEpochs, target);
+  await savedThreads()
+    // Asked again as it runs: another tab may just have been accepted.
+    ?.leaveTargets(
+      (target) => targetExpired(target),
+      (gone) => {
+        for (const hostKey of gone) forget(hostEpochs, hostKey);
+      },
+    )
+    .catch(() => undefined);
 }
 
 /** Forgets one daemon's saved threads by its host key, whatever target reached it. */
@@ -255,6 +278,9 @@ export async function forgetSavedHost(hostKey: string): Promise<void> {
  */
 export function forgetRemovedMachines(machineIds: Iterable<string>): void {
   const keep = new Set(machineIds);
+  endRefusals(
+    (target) => target.startsWith("machine:") && !keep.has(target.slice("machine:".length)),
+  );
   void forgetWorkOfRemoved(keep);
   const cache = savedThreads();
   if (!cache) return;

@@ -1,0 +1,640 @@
+.q-turn {
+  margin-bottom: 24px;
+}
+.q-you-msg {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+/* A code block's header in the thread: Copy stays in reach through a long
+   block. Opaque, since the code passes under it. */
+.q-cb-head {
+  background: var(--bg-sunk);
+}
+.q-stream .q-cb-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+/* No hover to show it. */
+@media (hover: none) {
+  .q-cb-copy {
+    opacity: 1;
+  }
+}
+@media (pointer: coarse) {
+  .q-cb-copy:last-child {
+    align-self: stretch;
+    margin-inline-end: -10px;
+    padding-inline: 10px;
+  }
+}
+
+/* A message waiting for the turn to finish. Dashed because it is not in the
+   transcript yet; quiet until the person reaches for one of its actions. */
+.q-queued {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--fg);
+}
+.q-queued[data-editing] {
+  border-color: var(--accent);
+}
+.q-queued-h {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  font-size: 12px;
+}
+.q-queued-label {
+  font-weight: 500;
+  color: var(--fg-2);
+}
+.q-queued-text {
+  font-size: 14px;
+  line-height: 21px;
+  white-space: pre-wrap;
+  /* A pasted URL or a hash has no spaces to break at: wrap it instead of
+     pushing the row past the thread at phone width. */
+  overflow-wrap: anywhere;
+  color: var(--fg-2);
+  max-width: 84%;
+}
+.q-queued-a {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+}
+/* A phone finger needs 44 px on the move buttons, which are icon-only. */
+@media (max-width: 639px) {
+  .q-queued-a .q-ibtn {
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: center;
+  }
+}
+/* The thread's goal (ADR-144): one line at the top of the composer. */
+.q-stop-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 8px 8px;
+  color: var(--fg-2);
+}
+.q-stop-notice span {
+  flex: 1 1 10rem;
+}
+.q-goal {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: -4px 0 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-goal > .q-icon {
+  flex: none;
+  color: var(--fg-3);
+}
+.q-goal > .q-icon.ok {
+  color: var(--ok);
+}
+.q-goal .st {
+  flex: none;
+  font-weight: 500;
+  color: var(--fg);
+}
+.q-goal .st.you {
+  color: var(--accent-tx);
+}
+.q-goal .obj {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-goal .why,
+.q-goal .turns {
+  flex: none;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.q-goal .turns {
+  font-variant-numeric: tabular-nums;
+}
+.q-goal[data-status="paused"] .obj,
+.q-goal[data-status="met"] .obj {
+  color: var(--fg-3);
+}
+.q-goal-btn {
+  width: 24px;
+  height: 24px;
+}
+.q-ph-composer .q-goal {
+  margin: 0;
+  padding: 0 4px 6px 8px;
+}
+/* At phone width a halted goal keeps the objective readable: its reason
+   matters more than the turn count. */
+.q-ph-composer .q-goal:not([data-status="active"]) .turns {
+  display: none;
+}
+/* A prompt rein wrote for the thread's goal (ADR-144): rein's, not the
+   person's, so one quiet line instead of a bubble. */
+.q-goal-prompt {
+  min-width: 0;
+}
+.q-goal-prompt-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-3);
+}
+.q-goal-prompt-line > .q-icon {
+  flex: none;
+}
+.q-goal-prompt-line .who {
+  flex: none;
+  font-weight: 500;
+  color: var(--fg-2);
+}
+.q-goal-prompt-line .what {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+.q-goal-prompt-line .when {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.q-goal-prompt-toggle {
+  flex: none;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+.q-goal-prompt-more {
+  margin: 4px 0 0 7px;
+  padding-left: 13px;
+  border-left: 1px solid var(--line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-3);
+}
+
+.q-edit-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-edit-bar .t {
+  font-weight: 500;
+}
+
+.q-you-meta {
+  /* As tall with words alone (Sending) as with the buttons that follow. */
+  min-height: 22px;
+  font-size: 12px;
+  color: var(--fg-3);
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+/* A message the outbox kept as Not sent (ADR-093): the words stay, the
+   state is said once in the meta line, next to Retry. */
+.q-unsent {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+/* Edit from here: a quiet action under a sent message. */
+.q-edit-here {
+  height: 22px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-3);
+  gap: 4px;
+}
+@media (hover: hover) {
+  .q-edit-here:hover {
+    color: var(--fg);
+  }
+}
+
+.q-turn-menu {
+  margin-left: auto;
+  width: 22px;
+  height: 22px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--fg-3);
+  opacity: 0;
+  transition:
+    opacity var(--duration-micro),
+    background var(--duration-micro),
+    color var(--duration-micro);
+}
+.q-turn:hover .q-turn-menu,
+.q-you-msg:hover .q-turn-menu,
+.q-turn-menu[data-state="open"],
+.q-turn-menu:focus-visible {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .q-turn-menu:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+}
+@media (hover: none) {
+  .q-turn-menu {
+    opacity: 1;
+  }
+}
+/* A thumb needs the whole 44 px, but the glyph stays small: the negative
+   margins keep the row's own rhythm and only the hit area grows. */
+@media (max-width: 720px) {
+  .q-turn-menu {
+    width: 44px;
+    height: 44px;
+    margin: -11px -11px -11px auto;
+  }
+}
+
+/* Find in thread (ADR-110): a small bar over the conversation's top edge. */
+.q-find {
+  position: absolute;
+  top: calc(var(--header-height) + 8px);
+  inset-inline-end: 16px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 34px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-popup);
+}
+.q-find-in {
+  width: 200px;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  outline: none;
+}
+.q-find-count {
+  min-width: 64px;
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--fg-3);
+  text-align: end;
+  white-space: nowrap;
+}
+@media (max-width: 639px) {
+  /* Over the nav bar, whose buttons come back when it closes, so the
+     thread's title and status stay readable. */
+  .q-find {
+    top: 4px;
+    inset-inline: 8px;
+    height: 38px;
+  }
+  .q-find-in {
+    flex: 1;
+    width: auto;
+  }
+}
+::highlight(rein-find) {
+  background-color: color-mix(in oklch, var(--warn) 22%, transparent);
+}
+::highlight(rein-find-current) {
+  background-color: color-mix(in oklch, var(--warn) 45%, transparent);
+  color: var(--fg);
+  text-decoration: underline 2px var(--warn);
+  text-underline-offset: 3px;
+}
+.q-find .q-ibtn[aria-disabled="true"] {
+  opacity: var(--disabled-opacity);
+}
+
+/* In a reply's foot, whose own margin hangs its buttons' padding outside. */
+.q-msg-foot > .q-live-line {
+  min-width: 0;
+  margin: 0 8px 0 4px;
+}
+@media (pointer: coarse) {
+  .q-msg-foot > .q-live-line {
+    margin-left: 10px;
+  }
+}
+/* A provider retry (ADR-201): the label opens the provider's own words,
+   which a phone cannot hover for. */
+.q-retry-line {
+  flex-wrap: wrap;
+}
+.q-retry-toggle {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.q-retry-words {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  margin-inline-start: 1px;
+}
+
+/* Guest messages waiting for the owner (ADR-044). */
+.q-guest-reqs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.q-guest-req {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-raised);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.q-guest-req-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.q-guest-req-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-tx);
+  font-size: 12px;
+  font-weight: 500;
+}
+.q-guest-req-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 22px;
+}
+.q-guest-req-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.q-guest-req-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--fill);
+  color: var(--fg-2);
+  font-size: 12px;
+  max-width: 100%;
+}
+.q-guest-req-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 34ch;
+}
+.q-guest-req-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.q-guest-req-foot > .q-faint {
+  margin-right: auto;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.q-system-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-bottom: 12px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.q-system-notice > .q-icon {
+  margin-top: 2px;
+  color: var(--warn);
+}
+/* A harness switch is a seam in the transcript, not a turn. */
+.q-switch-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-switch-rule {
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.q-turn-divider {
+  margin: 0;
+}
+
+/* A thread paused at a limit: one slim strip above the composer, like T3
+   Code's limit banner. Text first; the three actions stay on its right and
+   wrap below it only when the column is too narrow. */
+.q-resume-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-height: 34px;
+  padding: 5px 6px 5px 10px;
+  margin: 0 0 8px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+}
+.q-resume-ic {
+  flex: none;
+  color: var(--warn);
+}
+.q-resume-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.q-resume-when {
+  white-space: nowrap;
+}
+.q-resume-ttl {
+  color: var(--fg);
+  font-weight: 500;
+}
+.q-resume-err {
+  display: block;
+  margin-top: 2px;
+}
+.q-resume-acts {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+.q-resume-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+@media (hover: hover) {
+  .q-resume-act:hover:not(:disabled) {
+    background: color-mix(in oklch, var(--fg) 7%, transparent);
+    color: var(--fg);
+  }
+}
+.q-resume-act.primary {
+  color: var(--accent);
+}
+.q-resume-act:disabled {
+  opacity: var(--disabled-opacity);
+}
+.q-resume-act:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* A turn a restart cut short (ADR-117): the same strip, on a neutral
+   surface, since nothing failed and Continue picks it up. */
+.q-restart-bar {
+  background: var(--fill);
+}
+/* The note can be long: the words take the room left beside the icon and
+   Continue, and wrap there, instead of wrapping the strip itself. */
+.q-restart-bar .q-resume-text {
+  flex-basis: 0;
+  min-width: 12rem;
+}
+.q-move-bar .q-resume-text {
+  overflow-wrap: anywhere;
+}
+.q-move-bar .q-resume-acts {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+@media (pointer: coarse) {
+  .q-move-bar .q-resume-act {
+    min-height: 44px;
+  }
+}
+.q-restart-ic {
+  flex: none;
+  color: var(--fg-3);
+}
+.q-restart-note {
+  display: block;
+  margin-top: 2px;
+  color: var(--fg-3);
+}
+
+/* An agent-authored plan: a quiet checklist, not a card with a border of its
+   own. The steps are the content; the status is a small mark and a tone. */
+.q-plan {
+  margin: 2px 0 14px;
+}
+.q-plan ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 3px;
+}
+.q-plan .q-plan-step {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--fg-2);
+  text-wrap: pretty;
+}
+.q-plan .q-plan-mark {
+  flex: none;
+  width: 14px;
+  display: inline-grid;
+  place-items: center;
+  color: var(--fg-3);
+  transform: translateY(1px);
+}
+.q-plan .q-plan-text {
+  min-width: 0;
+}
+.q-plan .q-plan-step[data-status="in_progress"] {
+  color: var(--fg);
+}
+/* Work in progress is the agent moving, not the person being asked something,
+   so the mark stays neutral. Blue is reserved for the person. */
+.q-plan .q-plan-step[data-status="in_progress"] .q-plan-mark {
+  color: var(--fg-2);
+}
+.q-plan .q-plan-step[data-status="completed"] {
+  color: var(--fg-3);
+}
+.q-plan .q-plan-step[data-status="completed"] .q-plan-mark {
+  color: var(--ok);
+}

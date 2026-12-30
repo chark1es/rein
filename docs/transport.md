@@ -295,7 +295,10 @@ instead of granting access.
 `PairingPolicy` holds allowed device X25519 keys, an optional PSK, and an
 explicit revocation list. Revocation is an allowlist removal plus a `revoked`
 marker, so a revoked device gets the specific `revoked` reject reason even if
-the PSK is still configured. Revocation is a device-level event; the daemon's
+the PSK is still configured. The reason is a hint, not a proof: `Reject` is sent
+before the channel is encrypted, so anyone on the path can fake it, and a daemon
+also sends it for a loss of access that passes. The app hides what it keeps of
+that computer and deletes nothing for it (`keptDataAccess`, ADR-297). Revocation is a device-level event; the daemon's
 own key does not rotate (ADR-010).
 
 ### Rekey and replay
@@ -1395,7 +1398,8 @@ every re-dial, and a fresh restart dials the current addresses.
   the device key is allowlisted only after a successful handshake.
 - An impostor daemon: the device pins the daemon's X25519 key.
 - Replay of old records: Noise nonces plus session sequence windows.
-- A revoked device: the daemon rejects its static key with `revoked`.
+- A revoked device: the daemon rejects its static key with `revoked`. The device
+  treats that as unproven: it hides the computer's data and keeps it for 7 days.
 - Silent corruption: ChaCha20-Poly1305 authenticates every record and the
   handshake hash binds both static keys.
 
