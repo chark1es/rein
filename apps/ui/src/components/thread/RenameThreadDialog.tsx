@@ -96,6 +96,7 @@ export function RenameThreadDialog({
           <input
             ref={input}
             className="q-input"
+            dir="auto"
             aria-label={t("rename.field")}
             value={value}
             maxLength={200}

@@ -156,7 +156,9 @@ function GuestShare() {
               <div className="q-field" style={{ padding: 0, border: 0 }}>
                 <div className="lab">
                   <div className="t">{t("guest.thread")}</div>
-                  <div className="s">{thread.title}</div>
+                  <div className="s" dir="auto">
+                    {thread.title}
+                  </div>
                 </div>
               </div>
 

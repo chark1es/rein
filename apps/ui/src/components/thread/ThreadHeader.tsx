@@ -339,7 +339,7 @@ export function ThreadHeader({
           </div>
         </div>
         <div className="q-ph-th-title">
-          <div className="q-ph-th-name" title={summary.title}>
+          <div className="q-ph-th-name" dir="auto" title={summary.title}>
             {summary.title}
           </div>
           <ThreadForkLine summary={summary} />
@@ -385,7 +385,7 @@ export function ThreadHeader({
             <span className="q-sep" aria-hidden>
               /
             </span>
-            <h1 className="q-th-name">
+            <h1 className="q-th-name" dir="auto">
               <TruncatedText>{summary.title}</TruncatedText>
             </h1>
           </div>

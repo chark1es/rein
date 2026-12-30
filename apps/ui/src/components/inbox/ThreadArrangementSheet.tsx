@@ -484,7 +484,9 @@ function ArrangementSheet() {
                 data-arrange-row={row.key}
                 className={cn("q-arrange-row", preview?.key === row.key && "lifted")}
               >
-                <span className="q-arrange-title">{thread.title}</span>
+                <span className="q-arrange-title" dir="auto">
+                  {thread.title}
+                </span>
                 <button
                   type="button"
                   className="q-arrange-handle"

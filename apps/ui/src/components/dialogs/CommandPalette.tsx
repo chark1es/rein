@@ -393,7 +393,7 @@ export function CommandPalette() {
     key: `thread:${thread.thread_id}`,
     value: `${thread.title} ${thread.host} ${harnessLabel(thread.harness)}`,
     preRanked: searching,
-    label: thread.title,
+    label: <bdi>{thread.title}</bdi>,
     command: !searching && recent === thread ? "thread.recent" : undefined,
     icon: (
       <AgentGlyph glyph={glyphForThread(thread, hosts[thread.host]?.online ?? false)} size={14} />
@@ -812,7 +812,7 @@ export function CommandPalette() {
           preRanked: true,
           label: (
             <>
-              {thread.title}
+              <bdi>{thread.title}</bdi>
               <span className="ms-2 text-muted-foreground">{hit.snippet}</span>
             </>
           ),

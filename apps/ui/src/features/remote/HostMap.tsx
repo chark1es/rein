@@ -205,7 +205,9 @@ function ThreadsFact({ threads, up }: { threads: readonly ThreadSummary[]; up: b
         return (
           <li key={thread.thread_id}>
             <button type="button" onClick={() => openThread(thread.thread_id)}>
-              <span className="ttl">{thread.title}</span>
+              <span className="ttl" dir="auto">
+                {thread.title}
+              </span>
               <span className={cn("sts", status.tone)}>
                 {t(`sidebar:row.status.${status.key}`, { rate: status.rate, what: status.what })}
               </span>

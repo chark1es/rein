@@ -483,6 +483,7 @@ function ThreadRowView({
             <span className="q-row-l1">
               <span
                 className={cn("q-row-title", thread.title_generating && "q-title-generating")}
+                dir="auto"
                 title={thread.title}
                 aria-busy={thread.title_generating ? true : undefined}
               >
