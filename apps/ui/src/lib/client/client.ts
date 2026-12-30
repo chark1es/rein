@@ -1012,6 +1012,8 @@ const FIRST_RETRY_MS = 25;
  * handshake backs off instead of reconnecting every 250 ms.
  */
 const STABLE_CONNECTION_MS = 30_000;
+/** How many runs of a daemon before the present one are remembered (`goesOnFrom`). */
+const EARLIER_RUNS = 32;
 /** No frame for this long and the client asks the daemon something cheap. */
 const IDLE_PROBE_MS = 10_000;
 /** No frame at all for this long and the socket is treated as dead. */
@@ -2576,7 +2578,7 @@ export class ReinClient {
    * {@link goesOnFrom} says yes to it.
    */
   history = "";
-  /** The runs that a run is confirmed to go on from, by {@link nameOf}. */
+  /** The runs that the last confirmed one goes on from, by {@link nameOf}. */
   private readonly goesOn = new Map<string, readonly string[]>();
 
   private nameOf(bootId: string | null): string {
@@ -3903,8 +3905,9 @@ export class ReinClient {
           !this.handshaken
         ) {
           const before = this.nameOf(issuedBy);
-          const earlier = this.goesOn.get(before) ?? [];
-          this.goesOn.set(this.nameOf(this.daemonBootIdNow), [before, ...earlier]);
+          const runs = [before, ...(this.goesOn.get(before) ?? [])].slice(0, EARLIER_RUNS);
+          this.goesOn.clear();
+          this.goesOn.set(this.nameOf(this.daemonBootIdNow), runs);
         }
         this.finishSubscribe(answer.replay_through ?? null, true);
         // It came after the handshake stopped waiting for it.
