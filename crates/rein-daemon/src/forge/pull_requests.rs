@@ -232,11 +232,16 @@ impl ForgeService {
         let push = self
             .branch_push(PathBuf::from(&snapshot.summary.workspace_path))
             .await?;
-        let default_branch = match self.repo_info(None, &push.repo).await {
+        let generation = self.account_for(None, &push.repo)?;
+        let default_branch = match self
+            .repo_info(Some(&generation.account_id), &push.repo)
+            .await
+        {
             Ok(info) => info.default_branch.or(push.default_branch),
             Err(error) if push.default_branch.is_none() => return Err(error),
             Err(_) => push.default_branch,
         };
+        drop(self.current_account(&generation)?);
         let base = pr_base(&push.branch, base, default_branch.as_deref())?;
         self.open_pr(
             manager,
@@ -253,6 +258,13 @@ impl ForgeService {
     }
 
     async fn branch_push(&self, workspace: PathBuf) -> Result<BranchPush, ForgeServiceError> {
+        // Pin before looking up the default branch on the forge. A commit
+        // made during that request did not belong to the agent's open.
+        let head = crate::git_actions::head_commit(&workspace)
+            .await
+            .ok_or_else(|| {
+                ForgeError::Conflict("The branch has no readable commit to push.".into())
+            })?;
         let hosts = self.hosts();
         tokio::task::spawn_blocking(move || -> Result<BranchPush, ForgeError> {
             let branch = crate::fs::git::branch(&workspace).ok_or_else(|| {
@@ -271,7 +283,7 @@ impl ForgeService {
             })?;
             Ok(BranchPush {
                 expect: GitTarget {
-                    head_commit: None,
+                    head_commit: Some(head),
                     branch: branch.clone(),
                     push_remote: Some(target.remote),
                     push_url: Some(target.url),
@@ -377,6 +389,43 @@ mod tests {
             repo: "widget".into(),
         };
         (data, service, server, repo)
+    }
+
+    #[tokio::test]
+    async fn an_agent_pr_pins_the_commit_before_looking_up_the_default_branch() {
+        let (_data, service, _server, _repo) = service().await;
+        let folder = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(folder.path())
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["init", "-q", "-b", "feature"]);
+        git(&["commit", "--allow-empty", "-qm", "first"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widget.git",
+        ]);
+        let push = service.branch_push(folder.path().to_owned()).await.unwrap();
+        assert_eq!(
+            push.expect.head_commit,
+            crate::git_actions::head_commit(folder.path()).await
+        );
+        git(&["commit", "--allow-empty", "-qm", "later"]);
+        assert!(crate::git_actions::check_target(folder.path(), &push.expect, "opened").is_err());
     }
 
     fn audit(data: &tempfile::TempDir) -> Vec<Value> {
