@@ -452,8 +452,9 @@ Rules:
   the engine clock. With no usable path the session is `degraded`. Frames queue, the browser transport
   stays open and `ReinClient` keeps its session. Only when no path came back
   within the resume grace (120 s from the last authenticated packet) does the
-  engine report `offline`. Nothing is re-dialed before the first `Welcome`;
-  that retry belongs to the caller.
+  engine report `offline`. Before the first `Welcome` the caller normally
+  owns the retry. If the last socket closes after a ticketed `Open` without
+  an answer, the engine retries that path once with the saved ticket.
 - **Wake check.** `redial_now` (wasm `redial_now`, `SecureTransport.redialNow()`,
   native `Client::redial_now`) probes every live path, which must then answer
   within 1.5 s, and re-dials every failed path without waiting for its
@@ -479,8 +480,8 @@ Rules:
   or a position mismatch overtaken by local progress only fails that path.
   For other refusals of the current state, `revoked` and `unsupported version`
   keep their words and the rest close with `session expired`. An older daemon
-  drops the socket after reading the stale `Open`. Two such
-  closes are treated the same, counting only a path whose own `Open` carried
+  drops the socket after reading the stale `Open`. One close preserves
+  the ticket. Two such closes count as expiry only when each `Open` carried
   the ticket, while no other path carries the session, and never a relay
   restart. The browser transport then starts a fresh session in place, without
   backoff, when it had not opened yet; otherwise it closes with the

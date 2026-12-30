@@ -1444,7 +1444,35 @@ fn a_standby_relay_restart_says_nothing_while_another_path_carries_the_session()
 }
 
 #[test]
-fn an_older_daemon_refusing_the_only_path_before_welcome_ends_the_attempt_as_expired() {
+fn a_single_close_before_welcome_retries_with_the_same_saved_ticket() {
+    let (client, daemon) = identities();
+    let mut peer = Peer::new(daemon.clone(), client.public().noise_public);
+    peer.withhold_welcome = true;
+    let ticket = rein_transport::session::ResumeTicket {
+        session_id: CLIENT_SESSION,
+        token: DAEMON_TOKEN,
+    };
+    let mut harness = Harness::start(
+        config(&client, &daemon, Some(ticket)),
+        &[TransportPathKind::Direct],
+        peer,
+    );
+    let path = harness.paths[0];
+    let effects = harness.engine.on_path_open(path, 0).unwrap();
+    harness.apply(effects, 0);
+    assert!(!harness.engine.is_established());
+    harness.peer.withhold_welcome = false;
+    let retry = harness.engine.on_path_closed(path, 1);
+    assert_eq!(harness.engine.state(), TransportSessionState::Connecting);
+    assert_eq!(harness.engine.ticket(), Some(ticket));
+    harness.apply(retry, 1);
+    assert_eq!(harness.redials, vec![(1, path)]);
+    assert!(harness.engine.is_established());
+    assert_eq!(harness.engine.ticket(), Some(ticket));
+}
+
+#[test]
+fn an_older_daemon_refusing_the_only_path_twice_before_welcome_expires_the_ticket() {
     let (client, daemon) = identities();
     let mut peer = Peer::new(daemon.clone(), client.public().noise_public);
     peer.drop_on_open = true;
@@ -1458,6 +1486,7 @@ fn an_older_daemon_refusing_the_only_path_before_welcome_ends_the_attempt_as_exp
     let path = harness.paths[0];
     let effects = harness.engine.on_path_open(path, 0).expect("open");
     harness.apply(effects, 0);
+    assert_eq!(harness.redials.len(), 1, "try the ticket twice, never loop");
     assert_eq!(
         harness.closed.as_deref(),
         Some(SESSION_EXPIRED_REASON),

@@ -619,18 +619,7 @@ impl TransportEngine {
                 .is_some_and(|runtime| runtime.awaiting_welcome && runtime.open_token.is_some());
         if silently_refused {
             self.silent_refusals += 1;
-            // Before any `Welcome`, a refusal on the last path standing is
-            // as good as two: the attempt is over either way, and only an
-            // expiry makes the next one stop presenting the stale ticket.
-            let last_path = !self.established
-                && self.paths.iter().all(|(id, runtime)| {
-                    *id == path
-                        || matches!(
-                            runtime.state,
-                            TransportPathState::Failed | TransportPathState::Disabled
-                        )
-                });
-            if self.silent_refusals >= 2 || last_path {
+            if self.silent_refusals >= 2 {
                 self.end(&mut effects, SESSION_EXPIRED_REASON);
                 return effects;
             }
@@ -657,6 +646,23 @@ impl TransportEngine {
             runtime.dialing_since = None;
             runtime.wake_deadline = None;
             runtime.failure = Some("socket closed".into());
+        }
+        // Before the first Welcome the caller normally retries with a new
+        // engine. Give a saved ticket one more try here so a single dropped
+        // socket keeps it, and an old daemon can still refuse it twice.
+        if silently_refused
+            && !self.established
+            && self.session_state() == TransportSessionState::Offline
+        {
+            let runtime = self
+                .paths
+                .get_mut(&path)
+                .expect("the path presented a ticket");
+            runtime.state = TransportPathState::Probing;
+            runtime.dialing_since = Some(now_ms);
+            runtime.last_redial_ms = Some(now_ms);
+            runtime.failure = None;
+            effects.push(Effect::Redial { path });
         }
         self.recover(now_ms, &mut effects);
         if !restarting {
@@ -2445,7 +2451,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_re_dialed_before_the_first_welcome() {
+    fn a_ticketless_path_is_not_re_dialed_before_the_first_welcome() {
         // Before a session exists the caller owns the retry (with its own
         // backoff and status), so the engine reports offline instead.
         let daemon = DeviceIdentity::generate().unwrap();
