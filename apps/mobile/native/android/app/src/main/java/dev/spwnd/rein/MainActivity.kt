@@ -4,11 +4,13 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
@@ -28,6 +30,7 @@ import androidx.core.view.WindowInsetsCompat
  * page has not started and cannot answer.
  */
 class MainActivity : TauriActivity() {
+  private var drawn = false
   private var reinWebView: WebView? = null
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -39,11 +42,31 @@ class MainActivity : TauriActivity() {
     if (ActivityRules.replaysOldIntent(intent?.flags ?: 0)) {
       intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
     }
+    val started = SystemClock.elapsedRealtime()
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    keepLaunchScreen(started)
     fitAboveKeyboard()
     watchNetwork()
     if (ActivityRules.takesLaunchShare(restored = savedInstanceState != null)) takeShare(intent)
+  }
+
+  // The system keeps the splash (the starting window before Android 12)
+  // until the first draw. Let layout and the page run in the meantime.
+  private fun keepLaunchScreen(started: Long) {
+    val root = window.decorView
+    root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+      override fun onPreDraw(): Boolean {
+        if (ActivityRules.keepSplash(drawn, SystemClock.elapsedRealtime() - started)) return false
+        root.viewTreeObserver.removeOnPreDrawListener(this)
+        return true
+      }
+    })
+  }
+
+  fun uiDrawn() {
+    drawn = true
+    window.decorView.invalidate()
   }
 
   /**
@@ -126,6 +149,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onWebViewCreate(webView: WebView) {
+    webView.setBackgroundColor(getColor(R.color.rein_ground))
     reinWebView = webView
     guardRenderer(webView, attempts = 3)
     onBackPressedDispatcher.addCallback(
@@ -144,8 +168,9 @@ class MainActivity : TauriActivity() {
           }
         }
 
-        /** Hands the press to the system, which puts the app away. */
         private fun leave() {
+          // Before Android 12 the default Back ends the launcher activity.
+          if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && moveTaskToBack(true)) return
           isEnabled = false
           onBackPressedDispatcher.onBackPressed()
           isEnabled = true

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import type { ForgeReviewer } from "@/gen";
+import { ActButton, SwapLabel } from "../SwapLabel";
 import { errorText } from "./usePrDiscussion";
 import "./discussion.css";
 
@@ -30,6 +31,7 @@ export function ChoicePicker({
   current,
   searches,
   load,
+  held,
   apply,
 }: {
   title: string;
@@ -38,6 +40,8 @@ export function ChoicePicker({
   /** The forge searches; otherwise the first list has everything. */
   searches: boolean;
   load: (query: string) => Promise<{ choices: Choice[]; note: string | null }>;
+  /** It may not be sent now; ticking goes on. */
+  held: boolean;
   /** Sends the change; throws when it was refused. */
   apply: (add: Choice[], remove: Choice[]) => Promise<void>;
 }) {
@@ -53,6 +57,7 @@ export function ChoicePicker({
             current={current}
             searches={searches}
             load={load}
+            held={held}
             apply={apply}
             onClose={() => setOpen(false)}
           />
@@ -67,6 +72,7 @@ function PickerBody({
   current,
   searches,
   load,
+  held,
   apply,
   onClose,
 }: {
@@ -74,6 +80,7 @@ function PickerBody({
   current: Choice[];
   searches: boolean;
   load: (query: string) => Promise<{ choices: Choice[]; note: string | null }>;
+  held: boolean;
   apply: (add: Choice[], remove: Choice[]) => Promise<void>;
   onClose: () => void;
 }) {
@@ -130,7 +137,7 @@ function PickerBody({
     });
 
   const submit = async () => {
-    if (busy || toggled.size === 0) return;
+    if (busy || held || toggled.size === 0) return;
     setBusy(true);
     setError(null);
     const changes = [...toggled.values()];
@@ -196,18 +203,18 @@ function PickerBody({
         </p>
       ) : null}
       <div className="q-cmt-a">
-        <button
-          type="button"
+        <ActButton
           className="q-btn primary"
-          disabled={busy || toggled.size === 0}
+          busy={busy}
+          disabled={held || toggled.size === 0}
           aria-describedby={error ? errorId : undefined}
           onClick={() => void submit()}
         >
-          {busy ? t("discussion.saving") : t("common:save")}
-        </button>
-        <button type="button" className="q-btn ghost" disabled={busy} onClick={onClose}>
+          <SwapLabel on={busy ? 1 : 0} labels={[t("common:save"), t("discussion.saving")]} />
+        </ActButton>
+        <ActButton className="q-btn ghost" disabled={busy} onClick={onClose}>
           {t("common:cancel")}
-        </button>
+        </ActButton>
       </div>
     </>
   );

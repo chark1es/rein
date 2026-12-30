@@ -2,29 +2,73 @@
  * This device's one saved-threads store (ADR-094), and the ways to forget it.
  *
  * Kept apart from the app store so account code can forget saved threads
- * without loading the whole store, and so a forget can be ordered against the
- * saves the app store makes: every forget starts a new epoch, and a save that
- * began in an older epoch is dropped.
+ * without loading the whole store. Saves and forgets are ordered in the
+ * databases themselves (`fence.ts`): a save needs the pass its connection got at
+ * its hello ({@link reachSaved}), and a forget, in any tab, ends every pass from
+ * before it. Chat images and work kept from the IDE (`keptWork.ts`) follow the
+ * same rule, each in a database of its own.
  */
 
-import { indexedDbBackend } from "./backend";
+import { endRefusals, expiredTargets, noteLeft, targetExpired } from "../refusals";
+import { IMAGES, indexedDbBackend } from "./backend";
+import type { Pass } from "./fence";
+import { tellThreadsForgotten } from "./forgotten";
+import {
+  DESKTOP_IMAGE_LIMITS,
+  ImageCache,
+  type ImageKey,
+  PHONE_IMAGE_LIMITS,
+  type SavedImage,
+} from "./imageCache";
+import { dropWorkOrigins, forgetAllWork, forgetWorkOf, startKeptWork } from "./keptWork";
 import { ThreadCache } from "./threadCache";
 
 /** The store; `undefined` until first asked for, `null` where there is none. */
 let threadCache: ThreadCache | null | undefined;
-let epoch = 0;
-/** The daemon the live connection reached, and the target it was reached through. */
-let live: { target: string | null; hostKey: string } | null = null;
+/**
+ * Names the last sign-out on this device, for every tab of it. A tab that
+ * finds another one than it knew was left open across a sign-out made in
+ * another tab: it saves nothing more until it is loaded again, or signs out
+ * itself.
+ */
+const FORGOTTEN_KEY = "rein.saved.forgotten";
+
+function forgottenMark(): string | null {
+  try {
+    return typeof window === "undefined" ? null : window.localStorage.getItem(FORGOTTEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+let knownMark = forgottenMark();
+
+function markForgotten(): void {
+  const mark = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(FORGOTTEN_KEY, mark);
+    knownMark = mark;
+  } catch {
+    // A locked-down webview has no other tab to tell.
+  }
+}
+
+/** Whether another tab signed this device out since this one was loaded or signed out itself. */
+export function signedOutElsewhere(): boolean {
+  const mark = forgottenMark();
+  return mark !== null && mark !== knownMark;
+}
 
 /**
- * Records the identity the live connection reached (the app store does, at
- * each hello). Forgetting its target also forgets this host, even before
- * the first save wrote the target's pointer.
+ * A hello named the daemon a computer's connection reached. Returns the pass its
+ * saves need; null when nothing may be saved: there is no store, or another tab
+ * signed this device out. `target` names the way in, when that is trusted.
  */
-export function noteLiveIdentity(
-  identity: { target: string | null; hostKey: string } | null,
-): void {
-  live = identity;
+export function reachSaved(target: string | null, hostKey: string): Pass | null {
+  if (signedOutElsewhere()) return null;
+  savedImages()?.reach(target, hostKey);
+  return savedThreads()?.reach(target, hostKey) ?? null;
 }
 
 /** The saved-threads store, or null when this browser keeps no IndexedDB. */
@@ -32,20 +76,119 @@ export function savedThreads(): ThreadCache | null {
   if (threadCache === undefined) {
     const backend = indexedDbBackend();
     threadCache = backend ? new ThreadCache(backend) : null;
+    // The app asks for its saved threads as it starts.
+    if (backend) startKeptWork();
+    if (threadCache) followHosts(threadCache);
   }
   return threadCache;
+}
+
+/** Images go with the threads they belong to, and by the same rule. */
+function followHosts(threads: ThreadCache): void {
+  threads.onHostGone = async (hostKey) => {
+    await savedImages()
+      ?.clearHost(hostKey)
+      .catch(() => undefined);
+  };
+  threads.onForgotten = async (names) => {
+    await savedImages()
+      ?.forget(names)
+      .catch(() => undefined);
+  };
 }
 
 /** Replaces the store (tests); `null` turns saving off. */
 export function replaceSavedThreads(cache: ThreadCache | null): void {
   threadCache = cache;
-  epoch += 1;
-  live = null;
+  if (cache) followHosts(cache);
 }
 
-/** Changes whenever saved threads are forgotten. */
-export function savedThreadsEpoch(): number {
-  return epoch;
+// ---------------------------------------------------------------------------
+// Chat images (ADR-297)
+//
+// They belong to the saved threads: kept only for a computer whose threads
+// are, and gone with them, in every way those go.
+// ---------------------------------------------------------------------------
+
+/** The images' store; `undefined` until first asked for, `null` where there is none. */
+let imageCache: ImageCache | null | undefined;
+
+function savedImages(): ImageCache | null {
+  if (imageCache === undefined) {
+    const threads = savedThreads();
+    const backend = threads ? indexedDbBackend(undefined, IMAGES) : null;
+    const phone =
+      typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+    imageCache = backend
+      ? new ImageCache(backend, phone ? PHONE_IMAGE_LIMITS : DESKTOP_IMAGE_LIMITS)
+      : null;
+    // Threads can go without this build seeing it (an older one signed out):
+    // what they left is dropped before anything is read.
+    if (threads && imageCache) {
+      const images = imageCache;
+      swept = threads
+        .hostKeys()
+        .then((keys) => images.keepHosts(new Set(keys)))
+        .catch(() => undefined);
+    }
+  }
+  return imageCache;
+}
+
+let swept: Promise<void> = Promise.resolve();
+
+/** Replaces the images' store (tests); `null` turns it off. */
+export function replaceSavedImages(cache: ImageCache | null): void {
+  imageCache = cache;
+  swept = Promise.resolve();
+}
+
+/** Which saved host a client's images belong to; null for one whose threads are not saved. */
+let imageHost: (client: object) => string | null = () => null;
+
+/** The app store says whose a client's images are (it knows the computers). */
+export function setImageHost(resolve: (client: object) => string | null): void {
+  imageHost = resolve;
+}
+
+export function savedImageHost(client: object): string | null {
+  return imageHost(client);
+}
+
+/** An image kept on this device, or null. Never throws. */
+export async function loadSavedImage(image: ImageKey): Promise<SavedImage | null> {
+  const images = savedImages();
+  if (!images) return null;
+  try {
+    await swept;
+    return await images.load(image);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Leave to keep an image that is about to be downloaded, or null when none may
+ * be. A sign-out or a removal during the download ends it.
+ */
+export function savedImagePass(hostKey: string): Pass | null {
+  return signedOutElsewhere() ? null : (savedImages()?.pass(hostKey) ?? null);
+}
+
+/** Keeps an image by the pass taken before its download. */
+export async function saveImage(
+  image: ImageKey,
+  saved: SavedImage,
+  pass: Pass | null = savedImagePass(image.hostKey),
+): Promise<void> {
+  const images = savedImages();
+  if (!images || !pass || signedOutElsewhere()) return;
+  try {
+    await swept;
+    await images.save(image, saved, pass);
+  } catch {
+    // A full or refused store keeps what it had.
+  }
 }
 
 /**
@@ -53,14 +196,22 @@ export function savedThreadsEpoch(): number {
  * from an account stays readable after leaving it.
  */
 export async function forgetSavedThreads(): Promise<void> {
-  epoch += 1;
+  tellThreadsForgotten(() => true);
+  markForgotten();
+  endRefusals((target) => target.startsWith("machine:"));
+  const work = forgetAllWork();
+  // Both start now, whoever waits for this; the images not only through hosts
+  // still saved.
+  const images = savedImages()
+    ?.clearAll()
+    .catch(() => undefined);
   const cache = savedThreads();
-  if (!cache) return;
   try {
-    await cache.clearAll();
+    await cache?.clearAll();
   } catch {
     // Storage that refuses the delete refused the writes too.
   }
+  await Promise.all([images, work]);
 }
 
 /**
@@ -69,16 +220,40 @@ export async function forgetSavedThreads(): Promise<void> {
  * replaces it.
  */
 export async function forgetSavedTarget(target: string): Promise<void> {
-  epoch += 1;
-  const cache = savedThreads();
-  if (!cache) return;
-  const connected = live !== null && live.target === target ? live.hostKey : null;
-  try {
-    await cache.clearTarget(target);
-    if (connected !== null) await cache.clearHost(connected);
-  } catch {
-    // Storage that refuses the delete refused the writes too.
-  }
+  endRefusals((refused) => refused === target);
+  const work = forgetWorkOf(target, null);
+  tellThreadsForgotten((forgotten) => forgotten === target);
+  // Storage that refuses the delete refused the writes too.
+  const names = await savedThreads()
+    ?.clearTarget(target)
+    .catch(() => []);
+  // The same daemon's work, whichever way it was reached.
+  const others = (names ?? []).filter((name) => name !== target);
+  await Promise.all([work, ...others.map((name) => forgetWorkOf(null, name))]);
+}
+
+/**
+ * Deletes what has been hidden long enough: the threads and images of
+ * computers that refused this device all that time (`keptDataAccess`). Their
+ * records stay, so nothing of them is shown or kept until one is accepted.
+ */
+export async function forgetLongRefused(): Promise<void> {
+  if (expiredTargets().length === 0) return;
+  // Asked again as each runs: another tab may just have been accepted.
+  const origins = dropWorkOrigins((target) => targetExpired(target));
+  await savedThreads()
+    ?.leaveTargets((target) => targetExpired(target))
+    .catch(() => undefined);
+  await origins;
+}
+
+/** Forgets one daemon's saved threads by its host key, whatever target reached it. */
+export async function forgetSavedHost(hostKey: string): Promise<void> {
+  const work = forgetWorkOf(null, hostKey);
+  await savedThreads()
+    ?.clearHost(hostKey)
+    .catch(() => undefined);
+  await work;
 }
 
 /**
@@ -86,21 +261,17 @@ export async function forgetSavedTarget(target: string): Promise<void> {
  * after a complete machine list: a removed computer takes its threads with it.
  */
 export function forgetRemovedMachines(machineIds: Iterable<string>): void {
-  const cache = savedThreads();
-  if (!cache) return;
   const keep = new Set(machineIds);
-  // The live connection's computer left the account: nothing it shows may be
-  // written back, now or by a save already queued (rule A).
-  const retire = () => {
-    epoch += 1;
-    live = null;
-  };
-  if (live?.target?.startsWith("machine:") && !keep.has(live.target.slice("machine:".length))) {
-    retire();
-  }
-  void cache
-    .keepMachines(keep, (gone) => {
-      if (live !== null && gone.has(live.hostKey)) retire();
-    })
+  const gone = (target: string) =>
+    target.startsWith("machine:") && !keep.has(target.slice("machine:".length));
+  // The account's answer, not the person's: what they wrote and did not send is
+  // kept, and offered under the name of the computer that left.
+  noteLeft(gone);
+  void dropWorkOrigins(gone).then((left) => {
+    if (left.length > 0) noteLeft(gone, left);
+  });
+  tellThreadsForgotten(gone);
+  void savedThreads()
+    ?.keepMachines(keep)
     .catch(() => undefined);
 }

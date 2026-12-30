@@ -12,6 +12,10 @@
   "tryAgain": "Try again",
   "copy": "Copy",
   "copied": "Copied",
+  "copyFailed": {
+    "title": "Couldn’t copy",
+    "description": "Your browser refused it. Select the text and copy it yourself."
+  },
   "close": "Close",
   "back": "Back",
   "edit": "Edit",

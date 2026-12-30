@@ -10,9 +10,11 @@ import {
 import { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
 import type { TransportHandlers } from "@/lib/client/types";
-import { i18n } from "@/lib/i18n";
+import { ensureNamespaces, i18n } from "@/lib/i18n";
 import type { TerminalControllerOptions, TerminalShellChoice } from "./terminal-controller";
 import { SNAPSHOT_ORDINAL_BASE } from "./terminal-reply";
+
+await ensureNamespaces(["thread"]);
 
 /**
  * xterm is replaced by a fake that records the callbacks the controller

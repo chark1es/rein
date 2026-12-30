@@ -432,7 +432,7 @@ function modelValue(): string {
 
 /** The harness (or agent) the draft will start on, as the trigger names it. */
 function providerShown(): string {
-  return modelTrigger().getAttribute("title")?.split(" · ")[0] ?? "";
+  return modelTrigger().getAttribute("aria-description")?.split(" · ")[0] ?? "";
 }
 
 /** The open model panel, or null. */
@@ -1139,7 +1139,7 @@ describe("NewThreadView drafts", () => {
     fireEvent.change(textarea(), { target: { value: "build it" } });
     const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
     expect(start.disabled).toBe(true);
-    expect(start.title).toBe("Install a harness to start a thread.");
+    expect(start.getAttribute("aria-description")).toBe("Install a harness to start a thread.");
     // Nothing to choose: the picker says why and does not open.
     expect(modelTrigger().textContent).toContain("No harness detected");
     expect((modelTrigger() as HTMLButtonElement).disabled).toBe(true);
@@ -1156,7 +1156,7 @@ describe("NewThreadView drafts", () => {
     fireEvent.change(textarea(), { target: { value: "build it" } });
     const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
     expect(start.disabled).toBe(true);
-    expect(start.title).toBe("Detecting harnesses…");
+    expect(start.getAttribute("aria-description")).toBe("Detecting harnesses…");
     // The picker shows a skeleton, not words, while the harnesses are read.
     expect(document.querySelector("[data-model-selector-loading]")).not.toBeNull();
     expect(modelTrigger().textContent).not.toContain("Detecting");
@@ -1178,7 +1178,7 @@ describe("NewThreadView drafts", () => {
     fireEvent.change(textarea(), { target: { value: "build it" } });
     const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
     expect(start.disabled).toBe(true);
-    expect(start.title).toBe("Detecting harnesses…");
+    expect(start.getAttribute("aria-description")).toBe("Detecting harnesses…");
     expect(document.querySelector("[data-model-selector-loading]")).not.toBeNull();
     expect(modelTrigger().textContent).not.toContain("No harness detected");
 
@@ -2631,7 +2631,7 @@ describe("NewThreadView drafts", () => {
     expect(modelValue()).toBe("");
     const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
     expect(start.disabled).toBe(true);
-    expect(start.title).toBe("Choose a model first.");
+    expect(start.getAttribute("aria-description")).toBe("Choose a model first.");
 
     await chooseModel("my-model");
     await waitFor(() => expect(start.disabled).toBe(false));
@@ -3506,7 +3506,7 @@ describe("NewThreadView drafts", () => {
     fireEvent.change(textarea(), { target: { value: "build it" } });
     const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
     expect(start.disabled).toBe(true);
-    expect(start.title).toBe("Choose a project first.");
+    expect(start.getAttribute("aria-description")).toBe("Choose a project first.");
   });
 
   it("puts the cursor in the task box once the chooser has closed", async () => {
@@ -4346,6 +4346,24 @@ describe("NewThreadView drafts", () => {
       expect(textarea().value).toBe("first task");
     });
 
+    it("starts nothing on AltGr+Enter, which Windows reports as Ctrl+Alt+Enter", async () => {
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      const press = createEvent.keyDown(textarea(), {
+        key: "Enter",
+        code: "Enter",
+        ctrlKey: true,
+        altKey: true,
+      });
+      Object.defineProperty(press, "getModifierState", {
+        value: (key: string) => key === "AltGraph",
+      });
+      fireEvent(textarea(), press);
+      await act(async () => undefined);
+      expect(mock.createThread).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("first task");
+    });
+
     it("puts a refused background start's chips back, and mixes none with a chip added since", async () => {
       resetReferenceMemory();
       const key = referencesKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
@@ -4413,6 +4431,44 @@ describe("NewThreadView drafts", () => {
       expect(prompt).toContain("Added meanwhile");
       expect(prompt).not.toContain("Removed meanwhile");
       await waitFor(() => expect(readReferences(key)).toEqual([]));
+    });
+
+    it("leaves a chip added with the next task's words out of the start on its way", async () => {
+      resetReferenceMemory();
+      mock.createThread.mockResolvedValue(true);
+      const key = referencesKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      const chip = (threadId: string, title: string) => ({
+        kind: "thread" as const,
+        threadId,
+        host: "host_a",
+        title,
+      });
+      writeReferences(key, [chip("thr_first", "Of the first")]);
+      let answer: () => void = () => undefined;
+      const prepareSubmit = vi.fn(async () => {
+        await new Promise<void>((resolve) => {
+          answer = resolve;
+        });
+        return mock.submissionOf([]);
+      });
+      mock.attachments.prepareSubmit = prepareSubmit;
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(prepareSubmit).toHaveBeenCalledTimes(1));
+
+      // Not even the same words, typed again, are the start on its way.
+      fireEvent.change(textarea(), { target: { value: "first task, and" } });
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      act(() =>
+        writeReferences(key, [...readReferences(key), chip("thr_second", "Of the second")]),
+      );
+      await act(async () => answer());
+
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      const prompt = String(mock.createThread.mock.calls[0]?.[0]?.prompt ?? "");
+      expect(prompt).toContain("Of the first");
+      expect(prompt).not.toContain("Of the second");
     });
 
     it("stashes a refused recalled background start beside the draft, in a full list too", async () => {

@@ -141,6 +141,18 @@ impl LinearService {
         Ok(account)
     }
 
+    // Keep removal, reconnection and a project switch outside the send.
+    pub(crate) fn with_current<T>(
+        &self,
+        account: &LinearAccount,
+        project: Option<&LinearProjectTeam>,
+        send: impl FnOnce(bool) -> T,
+    ) -> T {
+        let accounts = self.accounts.read().unwrap_or_else(|e| e.into_inner());
+        let mappings = self.projects.read().unwrap_or_else(|e| e.into_inner());
+        send(accounts.contains(account) && project.is_none_or(|p| mappings.contains(p)))
+    }
+
     /// Forgets a connection, its key and every project choice that used it.
     pub fn remove(&self, account_id: &str) -> Result<(), ForgeServiceError> {
         {
@@ -332,7 +344,7 @@ impl LinearService {
             })
     }
 
-    fn mapping(&self, project_id: &str) -> Result<LinearProjectTeam, ForgeServiceError> {
+    pub(crate) fn mapping(&self, project_id: &str) -> Result<LinearProjectTeam, ForgeServiceError> {
         self.projects
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -455,7 +467,12 @@ mod tests {
                 team_name: "Engineering".into(),
             });
         }
+        let generation = service.list_accounts().remove(0);
+        let project = service.mapping("proj_1").unwrap();
+        assert!(service.with_current(&generation, Some(&project), |current| current));
         service.remove("lin_1").unwrap();
+        assert!(!service.with_current(&generation, None, |current| current));
+        assert!(!service.with_current(&generation, Some(&project), |current| current));
         assert!(service.project_teams().is_empty());
     }
 }

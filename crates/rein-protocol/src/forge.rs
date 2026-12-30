@@ -463,6 +463,10 @@ pub struct ForgePrSummary {
     pub checks: ForgeChecksState,
     /// Aggregate review state, when known.
     pub review: ForgeReviewState,
+    /// Some reviews could not be read. The verdict is not final.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reviews_incomplete: Option<bool>,
     /// Whether the PR is a draft.
     pub draft: bool,
 }
@@ -1178,6 +1182,7 @@ mod tests {
     #[test]
     fn pr_end_times_are_left_out_when_absent_and_default_when_missing() {
         let open = ForgePrSummary {
+            reviews_incomplete: None,
             repo: ForgeRepoRef {
                 forge: ForgeKind::GitHub,
                 base_url: "https://github.com".into(),

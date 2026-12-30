@@ -118,11 +118,14 @@ const unsavedKeys = new Set<string>();
 let prepared: Promise<void> | null = null;
 let webDb: Promise<IDBDatabase | null> | null = null;
 /**
- * The browser store's wrapping key: the key, `null` when there is none and
- * none could be made, or `undefined` when it could not be read. That last
- * one is never kept, so the next read asks again (ADR-100).
+ * The browser store's wrapping key, by the connection it was read through: the
+ * key, `null` when there is none and none could be made, or `undefined` when
+ * it could not be read. That last one is never kept, so the next call asks
+ * again (ADR-100). A connection opened after the first was closed reads its
+ * own: the browser may have emptied the store meanwhile, and a record sealed
+ * under a key that is no longer in it could never be read back.
  */
-let webKey: Promise<CryptoKey | null | undefined> | null = null;
+let webKeys = new WeakMap<IDBDatabase, Promise<CryptoKey | null | undefined>>();
 /**
  * The `?pair=` this page was opened with, stripped from the address bar and
  * never stored here: `preparePlatform` decodes it in full and only offers it
@@ -343,8 +346,9 @@ export function resetSecretStoreForTests(): void {
   unsavedKeys.clear();
   generations.clear();
   prepared = null;
+  lastOrder = 0;
   webDb = null;
-  webKey = null;
+  webKeys = new WeakMap();
   legacyTimeoutMs = LEGACY_DB_TIMEOUT_MS;
   bootPairing = null;
   bootDaemonLink = null;
@@ -648,6 +652,39 @@ function nextGeneration(key: string): number {
   return next;
 }
 
+/**
+ * Orders the writes and deletes of every tab of a browser by when they were
+ * asked for. The number is taken, for all tabs, before anything is awaited; a
+ * record keeps the one it was written with, and a cleared key the one it was
+ * cleared with. A try that comes late then sees, inside its own transaction,
+ * that a newer sign-in or sign-out was made meanwhile, and leaves it alone.
+ * `generations` does the same within this page alone.
+ */
+const ORDER_KEY = "rein.secrets.order";
+/** The highest number this page has seen, should `localStorage` lose it. */
+let lastOrder = 0;
+
+function seenOrder(order: number | undefined): void {
+  if (order !== undefined && order > lastOrder) lastOrder = order;
+}
+
+function nextOrder(): number {
+  // One page has the shells' keychains, and a store in memory, to itself.
+  if (secretShell() !== "web" || typeof indexedDB === "undefined") return 0;
+  try {
+    seenOrder(Number(window.localStorage.getItem(ORDER_KEY)) || 0);
+  } catch {
+    // This page's own order still holds.
+  }
+  lastOrder += 1;
+  try {
+    window.localStorage.setItem(ORDER_KEY, String(lastOrder));
+  } catch {
+    // As above.
+  }
+  return lastOrder;
+}
+
 /** Waits before each new try at a write the store refused (ADR-100). */
 const SAVE_RETRY_MS = [1_000, 4_000, 15_000] as const;
 let saveRetryMs: readonly number[] = SAVE_RETRY_MS;
@@ -661,13 +698,13 @@ export function setSaveRetryForTests(ms: readonly number[]): void {
  * Writes one value to the store; true once it is durable or superseded by a
  * newer write or delete, false when the store refused it.
  */
-async function writeOnce(key: string, value: string, own: number): Promise<boolean> {
+async function writeOnce(key: string, value: string, own: number, order: number): Promise<boolean> {
   if (generation(key) !== own) return true;
   if (secretShell() !== "web") return writeSlot(currentSlot(key), value);
   // No IndexedDB at all (the demo's opaque origin): memory is the store.
   if (typeof indexedDB === "undefined") return true;
   try {
-    await writeWebSecret(key, value, () => generation(key) === own);
+    await writeWebSecret(key, value, order, () => generation(key) === own);
     return true;
   } catch {
     return false;
@@ -678,7 +715,8 @@ async function persist(key: string, value: string): Promise<void> {
   if (hostedLeavesAlone(key)) return;
   // Synchronously, before any await, so a later delete supersedes this write.
   const own = nextGeneration(key);
-  if (await writeOnce(key, value, own)) {
+  const order = nextOrder();
+  if (await writeOnce(key, value, own, order)) {
     noteSaved(key);
     return;
   }
@@ -686,13 +724,13 @@ async function persist(key: string, value: string): Promise<void> {
   // the store is gone at the next start: a rotated sign-in lost that way
   // signs the app out (ADR-100). The store gets a few more tries in the
   // background; if it refuses them all, whoever listens says so.
-  void retrySave(key, value, own);
+  void retrySave(key, value, own, order);
 }
 
-async function retrySave(key: string, value: string, own: number): Promise<void> {
+async function retrySave(key: string, value: string, own: number, order: number): Promise<void> {
   for (const wait of saveRetryMs) {
     await new Promise((resolve) => setTimeout(resolve, wait));
-    if (await writeOnce(key, value, own)) {
+    if (await writeOnce(key, value, own, order)) {
       noteSaved(key);
       return;
     }
@@ -714,7 +752,8 @@ async function erase(key: string): Promise<void> {
   // Before any await: every write prepared earlier is now superseded, and one
   // whose transaction already opened commits before this delete's (IndexedDB
   // runs overlapping read-write transactions in the order they were created).
-  nextGeneration(key);
+  const own = nextGeneration(key);
+  const order = nextOrder();
   if (secretShell() !== "web") {
     await deleteSlot(currentSlot(key));
     // A 1.x copy that was never carried over must not come back.
@@ -728,11 +767,27 @@ async function erase(key: string): Promise<void> {
     return;
   }
   try {
-    await deleteWebSecret(key);
+    await deleteWebSecret(key, order);
   } catch {
-    // Ignore: a missing entry is not an error.
+    // Still stored, so it would be back at the next start.
+    void retryErase(key, own, order);
   }
   await eraseLegacyWebCopies(key);
+}
+
+/** Tries a delete the browser's store refused again, as a refused write is. */
+async function retryErase(key: string, own: number, order: number): Promise<void> {
+  for (const wait of saveRetryMs) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    // Written or cleared since: that call has the key now.
+    if (generation(key) !== own) return;
+    try {
+      await deleteWebSecret(key, order, () => generation(key) === own);
+      return;
+    } catch {
+      // The next try may find the store open.
+    }
+  }
 }
 
 /**
@@ -953,7 +1008,13 @@ type StoredRecord = {
   key: string;
   iv: Uint8Array;
   data: ArrayBuffer;
+  /** When it was asked for ({@link nextOrder}); older builds wrote none. */
+  order?: number;
 };
+
+/** When a key was last cleared, kept beside the wrapping key. */
+type ClearedRecord = { id: string; order: number };
+const clearedId = (key: string) => `cleared:${key}`;
 
 type WrapRecord = {
   id: string;
@@ -964,15 +1025,60 @@ function browserCrypto(): Crypto | null {
   return typeof globalThis.crypto === "undefined" ? null : globalThis.crypto;
 }
 
+/** The page's one connection to the secret database, opened when first needed. */
 function openWebDatabase(): Promise<IDBDatabase | null> {
-  webDb ??= openSecretDatabase(DB_NAME);
-  const opening = webDb;
-  // A database that could not be opened is tried again next time, not
-  // remembered as missing for the rest of the page load.
-  void opening.then((database) => {
-    if (database === null && webDb === opening) webDb = null;
+  if (webDb) return webDb;
+  const opening: Promise<IDBDatabase | null> = openSecretDatabase(DB_NAME).then((database) => {
+    // A database that could not be opened is tried again next time, not
+    // remembered as missing for the rest of the page load.
+    if (database === null) {
+      retireWebDatabase(opening);
+      return null;
+    }
+    // Closed by the browser (storage pressure, site data cleared, a tab left
+    // for days): the next call opens a new connection.
+    database.onclose = () => retireWebDatabase(opening);
+    // Another tab is upgrading or deleting the database: let it.
+    database.onversionchange = () => {
+      database.close();
+      retireWebDatabase(opening);
+    };
+    return database;
   });
+  webDb = opening;
   return opening;
+}
+
+/** Drops a connection that ended, unless another one took its place already. */
+function retireWebDatabase(opening: Promise<IDBDatabase | null>): void {
+  if (webDb === opening) webDb = null;
+}
+
+/** Whether a call failed because the connection it was made on is closed. */
+function isClosedConnection(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { name?: unknown }).name === "InvalidStateError"
+  );
+}
+
+/**
+ * Runs `work` on the secret database (null when it cannot be opened). A
+ * browser may close the connection without saying so; every later transaction
+ * on it then throws. `work` is run once more on a new connection, from the
+ * start, so it reads that one's wrapping key and asks again whether what it
+ * was about to write is still wanted.
+ */
+async function withWebDatabase<T>(work: (database: IDBDatabase | null) => Promise<T>): Promise<T> {
+  const opening = openWebDatabase();
+  try {
+    return await work(await opening);
+  } catch (error) {
+    if (!isClosedConnection(error)) throw error;
+    retireWebDatabase(opening);
+    return work(await openWebDatabase());
+  }
 }
 
 /**
@@ -1040,18 +1146,18 @@ function transactionDone(transaction: IDBTransaction): Promise<void> {
 async function wrappingKey(database: IDBDatabase): Promise<CryptoKey | null> {
   const cryptoApi = browserCrypto();
   if (!cryptoApi?.subtle) return null;
-  webKey ??= readOrCreateWrappingKey(database, cryptoApi);
-  const reading = webKey;
+  const reading = webKeys.get(database) ?? readOrCreateWrappingKey(database, cryptoApi);
+  webKeys.set(database, reading);
   const key = await reading;
-  if (key === undefined) {
-    // Unreadable now, not missing: the next read asks the database again.
-    if (webKey === reading) webKey = null;
-    return null;
-  }
-  return key;
+  // Unreadable now, not missing: the next call asks the database again.
+  if (key === undefined && webKeys.get(database) === reading) webKeys.delete(database);
+  return key ?? null;
 }
 
-/** The stored wrapping key, `null` when there is none, `undefined` when it can't be read. */
+/**
+ * The stored wrapping key, `null` when there is none, `undefined` when it
+ * can't be read. Throws on a closed connection, which a new one can answer.
+ */
 async function readWrappingKey(database: IDBDatabase): Promise<CryptoKey | null | undefined> {
   try {
     const transaction = database.transaction(META_STORE, "readonly");
@@ -1059,7 +1165,8 @@ async function readWrappingKey(database: IDBDatabase): Promise<CryptoKey | null 
       transaction.objectStore(META_STORE).get(WRAP_KEY_ID),
     );
     return existing?.key ?? null;
-  } catch {
+  } catch (error) {
+    if (isClosedConnection(error)) throw error;
     return undefined;
   }
 }
@@ -1084,10 +1191,19 @@ function readOrCreateWrappingKey(
         "decrypt",
       ]);
       const transaction = database.transaction(META_STORE, "readwrite");
-      transaction.objectStore(META_STORE).put({ id: WRAP_KEY_ID, key } satisfies WrapRecord);
+      const store = transaction.objectStore(META_STORE);
+      let kept = key;
+      // Another tab may have made one since the read above. The first stays:
+      // what is sealed under a key that was replaced is lost.
+      const made: IDBRequest<WrapRecord | undefined> = store.get(WRAP_KEY_ID);
+      made.onsuccess = () => {
+        if (made.result) kept = made.result.key;
+        else store.put({ id: WRAP_KEY_ID, key } satisfies WrapRecord);
+      };
       await transactionDone(transaction);
-      return key;
-    } catch {
+      return kept;
+    } catch (error) {
+      if (isClosedConnection(error)) throw error;
       return null;
     }
   })();
@@ -1096,9 +1212,15 @@ function readOrCreateWrappingKey(
 async function loadWebSecrets(): Promise<void> {
   // No IndexedDB at all is the memory-only store, not a failure.
   if (typeof indexedDB === "undefined") return;
-  const database = await openWebDatabase();
-  const key = database ? await wrappingKey(database) : null;
-  const values = database && key ? await decryptAll(database, key) : null;
+  const values = await withWebDatabase(async (database) => {
+    const key = database ? await wrappingKey(database) : null;
+    if (!database || !key) return null;
+    const meta = database.transaction(META_STORE, "readonly").objectStore(META_STORE);
+    for (const row of await requestResult<Partial<ClearedRecord>[]>(meta.getAll())) {
+      seenOrder(row.order);
+    }
+    return decryptAll(database, key);
+  }).catch(() => null);
   if (values === null) {
     // The store is there but could not be read: nothing in it counts as
     // absent until it can be (`getSecretStrict`, ADR-100).
@@ -1111,11 +1233,10 @@ async function loadWebSecrets(): Promise<void> {
 }
 
 /**
- * Every record in one secret database that `key` can open. A record that
- * fails to decrypt is skipped (and so stays where it is); a store that cannot
- * be read yields nothing.
+ * Every record in one secret database that `key` can open, or `null` when the
+ * store could not be read. A record that fails to decrypt is skipped (and so
+ * stays where it is). Throws on a closed connection.
  */
-/** Every record `key` can open, or `null` when the store could not be read. */
 async function decryptAll(
   database: IDBDatabase,
   key: CryptoKey,
@@ -1127,6 +1248,7 @@ async function decryptAll(
       transaction.objectStore(RECORD_STORE).getAll(),
     );
     for (const record of records) {
+      seenOrder(record.order);
       try {
         const plaintext = await browserCrypto()?.subtle?.decrypt(
           {
@@ -1143,7 +1265,8 @@ async function decryptAll(
         // skipped rather than failing the whole store.
       }
     }
-  } catch {
+  } catch (error) {
+    if (isClosedConnection(error)) throw error;
     // An unavailable database degrades to memory for this page load; the
     // caller knows it read nothing.
     return null;
@@ -1202,7 +1325,14 @@ async function moveLegacyWebSecrets(live: () => boolean): Promise<void> {
           // Lands only while start is still waiting and nothing wrote or
           // cleared the key meanwhile; checked again right before the write
           // transaction opens, after the encryption it awaited.
-          if (await writeWebSecret(name, value, () => live() && generation(name) === since)) {
+          if (
+            await writeWebSecret(
+              name,
+              value,
+              nextOrder(),
+              () => live() && generation(name) === since,
+            )
+          ) {
             done.add(oldName);
           } else if (generation(name) !== since) {
             // A newer write or a sign-out owns the key now.
@@ -1235,68 +1365,116 @@ async function readWebSecret(key: string): Promise<string | null> {
  * there is none, or `undefined` when the database can't be read now.
  */
 async function readWebSecretFromDisk(key: string): Promise<string | null | undefined> {
-  const database = await openWebDatabase();
-  if (!database) return undefined;
-  const wrapping = await wrappingKey(database);
-  if (!wrapping) return undefined;
   try {
-    const transaction = database.transaction(RECORD_STORE, "readonly");
-    const record = await requestResult<StoredRecord | undefined>(
-      transaction.objectStore(RECORD_STORE).get(key),
-    );
-    if (!record) return null;
-    const plaintext = await browserCrypto()?.subtle?.decrypt(
-      {
-        name: "AES-GCM",
-        iv: record.iv as BufferSource,
-        additionalData: new TextEncoder().encode(record.key),
-      },
-      wrapping,
-      record.data,
-    );
-    return plaintext ? new TextDecoder().decode(plaintext) : undefined;
+    return await withWebDatabase((database) => readWebRecord(database, key));
   } catch {
     return undefined;
   }
 }
 
-/**
- * Commits one encrypted record; throws when it could not be stored durably.
- *
- * `current` is asked once more right before the write transaction opens, with
- * no await in between; false there means the write was superseded, and it
- * resolves false without writing. Anything that supersedes it later creates
- * its own transaction afterwards, so it runs after this one.
- */
-async function writeWebSecret(
+async function readWebRecord(
+  database: IDBDatabase | null,
   key: string,
-  value: string,
-  current: () => boolean,
-): Promise<boolean> {
-  const database = await openWebDatabase();
-  const cryptoApi = browserCrypto();
-  if (!database || !cryptoApi?.subtle) {
-    throw new Error(i18n.t("shell:secureStorage.unavailable"));
-  }
-  const wrapping = await wrappingKey(database);
-  if (!wrapping) throw new Error(i18n.t("shell:secureStorage.unavailable"));
-  const iv = cryptoApi.getRandomValues(new Uint8Array(12));
-  const data = await cryptoApi.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(key) },
-    wrapping,
-    new TextEncoder().encode(value),
+): Promise<string | null | undefined> {
+  const subtle = browserCrypto()?.subtle;
+  if (!database || !subtle) return undefined;
+  const wrapping = await (webKeys.get(database) ?? readWrappingKey(database));
+  if (wrapping === undefined) return undefined;
+  const transaction = database.transaction(RECORD_STORE, "readonly");
+  const record = await requestResult<StoredRecord | undefined>(
+    transaction.objectStore(RECORD_STORE).get(key),
   );
-  if (!current()) return false;
-  const transaction = database.transaction(RECORD_STORE, "readwrite");
-  transaction.objectStore(RECORD_STORE).put({ key, iv, data } satisfies StoredRecord);
-  await transactionDone(transaction);
-  return true;
+  if (!record) {
+    // A store without its key never held anything, or was emptied by the
+    // browser under a page that still holds the secret. The second is no
+    // sign-out made in another tab, which leaves the key.
+    return wrapping === null && memory.has(key) ? undefined : null;
+  }
+  if (wrapping === null) return undefined;
+  const plaintext = await subtle.decrypt(
+    {
+      name: "AES-GCM",
+      iv: record.iv as BufferSource,
+      additionalData: new TextEncoder().encode(record.key),
+    },
+    wrapping,
+    record.data,
+  );
+  return new TextDecoder().decode(plaintext);
 }
 
-async function deleteWebSecret(key: string): Promise<void> {
-  const database = await openWebDatabase();
-  if (!database) return;
-  const transaction = database.transaction(RECORD_STORE, "readwrite");
-  transaction.objectStore(RECORD_STORE).delete(key);
+/**
+ * Runs `change` on the stores in one transaction, unless a write or a delete of
+ * `key` asked for after `order` landed first, in any tab, or `current` says no.
+ * Resolves whether it ran; throws when nothing could be stored durably.
+ */
+async function changeInOrder(
+  database: IDBDatabase,
+  key: string,
+  order: number,
+  current: () => boolean,
+  change: (records: IDBObjectStore, meta: IDBObjectStore) => void,
+): Promise<boolean> {
+  const transaction = database.transaction([RECORD_STORE, META_STORE], "readwrite");
+  const records = transaction.objectStore(RECORD_STORE);
+  const meta = transaction.objectStore(META_STORE);
+  let ran = false;
+  const cleared: IDBRequest<ClearedRecord | undefined> = meta.get(clearedId(key));
+  const there: IDBRequest<StoredRecord | undefined> = records.get(key);
+  there.onsuccess = () => {
+    const newest = Math.max(there.result?.order ?? 0, cleared.result?.order ?? 0);
+    seenOrder(newest);
+    if (newest > order || !current()) return;
+    change(records, meta);
+    ran = true;
+  };
   await transactionDone(transaction);
+  return ran;
+}
+
+/**
+ * Commits one encrypted record; throws when it could not be stored durably.
+ * Resolves false without writing when it was superseded: `current` turned
+ * false, or a newer write or delete of the key landed ({@link changeInOrder}).
+ */
+function writeWebSecret(
+  key: string,
+  value: string,
+  order: number,
+  current: () => boolean,
+): Promise<boolean> {
+  return withWebDatabase(async (database) => {
+    const cryptoApi = browserCrypto();
+    if (!database || !cryptoApi?.subtle) {
+      throw new Error(i18n.t("shell:secureStorage.unavailable"));
+    }
+    const wrapping = await wrappingKey(database);
+    if (!wrapping) throw new Error(i18n.t("shell:secureStorage.unavailable"));
+    const iv = cryptoApi.getRandomValues(new Uint8Array(12));
+    const data = await cryptoApi.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(key) },
+      wrapping,
+      new TextEncoder().encode(value),
+    );
+    return changeInOrder(database, key, order, current, (records) => {
+      records.put({ key, iv, data, order } satisfies StoredRecord);
+    });
+  });
+}
+
+/** Deletes one record, unless superseded as a write is; throws when it may still be stored. */
+function deleteWebSecret(
+  key: string,
+  order: number,
+  current: () => boolean = () => true,
+): Promise<void> {
+  return withWebDatabase(async (database) => {
+    // No IndexedDB at all: memory was the store.
+    if (typeof indexedDB === "undefined") return;
+    if (!database) throw new Error(i18n.t("shell:secureStorage.unavailable"));
+    await changeInOrder(database, key, order, current, (records, meta) => {
+      records.delete(key);
+      meta.put({ id: clearedId(key), order } satisfies ClearedRecord);
+    });
+  });
 }

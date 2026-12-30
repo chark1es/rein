@@ -3160,6 +3160,10 @@ pub enum ClientRequest {
     /// [`crate::ResponseBody::Transcription`], and deletes the recording
     /// unless something else already uses the same bytes.
     TranscribeAudio {
+        /// Never forward this recording to a generator, even after a settings change.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        local_only: bool,
         /// Content address of the uploaded recording.
         blob: AttachmentId,
         /// Folder it was dictated for: its project's preferred spellings go

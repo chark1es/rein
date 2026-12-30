@@ -2,10 +2,13 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ToolCall } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 import { closeThreadFind, getThreadFind, openThreadFind } from "./store";
 import { FIND_ROW_EVENT, ThreadFindBar } from "./ThreadFindBar";
+
+await ensureNamespaces(["thread"]);
 
 beforeAll(() => installPopupStubs());
 
@@ -101,6 +104,122 @@ describe("ThreadFindBar", () => {
     root.remove();
   });
 
+  it("reads out a search and a step, never a count that grew by itself (ADR-315)", async () => {
+    const root = document.createElement("div");
+    root.innerHTML = '<div class="q-stream"></div>';
+    const view = render(<ThreadFindBar threadId="th" turns={turns} root={root} />);
+    act(() => openThreadFind("th", "needle"));
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe("Match 1 of 3");
+
+    let changes = 0;
+    const observer = new MutationObserver((records) => {
+      changes += records.length;
+    });
+    observer.observe(status, { childList: true, characterData: true, subtree: true });
+    for (let index = 0; index < 5; index += 1) {
+      const more = message(301, "needle ".repeat(index + 1));
+      view.rerender(<ThreadFindBar threadId="th" turns={[...turns, more]} root={root} />);
+    }
+    await act(async () => undefined);
+    expect(screen.getByText("1 of 8")).toBeTruthy();
+    expect(changes).toBe(0);
+
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    expect(status.textContent).toBe("Match 2 of 8");
+    observer.disconnect();
+  });
+
+  it("leaves the reader where they scrolled while a reply streams", async () => {
+    const rows = recordRows();
+    const root = document.createElement("div");
+    root.innerHTML =
+      '<div class="q-stream"><div data-find-item="m2">the needle is here</div></div>';
+    document.body.append(root);
+    const view = render(<ThreadFindBar threadId="th" turns={turns} root={root} />);
+    act(() => openThreadFind("th", "needle"));
+    const field = screen.getByRole("textbox", { name: "Find in thread" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(rows.at(-1)).toBe(250);
+    const moves = rows.length;
+
+    // Each flush makes a new `turns`, here with one more match at its end.
+    for (const text of ["a needle", "a needle, another needle"]) {
+      view.rerender(
+        <ThreadFindBar threadId="th" turns={[...turns, message(301, text)]} root={root} />,
+      );
+    }
+    expect(screen.getByText("2 of 5")).toBeTruthy();
+    expect(rows).toHaveLength(moves);
+
+    // Older turns joined above: another number and row, the same match.
+    view.rerender(
+      <ThreadFindBar
+        threadId="th"
+        turns={[message(-2, "needle"), message(-1, "older"), ...turns]}
+        root={root}
+      />,
+    );
+    expect(screen.getByText("3 of 4")).toBeTruthy();
+    expect(rows).toHaveLength(moves);
+    // The next step goes on from there.
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(screen.getByText("4 of 4")).toBeTruthy();
+    expect(rows.at(-1)).toBe(302);
+    root.remove();
+  });
+
+  it("starts at the first match again for another query, and when opened again", () => {
+    render(<ThreadFindBar threadId="th" turns={turns} root={null} />);
+    act(() => openThreadFind("th", "needle"));
+    const field = screen.getByRole("textbox", { name: "Find in thread" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(screen.getByText("2 of 3")).toBeTruthy();
+    fireEvent.change(field, { target: { value: "the needle" } });
+    expect(screen.getByText("1 of 2")).toBeTruthy();
+    fireEvent.keyDown(field, { key: "Enter" });
+    act(() => closeThreadFind());
+    act(() => openThreadFind("th", "the needle"));
+    expect(screen.getByText("1 of 2")).toBeTruthy();
+  });
+
+  it("starts over after a query that found nothing", () => {
+    render(<ThreadFindBar threadId="th" turns={turns} root={null} />);
+    act(() => openThreadFind("th", "needle"));
+    const field = screen.getByRole("textbox", { name: "Find in thread" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(screen.getByText("3 of 3")).toBeTruthy();
+    fireEvent.change(field, { target: { value: "needlez" } });
+    expect(screen.getByText("No matches", { selector: ".q-find-count" })).toBeTruthy();
+    fireEvent.change(field, { target: { value: "needle" } });
+    expect(screen.getByText("1 of 3")).toBeTruthy();
+  });
+
+  it("steps on Cmd/Ctrl+G from the thread, and leaves it to a terminal", () => {
+    const root = document.createElement("main");
+    root.innerHTML =
+      '<div class="q-stream"><button>row</button></div><div class="terminal-surface"><textarea></textarea></div>';
+    document.body.append(root);
+    render(<ThreadFindBar threadId="th" turns={turns} root={root} />);
+    act(() => openThreadFind("th", "needle"));
+    const row = root.querySelector("button") as HTMLElement;
+    const press = (target: Element, shiftKey = false) =>
+      fireEvent.keyDown(target, { key: "g", code: "KeyG", ctrlKey: true, shiftKey });
+    // Taken: the browser's own find must not open.
+    expect(press(row)).toBe(false);
+    expect(screen.getByText("2 of 3")).toBeTruthy();
+    press(document.body);
+    expect(screen.getByText("3 of 3")).toBeTruthy();
+    press(row, true);
+    expect(screen.getByText("2 of 3")).toBeTruthy();
+    expect(press(root.querySelector("textarea") as Element)).toBe(true);
+    expect(screen.getByText("2 of 3")).toBeTruthy();
+    act(() => closeThreadFind());
+    expect(press(row)).toBe(true);
+    root.remove();
+  });
+
   it("selects the current match where the webview has no highlight API", async () => {
     // jsdom, like older WebKitGTK, has no CSS.highlights.
     expect((globalThis.CSS as unknown as { highlights?: unknown })?.highlights).toBeUndefined();
@@ -128,7 +247,7 @@ describe("ThreadFindBar", () => {
   it("says when nothing matches and closes on Escape", () => {
     render(<ThreadFindBar threadId="th" turns={turns} root={null} />);
     act(() => openThreadFind("th", "absent"));
-    expect(screen.getByText("No matches")).toBeTruthy();
+    expect(screen.getByText("No matches", { selector: ".q-find-count" })).toBeTruthy();
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Find in thread" }), { key: "Escape" });
     expect(getThreadFind().open).toBe(false);
     expect(screen.queryByRole("textbox", { name: "Find in thread" })).toBeNull();

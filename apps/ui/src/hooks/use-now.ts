@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { visibleInterval } from "@/lib/visibleInterval";
 
@@ -25,6 +25,40 @@ export function useNow(intervalMs: number | null = 30_000): number {
     return visibleInterval(() => setNow(Date.now()), intervalMs);
   }, [intervalMs]);
   return now;
+}
+
+/** The clock every {@link useClockText} reads: one timer, however many labels there are. */
+const labels = new Set<() => void>();
+let labelNow = 0;
+let stopLabels: (() => void) | null = null;
+
+function subscribeLabel(listener: () => void): () => void {
+  if (stopLabels === null) {
+    labelNow = Date.now();
+    stopLabels = visibleInterval(() => {
+      labelNow = Date.now();
+      for (const label of [...labels]) label();
+    }, 30_000);
+  }
+  labels.add(listener);
+  return () => {
+    labels.delete(listener);
+    if (labels.size > 0) return;
+    stopLabels?.();
+    stopLabels = null;
+  };
+}
+
+/**
+ * Words that depend on the time ("5m"), read again every half minute; the
+ * component draws again only when they changed. For a label in a long list,
+ * whose rows must not all redraw for the clock (ADR-296).
+ */
+export function useClockText(words: (now: number) => string): string {
+  // Before the first label subscribes, no timer has read the time yet.
+  return useSyncExternalStore(subscribeLabel, () =>
+    words(stopLabels === null ? Date.now() : labelNow),
+  );
 }
 
 /** The longest delay `setTimeout` keeps; a longer one fires at once. */

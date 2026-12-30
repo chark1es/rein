@@ -21,7 +21,7 @@ import type { TextGenerator, TextGeneratorId } from "@/gen";
 import { resetHostDictationForTests } from "./dictationStore";
 import { VoiceSettings } from "./VoiceSettings";
 
-await ensureNamespaces(["composer", "settings"]);
+await ensureNamespaces(["composer", "settings", "thread"]);
 
 function generator(id: string, kind: TextGenerator["kind"]): TextGenerator {
   return {

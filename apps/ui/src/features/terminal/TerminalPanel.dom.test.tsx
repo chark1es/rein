@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ProjectActionRun, TerminalInfo, TerminalShell } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 
 type ViewProps = {
@@ -128,6 +129,8 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { resetTerminalAttachesForTests, showTerminal } from "./attachQueue";
 import { TerminalPanel } from "./TerminalPanel";
+
+await ensureNamespaces(["thread"]);
 
 /** The app's global shortcut handler, as the shell mounts it. */
 function Shortcuts() {
@@ -324,7 +327,7 @@ describe("TerminalPanel", () => {
     const tab = await screen.findByRole("tab", { name: /cmd/ });
     expect(tab.textContent).not.toContain("\\");
     // The program's own title is only a tooltip.
-    await waitFor(() => expect(tab.getAttribute("title")).toContain("Administrator"));
+    await waitFor(() => expect(tab.getAttribute("aria-description")).toContain("Administrator"));
     expect(screen.getByText("~\\code", { exact: false })).toBeTruthy();
   });
 
@@ -479,7 +482,7 @@ describe("TerminalPanel", () => {
     fakes.silent = true;
     renderPanel();
     const tab = await screen.findByRole("tab");
-    expect(tab.getAttribute("title")).toMatch(/^Terminal/);
+    expect(tab.getAttribute("aria-description")).toMatch(/^Terminal/);
   });
 
   it("marks a closed shell on its named tab and clears the live indicator", async () => {
@@ -603,6 +606,28 @@ describe("TerminalPanel", () => {
       Element.prototype.scrollIntoView = original;
     }
   });
+  it("starts nothing while hidden, and a shell once it is shown", async () => {
+    const panel = (hidden: boolean) => (
+      <TerminalPanel
+        threadId="thread_1"
+        host="host_1"
+        cwd={"C:\\Users\\ada\\code"}
+        hidden={hidden}
+        onClose={() => {}}
+      />
+    );
+    const mounts = fakes.mounts;
+    const view = render(panel(true));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(fakes.requests.some((request) => request.type === "terminal_list")).toBe(false);
+    expect(fakes.mounts).toBe(mounts);
+    view.rerender(panel(false));
+    await screen.findByRole("tab", { name: /cmd/ });
+    expect(fakes.mounts).toBe(mounts + 1);
+  });
+
   it("moves focus from the terminal to its row with the focus-controls chord", async () => {
     render(
       <>
@@ -626,7 +651,7 @@ describe("TerminalPanel", () => {
     // The list says how to get back to it.
     const list = screen.getByRole("tablist", { name: "Terminals" });
     expect(list.getAttribute("aria-keyshortcuts")).toMatch(/^(Control|Meta)\+Shift\+F6$/);
-    expect(list.getAttribute("title")).toMatch(/F6 moves focus here from the terminal$/);
+    expect(list.getAttribute("aria-description")).toMatch(/F6 moves focus here from the terminal$/);
 
     // Focus in the active terminal's input: Tab is not the app's.
     // Only the active terminal's view is shown.

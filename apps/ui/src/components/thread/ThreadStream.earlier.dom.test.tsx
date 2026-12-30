@@ -43,6 +43,7 @@ vi.mock("@tanstack/react-virtual", () => ({
       return { index, start: PAD + index * ROW };
     },
     measureElement: () => undefined,
+    containerRef: () => undefined,
     scrollToIndex: mock.scrollToIndex,
     scrollToOffset: mock.scrollToOffset,
     scrollToEnd: () => undefined,
@@ -56,7 +57,7 @@ vi.mock("@tanstack/react-virtual", () => ({
 import { forgetStreamPlaces } from "@/lib/store/streamPlaces";
 import { ThreadStream } from "./ThreadStream";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 /** The callbacks of every IntersectionObserver the stream made. */
 const watchers: IntersectionObserverCallback[] = [];
@@ -263,6 +264,47 @@ describe("ThreadStream's earlier messages (ADR-229)", () => {
     rerender(view([...older, ...newest]));
     // turn_5 now starts four rows lower; the view moves with it.
     expect(mock.scrollToOffset).toHaveBeenCalledWith(130 + 4 * ROW);
+  });
+
+  it.each([
+    ["find", () => new CustomEvent("rein:find-row", { detail: { threadId: "thread_1", row: 1 } })],
+    ["a turn shortcut", () => new CustomEvent("rein:turn", { detail: { direction: -1 } })],
+  ])("stops putting the reader back once %s moves them", (_name, move) => {
+    let frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame));
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      frames[id - 1] = () => undefined;
+    });
+    const runFrames = () =>
+      act(() => {
+        const due = frames;
+        frames = [];
+        for (const frame of due) frame(0);
+      });
+    mock.log = { earlier: 40 };
+    const props = { threadId: "thread_1", summary, pending: [], onReply: () => undefined };
+    const newest = ["turn_5", "turn_6", "turn_7"].map(turnNamed);
+    const { container, rerender } = render(<ThreadStream {...props} turns={newest} />);
+    const scroller = container.querySelector(".q-stream") as HTMLElement;
+    Object.defineProperty(scroller, "scrollHeight", { value: 5_000, configurable: true });
+    Object.defineProperty(scroller, "clientHeight", { value: 500, configurable: true });
+    scroller.scrollTop = 130;
+    fireEvent.keyDown(scroller, { key: "PageUp" });
+    rerender(<ThreadStream {...props} turns={[...newest]} />);
+    runFrames();
+
+    const older = ["turn_1", "turn_2"].map(turnNamed);
+    rerender(<ThreadStream {...props} turns={[...older, ...newest]} />);
+    mock.scrollToOffset.mockClear();
+    runFrames();
+    // Still settling, as long as nobody asked for another place.
+    expect(mock.scrollToOffset).toHaveBeenCalled();
+
+    act(() => void window.dispatchEvent(move()));
+    expect(mock.scrollToIndex).toHaveBeenCalled();
+    mock.scrollToOffset.mockClear();
+    for (let frame = 0; frame < 10; frame += 1) runFrames();
+    expect(mock.scrollToOffset).not.toHaveBeenCalled();
   });
 
   it("leaves the place alone while following the end", () => {

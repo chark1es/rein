@@ -208,7 +208,7 @@
   white-space: nowrap;
 }
 .q-bw-find .q-ibtn[aria-disabled="true"] {
-  opacity: 0.4;
+  opacity: var(--disabled-opacity);
 }
 
 .q-bw-body {

@@ -21,6 +21,7 @@
     "pickAnother": "別のファイルを選ぶ",
     "deletedOnDisk": "このファイルはディスク上で削除されました。",
     "changedOnDisk": "編集中に、このファイルがディスク上で変更されました。",
+    "otherBranch": "この編集は {{from}} で始めたものです。フォルダーは現在 {{to}} にあります。",
     "reload": "再読み込み",
     "keepMine": "自分のバージョンを残す",
     "reloadKept": "{{path}} に新しく入力した内容は残しました",
@@ -213,7 +214,9 @@
     "elsewhere_other": "{{count, number}} 件のコメントは別の差分の対象に属するため、書かれた対象と一緒にここに表示しています。",
     "hidden_other": "{{count, number}} 件のコメントは、この差分に表示されていない行にあります。",
     "added_other": "{{count, number}} 件のレビューコメントを下書きに追加しました",
-    "addedBody": "コンポーザーで送信を押すと送信されます。"
+    "addedBody": "コンポーザーで送信を押すと送信されます。",
+    "sentElsewhere": "別のウィンドウで送信済みです",
+    "sentElsewhereBody": "これらのコメントはそのウィンドウの下書きにあるか、そこで削除されました。"
   },
   "workspace": {
     "filter": "{{name}} を絞り込む",

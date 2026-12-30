@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { renderHook } from "@testing-library/react";
 import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,7 +18,13 @@ import type {
 } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
+import { forgetLongRefused, forgetSavedThreads } from "@/lib/store/cache/instance";
+import { resetKeptWorkForTests, useUnsentWork } from "@/lib/store/cache/keptWork";
+import { endRefusals, noteAccepted, noteRefusal, REFUSED_KEEP_MS } from "@/lib/store/refusals";
+import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
+import { reachDaemon } from "@/test/workOwner";
 
+import { otherBranchOf } from "./keptEdits";
 import {
   DIFF_REFRESH_MS,
   type IdeSession,
@@ -55,6 +62,8 @@ const state = vi.hoisted(() => ({
   readsWhenSent: false,
   /** A file's text on disk, when a test needs more than `<path>\n`. */
   files: {} as Record<string, string>,
+  /** Files that are not text any more: a read has no content for them. */
+  binary: new Set<string>(),
   /** The files a folder lists, by its path; `null` once it is gone. */
   folders: {} as Record<string, string[] | null>,
   /** Tells the hook that a watch is back after changes nobody sent. */
@@ -221,13 +230,14 @@ function listing(path: string): FsListing {
 
 function file(path: string): FsFileContent {
   const content = state.files[path] ?? `${path}\n`;
+  const binary = state.binary.has(path);
   return {
     path,
-    content,
+    content: binary ? null : content,
     etag: state.checkEtags ? `etag of ${content}` : `etag-${path}`,
     encoding: "utf-8",
     size_bytes: content.length,
-    binary: false,
+    binary,
     truncated: false,
     bytes_base64: null,
     bytes_omitted: null,
@@ -386,6 +396,7 @@ beforeEach(() => {
   state.readsWhenSent = false;
   beforeRedraw = null;
   state.files = {};
+  state.binary.clear();
   state.folders = {};
   state.missed = null;
   state.ends.clear();
@@ -2635,6 +2646,69 @@ describe("watcher batches and searches (ADR-209)", () => {
     expect(latest?.state.search.results).toEqual([]);
   });
 
+  describe("a search that is refined", () => {
+    const match = (path: string) => ({ path, line_number: 1, column: 1, preview: path });
+    const run = (query: string) =>
+      act(async () => {
+        await latest?.runSearch({ query, regex: false, caseSensitive: false, glob: null });
+      });
+    const batch = (search_id: string, paths: string[], done: boolean) =>
+      act(async () => {
+        const results = paths.map(match);
+        const event = { type: "fs_search_batch", search_id, results, done, truncated: false };
+        for (const listener of [...state.listeners]) listener({ event });
+      });
+    const shown = () => {
+      const search = latest?.state.search;
+      return { paths: search?.results.map((each) => each.path), stale: search?.stale };
+    };
+    const held = { paths: ["old.ts"], stale: true };
+
+    beforeEach(async () => {
+      await mount();
+      await run("foo");
+      await batch("search-1", ["old.ts"], true);
+      expect(shown()).toEqual({ paths: ["old.ts"], stale: false });
+    });
+
+    it("keeps the last matches until its own arrive, and never mixes them", async () => {
+      await run("foobar");
+      expect(shown()).toEqual(held);
+      await batch("search-1", ["late.ts"], false);
+      await batch("search-2", [], false);
+      expect(shown()).toEqual(held);
+      await batch("search-2", ["new.ts"], false);
+      expect(shown()).toEqual({ paths: ["new.ts"], stale: false });
+      await batch("search-2", ["more.ts"], true);
+      expect(shown()).toEqual({ paths: ["new.ts", "more.ts"], stale: false });
+    });
+
+    it.each([
+      ["finds nothing", () => batch("search-2", [], true)],
+      ["is stopped", () => act(async () => latest?.stopSearch())],
+      [
+        "loses its connection",
+        async () =>
+          act(() => {
+            for (const end of [...state.ends]) end();
+          }),
+      ],
+    ])("lets them go when it %s", async (_how, end) => {
+      await run("foobar");
+      expect(shown()).toEqual(held);
+      await end();
+      expect(shown()).toEqual({ paths: [], stale: false });
+      expect(latest?.state.search.running).toBe(false);
+    });
+
+    it("lets them go when it is refused", async () => {
+      state.fail = { type: "fs_search", error: new Error("bad pattern") };
+      await run("foo(");
+      expect(shown()).toEqual({ paths: [], stale: false });
+      expect(latest?.state.search.error).not.toBeNull();
+    });
+  });
+
   it("coming back to a workspace left mid-search shows no stuck spinner", async () => {
     const home = workspace.path;
     await mount();
@@ -2715,5 +2789,294 @@ describe("watcher batches and searches (ADR-209)", () => {
     });
     expect(cancels()).toEqual(["search-1", "search-2"]);
     expect(latest?.state.search.running).toBe(false);
+  });
+});
+
+describe("unsaved edits are kept on this device (ADR-309)", () => {
+  const tab = (path: string) => latest?.state.tabs.tabs.find((entry) => entry.path === path);
+  const writes = () => state.requests.filter((request) => request.type === "fs_write");
+  let idb: FakeIndexedDb;
+  const rows = () =>
+    [...(idb.rows("rein-kept-work", "work")?.keys() ?? [])].map((key) => String(key));
+
+  /** What was asked of the database has been answered, and drawn. */
+  const settled = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+  /** Opens a file and types in it. */
+  async function edit(path: string, disk: string, mine: string): Promise<void> {
+    state.files[path] = disk;
+    if (!latest) await mount();
+    await act(async () => latest?.openFile(path));
+    await waitFor(() => tab(path)?.loading === false);
+    await act(async () => latest?.setTabContent(path, mine));
+  }
+
+  /** The connections' hellos after a page is opened. */
+  let hello: () => void;
+
+  /** The page goes, with everything in its memory, and the IDE is opened again. */
+  async function reload(): Promise<void> {
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    for (const root of roots) act(() => root.unmount());
+    roots = [];
+    ideCacheForTests().clear();
+    await resetKeptWorkForTests();
+    hello();
+    state.requests = [];
+    latest = null;
+    await mount();
+    await settled();
+  }
+
+  /** Whether the browser would ask before the page is left. */
+  function asks(): boolean {
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+
+  beforeEach(async () => {
+    ideCacheForTests().clear();
+    // What the last case left waiting never reaches this one's database.
+    await resetKeptWorkForTests();
+    localStorage.clear();
+    idb = fakeIndexedDb();
+    vi.stubGlobal("indexedDB", idb.factory);
+    workspace.computer = null;
+    state.checkEtags = true;
+    hello = () => void reachDaemon("journal:a");
+    hello();
+  });
+
+  afterEach(() => {
+    endRefusals(() => true);
+    delete workspace.branch;
+    delete workspace.computer;
+    vi.unstubAllGlobals();
+  });
+
+  it("brings an edit back after a reload, and saves it over the file it was made on", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    await edit("b.ts", "two\n", "mine too\n");
+    await reload();
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    expect(tab("b.ts")?.content).toBe("mine too\n");
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
+    await waitFor(() => tab("a.ts")?.unsettled === false);
+    expect(latest?.state.external).toEqual({});
+    expect(writes()).toEqual([]);
+
+    await act(async () => expect(await latest?.saveTab("a.ts")).toBe(true));
+    expect(state.files["a.ts"]).toBe("mine\n");
+    await reload();
+    // The IDE opens a first file by itself, which is this one: as it is on disk.
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+    expect(tab("b.ts")?.content).toBe("mine too\n");
+    expect(rows()).toEqual([expect.stringContaining("b.ts")]);
+  });
+
+  it("does not take opening the IDE for a change of what it brings back", async () => {
+    const kept = () => [...(idb.rows("rein-kept-work", "workIndex")?.values() ?? [])];
+    await edit("a.ts", "one\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    const [before] = kept();
+    expect(before).toMatchObject({ kind: "ide-edit" });
+    for (let opened = 0; opened < 2; opened += 1) {
+      await reload();
+      expect(tab("a.ts")?.content).toBe("mine\n");
+    }
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    // The same row, so its 30 days run from the last change.
+    expect(kept()).toEqual([before]);
+  });
+
+  it("never writes over a file that changed since: it says so, and a save asks", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    state.files["a.ts"] = "agent\n";
+    await reload();
+    await waitFor(() => latest?.state.external["a.ts"] === "modified");
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    await act(async () => expect(await latest?.saveTab("a.ts")).toBe(false));
+    expect(latest?.state.conflict).toMatchObject({ mine: "mine\n", theirs: "agent\n" });
+    expect(state.files["a.ts"]).toBe("agent\n");
+  });
+
+  it("knows its own text on disk, saved just before the page went", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    state.files["a.ts"] = "mine\n";
+    await reload();
+    await waitFor(() => tab("a.ts")?.unsettled === false);
+    expect(latest?.state.external).toEqual({});
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+    await settled();
+    expect(rows()).toEqual([]);
+  });
+
+  it("does not take a file that is not text any more for an emptied one", async () => {
+    await edit("a.ts", "one\n", "");
+    state.files["a.ts"] = "PNG";
+    state.binary.add("a.ts");
+    await reload();
+    await waitFor(() => latest?.state.external["a.ts"] === "modified");
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
+    await act(async () => expect(await latest?.saveTab("a.ts")).toBe(false));
+    expect(state.files["a.ts"]).toBe("PNG");
+  });
+
+  it("does not bring back an edit that was given up", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    expect(rows()).toHaveLength(1);
+    await act(async () => latest?.confirmClose("a.ts"));
+    await settled();
+    expect(rows()).toEqual([]);
+  });
+
+  it("brings edits back once a late connection says whose they are", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    hello = () => undefined;
+    await reload();
+    await waitFor(() => tab("a.ts")?.loading === false);
+    expect(tab("a.ts")?.content).toBe("one\n");
+    act(() => void reachDaemon("journal:a"));
+    await settled();
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
+  });
+
+  it("keeps them apart from the same path on another computer", async () => {
+    hello = () => {
+      reachDaemon("journal:a", "machine:m_1");
+      reachDaemon("journal:b", "machine:m_2");
+    };
+    hello();
+    workspace.computer = "machine:m_1";
+    await edit("a.ts", "one\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    workspace.computer = "machine:m_2";
+    await reload();
+    await waitFor(() => tab("a.ts")?.loading === false);
+    expect(tab("a.ts")?.content).toBe("one\n");
+    expect(rows()).toHaveLength(1);
+  });
+
+  it("treats an edit whose original was dropped as a conflict, on any file", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    await edit("b.ts", "two\n", "\n");
+    await act(async () => latest?.setTabContent("b.ts", ""));
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    act(() => noteRefusal("local", { name: "", host: null }, Date.now() - REFUSED_KEEP_MS));
+    await act(async () => forgetLongRefused());
+    await settled();
+    // Neither shown nor in memory while it refuses.
+    expect(ideCacheForTests().holdsEdits()).toBe(false);
+    act(() => noteAccepted("local"));
+    await reload();
+    await waitFor(() => latest?.state.external["a.ts"] === "modified");
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    expect(tab("b.ts")?.content).toBe("");
+    expect(isDirtyTab(tab("b.ts") ?? null)).toBe(true);
+    await act(async () => expect(await latest?.saveTab("a.ts")).toBe(false));
+    expect(latest?.state.conflict).toMatchObject({ mine: "mine\n", theirs: "one\n" });
+    expect(state.files["a.ts"]).toBe("one\n");
+  });
+
+  it("closes an edit the person threw away while its computer refused", async () => {
+    await edit("a.ts", "one\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    act(() => noteRefusal("local", { name: "", host: null }));
+    const { result } = renderHook(() => useUnsentWork("local"));
+    await settled();
+    expect(result.current.unsent).toMatchObject([{ about: "a.ts", text: "mine\n" }]);
+    act(() => result.current.discard(result.current.unsent[0]?.id ?? ""));
+    await settled();
+    expect(rows()).toEqual([]);
+    expect(tab("a.ts")).toBeUndefined();
+  });
+
+  it("knows the branch an edit was begun on, and says so on another one", async () => {
+    const key = () => latest?.state.workspaceKey ?? null;
+    workspace.branch = "main";
+    await edit("a.ts", "one\n", "mine\n");
+    expect(otherBranchOf(key(), "a.ts", workspace.branch)).toBeNull();
+    workspace.branch = "feature";
+    await reload();
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    expect(otherBranchOf(key(), "a.ts", workspace.branch)).toBe("main");
+    expect([...(idb.rows("rein-kept-work", "work")?.values() ?? [])]).toMatchObject([
+      { more: { branch: "main" } },
+    ]);
+    // Typing on does not make it an edit of this branch, and saving ends it.
+    await act(async () => latest?.setTabContent("a.ts", "mine too\n"));
+    await reload();
+    expect(otherBranchOf(key(), "a.ts", workspace.branch)).toBe("main");
+    await act(async () => expect(await latest?.saveTab("a.ts")).toBe(true));
+    expect(otherBranchOf(key(), "a.ts", workspace.branch)).toBeNull();
+  });
+
+  it("forgets them at sign-out, and writes none of them back", async () => {
+    workspace.computer = "machine:m_1";
+    reachDaemon("journal:a", "machine:m_1");
+    await edit("a.ts", "one\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    expect(rows()).toHaveLength(1);
+    await act(async () => forgetSavedThreads());
+    await settled();
+    expect(rows()).toEqual([]);
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    expect(rows()).toEqual([]);
+    expect(tab("a.ts")).toBeUndefined();
+  });
+
+  it("asks before the page is left only when an edit cannot be kept", async () => {
+    await edit("a.ts", "one\n", "one\n");
+    expect(asks()).toBe(false);
+    await act(async () => latest?.setTabContent("a.ts", "mine\n"));
+    // Not written yet; asking writes it.
+    expect(asks()).toBe(true);
+    await settled();
+    expect(asks()).toBe(false);
+
+    idb.failWrites("rein-kept-work", "work");
+    await act(async () => latest?.setTabContent("a.ts", "mine, longer\n"));
+    await settled();
+    expect(asks()).toBe(true);
+    await settled();
+    expect(asks()).toBe(true);
+    idb.allowWrites("rein-kept-work", "work");
+    await settled();
+    expect(asks()).toBe(false);
+
+    await act(async () => latest?.confirmClose("a.ts"));
+    await settled();
+    // A file for secrets is never put in web storage.
+    await edit(".env", "KEY=a\n", "KEY=b\n");
+    asks();
+    await settled();
+    expect(asks()).toBe(true);
+    expect(rows()).toEqual([]);
+    // Nor is a key under another name.
+    const key = `-----BEGIN ${"EC"} PRIVATE KEY-----`;
+    await edit("notes.txt", `${key}\n`, `${key}\nmore\n`);
+    asks();
+    await settled();
+    expect(rows()).toEqual([]);
+    await act(async () => latest?.confirmClose("notes.txt"));
+    await act(async () => expect(await latest?.saveTab(".env")).toBe(true));
+    expect(asks()).toBe(false);
   });
 });

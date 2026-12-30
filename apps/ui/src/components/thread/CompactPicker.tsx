@@ -10,6 +10,7 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from "@/components/ui/menu";
+import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
 /** One choice: a harness, a configured agent, a host. */
@@ -87,25 +88,28 @@ export function CompactPicker({
 
   return (
     <Menu open={open} onOpenChange={setOpen}>
-      <MenuTrigger
-        className={cn(triggerClassName, "min-w-0 shrink")}
-        disabled={disabled || offered.length === 0}
-        aria-label={`${label}: ${visible}`}
-        title={text}
-        data-picker={kind}
-      >
-        {leading}
-        <span className={cn("min-w-0 truncate", !shown && "text-muted-foreground")}>{visible}</span>
-        {chevron === "right" ? (
-          <ChevronRightIcon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
-        ) : (
-          <ChevronDownIcon
-            className={cn("q-icon s14 shrink-0", open && "q-rot180")}
-            strokeWidth={1.5}
-            aria-hidden
-          />
-        )}
-      </MenuTrigger>
+      <Tip lazy label={text}>
+        <MenuTrigger
+          className={cn(triggerClassName, "min-w-0 shrink")}
+          disabled={disabled || offered.length === 0}
+          aria-label={`${label}: ${visible}`}
+          data-picker={kind}
+        >
+          {leading}
+          <span className={cn("min-w-0 truncate", !shown && "text-muted-foreground")}>
+            {visible}
+          </span>
+          {chevron === "right" ? (
+            <ChevronRightIcon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
+          ) : (
+            <ChevronDownIcon
+              className={cn("q-icon s14 shrink-0", open && "q-rot180")}
+              strokeWidth={1.5}
+              aria-hidden
+            />
+          )}
+        </MenuTrigger>
+      </Tip>
       <MenuContent side={side} align={align} className="w-56">
         <MenuRadioGroup value={value} onValueChange={(next: string) => onChange(next)}>
           {offered.map((group, index) => (

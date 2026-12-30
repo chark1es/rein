@@ -1,3 +1,5 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
 import "./workflows.css";
 
 import {
@@ -24,10 +26,12 @@ import {
 import { type FormEvent, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { PhoneBackButton, PhoneLargeTitle, PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { Markdown } from "@/components/thread/Markdown";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { Tip } from "@/components/ui/tooltip";
 import { describeSchedule } from "@/features/schedules/scheduleForm";
 import type {
   ProtoError,
@@ -43,7 +47,8 @@ import type {
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { formatDateTime, formatDuration, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatDateTime, i18n } from "@/lib/i18n";
+import { formatDuration, formatRelativeTime } from "@/lib/i18n/durations";
 import { goUp } from "@/lib/platform/goBack";
 import { navigate, openThread, useApp } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
@@ -1002,25 +1007,26 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
                 </button>
               ) : null}
               {summary.subject ? (
-                <button
-                  type="button"
-                  className="q-wf-link"
-                  title={t("filter.showSame")}
-                  onClick={() => show({ tags: [], subject: summary.subject ?? null })}
-                >
-                  {summary.subject}
-                </button>
+                <Tip lazy label={t("filter.showSame")}>
+                  <button
+                    type="button"
+                    className="q-wf-link"
+                    onClick={() => show({ tags: [], subject: summary.subject ?? null })}
+                  >
+                    {summary.subject}
+                  </button>
+                </Tip>
               ) : null}
               {summary.tags?.map((tag) => (
-                <button
-                  key={tag}
-                  type="button"
-                  className="q-wf-link"
-                  title={t("filter.showSame")}
-                  onClick={() => show({ tags: [tag], subject: null })}
-                >
-                  #{tag}
-                </button>
+                <Tip lazy key={tag} label={t("filter.showSame")}>
+                  <button
+                    type="button"
+                    className="q-wf-link"
+                    onClick={() => show({ tags: [tag], subject: null })}
+                  >
+                    #{tag}
+                  </button>
+                </Tip>
               ))}
             </div>
           ) : null}
@@ -1203,7 +1209,7 @@ function StepRow({ step }: { step: WorkflowStepRun }) {
               aria-expanded={open}
               onClick={() => setOpen((value) => !value)}
             >
-              {open ? t("run.hideOutput") : t("run.showOutput")}
+              <SwapLabel labels={[t("run.showOutput"), t("run.hideOutput")]} on={open} />
             </button>
           ) : null}
         </div>

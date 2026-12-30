@@ -61,6 +61,33 @@ describe("a command's output", () => {
     expect(plainOutput("| \b\b/ \b\bdone")).toBe("done");
   });
 
+  it("moves to a tab stop in a redrawn line, and leaves what it passes", () => {
+    expect(plainOutput("lint:   FAIL\r\tPASS\n")).toBe("lint:   PASS\n");
+    expect(plainOutput("lint:\tFAIL\r\tPASS\n")).toBe("lint:   PASS\n");
+    expect(plainOutput("a\tb\tc\r\t\tC")).toBe("a       b       C");
+    // Past the end of the line, a tab is room for what follows it, or nothing.
+    expect(plainOutput("ab\rAB\tC")).toBe("AB      C");
+    expect(plainOutput("ab\r\t")).toBe("ab");
+    expect(plainOutput(`a\tb\r\t${ESC}[Kc`)).toBe("a       c");
+    expect(styled(`lint:   ${ESC}[31mFAIL${ESC}[39m\r\t${ESC}[32mPASS${ESC}[39m`)).toEqual([
+      "green:PASS",
+    ]);
+  });
+
+  it("keeps the tabs of a line written once", () => {
+    const row = "name\tsize\tkind\n";
+    expect(plainOutput(`10%\r50%\n${row}`)).toBe(`50%\n${row}`);
+    expect(plainOutput(`${ESC}[32mok${ESC}[39m\t1\t2\r\n`)).toBe("ok\t1\t2\n");
+  });
+
+  it("redraws a long row of tabs in one pass over it", () => {
+    const cells = 20_000;
+    const row = (cell: string) => Array.from({ length: cells }, () => cell).join("\t");
+    const { text } = ansiOutput(`${row("old")}\r${row("new")}`);
+    expect(text.length).toBe((cells - 1) * 8 + 3);
+    expect(text).not.toContain("old");
+  });
+
   it("follows a block redrawn in place", () => {
     const frame = (n: number) => `a ${n}\nb ${n}\n`;
     const up = `${ESC}[2A${ESC}[0J`;

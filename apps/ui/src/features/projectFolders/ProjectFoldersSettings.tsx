@@ -1,3 +1,4 @@
+import { Tip } from "@/components/ui/tooltip";
 import "./projectFolders.css";
 
 import { FolderGit2Icon, FolderIcon, XIcon } from "lucide-react";
@@ -126,18 +127,21 @@ export function ProjectFoldersSettings({
                       onCheckedChange={(checked) => change(folder.id, { included: checked })}
                     />
                   </label>
-                  <button
-                    type="button"
-                    className="q-ibtn"
-                    disabled={saving}
-                    aria-label={t("projectFolders.remove", { name: folder.name })}
-                    title={t("projectFolders.remove", { name: folder.name })}
-                    onClick={() =>
-                      void save(view.folders.filter((other) => other.id !== folder.id).map(toInput))
-                    }
-                  >
-                    <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                  </button>
+                  <Tip label={t("projectFolders.remove", { name: folder.name })}>
+                    <button
+                      type="button"
+                      className="q-ibtn"
+                      disabled={saving}
+                      aria-label={t("projectFolders.remove", { name: folder.name })}
+                      onClick={() =>
+                        void save(
+                          view.folders.filter((other) => other.id !== folder.id).map(toInput),
+                        )
+                      }
+                    >
+                      <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                    </button>
+                  </Tip>
                 </div>
               </li>
             );

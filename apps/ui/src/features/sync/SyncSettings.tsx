@@ -16,7 +16,7 @@ import { EachComputer, type SettingsComputer } from "@/features/settingsScope/Sc
 import type { VaultItem, VaultStatus, VaultTrustAsk } from "@/gen";
 import { readBootConfig } from "@/lib/client/config";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { formatRelativeTime } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { settingsPath } from "@/lib/settings";
 import { navigate } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
@@ -37,8 +37,13 @@ function answeredHere(): boolean {
 }
 
 export function SyncSettings() {
-  const { t } = useTranslation("sync");
+  const { t } = useTranslation(["sync", "common"]);
   const on = useVaultSwitch((value) => value.on);
+  // The switch's own group stands above the computers when it is off, so they
+  // wait until the account has said, or could not.
+  const known = useVaultSwitch(
+    (value) => value.on !== null || value.unavailable !== null || value.error !== null,
+  );
   useEffect(() => {
     void loadVaultSwitch();
   }, []);
@@ -66,7 +71,13 @@ export function SyncSettings() {
           </div>
         </div>
       ) : null}
-      <EachComputer>{(part) => <ComputerSync part={part} />}</EachComputer>
+      {known ? (
+        <EachComputer>{(part) => <ComputerSync part={part} />}</EachComputer>
+      ) : (
+        <LoadingState label={t("common:loading")}>
+          <SkeletonFields rows={2} />
+        </LoadingState>
+      )}
     </div>
   );
 }

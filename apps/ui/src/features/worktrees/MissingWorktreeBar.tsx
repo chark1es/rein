@@ -1,8 +1,8 @@
 import { FolderGit2Icon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { describeError } from "@/features/git-actions/chain";
 import { type GitActionsApi, gitActionsApi } from "@/features/git-actions/store";
 import { openMoveThread, useThreadExtras } from "@/features/threads/extras";
@@ -138,11 +138,14 @@ export function MissingWorktreeBar({
             disabled={restoring}
             onClick={() => void attemptTo(() => git.restoreWorktree(threadId, commit))}
           >
-            {restoring
-              ? t("missingWorktree.restoring")
-              : commit
-                ? t("missingWorktree.recreate")
-                : t("missingWorktree.restore")}
+            <SwapLabel
+              labels={[
+                t("missingWorktree.restore"),
+                t("missingWorktree.restoring"),
+                t("missingWorktree.recreate"),
+              ]}
+              on={restoring ? 1 : commit ? 2 : 0}
+            />
           </button>
         ) : null}
         {interrupted ? (

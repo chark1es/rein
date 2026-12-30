@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { formatTokens } from "@/lib/format";
 import { formatNumber } from "@/lib/i18n";
 
@@ -98,7 +99,7 @@ export function RecapFigure({
     <div className="q-recap-figure">
       {table ? <MonthTable review={review} /> : <Ribbon review={review} highlight={highlight} />}
       <button type="button" className="q-btn ghost" onClick={() => setTable(!table)}>
-        {table ? t("chart.viewChart") : t("chart.viewTable")}
+        <SwapLabel labels={[t("chart.viewTable"), t("chart.viewChart")]} on={table} />
       </button>
     </div>
   );

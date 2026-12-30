@@ -15,7 +15,10 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 }));
 
 import { closeCustomSnooze, openCustomSnooze } from "@/features/threads/customSnooze";
+import { ensureNamespaces } from "@/lib/i18n";
 import { CustomSnoozeDialog } from "./CustomSnoozeDialog";
+
+await ensureNamespaces(["dialogs"]);
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });

@@ -20,6 +20,13 @@ export type StoredSetting<T> = {
    */
   update(change: (latest: T) => T): T;
   /**
+   * The same, all or nothing: a change storage refuses is not made here
+   * either, and the answer is false. For words a person must not believe kept.
+   */
+  save(change: (latest: T) => T): boolean;
+  /** Whether what this tab shows is stored; not after a change was refused. */
+  isStored(): boolean;
+  /**
    * Takes up a newer stored value before a change is checked against it.
    * Compares as JSON, so only for plain values.
    */
@@ -69,6 +76,19 @@ export function storedSetting<T>(options: {
       onChange();
       return value;
     },
+    save(change) {
+      const next = change(unsaved ? value : read());
+      try {
+        writeFreeingSpares(write, next);
+      } catch {
+        return false;
+      }
+      value = next;
+      unsaved = false;
+      onChange();
+      return true;
+    },
+    isStored: () => !unsaved,
     sync() {
       if (unsaved) return;
       const stored = read();

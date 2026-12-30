@@ -10,22 +10,25 @@
 //!   ending, not its text: a CRLF conversion changes no line;
 //! - a last line with no newline after it differs from the same text with one,
 //!   as in git: adding or removing the final newline changes that line;
-//! - shared lines at both ends are matched first, then the middle is aligned
-//!   with Myers' algorithm under the same edit budget as the pane; past the
-//!   budget every middle line counts as removed and added.
+//! - shared lines at both ends are matched first. Lines unique to one side
+//!   cost no search budget. If aligning the remaining lines still exceeds
+//!   the budget, every middle line counts as removed and added.
+
+use std::collections::HashSet;
 
 /// The most added plus removed lines the aligner looks for in the middle.
 const MAX_EDITS: usize = 2_000;
 /// Line comparisons the aligner may spend, about (old + new lines) × edits.
 const MAX_WORK: usize = 50_000_000;
+/// Try a small edit before building sets for a long, mostly unchanged file.
+const QUICK_EDITS: usize = 16;
 
 /// Whether `edits` (added plus removed lines, from git) is certain to be within
 /// the pane's edit budget for sides of at most `before_bytes` and `after_bytes`.
 ///
-/// Past its budget the pane stops aligning and counts every middle line as
-/// removed and added, so a count from git is only the pane's count while it
-/// stays inside the budget. A side has at most one line more than it has
-/// bytes, which bounds the line count without reading the file.
+/// This is conservative. Without reading the file we cannot tell how many
+/// lines can be skipped before alignment. A side has at most one line more
+/// than it has bytes, which bounds the line count.
 pub fn within_budget(edits: u64, before_bytes: u64, after_bytes: u64) -> bool {
     let lines = before_bytes.saturating_add(after_bytes).saturating_add(2);
     let budget = (MAX_EDITS as u64).min((MAX_WORK as u64 / lines).max(1));
@@ -88,14 +91,45 @@ pub fn count_lines(before: Option<&str>, after: Option<&str>) -> (u32, u32) {
     }
 }
 
-/// The length of the shortest edit script (Myers, 1986), or `None` past the
-/// pane's budget.
+fn budget(size: usize) -> usize {
+    size.min(MAX_EDITS).min((MAX_WORK / size).max(1))
+}
+
+fn candidates<'a>(lines: &'a [String], other: &[String]) -> Vec<&'a String> {
+    let possible: HashSet<_> = other.iter().collect();
+    lines.iter().filter(|key| possible.contains(*key)).collect()
+}
+
+/// The pane restores each skipped line at its original position. For the
+/// distance we only need their number, regardless of how Myers breaks ties.
 fn edit_distance(a: &[String], b: &[String]) -> Option<usize> {
     let (n, m) = (a.len(), b.len());
     if n == 0 || m == 0 {
         return Some(n + m);
     }
-    let max = (n + m).min(MAX_EDITS).min((MAX_WORK / (n + m)).max(1));
+    let max = budget(n + m);
+    if let Some(d) = myers(a, b, max.min(QUICK_EDITS)) {
+        return Some(d);
+    }
+    let left = candidates(a, b);
+    if left.is_empty() {
+        return Some(n + m);
+    }
+    let right = candidates(b, a);
+    let size = left.len() + right.len();
+    let forced = n + m - size;
+    if forced == 0 && max <= QUICK_EDITS {
+        return None;
+    }
+    myers(&left, &right, budget(size)).map(|d| d + forced)
+}
+
+/// The length of the shortest edit script (Myers, 1986), or `None` past the budget.
+fn myers<T: Eq>(a: &[T], b: &[T], max: usize) -> Option<usize> {
+    let (n, m) = (a.len(), b.len());
+    if n.abs_diff(m) > max {
+        return None;
+    }
     let offset = max + 1;
     let mut v = vec![0usize; 2 * max + 3];
     for d in 0..=max {
@@ -145,6 +179,18 @@ mod tests {
 mod shared_fixture {
     use super::count_lines;
 
+    fn side(value: &serde_json::Value) -> Option<String> {
+        match value {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(text) => Some(text.clone()),
+            _ => {
+                let runs: Vec<(String, usize)> =
+                    serde_json::from_value(value.clone()).expect("text runs");
+                Some(runs.into_iter().map(|(text, n)| text.repeat(n)).collect())
+            }
+        }
+    }
+
     /// The same cases `diff.test.ts` checks against the pane's diff.
     #[test]
     fn agrees_with_the_review_pane_fixture() {
@@ -154,13 +200,14 @@ mod shared_fixture {
         let cases = fixture["cases"].as_array().expect("cases");
         assert!(!cases.is_empty());
         for case in cases {
-            let side = |key: &str| case[key].as_str();
+            let before = side(&case["before"]);
+            let after = side(&case["after"]);
             let expected = (
                 case["added"].as_u64().expect("added") as u32,
                 case["removed"].as_u64().expect("removed") as u32,
             );
             assert_eq!(
-                count_lines(side("before"), side("after")),
+                count_lines(before.as_deref(), after.as_deref()),
                 expected,
                 "{}",
                 case["name"]
@@ -168,9 +215,8 @@ mod shared_fixture {
         }
     }
 
-    /// Past the edit budget both sides fall back to "all removed, all added".
     #[test]
-    fn a_huge_rewrite_counts_every_middle_line() {
+    fn no_lines_in_common_counts_every_middle_line() {
         let before: String = (0..3_000).map(|index| format!("old {index}\n")).collect();
         let after: String = (0..3_000).map(|index| format!("new {index}\n")).collect();
         assert_eq!(count_lines(Some(&before), Some(&after)), (3_000, 3_000));

@@ -151,17 +151,14 @@ pub fn status_map(workspace: &Path) -> StatusMap {
         let x = part[0] as char;
         let y = part[1] as char;
         let rel = String::from_utf8_lossy(&part[3..]).into_owned();
-        let mut rel = strip_prefix(&rel, &prefix);
-        if rel.is_empty() {
-            continue;
-        }
+        let rel = strip_prefix(&rel, &prefix);
         if (x == 'R' || x == 'C') && parts.peek().is_some() {
             // `-z` puts the original path next; the current path is the one we
             // key the badge on.
             let _original = parts.next();
         }
-        if y == ' ' && (x == 'R' || x == 'C') {
-            rel = rel.trim_start_matches('/').to_owned();
+        if rel.is_empty() {
+            continue;
         }
         if let Some(status) = parse_xy(x, y) {
             statuses.insert(rel, status);
@@ -290,7 +287,8 @@ fn strip_prefix(path: &str, prefix: &str) -> String {
         return path.to_owned();
     }
     path.strip_prefix(prefix)
-        .map(|rest| rest.trim_start_matches('/').to_owned())
+        .and_then(|rest| rest.strip_prefix('/'))
+        .map(str::to_owned)
         .unwrap_or_default()
 }
 
@@ -437,6 +435,14 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(head_facts(root.path()), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn badges_belong_only_to_the_exact_workspace_subdirectory() {
+        assert_eq!(strip_prefix("appfoo", "app"), "");
+        assert_eq!(strip_prefix("app2/foo", "app"), "");
+        assert_eq!(strip_prefix("app/foo", "app"), "foo");
+        assert_eq!(strip_prefix("app/foo", ""), "app/foo");
     }
 
     #[test]

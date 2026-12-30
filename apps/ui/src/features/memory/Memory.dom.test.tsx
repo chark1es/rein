@@ -41,6 +41,7 @@ vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => screenSize.phone }
 vi.mock("@/features/remote/ownDaemon", () => ({ useOwnDaemon: () => null }));
 
 import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
+import { saveMemorySettings } from "./changes";
 import { MemoryPage } from "./MemoryPage";
 import { type MemorySave, MemorySavedRow, memorySave } from "./MemorySavedRow";
 import { MemoryLabsGroup, MemorySettingsForm } from "./MemorySettings";
@@ -49,12 +50,11 @@ import {
   getMemoryState,
   loadMemorySettings,
   resetMemoryStoreForTests,
-  saveMemorySettings,
   setMemoryRequesterForTests,
 } from "./store";
 import { ThreadMemoryPanel } from "./ThreadMemory";
 
-await ensureNamespaces(["memory", "sidebar"]);
+await ensureNamespaces(["memory", "sidebar", "thread"]);
 
 let backend: MockMemory;
 let requests: MemoryRequest[];
@@ -287,6 +287,16 @@ describe("a memory's detail", () => {
     expect(card.textContent).toContain("fmt failed in CI");
     fireEvent.click(within(card).getByRole("button", { name: "Accept" }));
     await waitFor(() => expect(getMemoryState().items.mem_02?.body).toContain("cargo fmt"));
+  });
+
+  it("never hands the buttons of one note to the next one's", async () => {
+    await turnOn();
+    const view = render(<MemoryPage path="/memory/mem_04" />);
+    await screen.findByRole("heading", { name: "Generated bindings come from the protocol test" });
+    const before = screen.getByRole("button", { name: "Delete" });
+    view.rerender(<MemoryPage path="/memory/mem_05" />);
+    await screen.findByRole("heading", { name: /Relay reconnects/ });
+    expect(screen.getByRole("button", { name: "Delete" })).not.toBe(before);
   });
 
   it("pins and archives from the header", async () => {

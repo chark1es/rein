@@ -8,6 +8,7 @@ import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage
 import type {
   AcpAgent,
   HarnessModelCatalog,
+  HarnessVersionInfo,
   ResponseBody,
   ScheduleDraft,
   ScheduleRun,
@@ -21,7 +22,7 @@ import { installPopupStubs } from "@/test/popups";
 import { SchedulesSettings } from "./SchedulesSettings";
 import { resetSchedulesStore, setSchedulesRequesterForTests } from "./store";
 
-await ensureNamespaces(["dialogs", "settings"]);
+await ensureNamespaces(["dialogs", "settings", "thread"]);
 
 function task(patch: Partial<ScheduleTask> = {}): ScheduleTask {
   return {
@@ -116,6 +117,18 @@ describe("scheduled tasks settings", () => {
     expect(screen.getByText(/Daily at 09:00/)).toBeTruthy();
     expect(screen.getByText(/Next /)).toBeTruthy();
     expect(screen.getByText(/Never run/)).toBeTruthy();
+  });
+
+  it("says why the tasks could not be read where they would stand, under their heading", async () => {
+    setSchedulesRequesterForTests(() => Promise.reject(new Error("the disk is full")));
+    render(<SchedulesSettings />);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("the disk is full");
+    expect(alert.closest(".q-group")).toBe(
+      screen.getByRole("heading", { name: "Tasks" }).closest(".q-group"),
+    );
+    // Not known to be empty, so not said.
+    expect(screen.queryByText(/No scheduled tasks yet/)).toBeNull();
   });
 
   it("runs a task now and shows the fresh outcome", async () => {
@@ -667,5 +680,128 @@ describe("scheduled tasks settings", () => {
     expect(screen.queryByRole("switch", { name: "Pause Nightly review" })).toBeNull();
     expect(screen.getByText(/Paused/)).toBeTruthy();
     expect(screen.getByText(/Failed /)).toBeTruthy();
+  });
+
+  describe("an editor left open", () => {
+    const other = task({
+      task_id: "sch_2",
+      name: "Weekly digest",
+      prompt: "Write the digest.",
+      created_at: "2026-11-21T10:00:00.000Z",
+    });
+    const field = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
+    const type = (label: string, value: string) =>
+      fireEvent.change(field(label), { target: { value } });
+    const press = (name: string) =>
+      act(async () => {
+        fireEvent.click(screen.getByRole("button", { name }));
+      });
+    const edit = (name: string) => act(() => pickAction(name, `Edit ${name}`));
+
+    /** The computer's tasks, which a test changes as another device would. */
+    async function open(tasks: ScheduleTask[]) {
+      const computer = { tasks, saved: [] as ScheduleDraft[], hold: null as Promise<void> | null };
+      setSchedulesRequesterForTests(async (request) => {
+        if (request.type === "list_schedules") return { type: "schedules", tasks: computer.tasks };
+        if (request.type !== "update_schedule" && request.type !== "create_schedule") {
+          return { type: "ack" };
+        }
+        computer.saved.push(request.task);
+        await computer.hold;
+        const id = request.type === "update_schedule" ? request.task_id : "sch_new";
+        const known = computer.tasks.find((each) => each.task_id === id);
+        const next = { ...(known ?? task({ task_id: id })), ...request.task } as ScheduleTask;
+        computer.tasks = [...computer.tasks.filter((each) => each !== known), next];
+        return { type: "schedule_task", task: next };
+      });
+      render(<SchedulesSettings />);
+      if (tasks[0]) await screen.findByText(tasks[0].name);
+      return computer;
+    }
+
+    it("does not switch a task on again that was paused elsewhere", async () => {
+      const computer = await open([task()]);
+      await edit("Nightly review");
+      type("Task name", "Morning review");
+      // Paused on another device, with no word of it here.
+      computer.tasks = [task({ enabled: false })];
+      await press("Save task");
+      expect(computer.saved).toHaveLength(1);
+      expect(computer.saved[0]).toMatchObject({ name: "Morning review", enabled: false });
+    });
+
+    it("asks before it replaces a prompt written elsewhere, and keeps this one", async () => {
+      const computer = await open([task()]);
+      await edit("Nightly review");
+      type("Prompt", "Mine.");
+      computer.tasks = [task({ prompt: "Theirs." })];
+      await press("Save task");
+      expect(computer.saved).toHaveLength(0);
+      expect(screen.getByRole("alert").textContent).toContain("Prompt");
+      expect(field("Prompt").value).toBe("Mine.");
+      await press("Save task");
+      expect(computer.saved[0]?.prompt).toBe("Mine.");
+      expect(screen.queryByLabelText("Prompt")).toBeNull();
+    });
+
+    it("stays when the save of the one before it comes back", async () => {
+      const computer = await open([task(), other]);
+      let answer = () => {};
+      computer.hold = new Promise((resolve) => {
+        answer = resolve;
+      });
+      await edit("Nightly review");
+      type("Prompt", "First.");
+      await press("Save task");
+      await edit("Weekly digest");
+      type("Prompt", "Half a thou");
+      await act(async () => answer());
+      expect(field("Prompt").value).toBe("Half a thou");
+      expect(field("Task name").value).toBe("Weekly digest");
+    });
+
+    it("stays for the same task too, once it was closed and opened again", async () => {
+      const computer = await open([task()]);
+      let answer = () => {};
+      computer.hold = new Promise((resolve) => {
+        answer = resolve;
+      });
+      await edit("Nightly review");
+      type("Prompt", "First.");
+      await press("Save task");
+      await press("Cancel");
+      await edit("Nightly review");
+      type("Prompt", "Second.");
+      await act(async () => answer());
+      expect(field("Prompt").value).toBe("Second.");
+    });
+
+    it("keeps what is written while a new task is created, and saves it to that task", async () => {
+      const claude = { harness: "claude_code", installed: "1.0.0", update_available: false };
+      resetHarnessStoreForTests({
+        rows: [claude as unknown as HarnessVersionInfo],
+        loaded: true,
+        agentsLoaded: true,
+      });
+      const computer = await open([]);
+      await press("New task");
+      type("Task name", "Triage");
+      type("Workspace path", "/w");
+      type("Model", "m");
+      type("Prompt", "First.");
+      let answer = () => {};
+      computer.hold = new Promise((resolve) => {
+        answer = resolve;
+      });
+      await press("Save task");
+      expect(computer.saved).toHaveLength(1);
+      type("Prompt", "First, and more.");
+      await act(async () => answer());
+      expect(field("Prompt").value).toBe("First, and more.");
+      await press("Save task");
+      expect(computer.tasks).toHaveLength(1);
+      expect(computer.tasks[0]?.prompt).toBe("First, and more.");
+      resetHarnessStoreForTests();
+    });
   });
 });

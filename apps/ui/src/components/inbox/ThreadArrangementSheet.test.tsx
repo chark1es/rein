@@ -15,7 +15,10 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 
 import { closeArrange, openArrange } from "@/features/threads/arrange";
 import { setWorkingSection } from "@/features/threads/settings";
+import { ensureNamespaces } from "@/lib/i18n";
 import { planArrangeMove, ThreadArrangementSheet } from "./ThreadArrangementSheet";
+
+await ensureNamespaces(["dialogs"]);
 
 const ROW = 50;
 
@@ -180,7 +183,7 @@ describe("Arrange threads sheet", () => {
     store.setState({
       ...state,
       threadLifecycle: 3,
-      dropOverlay: null,
+      pendingPatches: {},
       threads: Object.fromEntries([p1, a1, a2, s1, z1].map((row) => [row.thread_id, row])),
     });
     // Rows top to bottom, `ROW` pixels each, in document order; the list at 0.

@@ -200,7 +200,7 @@ describe("ModelSelector", () => {
     const trigger = screen.getByRole("button", { name: /^Model:/ });
     expect(trigger.textContent).toContain("Model A");
     expect(trigger.textContent).toContain("High");
-    expect(trigger.getAttribute("title")).toBe("Claude Code · Model A · High");
+    expect(trigger.getAttribute("aria-description")).toBe("Claude Code · Model A · High");
   });
 
   it("opens on the chosen harness; another harness's model picks both", async () => {

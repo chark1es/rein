@@ -35,8 +35,9 @@
 }
 .q-fv ul > li {
   display: flex;
-  width: 92px;
-  max-width: 100%;
+  flex: 1 1 60px;
+  min-width: 0;
+  max-width: 92px;
   flex-direction: column-reverse;
   align-items: center;
   gap: 5px;
@@ -99,4 +100,18 @@
 .q-fv > li[data-newest] .v {
   color: var(--accent-tx);
   font-weight: 600;
+}
+/* Whose version nobody has said yet stands beside the line, not on it. */
+.q-fv > li[data-unheard] .v {
+  display: flex;
+  height: 38px;
+  align-items: center;
+  justify-content: center;
+}
+.q-fv > li[data-unheard] .v::before,
+.q-fv > li[data-unheard] .v::after {
+  content: none;
+}
+.q-fv > li[data-unheard] + li .v::before {
+  inset-inline-start: 50%;
 }

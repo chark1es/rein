@@ -16,9 +16,19 @@ import {
   TerminalIcon,
   WorkflowIcon,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type MouseEvent,
+  memo,
+  type UIEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { useLatest } from "@/hooks/use-latest";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import type { ComposerCommandIcon } from "@/lib/composerCommands";
 import {
@@ -117,32 +127,51 @@ function emptyText(
   return t("menu.noCommands");
 }
 
-function MenuRow({
-  row,
-  id,
-  active,
-  onSelect,
-  onHighlight,
-}: {
+/** Rows drawn at first, and added as the list nears its end. */
+export const MENU_PAGE = 50;
+/** How near its end the list draws more, in px. */
+const MENU_PAGE_MARGIN = 200;
+
+type MenuRowProps = {
   row: ComposerMenuRow;
-  id: string;
+  /** Its place among all rows, drawn or not. */
+  index: number;
+  listId: string;
   active: boolean;
-  onSelect: () => void;
-  onHighlight: () => void;
-}) {
+  /** How many rows there are, when not all are drawn. */
+  total: number | undefined;
+  onSelect: (index: number) => void;
+  onPoint: (index: number, event: MouseEvent) => void;
+};
+
+/**
+ * One row. Memoised: a move of the highlight redraws the row it left and the
+ * one it reached, however many skills a harness lists.
+ */
+const MenuRow = memo(function MenuRow({
+  row,
+  index,
+  listId,
+  active,
+  total,
+  onSelect,
+  onPoint,
+}: MenuRowProps) {
+  const option = {
+    type: "button",
+    role: "option",
+    id: `${listId}-option-${index}`,
+    "aria-selected": active,
+    "aria-setsize": total,
+    "aria-posinset": total === undefined ? undefined : index + 1,
+    onMouseMove: (event: MouseEvent) => onPoint(index, event),
+    onMouseDown: (event: MouseEvent) => event.preventDefault(),
+    onClick: () => onSelect(index),
+  } as const;
   if (row.kind === "file") {
     const { directory, name } = splitPath(row.path);
     return (
-      <button
-        type="button"
-        role="option"
-        id={id}
-        aria-selected={active}
-        className="q-comp-menu-item"
-        onMouseEnter={onHighlight}
-        onMouseDown={(event) => event.preventDefault()}
-        onClick={onSelect}
-      >
+      <button {...option} className="q-comp-menu-item">
         <FileIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
         <span className="q-mono truncate">
           <span className="q-faint">{directory}</span>
@@ -155,15 +184,9 @@ function MenuRow({
   const mono = row.kind === "entity" && (row.entity === "slash" || row.entity === "skill");
   return (
     <button
-      type="button"
-      role="option"
-      id={id}
-      aria-selected={active}
+      {...option}
       className="q-comp-menu-item q-comp-menu-cmd"
       data-entity={row.kind === "entity" ? row.entity : undefined}
-      onMouseEnter={onHighlight}
-      onMouseDown={(event) => event.preventDefault()}
-      onClick={onSelect}
     >
       <Icon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
       <span className={mono ? "q-mono shrink-0" : "truncate"}>{row.label}</span>
@@ -173,7 +196,7 @@ function MenuRow({
       {row.hint ? <span className="q-comp-menu-hint truncate">{row.hint}</span> : null}
     </button>
   );
-}
+});
 
 function menuLabel(t: TFunction<["composer", "common"]>, kind: ComposerMenuKind): string {
   return kind === "file"
@@ -247,11 +270,44 @@ export function ComposerMenu({
   const [placement, setPlacement] = useState<PopoverPlacement | null>(null);
   /** The measured sheet geometry on a phone, or null before layout. */
   const [sheet, setSheet] = useState<PhoneSheetGeometry | null>(null);
+  // A long list is drawn a page at a time, and always as far as the highlight.
+  const listKey = `${kind}\u0000${query}`;
+  const [drawn, setDrawn] = useState({ list: listKey, count: MENU_PAGE });
+  const wanted = Math.max(
+    drawn.list === listKey ? drawn.count : MENU_PAGE,
+    Math.ceil((activeIndex + 1) / MENU_PAGE) * MENU_PAGE,
+  );
+  const shown = wanted < rows.length ? rows.slice(0, wanted) : rows;
+  const total = shown === rows ? undefined : rows.length;
+  const onListScroll = (event: UIEvent<HTMLDivElement>) => {
+    const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+    if (total === undefined || scrollHeight - scrollTop - clientHeight > MENU_PAGE_MARGIN) return;
+    setDrawn({ list: listKey, count: wanted + MENU_PAGE });
+  };
+  const handlers = useLatest({ onSelect, onHighlight, activeIndex });
+  const select = useCallback((index: number) => handlers.current.onSelect(index), []);
+  /** The highlight came from the pointer: its row is under it, and stays there. */
+  const pointed = useRef(false);
+  /** Where the pointer last was, on the screen. */
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  // A pointer that moved picks the row. One at rest does not: rows that open or
+  // scroll under it would otherwise change what Enter inserts. Some browsers
+  // report that as a move to the same place, so the first report says only
+  // where the pointer is; `movementX` is not filled in everywhere.
+  const point = useCallback((index: number, event: MouseEvent) => {
+    const before = pointer.current;
+    const now = { x: event.screenX, y: event.screenY };
+    pointer.current = now;
+    if (before === null || (before.x === now.x && before.y === now.y)) return;
+    if (handlers.current.activeIndex === index) return;
+    pointed.current = true;
+    handlers.current.onHighlight(index);
+  }, []);
   // Rows of one group sit in a group (a fieldset) named by its heading, as in
   // the APG grouped listbox: the heading is not an option, so the highlighted
   // index still counts rows only, and a screen reader names the group.
   const runs: { group: string | undefined; start: number; rows: ComposerMenuRow[] }[] = [];
-  rows.forEach((row, index) => {
+  shown.forEach((row, index) => {
     const last = runs[runs.length - 1];
     if (last && row.group && last.group === row.group) last.rows.push(row);
     else runs.push({ group: row.group, start: index, rows: [row] });
@@ -262,11 +318,13 @@ export function ComposerMenu({
       return (
         <MenuRow
           key={`${row.kind}:${row.id}`}
-          id={`${listId}-option-${index}`}
           row={row}
+          index={index}
+          listId={listId}
           active={index === activeIndex}
-          onSelect={() => onSelect(index)}
-          onHighlight={() => onHighlight(index)}
+          total={total}
+          onSelect={select}
+          onPoint={point}
         />
       );
     });
@@ -286,14 +344,20 @@ export function ComposerMenu({
     ];
   });
 
-  // Follow the highlight with the keyboard: a long list must show the row it
-  // is about to insert.
+  // Follow the highlight with the keyboard, and back to the best match for a
+  // new query: a long list must show the row it is about to insert. Not for a
+  // row the pointer picked, or a half-hidden one would slide from under it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `query` is a trigger
   useEffect(() => {
+    if (pointed.current) {
+      pointed.current = false;
+      return;
+    }
     const active = listRef.current?.querySelector<HTMLElement>(
       `[id="${listId}-option-${activeIndex}"]`,
     );
     active?.scrollIntoView?.({ block: "nearest" });
-  }, [activeIndex, listId]);
+  }, [activeIndex, query, listId]);
 
   // Measure the popover before placing it: long paths make it wider than the
   // viewport guess, and a tall list near the top has to flip below the caret.
@@ -427,6 +491,7 @@ export function ComposerMenu({
           aria-label={label}
           id={listId}
           ref={listRef}
+          onScroll={onListScroll}
         >
           {rows.length > 0 ? rowsView : emptyView}
         </div>
@@ -451,7 +516,14 @@ export function ComposerMenu({
 
   return (
     <div ref={menuRef} className="q-comp-menu" style={style}>
-      <div className="q-comp-menu-list" role="listbox" aria-label={label} id={listId} ref={listRef}>
+      <div
+        className="q-comp-menu-list"
+        role="listbox"
+        aria-label={label}
+        id={listId}
+        ref={listRef}
+        onScroll={onListScroll}
+      >
         {rows.length > 0 ? rowsView : emptyView}
       </div>
       {note ? <p className="q-comp-menu-note">{note}</p> : null}

@@ -1,15 +1,16 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { rebind } from "@/lib/keybindingLabels";
 import { resetAllBindings, resetBinding } from "@/lib/keybindings";
+import { stubPopupApis } from "@/test/popups";
 
 import { SettingsPage } from "./SettingsPage";
 
-await ensureNamespaces(["settings", "commands"]);
+await ensureNamespaces(["settings", "commands", "thread", "library"]);
 
 afterEach(async () => {
   cleanup();
@@ -85,7 +86,20 @@ describe("Settings → Shortcuts when a default chord is taken", () => {
 });
 
 describe("Settings → Shortcuts reset", () => {
-  it("names the chord a reset would actually give", () => {
+  beforeAll(stubPopupApis);
+
+  /** What the button's tip says once the keyboard reaches it. */
+  const tipOf = async (button: HTMLElement) => {
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    await act(async () => button.focus());
+    const tip = await screen.findByRole("tooltip");
+    // It adds to the button's own name, and the browser's title is not there too.
+    expect(button.getAttribute("aria-describedby")?.split(" ")).toContain(tip.id);
+    expect(button.hasAttribute("title")).toBe(false);
+    return tip.textContent;
+  };
+
+  it("names the chord a reset would actually give", async () => {
     rebind("terminal.focusControls", "mod+shift+f9");
     rebind("sidebar.toggle", "mod+shift+f6");
     render(<SettingsPage section="shortcuts" />);
@@ -93,10 +107,10 @@ describe("Settings → Shortcuts reset", () => {
     const reset = screen.getByRole("button", {
       name: "Reset Focus terminal controls to Ctrl+Shift+F7",
     });
-    expect(reset.getAttribute("title")).toBe("Reset to Ctrl+Shift+F7");
+    expect(await tipOf(reset)).toBe("Reset to Ctrl+Shift+F7");
   });
 
-  it("says Reset to default when a reset would leave it unset", () => {
+  it("says Reset to default when a reset would leave it unset", async () => {
     rebind("terminal.focusControls", "mod+shift+f9");
     rebind("sidebar.toggle", "mod+shift+f6");
     rebind("panel.toggle", "mod+shift+f7");
@@ -105,6 +119,6 @@ describe("Settings → Shortcuts reset", () => {
     const reset = screen.getByRole("button", {
       name: "Reset Focus terminal controls to default",
     });
-    expect(reset.getAttribute("title")).toBe("Reset to default");
+    expect(await tipOf(reset)).toBe("Reset to default");
   });
 });

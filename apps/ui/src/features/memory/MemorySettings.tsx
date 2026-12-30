@@ -1,3 +1,4 @@
+import { SwapText } from "@/components/common/SwapLabel";
 import "@/styles/memory.css";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -5,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button } from "@/components/ui/button";
-import { SkeletonFields } from "@/components/ui/skeleton";
+import { LoadingAnnouncement, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
   type FieldSpec,
@@ -17,6 +18,7 @@ import {
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import { type ScopeComputer, useResolvedSettingsScope } from "@/features/settingsScope/scope";
+import { useReadWhileOnline } from "@/features/settingsScope/sectionLink";
 import type {
   MemoryDeleteScope,
   MemorySettingsUpdate,
@@ -31,17 +33,11 @@ import { formatDateTime, formatNumber } from "@/lib/i18n";
 import { settingsPath } from "@/lib/settings";
 import { connectedMachines, navigate, pushToast, useApp } from "@/lib/store/appStore";
 import { AutoMemoryField, AutoMemoryQuestion } from "./AutoMemoryPrompt";
+import { memorySettingsResource, type ScopedMemorySettings, setMemoryEnabled } from "./changes";
 import { storageSize } from "./labels";
 import { MemoryTransferRows } from "./MemoryTransfer";
 import { openMemory } from "./routes";
-import {
-  loadMemorySettings,
-  memorySettingsResource,
-  type ScopedMemorySettings,
-  sendMemoryTo,
-  setMemoryEnabled,
-  useMemory,
-} from "./store";
+import { loadMemorySettings, sendMemoryTo, useMemory } from "./store";
 
 const CORE_BUDGETS = [400, 800, 1200, 2000];
 const RELEVANT_BUDGETS = [500, 1000, 1500, 3000];
@@ -93,7 +89,9 @@ export function MemoryLabsGroup() {
           {errorWords(error).message}
         </p>
       ) : null}
-      <p className="q-field-note">{enabled ? t("labs.onNote") : t("labs.offNote")}</p>
+      <p className="q-field-note">
+        <SwapText texts={[t("labs.offNote"), t("labs.onNote")]} on={enabled} />
+      </p>
       {frontName ? (
         <p className="q-field-note">{t("labs.onComputer", { computer: frontName })}</p>
       ) : null}
@@ -168,7 +166,11 @@ export function MemorySettingsForm() {
           memoryOff={scoped.unused}
         />
       )}
-      <EachComputer>{(part) => <ComputerMemory part={part} />}</EachComputer>
+      {/* Each computer's own part waits for the settings above it, whose size
+          depends on whether memory is on at all. */}
+      {scoped.loading ? null : (
+        <EachComputer>{(part) => <ComputerMemory part={part} />}</EachComputer>
+      )}
       <AutoMemoryQuestion />
     </div>
   );
@@ -511,6 +513,12 @@ function Storage({
   memoryOn: boolean;
 }) {
   const { t } = useTranslation(["memory", "common"]);
+  const counts = (active: number, suggested: number, archived: number) =>
+    t("settings.counts", {
+      active: formatNumber(active),
+      suggested: formatNumber(suggested),
+      archived: formatNumber(archived),
+    });
   const [stats, setStats] = useState<MemoryStats | null>(null);
   const [statsError, setStatsError] = useState<ProtoError | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -526,9 +534,7 @@ function Storage({
       setStatsError(toProtoError(error));
     }
   }, [client]);
-  useEffect(() => {
-    void loadStats();
-  }, [loadStats]);
+  useReadWhileOnline(loadStats);
   const deleteAllMemory = async (scope: MemoryDeleteScope) => {
     setDeleting(true);
     try {
@@ -550,19 +556,23 @@ function Storage({
         <div className="lab">
           <div className="t">{t("settings.onDisk")}</div>
           <div className="s">
-            {stats
-              ? t("settings.counts", {
-                  active: formatNumber(stats.active),
-                  suggested: formatNumber(stats.suggested),
-                  archived: formatNumber(stats.archived + stats.superseded),
-                })
-              : statsError
-                ? errorWords(statsError).message
-                : t("loading")}
+            {/* The room of the counts, which wrap on a phone, before they are read. */}
+            <SwapText
+              texts={[
+                stats
+                  ? counts(stats.active, stats.suggested, stats.archived + stats.superseded)
+                  : statsError
+                    ? errorWords(statsError).message
+                    : "",
+                counts(100, 10, 10),
+              ]}
+              on={0}
+            />
+            {stats || statsError ? null : <LoadingAnnouncement label={t("loading")} />}
           </div>
         </div>
         <div className="ctl q-num">
-          {stats ? storageSize(stats.storage_bytes, formatNumber) : null}
+          {stats ? storageSize(stats.storage_bytes, formatNumber) : "\u00a0"}
         </div>
       </div>
       <MemoryTransferRows

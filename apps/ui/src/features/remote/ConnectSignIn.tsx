@@ -4,13 +4,14 @@ import {
   CopyIcon,
   ExternalLinkIcon,
   KeyRoundIcon,
-  LoaderIcon,
   LogOutIcon,
   SmartphoneIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { BusyIcon } from "@/components/common/BusyIcon";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { ProviderInfo } from "@/gen";
@@ -18,6 +19,7 @@ import { useNow } from "@/hooks/use-now";
 import { rememberNeighbours } from "@/lib/focus";
 import { i18n } from "@/lib/i18n";
 import { isHostedWeb } from "@/lib/platform/hosted";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { QrCode } from "./QrCode";
 import { remoteErrorText } from "./remoteError";
 import {
@@ -113,6 +115,9 @@ export function ConnectSignIn() {
   useEffect(() => setDraftUrl(connectUrl), [connectUrl]);
 
   const primary = providers[0];
+  const signInLabel = primary
+    ? t("connect.signInWith", { provider: providerLabel(primary) })
+    : t("connect.signIn");
   const signingIn = phase === "signing_in" || busy !== null;
 
   return (
@@ -144,7 +149,7 @@ export function ConnectSignIn() {
               disabled={signingIn}
               onChange={(event) => setDraftUrl(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && draftUrl.trim()) {
+                if (event.key === "Enter" && !isImeKey(event) && draftUrl.trim()) {
                   setConnectUrl(draftUrl.trim() || DEFAULT_CONNECT_URL);
                 }
               }}
@@ -185,7 +190,7 @@ export function ConnectSignIn() {
                 </Collapsible>
               </div>
               <button type="button" className="q-btn secondary" disabled={probing} onClick={retry}>
-                {probing ? t("connect.retrying") : t("common:retry")}
+                <SwapLabel labels={[t("common:retry"), t("connect.retrying")]} on={probing} />
               </button>
             </div>
           ) : null}
@@ -230,13 +235,11 @@ export function ConnectSignIn() {
                 onClick={() => (primary ? void signIn(primary.id) : undefined)}
               >
                 {signingIn ? (
-                  <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
+                  <BusyIcon />
                 ) : (
                   <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 )}
-                {primary
-                  ? t("connect.signInWith", { provider: providerLabel(primary) })
-                  : t("connect.signIn")}
+                {signInLabel}
               </button>
             </div>
           </div>
@@ -326,14 +329,14 @@ export function DeviceCodePanel({
             ) : (
               <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             )}
-            {copied ? t("common:copied") : t("connect.copyCode")}
+            <SwapLabel labels={[t("connect.copyCode"), t("common:copied")]} on={copied} />
           </button>
           <button type="button" className="q-btn ghost" onClick={cancelLogin}>
             {t("common:cancel")}
           </button>
         </div>
         <p className="q-devcode-status">
-          <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
+          <BusyIcon />
           {/* Only the approval state is announced; the countdown ticks every
               second and would flood a screen reader. */}
           <span role="status">{busy ? busyText(busy) : t("connect.waiting")}</span>

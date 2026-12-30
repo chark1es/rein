@@ -128,6 +128,9 @@ pub enum RejectReason {
     SessionExpired = 5,
     /// The requested continuing positions fall outside the retained window.
     PositionMismatch = 6,
+    /// This device already has the maximum number of opens awaiting proof.
+    /// Retry later. Older engines treat this as a generic path rejection.
+    Busy = 7,
 }
 
 impl RejectReason {
@@ -140,6 +143,7 @@ impl RejectReason {
             4 => Some(Self::Unsupported),
             5 => Some(Self::SessionExpired),
             6 => Some(Self::PositionMismatch),
+            7 => Some(Self::Busy),
             _ => None,
         }
     }
@@ -153,6 +157,7 @@ impl RejectReason {
             Self::Unsupported => "unsupported transport version",
             Self::SessionExpired => "session expired",
             Self::PositionMismatch => "resume positions incompatible",
+            Self::Busy => "daemon is busy",
         }
     }
 }
@@ -750,6 +755,32 @@ mod tests {
             *byte = index as u8;
         }
         id
+    }
+
+    #[test]
+    fn busy_is_additive_to_the_six_older_refusals() {
+        let old = [
+            RejectReason::NotPaired,
+            RejectReason::Revoked,
+            RejectReason::BadHandshake,
+            RejectReason::Unsupported,
+            RejectReason::SessionExpired,
+            RejectReason::PositionMismatch,
+        ];
+        for (index, reason) in old.iter().enumerate() {
+            assert_eq!(RejectReason::from_u8(index as u8 + 1), Some(*reason));
+            assert_eq!(*reason as usize, index + 1);
+        }
+        let bytes = Packet {
+            kind: PacketKind::Reject,
+            session_id: session(),
+            body: vec![RejectReason::Busy as u8],
+        }
+        .encode();
+        let code = Packet::decode(&bytes).unwrap().body[0];
+        assert_eq!(code, 7);
+        assert_eq!(RejectReason::from_u8(code), Some(RejectReason::Busy));
+        assert!(old.get(usize::from(code) - 1).is_none());
     }
 
     #[test]

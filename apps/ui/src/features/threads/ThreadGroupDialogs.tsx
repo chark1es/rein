@@ -1,8 +1,8 @@
 import { Layers2Icon, PlusIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -53,13 +53,13 @@ export function ThreadGroupDialogs() {
  * whole group, as one thread's unpin asks. Cancel changes nothing.
  */
 function UnpinGroupConfirm({ group }: { group: MergedGroup }) {
-  const { t } = useTranslation("sidebar");
+  const { t } = useTranslation(["sidebar", "dialogs"]);
   return (
     <ConfirmDialog
       open
       tone="default"
-      title={t("groups.unpinConfirm.title", { name: group.name })}
-      description={t("groups.unpinConfirm.body")}
+      title={t("dialogs:groups.unpinConfirm.title", { name: group.name })}
+      description={t("dialogs:groups.unpinConfirm.body")}
       confirmLabel={t("groups.unpin")}
       onOpenChange={(open) => {
         if (!open) closeGroupDialog();
@@ -77,7 +77,7 @@ function UnpinGroupConfirm({ group }: { group: MergedGroup }) {
  * listed, so typing its name makes a separate group.
  */
 function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, MergedGroup> }) {
-  const { t } = useTranslation(["sidebar", "common"]);
+  const { t } = useTranslation(["sidebar", "dialogs", "common"]);
   const own = useApp((state) => ids.map((id) => groupOfRow(id, state)).join("\u0000"));
   const current = new Set(own.split("\u0000").filter(Boolean));
   const moving = current.size > 0;
@@ -119,14 +119,14 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
         >
           <DialogHeader>
             <DialogTitle>
-              {moving ? t("groups.dialog.moveTitle") : t("groups.dialog.addTitle")}
+              {moving ? t("dialogs:groups.dialog.moveTitle") : t("groups.dialog.addTitle")}
             </DialogTitle>
-            <DialogDescription>{t("groups.dialog.description")}</DialogDescription>
+            <DialogDescription>{t("dialogs:groups.dialog.description")}</DialogDescription>
           </DialogHeader>
           <DialogBody className="gap-2">
             <Input
-              aria-label={t("groups.dialog.search")}
-              placeholder={t("groups.dialog.placeholder")}
+              aria-label={t("dialogs:groups.dialog.search")}
+              placeholder={t("dialogs:groups.dialog.placeholder")}
               value={query}
               autoFocus
               maxLength={160}
@@ -134,7 +134,11 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
               onChange={(event) => setQuery(event.currentTarget.value)}
             />
             {shown.length > 0 ? (
-              <div className="q-tg-pick" role="listbox" aria-label={t("groups.dialog.search")}>
+              <div
+                className="q-tg-pick"
+                role="listbox"
+                aria-label={t("dialogs:groups.dialog.search")}
+              >
                 {shown.map((group) => (
                   <button
                     key={group.id}
@@ -155,7 +159,9 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
               </div>
             ) : (
               <p className="q-field-note m-0">
-                {offered.length === 0 ? t("groups.dialog.none") : t("groups.dialog.noMatch")}
+                {offered.length === 0
+                  ? t("dialogs:groups.dialog.none")
+                  : t("dialogs:groups.dialog.noMatch")}
               </p>
             )}
             {name && !exact ? (
@@ -166,7 +172,7 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
                 onClick={() => void join(null)}
               >
                 <PlusIcon className="q-icon s14 q-tg-ic" strokeWidth={1.5} aria-hidden />
-                <span className="q-tg-pick-nm">{t("groups.dialog.create", { name })}</span>
+                <span className="q-tg-pick-nm">{t("dialogs:groups.dialog.create", { name })}</span>
               </button>
             ) : null}
           </DialogBody>
@@ -175,11 +181,14 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
               {t("common:cancel")}
             </Button>
             <Button type="submit" disabled={busy || !name}>
-              {exact
-                ? moving
-                  ? t("groups.dialog.move")
-                  : t("groups.dialog.add")
-                : t("groups.dialog.createShort")}
+              <SwapLabel
+                labels={[
+                  t("dialogs:groups.dialog.createShort"),
+                  t("dialogs:groups.dialog.move"),
+                  t("dialogs:groups.dialog.add"),
+                ]}
+                on={exact ? (moving ? 1 : 2) : 0}
+              />
             </Button>
           </DialogFooter>
         </form>
@@ -190,7 +199,7 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
 
 /** **Rename group…**: the new name reaches every computer with a member. */
 function RenameForm({ group }: { group: MergedGroup }) {
-  const { t } = useTranslation(["sidebar", "common"]);
+  const { t } = useTranslation(["sidebar", "dialogs", "common"]);
   const [value, setValue] = useState(group.name);
   const [busy, setBusy] = useState(false);
   const name = cleanGroupName(value);
@@ -224,11 +233,11 @@ function RenameForm({ group }: { group: MergedGroup }) {
         >
           <DialogHeader>
             <DialogTitle>{t("groups.renameDialog.title")}</DialogTitle>
-            <DialogDescription>{t("groups.renameDialog.description")}</DialogDescription>
+            <DialogDescription>{t("dialogs:groups.renameDialog.description")}</DialogDescription>
           </DialogHeader>
           <DialogBody className="gap-2">
             <Input
-              aria-label={t("groups.renameDialog.name")}
+              aria-label={t("dialogs:groups.renameDialog.name")}
               value={value}
               autoFocus
               maxLength={160}
@@ -241,7 +250,7 @@ function RenameForm({ group }: { group: MergedGroup }) {
               {t("common:cancel")}
             </Button>
             <Button type="submit" disabled={busy || !name}>
-              {t("groups.renameDialog.save")}
+              {t("dialogs:groups.renameDialog.save")}
             </Button>
           </DialogFooter>
         </form>

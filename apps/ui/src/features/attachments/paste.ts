@@ -1,8 +1,29 @@
+function parsed(html: string): HTMLElement {
+  return new DOMParser().parseFromString(html, "text/html").body;
+}
+
 /** Whether the HTML beside a pasted picture is only that picture (a browser's Copy Image). */
 function htmlIsOnlyImage(html: string): boolean {
   if (!html) return false;
-  const body = new DOMParser().parseFromString(html, "text/html").body;
+  const body = parsed(html);
   return body.querySelector("img") !== null && !(body.textContent ?? "").trim();
+}
+
+/**
+ * The pictures to attach beside pasted text: a chat message copied with its
+ * picture has both, and its HTML shows them together. Office apps name their
+ * pictures by a file on that computer, and put one drawing of everything on
+ * the clipboard: that one is the text again. For a paste that does not attach
+ * its files anyway (`pasteAttachesFiles`).
+ */
+export function imagesBesideText(paste: { files: readonly File[]; html: string }): File[] {
+  if (paste.files.length === 0 || !paste.html) return [];
+  const body = parsed(paste.html);
+  const shown = [...body.querySelectorAll("img")].filter(
+    (image) => !/^file:/i.test(image.getAttribute("src") ?? "file:"),
+  );
+  if (shown.length === 0 || !(body.textContent ?? "").trim()) return [];
+  return paste.files.filter((file) => file.type.startsWith("image/")).slice(0, shown.length);
 }
 
 /**

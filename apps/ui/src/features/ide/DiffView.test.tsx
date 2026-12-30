@@ -7,7 +7,21 @@ import { ensureNamespaces } from "@/lib/i18n";
 
 import { expectSkeletonLoad } from "@/test/loading";
 
-import { DiffView, LINE_PAGE } from "./DiffView";
+/** Counts lines drawn: every line that has text asks for its coloured runs. */
+const drawn = vi.hoisted(() => ({ lines: 0 }));
+vi.mock("./highlight", async (original) => {
+  const actual = await original<typeof import("./highlight")>();
+  return {
+    ...actual,
+    renderTokens: (...args: Parameters<typeof actual.renderTokens>) => {
+      drawn.lines += 1;
+      return actual.renderTokens(...args);
+    },
+  };
+});
+
+import { DiffView } from "./DiffView";
+import { LINE_PAGE } from "./diffPages";
 import {
   addReviewComment,
   deleteReviewComment,
@@ -760,6 +774,43 @@ describe("diff review", () => {
   });
 });
 
+describe("what a key press draws again", () => {
+  const long = `${Array.from({ length: 300 }, (_, index) => `row ${index}`).join("\n")}\n`;
+  const show = () => render(view({ diff: { ...diff, before: null, after: long } }));
+  const line = (number: number) =>
+    screen.getByRole("button", { name: `Line ${number}: row ${number - 1}` });
+
+  it("draws no line for a letter typed in a comment, new or saved", () => {
+    show();
+    fireEvent.keyDown(line(1), { key: "Enter" });
+    const type = (label: string) => {
+      const box = () => screen.getByLabelText<HTMLTextAreaElement>(label);
+      drawn.lines = 0;
+      for (let index = 1; index <= 20; index += 1) {
+        fireEvent.change(box(), { target: { value: "x".repeat(index) } });
+      }
+      expect(box().value).toBe("x".repeat(20));
+      expect(drawn.lines).toBe(0);
+    };
+    type("Review comment");
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+    expect(listReviewComments(thread)[0]?.text).toBe("x".repeat(20));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    type("Edit review comment");
+  });
+
+  it("draws only the line left and the line reached for an arrow key", () => {
+    show();
+    fireEvent.click(line(1));
+    drawn.lines = 0;
+    fireEvent.keyDown(line(1), { key: "ArrowDown" });
+    expect(line(2).getAttribute("aria-pressed")).toBe("true");
+    expect(line(1).getAttribute("aria-pressed")).toBe("false");
+    expect(line(2).tabIndex).toBe(0);
+    expect(drawn.lines).toBe(2);
+  });
+});
+
 describe("a comment being written (ADR-260)", () => {
   const other: FsDiff = { ...diff, path: "b.txt" };
   const box = () => screen.queryByLabelText<HTMLTextAreaElement>("Review comment");
@@ -827,6 +878,58 @@ describe("a comment being written (ADR-260)", () => {
       remove: deleteReviewComment,
     });
     expect(sent).toContain("Comment: Better words");
+  });
+});
+
+describe("a comment on a file that holds a secret", () => {
+  it("is marked so, by the name before a rename and by the whole file's text", () => {
+    const key = `-----BEGIN ${"RSA"} PRIVATE KEY-----`;
+    const cases: Array<[FsDiff, boolean]> = [
+      [diff, false],
+      [{ ...diff, old_path: "id_rsa" }, true],
+      [{ ...diff, before: `a\nb\n${key}\n`, after: `a\nB\n${key}\n` }, true],
+    ];
+    for (const [shown, secret] of cases) {
+      const pane = render(view({ diff: shown }));
+      fireEvent.keyDown(screen.getByRole("button", { name: /Line 2: B/ }), { key: "Enter" });
+      fireEvent.change(screen.getByLabelText("Review comment"), { target: { value: "Why?" } });
+      fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+      const [comment] = listReviewComments(thread);
+      expect(comment?.secret === true).toBe(secret);
+      deleteReviewComment(comment?.id ?? "");
+      pane.unmount();
+    }
+  });
+});
+
+describe("a comment typed with an input method", () => {
+  /** An input method's own key: while composing, or as WebKit reports the last one. */
+  const composing = [{ isComposing: true }, { keyCode: 229 }];
+
+  it("is neither added nor dropped by the keys that end a composition", () => {
+    render(view());
+    fireEvent.keyDown(screen.getByRole("button", { name: /Line 2: B/ }), { key: "Enter" });
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Review comment");
+    fireEvent.change(box, { target: { value: "変換" } });
+    for (const own of composing) {
+      fireEvent.keyDown(box, { key: "Enter", ctrlKey: true, ...own });
+      fireEvent.keyDown(box, { key: "Escape", ...own });
+    }
+    expect(listReviewComments(thread)).toEqual([]);
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Review comment").value).toBe("変換");
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    expect(listReviewComments(thread).map((comment) => comment.text)).toEqual(["変換"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const edit = screen.getByLabelText<HTMLTextAreaElement>("Edit review comment");
+    fireEvent.change(edit, { target: { value: "変換後" } });
+    for (const own of composing) {
+      fireEvent.keyDown(edit, { key: "Enter", ctrlKey: true, ...own });
+      fireEvent.keyDown(edit, { key: "Escape", ...own });
+    }
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Edit review comment").value).toBe("変換後");
+    fireEvent.keyDown(edit, { key: "Enter", ctrlKey: true });
+    expect(listReviewComments(thread).map((comment) => comment.text)).toEqual(["変換後"]);
   });
 });
 

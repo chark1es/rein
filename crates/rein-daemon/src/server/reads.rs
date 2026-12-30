@@ -122,6 +122,7 @@ pub(super) enum Kind {
     Listing,
     Browse,
     Forge,
+    Tools,
     History,
 }
 
@@ -151,6 +152,9 @@ impl<'a> Job<'a> {
             FsDiff { host, .. } | FsDiffFiles { host, .. } | FsDiffCommits { host, .. } => {
                 (Kind::Review, Some(host))
             }
+            Mcp {
+                request: rein_protocol::McpRequest::ListTools { .. },
+            } => (Kind::Tools, None),
             GetThread {
                 before_seq: Some(_),
                 ..
@@ -162,10 +166,7 @@ impl<'a> Job<'a> {
     }
 }
 
-// File names can alias each other through symlinks, moves and directory
-// operations. Enter the file lock in arrival order so reads can overlap
-// each other but never cross a write. Older pages have an independent
-// chain. Never wait for a permit on the interactive lane.
+// Older pages have their own arrival order.
 type Tail = Option<oneshot::Receiver<()>>;
 
 fn append(tail: &mut Tail) -> (Tail, Option<oneshot::Sender<()>>) {
@@ -175,9 +176,89 @@ fn append(tail: &mut Tail) -> (Tail, Option<oneshot::Sender<()>>) {
 
 const BYTES: usize = 32 * 1024 * 1024;
 
+// Record every earlier conflicting operation, not just the last one. If
+// an intermediate reader is cancelled, the next write still sees its
+// predecessors. Slots and download limits bound both lists. A closed
+// channel means the operation finished. An empty path overlaps every root.
+type Root = std::path::PathBuf;
+#[derive(Clone)]
+struct Access {
+    root: watch::Receiver<Option<Arc<Root>>>,
+    write: bool,
+}
+
+pub(super) struct Turn {
+    before: Vec<Access>,
+    announce: watch::Sender<Option<Arc<Root>>>,
+    #[cfg(test)]
+    held: Tail,
+}
+
+async fn real_root(workspace: String) -> Root {
+    tokio::task::spawn_blocking(move || std::fs::canonicalize(workspace).unwrap_or_default())
+        .await
+        .unwrap_or_default()
+}
+
+async fn wait_for(before: Vec<Access>, root: &Root) {
+    for mut access in before {
+        loop {
+            if let Some(other) = access.root.borrow_and_update().as_ref()
+                && !root.starts_with(other.as_path())
+                && !other.starts_with(root)
+            {
+                break;
+            }
+            if access.root.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl Turn {
+    pub(super) async fn enter(mut self, workspace: String) -> watch::Sender<Option<Arc<Root>>> {
+        let root = Arc::new(real_root(workspace).await);
+        self.announce.send_replace(Some(root.clone()));
+        #[cfg(test)]
+        if let Some(held) = self.held.take() {
+            let _ = held.await;
+        }
+        wait_for(std::mem::take(&mut self.before), &root).await;
+        self.announce
+    }
+}
+
+fn workspace(body: &ClientRequest) -> Option<&str> {
+    use ClientRequest::*;
+    match body {
+        FsRead { workspace, .. }
+        | FsWrite { workspace, .. }
+        | FsCreate { workspace, .. }
+        | FsRename { workspace, .. }
+        | FsDelete { workspace, .. }
+        | FsRestore { workspace, .. }
+        | FsTurnChanges { workspace, .. }
+        | FsList { workspace, .. }
+        | FsBranches { workspace, .. }
+        | FsFindFiles { workspace, .. }
+        | FsDiff { workspace, .. }
+        | FsDiffFiles { workspace, .. }
+        | FsDiffCommits { workspace, .. }
+        | FsSearch { workspace, .. } => Some(workspace),
+        CreateThread { workspace_path, .. } => Some(workspace_path),
+        StartOnPullRequest { thread, .. } => self::workspace(thread),
+        ClearWorktrees {
+            paths: Some(paths), ..
+        } if paths.len() == 1 => Some(&paths[0]),
+        _ => None,
+    }
+}
+
 pub(super) struct Work {
+    #[cfg(test)]
     pub(super) files: Tail,
-    access: Arc<tokio::sync::RwLock<()>>,
+    active: Vec<Access>,
     pub(super) pages: Tail,
     slots: Arc<Semaphore>,
     requests: Arc<Semaphore>,
@@ -189,8 +270,9 @@ pub(super) struct Work {
 impl Default for Work {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
             files: None,
-            access: Default::default(),
+            active: Vec::new(),
             pages: None,
             slots: Arc::new(Semaphore::new(32)),
             requests: Arc::new(Semaphore::new(BYTES)),
@@ -202,20 +284,69 @@ impl Default for Work {
 }
 
 impl Work {
-    // A download owns its file handle once opened. Only opening belongs
-    // in the file order, never the transfer over the link. Keep admission
-    // independent of the stream task so cancellation cannot break the chain
-    // between two saves waiting on either side of the download.
-    pub(super) fn download_turn(&mut self) -> JoinHandle<tokio::sync::OwnedRwLockReadGuard<()>> {
-        let (previous, done) = append(&mut self.files);
-        let access = self.access.clone();
-        tokio::spawn(async move {
-            if let Some(previous) = previous {
-                let _ = previous.await;
+    pub(super) fn turn(&mut self, write: bool) -> Turn {
+        self.active.retain(|item| item.root.has_changed().is_ok());
+        let before = self
+            .active
+            .iter()
+            .filter(|item| write || item.write)
+            .cloned()
+            .collect();
+        let (announce, root) = watch::channel(None);
+        self.active.push(Access { root, write });
+        Turn {
+            before,
+            announce,
+            #[cfg(test)]
+            held: self.files.take(),
+        }
+    }
+
+    // A repository action knows its folder from the thread. Multi-project
+    // operations such as bulk clear must still follow every preceding save.
+    pub(super) fn after_saves(
+        &self,
+        id: u64,
+        size: usize,
+        body: &ClientRequest,
+        gate: &Gate,
+    ) -> Result<impl Future<Output = ()> + Send + 'static + use<>, String> {
+        let pending: Vec<_> = self
+            .active
+            .iter()
+            .filter(|a| a.write && a.root.has_changed().is_ok())
+            .cloned()
+            .collect();
+        let permits = if !pending.is_empty() {
+            Some((
+                self.slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| busy(id))?,
+                self.requests
+                    .clone()
+                    .try_acquire_many_owned(size.try_into().unwrap_or(u32::MAX))
+                    .map_err(|_| busy(id))?,
+            ))
+        } else {
+            None
+        };
+        let folder = workspace(body).map(str::to_owned);
+        let thread = gate.thread.clone();
+        let manager = gate.state.manager.clone();
+        Ok(async move {
+            if permits.is_some() {
+                let folder = match thread {
+                    Some(id) => manager.thread_meta(&id).await.map(|m| m.workspace_path),
+                    None => folder,
+                };
+                let root = match folder {
+                    Some(folder) => real_root(folder).await,
+                    None => Root::new(),
+                };
+                wait_for(pending, &root).await;
             }
-            let turn = access.read_owned().await;
-            drop(done);
-            turn
+            drop(permits);
         })
     }
 
@@ -225,7 +356,7 @@ impl Work {
     }
 }
 
-fn busy(id: u64) -> String {
+pub(super) fn busy(id: u64) -> String {
     error_frame(
         id,
         ProtoError::new(
@@ -236,7 +367,186 @@ fn busy(id: u64) -> String {
     )
 }
 
+// All requests which can wait on file order enter here or through Job.
+// Thread moves have extra scope requirements and never enter this queue.
+pub(super) struct Gate {
+    state: AppState,
+    origin: SessionOrigin,
+    scope: rein_protocol::PairScope,
+    thread: Option<rein_protocol::ThreadId>,
+    generation: watch::Receiver<()>,
+    tx: ReplySender,
+    account: handlers::forge::Account,
+}
+
+impl Gate {
+    pub(super) fn new(conn: &Connection, body: &ClientRequest) -> Result<Self, ProtoError> {
+        use ClientRequest::*;
+        let thread = match body {
+            GitStatus { thread_id, .. }
+            | GitCommit { thread_id, .. }
+            | GitPush { thread_id, .. }
+            | GitFetch { thread_id }
+            | GitPull { thread_id, .. }
+            | GitCreateBranch { thread_id, .. }
+            | RestoreWorktree { thread_id, .. }
+            | SetUpWorktree { thread_id }
+            | GenerateGitCommitMessage { thread_id, .. }
+            | GeneratePullRequestText { thread_id, .. }
+            | ForgeOpenPr { thread_id, .. }
+            | GetThread { thread_id, .. }
+            | FsTurnChanges { thread_id, .. }
+            | FsDiff {
+                against: rein_protocol::DiffAgainst::AgentTurn { thread_id, .. },
+                ..
+            } => Some(thread_id.clone()),
+            _ => None,
+        };
+        Ok(Self {
+            state: conn.state.clone(),
+            origin: conn.origin.clone(),
+            scope: body.required_scope(),
+            thread,
+            generation: conn.reads.generation.subscribe(),
+            tx: conn.replies(),
+            account: handlers::forge::account(&conn.state, body)?,
+        })
+    }
+
+    pub(super) fn check(&self) -> Result<(), ProtoError> {
+        if !matches!(self.generation.has_changed(), Ok(false))
+            || self
+                .tx
+                .paired
+                .as_ref()
+                .is_some_and(|s| s.check_engine().is_err())
+        {
+            return Err(ProtoError::plain(
+                ProtoErrorCode::Forbidden,
+                "this session has ended",
+            ));
+        }
+        crate::remote::authorize_scope(&self.state.devices, &self.origin, self.scope)?;
+        self.account.publish(&self.state, |result| result)
+    }
+
+    pub(super) async fn ready(&self) -> Result<(), ProtoError> {
+        self.ready_workspace().await.map(|_| ())
+    }
+
+    // Register Git interest from this same lookup, with no further wait
+    // between checking the viewer's rights and recording the workspace.
+    async fn ready_workspace(&self) -> Result<Option<String>, ProtoError> {
+        let workspace = if let Some(id) = &self.thread {
+            let meta = self.state.manager.thread_meta(id).await.ok_or_else(|| {
+                ProtoError::plain(
+                    ProtoErrorCode::NotFound,
+                    "this thread is no longer available",
+                )
+            })?;
+            Some(meta.workspace_path)
+        } else {
+            None
+        };
+        self.check()?;
+        Ok(workspace)
+    }
+
+    pub(super) async fn answer(&self, id: u64, text: String) -> Result<(), ()> {
+        let room = self.tx.tx.reserve().await.map_err(|_| ())?;
+        if let Err(e) = self.ready().await {
+            room.send(self.tx.reply(error_frame(id, e)));
+            return Err(());
+        }
+        self.account.publish(&self.state, |result| match result {
+            Ok(()) => {
+                room.send(self.tx.reply(text));
+                Ok(())
+            }
+            Err(error) => {
+                room.send(self.tx.reply(error_frame(id, error)));
+                Err(())
+            }
+        })
+    }
+}
+
+pub(super) fn waits_for_saves(body: &ClientRequest) -> bool {
+    handlers::git_actions::defers_reply(body)
+        || handlers::worktrees::defers_reply(body)
+        || handlers::forge::defers_reply(body)
+        || handlers::pr_stacks::defers_reply(body)
+        || matches!(
+            body,
+            ClientRequest::CreateThread {
+                start_id: Some(_),
+                ..
+            } | ClientRequest::StartOnPullRequest { .. }
+        )
+}
+
 impl Connection {
+    pub(super) fn after_saves(&self, id: u64, size: usize, body: ClientRequest) -> Option<String> {
+        let gate = match Gate::new(self, &body) {
+            Ok(g) => g,
+            Err(e) => return Some(error_frame(id, e)),
+        };
+        let saved = match self.reads.after_saves(id, size, &body, &gate) {
+            Ok(saved) => saved,
+            Err(frame) => return Some(frame),
+        };
+        let state = self.state.clone();
+        let origin = self.origin.clone();
+        let viewer = self.viewer_id;
+        let view = self.git_view.clone();
+        let limit = self.frame_limit();
+        // Reserve a settings ticket at admission, before any asynchronous work.
+        enum Task {
+            Worktree(handlers::worktrees::Deferred),
+            Request(ClientRequest),
+        }
+        let task = if handlers::worktrees::defers_reply(&body) {
+            Task::Worktree(handlers::worktrees::Deferred::arrive(&state, body))
+        } else {
+            Task::Request(body)
+        };
+        let mut cancel = gate.generation.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                _ = saved => {}
+            }
+            let result = async {
+                let workspace = gate.ready_workspace().await?;
+                match task {
+                    Task::Worktree(deferred) => {
+                        handlers::worktrees::handle_deferred(&state, deferred).await
+                    }
+                    Task::Request(body) if handlers::git_actions::defers_reply(&body) => {
+                        let change = view.arrive(workspace, &body, &gate.tx);
+                        let result =
+                            handlers::git_actions::handle_deferred(&state, &origin, body).await?;
+                        if let Some(path) = change {
+                            let _ = state.fs.git_changes.send((viewer, path));
+                        }
+                        Ok(result)
+                    }
+                    Task::Request(body) if handlers::forge::defers_reply(&body) => {
+                        handlers::forge::handle_deferred(&state, &origin, body).await
+                    }
+                    Task::Request(body) if handlers::pr_stacks::defers_reply(&body) => {
+                        handlers::pr_stacks::handle_deferred(&state, &origin, body).await
+                    }
+                    Task::Request(body) => create_thread_for_client(&state, &origin, body).await,
+                }
+            }
+            .await;
+            let _ = gate.answer(id, outcome_frame(id, result, limit)).await;
+        });
+        None
+    }
+
     pub(super) fn start_read(
         &mut self,
         id: u64,
@@ -244,6 +554,10 @@ impl Connection {
         body: ClientRequest,
         size: usize,
     ) -> Option<String> {
+        let gate = match Gate::new(self, &body) {
+            Ok(gate) => gate,
+            Err(error) => return Some(error_frame(id, error)),
+        };
         let work = &mut self.reads;
         let Ok(slot) = work.slots.clone().try_acquire_owned() else {
             return Some(busy(id));
@@ -255,12 +569,13 @@ impl Connection {
         else {
             return Some(busy(id));
         };
-        let (previous, mut done) = match kind {
-            Kind::Read | Kind::Write | Kind::Review | Kind::Listing => append(&mut work.files),
-            Kind::History => append(&mut work.pages),
-            _ => (None, None),
+        let (previous, done) = if matches!(kind, Kind::History) {
+            append(&mut work.pages)
+        } else {
+            (None, None)
         };
-        let access = work.access.clone();
+        let write = matches!(kind, Kind::Write);
+        let file_turn = workspace(&body).map(|path| (work.turn(write), path.to_owned()));
         let mut cancel = work.generation.subscribe();
         let reviews = work.reviews.clone();
         let replies = work.replies.clone();
@@ -270,43 +585,27 @@ impl Connection {
         let viewer = self.viewer_id;
         let device = self.device_id().map(|id| id.as_str().to_owned());
         let limit = self.frame_limit();
-        let scope = body.required_scope();
+
         tokio::spawn(async move {
             let _slot = slot;
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            // Hand the next request its turn only once this one owns
-            // the lock. Keep the lock until its reply has been enqueued.
-            // Holding it across an accepted save also protects a reader
-            // on a replacement engine while the save finishes.
-            let write = matches!(kind, Kind::Write);
-            let exclusive = if write {
-                Some(access.write().await)
-            } else {
-                None
+            let access = tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                access = async {
+                    if let Some(previous) = previous {
+                        let _ = previous.await;
+                    }
+                    match file_turn {
+                        Some((turn, path)) => Some(turn.enter(path).await),
+                        None => None,
+                    }
+                } => access,
             };
-            let shared = if matches!(kind, Kind::Read | Kind::Review | Kind::Listing) {
-                Some(access.read().await)
-            } else {
-                None
-            };
-            if exclusive.is_some() || shared.is_some() {
-                drop(done.take());
-            }
-            let generation = cancel.clone();
-            let current = || {
-                matches!(generation.has_changed(), Ok(false))
-                    && crate::remote::authorize_scope(&state.devices, &origin, scope).is_ok()
-                    && tx
-                        .paired
-                        .as_ref()
-                        .is_none_or(|sender| sender.check_engine().is_ok())
-            };
-            // Accepted saves still finish and are audited if the socket goes away.
+            let current = || gate.check().is_ok();
+            // Once writing, a save finishes and is audited even if the socket goes away.
             let mut pending = None;
             let execute = async {
-                crate::remote::authorize_scopes(&state.devices, &origin, &body)?;
+                gate.ready().await?;
                 match kind {
                     Kind::Read | Kind::Write => file(&state, &origin, device, limit, body).await,
                     Kind::Browse => {
@@ -346,7 +645,14 @@ impl Connection {
                         } else {
                             None
                         };
+                        gate.ready().await?;
                         git_backed_fs(state.fs.clone(), body).await
+                    }
+                    Kind::Tools => {
+                        let ClientRequest::Mcp { request } = body else {
+                            unreachable!()
+                        };
+                        state.mcp.handle(request).await
                     }
                     Kind::Forge => handlers::forge::read(&state, viewer, current, body).await,
                     Kind::History => {
@@ -367,11 +673,11 @@ impl Connection {
                                 since_seq,
                                 before_seq,
                                 tail_turns,
-                                limit.map(|_| (THREAD_PAGE_EVENTS, THREAD_PAGE_BYTES)),
+                                Some((THREAD_PAGE_EVENTS, THREAD_PAGE_BYTES)),
                                 skip_summaries,
                             )
                             .await;
-                        crate::remote::authorize_scopes(&state.devices, &origin, &body)?;
+                        gate.ready().await?;
                         thread_response(page)
                     }
                 }
@@ -381,10 +687,8 @@ impl Connection {
                 _ = cancel.changed(), if !write => return,
                 result = execute => result,
             };
+
             drop(input);
-            if !current() {
-                return;
-            }
             let mut text = outcome_frame(id, outcome, limit);
             let charge = text.len();
             if charge > BYTES {
@@ -412,17 +716,29 @@ impl Connection {
                 }
             };
             let (written, accepted) = oneshot::channel();
-            let reply = Outbound::Reply {
-                text,
-                paired: tx.paired.clone().map(Box::new),
-                bulk: matches!(kind, Kind::History),
-                written: Some(written),
-            };
-            tokio::select! {
+            let room = tokio::select! {
                 _ = cancel.changed() => return,
-                _ = tx.tx.send(reply) => {}
+                room = tx.tx.reserve() => match room {Ok(room)=>room,Err(_)=>return},
+            };
+            {
+                if let Err(error) = gate.ready().await {
+                    room.send(tx.reply(error_frame(id, error)));
+                    return;
+                }
+                gate.account.publish(&state, |result| {
+                    if let Err(error) = result {
+                        room.send(tx.reply(error_frame(id, error)));
+                        return;
+                    }
+                    room.send(Outbound::Reply {
+                        text,
+                        paired: tx.paired.clone().map(Box::new),
+                        bulk: matches!(kind, Kind::History),
+                        written: Some(written),
+                    });
+                });
             }
-            drop((exclusive, shared, done));
+            drop((access, done));
             // Hold the charge through the actual write, including a
             // fragmented reply. A replacement drops the old writer.
             tokio::select! {
@@ -485,5 +801,41 @@ impl Connection {
             }
         });
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_open_save_orders_nested_and_aliased_folders_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("a");
+        let nested = folder.join("nested");
+        let other = temp.path().join("another");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        #[cfg(unix)]
+        let alias = temp.path().join("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&folder, &alias).unwrap();
+        #[cfg(not(unix))]
+        let alias = folder.clone();
+        let mut work = Work::default();
+        let held = work.turn(true).enter(nested.display().to_string()).await;
+        let wait = work.turn(false).enter(alias.display().to_string());
+        tokio::pin!(wait);
+        tokio::select! {
+            _=&mut wait=>panic!("a read of the parent passed a nested save"),
+            _=work.turn(true).enter(other.display().to_string())=>{}
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut wait)
+                .await
+                .is_err()
+        );
+        drop(held);
+        drop(wait.await);
     }
 }

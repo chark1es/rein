@@ -14,7 +14,7 @@ import {
 } from "./remoteSubagents";
 
 // The Delegate dialog's words load with it, not at startup.
-await ensureNamespaces(["dialogs"]);
+await ensureNamespaces(["dialogs", "thread"]);
 
 function host(id: string, name: string, extra: Partial<HostSummary> = {}): HostSummary {
   return {

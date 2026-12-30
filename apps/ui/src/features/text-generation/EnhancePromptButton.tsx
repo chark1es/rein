@@ -2,6 +2,7 @@ import { Loader2Icon, RotateCwIcon, Undo2Icon, WandSparklesIcon } from "lucide-r
 import { type RefObject, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { Tip } from "@/components/ui/tooltip";
 import type { HarnessKind } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { translateNamespace } from "@/lib/i18n";
@@ -123,27 +124,28 @@ export function EnhancePromptButton({
         ? [t("enhance.retry"), RotateCwIcon]
         : [t("enhance.label"), WandSparklesIcon];
   return (
-    <button
-      type="button"
-      className="q-ibtn"
-      aria-busy={busy}
-      aria-label={label}
-      title={label}
-      disabled={busy || disabled || !text.trim()}
-      onClick={() => {
-        if (undo) {
-          setUndo(null);
-          replace(undo.before);
-        } else {
-          void enhance();
-        }
-      }}
-    >
-      <Icon
-        className={busy ? "q-icon motion-safe:animate-spin" : "q-icon"}
-        strokeWidth={1.5}
-        aria-hidden
-      />
-    </button>
+    <Tip lazy side="top" label={label}>
+      <button
+        type="button"
+        className="q-ibtn"
+        aria-busy={busy}
+        aria-label={label}
+        disabled={busy || disabled || !text.trim()}
+        onClick={() => {
+          if (undo) {
+            setUndo(null);
+            replace(undo.before);
+          } else {
+            void enhance();
+          }
+        }}
+      >
+        <Icon
+          className={busy ? "q-icon motion-safe:animate-spin" : "q-icon"}
+          strokeWidth={1.5}
+          aria-hidden
+        />
+      </button>
+    </Tip>
   );
 }

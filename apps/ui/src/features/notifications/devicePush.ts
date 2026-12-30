@@ -30,13 +30,27 @@ import {
   setForegroundThread,
 } from "@/lib/platform/push";
 import { store } from "@/lib/store/appStore";
+import {
+  deregistrationPending,
+  devicePushEnabled,
+  ENABLED_KEY,
+  lastRegistered,
+  noteRegistered,
+  readLastRegistration,
+  rememberDeregistrationPending,
+  rememberLastRegistration,
+  rememberRemovedWhileDenied,
+  removedWhileDenied,
+} from "./pushRegistration";
 
-const ENABLED_KEY = "rein.push.deviceAlerts";
+export {
+  deregisterDeviceAlertsOnSignOut,
+  devicePushEnabled,
+  forgetDeviceAlertsOfDeletedAccount,
+} from "./pushRegistration";
+
 const LIVE_UPDATES_KEY = "rein.push.liveUpdates";
 const FINISHED_MUTED_KEY = "rein.push.finishedMuted";
-const DEREGISTER_PENDING_KEY = "rein.push.deregisterPending";
-const LAST_REGISTRATION_KEY = "rein.push.lastRegistration";
-const REMOVED_WHILE_DENIED_KEY = "rein.push.removedWhileDenied";
 const PACKAGE_NAME = "dev.spwnd.rein";
 
 /**
@@ -69,15 +83,6 @@ export type DeviceAlertsState = {
 };
 
 let started = false;
-let lastRegistered = false;
-
-export function devicePushEnabled(): boolean {
-  try {
-    return window.localStorage.getItem(ENABLED_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
 
 /** Whether this phone wants an alert when a turn finishes; on by default. */
 export function deviceFinishedAlertsEnabled(): boolean {
@@ -197,85 +202,6 @@ function rememberEnabled(enabled: boolean): void {
   mirrorNativeFlag();
 }
 
-/**
- * A removal the relay has not confirmed yet.
- *
- * Turning the switch off while the phone is offline, or a relay error, must not
- * leave a row that keeps alerting. The marker survives a restart and is retried
- * whenever this app is signed in until Connect answers.
- */
-function deregistrationPending(): boolean {
-  try {
-    return window.localStorage.getItem(DEREGISTER_PENDING_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function rememberDeregistrationPending(pending: boolean): void {
-  try {
-    if (pending) window.localStorage.setItem(DEREGISTER_PENDING_KEY, "1");
-    else window.localStorage.removeItem(DEREGISTER_PENDING_KEY);
-  } catch {
-    // Without storage, the next signed-in call still retries once per session.
-  }
-}
-
-/**
- * Connect confirmed this phone's removal while the OS denied notifications.
- *
- * Until then every automatic visit with the permission denied sends the
- * removal again: a phone registered by an older build has no stored record of
- * that registration, so "nothing known" must not read as "nothing on Connect"
- * (ADR-221). Cleared by the next accepted registration, and whenever this
- * device's registration state is reset (switch off, sign-out, account gone).
- */
-function removedWhileDenied(): boolean {
-  try {
-    return window.localStorage.getItem(REMOVED_WHILE_DENIED_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function rememberRemovedWhileDenied(removed: boolean): void {
-  try {
-    if (removed) window.localStorage.setItem(REMOVED_WHILE_DENIED_KEY, "1");
-    else window.localStorage.removeItem(REMOVED_WHILE_DENIED_KEY);
-  } catch {
-    // Without storage, each visit while denied sends one more removal.
-  }
-}
-
-/**
- * The last registration Connect accepted, as a digest of everything it
- * carried (account, device, token, platform, app version, finished alerts,
- * whether the build clears notifications) and when. The push token itself is never stored here.
- */
-type LastRegistration = { fingerprint: string; at: number };
-
-function readLastRegistration(): LastRegistration | null {
-  try {
-    const raw = window.localStorage.getItem(LAST_REGISTRATION_KEY);
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null) return null;
-    const { fingerprint, at } = parsed as Record<string, unknown>;
-    return typeof fingerprint === "string" && typeof at === "number" ? { fingerprint, at } : null;
-  } catch {
-    return null;
-  }
-}
-
-function rememberLastRegistration(record: LastRegistration | null): void {
-  try {
-    if (record) window.localStorage.setItem(LAST_REGISTRATION_KEY, JSON.stringify(record));
-    else window.localStorage.removeItem(LAST_REGISTRATION_KEY);
-  } catch {
-    // Without storage every visit registers again, as before.
-  }
-}
-
 /** A SHA-256 digest of the registration's parts, or null without Web Crypto. */
 async function registrationFingerprint(parts: readonly string[]): Promise<string | null> {
   const subtle = globalThis.crypto?.subtle;
@@ -339,7 +265,7 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
       // The relay answers about this device's own row. The account's other
       // phones say nothing about whether this one can receive an alert.
       registered = relay.registered === true;
-      lastRegistered = registered;
+      noteRegistered(registered);
     } catch (caught) {
       // Unknown, not "no sender": the next read can succeed.
       configured = null;
@@ -454,7 +380,7 @@ export async function registerDeviceAlerts({
   // the next denial must remove it again.
   rememberDeregistrationPending(false);
   rememberRemovedWhileDenied(false);
-  lastRegistered = true;
+  noteRegistered(true);
   rememberLastRegistration(fingerprint === null ? null : { fingerprint, at: Date.now() });
 }
 
@@ -507,7 +433,7 @@ export async function disableDeviceAlerts(): Promise<DeviceAlertsState> {
       // Connect did not confirm; `reconcileDeviceDeregistration` retries.
     }
   }
-  lastRegistered = false;
+  noteRegistered(false);
   return readDeviceAlerts();
 }
 
@@ -527,52 +453,10 @@ export async function reconcileDeviceDeregistration(): Promise<void> {
   try {
     await client.deregisterPushDevice(client.device.id);
     rememberDeregistrationPending(false);
-    lastRegistered = false;
+    noteRegistered(false);
   } catch {
     // Still unreachable: the next launch or visibility change tries again.
   }
-}
-
-/**
- * Stops alerts after the account was deleted (ADR-068).
- *
- * Connect deleted every push registration with the account, so there is
- * nothing to remove and nothing to retry: a pending removal would only reach
- * the next account signed in here. The native flag still goes off at once.
- */
-export function forgetDeviceAlertsOfDeletedAccount(): void {
-  void nativeSetPushEnabled(false);
-  lastRegistered = false;
-  rememberLastRegistration(null);
-  rememberDeregistrationPending(false);
-  rememberRemovedWhileDenied(false);
-}
-
-/**
- * Best-effort deregistration before credentials are forgotten at sign-out.
- *
- * Also performed by `POST /v1/auth/logout`; this keeps the removal immediate
- * when the sign-out starts from this phone. The native flag goes off first and
- * unconditionally, because it is the one guarantee that survives a relay that
- * cannot be reached: the notification service stops showing data messages even
- * while the row is still on Connect. A removal that does not answer in time is
- * recorded and retried at the next signed-in launch.
- */
-export function deregisterDeviceAlertsOnSignOut(): void {
-  // The local switch is this device's preference for the next sign-in; the
-  // native flag is "signed in and switched on", so it can never stay on here.
-  void nativeSetPushEnabled(false);
-  lastRegistered = false;
-  rememberLastRegistration(null);
-  rememberRemovedWhileDenied(false);
-  if (!devicePushEnabled()) return;
-  rememberDeregistrationPending(true);
-  const client = currentConnectClient();
-  if (!client) return;
-  void client
-    .deregisterPushDevice(client.device.id)
-    .then(() => rememberDeregistrationPending(false))
-    .catch(() => undefined);
 }
 
 /**

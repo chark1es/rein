@@ -625,6 +625,8 @@ impl Inner {
             (folder, record.meta.has_foreign_code(), own.is_some())
         };
         let environment = tokio::task::spawn_blocking(move || {
+            // A timed-out caller must not let setup race a late git::hold.
+            let _folder_hold = _hold;
             if !foreign && !git::is_held(&folder) {
                 return Ok(None);
             }

@@ -82,11 +82,14 @@ export function isMeaningful(mark: Mark): boolean {
   }
 }
 
+/** A pen stroke's path data with one more point, so a stroke being drawn never starts over. */
+export function growPenPath(path: string, point: Point): string {
+  return path ? `${path} L ${point.x} ${point.y}` : `M ${point.x} ${point.y}`;
+}
+
 /** SVG path data for a pen stroke. */
 export function penPath(points: readonly Point[]): string {
-  const [first, ...rest] = points;
-  if (!first) return "";
-  return [`M ${first.x} ${first.y}`, ...rest.map((point) => `L ${point.x} ${point.y}`)].join(" ");
+  return points.reduce(growPenPath, "");
 }
 
 /** The two ends of an arrow's head, or null for an arrow too short to have one. */

@@ -13,16 +13,50 @@
  * When the text uses syntax that ties distant blocks together, it is not cut.
  */
 
-// Footnotes, an HTML block (which may run past a blank line), and link
-// definitions (which apply document-wide, also inside quotes and list items).
+// An HTML block (which may run past a blank line), and the definition of a
+// link or a footnote (which applies document-wide, also inside quotes and list
+// items). A footnote's mark alone does nothing: with no definition it is text.
 const DOCUMENT_WIDE =
-  /\[\^|^ {0,3}<[A-Za-z!?/]|^[ \t]*(?:(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]*)*\[[^\]\n]+\]:/m;
+  /^ {0,3}<[A-Za-z!?/]|^[ \t]*(?:(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]*)*\[[^\]\n]+\]:/m;
 // A backtick fence's info string cannot hold a backtick.
 const FENCE = /^ {0,3}(`{3,}(?![^`\n]*`)|~{3,})/;
+// A fence line wherever it may sit: behind list markers, or as deep as a nested
+// item's content.
+const ANY_FENCE = /^([ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*)(`{3,}(?![^`\n]*`)|~{3,})/;
 const BLANK = /^[ \t]*$/;
 // After a blank line, these still belong to the block before: indented
 // content (a list item's next paragraph, indented code) or another list item.
 const CONTINUES = /^(?:[ \t]|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$))/;
+
+/**
+ * A fence in a list item that `FENCE` does not see: its marks and the column
+ * they stand at. `"unclear"` once a line came that may have ended it or not,
+ * which depends on the list around it and is not followed.
+ */
+type NestedFence = { mark: string; column: number } | "unclear";
+
+/** The nested fence `line` opens, if any. `interrupts`: it follows text directly. */
+function opensNested(line: string, interrupts: boolean): NestedFence | null {
+  const [, prefix = "", mark] = ANY_FENCE.exec(line) ?? [];
+  if (mark === undefined) return null;
+  // In the middle of a paragraph only a list that starts at 1 is one.
+  const number = /^ *(\d+)/.exec(prefix)?.[1];
+  if (prefix.includes("\t") || (interrupts && number !== undefined && Number(number) !== 1)) {
+    return "unclear";
+  }
+  return { mark, column: prefix.length };
+}
+
+/** The nested fence after `line`, null once it closed. */
+function afterNestedLine(open: NestedFence, line: string): NestedFence | null {
+  if (open === "unclear") return open;
+  const indent = /^[ \t]*/.exec(line)?.[0] ?? "";
+  // Left of the fence, the line may have ended the item and the fence with it.
+  if (indent.includes("\t") || indent.length < open.column) return "unclear";
+  const mark = /^(`{3,}|~{3,})[ \t]*$/.exec(line.slice(indent.length))?.[1];
+  if (!mark || mark[0] !== open.mark[0] || mark.length < open.mark.length) return open;
+  return indent.length === open.column ? null : "unclear";
+}
 
 /**
  * Where a scan stood after the last complete line of a text it cut. Each line
@@ -39,7 +73,8 @@ type Checkpoint = {
   fence: string | null;
   fenceIndent: number;
   afterBlank: boolean;
-  /** A line left of an indented fence ended cutting: the rest is one block. */
+  nested: NestedFence | null;
+  /** A fence that could not be followed ended cutting: the rest is one block. */
   stopped: boolean;
 };
 
@@ -115,19 +150,13 @@ function scan(text: string, base: Checkpoint | null): string[] | null {
   const from = base?.prefix.length ?? 0;
   // Every rule below reads one line at a time, and the checkpoint ends on a
   // line break, so testing the new lines alone matches testing all of them.
-  const tail = from === 0 ? text : text.slice(from);
-  if (
-    tail.includes("\r") ||
-    (from === 0 && text.startsWith("\uFEFF")) ||
-    DOCUMENT_WIDE.test(tail)
-  ) {
-    return null;
-  }
+  if (text.indexOf("\r", from) >= 0 || (from === 0 && text.startsWith("\uFEFF"))) return null;
   const blocks = base ? base.blocks.slice() : [];
   let blockStart = base?.blockStart ?? 0;
   let fence = base?.fence ?? null;
   let fenceIndent = base?.fenceIndent ?? 0;
   let afterBlank = base?.afterBlank ?? false;
+  let nested = base?.nested ?? null;
   let stopped = base?.stopped ?? false;
   let lineStart = from;
   let checkpoint: Checkpoint | null = null;
@@ -142,16 +171,23 @@ function scan(text: string, base: Checkpoint | null): string[] | null {
         fence,
         fenceIndent,
         afterBlank,
+        nested,
         stopped,
       };
     }
     const line = text.slice(lineStart, newline < 0 ? text.length : newline);
     linesRead += 1;
+    // Not in a fence, where HTML, JSX and `[a]:` are only code.
+    if (fence === null && DOCUMENT_WIDE.test(line)) return null;
     const opener = FENCE.exec(line)?.[1];
     if (fence !== null) {
       // A line left of an indented fence may close the list item holding it,
-      // which this does not follow: leave the rest whole.
-      if (/\S/.test(line.slice(0, fenceIndent))) {
+      // and a fence line deeper than this looks may close the fence. Neither
+      // is followed: leave the rest whole.
+      if (
+        /\S/.test(line.slice(0, fenceIndent)) ||
+        (fenceIndent > 0 && !opener && ANY_FENCE.test(line))
+      ) {
         stopped = true;
         break;
       }
@@ -167,25 +203,48 @@ function scan(text: string, base: Checkpoint | null): string[] | null {
       afterBlank = true;
     } else {
       if (afterBlank && lineStart > blockStart && !CONTINUES.test(line)) {
+        // This line ends the list, and with it a fence still open in there.
+        // Cut off from it, that fence would take the blank lines for code.
+        if (nested) {
+          stopped = true;
+          break;
+        }
         blocks.push(text.slice(blockStart, lineStart));
         blockStart = lineStart;
       }
+      if (nested) {
+        nested = afterNestedLine(nested, line);
+        // Opener or the end of the nested one: taken for the wrong one, code
+        // and text would trade places from here on.
+        if (nested === "unclear" && opener) {
+          stopped = true;
+          break;
+        }
+      } else if (opener) {
+        fence = opener;
+        fenceIndent = line.indexOf(opener);
+      } else {
+        nested = opensNested(line, lineStart > 0 && !afterBlank);
+      }
       afterBlank = false;
-      fence = opener ?? null;
-      if (opener) fenceIndent = line.indexOf(opener);
     }
     if (newline < 0) break;
     lineStart = newline + 1;
   }
   if (stopped) {
-    // Nothing more is cut, whatever comes later.
-    checkpoint = {
+    // The rest may be code or not, which is not followed: any of it that would
+    // reach back into the blocks already cut keeps the text whole.
+    if (DOCUMENT_WIDE.test(text.slice(lineStart))) return null;
+    // Nothing more is cut, whatever comes later. Remembered once the line that
+    // stopped it is complete: a fence's info string may still turn it into text.
+    checkpoint ??= {
       prefix: text.slice(0, text.lastIndexOf("\n") + 1),
       blocks: blocks.slice(),
       blockStart,
       fence,
       fenceIndent,
       afterBlank,
+      nested,
       stopped,
     };
   }

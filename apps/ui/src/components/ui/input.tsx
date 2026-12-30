@@ -9,7 +9,7 @@ const fieldClasses = [
   "outline-none selection:bg-sel placeholder:text-fg-3",
   "hover:border-(--input-hover) focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/25",
   "aria-invalid:border-destructive aria-invalid:focus-visible:ring-destructive/20",
-  "data-disabled:cursor-not-allowed data-disabled:opacity-45 data-readonly:bg-muted",
+  "data-disabled:cursor-not-allowed data-disabled:opacity-(--disabled-opacity) data-readonly:bg-muted",
   "phone:rounded-lg phone:text-lg",
 ];
 

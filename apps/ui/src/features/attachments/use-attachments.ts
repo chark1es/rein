@@ -32,6 +32,7 @@ import {
 import { pickWithDesktop } from "./picker";
 import {
   AttachmentUploader,
+  describeUploadFailure,
   toAttachment,
   type UploadFailure,
   type UploadSnapshot,
@@ -879,11 +880,9 @@ export function addAttachmentFiles(
   if (files.length === 0) return [];
   hydrate(trayKey);
   const current = draftsByThread.get(trayKey) ?? NO_TASKS;
-  const room = Math.max(0, MAX_ATTACHMENTS - current.length);
-  const accepted = files
-    .slice(0, room)
-    .map((file) => uploadTask(file, undefined, undefined, client));
-  tellLeftOut(files.length - accepted.length);
+  const accepted = takeIn(files, current.length).map((file) =>
+    uploadTask(file, undefined, undefined, client),
+  );
   if (accepted.length === 0) return [];
   for (const task of accepted) {
     if (task.invalid) continue;
@@ -897,6 +896,45 @@ export function addAttachmentFiles(
 }
 
 /**
+ * The files that get a place in a tray holding `held`, in their order. One that
+ * could never be sent (empty, too large) takes no place from one that can: with
+ * room left it shows on a chip why it cannot, else a notice says so. Everything
+ * left out is named or counted.
+ */
+function takeIn(files: readonly File[], held: number): File[] {
+  let room = Math.max(0, MAX_ATTACHMENTS - held);
+  const taken = new Set<number>();
+  const refused: { index: number; file: File; failure: UploadFailure }[] = [];
+  let over = 0;
+  files.forEach((file, index) => {
+    const failure = validateFile(file);
+    if (failure) {
+      refused.push({ index, file, failure });
+    } else if (room > 0) {
+      taken.add(index);
+      room -= 1;
+    } else {
+      over += 1;
+    }
+  });
+  for (const { index, file, failure } of refused) {
+    if (room > 0) {
+      taken.add(index);
+      room -= 1;
+      continue;
+    }
+    const { message, hint } = describeUploadFailure(failure, file.name);
+    pushToast({
+      variant: "error",
+      title: i18n.t("composer:attachments.notAttached", { name: file.name }),
+      description: hint ? `${message} ${hint}` : message,
+    });
+  }
+  tellLeftOut(over);
+  return files.filter((_, index) => taken.has(index));
+}
+
+/**
  * Says that `count` files were not attached because the tray was full:
  * nothing the person picked, dropped, pasted or captured disappears unseen.
  */
@@ -904,8 +942,8 @@ function tellLeftOut(count: number): void {
   if (count <= 0) return;
   pushToast({
     variant: "error",
-    title: i18n.t("thread:attachmentsLeftOut.title", { count }),
-    description: i18n.t("thread:attachmentsLeftOut.description", {
+    title: i18n.t("threadShell:attachmentsLeftOut.title", { count }),
+    description: i18n.t("threadShell:attachmentsLeftOut.description", {
       max: formatNumber(MAX_ATTACHMENTS),
     }),
   });
@@ -1168,36 +1206,27 @@ export function useAttachmentDrafts(
 
   const addFiles = useCallback(
     (files: Iterable<File>): number => {
-      const additions: DraftTask[] = [];
       const client = getClient();
       // As it is now, not when a picker that answers late was opened.
       const { enabled } = arrival.current;
-      for (const file of files) {
+      const held = (draftsByThread.get(threadId) ?? NO_TASKS).length;
+      const accepted = takeIn([...files], held).map((file) => {
         const task = uploadTask(file, undefined, undefined, client);
         if (!enabled) task.waitsOn = client;
-        additions.push(task);
-      }
-      if (additions.length === 0) return 0;
-
-      let added = 0;
+        return task;
+      });
+      if (accepted.length === 0) return 0;
       setTasks((current) => {
-        const room = Math.max(0, MAX_ATTACHMENTS - current.length);
-        const accepted = additions.slice(0, room);
-        for (const task of additions.slice(room)) {
-          if (task.previewUrl) URL.revokeObjectURL(task.previewUrl);
-        }
         for (const task of accepted) {
           if (task.invalid) continue;
           if (enabled) void task.uploader.start();
           keepBytes(task);
         }
-        added = accepted.length;
         return [...current, ...accepted];
       });
-      tellLeftOut(additions.length - added);
-      return added;
+      return accepted.length;
     },
-    [setTasks],
+    [setTasks, threadId],
   );
 
   /** Adds to the tray on screen, for a picker's answer to an earlier render. */
@@ -1369,12 +1398,14 @@ export function useAttachmentDrafts(
 
   const notReady = failed
     ? i18n.t(
-        retryable ? "thread:attachmentsBlocked.failed" : "thread:attachmentsBlocked.removeFailed",
+        retryable
+          ? "threadShell:attachmentsBlocked.failed"
+          : "threadShell:attachmentsBlocked.removeFailed",
       )
     : checking
-      ? i18n.t("thread:attachmentsBlocked.checking")
+      ? i18n.t("threadShell:attachmentsBlocked.checking")
       : drafts.length > MAX_ATTACHMENTS
-        ? i18n.t("thread:attachmentsBlocked.tooMany", {
+        ? i18n.t("threadShell:attachmentsBlocked.tooMany", {
             max: formatNumber(MAX_ATTACHMENTS),
             count: drafts.length - MAX_ATTACHMENTS,
           })
@@ -1382,7 +1413,7 @@ export function useAttachmentDrafts(
   const blockedReason = !options.enabled
     ? options.disabledReason
     : uploading
-      ? i18n.t("thread:attachmentsBlocked.uploading")
+      ? i18n.t("threadShell:attachmentsBlocked.uploading")
       : notReady;
   const sendBlockedReason = options.enabled
     ? notReady

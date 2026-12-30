@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import type { ToolStats } from "@/gen";
-import { activeLocale, formatNumber, i18n, useActiveLocale } from "@/lib/i18n";
+import { formatDateTime, formatNumber, i18n, useActiveLocale } from "@/lib/i18n";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -17,25 +17,19 @@ export function relativeAge(iso: string, now = Date.now()): string {
 }
 
 export function absoluteTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "—";
-  return new Intl.DateTimeFormat(activeLocale(), {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(date);
+  return formatDateTime(iso, { hour: "2-digit", minute: "2-digit", hour12: false }) || "—";
 }
 
 export function absoluteDateTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "—";
-  return new Intl.DateTimeFormat(activeLocale(), {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(date);
+  return (
+    formatDateTime(iso, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }) || "—"
+  );
 }
 
 /** A token count, compact for the active language ("12.3K", "1.2万"). */
@@ -99,16 +93,16 @@ export function toolStatsLabel(stats: ToolStats | null | undefined): ToolStatsLa
       kind: "text",
       text:
         stats.failed > 0
-          ? i18n.t("thread:tool.passedFailed", { passed: stats.passed, failed: stats.failed })
-          : i18n.t("thread:tool.passed", { passed: stats.passed }),
+          ? i18n.t("threadShell:tool.passedFailed", { passed: stats.passed, failed: stats.failed })
+          : i18n.t("threadShell:tool.passed", { passed: stats.passed }),
     };
   }
   return {
     kind: "text",
     text:
       stats.unit === "files"
-        ? i18n.t("thread:tool.files", { count: stats.count })
-        : i18n.t("thread:tool.matches", { count: stats.count }),
+        ? i18n.t("threadShell:tool.files", { count: stats.count })
+        : i18n.t("threadShell:tool.matches", { count: stats.count }),
   };
 }
 

@@ -56,10 +56,10 @@ export function focusControlsText(): string {
 export function focusControlsHint(): { shortcut: string; text: string } {
   const shortcut = focusControlsText();
   return shortcut
-    ? { shortcut, text: i18n.t("thread:terminal.reachControlsText", { shortcut }) }
+    ? { shortcut, text: i18n.t("threadShell:terminal.reachControlsText", { shortcut }) }
     : {
         shortcut: "",
-        text: i18n.t("thread:terminal.setControls"),
+        text: i18n.t("threadShell:terminal.setControls"),
       };
 }
 

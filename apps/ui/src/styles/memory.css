@@ -234,14 +234,6 @@
 .q-mem-empty p {
   max-width: 46ch;
 }
-.q-mem-gate {
-  width: 380px;
-  max-width: calc(100% - 32px);
-  padding: 0;
-}
-.q-mem-gate p {
-  max-width: none;
-}
 
 /* The detail: a reading column with the prose at 14/22. */
 .q-mem-detail {
@@ -627,6 +619,7 @@
 .q-mem-pop {
   width: 360px;
   padding: 12px 12px 10px;
+  padding-inline-end: max(0px, calc(12px - var(--bar-room)));
 }
 .q-mem-pop-note {
   margin: 4px 0 0;
@@ -835,6 +828,7 @@
   margin: 0;
   padding: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   list-style: none;
 }
 .q-mem-move label {

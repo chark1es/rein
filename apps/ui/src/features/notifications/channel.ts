@@ -44,6 +44,8 @@ export type NotificationChannel = {
   permission(): Promise<NotificationPermissionState>;
   requestPermission(): Promise<NotificationPermissionState>;
   show(message: NotificationMessage): void;
+  /** Takes a shown message away again, where the shell can. */
+  dismiss?(key: string): void;
   onClick(listener: (threadId: ThreadId | null) => void): () => void;
 };
 
@@ -166,6 +168,10 @@ function browserChannel(): NotificationChannel | null {
         markPageUnavailable();
         console.warn("rein: the browser notification channel is unavailable.", error);
       }
+    },
+    dismiss: (key) => {
+      shown.get(key)?.close();
+      shown.delete(key);
     },
     onClick: (listener) => {
       listeners.add(listener);

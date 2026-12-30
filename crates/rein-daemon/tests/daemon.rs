@@ -8037,6 +8037,7 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
         "the repository the push goes to"
     );
     let pinned = rein_protocol::GitTarget {
+        head_commit: None,
         branch: "feature".into(),
         push_remote: Some(target.remote.clone()),
         push_url: Some(target.url.clone()),

@@ -1,6 +1,7 @@
 import { AlertCircleIcon, Trash2Icon } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -143,7 +144,10 @@ export function DeleteAccountButton({
               disabled={!confirmed || deleting}
               onClick={() => void submit()}
             >
-              {deleting ? t("account.delete.deleting") : t("account.delete.confirm")}
+              <SwapLabel
+                labels={[t("account.delete.confirm"), t("account.delete.deleting")]}
+                on={deleting}
+              />
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -86,6 +86,7 @@ export type ViewedState = "unseen" | "viewed" | "changed";
 
 export type ViewedFiles = {
   state: (file: ForgeFileDiff) => ViewedState;
+  /** Stays the same function while the pull request and its commit do; so does `setOpen`. */
   set: (file: ForgeFileDiff, viewed: boolean) => void;
   /** A viewed file folds away until someone opens it again. */
   folded: (file: ForgeFileDiff) => boolean;
@@ -106,6 +107,15 @@ export function useViewedFiles(key: string, revision: string): ViewedFiles {
     });
   }, []);
 
+  // Told apart from the rest, so marking one file redraws that file only.
+  const set = useCallback(
+    (file: ForgeFileDiff, viewed: boolean) => {
+      setOpen(file.path, false);
+      markViewed(key, file.path, viewed ? fileFingerprint(file, revision) : null);
+    },
+    [key, revision, setOpen],
+  );
+
   return useMemo(() => {
     const state = (file: ForgeFileDiff): ViewedState => {
       const print = prints && Object.hasOwn(prints, file.path) ? prints[file.path] : undefined;
@@ -114,12 +124,9 @@ export function useViewedFiles(key: string, revision: string): ViewedFiles {
     };
     return {
       state,
-      set: (file, viewed) => {
-        setOpen(file.path, false);
-        markViewed(key, file.path, viewed ? fileFingerprint(file, revision) : null);
-      },
+      set,
       folded: (file) => state(file) === "viewed" && !opened.has(file.path),
       setOpen,
     };
-  }, [key, revision, prints, opened, setOpen]);
+  }, [revision, prints, opened, set, setOpen]);
 }

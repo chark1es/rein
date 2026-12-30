@@ -66,31 +66,28 @@ impl View {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
-    pub(crate) async fn arrive(
+    pub(crate) fn arrive(
         &self,
-        state: &AppState,
+        workspace: Option<String>,
         request: &ClientRequest,
         tx: &crate::server::ReplySender,
     ) -> Option<String> {
         use ClientRequest::*;
+        let workspace = workspace?;
         let thread = match request {
             GitStatus {
                 thread_id,
                 updates: true,
-            }
-            | GitCommit { thread_id, .. }
-            | GitPush { thread_id, .. }
-            | GitFetch { thread_id }
-            | GitPull { thread_id, .. }
-            | GitCreateBranch { thread_id, .. }
-            | RestoreWorktree { thread_id, .. }
-            | SetUpWorktree { thread_id } => thread_id,
+            } => thread_id,
+            GitCommit { .. }
+            | GitPush { .. }
+            | GitFetch { .. }
+            | GitPull { .. }
+            | GitCreateBranch { .. }
+            | RestoreWorktree { .. }
+            | SetUpWorktree { .. } => return Some(workspace),
             _ => return None,
         };
-        let workspace = state.manager.thread_meta(thread).await?.workspace_path;
-        if !matches!(request, GitStatus { .. }) {
-            return Some(workspace);
-        }
         let mut recent = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if tx
             .paired
@@ -141,12 +138,12 @@ pub(crate) fn spawn(conn: &Connection) -> JoinHandle<()> {
                 thread_id: thread.clone(),
                 updates: true,
             };
-            if crate::remote::authorize_scopes(&state.devices, &origin, &request).is_err()
-                || !state
-                    .manager
-                    .thread_meta(&thread)
-                    .await
-                    .is_some_and(|meta| meta.workspace_path == workspace)
+            if state
+                .manager
+                .thread_meta(&thread)
+                .await
+                .is_none_or(|meta| meta.workspace_path != workspace)
+                || crate::remote::authorize_scopes(&state.devices, &origin, &request).is_err()
             {
                 continue;
             }
@@ -449,9 +446,9 @@ async fn run(
                 None => {
                     let thread_title = state
                         .manager
-                        .get_thread(&thread_id, 0)
+                        .thread_meta(&thread_id)
                         .await
-                        .map(|snapshot| snapshot.summary.title)
+                        .map(|meta| meta.title)
                         .unwrap_or_default();
                     (input.fallback_text(&thread_title), true)
                 }
@@ -500,12 +497,10 @@ async fn thread_harness(
     state: &AppState,
     thread_id: &rein_protocol::ThreadId,
 ) -> Result<rein_protocol::HarnessKind, ProtoError> {
-    let snapshot = state
-        .manager
-        .get_thread(thread_id, 0)
+    let meta = crate::git_actions::thread_info(&state.manager, thread_id)
         .await
         .map_err(|error| error.into_proto())?;
-    Ok(snapshot.summary.harness)
+    Ok(meta.harness)
 }
 
 #[cfg(test)]

@@ -10,12 +10,14 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { StrictMode } from "react";
+import { StrictMode, useLayoutEffect } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RECONNECT_GRACE_MS, resetPendingSends } from "@/features/attachments/pendingSends";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import type { Attachment, MessageRole, ThreadSummary } from "@/gen";
 import type { StreamTurn, ThreadLog, TurnItem } from "@/lib/store/projection";
+import { noteRefusedSend, resetRefusedSendsForTests } from "@/lib/store/refusedSends";
 
 const mock = vi.hoisted(() => {
   const restoredAttachments: {
@@ -51,7 +53,7 @@ const mock = vi.hoisted(() => {
     blockedReason: null as string | null,
   };
   const state: {
-    connection: { status: string };
+    connection: { status: string; downSince?: number };
     hosts: Record<string, { online: boolean; name: string }>;
     logs: Record<string, unknown>;
     queues: Record<string, { queued: unknown[]; total: number; revision: number }>;
@@ -97,8 +99,8 @@ const mock = vi.hoisted(() => {
           threadId: string,
           text: string,
           attachments: unknown[],
-          options?: { steer?: boolean },
-        ) => Promise<"sent" | "queued" | "unclear" | "failed">
+          options?: { steer?: boolean; inBox?: () => boolean },
+        ) => Promise<"sent" | "queued" | "unclear" | "failed" | "kept">
       >(),
     editQueuedMessage: vi.fn(async () => true),
     interruptThread: vi.fn(),
@@ -117,6 +119,7 @@ const mock = vi.hoisted(() => {
     discarded,
     prepare,
     tray,
+    loadEarlierUntil: vi.fn(async (_threadId: string) => undefined),
     /** What the daemon answers a request other than a file listing. */
     request: vi.fn(async (_request: { type: string }): Promise<unknown> => {
       throw new Error("Tests inject a workspace file lister.");
@@ -201,6 +204,7 @@ vi.mock("@/lib/store/appStore", () => ({
   onClientChange: () => () => undefined,
   sendMessage: mock.sendMessage,
   editQueuedMessage: mock.editQueuedMessage,
+  loadEarlierUntil: mock.loadEarlierUntil,
   setUi: () => undefined,
   interruptThread: mock.interruptThread,
   forceStopTurn: mock.forceStopTurn,
@@ -296,21 +300,34 @@ vi.mock("@/features/sideChats/composerSideChat", async (importOriginal) => {
 vi.mock("@/features/voice/DictationButton", () => ({
   DictationButton: ({
     target,
+    draft,
     onChange,
+    onElsewhere,
   }: {
     target: { current: HTMLTextAreaElement | null };
+    draft: string | null;
     onChange: (value: string) => void;
+    onElsewhere: (words: string) => void;
   }) => (
-    <button
-      type="button"
-      aria-label="Test dictation"
-      onClick={() => onChange(`${target.current?.value ?? ""} spoken words`)}
-    />
+    <span>
+      <button
+        type="button"
+        aria-label="Test dictation"
+        data-draft={draft ?? ""}
+        onClick={() => onChange(`${target.current?.value ?? ""} spoken words`)}
+      />
+      <button
+        type="button"
+        aria-label="Test late dictation"
+        onClick={() => onElsewhere("late words")}
+      />
+    </span>
   ),
 }));
 
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { quoteBlock } from "@/features/composer/cite";
+import { forgetDraftEdits } from "@/features/composer/draftUndo";
 import { resetMenuSourceCaches } from "@/features/composer/menuSources";
 import {
   clearWorkspaceFilesCache,
@@ -331,6 +348,7 @@ import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { pushStash, readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
 import { approvalDrafts, queuedEdits } from "@/lib/sideDrafts";
 import { Composer } from "./Composer";
+import { resetEditSaves } from "./queuedEditSave";
 
 // The thread loader's own production list, not a hand-written superset.
 await ensureNamespaces(PANE_NAMESPACES.threadPane);
@@ -552,7 +570,7 @@ beforeEach(() => {
   mock.prepare.calls.length = 0;
   mock.tray.pending.length = 0;
   mock.tray.blockedReason = null;
-  mock.state.connection.status = "online";
+  mock.state.connection = { status: "online" };
   mock.state.ui.phone = false;
   mock.state.ui.layout = { terminalOpen: false, view: "thread" };
   mock.sendMessage.mockReset();
@@ -573,7 +591,12 @@ beforeEach(() => {
   mock.state.threads = {};
   resetMenuSourceCaches();
   resetPendingSends();
+  resetEditSaves();
+  forgetDraftEdits();
+  mock.loadEarlierUntil.mockReset();
+  mock.loadEarlierUntil.mockResolvedValue(undefined);
   mock.front.key = null;
+  resetRefusedSendsForTests();
   resetReferenceMemory();
   resetStashMemory();
   for (const thread of [THREAD, "thread_other"]) queuedEdits.write([HOST, thread], null);
@@ -849,6 +872,15 @@ describe("pasting", () => {
     expect(mock.refuseFiles).not.toHaveBeenCalled();
   });
 
+  it("takes the words and the picture of a copied chat message", () => {
+    renderComposer();
+    // Not prevented: the browser puts the caption in the box.
+    expect(paste("Look at this", '<p>Look at this</p><img src="https://x.example/a.png">')).toBe(
+      true,
+    );
+    expect(mock.addFiles).toHaveBeenCalledTimes(1);
+  });
+
   it("says so for a thread that is still being created out of reach", () => {
     mock.state.connection.status = "offline";
     renderComposer({ thread_id: "local-start" });
@@ -881,6 +913,19 @@ describe("words typed for a question that ended", () => {
     );
     expect(textarea().value).toBe("a draft\ndark green");
     expect(readThreadDraft(HOST, THREAD)).toBe("a draft\ndark green");
+    expect(approvalDrafts.read(key)).toBeNull();
+  });
+
+  it("join the draft when it was answered here without them", () => {
+    writeThreadDraft(HOST, THREAD, "a draft");
+    approvalDrafts.write(key, {
+      answers: [{ picked: [], text: "dark green" }],
+      feedback: "",
+      carried: { answers: [""], feedback: "" },
+    });
+    resolved(false);
+    renderComposer();
+    expect(textarea().value).toBe("a draft\ndark green");
     expect(approvalDrafts.read(key)).toBeNull();
   });
 
@@ -1140,6 +1185,72 @@ describe("Composer drafts and history", () => {
     expect(readThreadDraft(HOST, THREAD)).toBe("");
   });
 
+  describe("a refused message (ADR-315)", () => {
+    /** Presses Send on `text` and returns the check it went with, and its answer. */
+    const press = async (text: string) => {
+      let answer: (outcome: "failed" | "kept") => void = () => undefined;
+      mock.sendMessage.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+      );
+      fireEvent.change(textarea(), { target: { value: text } });
+      fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+      await waitFor(() => expect(mock.sendMessage).toHaveBeenCalled());
+      const inBox = mock.sendMessage.mock.calls.at(-1)?.[3]?.inBox;
+      if (!inBox) throw new Error("the send said nothing about the box");
+      return { inBox, answer: (outcome: "failed" | "kept") => act(async () => answer(outcome)) };
+    };
+
+    it("is still in the box until its words are others, here or in another tab", async () => {
+      renderComposer();
+      const { inBox, answer } = await press("first");
+      expect(inBox()).toBe(true);
+      fireEvent.change(textarea(), { target: { value: "second" } });
+      expect(inBox()).toBe(false);
+      fireEvent.change(textarea(), { target: { value: "first" } });
+      expect(inBox()).toBe(true);
+      writeThreadDraft(HOST, THREAD, "from another tab");
+      expect(inBox()).toBe(false);
+      await answer("failed");
+    });
+
+    it("leaves the newer words alone", async () => {
+      renderComposer();
+      const { answer } = await press("first");
+      fireEvent.change(textarea(), { target: { value: "second" } });
+      await answer("kept");
+      expect(textarea().value).toBe("second");
+      expect(readThreadDraft(HOST, THREAD)).toBe("second");
+    });
+
+    it("says by the draft why it did not go, until it is closed", async () => {
+      renderComposer();
+      const { answer } = await press("first");
+      act(() => noteRefusedSend(mock.front.key, THREAD, { id: "a", why: "No such model." }));
+      await answer("failed");
+      expect(screen.getByText("No such model.")).toBeTruthy();
+      cleanup();
+      // Another thread was open meanwhile: the reason is still there.
+      renderComposer();
+      const notice = screen.getByText("No such model.").closest("[data-refused-send]");
+      fireEvent.click(within(notice as HTMLElement).getByRole("button", { name: "Close" }));
+      expect(screen.queryByText("No such model.")).toBeNull();
+      expect(textarea().value).toBe("first");
+    });
+
+    it("forgets the reason once the box is emptied", async () => {
+      renderComposer();
+      const { answer } = await press("first");
+      act(() => noteRefusedSend(mock.front.key, THREAD, { id: "a", why: "No such model." }));
+      await answer("failed");
+      fireEvent.change(textarea(), { target: { value: "" } });
+      fireEvent.change(textarea(), { target: { value: "something else" } });
+      expect(screen.queryByText("No such model.")).toBeNull();
+    });
+  });
+
   it("sends and opens the next thread with Cmd/Ctrl+Enter in an idle thread", async () => {
     mock.sendMessage.mockResolvedValue("sent");
     renderComposer({ agent_state: "idle" });
@@ -1204,9 +1315,8 @@ describe("Composer drafts and history", () => {
 
     // The box takes text, and files that wait for the daemon.
     expect(input.disabled).toBe(false);
-    expect(screen.getByRole("button", { name: "Attach files" }).hasAttribute("disabled")).toBe(
-      false,
-    );
+    const attach = screen.getByRole("button", { name: "Attach files" });
+    expect(attach.hasAttribute("disabled") || attach.hasAttribute("aria-disabled")).toBe(false);
     fireEvent.change(input, { target: { value: "written on the train" } });
     fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
 
@@ -1230,7 +1340,7 @@ describe("Composer drafts and history", () => {
     typeInto(input, "look at this");
     const send = screen.getByRole("button", { name: "Send reply" });
     expect(send.hasAttribute("disabled")).toBe(true);
-    expect(send.title).toContain("Files wait here until atlas is back");
+    expect(send.getAttribute("aria-description")).toContain("Files wait here until atlas is back");
     fireEvent.keyDown(input, { key: "Enter" });
     await settleSends();
     expect(mock.sendMessage).not.toHaveBeenCalled();
@@ -2052,6 +2162,71 @@ describe("Composer @ file picker", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
+  it("keeps its hands off keys with a modifier: they select, send or move on", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "@read");
+    await waitFor(() => expect(option(/README\.md/)).not.toBeNull(), { timeout: 1_000 });
+    for (const chord of [
+      { key: "ArrowUp", shiftKey: true },
+      { key: "ArrowDown", ctrlKey: true },
+      { key: "Tab", ctrlKey: true },
+      { key: "Tab", altKey: true },
+      { key: "Tab", metaKey: true },
+    ]) {
+      const press = createEvent.keyDown(input, chord);
+      fireEvent(input, press);
+      expect(press.defaultPrevented, JSON.stringify(chord)).toBe(false);
+    }
+    expect(input.value).toBe("@read");
+
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter", ctrlKey: true });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "@read", [], expect.anything()),
+    );
+  });
+
+  it("sends with Cmd/Ctrl+Enter from an empty file menu when Enter is multiline", async () => {
+    setMultilineEnter(true);
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "ask @zzzz");
+    expect(await screen.findByRole("listbox", { name: "Mention" })).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter", ctrlKey: true });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+  });
+
+  it("goes on past a space in a file's name, and lets go of the prompt's own words", async () => {
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "open @src/with");
+    await waitFor(() => expect(option(/src\/with space\.ts/)).not.toBeNull(), { timeout: 1_000 });
+    typeInto(input, "open @src/with sp");
+    expect(option(/src\/with space\.ts/)).not.toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    runAnimationFrames();
+    expect(input.value).toBe('open @"src/with space.ts" ');
+
+    typeInto(input, "open @docs/ux.md");
+    await waitFor(() => expect(option(/docs\/ux\.md/)).not.toBeNull(), { timeout: 1_000 });
+    typeInto(input, "open @docs/ux.md and");
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("sends a message that is a path, whose slash is no command", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "/tmp/build.sh");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "/tmp/build.sh", [], expect.anything()),
+    );
+  });
+
   it("closes on Escape, leaves the typed text, then normal keys work again", async () => {
     mock.sendMessage.mockResolvedValue("sent");
     renderComposer();
@@ -2074,17 +2249,15 @@ describe("Composer @ file picker", () => {
     );
   });
 
-  it("keeps a title on the attach and @ buttons while offline", () => {
+  it("keeps the attach button usable and both buttons named while offline", () => {
     mock.state.connection.status = "offline";
     renderComposer();
     const attach = screen.getByRole("button", { name: "Attach files" });
     const mention = screen.getByRole("button", {
       name: "Mention a file, thread, project or model",
     });
-    expect(attach.hasAttribute("disabled")).toBe(false);
+    expect(attach.hasAttribute("disabled") || attach.hasAttribute("aria-disabled")).toBe(false);
     expect(mention.hasAttribute("disabled")).toBe(true);
-    expect(attach.getAttribute("title")).toBeTruthy();
-    expect(mention.getAttribute("title")).toBe("Mention a file, thread, project or model");
   });
 
   it("opens from the @ button", async () => {
@@ -2095,6 +2268,13 @@ describe("Composer @ file picker", () => {
 
     expect(await screen.findByRole("listbox", { name: "Mention" })).toBeTruthy();
     expect(textarea().value).toBe("@");
+  });
+
+  it("puts the @ button's mark after a draft nobody was in yet", () => {
+    writeThreadDraft(HOST, THREAD, "look at");
+    renderComposer();
+    fireEvent.click(screen.getByRole("button", { name: /^Mention/ }));
+    expect(textarea().value).toBe("look at @");
   });
 
   it("separates the @ button from a word and keeps the menu usable", async () => {
@@ -3158,9 +3338,10 @@ describe("follow-up behaviour and queued messages", () => {
 
     expect(screen.queryByText("draft-file.txt")).toBeNull();
     expect(screen.getByText(/Keeps its file: wrong\.png/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Attach files" }).hasAttribute("disabled")).toBe(
-      true,
-    );
+    const attach = screen.getByRole("button", { name: "Attach files" });
+    // Not natively disabled, so its tip can say why.
+    expect(attach.getAttribute("aria-disabled")).toBe("true");
+    expect(attach.getAttribute("aria-description")).toBeTruthy();
     const shot = new File(["x"], "image.png", { type: "image/png" });
     fireEvent.paste(input, { clipboardData: { files: [shot], getData: () => "" } });
     const composer = input.closest("fieldset") as HTMLElement;
@@ -3206,6 +3387,50 @@ describe("follow-up behaviour and queued messages", () => {
 
     expect(input.value).toBe("version B");
     expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
+  });
+
+  it("saves once until the answer, whichever button or key asks, then again", async () => {
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.editQueuedMessage.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    fireEvent.change(input, { target: { value: "version A" } });
+    const save = () => screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    fireEvent.click(save());
+    expect(save().disabled).toBe(true);
+    fireEvent.change(input, { target: { value: "version B" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await settleSends();
+    expect(mock.editQueuedMessage).toHaveBeenCalledTimes(1);
+
+    await act(async () => answer(true));
+    expect(input.value).toBe("version B");
+    expect(save().disabled).toBe(false);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.editQueuedMessage).toHaveBeenLastCalledWith(THREAD, "qm_one", "version B", []),
+    );
+  });
+
+  it("puts words dictated for the draft there, not in the queued message opened since", () => {
+    writeThreadDraft(HOST, THREAD, "a draft");
+    render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const input = textarea();
+    const mic = () => screen.getByRole("button", { name: "Test dictation" });
+    expect(mic().dataset.draft).toBe("");
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    expect(mic().dataset.draft).toBe("qm_one");
+    fireEvent.click(screen.getByRole("button", { name: "Test late dictation" }));
+    expect(input.value).toBe("queued words");
+    expect(readThreadDraft(HOST, THREAD)).toBe("a draft\nlate words");
+    expect(mock.toastAddedToDraft).toHaveBeenCalledTimes(1);
   });
 
   it("keeps an open edit when an older summary arrives", () => {
@@ -3816,6 +4041,71 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
     await waitFor(() => expect(readReferences(key)).toEqual([]));
   });
 
+  it("leaves a chip added with the next message's words to that message", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const key = referencesKey("thread", HOST, THREAD);
+    const chip = (threadId: string, title: string) => ({
+      kind: "thread" as const,
+      threadId,
+      host: HOST,
+      title,
+    });
+    writeReferences(key, [chip("thr_first", "Of the first")]);
+    let release: () => void = () => undefined;
+    mock.prepare.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "First question");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+
+    // Not even the same words, typed again, are the message on its way.
+    typeInto(input, "First question, and");
+    typeInto(input, "First question");
+    const next = chip("thr_second", "Of the second");
+    act(() => writeReferences(key, [...readReferences(key), next]));
+    await act(async () => release());
+
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    const sent = mock.sendMessage.mock.calls[0]?.[1] ?? "";
+    expect(sent).toContain("First question");
+    expect(sent).toContain("Of the first");
+    expect(sent).not.toContain("Of the second");
+    await waitFor(() => expect(readReferences(key)).toEqual([next]));
+    expect(input.value).toBe("First question");
+  });
+
+  it("counts words typed and erased during the check as the next message's", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const key = referencesKey("thread", HOST, THREAD);
+    const chip = (threadId: string, title: string) => ({
+      kind: "thread" as const,
+      threadId,
+      host: HOST,
+      title,
+    });
+    writeReferences(key, [chip("thr_first", "Of the first")]);
+    let release: () => void = () => undefined;
+    mock.prepare.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderComposer();
+    // Chips alone: the draft has no words, before and after.
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+    typeInto(textarea(), "And");
+    typeInto(textarea(), "");
+    const next = chip("thr_second", "Of the second");
+    act(() => writeReferences(key, [...readReferences(key), next]));
+    await act(async () => release());
+
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage.mock.calls[0]?.[1]).not.toContain("Of the second");
+    await waitFor(() => expect(readReferences(key)).toEqual([next]));
+  });
+
   it("leaves the start-in-background chord alone in a thread", async () => {
     mock.sendMessage.mockResolvedValue("sent");
     renderComposer();
@@ -4226,14 +4516,17 @@ describe("Suggested next prompt (ADR-143)", () => {
     const view = renderComposer(offered);
     const use = screen.getByRole("button", { name: "Use suggestion" });
     // The phone's own tap target, not the desktop's Tab keycap: a pill that
-    // says what it does, on its own line, outside the input row where the
-    // send button sits.
+    // says what it does, outside the input row where the send button sits.
     expect(use.classList.contains("q-suggest-use")).toBe(true);
     expect(use.textContent).toBe("Use suggestion");
     expect(use.querySelector("kbd, svg")).toBeNull();
     expect(use.closest(".q-ph-pill")).toBeNull();
     // A screen reader hears about the button, not keys a phone lacks.
-    const live = view.container.querySelector("[aria-live='polite']")?.textContent ?? "";
+    // The permission mode has a region of its own in the phone's row, silent here.
+    const regions = [...view.container.querySelectorAll("[aria-live='polite']")];
+    const said = regions.map((region) => region.textContent ?? "").filter(Boolean);
+    expect(said).toHaveLength(1);
+    const live = said[0] ?? "";
     expect(live).toContain("Suggested next prompt: Run the full test suite");
     expect(live).toContain("Tap Use suggestion");
     expect(live).not.toContain("Tab");
@@ -4442,6 +4735,84 @@ describe("Thread goals (ADR-144)", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
+  describe("pressed on one computer, answered with another in front", () => {
+    /** Presses Enter on `/goal ship it`, then moves on while the computer is asked. */
+    async function pressAndMoveOn(goals: { driver: "rein"; pause: boolean } | null) {
+      let answerList: (value: unknown) => void = () => undefined;
+      mock.request.mockImplementation(async (request: { type: string }) => {
+        if (request.type === "thread_goal") return { type: "thread_goal", goal: null };
+        return new Promise((resolve) => {
+          answerList = resolve;
+        });
+      });
+      mock.sendMessage.mockResolvedValue("sent");
+      mock.front.key = "machine_a";
+      renderComposer({ harness: "codex" });
+      typeInto(textarea(), "/goal ship it");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      mock.front.key = "machine_b";
+      mock.restoredAttachments.push({
+        id: "late",
+        name: "late.png",
+        mime: "image/png",
+        size: 1,
+        local_path: "",
+      });
+      act(() =>
+        writeReferences(referencesKey("thread", HOST, THREAD), [
+          { kind: "thread", threadId: "thr_late", host: HOST, title: "Late chip" },
+        ]),
+      );
+      await act(async () => answerList({ type: "harness_commands", commands: [], goals }));
+      await settleSends();
+    }
+
+    it("sets the goal on the first", async () => {
+      await pressAndMoveOn({ driver: "rein", pause: true });
+      expect(mock.request).toHaveBeenLastCalledWith(
+        expect.objectContaining({ type: "thread_goal", thread_id: `${THREAD}@@machine_a` }),
+      );
+      expect(mock.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("sends the words there where goals do not work, and nothing added since", async () => {
+      await pressAndMoveOn(null);
+      expect(mock.sendMessage).toHaveBeenCalledTimes(1);
+      expect(mock.sendMessage.mock.calls[0]?.slice(0, 3)).toEqual([
+        `${THREAD}@@machine_a`,
+        "/goal ship it",
+        [],
+      ]);
+      expect(readReferences(referencesKey("thread", HOST, THREAD))).toHaveLength(1);
+      expect(mock.discarded.flatMap(({ keys }) => keys)).toEqual([]);
+    });
+  });
+
+  it.each([
+    ["/goal ship it", "thread_goal"],
+    ["/compact", "compact_thread"],
+  ])("sends a recalled %s and gives back the draft it was recalled over", async (command, type) => {
+    mock.state.logs[THREAD] = log([command]);
+    mock.request.mockImplementation(async (request: { type: string }) => {
+      if (request.type === "thread_goal") return { type: "thread_goal", goal: null };
+      if (request.type === "compact_thread") return { type: "compact_started", owner: "rein" };
+      return { type: "harness_commands", commands: [], goals: { driver: "rein", pause: true } };
+    });
+    renderComposer({ harness: "codex" });
+    const input = textarea();
+    typeInto(input, "half a thought");
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input.value).toBe(command);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.request).toHaveBeenCalledWith(expect.objectContaining({ type })),
+    );
+    await waitFor(() => expect(input.value).toBe("half a thought"));
+    flushDrafts();
+    expect(readThreadDraft(HOST, THREAD)).toBe("half a thought");
+  });
+
   it("sends an old computer's /goal as a message and keeps words typed during the lookup", async () => {
     // GPT P0 (round 2): the fallback send clears only the draft it sent.
     let answerList: (value: unknown) => void = () => {};
@@ -4496,7 +4867,9 @@ describe("Thread goals (ADR-144)", () => {
       name: "Set the goal: stops the running turn (Enter)",
     });
     expect(send.dataset.action).toBe("goal");
-    expect(send.getAttribute("title")).toBe("Set the goal: stops the running turn (Enter)");
+    expect(send.getAttribute("aria-description")).toBe(
+      "Set the goal: stops the running turn (Enter)",
+    );
 
     // The other chord (queue or steer) never interrupts.
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
@@ -4915,18 +5288,36 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       expect(pill(view).hasAttribute("data-expanded")).toBe(false);
     });
 
-    it("expands for one that wraps, like the words it would become", () => {
+    it("keeps one row for a long one too, until it is taken", () => {
       const long = "Run the full test suite again and fix whatever breaks first";
       const view = renderComposer(offering(long));
       runAnimationFrames();
-      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
-      // Laid out again at the full width, the words still wrap: it stays.
-      runAnimationFrames();
-      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
-      // A short reply typed over it decides the layout again.
-      fireEvent.change(textarea(), { target: { value: "ok" } });
-      runAnimationFrames();
+      // It comes by itself, so nothing moves for it (ADR-295).
       expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+      expect(textarea().style.height).toBe("22px");
+      expect(textarea().placeholder).toBe(long);
+      expect(textarea().title).toBe(long);
+      // The person's own words, once they are: laid out like any others.
+      fireEvent.click(screen.getByRole("button", { name: "Use suggestion" }));
+      runAnimationFrames();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    });
+
+    it("floats its button, unless a stash has a row for it to join", () => {
+      const row = (view: ReturnType<typeof renderComposer>) =>
+        view.container.querySelector<HTMLElement>(".q-ph-suggest");
+      const alone = renderComposer(offering("Run the full test suite"));
+      expect(row(alone)?.dataset.float).toBe("");
+      alone.unmount();
+      pushStash(stashKey("thread", HOST, THREAD), {
+        text: "older",
+        attachments: [],
+        references: [],
+        at: 1,
+      });
+      const beside = renderComposer(offering("Run the full test suite"));
+      expect(row(beside)?.dataset.float).toBeUndefined();
+      expect(within(row(beside) as HTMLElement).getAllByRole("button")).toHaveLength(2);
     });
   });
 
@@ -4956,7 +5347,7 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
-  it("keeps Send, disabled with the tray's reason, while a file uploads or failed", () => {
+  it("keeps Send, disabled with the tray's reason, while a file uploads or failed", async () => {
     for (const phase of ["uploading", "failed"] as const) {
       mock.tray.pending.splice(0, mock.tray.pending.length, {
         key: `pending-${phase}`,
@@ -4972,9 +5363,71 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       const send = sendSlot(view);
       expect(send.getAttribute("data-action"), phase).toBe("queue");
       expect(send.disabled, phase).toBe(true);
-      expect(send.title, phase).toBe(mock.tray.blockedReason);
+      // Heard on the button, and shown over the spot around it: a disabled button
+      // may get no pointer.
+      expect(send.getAttribute("aria-description"), phase).toBe(mock.tray.blockedReason);
+      const spot = send.parentElement as HTMLElement;
+      fireEvent.pointerEnter(spot, { pointerType: "mouse" });
+      fireEvent.pointerMove(spot, { pointerType: "mouse" });
+      // The file's own Remove has a tip as well.
+      await waitFor(
+        () =>
+          expect(
+            screen.getAllByRole("tooltip", { hidden: true }).map((tip) => tip.textContent),
+            phase,
+          ).toContain(mock.tray.blockedReason),
+        { timeout: 3_000 },
+      );
       cleanup();
     }
+  });
+
+  it("changes nothing for a drop of a second or two, then says the computer is gone (ADR-297)", () => {
+    vi.useFakeTimers();
+    try {
+      mock.state.connection = { status: "degraded", downSince: Date.now() };
+      renderComposer(runningTurn);
+      const words = textarea().placeholder;
+      expect(words).not.toContain("reconnects");
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      const stop = screen.getByRole("button", { name: "Stop" });
+      expect(textarea().placeholder).toBe(words);
+      // Still a Stop: the client holds the request until the link is back.
+      fireEvent.click(stop);
+      expect(mock.interruptThread).toHaveBeenCalledWith(THREAD);
+
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+      expect(textarea().placeholder).toContain("reconnects");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("offers no Stop for a thread that only waits while the link is down, however briefly", () => {
+    const waiting = {
+      agent_state: "waiting" as const,
+      active_turn_id: null,
+      waits: [{ kind: "pull_request", repository: "a/b", number: 1 }],
+    } as unknown as Partial<ThreadSummary>;
+    renderComposer({ ...runningTurn, ...waiting });
+    // There is no turn to name, but the request goes out at once.
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    cleanup();
+    mock.state.connection = { status: "degraded", downSince: Date.now() };
+    renderComposer({ ...runningTurn, ...waiting });
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+
+  it("says at once when the client gave up", () => {
+    mock.state.connection = { status: "offline" };
+    renderComposer(runningTurn);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(textarea().placeholder).toContain("reconnects");
   });
 
   it("says in words why files hold Send back while the computer is out of reach", () => {
@@ -5193,7 +5646,11 @@ describe("Desktop composer layout guard (ADR-165 leaves it alone)", () => {
     const model = footer.querySelector("[data-model-picker-trigger]") as HTMLElement;
     expect(model.querySelector(".truncate")?.textContent).toBe("claude-sonnet-4-5");
     expect(footer.querySelector("[data-permission-trigger]")).toBeTruthy();
-    expect(footer.lastElementChild?.classList.contains("q-send")).toBe(true);
+    // Send is the last control, alone in the spot its tip shows over.
+    const send = Array.from(footer.querySelectorAll("button")).at(-1);
+    expect(send?.classList.contains("q-send")).toBe(true);
+    expect(footer.lastElementChild?.children).toHaveLength(1);
+    expect(footer.lastElementChild?.firstElementChild).toBe(send);
   });
 });
 
@@ -5212,7 +5669,7 @@ describe("Stop in Send's place on a desktop, as in T3 Code", () => {
       active_turn_id: "turn_1",
       turn_controls: { stopping: true, queue_held: true, steer_ready: false },
     });
-    const slot = view.container.querySelector(".q-comp-f > .q-send") as HTMLButtonElement;
+    const slot = view.container.querySelector(".q-comp-f .q-send") as HTMLButtonElement;
     expect(slot.getAttribute("data-action")).toBe("stop");
     expect(slot.disabled).toBe(true);
     expect(slot.getAttribute("aria-label")).toBe("Stopping…");
@@ -5227,7 +5684,7 @@ describe("Stop in Send's place on a desktop, as in T3 Code", () => {
 
   /** The footer's last button: Send, or Stop while a turn runs and the box is empty. */
   function sendSlot(view: ReturnType<typeof render>): HTMLButtonElement {
-    const button = view.container.querySelector<HTMLButtonElement>(".q-comp-f > .q-send");
+    const button = view.container.querySelector<HTMLButtonElement>(".q-comp-f .q-send");
     if (!button) throw new Error("No send slot");
     return button;
   }
@@ -5237,7 +5694,7 @@ describe("Stop in Send's place on a desktop, as in T3 Code", () => {
     const stop = screen.getByRole("button", { name: "Stop" });
     expect(stop).toBe(sendSlot(view));
     expect(stop.dataset.action).toBe("stop");
-    expect(stop.title.startsWith("Stop")).toBe(true);
+    expect(stop.hasAttribute("title")).toBe(false);
     // The only Stop is the slot's.
     expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1);
     // Pressing it leaves the caret in the box, as in T3.
@@ -5316,6 +5773,37 @@ describe("Enter and Shift+Enter like T3 Code", () => {
     );
   });
 
+  it("sends nothing on Alt+Enter, whatever Enter does", async () => {
+    for (const multiline of [false, true]) {
+      setMultilineEnter(multiline);
+      renderComposer(idle);
+      const input = textarea();
+      fireEvent.change(input, { target: { value: "first line" } });
+      const press = createEvent.keyDown(input, { key: "Enter", code: "Enter", altKey: true });
+      fireEvent(input, press);
+      expect(press.defaultPrevented).toBe(false);
+      cleanup();
+    }
+    await settleSends();
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing on AltGr+Enter, however AltGr is reported", async () => {
+    renderComposer(idle);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "first line" } });
+    for (const held of [{ ctrlKey: true, altKey: true }, {}]) {
+      const press = createEvent.keyDown(input, { key: "Enter", code: "Enter", ...held });
+      Object.defineProperty(press, "getModifierState", {
+        value: (key: string) => key === "AltGraph",
+      });
+      fireEvent(input, press);
+      expect(press.defaultPrevented).toBe(false);
+    }
+    await settleSends();
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
   it("never sends a blank box", async () => {
     renderComposer(idle);
     const input = textarea();
@@ -5392,5 +5880,288 @@ describe("Enter and Shift+Enter like T3 Code", () => {
         expect.anything(),
       ),
     );
+  });
+});
+
+/** Looks once a render that changed `of` is over, before effects that wait for the paint. */
+function Seen({ of: shown, look }: { of: string; look: () => void }) {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `of` is the trigger
+  useLayoutEffect(() => {
+    queueMicrotask(look);
+  }, [shown]);
+  return null;
+}
+
+it("writes in the direction of the words in the box", () => {
+  renderComposer();
+  expect(textarea().getAttribute("dir")).toBe("auto");
+});
+
+it("offers no prompt while a message is on its way, and again if it was not sent", () => {
+  resetDismissedSuggestions();
+  const suggested: Partial<ThreadSummary> = {
+    agent_state: "done",
+    suggested_prompt: { text: "Run the tests", turn_id: "turn_9" },
+  };
+  const pending = { id: "p1", text: "go", attachments: [], at: "", sending: true };
+  mock.state.logs[THREAD] = { ...log([]), pending: [pending] };
+  const view = renderComposer(suggested);
+  expect(textarea().hasAttribute("data-suggestion")).toBe(false);
+  view.unmount();
+  mock.state.logs[THREAD] = {
+    ...log([]),
+    pending: [{ ...pending, sending: false, unsent: true }],
+  };
+  renderComposer(suggested);
+  expect(textarea().hasAttribute("data-suggestion")).toBe(true);
+});
+
+describe("a key held down in the composer", () => {
+  const stashChord = { key: "s", code: "KeyS", ctrlKey: true };
+
+  it("stashes once, and does not bring the draft back while it is held", () => {
+    renderComposer();
+    typeInto(textarea(), "a draft");
+    fireEvent.keyDown(textarea(), stashChord);
+    expect(textarea().value).toBe("");
+    for (let held = 0; held < 3; held += 1) {
+      // Still taken: the browser's own Save must not open.
+      expect(fireEvent.keyDown(textarea(), { ...stashChord, repeat: true })).toBe(false);
+      expect(textarea().value).toBe("");
+    }
+    fireEvent.keyDown(textarea(), stashChord);
+    expect(textarea().value).toBe("a draft");
+  });
+
+  it.each([
+    ["Enter", { key: "Enter", code: "Enter" }],
+    ["Cmd/Ctrl+Enter", { key: "Enter", code: "Enter", ctrlKey: true }],
+  ])("sends only on the press of %s", async (_name, chord) => {
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    typeInto(textarea(), "once");
+    expect(fireEvent.keyDown(textarea(), { ...chord, repeat: true })).toBe(false);
+    await act(async () => undefined);
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    fireEvent.keyDown(textarea(), chord);
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+  });
+
+  it("goes on typing, deleting and adding lines", () => {
+    renderComposer();
+    typeInto(textarea(), "words");
+    for (const key of ["w", "Backspace", "ArrowLeft"]) {
+      expect(fireEvent.keyDown(textarea(), { key, repeat: true }), key).toBe(true);
+    }
+    expect(
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", shiftKey: true, repeat: true }),
+    ).toBe(true);
+  });
+});
+
+describe("the box when its thread or its text changes", () => {
+  it("never shows one thread's draft in another, not even for a frame", async () => {
+    writeThreadDraft(HOST, THREAD, "words of the first");
+    writeThreadDraft(HOST, "thread_other", "words of the other");
+    flushDrafts();
+    const container = document.body.appendChild(document.createElement("div"));
+    const box = () => container.querySelector("textarea")?.value;
+    /** What the person would see in each thread's first frame. */
+    const seen: Array<string | undefined> = [];
+    const pane = (threadId: string) => (
+      <>
+        <WorkspaceFilesContext.Provider value={fileLister}>
+          <Composer summary={{ ...summary, thread_id: threadId }} />
+        </WorkspaceFilesContext.Provider>
+        <Seen of={threadId} look={() => seen.push(box())} />
+      </>
+    );
+    const root = createRoot(container);
+    // Awaited, so its own look is over before the switch.
+    await act(async () => root.render(pane(THREAD)));
+    expect(box()).toBe("words of the first");
+    // Outside `act`, which would run every effect before anything looks.
+    const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const inAct = env.IS_REACT_ACT_ENVIRONMENT;
+    env.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      seen.length = 0;
+      root.render(pane("thread_other"));
+      await vi.waitFor(() => expect(seen).toHaveLength(1));
+      expect(seen).toEqual(["words of the other"]);
+    } finally {
+      env.IS_REACT_ACT_ENVIRONMENT = inAct ?? true;
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("measures nothing on a key press where the browser sizes the box", () => {
+    vi.stubGlobal("CSS", { supports: (property: string) => property === "field-sizing" });
+    const measured = vi
+      .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
+      .mockReturnValue(63);
+    try {
+      renderComposer();
+      measured.mockClear();
+      typeInto(textarea(), "one\ntwo\nthree");
+      fireEvent.input(textarea());
+      expect(measured).not.toHaveBeenCalled();
+      expect(textarea().style.height).toBe("");
+    } finally {
+      vi.unstubAllGlobals();
+      measured.mockRestore();
+    }
+  });
+
+  it("keeps the box's room while it is measured elsewhere, so the thread stays at its end", () => {
+    const rooms: string[] = [];
+    // jsdom knows `field-sizing`; this is for a browser that does not.
+    vi.stubGlobal("CSS", { escape: CSS.escape, supports: () => false });
+    vi.spyOn(HTMLTextAreaElement.prototype, "offsetHeight", "get").mockReturnValue(63);
+    const measured = vi
+      .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
+      .mockImplementation(function (this: HTMLTextAreaElement) {
+        rooms.push(this.style.marginBottom);
+        return 84;
+      });
+    try {
+      renderComposer();
+      rooms.length = 0;
+      fireEvent.input(textarea(), { target: { value: "one\ntwo\nthree\nfour" } });
+      expect(rooms.length).toBeGreaterThan(0);
+      expect(new Set(rooms)).toEqual(new Set(["63px"]));
+      expect(textarea().style.height).toBe("84px");
+      expect(textarea().style.marginBottom).toBe("");
+    } finally {
+      measured.mockRestore();
+    }
+  });
+});
+
+describe("undo after the box was gone", () => {
+  /** Presses undo or redo; the browser itself has nothing to undo in a new box. */
+  const press = async (input: HTMLTextAreaElement, init: { shiftKey?: boolean } = {}) => {
+    fireEvent.keyDown(input, { key: "z", code: "KeyZ", ctrlKey: true, ...init });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    runAnimationFrames();
+  };
+
+  it("brings back a deleted paragraph after another page, and redoes it", async () => {
+    renderComposer();
+    typeInto(textarea(), "one\n\ntwo");
+    typeInto(textarea(), "one");
+    cleanup();
+    renderComposer();
+    const input = textarea();
+    input.focus();
+    expect(input.value).toBe("one");
+    await press(input);
+    expect(input.value).toBe("one\n\ntwo");
+    expect(readThreadDraft(HOST, THREAD)).toBe("one\n\ntwo");
+    await press(input, { shiftKey: true });
+    expect(input.value).toBe("one");
+  });
+
+  it("leaves the browser's own undo alone", async () => {
+    renderComposer();
+    const input = textarea();
+    input.focus();
+    typeInto(input, "one two");
+    typeInto(input, "one");
+    fireEvent.keyDown(input, { key: "z", code: "KeyZ", ctrlKey: true });
+    // The browser undoes as the key's default action.
+    fireEvent.input(input, { target: { value: "one tw" }, inputType: "historyUndo" });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(input.value).toBe("one tw");
+  });
+
+  it("never brings back what was sent, nor another thread's words", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const view = renderComposer();
+    const input = textarea();
+    input.focus();
+    typeInto(input, "to send");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(input.value).toBe(""));
+    await press(input);
+    expect(input.value).toBe("");
+
+    typeInto(input, "words of the first");
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, thread_id: "thread_other" }} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    await press(input);
+    expect(input.value).toBe("");
+  });
+});
+
+describe("prompts older than the messages loaded", () => {
+  /** The thread's newest page holds one prompt, with older messages to load. */
+  const newestPage = () => {
+    mock.state.logs = { [THREAD]: { ...log(["newest"]), earlier: 40 } };
+  };
+  const up = (input: HTMLTextAreaElement) => fireEvent.keyDown(input, { key: "ArrowUp" });
+
+  async function recallPastTheEnd() {
+    newestPage();
+    let land: () => void = () => undefined;
+    mock.loadEarlierUntil.mockImplementation(async () => {
+      await new Promise<void>((resolve) => {
+        land = resolve;
+      });
+      mock.state.logs = { [THREAD]: log(["oldest", "older", "newest"]) };
+      return undefined;
+    });
+    renderComposer();
+    const input = textarea();
+    input.focus();
+    up(input);
+    runAnimationFrames();
+    expect(input.value).toBe("newest");
+    up(input);
+    up(input);
+    expect(mock.loadEarlierUntil).toHaveBeenCalledTimes(1);
+    return {
+      input,
+      land: () =>
+        act(async () => {
+          land();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }),
+    };
+  }
+
+  it("load on ArrowUp, and the walk goes on from the same prompt", async () => {
+    const { input, land } = await recallPastTheEnd();
+    await land();
+    runAnimationFrames();
+    expect(input.value).toBe("older");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.value).toBe("newest");
+  });
+
+  it("never land over words typed meanwhile", async () => {
+    const { input, land } = await recallPastTheEnd();
+    typeInto(input, "something new");
+    await land();
+    expect(input.value).toBe("something new");
+  });
+
+  it("ask for nothing in a thread that is loaded whole", () => {
+    mock.state.logs = { [THREAD]: log(["only"]) };
+    renderComposer();
+    const input = textarea();
+    up(input);
+    runAnimationFrames();
+    up(input);
+    expect(input.value).toBe("only");
+    expect(mock.loadEarlierUntil).not.toHaveBeenCalled();
   });
 });

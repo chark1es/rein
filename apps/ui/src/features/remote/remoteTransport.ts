@@ -9,6 +9,7 @@ import {
   remoteDescriptor,
 } from "./active";
 import { mintRelayUrlFor, relaySockets } from "./session";
+import { keepTicketFor } from "./sessionTickets";
 import { machineAdmitted, machineAdmittedNow, noteMachineRefused } from "./switchGate";
 
 /**
@@ -41,6 +42,7 @@ export function createRemoteTransportFactory(boundMachineId?: string): Transport
             machineId: active.machineId,
             paths: pathsFor(active),
             sessionKey: remoteSessionKey(active.machineId),
+            keepTicket: () => keepTicketFor(active.machineId),
             latestPaths: () => {
               const current = remoteDescriptor(active.machineId);
               return current ? pathsFor(current) : null;

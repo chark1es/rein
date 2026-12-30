@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -178,7 +179,7 @@ export function RenameComputerDialog({
             {t("common:cancel")}
           </Button>
           <Button disabled={!canSave} onClick={() => void submit()}>
-            {saving ? t("common:saving") : t("hosts.rename.save")}
+            <SwapLabel labels={[t("hosts.rename.save"), t("common:saving")]} on={saving} />
           </Button>
         </DialogFooter>
       </DialogContent>

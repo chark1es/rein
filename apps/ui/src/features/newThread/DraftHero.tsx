@@ -18,6 +18,8 @@ import {
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { shortPath } from "@/features/projects/store";
+import { cutText } from "@/lib/cutText";
+import { observeResize } from "@/lib/observeResize";
 import { openNewThread } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { type ChooserTarget, useProjectChooser } from "./ProjectChooser";
@@ -129,11 +131,8 @@ export function DraftHeroProjectHeading({
         inline.getBoundingClientRect().width <= container.getBoundingClientRect().width,
       );
     update();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(update);
-    observer.observe(container);
-    observer.observe(inline);
-    return () => observer.disconnect();
+    // In the same frame: one line that no longer fits would be drawn cut off.
+    return observeResize([container, inline], update);
   }, []);
 
   return (
@@ -181,7 +180,7 @@ export function fitName(
     if ((rights[index] ?? 0) + ellipsis > room) break;
     fit = index + 1;
   }
-  return `${label.slice(0, fit)}…`;
+  return `${cutText(label, fit)}…`;
 }
 
 /**
@@ -241,7 +240,8 @@ function useFittedName(ref: { current: HTMLElement | null }, label: string, acti
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
-    // The heading's width, not the line's: the line follows the name.
+    // The heading's width, not the line's: the line follows the name. A plain
+    // observer: a phone's heading changes width only when the phone is turned.
     const observer = new ResizeObserver(measure);
     observer.observe(body);
     return () => observer.disconnect();
@@ -317,7 +317,7 @@ export function DraftProjectPicker({
         side="bottom"
         align="center"
         sideOffset={4}
-        className="flex w-72 flex-col overflow-hidden p-0"
+        className="flex w-72 flex-col overflow-hidden p-0 [scrollbar-gutter:auto]"
         data-draft-project-picker=""
       >
         <PopoverTitle className="sr-only">{t("newThread.chooser.title")}</PopoverTitle>
@@ -514,7 +514,7 @@ export function PhoneDraftHero({
 /**
  * T3 Code's dock: when the composer moves between its place under the
  * heading and the bottom of the view, it slides from where it was (one
- * transform, 240 ms). The old place is read when `docked` changes, before the
+ * transform, 200 ms). The old place is read when `docked` changes, before the
  * new layout commits. Nothing moves under reduced motion.
  */
 export function useDockTransition(docked: boolean) {

@@ -97,6 +97,9 @@
     "empty": "Ningún comando coincide. Prueba con el título de un hilo, el nombre de un host o un comando.",
     "searchOlder": "Buscar en mensajes más antiguos",
     "searchedNewest": "Solo se buscó en los mensajes más recientes",
+    "searching": "Buscando en los mensajes…",
+    "searchAgain": "Volver a buscar en los mensajes",
+    "searchFailed": "No se pudo buscar en todos los mensajes",
     "groups": {
       "thisThread": "Este hilo",
       "threads": "Hilos",

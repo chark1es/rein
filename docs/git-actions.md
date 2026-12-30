@@ -200,21 +200,23 @@ pull request…*, *Writing pull request…*, *Opening pull request…*):
    described under *Pull request*. It is linked to the thread, and the toast
    has a **View** action.
 
-**The chain is pinned.** It is decided from one status, and every write in it
-(`GitCommit`, `GitPush`, `ForgeOpenPr`) carries that status's branch and, when
-the chain pushes, its push target's remote and push URL as `expect` (the open
-also carries the repository it opens on, see *Forks*); a
-commit-only chain pins only the branch, so a remote it never uses cannot stop
-it. The daemon refuses the write before it changes anything when the
-workspace no longer matches: another branch is checked out (an agent or a
-terminal switched it while the message was being written), a push would now go
-to a different remote, or the remote now pushes to a different URL. With a pin,
-`ForgeOpenPr` opens only on the repository the pinned remote's push URL names
-(or, for a fork, the main project the pin names) and refuses any other, so one
-click can never publish the branch to two repositories or move its upstream. A confirmation or a dialog that continues a
-chain carries the same status and pin; it never re-decides from a newer one. The refusal names what moved
-("the workspace is now on main, not feature, so nothing was committed"). The
-panel's own buttons send no `expect`: they act on whatever is checked out.
+**The chain is pinned.** Each step carries the branch and latest commit
+shown when you confirmed it. A push or pull request also carries the remote
+and push URL. The pull request names its destination repository (see *Forks*).
+A commit-only chain ignores remote changes. When a commit succeeds, the next
+step expects that exact commit, even if a hook created another one after it.
+
+The daemon reserves the checkout for one Git action at a time and checks
+the pin before staging, committing or pushing, including after looking up a
+fork's parent. A changed branch or tip returns a conflict. If Git cannot
+read the configuration used to decide where to push, the action stops.
+If the checkout changed after staging, review the index before trying again.
+
+A status with `head_commit` supports this check. An empty value means the
+branch has no commits yet. Older apps can still send a pin without the
+commit id. The daemon checks the branch and any named remote and URL, then
+guards against changes during the action. A request without a pin starts
+from the checkout as the daemon finds it.
 
 The chain stops at the first step that fails. The toast names the step
 (*Commit failed*, *Push failed*, *Could not open the pull request*), quotes
@@ -431,6 +433,12 @@ the commit is refused before anything is staged, naming the git version.
 
 ## Push
 
+The destination shown for a push must be the only one Git will write to.
+If a remote has several push addresses, choose a remote with one destination.
+rein checks the resolved addresses again before a push and after fetching
+for a pull. Restacking uses the same check and checkout reservation. Opening
+a pull request holds the reservation until the forge answers.
+
 **Push** publishes the current branch under its own name on the push remote:
 an explicit `branch.<name>.pushRemote`, then `remote.pushDefault`; else the
 branch's remote when the branch tracks the same-name branch there (git's
@@ -510,9 +518,8 @@ question is a dry run of the exact refspec and remote the real push will use, so
 a separate `pushurl` or an `insteadOf` rewrite cannot make it ask a different
 repository. It does not trust the local remote-tracking ref: a branch deleted on
 the forge leaves a stale `refs/remotes/<remote>/<branch>` until a prune, and the
-pull request would otherwise name a head branch that no longer exists. It also
-names every destination, so a branch up to date on one remote but missing on
-another is still pushed. The check runs no hook, including a submodule's
+pull request would otherwise name a head branch that no longer exists.
+The check runs no hook, including a submodule's
 (`--no-verify` and `--recurse-submodules=no`): it cannot block or delay the
 open, and it cannot push an unpublished submodule commit as a side effect. When
 the branch does need a push, the real push runs the pre-push hook as usual, and

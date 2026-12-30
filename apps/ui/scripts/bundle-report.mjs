@@ -207,7 +207,7 @@ if (leaks.length > 0) {
 const startupNamespaces = new Set(
   Array.isArray(budget.startupNamespaces)
     ? budget.startupNamespaces
-    : ["common", "shell", "sidebar", "thread"],
+    : ["common", "shell", "sidebar", "threadShell"],
 );
 const lazyNamespaces = new Set(
   Array.isArray(budget.lazyNamespaces)
@@ -227,6 +227,7 @@ const lazyNamespaces = new Set(
         "issues",
         "preview",
         "devices",
+        "thread",
       ],
 );
 const bootModules = new Map(startupModules);
@@ -260,6 +261,8 @@ function namespaceRefs(source) {
   for (const match of source.matchAll(
     new RegExp(`["'\`](${names}):([a-zA-Z0-9_.$\`{}-]+)["'\`]`, "g"),
   )) {
+    // `thread:${id}` names a thread (a memory scope, an alert, a reference), not a text.
+    if (match[1] === "thread" && match[2].startsWith("${")) continue;
     refs.push({ ns: match[1], form: "imperative", text: `"${match[1]}:${match[2]}"` });
   }
   for (const match of source.matchAll(new RegExp(`\\bns:\\s*["'\`](${names})["'\`]`, "g"))) {
@@ -307,7 +310,7 @@ for (const [moduleId, chunkFile] of startupModules) {
 }
 if (localeLeaks.length > 0) {
   fail(
-    "Locale catalogues outside the startup set (en/common, en/shell, en/sidebar, en/thread) are in the static startup graph:\n" +
+    "Locale catalogues outside the startup set (en/common, en/shell, en/sidebar, en/threadShell) are in the static startup graph:\n" +
       `  ${localeLeaks.join("\n  ")}\n` +
       "Load them with their screen's namespaces (lazyPanes.tsx / lazyDialogs.tsx) instead of importing them.",
   );
@@ -329,7 +332,7 @@ if (i18nViolations.length > 0) {
   fail(
     "Startup modules reference non-startup i18n namespaces (causes raw keys or eager catalogue fetches at boot):\n" +
       `  ${i18nViolations.join("\n  ")}\n` +
-      "Move boot/shell keys into a startup namespace (common, shell, sidebar, thread) or use translateNamespace() in async paths.",
+      "Move boot/shell keys into a startup namespace (common, shell, sidebar, threadShell) or use translateNamespace() in async paths.",
   );
 }
 

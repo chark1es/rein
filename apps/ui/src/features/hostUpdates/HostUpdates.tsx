@@ -206,12 +206,34 @@ function HostVersionAction({ machine, target }: { machine: FleetMachine; target:
   );
 }
 
-/** "Update all", shown when at least one machine can be updated from here. */
-export function UpdateAllButton({ list, target }: { list: FleetMachine[]; target: string }) {
+/** The room of "Update all" while there is nothing to update, or nobody knows yet. */
+export function UpdateAllRoom() {
+  const { t } = useTranslation("settings");
+  return (
+    <span className="q-btn secondary invisible" aria-hidden>
+      {t("hostUpdate.updateAll")}
+    </span>
+  );
+}
+
+/**
+ * "Update all", shown when at least one machine can be updated from here. That is
+ * known late: with `keepRoom` its place is there before it, so its heading and what
+ * stands under it do not move (ADR-299).
+ */
+export function UpdateAllButton({
+  list,
+  target,
+  keepRoom = false,
+}: {
+  list: FleetMachine[];
+  target: string;
+  keepRoom?: boolean;
+}) {
   const { t } = useTranslation("settings");
   const batch = useHostUpdates((state) => state.batch);
   const { targets } = collectUpdateTargets(list, target);
-  if (targets.length === 0 && !batch) return null;
+  if (targets.length === 0 && !batch) return keepRoom ? <UpdateAllRoom /> : null;
   return (
     <button
       type="button"

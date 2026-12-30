@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -18,6 +18,7 @@ import { errorWords } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
 import { sameIds, trimModelId } from "@/lib/model-id";
 import { fold } from "@/lib/palette";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { pushToast } from "@/lib/toast";
 import { changeMerges } from "./ModelControls";
 import { type ModelMerges, mergedRows, rowMembers, type SeenRows } from "./usageStore";
@@ -337,7 +338,7 @@ export function MergeModelsDialog({
         className="q-mono"
         onChange={(event) => setName(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") {
+          if (event.key === "Enter" && !isImeKey(event)) {
             event.preventDefault();
             void submit();
           }
@@ -446,13 +447,14 @@ export function MergeModelsDialog({
             }
             onClick={() => void submit()}
           >
-            {mode === "merge"
-              ? saving
-                ? t("merge.submitting")
-                : t("merge.submit")
-              : saving
-                ? t("merge.saving")
-                : t("merge.save")}
+            <SwapLabel
+              labels={
+                mode === "merge"
+                  ? [t("merge.submit"), t("merge.submitting")]
+                  : [t("merge.save"), t("merge.saving")]
+              }
+              on={saving}
+            />
           </Button>
         </DialogFooter>
       </DialogContent>

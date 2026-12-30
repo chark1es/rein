@@ -20,6 +20,12 @@ showing switches that would do nothing; the desktop app and the browser send the
 Tauri notification plugin and the Web Notification API. Wiring the same choices to Android and
 iOS needs the notification plugin and its platform permission flow, which is a later pass.
 
+The launch screen, window and WebView start on Quiet's light or dark ground, following the
+system. The page applies the saved theme. Android keeps the starting window and iOS covers the
+WebView until the first screen has painted (inbox rows, an empty state or another screen), for
+at most 1.5 seconds even if the page fails. The iOS cover absorbs taps until it is gone. This
+signal is independent of the longer health check for interface updates (ADR-304).
+
 The phone opens on its thread list every time, the way T3 Code's app does (ADR-083). There is no
 setup screen in front of it:
 
@@ -70,6 +76,8 @@ setup screen in front of it:
   the app counts as put away: the computer in front probes at the background rate (every 60 s)
   like every other computer, thread changes wait in a bounded queue instead of being folded every
   250 ms, and the periodic save of threads to the phone stops (the save on hide already ran).
+  A computer whose connection drops meanwhile is not dialed again, whatever the network does, unless a
+  reply, a new thread or an upload of yours still waits for it (ADR-297).
   Alerts still arrive through FCM. The page shown again, or the shell's resume event, brings it all
   back at once (ADR-221).
 - Android also tells the app when the default network changes or when a background block on it
@@ -84,7 +92,11 @@ setup screen in front of it:
   computer**. No socket is opened, and nothing calls it offline or an error.
 
 Home shows the threads this phone saved from that computer at once, before the connection is up
-and with no network at all, marked as saved (`AppState.savedData`) until the computer answers.
+and with no network at all, marked as saved (`AppState.savedData`) until the computer answers. The
+other computers of the account are there at once too, each with its own saved threads (ADR-297):
+`savedMachines.ts` keeps their names, addresses and pinned daemon keys from the last account read, for
+that account and device only. A computer removed here, last seen switched off or no longer trusted for
+that key is left out, and the next account read decides again.
 Saved threads are bound to each computer's identity: its rein-connect machine, or a direct
 pairing's pinned key, and then the daemon's journal id from its `hello`; a computer reached only by
 address shows its saved threads only once it answers with its journal id. Opening a saved thread shows its saved copy (tool
@@ -92,7 +104,14 @@ calls without their arguments or output, a built-in file tool with its path or p
 replaces the saved copy once it has arrived. The copy is bounded to
 the 50 most recently opened threads per computer, 2 MB each and 50 MB in all, and forgotten after
 30 days, on sign-out or account deletion, and when the computer or pairing is removed or replaced
-(ADR-094).
+(ADR-094). Computers behind the one in front are saved too, by the same rules: at most every 30 s while
+something changes on them, and at once when the app is hidden or closed.
+
+The images looked at in those threads are kept beside them (`lib/store/cache/imageCache.ts`, ADR-297), by
+content address, so they draw after a restart and offline: 64 MB on a phone, 128 MB elsewhere, 8 MB each,
+full images dropped before thumbnails and the least recently used first. They go in every way the saved
+threads go, and a download that a sign-out overtakes stores nothing. Nothing is kept for a computer added
+over SSH, for the device's own daemon or in the demo.
 
 Opening a thread asks the computer for it at once, at the same time as the saved copy is looked
 up, and asks for the transcript only: the copies of the thread's summary that make up most of a
@@ -461,7 +480,9 @@ Hosts) → Relay → `demo.example.com` → Use.
   pull request or issue shown in place of its list, a thread selection or the QR scanner. One that
   refuses to close still takes the press. With nothing open it returns to the screen before, or goes to
   the screen above when an alert or a link opened this one. It answers false only at the root, or while
-  this device waits for approval, and the shell then leaves the app. The iPhone and iPad app calls the
+  this device waits for approval. Android 8 to 11 then move the task to the background, as Android 12
+  and later do by default. A change of display density, layout direction or navigation device also
+  keeps the same activity. The iPhone and iPad app calls the
   same function for a swipe from the left edge (`lib/platform/edgeSwipe.ts`).
   A new full-screen layer that is not one of the shared popups registers with `useBackLayer`; an
   on-screen back control uses `goUp` or `leavePage`, never `navigate`; a new route gets its place in
@@ -474,7 +495,19 @@ Hosts) → Relay → `demo.example.com` → Use.
   that ask where the typing is use `data-typing`, not `:focus-within`: iOS blurs the field before a tapped
   button hears its click. On Android `MainActivity` ends its content above the keyboard itself, because
   edge to edge `adjustResize` no longer does and older WebViews say nothing; the page then has nothing to
-  take off.
+  take off. Android keeps the header still. The composer shares a WebView with the header, so a
+  native translation would move both. Animating the composer alone needs timing in the page.
+  Debug builds on iOS trial motion with the keyboard (ADR-304). iOS reports the height and timing
+  of a docked keyboard so the thread can lay out once and move its dock and stream by transform. The
+  viewport takes over again on touch, rotation or after the change. With reduced motion or no
+  timing information the existing inset handling stands. Before enabling this in store builds,
+  check a cancelled and a completed interactive dismissal, rapid reopen, an iPad floating and split
+  keyboard, an external keyboard and its toolbar, rotation, the thread header and tail, and tapping
+  Send as the keyboard closes.
+- **Touch feedback.** A long press that opens a thread menu, a row lifted in Arrange threads
+  and an edge swipe that reaches the back threshold each get one light tap. Code comparison
+  pairing signals success on approval or an error on timeout. The app uses the system feedback
+  setting. Older shells without the optional `haptic` command remain quiet.
 - **Optional hardware.** The manifest declares the camera and the microphone optional, or Google
   Play hides the app from tablets and Chromebooks without them: pairing also works by link or code,
   and dictation is optional. `camera.any` replaces the scanner plugin's own entry, which requires it.

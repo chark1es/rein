@@ -319,16 +319,25 @@ impl PullRequestInput {
     }
 }
 
+/// Git needs the thread's current checkout, harness or title, never its log.
+pub(crate) async fn thread_info(
+    manager: &ThreadManager,
+    thread_id: &ThreadId,
+) -> Result<crate::journal::ThreadMeta, crate::threads::ManagerError> {
+    manager.thread_meta(thread_id).await.ok_or_else(|| {
+        crate::threads::ManagerError::NotFound(format!("thread {thread_id} does not exist"))
+    })
+}
+
 /// The workspace of a thread, refusing a path git could not use.
 pub async fn workspace(
     manager: &Arc<ThreadManager>,
     thread_id: &ThreadId,
 ) -> Result<PathBuf, GitActionError> {
-    let snapshot = manager
-        .get_thread(thread_id, 0)
+    let meta = thread_info(manager, thread_id)
         .await
         .map_err(|error| GitActionError::Local(error.to_string()))?;
-    let path = PathBuf::from(&snapshot.summary.workspace_path);
+    let path = PathBuf::from(meta.workspace_path);
     if !path.is_dir() {
         return Err(GitActionError::Local(format!(
             "the thread workspace {} is not a directory on this host",
@@ -525,6 +534,7 @@ pub async fn create_branch(
     let dir = workspace.clone();
     let branch = name.clone();
     blocking(move || {
+        let _writer = Writer::claim(&dir)?;
         if let Some(expect) = &expect {
             check_target(&dir, expect, "changed")?;
         }
@@ -599,10 +609,13 @@ pub async fn commit(
 ) -> Result<GitCommitResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     blocking(move || {
-        if let Some(expect) = &expect {
-            check_target(&workspace, expect, "committed")?;
-        }
-        let mut result = commit_blocking(&workspace, &message, include_unstaged, paths.as_deref())?;
+        let mut result = commit_pinned(
+            &workspace,
+            &message,
+            include_unstaged,
+            paths.as_deref(),
+            expect.as_ref(),
+        )?;
         name_repo(&workspace, &mut result.status, naming.as_ref());
         Ok(result)
     })
@@ -629,10 +642,7 @@ pub async fn push(
 ) -> Result<GitPushResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     blocking(move || {
-        if let Some(expect) = &expect {
-            check_target(&workspace, expect, "pushed")?;
-        }
-        let mut result = push_blocking(&workspace, set_upstream)?;
+        let mut result = push_pinned(&workspace, set_upstream, expect.as_ref())?;
         name_repo(&workspace, &mut result.status, naming.as_ref());
         Ok(result)
     })
@@ -652,7 +662,14 @@ pub(crate) fn check_target(
     expect: &GitTarget,
     done: &str,
 ) -> Result<(), GitActionError> {
-    let current = current_branch(workspace);
+    let target = commit_target(workspace, &CommitBudget::start())?;
+    let current = target.branch.as_deref().and_then(git::branch_of_ref);
+    if let Some(head) = &expect.head_commit
+        && (target.head.as_deref().unwrap_or_default() != head
+            || current.as_deref() != Some(expect.branch.as_str()))
+    {
+        return Err(target_changed());
+    }
     if current.as_deref() != Some(expect.branch.as_str()) {
         return Err(GitActionError::Conflict(format!(
             "the workspace is now on {}, not {}, so nothing was {done}; run the action again if {} is where it should go",
@@ -979,16 +996,43 @@ fn current_branch(workspace: &Path) -> Option<String> {
     .and_then(|head| git::branch_of_ref(&head))
 }
 
-/// The branch a remote's own `HEAD` names (`refs/remotes/<remote>/HEAD`).
-fn remote_head(workspace: &Path, remote: &str) -> Option<String> {
+// Decide from one successful enumeration. A failed HEAD query must
+// never be taken as permission to try another branch. for-each-ref
+// matches descendants too, so keep only the exact names.
+fn default_from(workspace: &Path, remote: &str, fallback: &str) -> Option<String> {
     let prefix = format!("refs/remotes/{remote}/");
-    git_opt(
+    let head = format!("{prefix}HEAD");
+    let main = format!("{fallback}main");
+    let master = format!("{fallback}master");
+    let refs = git_bytes(
         workspace,
-        &["symbolic-ref", "--quiet", &format!("{prefix}HEAD")],
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(symref)",
+            &head,
+            &main,
+            &master,
+        ],
         STATUS_TIMEOUT,
     )
-    .and_then(|head| head.strip_prefix(&prefix).map(ToOwned::to_owned))
-    .filter(|branch| !branch.is_empty())
+    .ok()?;
+    let mut found = None;
+    for line in std::str::from_utf8(&refs).ok()?.lines() {
+        let (name, target) = line.split_once('\0')?;
+        if name == head && !target.is_empty() {
+            return target
+                .strip_prefix(&prefix)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if name == main {
+            found = Some("main".into());
+        }
+        if name == master && found.is_none() {
+            found = Some("master".into());
+        }
+    }
+    found
 }
 
 /// `git` keeping stdout byte-exact, for NUL-delimited paths.
@@ -1102,6 +1146,43 @@ fn locked_error(lock: git::HeldLock) -> GitActionError {
     }
 }
 
+fn target_changed() -> GitActionError {
+    GitActionError::Conflict("The branch or its latest commit changed since you looked. Review the changes and try again.".into())
+}
+
+// Keep the check, staging and write together across daemon connections. Use
+// the checkout's own git directory so subfolders share the same reservation.
+static WRITERS: std::sync::LazyLock<std::sync::Mutex<BTreeSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) struct Writer(PathBuf);
+impl Writer {
+    pub(crate) fn claim(workspace: &Path) -> Result<Self, GitActionError> {
+        let path = git::run_path_with_timeout(
+            workspace,
+            ["rev-parse", "--absolute-git-dir"],
+            STATUS_TIMEOUT,
+        )
+        .map_err(GitActionError::Git)?;
+        if !WRITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.clone())
+        {
+            return Err(GitActionError::Conflict("Another Git action is running in this checkout. Wait for it to finish and try again.".into()));
+        }
+        Ok(Self(path))
+    }
+}
+impl Drop for Writer {
+    fn drop(&mut self) {
+        WRITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
 /// The branch and commit a commit was checked against before its first try.
 #[derive(Debug, PartialEq, Eq)]
 struct CommitTarget {
@@ -1111,19 +1192,37 @@ struct CommitTarget {
     head: Option<String>,
 }
 
+// Only quiet lookups that document exit 1 for absence belong here.
+fn optional_answer(
+    workspace: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<Option<String>, String> {
+    let output = git::run_raw_command_with_input(git::command(workspace).args(args), None, limit)?;
+    if output.0.code() == Some(1) && output.1.is_empty() && output.2.is_empty() {
+        return Ok(None);
+    }
+    if output.0.success() {
+        return String::from_utf8(output.1)
+            .map(|s| Some(s.trim_end_matches('\n').to_owned()))
+            .map_err(|_| "Git returned invalid text".to_owned());
+    }
+    git::into_text(output).map(Some)
+}
+
 /// Reads the [`CommitTarget`] now, never from a read memo, each read within
 /// what is left of `budget`. A read that timed out is an error, never an
 /// answer to compare.
 fn commit_target(workspace: &Path, budget: &CommitBudget) -> Result<CommitTarget, GitActionError> {
     let read = |args: &[&str]| -> Result<Option<String>, GitActionError> {
-        match git::run_bytes_with_timeout(workspace, args, budget.read()?) {
-            Ok(stdout) => Ok(Some(String::from_utf8_lossy(&stdout).trim().to_owned())
-                .filter(|value| !value.is_empty())),
-            Err(error) if git::timed_out(&error) => Err(budget.read_error(error)),
-            // `-q` answers "none" (an unborn branch, a detached HEAD) with
-            // an exit status.
-            Err(_) => Ok(None),
+        let value = optional_answer(workspace, args, budget.read()?)
+            .map_err(|error| budget.read_error(error))?;
+        if value.as_deref() == Some("") {
+            return Err(GitActionError::Git(
+                "Git returned an empty reference".into(),
+            ));
         }
+        Ok(value)
     };
     Ok(CommitTarget {
         branch: read(&["symbolic-ref", "-q", "HEAD"])?,
@@ -1149,9 +1248,7 @@ fn ensure_commit_target(
         )));
     }
     if commit_target(workspace, budget)? != *target {
-        return Err(GitActionError::Conflict(format!(
-            "another git process changed the branch while rein waited; check the workspace, then {action} again"
-        )));
+        return Err(target_changed());
     }
     Ok(())
 }
@@ -1216,26 +1313,7 @@ fn git_paths_exist<const N: usize>(
 
 /// The branch a pull request should target by default.
 pub(crate) fn default_branch(workspace: &Path) -> Option<String> {
-    if let Some(name) = remote_head(workspace, "origin") {
-        return Some(name);
-    }
-    for candidate in ["main", "master"] {
-        if git_opt(
-            workspace,
-            &[
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{candidate}"),
-            ],
-            STATUS_TIMEOUT,
-        )
-        .is_some()
-        {
-            return Some(candidate.to_owned());
-        }
-    }
-    None
+    default_from(workspace, "origin", "refs/heads/")
 }
 
 /// The status of one workspace, blocking.
@@ -1352,6 +1430,7 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
             .join()
             .map_err(|_| GitActionError::Local("worktree read stopped".into()))??;
         Ok::<_, GitActionError>(GitThreadStatus {
+            head_commit: Some(start.head.clone().unwrap_or_default()),
             branch,
             upstream,
             ahead,
@@ -1401,7 +1480,7 @@ fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitP
     validate_remote(&remote).ok()?;
     let url = effective_push_url(workspace, &remote)?;
     let tracking = format!("refs/remotes/{remote}/{branch}");
-    let remote_branch_exists = ref_exists(workspace, &tracking);
+    let remote_branch_exists = checked_ref(workspace, &tracking).ok()?;
     let (ahead, behind) = if remote_branch_exists {
         ahead_behind(workspace, &last_seen(workspace, tracking)).unwrap_or((0, 0))
     } else {
@@ -1457,8 +1536,9 @@ pub(crate) fn resolve_push_repo(
 ) {
     let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
     target.repo = effective_push_url(workspace, &target.remote)
-        .and_then(detect)
-        .or_else(|| configured_push_url(workspace, &target.remote).and_then(detect))
+        .and_then(|url| {
+            detect(url).or_else(|| configured_push_url(workspace, &target.remote).and_then(detect))
+        })
         .map(|remote| remote.repo);
     if !fork_prs {
         target.counts_unknown = false;
@@ -1487,8 +1567,10 @@ fn fetches_elsewhere(
     hosts: &rein_forge::ForgeHosts,
 ) -> bool {
     let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
-    let fetch_repo = fetch_url(workspace, &target.remote)
-        .and_then(detect)
+    let Some(url) = fetch_url(workspace, &target.remote) else {
+        return true;
+    };
+    let fetch_repo = detect(url)
         .or_else(|| configured_fetch_url(workspace, &target.remote).and_then(detect))
         .map(|remote| remote.repo);
     match (&target.repo, &fetch_repo) {
@@ -1539,8 +1621,9 @@ fn pr_candidates(
         seen.push(remote.clone());
         let detect = |url: String| rein_forge::detect_remote(&remote, &url, hosts);
         let Some(repo) = fetch_url(workspace, &remote)
-            .and_then(detect)
-            .or_else(|| configured_fetch_url(workspace, &remote).and_then(detect))
+            .and_then(|url| {
+                detect(url).or_else(|| configured_fetch_url(workspace, &remote).and_then(detect))
+            })
             .map(|remote| remote.repo)
         else {
             continue;
@@ -1643,27 +1726,51 @@ fn configured_fetch_url(workspace: &Path, remote: &str) -> Option<String> {
 /// else `remote.<name>.url`.
 fn configured_push_url(workspace: &Path, remote: &str) -> Option<String> {
     validate_remote(remote).ok()?;
-    ["pushurl", "url"].into_iter().find_map(|key| {
-        git_opt(
-            workspace,
-            &["config", "--get", &format!("remote.{remote}.{key}")],
-            STATUS_TIMEOUT,
-        )
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-    })
+    match raw_config(workspace, &format!("remote.{remote}.pushurl")).ok()? {
+        Some(value) => Some(value),
+        None => raw_config(workspace, &format!("remote.{remote}.url")).ok()?,
+    }
 }
 
 /// A remote's push URL as git resolves it for a push, unredacted.
 pub(crate) fn effective_push_url(workspace: &Path, remote: &str) -> Option<String> {
     validate_remote(remote).ok()?;
-    git_opt(
+    // get-url without --all hides additional destinations. Accept only
+    // the one destination the confirmation can actually show.
+    let bytes = git_read(
         workspace,
-        &["remote", "get-url", "--push", remote],
+        &["remote", "get-url", "--push", "--all", remote],
         STATUS_TIMEOUT,
     )
-    .and_then(|value| value.lines().next().map(|line| line.trim().to_owned()))
-    .filter(|value| !value.is_empty())
+    .ok()?;
+    let url = std::str::from_utf8(&bytes).ok()?.strip_suffix('\n')?;
+    (!url.is_empty() && !url.chars().any(char::is_control)).then(|| url.to_owned())
+}
+
+/// Keep addresses private, including credentials removed from a displayed URL.
+/// A fetch and a push can legitimately address different repositories.
+#[derive(PartialEq, Eq)]
+pub(crate) struct RemotePin {
+    pub(crate) fetch: String,
+    pub(crate) push: String,
+}
+
+impl RemotePin {
+    pub(crate) fn read(workspace: &Path, remote: &str) -> Result<Self, GitActionError> {
+        let push=effective_push_url(workspace,remote).ok_or_else(||GitActionError::Conflict(
+            "Git could not confirm a single push destination. Check the remote addresses before trying again.".into()))?;
+        let fetch = fetch_url(workspace, remote).ok_or_else(target_changed)?;
+        Ok(Self { fetch, push })
+    }
+
+    pub(crate) fn verify(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
+        if *self != Self::read(workspace, remote)? {
+            return Err(GitActionError::Conflict(
+                "The remote address changed. Check the destination and try again.".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Whether a full ref name resolves.
@@ -1679,13 +1786,7 @@ fn ref_exists(workspace: &Path, reference: &str) -> bool {
 /// A remote's default branch: `<remote>/HEAD`, else `<remote>/main` or
 /// `<remote>/master` when the remote has one of them.
 fn remote_default_branch(workspace: &Path, remote: &str) -> Option<String> {
-    if let Some(name) = remote_head(workspace, remote) {
-        return Some(name);
-    }
-    ["main", "master"]
-        .into_iter()
-        .find(|candidate| ref_exists(workspace, &format!("refs/remotes/{remote}/{candidate}")))
-        .map(ToOwned::to_owned)
+    default_from(workspace, remote, &format!("refs/remotes/{remote}/"))
 }
 
 /// The ref a branch named `base` is compared against: the forge's copy
@@ -1701,22 +1802,17 @@ fn base_reference(workspace: &Path, base: &str, remote: Option<&str>) -> Option<
     let remote = remote
         .filter(|remote| !remote.starts_with('-') && !remote.chars().any(char::is_control))
         .map(|remote| format!("refs/remotes/{remote}/"));
-    remote
-        .into_iter()
-        .chain([
-            "refs/remotes/origin/".to_owned(),
-            "refs/heads/".to_owned(),
-            String::new(),
-        ])
-        .map(|prefix| format!("{prefix}{base}"))
-        .find(|candidate| {
-            git_opt(
-                workspace,
-                &["rev-parse", "--verify", "--quiet", candidate],
-                STATUS_TIMEOUT,
-            )
-            .is_some()
-        })
+    for prefix in remote.into_iter().chain([
+        "refs/remotes/origin/".to_owned(),
+        "refs/heads/".to_owned(),
+        String::new(),
+    ]) {
+        let candidate = format!("{prefix}{base}");
+        if checked_ref(workspace, &candidate).ok()? {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// How many commits `HEAD` is ahead of and behind `reference`.
@@ -1796,14 +1892,30 @@ fn utf8_path(bytes: &[u8]) -> Option<String> {
 }
 
 /// Stages what was asked and commits the index, blocking.
+#[cfg(test)]
 pub(crate) fn commit_blocking(
     workspace: &Path,
     message: &str,
     include_unstaged: bool,
     paths: Option<&[String]>,
 ) -> Result<GitCommitResult, GitActionError> {
+    commit_pinned(workspace, message, include_unstaged, paths, None)
+}
+
+fn commit_pinned(
+    workspace: &Path,
+    message: &str,
+    include_unstaged: bool,
+    paths: Option<&[String]>,
+    expect: Option<&GitTarget>,
+) -> Result<GitCommitResult, GitActionError> {
     let message = validate_message(message)?;
+    let _writer = Writer::claim(workspace)?;
     let budget = CommitBudget::start();
+    let target = commit_target(workspace, &budget)?;
+    if let Some(expect) = expect {
+        check_target(workspace, expect, "committed")?;
+    }
     let status = status_blocking(workspace)?;
     // A rebase leaves a detached HEAD too; naming the operation is the useful
     // message, so it is checked first.
@@ -1824,8 +1936,6 @@ pub(crate) fn commit_blocking(
         }
         None => None,
     };
-    // What a rerun after a held lock must still find (ADR-194).
-    let target = commit_target(workspace, &budget)?;
 
     // How the selection reaches `add` and `commit --only`, decided before
     // anything is staged so an older git refuses with the index untouched.
@@ -1850,6 +1960,7 @@ pub(crate) fn commit_blocking(
         paths: paths.as_deref(),
         route,
         target: &target,
+        expect,
         budget: &budget,
     };
     if let Err(error) = stage_and_commit(&plan, &mut backup) {
@@ -1862,20 +1973,31 @@ pub(crate) fn commit_blocking(
     // The commit landed. Nothing below may report it as failed: a retry would
     // find nothing to commit, and a chain would not push it.
     let read = |args: &[&str]| git_opt(workspace, args, STATUS_TIMEOUT);
-    let commit = read(&["rev-parse", "HEAD"])
-        .or_else(|| read(&["rev-parse", "HEAD"]))
-        .unwrap_or_else(|| {
-            tracing::warn!("a commit landed, but its id could not be read");
-            String::new()
-        });
-    let short_commit = read(&["rev-parse", "--short", "HEAD"])
+    // A post-commit hook can add a second commit before git exits. Report
+    // the child of the confirmed tip so a chained push refuses that move.
+    let landed = || {
+        let branch = target.branch.as_deref()?;
+        let history = read(&["rev-list", "--first-parent", "--parents", "-32", branch])?;
+        history.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let oid = fields.next()?;
+            (fields.next() == target.head.as_deref()).then(|| oid.to_owned())
+        })
+    };
+    let commit = landed().or_else(landed).unwrap_or_else(|| {
+        tracing::warn!("a commit landed, but its id could not be read");
+        String::new()
+    });
+    let short_commit = read(&["rev-parse", "--short", &commit])
         .unwrap_or_else(|| commit.chars().take(SHORT_COMMIT_CHARS).collect());
     let [log, no_signatures, utf8] = git::LOG;
-    let subject = read(&[log, no_signatures, utf8, "-1", "--format=%s"])
+    let subject = read(&[log, no_signatures, utf8, "-1", "--format=%s", &commit])
         .unwrap_or_else(|| message.lines().next().unwrap_or_default().trim().to_owned());
     let status = status_blocking(workspace).unwrap_or_else(|error| {
         tracing::warn!(%error, "a commit landed, but the status after it could not be read");
-        status_after_commit(status, include_unstaged, paths.is_some())
+        let mut fallback = status_after_commit(status, include_unstaged, paths.is_some());
+        fallback.head_commit = Some(commit.clone());
+        fallback
     });
     Ok(GitCommitResult {
         commit,
@@ -1929,6 +2051,7 @@ struct CommitPlan<'a> {
     route: Option<SelectionRoute>,
     /// What a rerun after a held lock must still find (ADR-194).
     target: &'a CommitTarget,
+    expect: Option<&'a GitTarget>,
     budget: &'a CommitBudget,
 }
 
@@ -1996,8 +2119,15 @@ fn stage_and_commit(
         paths,
         route,
         target,
+        expect,
         budget,
     } = plan;
+    let check = || {
+        if let Some(expect) = expect {
+            check_target(workspace, expect, "committed")?;
+        }
+        ensure_commit_target(workspace, target, budget, "commit")
+    };
     if include_unstaged || paths.is_some() {
         let mut args = vec!["--literal-pathspecs", "add"];
         if include_unstaged {
@@ -2047,13 +2177,14 @@ fn stage_and_commit(
             if let Some(backup) = backup.as_mut() {
                 backup.before_add();
             }
+            check()?;
             git_write_input(
                 workspace,
                 run,
                 input.as_deref(),
                 git::failed_on_lock,
                 || {
-                    ensure_commit_target(workspace, target, budget, "commit")?;
+                    check()?;
                     if let Some(backup) = backup.as_mut() {
                         backup.before_add();
                     }
@@ -2143,7 +2274,7 @@ fn stage_and_commit(
     // The lock holder may have staged more of a partially staged file,
     // even when every path is unchanged. `--only` leaves the rest of the index alone.
     let recheck = || {
-        ensure_commit_target(workspace, target, budget, "commit")?;
+        check()?;
         if paths.is_none() && staged_snapshot(workspace, &prefix, budget)? != staged {
             return Err(GitActionError::Conflict(
                 "another git process changed what is staged while rein waited for it; review the staged changes, then commit again".into(),
@@ -2177,6 +2308,7 @@ fn stage_and_commit(
         None => Ok(()),
     };
     only_chosen()?;
+    check()?;
     if let Err(error) = git_write_input(
         workspace,
         &args,
@@ -2184,7 +2316,8 @@ fn stage_and_commit(
         |output| git::died_on_index_lock(output, &index),
         || {
             recheck()?;
-            only_chosen()
+            only_chosen()?;
+            check()
         },
         budget,
     ) {
@@ -2678,12 +2811,12 @@ fn revert_in_progress(workspace: &Path) -> bool {
 /// fork` leaves it) is pushed to `origin`, the forge remote in every layout
 /// rein creates; without `origin`, the branch's remote, else the only remote.
 fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError> {
-    let remotes = remote_names(workspace);
+    let remotes = parse_remotes(&git_text(workspace, &["remote"], STATUS_TIMEOUT)?);
     let config = [
-        raw_config(workspace, &format!("branch.{branch}.pushRemote")),
-        raw_config(workspace, "remote.pushDefault"),
-        branch_config(workspace, branch, "remote"),
-        branch_config(workspace, branch, "merge"),
+        raw_config(workspace, &format!("branch.{branch}.pushRemote"))?,
+        raw_config(workspace, "remote.pushDefault")?,
+        raw_config(workspace, &format!("branch.{branch}.remote"))?.filter(|v| v != "."),
+        raw_config(workspace, &format!("branch.{branch}.merge"))?,
     ];
     choose_remote(&remotes, branch, config)
 }
@@ -2691,7 +2824,7 @@ fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError>
 // A status needs just these four values. Git normalises section and key
 // case but preserves the branch name. The last value wins, as with --get.
 fn push_config(workspace: &Path, branch: &str) -> Option<[Option<String>; 4]> {
-    let (status, out, _) = git::run_raw_command_with_input(
+    let (status, out, stderr) = git::run_raw_command_with_input(
         git::command(workspace).args([
             "config",
             "-z",
@@ -2702,7 +2835,7 @@ fn push_config(workspace: &Path, branch: &str) -> Option<[Option<String>; 4]> {
         STATUS_TIMEOUT,
     )
     .ok()?;
-    if !status.success() && status.code() != Some(1) {
+    if !status.success() && (status.code() != Some(1) || !out.is_empty() || !stderr.is_empty()) {
         return None;
     }
     let keys = [
@@ -2712,11 +2845,10 @@ fn push_config(workspace: &Path, branch: &str) -> Option<[Option<String>; 4]> {
         format!("branch.{branch}.merge"),
     ];
     let mut result = [None, None, None, None];
-    for line in String::from_utf8_lossy(&out).split('\0') {
+    for line in std::str::from_utf8(&out).ok()?.split('\0') {
         let (key, value) = line.split_once('\n').unwrap_or((line, ""));
         if let Some(i) = keys.iter().position(|k| k == key) {
-            let value = value.trim();
-            result[i] = (!value.is_empty() && (i < 2 || value != ".")).then(|| value.to_owned());
+            result[i] = (i < 2 || value != ".").then(|| value.to_owned());
         }
     }
     Some(result)
@@ -2765,13 +2897,12 @@ fn choose_remote(
     }
 }
 
-/// A config value as set, trimmed; `None` only when unset or empty. Unlike
+/// A config value as set. Only Git's missing-key exit means unset. Unlike
 /// [`branch_config`], `.` is kept, so an explicit `pushRemote = .` is refused
 /// instead of being read as unset.
-fn raw_config(workspace: &Path, key: &str) -> Option<String> {
-    git_opt(workspace, &["config", "--get", key], STATUS_TIMEOUT)
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+fn raw_config(workspace: &Path, key: &str) -> Result<Option<String>, GitActionError> {
+    optional_answer(workspace, &["config", "--get", key], STATUS_TIMEOUT)
+        .map_err(GitActionError::Git)
 }
 
 /// Whether a push to `remote` should set the branch's upstream.
@@ -2782,32 +2913,30 @@ fn raw_config(workspace: &Path, key: &str) -> Option<String> {
 /// as before). A branch that tracks another remote (`feature` tracking
 /// `upstream/main` in a fork, pushed to `origin`) keeps the upstream someone
 /// chose.
-fn should_set_upstream(workspace: &Path, branch: &str, remote: &str) -> bool {
-    if branch_config(workspace, branch, "merge").is_none() {
-        return true;
-    }
-    // A branch that tracks a local branch (`remote = .`, from
-    // `git switch -c feature main`) tracks no remote at all: re-point it.
-    match raw_config(workspace, &format!("branch.{branch}.remote")).as_deref() {
-        None | Some(".") => true,
-        Some(tracked) => tracked == remote,
-    }
+fn should_set_upstream(
+    workspace: &Path,
+    branch: &str,
+    remote: &str,
+    skip_existing: bool,
+) -> Result<bool, GitActionError> {
+    let merge = raw_config(workspace, &format!("branch.{branch}.merge"))?;
+    let tracked = raw_config(workspace, &format!("branch.{branch}.remote"))?;
+    Ok(match (tracked.as_deref(), merge.as_deref()) {
+        (_, None) | (None | Some("."), _) => true,
+        (Some(tracked), Some(merge)) => {
+            tracked == remote && (!skip_existing || merge != format!("refs/heads/{branch}"))
+        }
+    })
 }
 
-/// The commit `<remote>/<branch>` points at, when the remote branch exists.
-fn remote_branch_head(workspace: &Path, remote: &str, branch: &str) -> Option<String> {
-    git_opt(
+fn checked_ref(workspace: &Path, reference: &str) -> Result<bool, GitActionError> {
+    optional_answer(
         workspace,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/remotes/{remote}/{branch}"),
-        ],
+        &["rev-parse", "--verify", "--quiet", reference],
         STATUS_TIMEOUT,
     )
-    .map(|value| value.trim().to_owned())
-    .filter(|value| !value.is_empty())
+    .map(|value| value.is_some())
+    .map_err(GitActionError::Git)
 }
 
 /// Whether every push destination already has this branch at `HEAD`.
@@ -2968,20 +3097,40 @@ fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
 }
 
 /// Pushes the current branch, blocking.
+#[cfg(test)]
 pub(crate) fn push_blocking(
     workspace: &Path,
     set_upstream: bool,
 ) -> Result<GitPushResult, GitActionError> {
+    push_pinned(workspace, set_upstream, None)
+}
+
+fn push_pinned(
+    workspace: &Path,
+    set_upstream: bool,
+    expect: Option<&GitTarget>,
+) -> Result<GitPushResult, GitActionError> {
+    let _writer = Writer::claim(workspace)?;
+    let budget = CommitBudget::start();
+    let target = commit_target(workspace, &budget)?;
+    if let Some(expect) = expect {
+        check_target(workspace, expect, "pushed")?;
+    }
     network_guard(workspace, "pushing")?;
-    let branch = current_branch(workspace).ok_or_else(|| {
-        GitActionError::Conflict(
-            "the workspace has a detached HEAD; check out a branch before pushing".into(),
-        )
-    })?;
+    let branch = target
+        .branch
+        .as_deref()
+        .and_then(git::branch_of_ref)
+        .ok_or_else(|| {
+            GitActionError::Conflict(
+                "the workspace has a detached HEAD; check out a branch before pushing".into(),
+            )
+        })?;
     validate_branch(&branch)?;
     let remote = push_remote(workspace, &branch)?;
     validate_remote(&remote)?;
-    if remote_branch_head(workspace, &remote, &branch).is_none() && !set_upstream {
+    let destination = RemotePin::read(workspace, &remote)?;
+    if !set_upstream && !checked_ref(workspace, &format!("refs/remotes/{remote}/{branch}"))? {
         return Err(GitActionError::InvalidRequest(format!(
             "branch {branch} has no upstream branch on {remote}; push with set_upstream to create {remote}/{branch}"
         )));
@@ -2989,7 +3138,19 @@ pub(crate) fn push_blocking(
     // An upstream on another remote is someone's choice (a fork's branch
     // tracking `upstream/main`); rewriting it would move where `git pull` and
     // the next status read look. Within the same remote it is re-pointed.
-    let set_upstream = set_upstream && should_set_upstream(workspace, &branch, &remote);
+    let set_upstream = set_upstream && should_set_upstream(workspace, &branch, &remote, false)?;
+    if let Some(expect) = expect {
+        check_target(workspace, expect, "pushed")?;
+    }
+    if push_remote(workspace, &branch)? != remote
+        || expect
+            .and_then(|pin| pin.push_remote.as_ref())
+            .is_some_and(|r| r != &remote)
+    {
+        return Err(target_changed());
+    }
+    ensure_commit_target(workspace, &target, &budget, "push")?;
+    destination.verify(workspace, &remote)?;
     run_push(workspace, &push_args(&branch, &remote, set_upstream))?;
     let remote_branch = format!("{remote}/{branch}");
     // The push landed; a status that cannot be read does not undo it.
@@ -3407,6 +3568,7 @@ pub(crate) fn fetch_when_due(workspace: &Path) {
 /// minute, in which an agent or a person may switch branches, so both are
 /// checked again before any answer and before every write.
 fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), GitActionError> {
+    let _writer = Writer::claim(workspace)?;
     let budget = CommitBudget::start();
     let target = commit_target(workspace, &budget)?;
     if let Some(expect) = expect {
@@ -3425,12 +3587,20 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
     validate_branch(&branch)?;
     let remote = push_remote(workspace, &branch)?;
     validate_remote(&remote)?;
+    let destination = RemotePin::read(workspace, &remote)?;
     let unchanged = || {
         if revert_in_progress(workspace) {
             return Err(GitActionError::Conflict(
                 "a revert started while rein waited; finish or abort it, then pull again".into(),
             ));
         }
+        if push_remote(workspace, &branch)? != remote {
+            return Err(target_changed());
+        }
+        if let Some(pin) = expect {
+            check_target(workspace, pin, "pulled")?;
+        }
+        destination.verify(workspace, &remote)?;
         ensure_commit_target(workspace, &target, &budget, "pull")
     };
     fetch_branches(workspace, &remote, &[&branch]).map_err(|error| {
@@ -3442,6 +3612,7 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
             GitActionError::Git(format!("git fetch failed: {detail}"))
         }
     })?;
+    unchanged()?;
     // What is compared is what is merged, whatever moves the ref meanwhile.
     let theirs = git_text(
         workspace,
@@ -3522,13 +3693,13 @@ fn create_branch_blocking(workspace: &Path, name: &str) -> Result<(), GitActionE
             "the workspace has a detached HEAD; check out a branch first".into(),
         ));
     };
-    if ref_exists(workspace, &format!("refs/heads/{name}")) {
+    if checked_ref(workspace, &format!("refs/heads/{name}"))? {
         return Err(GitActionError::InvalidRequest(format!(
             "a branch named {name} already exists; choose another name"
         )));
     }
     if let Some(target) = &status.push_target
-        && ref_exists(workspace, &format!("refs/remotes/{}/{name}", target.remote))
+        && checked_ref(workspace, &format!("refs/remotes/{}/{name}", target.remote))?
     {
         return Err(GitActionError::InvalidRequest(format!(
             "{} already has a branch named {name}; choose another name",
@@ -3808,9 +3979,62 @@ fn push_for_pull_request_blocking(
     branch: &str,
     deadline: Deadline,
 ) -> Result<bool, GitActionError> {
+    push_pr_checked(workspace, remote, branch, deadline, None).map(|(changed, _, _)| changed)
+}
+
+pub(crate) async fn push_pr(
+    workspace: &Path,
+    remote: &str,
+    branch: &str,
+    deadline: Deadline,
+    expect: Option<&GitTarget>,
+) -> Result<(String, Writer), GitActionError> {
+    let workspace = workspace.to_owned();
+    let remote = remote.to_owned();
+    let branch = branch.to_owned();
+    let expect = expect.cloned();
+    blocking(move || {
+        push_pr_checked(&workspace, &remote, &branch, deadline, expect.as_ref())
+            .map(|(_, head, writer)| (head, writer))
+    })
+    .await
+}
+
+fn push_pr_checked(
+    workspace: &Path,
+    remote: &str,
+    branch: &str,
+    deadline: Deadline,
+    expect: Option<&GitTarget>,
+) -> Result<(bool, String, Writer), GitActionError> {
     validate_branch(branch)?;
     validate_remote(remote)?;
-    network_guard(workspace, "pushing")?;
+    let writer = Writer::claim(workspace)?;
+    let destination = RemotePin::read(workspace, remote)?;
+    let budget = CommitBudget::start();
+    let initial = commit_target(workspace, &budget)?;
+    let head = initial.head.clone().ok_or_else(target_changed)?;
+    let unchanged = || {
+        if let Some(expect) = expect {
+            if expect.branch != branch || expect.push_remote.as_deref() != Some(remote) {
+                return Err(target_changed());
+            }
+            check_target(workspace, expect, "pushed or opened")?;
+        }
+        network_guard(workspace, "pushing")?;
+        if initial
+            .branch
+            .as_deref()
+            .and_then(git::branch_of_ref)
+            .as_deref()
+            != Some(branch)
+            || initial != commit_target(workspace, &CommitBudget::start())?
+        {
+            return Err(target_changed());
+        }
+        destination.verify(workspace, remote)
+    };
+    unchanged()?;
     let current = current_branch(workspace);
     if current.as_deref() != Some(branch) {
         return Err(GitActionError::Conflict(format!(
@@ -3821,30 +4045,20 @@ fn push_for_pull_request_blocking(
     // Compare the remote's own answer with `HEAD`, not the local tracking ref:
     // a stale ref can name a branch that was deleted, or miss one that moved.
     if remote_is_up_to_date(workspace, remote, branch, deadline.step(PR_LOOKUP_TIMEOUT))? {
-        return Ok(false);
+        unchanged()?;
+        return Ok((false, head, writer));
     }
     // As for every push: never re-point an upstream on another remote, and
     // nothing to do when it already names the pushed branch.
-    let target = format!("{remote}/{branch}");
-    let set_upstream = git_opt(
-        workspace,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-        STATUS_TIMEOUT,
-    )
-    .as_deref()
-        != Some(target.as_str())
-        && should_set_upstream(workspace, branch, remote);
+    let set_upstream = should_set_upstream(workspace, branch, remote, true)?;
+    unchanged()?;
     run_push_with(
         workspace,
         &push_args(branch, remote, set_upstream),
         pr_push_budget(&deadline),
     )?;
-    Ok(true)
+    unchanged()?;
+    Ok((true, head, writer))
 }
 
 /// Validates one commit message.

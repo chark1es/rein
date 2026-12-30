@@ -1,7 +1,7 @@
 {
-  "$comment": "What index.html loads before the app draws, gzip. Budget is 524 KB gzip (~76 KB headroom above ~448 KB for small shell features while failing CI on any accidental static import of a lazy pane or heavy library; raised from 520 KB for the store's tail-first thread paging, ADR-229, which must sit with the log fold it joins). forbiddenInStartup checks emitted module IDs in .vite/bundle-modules.json over the static startup graph; locale catalogues other than the four startup English files are rejected by bundle-report itself. lazyNamespaceAllowlist names reads of a lazy i18n namespace that sit in a module a lazy screen imports for something else, so they never run on that screen.",
+  "$comment": "What index.html loads before the app draws, gzip. Budget is 524 KB gzip (raised from 520 KB for the store's tail-first thread paging, ADR-229, which must sit with the log fold it joins). forbiddenInStartup checks emitted module IDs in .vite/bundle-modules.json over the static startup graph; locale catalogues other than the four startup English files are rejected by bundle-report itself. lazyNamespaceAllowlist names reads of a lazy i18n namespace that sit in a module a lazy screen imports for something else, so they never run on that screen.",
   "startupGzipBytes": 536576,
-  "startupNamespaces": ["common", "shell", "sidebar", "thread"],
+  "startupNamespaces": ["common", "shell", "sidebar", "threadShell"],
   "forbiddenInStartup": [
     {
       "id": "codemirror",
@@ -50,6 +50,91 @@
         "node_modules/@ui-sdk/core/tree"
       ],
       "reason": "File tree belongs in the lazy RightPanel / WorkspaceFiles chunk"
+    },
+    {
+      "id": "composer-actions",
+      "modules": [
+        "src/features/attachments/persistence.ts",
+        "src/lib/promptStash.ts",
+        "src/lib/fork.ts",
+        "src/features/sideChats/sideChats.ts",
+        "src/features/sideChats/navigation.ts"
+      ],
+      "reason": "The list only needs draft keys, contents and the side question target. Stashes and fork selection load with their consumers"
+    },
+    {
+      "id": "lazy-styles",
+      "modules": [
+        "src/styles/connect.css",
+        "src/styles/conversation.css",
+        "src/styles/draftAttachments.css",
+        "src/styles/imageViewer.css",
+        "src/styles/pages.css",
+        "src/styles/panels.css",
+        "src/styles/projectDialogs.css",
+        "src/styles/ssh.css",
+        "src/styles/subagents.css",
+        "src/styles/threadArrangement.css",
+        "src/styles/threadDetails.css",
+        "src/styles/toolRows.css",
+        "src/styles/usage.css",
+        "src/styles/viewParts.css"
+      ],
+      "reason": "Screen and dialog styles load with their owners, leaving shell and skeleton rules in quiet.css"
+    },
+    {
+      "id": "later-code",
+      "modules": [
+        "src/components/ui/tips.tsx",
+        "src/features/memory/changes.ts",
+        "src/features/wsl/mockWslShell.ts",
+        "src/lib/agentGlyph.ts",
+        "src/lib/i18n/durations.ts",
+        "src/lib/referenceText.ts",
+        "src/lib/snoozeChoices.ts",
+        "src/lib/threadErrorText.ts",
+        "src/lib/threadSearchHits.ts"
+      ],
+      "reason": "Only the thread, the pages and the dialogs call these. They sit beside the startup module they were split from, because a chunk keeps every export its module has"
+    },
+    {
+      "id": "device-push",
+      "modules": ["src/features/notifications/devicePush.ts"],
+      "reason": "The phone notification watcher starts with bootWatchers. Only registration cleanup is needed for sign-out"
+    },
+    {
+      "id": "library-edits",
+      "modules": [
+        "src/features/mcp/editor.ts",
+        "src/features/mcp/store.ts",
+        "src/features/skills/store.ts"
+      ],
+      "reason": "The sidebar needs inventories and approvals. Server edits and skill changes load with their pages"
+    },
+    {
+      "id": "worktree-confirmation",
+      "modules": [
+        "src/features/worktrees/RunSetup.tsx",
+        "src/features/git-actions/store.ts",
+        "src/features/projectConfig/store.ts",
+        "src/components/common/ConfirmDialog.tsx",
+        "src/components/ui/alert-dialog.tsx",
+        "src/components/ui/dialog.tsx",
+        "src/hooks/use-open-after-mount.ts",
+        "node_modules/@ui-sdk/react/dist/dialog.js",
+        "node_modules/@ui-sdk/react/dist/alert-dialog.js"
+      ],
+      "reason": "Record project runs and offer Run setup immediately. Load configuration, confirmation and git requests with the thread views"
+    },
+    {
+      "id": "session-media",
+      "modules": [
+        "src/features/attachments/blobCache.ts",
+        "src/features/attachments/download.ts",
+        "src/features/attachments/frames.ts",
+        "src/features/voice/dictationStore.ts"
+      ],
+      "reason": "Media and dictation register cleanup when loaded. Signing out needs only the teardown list"
     },
     {
       "id": "ImageAnnotator",

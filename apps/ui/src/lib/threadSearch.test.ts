@@ -2,17 +2,16 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { threadSummary as thread } from "@/test/threadSummary";
 import { matchesQuery } from "./inbox";
+import { parseSearchQuery, threadMatches, threadSearchFields } from "./threadSearch";
 import {
   clearSearchHistory,
   findTextForHit,
-  parseSearchQuery,
   readSearchHistory,
   rememberQuery,
   rememberSearch,
   resetSearchHistoryCache,
   searchThreads,
-  threadMatches,
-} from "./threadSearch";
+} from "./threadSearchHits";
 
 describe("parseSearchQuery", () => {
   it("splits words and quoted phrases, folding case", () => {
@@ -56,6 +55,13 @@ describe("threadMatches", () => {
     expect(threadMatches(base, parseSearchQuery("rein"))).toBe(true);
     expect(threadMatches(base, parseSearchQuery("build box"), "Build box")).toBe(true);
     expect(threadMatches(base, parseSearchQuery("build box"))).toBe(false);
+  });
+
+  it("folds a thread's fields once, until its summary or its host's name changes", () => {
+    const fields = threadSearchFields(base, "Build box");
+    expect(threadSearchFields(base, "Build box")).toBe(fields);
+    expect(threadSearchFields(base, "Laptop").rest).toContain("laptop");
+    expect(threadSearchFields({ ...base, title: "New name" }, "Laptop").title).toBe("new name");
   });
 
   it("does not let a phrase span two fields", () => {
