@@ -126,10 +126,10 @@ describe("splitMarkdownBlocks", () => {
   it("keeps a link whole with its definition after a fence behind a list marker", () => {
     const fence = "- ~~~\n  code\n  ~~~\n\n";
     expect(splitMarkdownBlocks(`See [a].\n\n${fence}[a]: https://example.com`)).toBeNull();
-    // With no definition the list is a block like any other.
+    // With no definition the text after the list is cut from it. No cut comes
+    // before a list: its first line may be the next item of the block before.
     expect(splitMarkdownBlocks(`One.\n\n${fence}Two.\n\nThree.`)).toEqual([
-      "One.\n\n",
-      fence,
+      `One.\n\n${fence}`,
       "Two.\n\n",
       "Three.",
     ]);
