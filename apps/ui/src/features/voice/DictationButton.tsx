@@ -183,9 +183,10 @@ function elapsedLabel(ms: number): string {
  * was on its way) is kept on this device for ten minutes. The failure
  * offers Try again, and while it is kept the mic sends that recording
  * again instead of starting a new one (as T3 Code does), so it can be
- * retried after the toast has gone. Moving to another draft, closing the
- * composer or leaving the account drops it; a settings or key problem
- * keeps nothing and points at Voice settings.
+ * retried after the toast has gone. A settings conflict offers Voice settings
+ * and keeps the recording while the person restores the choice and returns
+ * to this draft. Otherwise closing the composer drops it. Moving to another
+ * draft or leaving the account also drops it.
  *
  * Opening or closing a queued message (`draft`) puts another text in the same
  * box: a recording goes on, and its words go to `onElsewhere` rather than into

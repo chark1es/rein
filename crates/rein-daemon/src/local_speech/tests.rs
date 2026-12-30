@@ -235,6 +235,14 @@ async fn unreadable_settings_never_authorise_sending_audio_to_a_generator() {
         std::fs::write(fixture.root().join(SETTINGS), bytes).unwrap();
         let service = fixture.open();
         assert!(service.is_selected() && service.view().choice_required);
+        let recording = wav::sample_wav(wav::SAMPLE_RATE, 1_600);
+        let error = service.transcribe(&recording).await.unwrap_err();
+        assert_eq!(error, LocalSpeechError::ChoiceRequired);
+        // The Voice settings action keeps this recording while the
+        // composer is unmounted. A generic disk error offers only Retry.
+        let error = ProtoError::from(error);
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert!(error.hint.unwrap().contains("Settings → Voice"));
         service.configure(None, None).unwrap();
         assert!(!service.is_selected());
     }
