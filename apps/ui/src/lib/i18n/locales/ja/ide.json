@@ -215,6 +215,8 @@
     "hidden_other": "{{count, number}} 件のコメントは、この差分に表示されていない行にあります。",
     "added_other": "{{count, number}} 件のレビューコメントを下書きに追加しました",
     "addedBody": "コンポーザーで送信を押すと送信されます。",
+    "notClaimed_other": "{{count, number}} 件のレビューコメントを追加できませんでした",
+    "notClaimedBody": "このデバイスのストレージが応答しないため、別のウィンドウが同じコメントを送信している可能性があります。コメントはここに残ります。",
     "sentElsewhere": "別のウィンドウで送信済みです",
     "sentElsewhereBody": "これらのコメントはそのウィンドウの下書きにあるか、そこで削除されました。"
   },

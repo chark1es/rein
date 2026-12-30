@@ -218,6 +218,28 @@ describe("work kept on this device", () => {
     expect(await two.kept.claim(theirs, [["a"]])).toEqual(["gone"]);
   });
 
+  it("is not handed on where the claim is refused, unless no other window can know it", async () => {
+    const one = await openPage();
+    const two = await openPage();
+    const mine = await one.reach("journal:a");
+    await two.reach("journal:a");
+    one.kept.write(mine, ["a"], "stored once");
+    await one.kept.flush();
+    // The computer was removed in the other window: this one's pass is over.
+    await two.forgetSavedHost("journal:a");
+    expect(await one.kept.claim(mine, [["a"], ["never kept"]])).toEqual(["unsure", "mine"]);
+  });
+
+  it("is not handed on when the answer to the claim was lost, and is on the next try", async () => {
+    const page = await openPage();
+    const owner = await page.reach("journal:a");
+    page.kept.write(owner, ["a"], "words");
+    await page.kept.flush();
+    idb.loseNextAnswer("rein-kept-work");
+    expect(await page.kept.claim(owner, [["a"]])).toEqual(["unsure"]);
+    expect(await page.kept.claim(owner, [["a"]])).toEqual(["mine"]);
+  });
+
   it("goes with a daemon known only by its journal, once the person removed it", async () => {
     const page = await openPage();
     const owner = await page.reach("journal:a");

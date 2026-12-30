@@ -104,7 +104,8 @@ header counts the thread's pending comments, so switching files or modes never h
 are still writing waits on its file and scope while you look at others, and so does an unsaved edit of a
 saved one. All of these are kept on this device until you send or delete them, so a reload or a
 restart brings them back ([what is kept](#what-is-kept-on-this-device)); diff contents are always
-re-read from git. Two windows on one thread show the same comments, and only one of them can send each.
+re-read from git. Two windows on one thread show the same comments, and only one of them can send each. If
+this device's storage does not say which, the comments stay where they are and a notice offers **Try again**.
 
 **Send to agent** appends one plain-text context block per comment to the thread's composer draft:
 
@@ -135,7 +136,7 @@ are there once the computer answers.
   line above the editor says both.
 - **They go when you save, send, close without saving or delete them.** Signing out forgets all of them,
   and removing a computer on this device forgets that computer's, in every window. So does a month
-  without a change, also while the app stays open.
+  without a change, also while the app stays open. Changing the edit of a comment counts for the comment.
 - **A computer that refuses this device hides them.** The notice after the thread list offers them for
   copying or discarding. After 7 days the version an edit was based on goes, and the lines a comment
   quotes; your words stay. If the computer accepts this device again, such an edit is a conflict.

@@ -46,6 +46,7 @@ import { drafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { machineSeed } from "@/lib/entities";
 import { monogram } from "@/lib/grouping";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { fixedThreadPlace } from "@/lib/keptHost";
 import { goUp } from "@/lib/platform/goBack";
 import { isImeKey, isTouchPrimary } from "@/lib/softwareKeyboard";
 import {
@@ -70,6 +71,7 @@ import { computeDiff } from "./diff";
 import { otherBranchOf } from "./keptEdits";
 import { languageLabel } from "./language";
 import {
+  type ClaimedComments,
   claimReviewComments,
   deleteReviewComment,
   type ReviewComment,
@@ -412,10 +414,21 @@ export function IdePane() {
   /** Adds every pending comment to the thread's draft; sending stays manual. */
   const sendReviewComments = useCallback(
     (asked: ReviewComment[]) => {
-      const { host, threadId: target } = workspace ?? {};
-      if (!host || !target || asked.length === 0) return;
-      const send = (comments: ReviewComment[]) => {
+      if (!workspace?.host || !workspace.threadId || asked.length === 0) return;
+      // Whose draft it is, named before anything waits: by the time the comments
+      // are claimed, another computer with such a thread can be in front.
+      const [host, target] = fixedThreadPlace(workspace.host, workspace.threadId);
+      const send = ({ mine: comments, unsure }: ClaimedComments) => {
+        if (unsure.length > 0) {
+          pushToast({
+            variant: "error",
+            title: i18n.t("ide:comments.notClaimed", { count: unsure.length }),
+            description: i18n.t("ide:comments.notClaimedBody"),
+            action: { label: i18n.t("common:tryAgain"), onClick: () => claim(unsure) },
+          });
+        }
         if (comments.length === 0) {
+          if (unsure.length > 0) return;
           pushToast({
             title: i18n.t("ide:comments.sentElsewhere"),
             description: i18n.t("ide:comments.sentElsewhereBody"),
@@ -437,9 +450,12 @@ export function IdePane() {
           description: i18n.t("ide:comments.addedBody"),
         });
       };
-      const mine = claimReviewComments(asked);
-      if (Array.isArray(mine)) send(mine);
-      else void mine.then(send);
+      const claim = (comments: ReviewComment[]) => {
+        const claimed = claimReviewComments(comments);
+        if (claimed instanceof Promise) void claimed.then(send);
+        else send(claimed);
+      };
+      claim(asked);
     },
     [workspace],
   );

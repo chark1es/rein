@@ -22909,6 +22909,8 @@ covered only a browser tab, and not a process that is killed.
    that the account does not name any more, removed on another device, is on the same list with its own
    reason (`noteLeft`) and is `delete` at once. Either way the words are offered with the drafts and
    replies that were not sent (`HiddenComputers.tsx`). They go by their own age once the computer left.
+   A comment's edit is a change of the comment: storing it starts the comment's month anew in the same
+   transaction, since an edit without its comment could not come back.
 5. **An edit comes back as an unsaved tab with the etag it was based on.** The file is then read like any
    other tab's, and the conflict checks that were there decide the rest. An edit whose base was dropped
    carries an etag no file has, so its save is always a conflict. Only a whole text confirms an edit: a
@@ -22916,7 +22918,10 @@ covered only a browser tab, and not a process that is killed.
 6. **Windows do not overwrite each other.** A row carries a revision, and a window changes or removes only
    the row it read or wrote. When two hold different text for one file, the first keeps the row and the
    second asks before it is left. A comment is claimed in a transaction before it is sent, so only one
-   window sends it. Its row goes, by its id, once the draft that has it is stored.
+   window sends it. Its row goes, by its id, once the draft that has it is stored. A claim that storage
+   refuses, does not answer, or that a newer generation ends is nobody's: the comment stays in the pane and
+   can be sent again. Only one whose row was never read or written here goes without a claim, as no other
+   window can know it. The draft a comment goes to is named at the press, before the claim is asked for.
    Within a window a removal wins over every write asked for before it: an entry has one latest word, the
    database hears them in order, and a row the window wrote is its own even when the answer to the write
    was lost. Bringing work back is no change, so it does not start the month anew.
