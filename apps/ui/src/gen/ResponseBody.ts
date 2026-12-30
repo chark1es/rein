@@ -548,6 +548,11 @@ host_load?: HostLoad,
  */
 thread_groups?: boolean, 
 /**
+ * Whether `UngroupThreads` reads `thread_ids`. An older daemon omits it
+ * and would take out the whole group up to the cutoff.
+ */
+ungroup_members?: boolean, 
+/**
  * This computer's Labs switch. Absent on older daemons.
  */
 thread_moves?: boolean, 

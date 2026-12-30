@@ -3262,6 +3262,7 @@ export class ReinClient {
         threadLifecycle: hello.thread_lifecycle ?? 1,
         continueAfterRestart: hello.continue_after_restart ?? null,
         threadGroups: hello.thread_groups ?? null,
+        ungroupMembers: hello.ungroup_members ?? false,
         threadMoves: hello.thread_moves ?? null,
         damagedThreads: hello.thread_recovery
           ? (this.heldDamaged ?? hello.damaged_thread_count ?? 0)

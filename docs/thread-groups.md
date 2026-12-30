@@ -74,7 +74,8 @@ not take the change:
 - **is ungrouped, pinned or unpinned** when the device that made the change sees it again, once
   that computer has sent its up-to-date list. The device keeps the change until that computer
   confirms it, and tries a failed one again every 15 seconds. An ungroup takes out only the
-  threads that were in the group when you ungrouped; one added since stays. A pin or unpin skips
+  threads that were in the group when you ungrouped; one added since stays. A thread you were still
+  adding when you ungrouped leaves too, or stays in the group if that computer runs an older rein. A pin or unpin skips
   a thread that has left the group since. Until then its threads still show the group.
 
 The device remembers these changes across restarts, and every rein window or tab on it keeps the

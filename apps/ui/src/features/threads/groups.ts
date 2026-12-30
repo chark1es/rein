@@ -144,6 +144,32 @@ export function useThreadGroups(): Map<string, MergedGroup> {
 // Requests
 // ---------------------------------------------------------------------------
 
+/** What went wrong with one of several requests, and on which computer. */
+type Problem = { error: unknown; key: MachineKey | null };
+
+/**
+ * Says once what went wrong: that a change of threads failed, or, when none was
+ * refused, that it may not have arrived (ADR-210).
+ */
+function told(title: string, problems: readonly Problem[]): void {
+  const refusal = problems.find(({ error }) => answerOf(error) !== "unclear");
+  if (refusal) {
+    failed(title, refusal.error);
+    return;
+  }
+  const lost = problems[0];
+  if (!lost) return;
+  const { machines, focus } = getState();
+  const computer = machines[lost.key ?? focus ?? LOCAL_MACHINE]?.name;
+  pushToast({
+    variant: "info",
+    title: i18n.t("shell:threadActions.mayNotHaveSent", {
+      host: computer || i18n.t("shell:threadActions.theHost"),
+    }),
+    description: i18n.t("shell:threadActions.mayNotHaveSentHint"),
+  });
+}
+
 function failed(title: string, error: unknown): void {
   const proto = toProtoError(error);
   pushToast({ variant: "error", title, description: joinSentences([proto.message, proto.hint]) });
@@ -173,7 +199,7 @@ export async function setThreadsGroup(
   ids: readonly string[],
   group: ThreadGroup | null,
 ): Promise<boolean> {
-  let error: unknown = null;
+  const problems: Problem[] = [];
   let ok = true;
   const now = Date.now();
   const asked = ids.map((id) => ({ ...threadTarget(id), id }));
@@ -200,19 +226,17 @@ export async function setThreadsGroup(
           setBounded(taken, lineOf(key, threadId), group?.id ?? null, TAKEN_MAX);
         } catch (caught) {
           answer = answerOf(caught);
-          error ??= caught;
+          problems.push({ error: caught, key });
         }
       }
       endPatch(patches[index] ?? null, answer);
       if (answer !== "accepted") ok = false;
     },
   );
-  if (error !== null) {
-    failed(
-      i18n.t(group ? "sidebar:groups.toasts.joinFailed" : "sidebar:groups.toasts.leaveFailed"),
-      error,
-    );
-  }
+  told(
+    i18n.t(group ? "sidebar:groups.toasts.joinFailed" : "sidebar:groups.toasts.leaveFailed"),
+    problems,
+  );
   return ok;
 }
 
@@ -276,18 +300,23 @@ function memberMachines(group: MergedGroup, state: AppState = getState()): Machi
  * a computer that is not online, or whose request failed, is remembered as
  * pending and asked again once it is back (`syncThreadGroups`). A failure
  * raises one notice. Answers whether every online computer took it. The
- * members on online computers read as `next` at once (ADR-296).
+ * members on online computers read as `next` at once (ADR-296), but for those
+ * that `stays` names.
  */
 async function eachComputer(
   group: MergedGroup,
   next: ThreadGroup | null,
   machines: readonly MachineKey[],
-  /** What to keep for a computer that cannot take it now; null when nothing can wait. */
+  /**
+   * What to keep for a computer that cannot take it now, asked once it could
+   * not; null when nothing can wait.
+   */
   later: (key: MachineKey) => PendingWrite | null,
   send: (key: MachineKey) => Promise<boolean>,
   failure: string,
+  stays: (key: MachineKey, member: ThreadSummary) => boolean = () => false,
 ): Promise<boolean> {
-  let error: unknown = null;
+  const problems: Problem[] = [];
   let ok = true;
   const pressedAt = Date.now();
   const front = getState().focus;
@@ -298,10 +327,12 @@ async function eachComputer(
   );
   const patches = layPatches(
     machines.map((key) => ({
-      changes: membersOn(key).map((member) => ({
-        threadId: member.thread_id,
-        change: joining(next, member.group?.joined_at ?? ""),
-      })),
+      changes: membersOn(key)
+        .filter((member) => !stays(key, member))
+        .map((member) => ({
+          threadId: member.thread_id,
+          change: joining(next, member.group?.joined_at ?? ""),
+        })),
     })),
   );
   await inTurnOneByOne(
@@ -309,25 +340,27 @@ async function eachComputer(
     (key) => lines.get(key) ?? [],
     async (key, index) => {
       const patch = patches[index] ?? null;
-      const write = later(key);
       let answer: Answer = "refused";
       if (!reachable(key)) {
         endPatch(patch, answer);
+        const write = later(key);
         if (write) {
           remember(write, pressedAt);
           return;
         }
         ok = false;
-        error ??= new ReinRequestError(clientProto("internal", "notConnected"));
+        const error = new ReinRequestError(clientProto("internal", "notConnected"));
+        problems.push({ error, key });
         return;
       }
       try {
         if (await send(key)) answer = "accepted";
       } catch (caught) {
         answer = answerOf(caught);
-        error ??= caught;
+        problems.push({ error: caught, key });
       }
       endPatch(patch, answer);
+      const write = later(key);
       if (answer === "accepted") {
         // Anything older still waiting for this computer is covered now.
         if (write) forget(write, pressedAt);
@@ -337,7 +370,7 @@ async function eachComputer(
       if (write) rememberFailed(write, pressedAt);
     },
   );
-  if (error !== null) failed(failure, error);
+  told(failure, problems);
   return ok;
 }
 
@@ -401,8 +434,10 @@ export function newestJoin(group: MergedGroup, key: MachineKey, state: AppState)
  * Takes every thread out of a group, on every computer with a member. A
  * computer this device cannot reach now is asked when it is back, for the
  * members it had then. A member whose join is still on its way has no time to
- * go by yet: once the join is answered, a second request goes by the time of
- * that one. Neither touches a thread that is in another group by then.
+ * go by yet: once the join is answered, a second request takes out that thread
+ * alone, by the time of that join. A later cutoff for the whole group would also
+ * take out what other devices added in between, so a computer that cannot be
+ * asked for one thread keeps it, in the group and in sight.
  */
 export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
   const state = getState();
@@ -420,13 +455,31 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
         .map((member) => threadTarget(member.thread_id, state).threadId),
     ]),
   );
+  /** Read when it is needed: the computer may have come back with another version. */
+  const takesOne = (key: MachineKey) => sliceIn(key, getState())?.ungroupMembers === true;
+  /** The members that turned out to be in the group, by computer. */
+  const arrived = new Map<MachineKey, UngroupMember[]>();
   return eachComputer(
     group,
     null,
     machines,
     (machine) => {
       const joinedBefore = cutoffs.get(machine);
-      return joinedBefore ? { kind: "ungroup", machine, groupId: group.id, joinedBefore } : null;
+      const members = [...(arrived.get(machine) ?? [])];
+      // One that was not asked for yet, and whose own row shows that it arrived.
+      for (const threadId of arriving.get(machine) ?? []) {
+        const listed = sliceIn(machine, getState())?.threads[threadId]?.group;
+        if (listed?.id !== group.id || members.some((one) => one.threadId === threadId)) continue;
+        members.push({ threadId, joinedBefore: listed.joined_at });
+      }
+      if (!joinedBefore && members.length === 0) return null;
+      return {
+        kind: "ungroup",
+        machine,
+        groupId: group.id,
+        joinedBefore: joinedBefore ?? NOBODY_YET,
+        ...(members.length > 0 ? { members } : {}),
+      };
     },
     async (key) => {
       const client = clientFor(key);
@@ -438,22 +491,27 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
           joined_before: joinedBefore,
         });
       }
-      for (const threadId of arriving.get(key) ?? []) {
+      for (const threadId of takesOne(key) ? (arriving.get(key) ?? []) : []) {
         // Not one whose join was refused: it may still be in another group.
         const listed = sliceIn(key, getState())?.threads[threadId]?.group?.id;
         const joined = taken.get(lineOf(key, threadId)) === group.id || listed === group.id;
         const at = joined ? await joinedAt(key, threadId, group.id) : null;
         if (at === null) continue;
+        arrived.set(key, [...(arrived.get(key) ?? []), { threadId, joinedBefore: at }]);
         await client?.request({
           type: "ungroup_threads",
           group_id: group.id,
           joined_before: at,
+          thread_ids: [threadId],
         });
         setBounded(taken, lineOf(key, threadId), null, TAKEN_MAX);
       }
       return true;
     },
     i18n.t("sidebar:groups.toasts.ungroupFailed"),
+    (key, member) =>
+      !takesOne(key) &&
+      (arriving.get(key) ?? []).includes(threadTarget(member.thread_id, state).threadId),
   );
 }
 
@@ -790,8 +848,22 @@ const PENDING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
  */
 export type PendingWrite =
   | { kind: "rename"; machine: MachineKey; group: ThreadGroup }
-  | { kind: "ungroup"; machine: MachineKey; groupId: string; joinedBefore: string }
+  | {
+      kind: "ungroup";
+      machine: MachineKey;
+      groupId: string;
+      joinedBefore: string;
+      /** Threads that joined after `joinedBefore` and leave too, each by its own join. */
+      members?: UngroupMember[];
+    }
   | { kind: "pin"; machine: MachineKey; groupId: string; threadId: ThreadId; pin: boolean };
+
+type UngroupMember = { threadId: ThreadId; joinedBefore: string };
+/**
+ * The cutoff of an ungroup that is only for `members`. A build from before those
+ * sends the cutoff alone, which must then take out nobody.
+ */
+const NOBODY_YET = "1970-01-01T00:00:00.000Z";
 
 /**
  * `behind`: queued while an earlier write in its slot was on its way, so it
@@ -1147,10 +1219,9 @@ export function syncThreadGroups(state: AppState = getState()): void {
     () => true,
   );
   for (const { machine, group } of staleGroupNames(rows, groups)) {
-    send(`rename:${machine}:${group.id}:${group.named_at}:${group.name}`, machine, {
-      type: "rename_thread_group",
-      group,
-    });
+    send(`rename:${machine}:${group.id}:${group.named_at}:${group.name}`, machine, [
+      { type: "rename_thread_group", group },
+    ]);
   }
   for (const entry of livePending()) {
     if (!machines.includes(entry.machine)) continue;
@@ -1158,10 +1229,10 @@ export function syncThreadGroups(state: AppState = getState()): void {
     // A write queued behind one on its way waits for that one's answer.
     const ahead = busy.get(place);
     if (ahead && ahead.id !== entry.id) continue;
-    const request = replay(entry, sliceIn(entry.machine, state)?.threads ?? {});
-    if (request === "drop") acknowledge(entry.id);
+    const requests = replay(entry, sliceIn(entry.machine, state));
+    if (requests === "drop") acknowledge(entry.id);
     else {
-      send(`pending:${entry.id}`, entry.machine, request, () => acknowledge(entry.id), {
+      send(`pending:${entry.id}`, entry.machine, requests, () => acknowledge(entry.id), {
         place,
         entry,
       });
@@ -1171,46 +1242,60 @@ export function syncThreadGroups(state: AppState = getState()): void {
 
 /**
  * What a pending write sends now that its computer's list is fresh: the
- * request, or `"drop"` when it no longer applies. Each request carries a
+ * requests in order, or `"drop"` when it no longer applies. Each request carries a
  * condition the daemon checks under the thread's lock (the cutoff, the
  * newer name, the group a pinned thread must still be in); a pin whose row
  * already left the group, already has that pin, or is gone sends nothing.
  */
-function replay(entry: Stored, threads: Record<string, ThreadSummary>): GroupRequest | "drop" {
+function replay(entry: Stored, slice: ReturnType<typeof sliceIn>): GroupRequest[] | "drop" {
   switch (entry.kind) {
     case "rename":
-      return { type: "rename_thread_group", group: entry.group };
-    case "ungroup":
-      return {
-        type: "ungroup_threads",
-        group_id: entry.groupId,
-        joined_before: entry.joinedBefore,
-      };
+      return [{ type: "rename_thread_group", group: entry.group }];
+    case "ungroup": {
+      const upTo = (joined_before: string) =>
+        ({ type: "ungroup_threads", group_id: entry.groupId, joined_before }) as const;
+      // Never without the ids: an older daemon would take out the whole group.
+      const members = slice?.ungroupMembers ? (entry.members ?? []) : [];
+      return [
+        ...(entry.joinedBefore === NOBODY_YET ? [] : [upTo(entry.joinedBefore)]),
+        ...members.map((member) => ({
+          ...upTo(member.joinedBefore),
+          thread_ids: [member.threadId],
+        })),
+      ];
+    }
     case "pin": {
-      const row = threads[entry.threadId];
+      const row = slice?.threads[entry.threadId];
       // A write queued behind another goes even while the row still lists
       // the state from before that one's answer.
       if (!row || row.group?.id !== entry.groupId) return "drop";
       if (!entry.behind && row.pinned === entry.pin) return "drop";
-      return {
-        type: "pin_group_member",
-        thread_id: entry.threadId,
-        group_id: entry.groupId,
-        pinned: entry.pin,
-      };
+      return [
+        {
+          type: "pin_group_member",
+          thread_id: entry.threadId,
+          group_id: entry.groupId,
+          pinned: entry.pin,
+        },
+      ];
     }
   }
 }
 
 type GroupRequest =
   | { type: "rename_thread_group"; group: ThreadGroup }
-  | { type: "ungroup_threads"; group_id: string; joined_before?: string }
+  | {
+      type: "ungroup_threads";
+      group_id: string;
+      joined_before: string;
+      thread_ids?: ThreadId[];
+    }
   | { type: "pin_group_member"; thread_id: ThreadId; group_id: string; pinned: boolean };
 
 function send(
   key: string,
   machine: MachineKey,
-  request: GroupRequest,
+  requests: readonly GroupRequest[],
   answered?: () => void,
   queued?: { place: string; entry: Stored },
 ): void {
@@ -1224,7 +1309,9 @@ function send(
   if (!client) return;
   inFlight.add(key);
   if (queued) busy.set(queued.place, queued.entry);
-  const ask = () => client.request(request);
+  const ask = async () => {
+    for (const request of requests) await client.request(request);
+  };
   // A pin or unpin that waited here must not undo one pressed since: it takes
   // its place behind that, and goes only if it was not replaced meanwhile.
   const entry = queued?.entry;
