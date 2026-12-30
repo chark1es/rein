@@ -10055,7 +10055,8 @@ export function resetOutboxForTests(): void {
  * `revision` is the version of the message that was on screen. A computer that
  * compares it (ADR-325) refuses the action on a message somebody changed since. The
  * queue is read again then, nothing is asked a second time, and the message is
- * returned as it is now: the person looks at it and presses again.
+ * returned as it is now: the person looks at it and presses again. A row from before
+ * such a computer named versions is read again first, and goes on if it is the same.
  */
 async function runQueueAction(
   threadId: ThreadId,
@@ -10066,9 +10067,39 @@ async function runQueueAction(
 ): Promise<boolean | QueuedMessage> {
   // The thread's own computer (ADR-115): asked there, and its rows kept there.
   const { key, threadId: own, client: app } = threadTarget(threadId);
-  const expected = app?.queueRevisions ? revision : undefined;
+  let expected = app?.queueRevisions ? revision : undefined;
+  const rowNow = () =>
+    sliceFor(key)?.queues[own]?.queued.find((row) => row.message_id === messageId);
+  const wordsOf = ({ text, attachments }: QueuedMessage) =>
+    JSON.stringify([text, attachments.map(({ id }) => id)]);
+  const refuse = (now: QueuedMessage): QueuedMessage => {
+    // One's own words, whose first Save was not answered, are no news.
+    if (action.type !== "edit" || trimMessage(action.text) !== trimMessage(now.text)) {
+      pushToast({
+        variant: "info",
+        title: i18n.t("shell:composerToasts.queueChanged.title"),
+        description: i18n.t(
+          `shell:composerToasts.queueChanged.${verb === "edit" ? "edit" : "other"}`,
+        ),
+      });
+    }
+    return now;
+  };
   try {
     if (!app) throw new Error(i18n.t("shell:errors.notConnected.message"));
+    if (app.queueRevisions && expected === undefined) {
+      const seen = rowNow();
+      await loadThreadQueue(idOn(key, own));
+      const now = rowNow();
+      // Without a version still, it could not be read.
+      if (now && now.revision === undefined) {
+        throw new Error(i18n.t("shell:errors.notConnected.message"));
+      }
+      if (now && (seen?.revision !== undefined || !seen || wordsOf(seen) !== wordsOf(now))) {
+        return refuse(now);
+      }
+      expected = now?.revision;
+    }
     const response = await app.request({
       type: "queue_message",
       thread_id: own,
@@ -10103,17 +10134,8 @@ async function runQueueAction(
     const proto = toProtoError(error);
     if (expected !== undefined && proto.code === "conflict") {
       await loadThreadQueue(idOn(key, own));
-      const now = sliceFor(key)?.queues[own]?.queued.find((row) => row.message_id === messageId);
-      if (now && now.revision !== expected) {
-        pushToast({
-          variant: "info",
-          title: i18n.t("shell:composerToasts.queueChanged.title"),
-          description: i18n.t(
-            `shell:composerToasts.queueChanged.${verb === "edit" ? "edit" : "other"}`,
-          ),
-        });
-        return now;
-      }
+      const now = rowNow();
+      if (now && now.revision !== expected) return refuse(now);
     }
     const unclear = proto.code === "delivery_unclear";
     pushToast(

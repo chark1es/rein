@@ -2316,6 +2316,45 @@ describe("queued messages", () => {
       expect(lastToast()?.title).toBe("This message was changed somewhere else.");
     });
 
+    const queueNow = (row: ReturnType<typeof queued> & { revision?: number }) => ({
+      type: "thread_queue",
+      thread_id: "queue_thread",
+      queued: [row],
+      total: 1,
+      next_offset: 1,
+      revision: 6,
+    });
+
+    it("says nothing of a change that is the person's own, from a Save without an answer", async () => {
+      fake.request
+        .mockRejectedValueOnce(new ReinRequestError(protoError("conflict", "changed"), null))
+        .mockResolvedValueOnce(queueNow(versioned("mine", 1)));
+      const before = shownToasts().length;
+      const answer = await editQueuedMessage("queue_thread", "qm_one", "mine ", [], 0);
+      expect(answer).toMatchObject({ text: "mine", revision: 1 });
+      expect(shownToasts()).toHaveLength(before);
+    });
+
+    it("is read first for a row from before the computer named versions", async () => {
+      fake.request.mockResolvedValueOnce(queueNow(versioned("first", 7)));
+      expect(await removeQueuedMessage("queue_thread", "qm_one")).toBe(true);
+      expect(actions().map((body) => body.expected_revision)).toEqual([7]);
+    });
+
+    it("holds an action back where that row turns out to be another one", async () => {
+      fake.request.mockResolvedValueOnce(queueNow(versioned("their newer words", 7)));
+      expect(await sendQueuedNow("queue_thread", "qm_one")).toBe(false);
+      expect(actions()).toEqual([]);
+      expect(lastToast()?.title).toBe("This message was changed somewhere else.");
+    });
+
+    it("holds it back where the row cannot be read", async () => {
+      fake.request.mockRejectedValueOnce(new ReinRequestError(clientProto("internal", "closed")));
+      expect(await removeQueuedMessage("queue_thread", "qm_one")).toBe(false);
+      expect(actions()).toEqual([]);
+      expect(lastToast()?.variant).toBe("error");
+    });
+
     it("keeps the computer's own words where the message itself is as it was", async () => {
       fake.request
         .mockRejectedValueOnce(

@@ -24293,7 +24293,7 @@ itself.
   edit on this device. After a save that was overtaken by more typing, the edit goes on from what was
   saved, the text and the revision together: typing the old words again is a change by then. An edit begun on an
   older daemon names no revision. Once the daemon names them, its text says whether the row is still the one it was
-  begun from. A refused save whose row has the very words that were sent is that save, its answer lost before.
+  begun from. Any other action on such a row reads the queue first, and goes on only if the message is the same. A refused save whose row has the very words that were sent is that save, its answer lost before.
 - **A waiting message is one's own by `client_message_id` alone.** Words decide only with a daemon that names none.
   A reply whose answer was lost is settled by its queue row, as it is by its transcript row.
 - **A side question has one id until the daemon answers it,** by computer, thread and words, together with the turn it
