@@ -138,6 +138,7 @@ pub struct OpenCodeParser {
     turn_started_ms: Option<f64>,
     turn_finish: Option<String>,
     turn_done: bool,
+    ending: bool,
     /// The error of a failed step or compaction in this execution. Neither
     /// ends the execution (OpenCode may retry or continue), but a later
     /// `session.execution.failed` without an error of its own reports it.
@@ -232,6 +233,7 @@ impl OpenCodeParser {
             turn_started_ms: None,
             turn_finish: None,
             turn_done: false,
+            ending: false,
             turn_error: None,
             turn_open: false,
             turn_generation: 0,
@@ -422,7 +424,17 @@ impl OpenCodeParser {
     /// written now would not join it, and OpenCode would run it as a turn of
     /// its own.
     pub(super) fn turn_ended(&self) -> bool {
-        self.turn_done && !self.admission.holds()
+        self.ending || (self.turn_done && !self.admission.holds())
+    }
+
+    /// Stop accepting new steers before waiting for missing history. The
+    /// execution already ended even though the journal is still catching up.
+    pub(super) fn mark_ending(&mut self, session: &str, probe: &TurnProbe) -> bool {
+        if self.session_id() != Some(session) || self.turn_probe().as_ref() != Some(probe) {
+            return false;
+        }
+        self.ending = true;
+        true
     }
 
     /// The open turn, if any.
@@ -1546,6 +1558,7 @@ impl OpenCodeParser {
     }
 
     fn reset_turn(&mut self) {
+        self.ending = false;
         self.turn_usage = Usage::default();
         self.turn_steps = 0;
         self.turn_started_ms = None;
@@ -1593,6 +1606,7 @@ impl OpenCodeParser {
 
     fn finish_turn(&mut self, status: TurnStatus, created: Option<f64>) -> Usage {
         self.turn_error = None;
+        self.ending = false;
         self.turn_open = false;
         self.may_have_missed_start = false;
         self.reply.clear();

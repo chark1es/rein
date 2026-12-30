@@ -389,11 +389,7 @@ impl EventStream {
                         .as_f64()
                         .is_none_or(|time| time >= probe.since_ms as f64)
                     && let Some(session) = value["data"]["sessionID"].as_str()
-                    && {
-                        let parser = lock(&self.ctx.parser);
-                        parser.session_id() == Some(session)
-                            && parser.turn_probe().as_ref() == Some(probe)
-                    }
+                    && lock(&self.ctx.parser).mark_ending(session, probe)
                     && let Ok(Some(end)) = self.ctx.history_end(session, Some(probe.since_ms)).await
                     && value["created"]
                         .as_f64()

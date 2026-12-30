@@ -2855,6 +2855,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_steer_while_the_end_is_reading_history_is_not_sent() {
+        let (url, requests) = recording_server(|_, _| (200, json!({}))).await;
+        let mut session = test_session(url);
+        {
+            let mut parser = lock(&session.parser);
+            parser.begin_send(100);
+            let probe = parser.reconnected().unwrap();
+            assert!(!parser.mark_ending("ses_child", &probe));
+            assert!(!parser.turn_ended());
+            assert!(parser.mark_ending("ses_test", &probe));
+        }
+        let written = session.steer_tagged(prompt(), "qm_steer").await;
+        assert!(matches!(written, Err(HarnessError::NotSent { .. })));
+        assert_eq!(asked(&requests, "/prompt"), 0);
+        lock(&session.parser).begin_send(200);
+        pending_steer(&mut session).await;
+    }
+
+    #[tokio::test]
     async fn an_interrupted_execution_declines_an_unread_steer() {
         let mut session = test_session("http://127.0.0.1:9".into());
         pending_steer(&mut session).await;
