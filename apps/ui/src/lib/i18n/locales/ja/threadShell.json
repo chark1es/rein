@@ -54,7 +54,7 @@
   "approval": {
     "label": "承認リクエスト",
     "answered": "回答済み",
-    "hiddenAnswer": "プライバシー保護のため以前の回答を非表示にしました",
+    "hiddenAnswer": "プライバシー保護のため回答を非表示にしました",
     "noAnswer": "回答なし",
     "theHost": "ホスト",
     "agent": "エージェント",

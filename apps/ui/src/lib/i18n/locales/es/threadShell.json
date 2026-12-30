@@ -58,7 +58,7 @@
   "approval": {
     "label": "Solicitud de aprobación",
     "answered": "Respondida",
-    "hiddenAnswer": "Respuesta anterior oculta por privacidad",
+    "hiddenAnswer": "Respuesta oculta por privacidad",
     "noAnswer": "Sin respuesta",
     "theHost": "el host",
     "agent": "Agente",
