@@ -2258,7 +2258,7 @@ impl ForgeService {
                     head_repo: head_repo.cloned(),
                 },
                 Some(&pushed),
-                deadline.remaining(),
+                deadline.step(crate::git_actions::PR_FORGE_RESERVE),
             )
             .await
             .map_err(Into::into)

@@ -18,6 +18,7 @@
 //!   has no side effects and cannot block or slow the open;
 //! - a push is never forced.
 
+use crate::process_tree::Cancel;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
@@ -107,17 +108,15 @@ impl CommitBudget {
         ))
     }
 }
-/// Deadline for a push, including slow remotes.
-const PUSH_TIMEOUT: Duration = Duration::from_secs(180);
-/// The whole budget for opening a pull request: the remote lookup, the push
-/// and the forge request. The dialog waits 240 s for the answer, so a request
-/// that follows this budget always reports before the client gives up.
-pub const OPEN_PR_BUDGET: Duration = Duration::from_secs(220);
-/// The pre-pull-request lookup may take at most this much of that budget.
+/// A remote can have a local pre-push hook as long as a commit's.
+const PUSH_TIMEOUT: Duration = crate::process_tree::LONG_WRITE_CEILING;
 const PR_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Time reserved for the forge request inside the budget, so a slow push
-/// cannot leave the forge call with nothing.
-const PR_FORGE_RESERVE: Duration = Duration::from_secs(30);
+/// Opening a PR retains its own bounded forge wait even after a long hook.
+pub(crate) const PR_FORGE_RESERVE: Duration = Duration::from_secs(220);
+/// Lookup, one real push, and the forge request (ADR-311).
+pub const OPEN_PR_BUDGET: Duration = PR_LOOKUP_TIMEOUT
+    .saturating_add(PUSH_TIMEOUT)
+    .saturating_add(PR_FORGE_RESERVE);
 /// Deadline for the reads that build model input.
 const INPUT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest commit message the daemon accepts.
@@ -641,8 +640,8 @@ pub async fn push(
     naming: Option<RepoNaming>,
 ) -> Result<GitPushResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || {
-        let mut result = push_pinned(&workspace, set_upstream, expect.as_ref())?;
+    publishing(move |cancel| {
+        let mut result = push_pinned(&workspace, set_upstream, expect.as_ref(), cancel)?;
         name_repo(&workspace, &mut result.status, naming.as_ref());
         Ok(result)
     })
@@ -890,7 +889,10 @@ pub async fn push_for_pull_request_until(
     let workspace = workspace.to_path_buf();
     let remote = remote.to_owned();
     let branch = branch.to_owned();
-    blocking(move || push_for_pull_request_blocking(&workspace, &remote, &branch, deadline)).await
+    publishing(move |cancel| {
+        push_for_pull_request_blocking(&workspace, &remote, &branch, deadline, cancel)
+    })
+    .await
 }
 
 /// The commit `HEAD` names in `workspace`, or `None` when git cannot say.
@@ -909,6 +911,37 @@ pub async fn head_commit(workspace: &Path) -> Option<String> {
     .await
     .ok()
     .filter(|sha| !sha.is_empty())
+}
+
+/// Dropping the caller or revoking its permission also stops a running
+/// hook. The worker keeps the checkout writer until the process actually exits.
+async fn publishing<T: Send + 'static>(
+    work: impl FnOnce(&Cancel) -> Result<T, GitActionError> + Send + 'static,
+) -> Result<T, GitActionError> {
+    struct Running(Cancel);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let running = Running(Cancel::new());
+    let cancel = running.0.clone();
+    let job = blocking(move || work(&cancel));
+    tokio::pin!(job);
+    if crate::server::current_permission().is_none() {
+        return job.await;
+    }
+    loop {
+        tokio::select! {
+            result=&mut job=>return result,
+            _=tokio::time::sleep(Duration::from_secs(1))=>{
+                if crate::server::check_effect().is_err(){
+                    running.0.cancel();
+                    return job.await;
+                }
+            }
+        }
+    }
 }
 
 /// Runs one blocking git action on the blocking pool.
@@ -3172,13 +3205,14 @@ pub(crate) fn push_blocking(
     workspace: &Path,
     set_upstream: bool,
 ) -> Result<GitPushResult, GitActionError> {
-    push_pinned(workspace, set_upstream, None)
+    push_pinned(workspace, set_upstream, None, &Cancel::new())
 }
 
 fn push_pinned(
     workspace: &Path,
     set_upstream: bool,
     expect: Option<&GitTarget>,
+    cancel: &Cancel,
 ) -> Result<GitPushResult, GitActionError> {
     let _writer = Writer::claim(workspace)?;
     let budget = CommitBudget::start();
@@ -3223,7 +3257,7 @@ fn push_pinned(
     let head = target.head.as_deref().ok_or_else(target_changed)?;
     let publish = Publish::prepare(workspace, &remote, &destination, &branch, head)?;
     ensure_commit_target(workspace, &target, &budget, "push")?;
-    publish.run(PUSH_TIMEOUT)?;
+    publish.run(PUSH_TIMEOUT, cancel)?;
     let tracking_failed =
         set_upstream && !track_after_push(workspace, &branch, &remote, &destination);
     let remote_branch = format!("{remote}/{branch}");
@@ -4081,8 +4115,10 @@ fn push_for_pull_request_blocking(
     remote: &str,
     branch: &str,
     deadline: Deadline,
+    cancel: &Cancel,
 ) -> Result<bool, GitActionError> {
-    push_pr_checked(workspace, remote, branch, deadline, None, None).map(|(changed, _, _)| changed)
+    push_pr_checked(workspace, remote, branch, deadline, None, None, cancel)
+        .map(|(changed, _, _)| changed)
 }
 
 pub(crate) async fn push_pr(
@@ -4096,9 +4132,17 @@ pub(crate) async fn push_pr(
     let remote = remote.to_owned();
     let branch = branch.to_owned();
     let (expect, pin) = expect.map(|(target, pin)| (target.clone(), pin)).unzip();
-    blocking(move || {
-        push_pr_checked(&workspace, &remote, &branch, deadline, expect.as_ref(), pin)
-            .map(|(_, head, writer)| (head, writer))
+    publishing(move |cancel| {
+        push_pr_checked(
+            &workspace,
+            &remote,
+            &branch,
+            deadline,
+            expect.as_ref(),
+            pin,
+            cancel,
+        )
+        .map(|(_, head, writer)| (head, writer))
     })
     .await
 }
@@ -4110,6 +4154,7 @@ fn push_pr_checked(
     deadline: Deadline,
     expect: Option<&GitTarget>,
     pin: Option<RemotePin>,
+    cancel: &Cancel,
 ) -> Result<(bool, String, Writer), GitActionError> {
     validate_branch(branch)?;
     validate_remote(remote)?;
@@ -4166,7 +4211,7 @@ fn push_pr_checked(
     let set_upstream = should_set_upstream(workspace, branch, remote, true)?;
     let publish = Publish::prepare(workspace, remote, &destination, branch, &head)?;
     unchanged()?;
-    publish.run(pr_push_budget(&deadline))?;
+    publish.run(pr_push_budget(&deadline), cancel)?;
     if set_upstream {
         track_after_push(workspace, branch, remote, &destination);
     }

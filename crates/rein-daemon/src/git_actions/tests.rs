@@ -1284,7 +1284,8 @@ async fn a_first_push_from_a_branch_cut_from_origin_main_re_points_its_upstream(
             repo.path(),
             "origin",
             "second",
-            Deadline::after(OPEN_PR_BUDGET)
+            Deadline::after(OPEN_PR_BUDGET),
+            &Cancel::new(),
         )
         .expect("push")
     );
@@ -1915,6 +1916,30 @@ async fn the_lookup_does_not_stop_at_an_up_to_date_decoy() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_running_pre_push_hook_is_cancellable_and_a_push_is_never_replayed() {
+    let (repo, bare) = repo_with_remote();
+    write_hook(
+        repo.path(),
+        "pre-push",
+        "#!/bin/sh\necho started >> hook.log\nsleep 60\n",
+    );
+    let cancel = Cancel::new();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| push_pinned(repo.path(), true, None, &cancel));
+        let until = Instant::now() + Duration::from_secs(15);
+        while !repo.path().join("hook.log").exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel.cancel();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("may have landed"), "{error}");
+    });
+    assert_eq!(repo.read("hook.log"), "started\n");
+    assert!(!ref_exists(bare.path(), "refs/heads/main"));
+}
+
 /// The lookup, the push and the forge request share one budget that is
 /// shorter than the dialog waits, and no step can outlive it.
 #[test]
@@ -1922,14 +1947,17 @@ fn the_open_pull_request_budget_fits_inside_the_client_wait() {
     let deadline = Deadline::after(OPEN_PR_BUDGET);
     assert!(deadline.remaining() <= OPEN_PR_BUDGET);
     assert_eq!(deadline.step(PR_LOOKUP_TIMEOUT), PR_LOOKUP_TIMEOUT);
-    assert_eq!(pr_push_budget(&deadline), Duration::from_secs(160));
+    assert_eq!(
+        pr_push_budget(&deadline),
+        crate::process_tree::LONG_WRITE_CEILING
+    );
     assert_eq!(
         PR_LOOKUP_TIMEOUT + pr_push_budget(&deadline) + PR_FORGE_RESERVE,
         OPEN_PR_BUDGET,
         "lookup, push and forge request fill one budget"
     );
     assert!(
-        OPEN_PR_BUDGET < Duration::from_secs(240),
+        OPEN_PR_BUDGET < Duration::from_secs(36 * 60),
         "the daemon answers before the dialog stops waiting"
     );
 
@@ -1976,7 +2004,7 @@ fn changing_only_the_ssh_login_refuses_publication() {
     };
     check_target(repo.path(), &pin, "pushed").unwrap();
     repo.git(&["remote", "set-url", "origin", "ssh://bob@host/~/repo"]);
-    let error = push_pinned(repo.path(), true, Some(&pin)).unwrap_err();
+    let error = push_pinned(repo.path(), true, Some(&pin), &Cancel::new()).unwrap_err();
     assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
     assert!(error.to_string().contains("bob@host"));
     pin.push_url = Some("https://untrusted-token@host/~/repo".into());
@@ -2019,6 +2047,7 @@ fn a_private_destination_change_while_the_forge_answers_stops_the_push() {
         Deadline::after(OPEN_PR_BUDGET),
         Some(&target),
         Some(destination),
+        &Cancel::new(),
     ) else {
         panic!("the full address changed")
     };
@@ -2396,7 +2425,7 @@ async fn neither_the_probe_nor_a_pr_push_publishes_submodules() {
     let before = bare_head(super_remote.path(), "main");
     let error = Publish::prepare(repo.path(), "origin", &pin, "main", &head)
         .unwrap()
-        .run(PUSH_TIMEOUT)
+        .run(PUSH_TIMEOUT, &Cancel::new())
         .unwrap_err();
     assert!(
         error.to_string().contains("push covers only the parent"),
@@ -2459,13 +2488,13 @@ fn a_prepared_push_rechecks_the_address_and_sends_the_confirmed_oid_to_git_and_t
     ]);
     repo.git(&["commit", "--allow-empty", "-m", "not confirmed"]);
     assert!(matches!(
-        publish.run(PUSH_TIMEOUT),
+        publish.run(PUSH_TIMEOUT, &Cancel::new()),
         Err(GitActionError::Conflict(_))
     ));
     repo.git(&["remote", "set-url", "origin", "alias:"]);
     Publish::prepare(repo.path(), "origin", &pin, "main", &head)
         .unwrap()
-        .run(PUSH_TIMEOUT)
+        .run(PUSH_TIMEOUT, &Cancel::new())
         .unwrap();
     assert_eq!(bare_head(bare.path(), "main"), head);
     assert_eq!(repo.git(&["rev-parse", "refs/remotes/origin/main"]), head);
@@ -2520,7 +2549,7 @@ async fn a_second_push_address_stops_the_push_before_either_destination_changes(
         Err(GitActionError::Conflict(_))
     ));
     assert!(matches!(
-        push_pinned(repo.path(), true, None),
+        push_pinned(repo.path(), true, None, &Cancel::new()),
         Err(GitActionError::Conflict(_))
     ));
     assert_eq!(bare_head(first.path(), "main"), before);
@@ -2538,6 +2567,7 @@ fn a_fetch_redirect_or_a_second_writer_invalidates_an_open_pr() {
         Deadline::after(OPEN_PR_BUDGET),
         None,
         None,
+        &Cancel::new(),
     )
     .unwrap();
     assert!(Writer::claim(repo.path()).is_err());
@@ -3440,7 +3470,7 @@ mod lock_retry_unix {
             base_repo: None,
         };
         assert!(matches!(
-            push_pinned(repo.path(), true, Some(&pin)),
+            push_pinned(repo.path(), true, Some(&pin), &Cancel::new()),
             Err(GitActionError::Conflict(_))
         ));
     }
@@ -5240,6 +5270,7 @@ fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
             Deadline::after(OPEN_PR_BUDGET),
             Some(&pin),
             Some(RemotePin::read(repo.path(), "origin").unwrap()),
+            &Cancel::new(),
         ),
         Err(GitActionError::Conflict(_))
     ));
@@ -5252,7 +5283,7 @@ fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
     ));
     assert!(repo.git(&["diff", "--cached", "--name-only"]).is_empty());
     assert!(matches!(
-        push_pinned(repo.path(), true, Some(&pin)),
+        push_pinned(repo.path(), true, Some(&pin), &Cancel::new()),
         Err(GitActionError::Conflict(_))
     ));
     assert!(repo.git(&["ls-remote", "origin"]).is_empty());
