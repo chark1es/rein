@@ -98,11 +98,13 @@ function ComputerSecrets({ client }: { client: ReinClient }) {
         ) : status ? (
           <OnePasswordRows status={status.one_password} />
         ) : null}
-        <div className="q-field">
-          <div className="lab">
-            <div className="s">{t("settings.headless")}</div>
+        {loading && !status ? null : (
+          <div className="q-field">
+            <div className="lab">
+              <div className="s">{t("settings.headless")}</div>
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* Under a list whose length only the computer knows: they come with it. */}

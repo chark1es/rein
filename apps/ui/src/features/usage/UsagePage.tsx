@@ -1,3 +1,5 @@
+import "@/styles/usage.css";
+
 import { ClockIcon, RefreshCwIcon, TagIcon, TriangleAlertIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";

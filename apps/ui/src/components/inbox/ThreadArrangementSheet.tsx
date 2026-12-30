@@ -1,3 +1,5 @@
+import "@/styles/threadArrangement.css";
+
 import { ChevronDownIcon, GripVerticalIcon } from "lucide-react";
 import {
   type KeyboardEvent as ReactKeyboardEvent,

@@ -4056,6 +4056,9 @@ commits…", "Checking providers…"). The owner asked for skeletons and a clean
   in the hosts menu), and the reasons in a disabled button's tooltip ("Detecting
   harnesses…", "Reading git status…"), which explain the button rather than stand in for
   content.
+- **A settings group whose rows are known waits as itself** (ADR-299): its real words from the start, and
+  only the values cleared, since bars of a guessed height moved what stood under them. The rest of this
+  record holds for it: `aria-busy`, no loading sentence, and the same hidden status beside it.
 - **A placeholder only stands in for what is not known yet.** A value already chosen or a list
   already on screen stays visible, disabled while it refreshes (the IDE's base-branch and
   commit chips keep their choice through a reload; a chosen commit with no list is named by
@@ -22293,7 +22296,8 @@ about to press.
 - **A settings page waits as itself.** A generic skeleton is never quite the height of what it stands for.
   So rows every computer has are drawn with a new computer's values and held (`HeldGroup`): words clear,
   controls as bars, out of reach of the pointer, the keyboard and a screen reader. A sentence that changes
-  takes the room of its longest form (`SwapText`). What only some computers have stands last, or is there
+  takes the room of its longest form (`SwapText`), also while it is unknown which form is true, so the
+  room is right in every language, at every width and with a larger font. What only some computers have stands last, or is there
   from the start and off. A read that failed says so with another try; it never leaves a skeleton up.
 - **A lazy screen loads from state, not by suspending.** React keeps a Suspense fallback on screen for at
   least 300 ms, so a screen whose code came at once still stood on its skeleton.

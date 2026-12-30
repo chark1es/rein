@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect, ChipSelectAlign } from "@/components/common/ChipSelect";
 import { PhoneSettingsIndex } from "@/components/pages/PhoneSettingsIndex";
+import { preloadPanes } from "@/components/shell/lazyPanes";
 import { PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
@@ -1298,6 +1299,19 @@ export function SettingsPage({ section }: { section?: string | undefined }) {
   const isPhone = useIsPhone();
   // The scope is Settings' own: leaving Settings starts the next visit on All computers.
   useEffect(() => beginSettingsVisit(), []);
+  // Only visits to Settings need the two Tools pages ready from its navigation.
+  useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
+    const warm = () => {
+      void Promise.allSettled([preloadPanes.mcp(), preloadPanes.skills()]);
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      const handle = window.requestIdleCallback(warm, { timeout: 2_000 });
+      return () => window.cancelIdleCallback?.(handle);
+    }
+    const timer = window.setTimeout(warm, 800);
+    return () => window.clearTimeout(timer);
+  }, []);
   if (isPhone && !section) return <PhoneSettingsIndex />;
   const key = section && FORMS[section] ? section : "hosts";
   const Form = FORMS[key] ?? (() => <LiveHostsForm />);

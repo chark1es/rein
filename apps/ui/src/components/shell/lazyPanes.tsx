@@ -24,7 +24,7 @@ import {
   ThreadLoadingSkeleton,
 } from "@/components/thread/ThreadSkeletons";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
-import { closeReview, useProjectConfigState } from "@/features/projectConfig/store";
+import { closeReview, useProjectConfigState } from "@/features/projectConfig/runs";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { showComputerMove, useComputerMove } from "@/features/threads/computerMove";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
@@ -394,6 +394,7 @@ export const preloadPanes = {
   memory: memory.preload,
   rightPanel: rightPanel.preload,
   thread: threadPane.preload,
+  threadExtras: threadExtras.preload,
   newThread: newThreadView.preload,
 };
 
