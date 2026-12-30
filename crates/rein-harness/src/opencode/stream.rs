@@ -1286,18 +1286,30 @@ mod tests {
 
     #[tokio::test]
     async fn missed_ends_restore_the_open_reply_then_each_steer_in_order() {
-        for (ids, count) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+        for (ids, count, live) in [
+            (false, 1, true),
+            (true, 1, true),
+            (false, 2, true),
+            (true, 2, true),
+            (false, 2, false),
+            (true, 2, false),
+        ] {
             let mut parser = OpenCodeParser::new();
             parser.adopt_session(OWN);
-            parser.begin_send(100);
-            parser.push_value(&ev(
-                "session.execution.started",
-                json!({"sessionID":OWN,"executionID":"run0"}),
-            ));
-            parser.push_value(&ev(
-                "session.text.delta",
-                json!({"sessionID":OWN,"assistantMessageID":"a0","delta":"open"}),
-            ));
+            if live {
+                parser.begin_send(100);
+                parser.push_value(&ev(
+                    "session.execution.started",
+                    json!({"sessionID":OWN,"executionID":"run0"}),
+                ));
+                parser.push_value(&ev(
+                    "session.text.delta",
+                    json!({"sessionID":OWN,"assistantMessageID":"a0","delta":"open"}),
+                ));
+            } else {
+                parser.begin_post(100, Some("u0".into()));
+                parser.posted();
+            }
             let mut history = Vec::new();
             for run in (0..=count).rev() {
                 let mut end = idle("succeeded", 200 + run);
@@ -1315,7 +1327,7 @@ mod tests {
                     "content":[{"type":"text","text":reply}]}));
                 history.push(json!({"id":format!("u{run}"),"type":"user"}));
             }
-            let mut expected = vec![" tail".to_string()];
+            let mut expected = vec![if live { " tail" } else { "open tail" }.to_string()];
             for run in 1..=count {
                 parser
                     .admission
@@ -1343,6 +1355,30 @@ mod tests {
             assert!(is_end(events.last().unwrap()));
             assert!(lock(&ctx.parser).take_reconcile_request().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn a_later_unrelated_execution_does_not_hide_the_open_one() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        parser.push_value(&ev(
+            "session.execution.started",
+            json!({"sessionID":OWN,"executionID":"original"}),
+        ));
+        let ctx = idle_history(
+            parser,
+            vec![
+                json!({"type":"idle","executionID":"other","outcome":"failed"}),
+                json!({"type":"assistant","id":"other-reply"}),
+                json!({"type":"idle","executionID":"original","outcome":"succeeded"}),
+                json!({"type":"assistant","id":"ours","content":[{"type":"text","text":"saved"}]}),
+            ],
+        )
+        .await;
+        let events = reconcile_now(&ctx).await.unwrap();
+        assert_eq!(ended(&events), [TurnStatus::Completed]);
+        assert!(matches!(&events[0], HarnessEvent::TextDelta { text } if text == "saved"));
     }
 
     #[test]
@@ -2317,7 +2353,7 @@ mod tests {
         };
         parser.push_value(&end("failed"));
         let old = parser.turn_probe().unwrap();
-        parser.begin_post(100);
+        parser.begin_post(100, None);
         assert!(parser.awaiting_post());
         parser.push_value(&end("interrupted"));
         let first = parser.turn_probe().unwrap();

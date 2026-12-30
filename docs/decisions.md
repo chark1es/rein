@@ -14675,7 +14675,8 @@ idle while admitting a follow-up. ACP does not promise concurrent prompt handlin
   a user frame with its own UUID and `priority: "next"`. Slash commands wait for
   their own turn.
 - OpenCode from 2.3.1 uses v2 prompt delivery with `delivery: "steer"` and a message
-  id.
+  id. The initial prompt also carries an id. If the stream misses both runs, match
+  the prompt in history before replaying later deliveries in order.
 - **Receipts come later (Claude Code, OpenCode).** These providers read a steer only at a
   tool or step boundary, or after the turn's result, which can be minutes away (T3's
   `heldResult`, `markSteersAccepted`, `requeueUnreadSteers` and OpenCode v2 `heldEnd`).
