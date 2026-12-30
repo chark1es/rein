@@ -12,11 +12,12 @@ import {
   keptEntries,
   mayGoTo,
   newThreadHost,
+  oldEntries,
   ownedHost,
   parseKeptKey,
   resetKeptHostsForTests,
   setKeptHosts,
-  setOnlyOne,
+  setOldOwner,
   storedHost,
   takeOldSlot,
   threadPlace,
@@ -30,11 +31,14 @@ const words = (text: string) => JSON.stringify({ text, updatedAt: Date.now(), no
 const keys = () => Object.keys(localStorage).sort();
 
 /** Two computers named studio: `t_a` is on the first, `t_b` on the second, which is in front. */
-function twoStudios(): void {
+function twoStudios(way = "machine:b"): void {
   setKeptHosts({
     ofThread: (host, id) => (host !== HOST ? null : id === "t_a" ? A : id === "t_b" ? B : null),
     ofComputer: (machine) => (machine === "machine:a" ? A : B),
     ofClient: (client) => (client as { owner: string }).owner,
+    front: () => way,
+    countOf: () => 1,
+    hasThread: () => false,
     remember: () => undefined,
   });
 }
@@ -183,7 +187,7 @@ describe("what an older build kept under the name alone", () => {
     localStorage.setItem(moved(old), words("new words"));
     twoStudios();
     expect(drafts.readThreadDraft(HOST, "t_a")).toBe("new words");
-    const [offered] = drafts.slots.all((host) => host === HOST);
+    const [offered] = drafts.slots.all(({ host }) => host === HOST);
     if (!offered) throw new Error("nothing is offered");
     drafts.slots.clearIfRevision({ ...offered, host: storedHost(offered.host) }, offered.revision);
     expect(keys()).toEqual([moved(old)]);
@@ -226,10 +230,10 @@ describe("what an older build kept under the name alone", () => {
     expect(place).toBe(ownedHost(HOST, B));
     // Not known yet, and then known to be two.
     for (const answer of [null, false]) {
-      setOnlyOne(() => answer);
+      setOldOwner(() => answer);
       expect(takeOldSlot(place, "~/code")).toBe(false);
     }
-    setOnlyOne((_name, owner) => owner === B);
+    setOldOwner((_name, owner) => owner === B);
     expect(takeOldSlot(ownedHost(HOST, A), "~/code")).toBe(false);
     expect(keys()).toEqual([slot, other].sort());
     expect(takeOldSlot(place, "~/code")).toBe(true);
@@ -247,6 +251,9 @@ describe("what an older build kept under the name alone", () => {
       ofThread: () => null,
       ofComputer: () => null,
       ofClient: () => null,
+      front: () => null,
+      countOf: () => 0,
+      hasThread: () => false,
       remember: () => undefined,
     });
     drafts.writeThreadDraft(HOST, "t_a", "typed");
@@ -255,6 +262,108 @@ describe("what an older build kept under the name alone", () => {
     expect(drafts.readThreadDraft(HOST, "t_a")).toBe("typed");
     drafts.flush();
     expect(keys()).toEqual([old]);
+  });
+});
+
+describe("a thread and its restored copy on another computer of the same name", () => {
+  it("have words of their own, and neither takes over an old one's", () => {
+    let front = "machine:a";
+    setKeptHosts({
+      // The same id on both: the one in front answers for a plain id.
+      ofThread: (_host, _id, machine) => ((machine ?? front) === "machine:a" ? A : B),
+      ofComputer: () => (front === "machine:a" ? A : B),
+      ofClient: () => null,
+      front: () => front,
+      countOf: () => 2,
+      hasThread: () => true,
+      remember: () => undefined,
+    });
+    const old = draftStorageKey("thread", storedHost(HOST), "t_1");
+    localStorage.setItem(old, words("from before"));
+    expect(drafts.readThreadDraft(HOST, "t_1")).toBe("");
+    drafts.writeThreadDraft(HOST, "t_1", "for the first");
+    front = "machine:b";
+    expect(drafts.readThreadDraft(HOST, "t_1")).toBe("");
+    expect(threadPlace(HOST, "t_1@@machine:a")).toEqual([ownedHost(HOST, A), "t_1"]);
+    front = "machine:a";
+    expect(drafts.readThreadDraft(HOST, "t_1")).toBe("for the first");
+    expect(localStorage.getItem(old)).not.toBeNull();
+    drafts.writeThreadDraft(HOST, "t_1", "");
+  });
+});
+
+describe("a takeover that a crash cut short", () => {
+  it("is finished at the next start, whatever was removed and sent by then", () => {
+    const old = draftStorageKey("thread", HOST, "t_a");
+    const tray = attachmentStorageKey(threadTrayKey(HOST, "t_a"));
+    localStorage.setItem(tray, "{}");
+    localStorage.setItem(old, words("old words"));
+    // The app dies once the file is gone: the words are the next to be removed.
+    const real = Storage.prototype.removeItem;
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      if (key !== old && !key.startsWith("rein.kept.over.")) real.call(this, key);
+    });
+    twoStudios();
+    expect(drafts.readThreadDraft(HOST, "t_a")).toBe("old words");
+    expect(localStorage.getItem(tray)).toBeNull();
+    expect(localStorage.getItem(old)).not.toBeNull();
+    vi.restoreAllMocks();
+    resetKeptHostsForTests();
+    twoStudios();
+    drafts.writeThreadDraft(HOST, "t_a", "");
+    localStorage.removeItem(parseKeptKey(tray)?.under(ownedHost(HOST, A)) ?? "");
+    resetKeptHostsForTests();
+    twoStudios();
+    expect(drafts.readThreadDraft(HOST, "t_a")).toBe("");
+    expect(keys()).toEqual([]);
+  });
+
+  it("leaves alone what an older build wrote under the old name since", () => {
+    const old = draftStorageKey("thread", HOST, "t_a");
+    localStorage.setItem(old, words("newer"));
+    localStorage.setItem("rein.kept.over.x", JSON.stringify({ [old]: "another print" }));
+    expect(oldEntries().map(({ key }) => key)).toEqual([old]);
+    expect(keys()).toEqual([old]);
+  });
+});
+
+describe("a host with a dot in its name", () => {
+  const DOTTED = "host_wsl_ubuntu-22.04";
+  const folder = "~/my.code/a";
+
+  it("is the host of all that is kept for it", () => {
+    for (const key of [
+      referencesKey("new-thread", DOTTED, folder),
+      stashKey("new-thread", DOTTED, folder),
+      draftStorageKey("new-thread", DOTTED, folder),
+      attachmentStorageKey(newThreadTrayKey(DOTTED, folder)),
+    ]) {
+      expect(parseKeptKey(key), key).toMatchObject({ host: DOTTED, target: folder });
+    }
+    const submission = { host: DOTTED, workspace: folder, text: "x", slotWorkspace: folder };
+    writePendingDraftStart({ startId: "s", at: 1, input: {}, submission } as never);
+    expect(keptEntries()).toMatchObject([{ host: DOTTED, target: folder }]);
+  });
+
+  it("is read from the keys that an older build wrote without escaping it", () => {
+    const encoded = `${DOTTED}.${encodeURIComponent(folder)}`;
+    for (const [key, target] of [
+      [`rein.composer-refs.v1.new-thread.${encoded}`, folder],
+      [`rein.prompt-stash.v1.new-thread.${encoded}`, folder],
+      [`rein.pendingStart.v1.${encoded}`, folder],
+      [`rein.prompt-stash.v1.new-thread.${DOTTED}.${encodeURIComponent("::chat")}`, "::chat"],
+      [`rein.composer-refs.v1.thread.${DOTTED}.t_1`, "t_1"],
+    ] as const) {
+      expect(parseKeptKey(key), key).toMatchObject({ host: DOTTED, target });
+    }
+    // Taken over, it has the key that this build looks for.
+    const own = ownedHost(DOTTED, A);
+    expect(parseKeptKey(`rein.composer-refs.v1.new-thread.${encoded}`)?.under(own)).toBe(
+      referencesKey("new-thread", own, folder),
+    );
   });
 });
 

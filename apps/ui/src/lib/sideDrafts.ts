@@ -10,7 +10,7 @@
  * different threads never erase each other's.
  */
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "./drafts";
-import { formHostAt, onKeptTaken, threadPlace } from "./keptHost";
+import { formHostAt, keyPart, onKeptTaken, threadPlace } from "./keptHost";
 import { freeSpareBytes } from "./spareBytes";
 import { hostRefused } from "./store/refusals";
 
@@ -28,7 +28,8 @@ export type SideDrafts<T> = {
   list: (parts: readonly string[]) => { rest: string[]; value: T }[];
   /** Every entry of this device, with the whole of its key. */
   all: () => { parts: string[]; value: T }[];
-  subscribe: (listener: () => void) => () => void;
+  /** Told the whole key of each entry that changed. */
+  subscribe: (listener: (parts: string[]) => void) => () => void;
   /** Writes what is waiting. */
   flush: () => void;
 };
@@ -54,7 +55,7 @@ export function createSideDrafts<T>(
 ): SideDrafts<T> {
   const entries = new Map<string, Entry<T>>();
   const pending = new Set<string>();
-  const listeners = new Set<() => void>();
+  const listeners = new Set<(parts: string[]) => void>();
   let loaded = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -65,7 +66,7 @@ export function createSideDrafts<T>(
       at === null || host === undefined || thread === undefined
         ? parts
         : [...parts.slice(0, at), ...threadPlace(host, thread), ...parts.slice(at + 2)];
-    return prefix + place.map((part) => encodeURIComponent(part).replace(/\./g, "%2E")).join(".");
+    return prefix + place.map(keyPart).join(".");
   };
   const partsOf = (key: string) => key.slice(prefix.length).split(".").map(decodeURIComponent);
 
@@ -162,8 +163,9 @@ export function createSideDrafts<T>(
     }
   }
 
-  function changed(): void {
-    for (const listener of [...listeners]) listener();
+  function changed(key: string): void {
+    const parts = partsOf(key);
+    for (const listener of [...listeners]) listener(parts);
   }
 
   if (typeof window !== "undefined") {
@@ -178,7 +180,7 @@ export function createSideDrafts<T>(
       const entry = parseEntry(event.newValue);
       if (entry) entries.set(event.key, entry);
       else entries.delete(event.key);
-      changed();
+      changed(event.key);
     });
   }
 
@@ -201,7 +203,7 @@ export function createSideDrafts<T>(
         if (timer !== null) clearTimeout(timer);
         timer = setTimeout(flush, DRAFT_WRITE_DELAY_MS);
       }
-      changed();
+      changed(key);
     },
     list(parts) {
       load();

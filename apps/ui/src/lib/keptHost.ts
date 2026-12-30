@@ -15,6 +15,7 @@
  */
 import { setBounded } from "./boundedMap";
 import { freeSpareBytes } from "./spareBytes";
+import { textPrint } from "./textPrint";
 
 const SEPARATOR = "@@";
 /**
@@ -62,7 +63,11 @@ export type KeptKey = {
   under: (host: string) => string;
 };
 
-const dotted = (part: string): string => encodeURIComponent(part).replace(/\./g, "%2E");
+/**
+ * One part of a key. Dots stand between the parts, so those in a part are escaped:
+ * a host can have some, such as `host_wsl_ubuntu-22.04`, and a folder.
+ */
+export const keyPart = (part: string): string => encodeURIComponent(part).replace(/\./g, "%2E");
 const TRAY_PREFIX = "rein.attachments.v1.";
 const TRAY_SEPARATOR = "\u001f";
 /** Where the host stands in the key of each form about a thread; its thread comes next. */
@@ -85,38 +90,46 @@ type Shape = {
   /** Which part is the host; the parts are what dots separate. */
   hostAt: (parts: readonly string[]) => number | null;
   scope: (parts: readonly string[]) => KeptKey["scope"];
-  encode: (part: string) => string;
+  /** An older build did not escape the dots in its parts. */
+  isLoose?: true;
 };
 
 const byScope = (parts: readonly string[]): KeptKey["scope"] =>
   parts[0] === "thread" ? "thread" : "new-thread";
 
 const SHAPES: readonly Shape[] = [
-  { prefix: "rein.draft.v2.", hostAt: () => 1, scope: byScope, encode: dotted },
-  {
-    prefix: "rein.composer-refs.v1.",
-    hostAt: () => 1,
-    scope: byScope,
-    encode: encodeURIComponent,
-  },
-  { prefix: "rein.prompt-stash.v1.", hostAt: () => 1, scope: byScope, encode: encodeURIComponent },
-  { prefix: "rein.approval-draft.v1.", hostAt: () => 0, scope: () => "thread", encode: dotted },
-  { prefix: "rein.queued-edit.v1.", hostAt: () => 0, scope: () => "thread", encode: dotted },
-  { prefix: "rein.form-draft.v1.", hostAt: formHostAt, scope: () => "thread", encode: dotted },
+  { prefix: "rein.draft.v2.", hostAt: () => 1, scope: byScope },
+  { prefix: "rein.composer-refs.v1.", hostAt: () => 1, scope: byScope, isLoose: true },
+  { prefix: "rein.prompt-stash.v1.", hostAt: () => 1, scope: byScope, isLoose: true },
+  { prefix: "rein.approval-draft.v1.", hostAt: () => 0, scope: () => "thread" },
+  { prefix: "rein.queued-edit.v1.", hostAt: () => 0, scope: () => "thread" },
+  { prefix: "rein.form-draft.v1.", hostAt: formHostAt, scope: () => "thread" },
   {
     prefix: "rein.pendingStart.v1.",
     hostAt: () => 0,
     scope: () => "new-thread",
-    encode: encodeURIComponent,
+    isLoose: true,
   },
-  { prefix: "rein.newThread.workspace.", hostAt: () => 0, scope: () => "host", encode: dotted },
+  { prefix: "rein.newThread.workspace.", hostAt: () => 0, scope: () => "host" },
 ];
 
-/** Splits at the dots; the folder of a next thread, always last, may have its own. */
-function partsOf(key: string, { prefix, scope, hostAt }: Shape): string[] {
-  const all = key.slice(prefix.length).split(".");
-  const folder = scope(all) === "new-thread" ? (hostAt(all) ?? 0) + 1 : all.length;
-  return folder >= all.length ? all : [...all.slice(0, folder), all.slice(folder).join(".")];
+/** How a folder begins, or a chat's slot; what follows a dot in a host's name does not. */
+const FOLDER = /^(~|\/|\\|[A-Za-z]:|::)/;
+
+/** The parts of a key as they were given. */
+function partsOf(key: string, { prefix, scope, hostAt, isLoose }: Shape): string[] {
+  const all = key.slice(prefix.length).split(".").map(decodeURIComponent);
+  const at = hostAt(all);
+  if (!isLoose || at === null || all.length <= at + 2) return all;
+  // The last two are the host and what it is about, with dots of their own. A
+  // thread's id has none, and a folder is told by its beginning.
+  const from = (index: number) => all.slice(index).join(".");
+  let target = scope(all) === "thread" ? all.length - 1 : at + 1;
+  if (scope(all) === "new-thread") {
+    const found = all.findIndex((_, index) => index > at && FOLDER.test(from(index)));
+    if (found > 0) target = found;
+  }
+  return [...all.slice(0, at), all.slice(at, target).join("."), from(target)];
 }
 
 /** What a storage key is about, or null when it is not kept by host. */
@@ -126,7 +139,7 @@ export function parseKeptKey(key: string): KeptKey | null {
     const shape = SHAPES.find(({ prefix }) => key.startsWith(prefix));
     if (!shape) return null;
     const parts = partsOf(key, shape);
-    const at = shape.hostAt(parts.map(decodeURIComponent));
+    const at = shape.hostAt(parts);
     const host = at === null ? undefined : parts[at];
     if (at === null || host === undefined) return null;
     const scope = shape.scope(parts);
@@ -134,11 +147,10 @@ export function parseKeptKey(key: string): KeptKey | null {
     if (target === undefined) return null;
     return {
       scope,
-      host: decodeURIComponent(host),
-      target: decodeURIComponent(target),
+      host,
+      target,
       under: (next) =>
-        shape.prefix +
-        parts.map((part, index) => (index === at ? shape.encode(next) : part)).join("."),
+        shape.prefix + parts.map((part, index) => keyPart(index === at ? next : part)).join("."),
     };
   } catch {
     return null;
@@ -179,17 +191,21 @@ function storage(): KeptStorage | null {
 
 type KeptEntry = KeptKey & { key: string };
 /** What an entry is about: a thread, or the next thread in a folder. */
-type Slot = Pick<KeptKey, "scope" | "host" | "target">;
+export type KeptSlot = Pick<KeptKey, "scope" | "host" | "target">;
+
+const keysOf = (store: KeptStorage): string[] =>
+  Array.from({ length: store.length }, (_, index) => store.key(index)).filter(
+    (key) => key !== null,
+  );
 
 /** Every entry kept by host, with its key. */
 export function keptEntries(): KeptEntry[] {
   const store = storage();
   if (!store) return [];
   try {
-    const keys = Array.from({ length: store.length }, (_, index) => store.key(index));
-    return keys.flatMap((key) => {
-      const entry = key === null ? null : parseKeptKey(key);
-      return key === null || entry === null ? [] : [{ ...entry, key }];
+    return keysOf(store).flatMap((key) => {
+      const entry = parseKeptKey(key);
+      return entry === null ? [] : [{ ...entry, key }];
     });
   } catch {
     return [];
@@ -201,8 +217,58 @@ let old: KeptEntry[] | null = null;
 
 /** The entries still kept under a bare host name. */
 export function oldEntries(): readonly KeptEntry[] {
-  old ??= keptEntries().filter(({ host }) => splitHost(host).owner === null);
+  if (old) return old;
+  const over = finishRemovals();
+  old = keptEntries().filter(({ host, key }) => splitHost(host).owner === null && !over.has(key));
   return old;
+}
+
+/**
+ * Names old entries whose copies are all in use, with a print of each: they are over
+ * with, whether or not they could be removed yet. One record for each takeover.
+ */
+const OVER_PREFIX = "rein.kept.over.";
+
+/**
+ * Removes what is over with, also what a run of the app that has ended did not get
+ * to. Returns the keys that storage would not remove. One that holds something else
+ * by now is an older build's own again, and stays.
+ */
+function finishRemovals(): Set<string> {
+  const left = new Set<string>();
+  const store = storage();
+  if (!store) return left;
+  try {
+    for (const name of keysOf(store).filter((key) => key.startsWith(OVER_PREFIX))) {
+      const prints = JSON.parse(store.getItem(name) ?? "{}") as Record<string, unknown>;
+      let isDone = true;
+      for (const [key, print] of Object.entries(prints)) {
+        const value = store.getItem(key);
+        if (value === null || textPrint(value) !== print || discard(store, key)) continue;
+        left.add(key);
+        isDone = false;
+      }
+      if (isDone) discard(store, name);
+    }
+  } catch {
+    // Unreadable: the next look tries again.
+  }
+  return left;
+}
+
+/** When a slot was last written, by the newest of what is kept for it; null where nothing says. */
+export function writtenAt(slot: KeptSlot): number | null {
+  const times = oldOf(slot).flatMap(({ key }) => {
+    try {
+      const value = JSON.parse(storage()?.getItem(key) ?? "null") as Record<string, unknown> | null;
+      const stashed = Array.isArray(value?.entries) ? (value.entries as { at?: unknown }[]) : [];
+      return [value?.updatedAt, value?.at, ...stashed.map((each) => each?.at)];
+    } catch {
+      return [];
+    }
+  });
+  const known = times.filter((time) => typeof time === "number");
+  return known.length === 0 ? null : Math.max(...known);
 }
 
 /** Reads them anew, after some were taken over or thrown away. */
@@ -210,7 +276,7 @@ export function rereadOldEntries(): void {
   old = null;
 }
 
-const oldOf = ({ scope, host, target }: Slot): KeptEntry[] =>
+const oldOf = ({ scope, host, target }: KeptSlot): KeptEntry[] =>
   oldEntries().filter(
     (entry) => entry.scope === scope && entry.host === host && entry.target === target,
   );
@@ -228,10 +294,11 @@ export function onKeptTaken(listener: (from: string, to: string) => void): () =>
  * now, and says whether there was anything. Not where the slot has something of its
  * own: the old entries stay then, and are offered.
  *
- * Every copy is written before the first old entry goes. After a crash in between
- * the slot has nothing but copies, and the next box that opens does it again.
+ * Every copy is written before it is noted that the old entries are over with, and
+ * only then they go. After a crash before the note the slot has nothing but copies,
+ * and the next box that opens does it again. After it, the next start removes them.
  */
-function takeOver(from: Slot, host: string): boolean {
+function takeOver(from: KeptSlot, host: string): boolean {
   const entries = oldOf(from);
   const store = storage();
   if (entries.length === 0 || !store) return false;
@@ -253,6 +320,12 @@ function takeOver(from: Slot, host: string): boolean {
         written.push(key);
         store.setItem(key, value);
       }
+      const prints = Object.fromEntries(
+        entries.map(({ key, under }) => [key, textPrint(values.get(under(host)) ?? "")]),
+      );
+      const note = `${OVER_PREFIX}${Math.random().toString(36).slice(2)}`;
+      written.push(note);
+      store.setItem(note, JSON.stringify(prints));
       return entries;
     } catch {
       for (const key of written) discard(store, key);
@@ -261,24 +334,26 @@ function takeOver(from: Slot, host: string): boolean {
   };
   // Without room, the spare copies of files go first; they may be part of it.
   const taken = copy() ?? (freeSpareBytes(store) ? copy() : null) ?? [];
+  if (taken.length === 0) return false;
+  finishRemovals();
+  rereadOldEntries();
   for (const { key, under } of taken) {
-    discard(store, key);
     for (const listener of [...takenListeners]) listener(key, under(host));
   }
-  if (taken.length > 0) rereadOldEntries();
-  return taken.length > 0;
+  return true;
 }
 
-function discard(store: KeptStorage, key: string): void {
+function discard(store: KeptStorage, key: string): boolean {
   try {
     store.removeItem(key);
+    return true;
   } catch {
-    // It is there twice, and the next box that opens looks again.
+    return false;
   }
 }
 
 /** Throws away what is left of an old next thread's draft whose words the person discarded. */
-export function dropOldDraft(slot: Slot): void {
+export function dropOldDraft(slot: KeptSlot): void {
   const store = storage();
   for (const { key } of oldOf(slot)) {
     if (
@@ -304,18 +379,29 @@ export type KeptHosts = {
   ofComputer: (machine: string | null) => string | null;
   /** The owner of the computer a connection is with. */
   ofClient: (client: object) => string | null;
+  /** The way in to the computer in front, which a thread's plain id is on. */
+  front: () => string | null;
+  /** How many connected computers have a thread of that id: a restored copy has the same ones. */
+  countOf: (host: string, threadId: string) => number;
+  /** Whether that computer listed the thread since it last answered. */
+  hasThread: (client: object, threadId: string) => boolean;
   /** Notes which computer `owner` is, before anything is kept under that name. */
   remember: (owner: string) => void;
 };
 
 let hosts: KeptHosts | null = null;
-/** Whether `owner` is the only known computer of a host name; null while nobody can say. */
-let isOnlyOne: (host: string, owner: string) => boolean | null = () => null;
+/**
+ * Whether what an older build kept under a host's name, last written then, was certainly
+ * for `owner`; null while nobody can say.
+ */
+type IsOwn = (host: string, owner: string, at: number | null) => boolean | null;
+let isOwn: IsOwn = () => null;
 /**
  * Where the words about each thread are, for as long as this page is open: a box
- * goes on where it began, and a thread is still that computer's once its row is gone.
+ * goes on where it began, and a thread is still that computer's once its row is
+ * gone. By the way in as well, and null for a thread nobody knew then.
  */
-const places = new Map<string, string>();
+const places = new Map<string, string | null>();
 const PLACES_MAX = 5_000;
 const remembered = new Set<string>();
 
@@ -324,15 +410,16 @@ export function setKeptHosts(next: KeptHosts | null): void {
 }
 
 /** `lib/oldHosts.ts` says, which is loaded only while there is something old. */
-export function setOnlyOne(answer: (host: string, owner: string) => boolean | null): void {
-  isOnlyOne = answer;
+export function setOldOwner(answer: IsOwn): void {
+  isOwn = answer;
 }
 
-const placeOf = (host: string, threadId: string) => `${host}\u0000${threadId}`;
+const placeOf = (way: string | null, host: string, threadId: string) =>
+  `${way ?? ""}\u0000${host}\u0000${threadId}`;
 
 /** A thread is about to be on a computer, before its row is there: a start that got its id. */
-export function meetThread(host: string, threadId: string, owner: string): void {
-  setBounded(places, placeOf(host, threadId), given(host, owner), PLACES_MAX);
+export function meetThread(way: string, host: string, threadId: string, owner: string): void {
+  setBounded(places, placeOf(way, host, threadId), given(host, owner), PLACES_MAX);
 }
 
 /** A host with its computer, which is known by that name from now on. */
@@ -366,13 +453,16 @@ export function threadPlace(host: string, threadId: string): [host: string, thre
   if (owner === "") return [name, threadId];
   if (owner !== null || threadId.startsWith(LOCAL_THREAD_PREFIX)) return [host, threadId];
   const { host: id, owner: on } = splitHost(threadId);
-  const had = places.get(placeOf(host, threadId)) ?? places.get(placeOf(name, id));
-  if (had !== undefined) return [had, had === host ? threadId : id];
-  const known = hosts?.ofThread(name, id, machine ?? on) ?? null;
-  const place = known === null ? host : given(name, known);
-  if (hosts !== null) setBounded(places, placeOf(host, threadId), place, PLACES_MAX);
-  if (known === null) return [host, threadId];
-  takeOver({ scope: "thread", host: name, target: id }, place);
+  const way = machine ?? on;
+  const at = placeOf(way ?? hosts?.front() ?? null, name, id);
+  const had = places.get(at);
+  if (had !== undefined) return had === null ? [host, threadId] : [had, id];
+  const known = hosts?.ofThread(name, id, way) ?? null;
+  const place = known === null ? null : given(name, known);
+  if (hosts !== null) setBounded(places, at, place, PLACES_MAX);
+  if (hosts === null || place === null) return [host, threadId];
+  // Two computers have it: which of them an older build kept words for, nobody can say.
+  if (hosts.countOf(name, id) < 2) takeOver({ scope: "thread", host: name, target: id }, place);
   return [place, id];
 }
 
@@ -388,23 +478,27 @@ export function newThreadHost(host: string): string {
   return known === null ? name : given(name, known);
 }
 
-/** The name alone, where that was certainly this very computer's in an older build. */
-export function oldHostOf(host: string): string | null {
+/** The name alone, where what an older build kept under it at that time was certainly this computer's. */
+export function oldHostOf(host: string, at: number | null = null): string | null {
   const { host: name, owner } = splitHost(host);
-  return owner && isOnlyOne(name, owner) === true ? name : null;
+  return owner && isOwn(name, owner, at) === true ? name : null;
 }
+
+const oldSlot = (host: string, target: string): KeptSlot => ({
+  scope: "new-thread",
+  host: splitHost(host).host,
+  target,
+});
 
 /** Whether an older build left something for this folder's next thread that is certainly its own. */
 export function hasOldSlot(host: string, target: string): boolean {
-  if (oldEntries().length === 0) return false;
-  const name = oldHostOf(host);
-  return name !== null && oldOf({ scope: "new-thread", host: name, target }).length > 0;
+  const slot = oldSlot(host, target);
+  return oldOf(slot).length > 0 && oldHostOf(host, writtenAt(slot)) !== null;
 }
 
 /** Takes that over ({@link takeOver}); the box has seen that nothing is in it. */
 export function takeOldSlot(host: string, target: string): boolean {
-  const name = oldHostOf(host);
-  return name !== null && takeOver({ scope: "new-thread", host: name, target }, host);
+  return hasOldSlot(host, target) && takeOver(oldSlot(host, target), host);
 }
 
 /** Where a next thread's words are kept on `machine`, for a list that only looks. */
@@ -424,10 +518,20 @@ export function mayGoTo(host: string, client: object): boolean {
   return owner === hosts.ofClient(client);
 }
 
+/** The owner of the computer a connection is with now; null where nothing says. */
+export function clientOwner(client: object): string | null {
+  return hosts?.ofClient(client) ?? null;
+}
+
+/** Whether the computer `client` is connected to has the thread, by its own list. */
+export function hasThread(client: object, threadId: string): boolean {
+  return hosts?.hasThread(client, threadId) === true;
+}
+
 /** Forgets what this page knows; for tests. */
 export function resetKeptHostsForTests(): void {
   hosts = null;
-  isOnlyOne = () => null;
+  isOwn = () => null;
   old = null;
   places.clear();
   remembered.clear();

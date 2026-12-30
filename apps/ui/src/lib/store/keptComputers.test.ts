@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { draftStorageKey, drafts } from "../drafts";
 import { keptEntries, ownedHost, resetKeptHostsForTests } from "../keptHost";
 import {
@@ -8,6 +8,7 @@ import {
   ownerFor,
   ownersOf,
   rememberComputer,
+  setAccountKeys,
   sweepKeptComputers,
 } from "./keptComputers";
 import { endRefusals, hostRefused, noteRefusal } from "./refusals";
@@ -25,7 +26,9 @@ beforeEach(() => {
   localStorage.clear();
   resetKeptHostsForTests();
   endRefusals(() => true);
+  setAccountKeys(() => new Map([["machine:m_1", "k"]]));
 });
+afterEach(() => setAccountKeys(() => null));
 
 describe("the computers words are kept for (ADR-323)", () => {
   it("are one computer, paired directly and on the account, by the daemon's key", () => {
@@ -66,6 +69,30 @@ describe("the computers words are kept for (ADR-323)", () => {
     expect(read("paired:k")).toBe("at home");
   });
 
+  it("are not taken for one by a list that has another with the key, or is not known", () => {
+    noteKeptComputer(["paired:k", "key:k"], studio);
+    write("paired:k", "at home");
+    const asked = ["machine:m_1", "key:k"];
+    for (const keys of [
+      // The other one was never reached from here.
+      new Map([
+        ["machine:m_1", "k"],
+        ["machine:m_2", "k"],
+      ]),
+      // One whose key nobody knows can have it, too.
+      new Map<string, string | null>([
+        ["machine:m_1", "k"],
+        ["machine:m_2", null],
+      ]),
+      null,
+    ]) {
+      setAccountKeys(() => keys);
+      expect(ownerFor(asked)).toBe("machine:m_1");
+    }
+    setAccountKeys(() => new Map([["machine:m_1", "k"]]));
+    expect(ownerFor(asked)).toBe("paired:k");
+  });
+
   it("keep apart what was kept for each way in before a key showed that they are one", () => {
     noteKeptComputer(["paired:k", "key:k"], studio);
     noteKeptComputer(["machine:m_1"], studio);
@@ -77,6 +104,7 @@ describe("the computers words are kept for (ADR-323)", () => {
 
   it("stay the entry's when the account says that it has a new key", () => {
     noteKeptComputer(["paired:old", "key:old"], studio);
+    setAccountKeys(() => new Map([["machine:m_1", "old"]]));
     noteKeptComputer(["machine:m_1", "key:old"], studio);
     write("paired:old", "words");
     noteKeptComputer(["machine:m_1", "key:new"], studio);

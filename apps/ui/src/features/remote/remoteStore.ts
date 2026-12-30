@@ -95,6 +95,7 @@ import {
   forgetSavedThreads,
 } from "@/lib/store/cache/instance";
 import { onComputerNamed } from "@/lib/store/computerNamed";
+import { setAccountKeys } from "@/lib/store/keptComputers";
 import { LOCAL_MACHINE, machineIdOf as machineIdOfKey, machineKeyFor } from "@/lib/store/machines";
 import { runAccountTeardowns } from "./accountTeardown";
 import {
@@ -2469,6 +2470,21 @@ function publishedKey(devices: ConnectDevice[], machine: MachineSummary): string
     return null;
   }
 }
+
+// Whose daemon has which key, for telling one computer from two (ADR-323). An entry
+// that never had a daemon is no computer yet.
+setAccountKeys(() => {
+  const { phase, lastSyncAt, machines, linkedMachines, devices } = remoteStore.getState();
+  if (phase !== "signed_in" || lastSyncAt === null) return null;
+  return new Map(
+    [...machines, ...linkedMachines]
+      .filter((machine) => machine.daemon_device_id !== null)
+      .map((machine) => {
+        const key = publishedKey(devices, machine) ?? remoteDescriptor(machine.id)?.daemonNoiseKey;
+        return [`machine:${machine.id}`, key?.toLowerCase() ?? null];
+      }),
+  );
+});
 
 /** The one read that begins the allowlist, shared by everyone waiting on it. */
 let beginning: Promise<void> | null = null;

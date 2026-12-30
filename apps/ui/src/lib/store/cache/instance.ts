@@ -81,6 +81,12 @@ export function accountMark(): string | null {
   return knownMark;
 }
 
+/** When that sign-out was; null when none is known of. */
+export function signedOutAt(): number | null {
+  const at = Number.parseInt(knownMark?.split("-")[0] ?? "", 36);
+  return Number.isNaN(at) ? null : at;
+}
+
 /**
  * A hello named the daemon a computer's connection reached. Returns the pass its
  * saves need; null when nothing may be saved: there is no store, or another tab

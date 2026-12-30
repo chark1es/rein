@@ -2,7 +2,7 @@
 import type { Attachment } from "@/gen";
 import type { ComposerReference } from "./composerReferences";
 import type { DraftChoices } from "./drafts";
-import { threadPlace } from "./keptHost";
+import { keyPart, threadPlace } from "./keptHost";
 import { samePullStart } from "./pullStart";
 
 /**
@@ -50,5 +50,5 @@ export const STASH_KEY_PREFIX = "rein.prompt-stash.v1.";
 
 export function stashKey(scope: "thread" | "new-thread", host: string, target: string): string {
   const place = scope === "thread" ? threadPlace(host, target) : [host, target];
-  return `${STASH_KEY_PREFIX}${scope}.${place.map(encodeURIComponent).join(".")}`;
+  return `${STASH_KEY_PREFIX}${scope}.${place.map(keyPart).join(".")}`;
 }

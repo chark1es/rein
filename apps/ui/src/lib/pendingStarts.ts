@@ -1,5 +1,6 @@
 import type { RuntimeMode } from "@/gen";
 import type { ComposerReference } from "@/lib/composerReferences";
+import { keyPart } from "@/lib/keptHost";
 import { type NewThreadDraftSubmission, slotHostOf } from "@/lib/newThreadDraft";
 import type { CreateThreadInput } from "@/lib/store/appStore";
 
@@ -50,7 +51,7 @@ function storage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | null {
 }
 
 function key(host: string, slotWorkspace: string): string {
-  return `${KEY_PREFIX}${encodeURIComponent(host)}.${encodeURIComponent(slotWorkspace)}`;
+  return `${KEY_PREFIX}${keyPart(host)}.${keyPart(slotWorkspace)}`;
 }
 
 function readRaw(name: string): string | null {

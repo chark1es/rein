@@ -153,6 +153,23 @@ describe("a computer that refuses this device (ADR-297)", () => {
     approvalDrafts.write(["host_orion", "t_3", "approval_2"], null);
   });
 
+  it("does not read everything again for each letter typed for another computer", async () => {
+    const mine = ["side-reply", "host_orion", "t_2"];
+    const other = ["side-reply", "host_nova", "t_9"];
+    formDrafts.write(mine, { text: "And the tests?" });
+    noteRefusal(ORION, about);
+    render(<HiddenComputers />);
+    await screen.findByRole("button", { name: "1 unsent" });
+    const read = vi.spyOn(drafts.slots, "all");
+    for (const text of ["f", "fo", "for", "for nova"]) act(() => formDrafts.write(other, { text }));
+    expect(read).not.toHaveBeenCalled();
+    act(() => formDrafts.write(mine, null));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "1 unsent" })).toBeNull());
+    expect(read).toHaveBeenCalled();
+    read.mockRestore();
+    formDrafts.write(other, null);
+  });
+
   it("offers what is kept for that computer, and not for another of the same name", async () => {
     noteKeptComputer([ORION], { way: ORION, name: "orion", hosts: ["host_orion"] });
     const mine = ownedHost("host_orion", ORION);

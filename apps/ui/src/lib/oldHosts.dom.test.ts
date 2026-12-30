@@ -23,7 +23,10 @@ vi.mock("@/features/remote/remoteStore", () => ({
   getRemoteState: () => world.remote,
   remoteStore: { subscribe: () => () => undefined },
 }));
-vi.mock("@/lib/store/cache/instance", () => ({ accountMark: () => world.mark }));
+vi.mock("@/lib/store/cache/instance", () => ({
+  accountMark: () => world.mark,
+  signedOutAt: () => (world.mark === null ? null : Number(world.mark)),
+}));
 
 const HOST = "host_studio";
 const SLOT = `rein.draft.v2.new-thread.${HOST}.${encodeURIComponent("~/code")}`;
@@ -89,12 +92,58 @@ describe("words an older build kept under a host's name (ADR-323)", () => {
     expect(oldHostOf(`${HOST}@@machine:a`)).toBeNull();
   });
 
-  it("are offered where nobody has the name, unless somebody signed out here since", async () => {
+  it("are offered where nobody has the name", async () => {
     world.computers = [];
     expect(await look()).toEqual(["studio"]);
-    world.mark = "a sign-out";
-    expect(await look()).toEqual([]);
-    // They were never thrown away.
-    expect(localStorage.getItem(SLOT)).not.toBeNull();
+  });
+
+  describe("once somebody signed out here", () => {
+    const own = `${HOST}@@machine:a`;
+    const isTaken = async () => (await import("./keptHost")).hasOldSlot(own, "~/code");
+    const record = (after: string | null) =>
+      localStorage.setItem(
+        "rein.kept.computers",
+        JSON.stringify({
+          "machine:old": {
+            proofs: ["machine:old"],
+            way: "machine:old",
+            name: "studio",
+            hosts: [HOST],
+            at: Date.now(),
+            after,
+          },
+        }),
+      );
+
+    it("are not offered to the next person, though the computer is remembered", async () => {
+      record(null);
+      world.computers = [];
+      world.mark = String(Date.now() + 1_000);
+      expect(await look()).toEqual([]);
+      // They were never thrown away.
+      expect(localStorage.getItem(SLOT)).not.toBeNull();
+    });
+
+    it("do not come to the next account's computer of the same name", async () => {
+      world.mark = String(Date.now() + 1_000);
+      expect(await look()).toEqual([]);
+      expect(await isTaken()).toBe(false);
+    });
+
+    it("are for whoever is here now if they were written after it", async () => {
+      record(null);
+      world.mark = String(Date.now() - 1_000);
+      expect(await look()).toEqual(["studio"]);
+      // The computer of the account before does not make it uncertain either.
+      expect(await isTaken()).toBe(true);
+    });
+
+    it("stay with a computer that is paired with this device", async () => {
+      world.computers = [{ ...computer("a"), owner: "paired:k", proofs: ["paired:k"] }];
+      world.mark = String(Date.now() + 1_000);
+      expect(await look()).toEqual(["studio"]);
+      const { hasOldSlot } = await import("./keptHost");
+      expect(hasOldSlot(`${HOST}@@paired:k`, "~/code")).toBe(true);
+    });
   });
 });

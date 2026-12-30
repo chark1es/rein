@@ -31,11 +31,13 @@ export type KeptComputer = {
   /** The host names it reported. */
   hosts: string[];
   at: number;
+  /** The sign-out it was last reached after (`accountMark`). */
+  after?: string | null;
   /** Another one took its place at this device's own way in. */
   replaced?: true;
 };
 type Computers = Record<string, KeptComputer>;
-type About = Pick<KeptComputer, "way" | "name" | "hosts">;
+type About = Pick<KeptComputer, "way" | "name" | "hosts" | "after">;
 
 const texts = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((each) => typeof each === "string");
@@ -90,11 +92,38 @@ export function areOneComputer(one: Proofs, other: Proofs): boolean {
   return one.some((proof) => other.includes(proof));
 }
 
+/** The daemon key of every computer on the account, null for one that is not known; null without a list. */
+type AccountKeys = ReadonlyMap<string, string | null>;
+let accountKeys: () => AccountKeys | null = () => null;
+
+/** The account's store says. */
+export function setAccountKeys(read: () => AccountKeys | null): void {
+  accountKeys = read;
+}
+
+/**
+ * Whether a computer is the only one with its daemon key, by the account's whole
+ * list and not only by what was reached from here. Not while that list, or a key in
+ * it, is not known.
+ */
+function isOnlyWith(proofs: Proofs, record: Proofs): boolean {
+  const keys = accountKeys();
+  const key = proofs.find((proof) => proof.startsWith("key:"))?.slice("key:".length);
+  if (!keys || key === undefined || !record.includes(`key:${key}`)) return false;
+  const entries = new Set([entryOf(proofs), entryOf(record)]);
+  for (const [entry, its] of keys) {
+    if (its === null) return false;
+    if (its === key) entries.add(entry);
+  }
+  entries.delete(undefined);
+  return entries.size <= 1;
+}
+
 /**
  * The owner of a computer's words. The way that it is reached by has one of its own
  * once it was used. A new way in to a computer that is known shares that one's, by
- * the daemon key, where only one record has that: two entries of the account's list,
- * or an entry and a pairing noted apart, do not say which of them it is.
+ * the daemon key, where only one computer can have it: one record here, and no two
+ * entries of the account's list ({@link isOnlyWith}).
  */
 function ownerIn(all: Computers, proofs: Proofs): string {
   const [first = ""] = proofs;
@@ -105,7 +134,7 @@ function ownerIn(all: Computers, proofs: Proofs): string {
     record.proofs.some((proof) => proofs.includes(proof)),
   );
   const [only] = sharing;
-  if (only && sharing.length === 1 && areOneComputer(only[1].proofs, proofs)) return only[0];
+  if (only && sharing.length === 1 && isOnlyWith(proofs, only[1].proofs)) return only[0];
   // A pairing that turned out to be of another daemon than the entry it was with.
   for (let count = 1, name = first; ; count += 1, name = `${first}~${count}`) {
     if (!all[name]) return name;
@@ -124,7 +153,7 @@ export function ownerFor(proofs: Proofs): string {
 function noted(
   before: KeptComputer | undefined,
   proofs: Proofs,
-  { way, name, hosts }: About,
+  { way, name, hosts, after = null }: About,
   at: number,
 ): KeptComputer {
   const key = proofs.find((proof) => proof.startsWith("key:"))?.slice("key:".length);
@@ -141,6 +170,7 @@ function noted(
     name: name || (before?.name ?? ""),
     hosts: [...new Set([...(before?.hosts ?? []), ...hosts])],
     at,
+    after,
   };
 }
 
@@ -149,7 +179,8 @@ export function rememberComputer(proofs: Proofs, about: About, now = Date.now())
   const all = read();
   const owner = ownerIn(all, proofs);
   const before = all[owner];
-  if (before && proofs.every((proof) => before.proofs.includes(proof))) return;
+  const isSame = before && (before.after ?? null) === (about.after ?? null);
+  if (isSame && proofs.every((proof) => before.proofs.includes(proof))) return;
   write({ ...all, [owner]: noted(before, proofs, about, now) });
 }
 

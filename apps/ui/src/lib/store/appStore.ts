@@ -146,6 +146,7 @@ import {
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
 import type { Pass } from "./cache/fence";
 import {
+  accountMark,
   forgetLongRefused,
   forgetSavedHost,
   reachSaved,
@@ -4065,6 +4066,7 @@ function noteOwner(app: ReinClient, key: MachineKey, info: ReadyInfo): void {
     way: key,
     name: getState().machines[key]?.name || (own?.name ?? ""),
     hosts: hosts.filter((host) => host !== null),
+    after: accountMark(),
   };
   if (proofs.length > 0) {
     noteKeptComputer(proofs, about);
@@ -4082,8 +4084,9 @@ function moveStartedDraft(
   tempId: ThreadId,
   threadId: ThreadId,
 ): void {
-  const owner = ownerOf(key ?? getState().focus ?? frontKey());
-  if (owner !== null) meetThread(host, threadId, owner);
+  const way = key ?? getState().focus ?? frontKey();
+  const owner = ownerOf(way);
+  if (owner !== null) meetThread(way, host, threadId, owner);
   moveLocalThreadDraft(host, tempId, threadId);
 }
 
@@ -4130,7 +4133,7 @@ function rememberOwner(owner: string): void {
   // One at an address was noted at its hello, before it had a name.
   if (!known || !proofs || proofs.length === 0) return;
   const name = getState().machines[known.key]?.name ?? "";
-  rememberComputer(proofs, { way: known.key, name, hosts: known.hosts });
+  rememberComputer(proofs, { way: known.key, name, hosts: known.hosts, after: accountMark() });
 }
 
 setKeptHosts({
@@ -4145,6 +4148,17 @@ setKeptHosts({
   ofClient: (app) => {
     const key = clientKeys.get(app as ReinClient);
     return key === undefined ? null : ownerOf(key);
+  },
+  front: () => getState().focus ?? frontKey(),
+  countOf: (host, threadId) => {
+    const state = getState();
+    return connectedMachines(state).filter(
+      (key) => sliceFor(key, state)?.threads?.[threadId]?.host === host,
+    ).length;
+  },
+  hasThread: (app, threadId) => {
+    const key = clientKeys.get(app as ReinClient) ?? null;
+    return key !== null && listIsLive(key) && sliceFor(key)?.threads[threadId] !== undefined;
   },
   remember: rememberOwner,
 });

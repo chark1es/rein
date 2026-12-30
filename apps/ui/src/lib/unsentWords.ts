@@ -4,7 +4,7 @@
  * reach (`HiddenComputers.tsx`, ADR-321). Every kind of kept words that belongs
  * to a computer is listed here or there.
  */
-import { formHostAt, storedHost } from "./keptHost";
+import { formHostAt, type KeptSlot, parseKeptKey, storedHost } from "./keptHost";
 import { dropStash, onStashes, stashesOf } from "./promptStash";
 import { approvalDrafts, type FormDraft, formDrafts, queuedEdits } from "./sideDrafts";
 
@@ -29,11 +29,18 @@ const wordsIn = (form: FormDraft): string =>
 const stored = (parts: readonly string[], at: number): string[] =>
   parts.map((part, index) => (index === at ? storedHost(part) : part));
 
-/** Everything of it kept under the hosts `isAsked` says yes to. */
-export function unsentWordsOf(isAsked: (host: string) => boolean): UnsentWords[] {
+/** What an entry is about, with its host at `at` and its thread next. */
+const about = (parts: readonly string[], at: number): KeptSlot => ({
+  scope: "thread",
+  host: parts[at] ?? "",
+  target: parts[at + 1] ?? "",
+});
+
+/** Everything of it that `isAsked` says yes to. */
+export function unsentWordsOf(isAsked: (slot: KeptSlot) => boolean): UnsentWords[] {
   const answers = approvalDrafts
     .all()
-    .filter(({ parts: [host = ""] }) => isAsked(host))
+    .filter(({ parts }) => isAsked(about(parts, 0)))
     .map(({ parts, value }): UnsentWords => {
       const { answers, feedback, left } = value;
       return {
@@ -46,7 +53,7 @@ export function unsentWordsOf(isAsked: (host: string) => boolean): UnsentWords[]
     });
   const edits = queuedEdits
     .all()
-    .filter(({ parts: [host = ""] }) => isAsked(host))
+    .filter(({ parts }) => isAsked(about(parts, 0)))
     .map(
       ({ parts, value }): UnsentWords => ({
         id: `queued ${parts.join(" ")}`,
@@ -59,7 +66,7 @@ export function unsentWordsOf(isAsked: (host: string) => boolean): UnsentWords[]
     .all()
     .filter(({ parts }) => {
       const at = formHostAt(parts);
-      return at !== null && isAsked(parts[at] ?? "");
+      return at !== null && isAsked(about(parts, at));
     })
     .map(
       ({ parts, value }): UnsentWords => ({
@@ -80,13 +87,17 @@ export function unsentWordsOf(isAsked: (host: string) => boolean): UnsentWords[]
   return [...answers, ...edits, ...forms, ...stashed].filter(({ text }) => text.trim() !== "");
 }
 
-/** Told when any of it changes, in this window or another. */
-export function onUnsentWords(listener: () => void): () => void {
+/** Told the host of what changed, in this window or another. A form about no thread has none. */
+export function onUnsentWords(listener: (host: string) => void): () => void {
+  const first = ([host = ""]: readonly string[]) => listener(host);
   const stops = [
-    approvalDrafts.subscribe(listener),
-    queuedEdits.subscribe(listener),
-    formDrafts.subscribe(listener),
-    onStashes(listener),
+    approvalDrafts.subscribe(first),
+    queuedEdits.subscribe(first),
+    formDrafts.subscribe((parts) => {
+      const at = formHostAt(parts);
+      if (at !== null) listener(parts[at] ?? "");
+    }),
+    onStashes((key) => listener(parseKeptKey(key)?.host ?? "")),
   ];
   return () => {
     for (const stop of stops) stop();

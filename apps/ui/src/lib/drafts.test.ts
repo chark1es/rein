@@ -355,7 +355,7 @@ describe("draft store", () => {
     expect(store.readThreadDraft("host_b", "th")).toBe("");
     expect(
       store.slots
-        .all((host) => host === "host_a" || host === "host_b")
+        .all(({ host }) => host === "host_a" || host === "host_b")
         .map((draft) => draft.text)
         .sort(),
     ).toEqual(["for a", "start on a"]);

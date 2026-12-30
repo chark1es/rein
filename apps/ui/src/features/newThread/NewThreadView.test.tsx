@@ -330,7 +330,7 @@ import {
   readNewThreadDraftEntry,
   writeNewThreadDraft,
 } from "@/lib/drafts";
-import { ownedHost, resetKeptHostsForTests, setKeptHosts, setOnlyOne } from "@/lib/keptHost";
+import { ownedHost, resetKeptHostsForTests, setKeptHosts, setOldOwner } from "@/lib/keptHost";
 import { readPendingDraftStart, writePendingDraftStart } from "@/lib/pendingStarts";
 import type { WindowCaptureBridge } from "@/lib/platform/windowCapture";
 import {
@@ -4765,6 +4765,9 @@ describe("NewThreadView drafts", () => {
         ofThread: () => null,
         ofComputer: () => "machine:m_1",
         ofClient: () => "machine:m_1",
+        front: () => null,
+        countOf: () => 0,
+        hasThread: () => false,
         remember: () => undefined,
       });
       const own = newThreadSlot(ownedHost("host_a", "machine:m_1"), folder);
@@ -4773,7 +4776,7 @@ describe("NewThreadView drafts", () => {
         await show();
         expect(textarea().value).toBe("");
         fireEvent.change(textarea(), { target: { value: "typed meanwhile" } });
-        setOnlyOne(() => true);
+        setOldOwner(() => true);
         await show();
         expect(textarea().value).toBe("typed meanwhile");
         expect(draft()).toEqual(mine);

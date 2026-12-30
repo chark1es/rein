@@ -6,7 +6,15 @@ import { LazyModalOverlay, unsentDialog } from "@/components/shell/lazyDialogs";
 import { machineName } from "@/hooks/use-inbox-input";
 import { useLatest } from "@/hooks/use-latest";
 import { drafts, subscribeDraftChanges } from "@/lib/drafts";
-import { dropOldDraft, oldEntries, onKeptTaken, splitHost, storedHost } from "@/lib/keptHost";
+import {
+  dropOldDraft,
+  type KeptSlot,
+  oldEntries,
+  onKeptTaken,
+  splitHost,
+  storedHost,
+  writtenAt,
+} from "@/lib/keptHost";
 import type { UnsureHost } from "@/lib/oldHosts";
 import {
   connectedMachines,
@@ -30,25 +38,38 @@ type Asked = {
   owners: string;
   /** The host an older build kept them under, by its name alone. */
   bare: string | null;
+  /** Only what was written there after this ({@link UnsureHost.since}). */
+  since?: number;
   replies: string;
   discardReply: (id: string) => void;
 };
 
-function useUnsent({ target, owners, bare, replies, discardReply }: Asked): {
+function useUnsent({ target, owners, bare, since = 0, replies, discardReply }: Asked): {
   unsent: Unsent[];
   changed: () => void;
 } {
   const [changes, changed] = useReducer((count: number) => count + 1, 0);
   const [words, setWords] = useState<typeof import("@/lib/unsentWords") | null>(null);
+  const isAskedHost = useLatest((host: string) => {
+    const { owner } = splitHost(host);
+    return owner === null ? host === bare : (JSON.parse(owners) as string[]).includes(owner);
+  });
   useEffect(() => {
-    // A box can take words over as it renders.
-    const stops = [subscribeDraftChanges(changed), onKeptTaken(() => queueMicrotask(changed))];
+    // What is typed for another computer changes nothing here, and is not read again.
+    const changedAt = (host: string) => {
+      if (isAskedHost.current(host)) changed();
+    };
+    const stops = [
+      subscribeDraftChanges(({ host }) => changedAt(host)),
+      // A box can take words over as it renders.
+      onKeptTaken(() => queueMicrotask(changed)),
+    ];
     let isShown = true;
     // Only for a computer that is out of reach: the first screen has no other use for it.
     void import("@/lib/unsentWords").then(
       (module) => {
         if (!isShown) return;
-        stops.push(module.onUnsentWords(changed));
+        stops.push(module.onUnsentWords(changedAt));
         setWords(module);
       },
       () => undefined,
@@ -64,9 +85,10 @@ function useUnsent({ target, owners, bare, replies, discardReply }: Asked): {
   const unsent = useMemo(() => {
     const kept = JSON.parse(replies) as ReturnType<typeof undeliveredReplies>;
     const own = new Set(JSON.parse(owners) as string[]);
-    const isAsked = (host: string) => {
-      const { owner } = splitHost(host);
-      return owner === null ? host === bare : own.has(owner);
+    const isAsked = (slot: KeptSlot) => {
+      const { owner } = splitHost(slot.host);
+      if (owner !== null) return own.has(owner);
+      return slot.host === bare && (since === 0 || (writtenAt(slot) ?? 0) > since);
     };
     return [
       ...kept.map(
@@ -104,7 +126,7 @@ function useUnsent({ target, owners, bare, replies, discardReply }: Asked): {
         }),
       ),
     ];
-  }, [replies, owners, bare, changes, words, work, discard, discardWaiting]);
+  }, [replies, owners, bare, since, changes, words, work, discard, discardWaiting]);
   return { unsent, changed };
 }
 
@@ -172,8 +194,8 @@ export function HiddenComputers() {
           isBareUnsure={unsure.some(({ host }) => host === refusal.host)}
         />
       ))}
-      {unsure.map(({ host, name }) => (
-        <UnsureWords key={host} host={host} name={name} />
+      {unsure.map((each) => (
+        <UnsureWords key={each.host} {...each} />
       ))}
     </>
   );
@@ -181,13 +203,14 @@ export function HiddenComputers() {
 
 const nothing = () => undefined;
 
-function UnsureWords({ host, name }: { host: string; name: string }) {
+function UnsureWords({ host, name, since }: UnsureHost) {
   const { t } = useTranslation("shell");
   const { owner } = splitHost(host);
   const { unsent, changed } = useUnsent({
     target: "",
     owners: JSON.stringify(owner === null ? [] : [owner]),
     bare: owner === null ? host : null,
+    since,
     replies: "[]",
     discardReply: nothing,
   });

@@ -1,6 +1,6 @@
 import { createAsLoaded } from "@/lib/asLoaded";
 import { installDraftFlushHandlers } from "@/lib/drafts";
-import { threadPlace } from "@/lib/keptHost";
+import { keyPart, parseKeptKey, threadPlace } from "@/lib/keptHost";
 import { setFreeingSpares } from "@/lib/spareBytes";
 
 export type ThreadReference = {
@@ -99,7 +99,7 @@ export function referencesKey(
   target: string,
 ): string {
   const place = scope === "thread" ? threadPlace(host, target) : [host, target];
-  return `${STORAGE_PREFIX}${scope}.${place.map(encodeURIComponent).join(".")}`;
+  return `${STORAGE_PREFIX}${scope}.${place.map(keyPart).join(".")}`;
 }
 
 const NEW_THREAD_PREFIX = `${STORAGE_PREFIX}new-thread.`;
@@ -125,16 +125,8 @@ export function newThreadReferenceSlots(
   }
   return [...keys].flatMap((key) => {
     if (!isNewThreadReferencesKey(key)) return [];
-    // Host ids have no dots; a folder may.
-    const rest = key.slice(NEW_THREAD_PREFIX.length);
-    const dot = rest.indexOf(".");
-    if (dot < 0) return [];
-    try {
-      const host = decodeURIComponent(rest.slice(0, dot));
-      return hosts.has(host) ? [{ host, target: decodeURIComponent(rest.slice(dot + 1)) }] : [];
-    } catch {
-      return [];
-    }
+    const slot = parseKeptKey(key);
+    return slot && hosts.has(slot.host) ? [{ host: slot.host, target: slot.target }] : [];
   });
 }
 
