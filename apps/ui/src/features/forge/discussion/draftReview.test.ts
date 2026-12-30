@@ -258,6 +258,18 @@ describe("a started review", () => {
     expect(result.current.review.summary).toBe("");
   });
 
+  it("takes no words of another window for its own because they say the same", () => {
+    const pull = prKey(github, 45);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    act(() => result.current.setSummary("Looks good"));
+    lateBeside(
+      pull,
+      (now) => ({ ...now, summary: "Two questions.\n\nLooks good" }),
+      () => act(() => result.current.setSummary("Not yet")),
+    );
+    expect(result.current.review.summary).toBe("Two questions.\n\nLooks good\n\nNot yet");
+  });
+
   it("undoes no words another window gave a comment by a late edit, or its discard", () => {
     const pull = prKey(github, 42);
     const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
