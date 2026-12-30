@@ -8234,7 +8234,7 @@ function persistHeld(
   inFlight?: { deduplicates: boolean },
 ): void {
   if (!entry.held) return;
-  saveHeldReply(entry.host, entry.threadId, {
+  const stored = saveHeldReply(entry.host, entry.threadId, {
     clientMessageId: entry.clientMessageId,
     text: entry.text,
     attachments: entry.attachments,
@@ -8269,7 +8269,17 @@ function release(entry: OutboxEntry): void {
 function delivered(entry: OutboxEntry): boolean {
   const log = entry.maybeSent ? sliceFor(entry.machine)?.logs[entry.threadId] : undefined;
   return log !== undefined && messageExists(log, entry.localId);
+  if (stored || memoryOnlySaid) return;
+  memoryOnlySaid = true;
+  pushToast({
+    variant: "info",
+    title: i18n.t("shell:composerToasts.memoryOnly.title"),
+    description: i18n.t("shell:composerToasts.memoryOnly.description"),
+  });
 }
+
+/** Whether the person was told that this device refuses to store replies; once is enough. */
+let memoryOnlySaid = false;
 
 /** It arrived after all: nothing of it is waiting, shown or stored any more. */
 function settleDelivered(entry: OutboxEntry): void {
@@ -8955,7 +8965,20 @@ let heldRestored = false;
 export function restoreHeldReplies(): void {
   if (heldRestored) return;
   heldRestored = true;
-  const restored = readAllHeldReplies();
+  takeBackHeld(0);
+}
+
+function takeBackHeld(tries: number): void {
+  const restored = readAllHeldReplies(Date.now(), () => {
+    // Those that could be read are back at once; what comes later joins them,
+    // since a reply that is back already is left alone below.
+    const wait = HELD_READ_RETRY_MS[tries];
+    const generation = outboxGeneration;
+    if (wait === undefined) return;
+    setTimeout(() => {
+      if (generation === outboxGeneration) takeBackHeld(tries + 1);
+    }, wait);
+  });
   if (restored.length === 0) return;
   // Time with the app closed doesn't count toward giving up: a reply whose
   // window already ran out gets a fresh one from now, so it is still sent
@@ -8999,6 +9022,8 @@ export function restoreHeldReplies(): void {
         observedTurn: reply.steer ? reply.observedTurn : undefined,
         waited: true,
         since:
+/** When replies the browser refused to read are asked for again, in ms. */
+const HELD_READ_RETRY_MS = [500, 5_000, 30_000];
           reply.status === "waiting" && reply.since + OUTBOX_GIVE_UP_MS <= now ? now : reply.since,
         daemonMachineId: reply.daemonMachineId,
         maybeSent: reply.maybeSent,

@@ -781,6 +781,10 @@
       "description": "{{message}} Tu borrador sigue en el compositor.",
       "kept": "{{message}} Se queda en el hilo, marcada como No enviado, para que puedas reintentarla."
     },
+    "memoryOnly": {
+      "title": "Este dispositivo no puede guardar respuestas sin enviar.",
+      "description": "Esperan la conexión solo mientras rein siga abierto."
+    },
     "notSent": {
       "title": "Una respuesta no se envió.",
       "description": "{{host}} estuvo inaccesible durante dos minutos. La respuesta se queda en el hilo, marcada como No enviado, para que puedas reintentarla.",

@@ -745,6 +745,10 @@
       "description": "{{message}} 你的草稿仍在输入框中。",
       "kept": "{{message}} 它会留在对话中并标记为“未发送”，你可以重试。"
     },
+    "memoryOnly": {
+      "title": "此设备无法保存未发送的回复。",
+      "description": "只有在 rein 保持打开时，它们才会等待连接恢复。"
+    },
     "notSent": {
       "title": "有一条回复未发送。",
       "description": "{{host}} 两分钟内都无法连接。这条回复会留在对话中并标记为“未发送”，你可以重试。",
