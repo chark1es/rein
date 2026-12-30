@@ -19,6 +19,7 @@ import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/compone
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { shortPath } from "@/features/projects/store";
 import { cutText } from "@/lib/cutText";
+import { observeResize } from "@/lib/observeResize";
 import { openNewThread } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { type ChooserTarget, useProjectChooser } from "./ProjectChooser";
@@ -130,11 +131,8 @@ export function DraftHeroProjectHeading({
         inline.getBoundingClientRect().width <= container.getBoundingClientRect().width,
       );
     update();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(update);
-    observer.observe(container);
-    observer.observe(inline);
-    return () => observer.disconnect();
+    // In the same frame: one line that no longer fits would be drawn cut off.
+    return observeResize([container, inline], update);
   }, []);
 
   return (
@@ -242,7 +240,8 @@ function useFittedName(ref: { current: HTMLElement | null }, label: string, acti
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
-    // The heading's width, not the line's: the line follows the name.
+    // The heading's width, not the line's: the line follows the name. A plain
+    // observer: a phone's heading changes width only when the phone is turned.
     const observer = new ResizeObserver(measure);
     observer.observe(body);
     return () => observer.disconnect();

@@ -2,6 +2,7 @@ import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Resizable, ResizableHandle, ResizablePanel } from "@/components/ui/resizable";
+import { observeResize } from "@/lib/observeResize";
 
 const PANE = "pane";
 const STEP_PX = 16;
@@ -40,9 +41,9 @@ export function ShellSplit({
     if (!group) return;
     const update = () => setGroupWidth(group.getBoundingClientRect().width);
     update();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
-    observer?.observe(group);
-    return () => observer?.disconnect();
+    // The pane is a share of the group: a frame late, it wobbles while the
+    // window is dragged.
+    return observeResize(group, update);
   }, []);
 
   const clamped = Math.min(Math.max(width, min), max);

@@ -178,6 +178,8 @@ function useStage(threadId: string, box: HTMLElement | null, enabled: boolean): 
       });
     };
     measure();
+    // A plain observer: the native page is placed by the shell, a message later in
+    // any case, and the overlays below are waited for with the same frame.
     const resize = new ResizeObserver(measure);
     resize.observe(box);
     // A notice card showing, growing or going away resizes its float; the
