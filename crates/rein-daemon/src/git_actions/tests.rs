@@ -3320,6 +3320,29 @@ mod lock_retry_unix {
         path
     }
 
+    #[test]
+    fn a_pull_does_not_retry_a_fetch_against_a_replaced_remote() {
+        let (repo, _bare) = repo_with_remote();
+        let scratch = tempfile::tempdir().unwrap();
+        let fake = scratch.path().join("git");
+        executable(
+            &fake,
+            r#"#!/bin/sh
+case " $* " in
+    *' fetch '*)
+        echo fetch >> attempts
+        git remote set-url origin elsewhere || exit 2
+        echo 'Connection reset by 2001:db8::1 port 22' >&2
+        exit 1;;
+esac
+exec git "$@"
+"#,
+        );
+        let error = with_git(fake, || pull_blocking(repo.path(), None)).unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+        assert_eq!(repo.read("attempts"), "fetch\n");
+    }
+
     /// A pre-commit hook that fails with a lock message as its first line is
     /// the hook's failure: it runs once and its output is kept.
     #[test]
