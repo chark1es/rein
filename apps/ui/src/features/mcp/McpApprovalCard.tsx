@@ -23,7 +23,7 @@ import { formatRelativeTime } from "@/lib/i18n/durations";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { sshAvailable } from "@/lib/platform/sshShell";
 import { ADD_COMPUTER_ROUTE, type Route } from "@/lib/router";
-import { navigate, useApp } from "@/lib/store/appStore";
+import { navigate, pushToast, untouchedMark, useApp } from "@/lib/store/appStore";
 
 /** The app owns pairing and account administration. An approval never
  * supplies a device id, code, or credential to the agent. */
@@ -66,6 +66,7 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
   const answer = (decision: "approve" | "deny") => {
     if (blocked) return;
     setSending(true);
+    const mark = untouchedMark();
     void respondMcpApproval(first.approval_id, decision)
       .then((sent) => {
         if (!sent || decision !== "approve" || expiring) return;
@@ -74,7 +75,17 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
           first.tool,
           !hasLocalDaemon() || sshAvailable(),
         );
-        if (route) navigate(route);
+        if (!route) return;
+        if (untouchedMark() === mark) {
+          navigate(route);
+          return;
+        }
+        // Somewhere else by now, perhaps in a form that leaving would empty.
+        pushToast({
+          title: t("shell:mcp.approvedNext"),
+          variant: "success",
+          action: { label: t("shell:mcp.openNext"), onClick: () => navigate(route) },
+        });
       })
       .finally(() => setSending(false));
   };

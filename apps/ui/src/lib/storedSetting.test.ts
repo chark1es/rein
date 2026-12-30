@@ -16,6 +16,7 @@ import {
   chordTakenFrom,
   commandRunBy,
   reloadKeybindings,
+  resetBinding,
 } from "@/lib/keybindings";
 import { changeKey, readKey } from "@/lib/sharedKey";
 import { noteKeptComputer } from "@/lib/store/keptComputers";
@@ -202,6 +203,23 @@ describe("a store that does not say what it holds", () => {
     expect(stored("rein.keybindings")).toEqual({ "theme.toggle": "mod+alt+y" });
     expect(commandRunBy(pins)).toBe("thread.pin");
     expect(chordTakenFrom("approval.approve")).toEqual({ binding: pins, by: "thread.pin" });
+  });
+
+  it("keeps a chord given away here when its command is reset here, also stored late", () => {
+    const pins = bindingFor("thread.pin");
+    otherTabWrites("rein.keybindings", { "thread.pin": "mod+shift+u" });
+    reloadKeybindings();
+    const full = refuse("setItem");
+    expect(applyRebind("approval.approve", pins)).toEqual({ ok: true });
+    resetBinding("thread.pin");
+    expect(commandRunBy(pins)).toBe("approval.approve");
+    full.mockRestore();
+    expect(applyRebind("theme.toggle", "mod+alt+y")).toEqual({ ok: true });
+    expect(stored("rein.keybindings")).toEqual({
+      "approval.approve": pins,
+      "theme.toggle": "mod+alt+y",
+    });
+    expect(bindingFor("thread.pin")).toBe("");
   });
 
   it("runs a refused change on what another tab stored since", () => {

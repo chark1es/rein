@@ -85,7 +85,7 @@ import { meetThread, setKeptHosts } from "@/lib/keptHost";
 import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { trimMessage } from "@/lib/messageText";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
-import { typedCount } from "@/lib/personInput";
+import { pressCount, typedCount } from "@/lib/personInput";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { localDaemonShell } from "@/lib/platform/localDaemonShell";
 import { addBusyCheck } from "@/lib/platform/otaSafeApply";
@@ -7203,8 +7203,8 @@ export function fixedThreadId(id: string, state: AppState = getState()): ThreadI
 }
 
 /** Starts an Undo claim for a thread (any merged-list id), by its computer-scoped identity. */
-export function claimThreadUndo(kind: UndoKind, id: string): UndoClaim {
-  return beginUndoClaim(kind, undoIdentity(id));
+export function claimThreadUndo(kind: UndoKind, id: string, pressedAt?: number): UndoClaim {
+  return beginUndoClaim(kind, undoIdentity(id), pressedAt);
 }
 
 /** Drops an Undo claim for a thread (any merged-list id) a later action replaced. */
@@ -11025,6 +11025,11 @@ export function screenMark(state: AppState = getState()): string {
   const { route, newThreadOpen, newThreadPreset } = state.ui;
   const draft = newThreadOpen && newThreadPreset?.auto !== true ? (newThreadPreset ?? true) : null;
   return JSON.stringify([state.focus ?? null, route, draft, typedCount()]);
+}
+
+/** {@link screenMark}, and that the person has pressed or scrolled nothing since. */
+export function untouchedMark(): string {
+  return `${screenMark()} ${pressCount()}`;
 }
 
 /**

@@ -17,6 +17,8 @@ if (typeof window !== "undefined") {
     presses += 1;
   };
   window.addEventListener("pointerdown", press, quiet);
+  // Reading on is doing something too. A finger that scrolls went down first.
+  window.addEventListener("wheel", press, quiet);
   // The repeats of a held shortcut are still the press that ran it.
   window.addEventListener("keydown", (event) => event.repeat || press(), quiet);
   // Dictation and a paste from a menu type without a key.
@@ -30,7 +32,7 @@ if (typeof window !== "undefined") {
   );
 }
 
-/** Every key, pointer press and edit so far. */
+/** Every key, pointer press, turn of the wheel and edit so far. */
 export function pressCount(): number {
   return presses;
 }

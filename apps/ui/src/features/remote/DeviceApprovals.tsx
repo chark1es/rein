@@ -154,10 +154,12 @@ export function NewDeviceNotice({ phone = false }: { phone?: boolean }) {
             <button
               type="button"
               className="q-btn secondary sm"
-              onClick={() => {
-                markDevicesSeen(userId, Date.parse(device.created_at));
-                setSeenVersion((version) => version + 1);
-              }}
+              {...press.button(JSON.stringify(["seen", device.id]), {
+                onClick: () => {
+                  markDevicesSeen(userId, Date.parse(device.created_at));
+                  setSeenVersion((version) => version + 1);
+                },
+              })}
             >
               {t("itsMe")}
             </button>

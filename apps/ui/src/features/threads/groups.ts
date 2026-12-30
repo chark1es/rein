@@ -63,7 +63,7 @@ import {
   staleGroupNames,
 } from "@/lib/threadGroups";
 import { moveClosed } from "@/lib/threadMenu";
-import { showUndoNotices, type UndoEntry } from "@/lib/threadUndo";
+import { showUndoNotices, type UndoEntry, undoPress } from "@/lib/threadUndo";
 import { pushToast } from "@/lib/toast";
 import { draftGroupDropped } from "./draftGroupDrop";
 import { openGroupUnpin } from "./groupDialogs";
@@ -259,27 +259,23 @@ function lineOf(key: MachineKey | null, threadId: ThreadId): string {
 }
 
 /**
- * When a thread joined `groupId` on its own computer, or null while it is not in
- * it. Asked there when its row does not say so here: the row comes apart from
- * the answer to the join, and another device may have moved the thread since.
+ * Asks a thread's own computer when it joined `groupId`; null while it is not in
+ * it. Its row here does not always know: it comes apart from the answer to a join,
+ * and another device may have moved the thread since.
  */
-async function joinedAt(
+async function askJoinedAt(
   key: MachineKey | null,
   threadId: ThreadId,
   groupId: string,
 ): Promise<string | null> {
-  const slice = sliceIn(key, getState());
-  let group = slice?.threads[threadId]?.group;
-  if (group?.id !== groupId) {
-    const answer = await clientFor(key)?.request({
-      type: "get_thread",
-      thread_id: threadId,
-      since_seq: slice?.threadSeqs[threadId] ?? 0,
-      tail_turns: 1,
-      skip_summaries: true,
-    });
-    group = answer?.summary.group;
-  }
+  const answer = await clientFor(key)?.request({
+    type: "get_thread",
+    thread_id: threadId,
+    since_seq: sliceIn(key, getState())?.threadSeqs[threadId] ?? 0,
+    tail_turns: 1,
+    skip_summaries: true,
+  });
+  const group = answer?.summary.group;
   return group?.id === groupId ? group.joined_at : null;
 }
 
@@ -289,10 +285,20 @@ type Leaving = { id: string; joinedAt: string | null };
 /** What "out of its group" means for a thread (a merged-list id) now, or null for none. */
 function groupLeft(id: string): Leaving | null {
   const { key, threadId } = threadTarget(id);
-  const listed = sliceIn(key, getState())?.threads[threadId]?.group;
-  const groupId = groupOfRow(id) ?? listed?.id;
-  if (!groupId) return null;
-  return { id: groupId, joinedAt: listed?.id === groupId ? listed.joined_at : null };
+  const slice = sliceIn(key, getState());
+  const listed = slice?.threads[threadId]?.group;
+  const group = (slice && shownThread(slice, threadId)?.group) ?? listed;
+  return group
+    ? { id: group.id, joinedAt: isSameJoin(group, listed) ? group.joined_at : null }
+    : null;
+}
+
+/**
+ * Whether a thread shows the very join its computer listed. The same group is not
+ * enough: moved out and back again, it shows a join that is still on its way.
+ */
+function isSameJoin(shown: ThreadSummary["group"], listed: ThreadSummary["group"]): boolean {
+  return shown?.id === listed?.id && shown?.joined_at === listed?.joined_at;
 }
 
 /**
@@ -307,7 +313,7 @@ async function leaveGroup(
   from: Leaving,
 ): Promise<boolean> {
   const named = sliceIn(key, getState())?.ungroupMembers === true;
-  const at = (named ? from.joinedAt : null) ?? (await joinedAt(key, threadId, from.id));
+  const at = (named ? from.joinedAt : null) ?? (await askJoinedAt(key, threadId, from.id));
   if (at === null) return false;
   await clientFor(key)?.request(
     named
@@ -493,13 +499,21 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
         .filter(
           (member) =>
             machineOfRow(member.thread_id, state.focus) === key &&
-            listedGroup(key, member, state)?.id !== group.id,
+            !isSameJoin(member.group, listedGroup(key, member, state)),
         )
-        .map((member) => threadTarget(member.thread_id, state).threadId),
+        .map((member) => ({
+          threadId: threadTarget(member.thread_id, state).threadId,
+          before: listedGroup(key, member, state),
+        })),
     ]),
   );
   /** Read when it is needed: the computer may have come back with another version. */
   const takesOne = (key: MachineKey) => sliceIn(key, getState())?.ungroupMembers === true;
+  /** When a member that was arriving at the press joined, once its row says so. */
+  const listedSince = (key: MachineKey, { threadId, before }: Arriving): string | null => {
+    const listed = sliceIn(key, getState())?.threads[threadId]?.group;
+    return listed?.id === group.id && !isSameJoin(listed, before) ? listed.joined_at : null;
+  };
   /** The members that turned out to be in the group, by computer. */
   const arrived = new Map<MachineKey, UngroupMember[]>();
   return eachComputer(
@@ -510,10 +524,10 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
       const joinedBefore = cutoffs.get(machine);
       const members = [...(arrived.get(machine) ?? [])];
       // One that was not asked for yet, and whose own row shows that it arrived.
-      for (const threadId of arriving.get(machine) ?? []) {
-        const listed = sliceIn(machine, getState())?.threads[threadId]?.group;
-        if (listed?.id !== group.id || members.some((one) => one.threadId === threadId)) continue;
-        members.push({ threadId, joinedBefore: listed.joined_at });
+      for (const member of arriving.get(machine) ?? []) {
+        const at = listedSince(machine, member);
+        if (at === null || members.some((one) => one.threadId === member.threadId)) continue;
+        members.push({ threadId: member.threadId, joinedBefore: at });
       }
       if (!joinedBefore && members.length === 0) return null;
       return {
@@ -534,11 +548,12 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
           joined_before: joinedBefore,
         });
       }
-      for (const threadId of takesOne(key) ? (arriving.get(key) ?? []) : []) {
+      for (const member of takesOne(key) ? (arriving.get(key) ?? []) : []) {
+        const { threadId } = member;
         // Not one whose join was refused: it may still be in another group.
-        const listed = sliceIn(key, getState())?.threads[threadId]?.group?.id;
-        const joined = taken.get(lineOf(key, threadId)) === group.id || listed === group.id;
-        const at = joined ? await joinedAt(key, threadId, group.id) : null;
+        const joined = taken.get(lineOf(key, threadId)) === group.id;
+        const at =
+          listedSince(key, member) ?? (joined ? await askJoinedAt(key, threadId, group.id) : null);
         if (at === null) continue;
         arrived.set(key, [...(arrived.get(key) ?? []), { threadId, joinedBefore: at }]);
         await client?.request({
@@ -554,7 +569,9 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
     i18n.t("sidebar:groups.toasts.ungroupFailed"),
     (key, member) =>
       !takesOne(key) &&
-      (arriving.get(key) ?? []).includes(threadTarget(member.thread_id, state).threadId),
+      (arriving.get(key) ?? []).some(
+        ({ threadId }) => threadId === threadTarget(member.thread_id, state).threadId,
+      ),
   );
 }
 
@@ -576,12 +593,13 @@ export async function pinThreadGroup(
 ): Promise<boolean> {
   const state = getState();
   const pressedAt = Date.now();
+  const press = undoPress();
   // What a press on a row has replaced no longer counts as waiting.
   livePending();
   const now: Array<{ id: string; write: PinWrite }> = [];
   const waiting: UndoEntry[] = [];
   const wait = (id: string, write: PinWrite, entry: string) => {
-    if (!pin) waiting.push(pendingUnpinUndo(id, write, entry));
+    if (!pin) waiting.push(pendingUnpinUndo(id, write, entry, press));
   };
   // The heading's own rows, plus a member elsewhere only when a write of the
   // other way is queued or on its way for it: pinning wakes a snoozed thread
@@ -656,10 +674,10 @@ type PinWrite = Extract<PendingWrite, { kind: "pin" }>;
  * it; one already sent (or on its way) is followed by a pin, sent once that
  * computer has listed the thread still in the group.
  */
-function pendingUnpinUndo(id: string, write: PinWrite, entry: string): UndoEntry {
+function pendingUnpinUndo(id: string, write: PinWrite, entry: string, press: number): UndoEntry {
   return {
     action: "unpinned",
-    claim: claimThreadUndo("pin", id),
+    claim: claimThreadUndo("pin", id, press),
     undo: async () => {
       if (busy.get(slot(write))?.id !== entry && acknowledge(entry)) return true;
       remember({ ...write, pin: true });
@@ -901,6 +919,8 @@ export type PendingWrite =
     }
   | { kind: "pin"; machine: MachineKey; groupId: string; threadId: ThreadId; pin: boolean };
 
+/** A member whose join was on its way at the press, and the group its computer listed then. */
+type Arriving = { threadId: ThreadId; before: ThreadSummary["group"] };
 type UngroupMember = { threadId: ThreadId; joinedBefore: string };
 /**
  * The cutoff of an ungroup that is only for `members`. A build from before those

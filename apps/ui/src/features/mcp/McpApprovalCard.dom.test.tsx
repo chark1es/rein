@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { act, cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { McpApprovalAnnouncer, McpApprovalsAway } from "@/components/shell/McpApprovalNotice";
 import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 import { keepFocus } from "@/lib/focus";
 import { ensureNamespaces } from "@/lib/i18n";
-import { getClient, getState, store } from "@/lib/store/appStore";
+import { getClient, getState, navigate, store } from "@/lib/store/appStore";
 import { lastToast } from "@/test/toasts";
 import { foldMcpApproval, unfoldMcpApprovals } from "./approvals";
 import { McpApprovalCard } from "./McpApprovalCard";
@@ -115,6 +116,42 @@ describe("a double click on a request", () => {
     // Read by now, and pressed again.
     await tap(1_005_000);
     expect(answered).toHaveLength(2);
+  });
+});
+
+describe("the page an approved request goes on to", () => {
+  /** Approves a request to unlink a computer, whose answer comes when the test says so. */
+  async function approved(meanwhile: () => void) {
+    let answer = () => {};
+    setMcpRequesterForTests(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve({ type: "ack" } as never);
+        }),
+    );
+    act(() => navigate({ kind: "inbox" }));
+    render(<McpApprovalCard />);
+    arrive({ ...request("unlink", "machine_unlink"), server: "rein" });
+    fireEvent.click(approve());
+    meanwhile();
+    await act(async () => {
+      answer();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    return getState().ui.route;
+  }
+  const hosts = { kind: "placeholder", surface: "settings", path: "/settings/hosts" };
+
+  it("opens by itself while the person waits for it", async () => {
+    expect(await approved(() => undefined)).toMatchObject(hosts);
+  });
+
+  it("is only offered to a person who has gone on, so no form is lost", async () => {
+    const route = await approved(() => fireEvent.keyDown(document.body, { key: "h" }));
+    expect(route).toEqual({ kind: "inbox" });
+    const notice = toast.getHistory().at(-1) as { action?: { onClick: () => void } };
+    act(() => notice.action?.onClick());
+    expect(getState().ui.route).toMatchObject(hosts);
   });
 });
 

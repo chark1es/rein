@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { usePress } from "@/hooks/use-press";
 import { copyText } from "@/lib/clipboard";
 import type { UnsentWords } from "@/lib/unsentWords";
 
@@ -83,6 +84,7 @@ function UnsentRow({ words, onDiscard }: { words: Unsent; onDiscard: () => void 
   const [copied, setCopied] = useState(false);
   // The buttons are the same in every row: said with what the row is.
   const about = useId();
+  const press = usePress();
   useEffect(() => {
     if (!copied) return;
     const timer = setTimeout(() => setCopied(false), 1_500);
@@ -107,7 +109,7 @@ function UnsentRow({ words, onDiscard }: { words: Unsent; onDiscard: () => void 
           variant="ghost"
           size="sm"
           aria-describedby={about}
-          onClick={onDiscard}
+          {...press.button(JSON.stringify([words.id, words.text]), { onClick: onDiscard })}
         >
           {t("hiddenComputer.discard")}
         </Button>

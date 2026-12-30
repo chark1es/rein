@@ -122,6 +122,7 @@ import type {
   WorktreeRequest,
 } from "@/gen";
 import { useIsPhone, useMediaQuery } from "@/hooks/use-media-query";
+import { usePress } from "@/hooks/use-press";
 import { draftPrompts } from "@/lib/composerHistory";
 import { type ComposerPicker, useComposerPicker } from "@/lib/composerPickers";
 import {
@@ -377,6 +378,7 @@ export function NewThreadView() {
   const { t } = useTranslation(["dialogs", "common", "composer", "threadShell"]);
   const open = useApp((state) => state.ui.newThreadOpen);
   const onStartScreen = useApp((state) => state.ui.route.kind === "inbox");
+  const press = usePress();
   const hosts = useApp((state) => state.hosts);
   const localHostId = useApp((state) => state.localHostId);
   // The computer's own host goes by the computer's name (ADR-141).
@@ -2422,7 +2424,11 @@ export function NewThreadView() {
               type="button"
               className={cn("q-send", canStart && "ready")}
               disabled={!canStart}
-              onClick={() => void submit()}
+              // For the draft that was there as the press began, and its computer.
+              {...press.button(
+                JSON.stringify([slotHost, workspace, preset?.machine, savedStart?.startId]),
+                { onClick: () => void submit() },
+              )}
               aria-description={disabledReason ?? undefined}
               aria-label={
                 starting

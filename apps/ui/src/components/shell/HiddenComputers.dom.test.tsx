@@ -1,5 +1,13 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { drafts } from "@/lib/drafts";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -90,6 +98,31 @@ describe("a computer that refuses this device (ADR-297)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
     await waitFor(() => expect(screen.queryByText("Use the other API")).toBeNull());
     expect(drafts.readThreadDraft("host_orion", "t_1")).toBe("");
+  });
+
+  it("discards one row for a double click, not the one that moves up under it", async () => {
+    drafts.writeThreadDraft("host_orion", "t_1", "The first words");
+    drafts.writeThreadDraft("host_orion", "t_2", "The second words");
+    drafts.flush();
+    noteRefusal(ORION, about);
+    render(<HiddenComputers />);
+    fireEvent.click(screen.getByRole("button", { name: "2 unsent" }));
+    await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(2));
+    const tap = (at: number) =>
+      act(() => {
+        const button = screen.getAllByRole("button", { name: "Discard" })[0] as HTMLElement;
+        const where = { pointerId: 8, clientX: 400, clientY: 200, detail: 1 };
+        for (const make of [createEvent.pointerDown, createEvent.pointerUp, createEvent.click]) {
+          const event = make(button, where);
+          Object.defineProperty(event, "timeStamp", { value: at });
+          fireEvent(button, event);
+        }
+      });
+    tap(1_000);
+    await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(1));
+    tap(1_200);
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    drafts.clearThreadDraft("host_orion", "t_2");
   });
 
   it("says so when the browser did not copy the words", async () => {
