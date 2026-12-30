@@ -5094,20 +5094,41 @@ async fn forward_search(
     seq: u64,
     gate: Option<reads::Gate>,
 ) {
+    use crate::fs::search::BATCH;
+    use std::time::Duration;
     let mut done = false;
+    let mut pending = None;
     while !done {
-        let received =
-            tokio::time::timeout(std::time::Duration::from_secs(60), batches.recv()).await;
-        let stalled = received.is_err();
-        let batch = received
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| rein_protocol::FsSearchBatch {
-                search_id: search_id.clone(),
-                results: Vec::new(),
-                done: true,
-                truncated: stalled,
-            });
+        let mut batch = if let Some(next) = pending.take() {
+            next
+        } else {
+            let received = tokio::time::timeout(Duration::from_secs(60), batches.recv()).await;
+            let stalled = received.is_err();
+            received
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| rein_protocol::FsSearchBatch {
+                    search_id: search_id.clone(),
+                    results: Vec::new(),
+                    done: true,
+                    truncated: stalled,
+                })
+        };
+        // Never reset the flush deadline when another small file arrives.
+        // A stalled walk must not strand verified hits until the idle timeout.
+        let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !batch.done && batch.results.len() < BATCH {
+            let Ok(Some(next)) = tokio::time::timeout_at(until, batches.recv()).await else {
+                break;
+            };
+            if batch.results.len() + next.results.len() > BATCH {
+                pending = Some(next);
+                break;
+            }
+            batch.results.extend(next.results);
+            batch.truncated |= next.truncated;
+            batch.done = next.done;
+        }
         done = batch.done;
         let frame = ServerFrame::Event {
             seq,
@@ -9678,6 +9699,45 @@ mod tests {
             connection.searches.is_empty(),
             "the close ends live searches"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sparse_search_flushes_before_the_walk_stalls() {
+        let (batches, rx) = mpsc::channel(4);
+        let (tx, mut out) = mpsc::channel(4);
+        let batch = |count| rein_protocol::FsSearchBatch {
+            search_id: "rare".into(),
+            results: vec![
+                rein_protocol::FsSearchMatch {
+                    path: "a".into(),
+                    line_number: 1,
+                    column: 1,
+                    preview: "needle".into(),
+                };
+                count
+            ],
+            done: false,
+            truncated: false,
+        };
+        batches.send(batch(1)).await.unwrap();
+        batches.send(batch(2)).await.unwrap();
+        let walk = tokio::spawn(forward_search("rare".into(), rx, tx, 0, None));
+        let started = tokio::time::Instant::now();
+        let Some(Outbound::Text(text)) = out.recv().await else {
+            panic!("no results");
+        };
+        assert!((1000..1100).contains(&started.elapsed().as_millis()));
+        let ServerFrame::Event {
+            event: Event::FsSearchBatch { results, done, .. },
+            ..
+        } = serde_json::from_str(&text).unwrap()
+        else {
+            panic!("no search batch");
+        };
+        assert_eq!(results.len(), 3);
+        assert!(!done);
+        drop(batches);
+        walk.await.unwrap();
     }
 
     /// A search whose worker died sends no last batch; the client still hears

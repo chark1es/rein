@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use super::paths::FsError;
 
 /// How many matches travel in one batch.
-const BATCH: usize = 50;
+pub(crate) const BATCH: usize = 50;
 
 /// Files larger than this are not searched: a minified bundle or a log that
 /// is not ignored would otherwise be read whole (t3code #52888).
@@ -215,7 +215,6 @@ fn run(
         .binary_detection(BinaryDetection::quit(b'\0'))
         .heap_limit(Some(HEAP_LIMIT))
         .build();
-    let mut batch = Vec::with_capacity(BATCH);
     let mut total = 0usize;
     let mut truncated = false;
     let mut visited = 0usize;
@@ -279,35 +278,31 @@ fn run(
         {
             continue;
         }
-        for found in sink.matches {
-            if total >= options.max_results {
-                truncated = true;
-                break;
-            }
-            total += 1;
-            batch.push(found);
-            if batch.len() >= BATCH
-                && tx
-                    .blocking_send(rein_protocol::FsSearchBatch {
-                        search_id: id.to_owned(),
-                        results: std::mem::take(&mut batch),
-                        done: false,
-                        truncated: false,
-                    })
-                    .is_err()
+        // Hand off even a single verified match before the next filesystem
+        // call can block. The socket forwarder groups small files by time.
+        let remaining = options.max_results.saturating_sub(total);
+        truncated = sink.matches.len() > remaining;
+        sink.matches.truncate(remaining);
+        total += sink.matches.len();
+        let mut hits = sink.matches.into_iter();
+        while !hits.as_slice().is_empty() {
+            if tx
+                .blocking_send(rein_protocol::FsSearchBatch {
+                    search_id: id.to_owned(),
+                    results: hits.by_ref().take(BATCH).collect(),
+                    done: false,
+                    truncated: false,
+                })
+                .is_err()
             {
                 return visited;
             }
         }
     }
 
-    if !batch.is_empty() && root.check().is_err() {
-        batch.clear();
-        truncated = true;
-    }
     let _ = tx.blocking_send(rein_protocol::FsSearchBatch {
         search_id: id.to_owned(),
-        results: batch,
+        results: Vec::new(),
         done: true,
         truncated,
     });
@@ -430,6 +425,17 @@ mod tests {
             }
         }
         panic!("the search ended without a final batch");
+    }
+
+    #[test]
+    fn a_sparse_match_reaches_the_forwarder_before_the_end_of_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "needle").unwrap();
+        let mut rx = spawn("rare", options(dir.path(), "needle", 10)).unwrap();
+        let first = rx.blocking_recv().unwrap();
+        assert_eq!(first.results.len(), 1);
+        assert!(!first.done);
+        assert!(rx.blocking_recv().unwrap().done);
     }
 
     #[test]
