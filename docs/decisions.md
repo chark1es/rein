@@ -22048,14 +22048,18 @@ Older history pages and independent pull request sections had the same effect.
 Admit work after the handshake, host and scope checks. A connection accepts
 up to 32 of these jobs, with separate 32 MiB budgets for requests and queued
 replies. At most three diff readers per connection can use Git at once.
-File reads may overlap but cannot cross a write. Aliases and renames can
-refer to the same file. Git and search wait for earlier saves. Older pages
+Each file operation records earlier conflicting operations at admission.
+The daemon compares canonical workspace roots, including aliases and nested
+folders. Unrelated roots can proceed independently. A bulk operation without
+a known folder waits for all earlier saves. Git and search wait for saves
+in their workspace. Older pages
 have a separate ordered queue with event and byte limits on every connection.
 Each page carries the cursor for continuing where it left off.
 
-Disconnect and engine replacement cancel outstanding reads. A save that was
-already accepted finishes in order and remains subject to authorization and
-audit. The old engine cannot install a new PR reader or reply through the new
+Queued work checks the device's permission, engine and thread again after
+waiting and before replying. An account-backed read verifies its account
+generation when publishing. Disconnect and engine replacement cancel
+outstanding reads. A save already writing finishes in order and is audited. The old engine cannot install a new PR reader or reply through the new
 engine. A blocking system call already in progress can still finish.
 
 A hello with `workspace_updates` lets a client request late Git badges with a

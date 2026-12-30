@@ -433,6 +433,12 @@ the commit is refused before anything is staged, naming the git version.
 
 ## Push
 
+The destination shown for a push must be the only one Git will write to.
+If a remote has several push addresses, choose a remote with one destination.
+rein checks the resolved addresses again before a push and after fetching
+for a pull. Restacking uses the same check and checkout reservation. Opening
+a pull request holds the reservation until the forge answers.
+
 **Push** publishes the current branch under its own name on the push remote:
 an explicit `branch.<name>.pushRemote`, then `remote.pushDefault`; else the
 branch's remote when the branch tracks the same-name branch there (git's
@@ -512,9 +518,8 @@ question is a dry run of the exact refspec and remote the real push will use, so
 a separate `pushurl` or an `insteadOf` rewrite cannot make it ask a different
 repository. It does not trust the local remote-tracking ref: a branch deleted on
 the forge leaves a stale `refs/remotes/<remote>/<branch>` until a prune, and the
-pull request would otherwise name a head branch that no longer exists. It also
-names every destination, so a branch up to date on one remote but missing on
-another is still pushed. The check runs no hook, including a submodule's
+pull request would otherwise name a head branch that no longer exists.
+The check runs no hook, including a submodule's
 (`--no-verify` and `--recurse-submodules=no`): it cannot block or delay the
 open, and it cannot push an unpublished submodule commit as a side effect. When
 the branch does need a push, the real push runs the pre-push hook as usual, and

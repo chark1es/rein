@@ -60,7 +60,8 @@ otherwise load it lazily (see below).
 - **Stop and terminal input can pass slow reads.** The daemon handles file
   operations, folder browsing, forge reads, MCP tool discovery and older
   history pages outside the connection's command loop. Git actions and
-  workspace searches wait for earlier saves. Older history arrives in pages
+  workspace searches wait for earlier saves in the same folder tree. Saves
+  in separate workspaces can proceed independently. Older history arrives in pages
   even on the same computer. A folder can appear before Git reports which
   entries changed (ADR-301).
 - **Independent reads can overlap.** Git reads the index and working tree
