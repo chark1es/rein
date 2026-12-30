@@ -23986,3 +23986,43 @@ These checks are optional and advertised in the hello. Older peers keep their ex
 Clients have to keep each cursor with the boot that issued it. Changing that id on receipt of a new
 hello would bless exactly the history that needs checking. A restored backup taken at 100 still
 refuses the old boot's 120 after different work has reached 125. A normal restart can replay the gap.
+
+## ADR-325: The app uses what the daemon now offers
+
+**Status:** accepted. Extends ADR-110, ADR-229, ADR-256, ADR-313, ADR-314 and ADR-324.
+
+### Context
+
+The daemon names the message a search found, answers while it still scans, lists branches in pages and compares
+what a form showed. The app opened the first message with the same words, waited for whole lists and could file an
+issue in a team nobody had seen.
+
+### Decision
+
+Each field goes only to a daemon whose hello of this connection offers it. Without it the app does as before.
+
+**Search, pickers and forms**
+
+- **A search result is one message.** Find reads older pages until that item in that turn is there, and stands on the
+  occurrence in the quote. Until then no match is current, and none is chosen instead of a message that is gone.
+  Another query, a step by hand, a rewind or another thread ends the jump. Where the message breaks the quoted words
+  over lines, Find looks for the longest part it has whole.
+- **What a person chooses among stays where it is.** While a list still fills, the best match may come first. From the
+  first move of the highlight or the pointer the files on screen keep their places and new ones join after them. Under a
+  highlighted thread, project or model nothing joins the files above it. We did not freeze the list from the start:
+  the first part of a scan is any part, and the best match would often end last.
+- **Asking again slows down.** The pause doubles from 150 ms to 3 s, and ends with the scan, an error or the closing of
+  the list. Questions are numbered, so an overtaken answer cannot start it again.
+- **The base in use, the default and the checked-out branch are always at the top** of the branch picker, whatever is
+  typed, and the highlight goes to the first match. A cursor of a changed list starts at the first page again, once.
+- **A folder is opened as it was typed,** and is not added while it is read or could not be. A path Windows wrote counts
+  as being read while it is translated.
+- **A form names what it began from, and a refusal is shown and not repeated.** Project settings send the changed fields
+  with their values on screen, without reading first. The schedule editor still reads and merges, as an edit of another
+  field is no conflict, and names the version it merged with. It does not name the one it opened with: that would refuse
+  every save after a pause elsewhere. A new issue names the account and the team or project on screen.
+
+### Consequences
+
+A file that is gone can stay in the `@` list until the text changes, once the person chose in that list. A branch picker
+opened twice asks twice: the daemon keeps the list for 30 seconds.
