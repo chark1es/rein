@@ -59,7 +59,9 @@ if (typeof window !== "undefined") {
  * Whether the pointer that clicked `on` is known to have gone down on something
  * else: a touch clicks what is under it when it is let go, and that can be a new
  * card's button in the old one's place. Unknown is not elsewhere: some screen
- * readers click like a pointer that never went down.
+ * readers click like a pointer that never went down. A click with a number
+ * nobody knows can be a browser's that numbers clicks another way, so for a
+ * second after any touch elsewhere it is refused, and has to be made again.
  */
 function beganElsewhere(on: Node | null, event: Event): boolean {
   const pointer = pointerOf(event);
@@ -172,8 +174,11 @@ export function usePress() {
     if (pointer === "some") mine = down;
     else if (pointer !== null) {
       mine = down.filter(([id]) => id === pointer);
-      // A browser that numbers the click some other way: the one let go of.
-      if (mine.length === 0) mine = down.filter(([, press]) => press.up);
+      // A browser that numbers the click some other way: the one let go of. Not
+      // for a pointer that is known: it went down on something else.
+      if (mine.length === 0 && !wentDownOn.has(pointer)) {
+        mine = down.filter(([, press]) => press.up);
+      }
     } else {
       // Enter clicks while it goes down, so it is the one that clicks first.
       key = held.find(([name]) => name === "Enter") ?? held[0];

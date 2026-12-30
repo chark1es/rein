@@ -166,6 +166,26 @@ describe("several presses at once", () => {
     expect(send.mock.calls).toEqual([["b"]]);
   });
 
+  it("does not take one finger's release for another finger's click", () => {
+    const cards = (first: boolean) => (
+      <>
+        {first && <button type="button">Old</button>}
+        <Merge commit="b" />
+      </>
+    );
+    const view = render(cards(true));
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Old" }), { pointerId: 21 });
+    // Let go of without a click, as a long press can be.
+    fireEvent.pointerDown(button(), { pointerId: 22 });
+    fireEvent.pointerUp(button(), { pointerId: 22 });
+    view.rerender(cards(false));
+    fireEvent.pointerUp(button(), { pointerId: 21 });
+    clickOf(21);
+    expect(send).not.toHaveBeenCalled();
+    clickOf(22);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("takes a click like a pointer's when no pointer went down anywhere", async () => {
     render(<Merge commit="a" />);
     // What the tests before this one put down is over.
