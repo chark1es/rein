@@ -322,6 +322,8 @@ describe("the guest page", () => {
         box,
         posts,
         settle,
+        window,
+        note: () => document.getElementById("composer-note")?.textContent,
         type(value: string) {
           box.value = value;
           box.dispatchEvent(new window.Event("input", { bubbles: true }));
@@ -381,6 +383,62 @@ describe("the guest page", () => {
       await guest.answer(true);
       expect(guest.box.value).toBe("");
       expect(guest.posts).toHaveLength(2);
+    });
+
+    /** Files are read only when the test says. */
+    function holdReads(window: Record<string, unknown>) {
+      const waiting: Array<(ok: boolean) => void> = [];
+      window.FileReader = class {
+        result = "";
+        error = null;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        readAsDataURL() {
+          waiting.push((ok) => {
+            this.result = "data:text/plain;base64,eA==";
+            if (ok) this.onload?.();
+            else this.onerror?.();
+          });
+        }
+      };
+      return waiting;
+    }
+
+    it("sends a file that was still being read with its own message", async () => {
+      const guest = await openComposer();
+      const reads = holdReads(guest.window);
+      guest.type("see the file");
+      await guest.paste("large.txt");
+      expect(guest.files()).toEqual(["large.txt"]);
+      guest.press({ ctrlKey: true });
+      guest.type("next");
+      await guest.paste("later.txt");
+      expect(guest.posts).toHaveLength(0);
+
+      reads[0]?.(true);
+      await guest.settle();
+      expect(guest.posts).toHaveLength(1);
+      expect(guest.posts[0]).toMatchObject({
+        text: "see the file",
+        attachments: [{ name: "large.txt", data: "eA==" }],
+      });
+      await guest.answer(true);
+      expect(guest.box.value).toBe("next");
+      expect(guest.files()).toEqual(["later.txt"]);
+    });
+
+    it("sends nothing when a file of the message cannot be read, and says which", async () => {
+      const guest = await openComposer();
+      const reads = holdReads(guest.window);
+      guest.type("see the file");
+      await guest.paste("broken.txt");
+      guest.press({ ctrlKey: true });
+      reads[0]?.(false);
+      await guest.settle();
+      expect(guest.posts).toHaveLength(0);
+      expect(guest.box.value).toBe("see the file");
+      expect(guest.files()).toEqual([]);
+      expect(guest.note()).toBe("broken.txt could not be read.");
     });
 
     it("keeps everything when the message is refused", async () => {
