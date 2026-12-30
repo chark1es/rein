@@ -2254,6 +2254,29 @@ describe("terminal controller query replies", () => {
       controller.dispose();
     });
 
+    it("drops a paste no frame of which went out, with what was typed after it", async () => {
+      vi.useFakeTimers();
+      toasts.pushed.length = 0;
+      const sent: BinaryFrame[] = [];
+      const { controller, term, link } = await startLinked(sent);
+      link.refuse = () => new Error("window is full");
+      term.input("k");
+      term.input(`${"\x1b[200~".padEnd(INPUT_CHUNK_BYTES, "x")}tail\x1b[201~`);
+      term.input("\r");
+      expect(sent).toEqual([]);
+      link.drop();
+      link.refuse = null;
+      link.hello();
+      await flush();
+      await vi.advanceTimersByTimeAsync(1_000);
+      // The key from before the paste is the person's, wherever it lands.
+      expect(sent.map(payload)).toEqual(["k"]);
+      expect(toasts.pushed.map((toast) => toast.title)).toEqual([
+        i18n.t("thread:terminal.inputNotSent"),
+      ]);
+      controller.dispose();
+    });
+
     it("drops the tail and Enter when a fresh attach replaces the viewer in place", async () => {
       const { controller, term, link, sent } = await startBlockedPaste();
       link.refuse = null;
