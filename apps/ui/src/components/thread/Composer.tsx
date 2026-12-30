@@ -1428,7 +1428,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // the answer, which puts it aside if the Save fails.
     const place = [summary.host, summary.thread_id];
     if (editing && editing.messageId !== message.message_id) {
-      const left = queuedEdits.read([...place, editing.messageId]);
+      // As it is stored now: another window can have typed on in it, unheard here.
+      const left = queuedEdits.take([...place, editing.messageId]);
+      ownEdit.current = null;
       const row = queued?.find((item) => item.message_id === editing.messageId);
       const saving = editSaveOf(trayKey);
       if (left && saving?.messageId === left.messageId && saving.text === left.text) {
@@ -1436,9 +1438,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       } else if (left && !isUndone(left) && !(row && isSaidInQueue(left, row))) {
         keepEditAside(left.text);
       }
-      queuedEdits.write([...place, editing.messageId], null);
     }
-    const kept = queuedEdits.read([...place, message.message_id]);
+    const kept = queuedEdits.readNow([...place, message.message_id]);
     ownEdit.current = kept;
     const own = kept && !isUndone(kept) ? kept : null;
     const shown = own?.text ?? message.text;
@@ -1639,6 +1640,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => queuedEdits.onElsewhere(() => onEditElsewhere.current()), []);
 
   const cancelEdit = () => {
+    if (!editing) return;
+    // Only what was on screen is given up. Words typed in another window meanwhile show
+    // here first, by the look for them.
+    const seen = ownEdit.current?.text ?? editing.originalText;
+    const now = queuedEdits.readNow([summary.host, summary.thread_id, editing.messageId]);
+    if (now && now.text !== seen) return;
     endEdit();
     requestAnimationFrame(autosize);
   };
@@ -1720,11 +1727,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const kept = queuedEdits.list([summary.host, summary.thread_id]).map(({ value }) => value);
     const rowOf = ({ messageId }: QueuedEdit) =>
       queueRows.find((item) => item.message_id === messageId);
-    const left = kept.filter((edit) => rowOf(edit) && !isUndone(edit)).at(-1);
-    const row = left && rowOf(left);
+    const last = kept.filter((edit) => rowOf(edit) && !isUndone(edit)).at(-1);
+    const row = last && rowOf(last);
     // It may wait past the rows loaded so far.
     if (kept.length > 0 && !row && queueRows.length < summary.queued_count) return;
     editLookedFor.current = trayKey;
+    const left = last && queuedEdits.readNow([summary.host, summary.thread_id, last.messageId]);
     if (!left || !row) return;
     // One that says what the message says is no change, unless a Save is replacing that.
     const isSaving = editSaveOf(trayKey)?.messageId === left.messageId;

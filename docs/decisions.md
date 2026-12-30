@@ -23325,7 +23325,8 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   is stored after a short pause, and as soon as the window loses the focus. Another window with the same message open
   shows it then and goes on from it, and closes the edit when it was saved or given up there. Of words that two windows
   store before either heard of the other's, the later ones stay. The answer to a save is settled on the edit as it is
-  stored then, so words typed in another window meanwhile stay, as a change of what was saved.
+  stored then, so words typed in another window meanwhile stay, as a change of what was saved. Opening another
+  message puts aside what is stored then, and Cancel gives up only words that were on screen: others show first.
 - **An edit is over only when its message says those words.** The queue says that while the message waits, and
   the transcript once it started. So a Save whose answer was lost is noted with the edit. An older computer names no
   id for the message; there the saved words count only where somebody said them after the Save. Words the message does not

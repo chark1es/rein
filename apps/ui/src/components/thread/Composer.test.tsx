@@ -4187,6 +4187,37 @@ describe("follow-up behaviour and queued messages", () => {
       act(() => void window.dispatchEvent(new StorageEvent("storage", { key, newValue })));
     };
 
+    /** Another window stores words for the open edit, and its event is still on the way. */
+    const typeThere = (text: string) => {
+      window.dispatchEvent(new Event("blur"));
+      const key = Object.keys(window.localStorage).find((each) => each.endsWith(".qm_two")) ?? "";
+      const value = { messageId: "qm_two", originalText: "second queued", text };
+      window.localStorage.setItem(key, JSON.stringify({ value, updatedAt: Date.now() + 5 }));
+      return key;
+    };
+
+    it("puts the words typed there aside, unheard as another message is opened here", () => {
+      render(showQueued({}, two()));
+      const input = editNewest("typed here");
+      const key = typeThere("typed there");
+      edit("qm_one", "first queued");
+      expect(input.value).toBe("first queued");
+      expect(stashed()).toEqual(["typed there"]);
+      expect(window.localStorage.getItem(key)).toBeNull();
+    });
+
+    it("shows the words typed there at the first Cancel, and gives them up at the next", () => {
+      render(showQueued({}, two()));
+      const input = editNewest("typed here");
+      const key = typeThere("typed there");
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(input.value).toBe("typed there");
+      expect(window.localStorage.getItem(key)).not.toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(window.localStorage.getItem(key)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+    });
+
     it("keeps the words typed there while a Save waited here, unheard at its answer", async () => {
       let answer: (ok: boolean) => void = () => undefined;
       mock.editQueuedMessage.mockReturnValueOnce(
