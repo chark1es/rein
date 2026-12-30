@@ -397,7 +397,19 @@ async fn a_batch_rejects_other_projects_even_in_the_middle_of_a_transcript() {
     let body = std::fs::read_to_string(&rollout).unwrap();
     let last = serde_json::json!({"type":"turn_context","payload":{"cwd":elsewhere}});
     std::fs::write(rollout, format!("{body}{last}\n")).unwrap();
+    let mut events = fixture.import.subscribe();
     fixture.import_project().await;
+    let mut saw_warning = false;
+    while let Ok(event) = events.try_recv() {
+        let warnings = &event.progress.warnings;
+        let count = warnings
+            .iter()
+            .filter(|warning| warning.as_str() == SkipReason::DifferentProject.message())
+            .count();
+        assert!(count <= 1, "a progress update repeated a warning");
+        saw_warning |= event.progress.running && count == 1;
+    }
+    assert!(saw_warning);
     assert_eq!(fixture.threads().await, 0);
     assert!(fixture.import.claims().await.unwrap().keys.is_empty());
     assert_eq!(fixture.import.status().await.unwrap().skipped, 3);

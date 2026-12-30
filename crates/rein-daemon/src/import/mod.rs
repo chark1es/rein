@@ -1067,6 +1067,9 @@ impl ImportRunner {
         let mut progress = progress;
         let mut retry_last = Arc::clone(&self.state.lock().await.retry_last);
         progress.warnings.extend(self.warnings.iter().cloned());
+        // Every progress update copies its warnings. Report a repeated
+        // failure once from the start, while counting each skipped file.
+        let mut reported = HashSet::new();
         let mut registered = self
             .projects
             .list()
@@ -1120,15 +1123,16 @@ impl ImportRunner {
                     Ok(Imported::Nothing) => progress.skipped += 1,
                     Err(ImportFailure::Skipped(reason)) => {
                         progress.skipped += 1;
-                        if reason.is_notable() {
+                        if reason.is_notable() && reported.insert(reason.message()) {
                             progress.warnings.push(reason.message().to_owned());
                         }
                     }
                     Err(ImportFailure::Failed) => {
                         progress.failed += 1;
-                        progress
-                            .warnings
-                            .push("A conversation could not be turned into a thread.".to_owned());
+                        let message = "A conversation could not be turned into a thread.";
+                        if reported.insert(message) {
+                            progress.warnings.push(message.to_owned());
+                        }
                     }
                 }
                 self.publish(&progress).await;
