@@ -1291,6 +1291,7 @@ async fn run_slots(fixture: &Fixture, task: &ScheduleTask) -> usize {
 #[tokio::test]
 async fn an_edit_while_the_body_is_read_decides_before_anything_is_counted() {
     let (harness, gate) = FakeHarness::new().with_start_gate();
+    let (harness, sessions) = harness.with_session_count();
     let clock = Arc::new(ManualClock::at(Utc::now()));
     let fixture = fixture(harness, clock).await;
     let (task, secret) = opened_only(&fixture).await;
@@ -1340,6 +1341,9 @@ async fn an_edit_while_the_body_is_read_decides_before_anything_is_counted() {
     assert_eq!(deliver(admission, "closed").await, WebhookOutcome::Accepted);
     assert_eq!(run_slots(&fixture, &task).await, 1);
 
+    // Wait for the prompt append, with the harness still behind its
+    // start gate. An edit before the append would cancel the admission.
+    sessions.wait_for(1).await;
     // While that run is starting, an ignored one is no skip either.
     only(&["opened"]).await;
     let admission = reading().await;
@@ -5174,8 +5178,11 @@ async fn a_rename_that_cancels_the_append_gives_back_the_once_slot() {
     let saved = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
     assert!(!saved.once_consumed);
     assert_eq!(saved.next_run_at, task.next_run_at);
-    f.service.run_due_settled().await;
-    let runs = f.service.runs(&task.task_id).await.unwrap();
+    // Calling execute directly bypassed the runner that releases its
+    // in-memory starting slot. Reopen on the refunded durable state.
+    let restarted = reopen_dispatch(&f).await;
+    restarted.run_due_settled().await;
+    let runs = restarted.runs(&task.task_id).await.unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
 }

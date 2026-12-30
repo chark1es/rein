@@ -211,6 +211,20 @@ async fn managers(
     fixture: &Fixture,
     harnesses: Vec<Arc<dyn Harness>>,
 ) -> (WorktreeTracker, Arc<ThreadManager>, Arc<SubagentManager>) {
+    let (tracker, threads, subagents, _) = managers_with_journal(fixture, harnesses).await;
+    (tracker, threads, subagents)
+}
+
+/// Schedule admission and the corresponding thread append share one store.
+async fn managers_with_journal(
+    fixture: &Fixture,
+    harnesses: Vec<Arc<dyn Harness>>,
+) -> (
+    WorktreeTracker,
+    Arc<ThreadManager>,
+    Arc<SubagentManager>,
+    Arc<dyn Journal>,
+) {
     let mut catalog = StaticHarnessCatalog::new();
     for harness in harnesses {
         catalog.register(harness);
@@ -218,10 +232,10 @@ async fn managers(
     let catalog: Arc<dyn crate::harnesses::HarnessCatalog> = Arc::new(catalog);
     let data = fixture.data_dir();
     std::fs::create_dir_all(&data).expect("data dir");
-    let journal = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
     let threads = Arc::new(
         ThreadManager::open(
-            journal,
+            Arc::clone(&journal),
             Arc::clone(&catalog),
             HostId::new("host_local"),
             ThreadManagerOptions::default(),
@@ -244,7 +258,7 @@ async fn managers(
     let tracker = WorktreeTracker::in_memory(Arc::clone(&threads), Arc::clone(&subagents), data)
         .await
         .expect("tracker");
-    (tracker, threads, subagents)
+    (tracker, threads, subagents, journal)
 }
 
 /// An update from 2.9.1, which recorded neither the branch, when rein made up
@@ -7408,11 +7422,11 @@ async fn run_scheduled(
 async fn a_clear_keeps_a_thread_with_an_enabled_scheduled_task() {
     let fixture = Fixture::new();
     let first = fixture.add_worktree("wt-scheduled", "scheduled-branch");
-    let (tracker, threads, _subagents) =
-        managers(&fixture, vec![Arc::new(FakeHarness::new())]).await;
+    let (tracker, threads, _subagents, journal) =
+        managers_with_journal(&fixture, vec![Arc::new(FakeHarness::new())]).await;
     let schedules = Arc::new(
         crate::schedules::ScheduleService::open(
-            Arc::new(SqliteJournal::in_memory().await.expect("schedule journal")),
+            journal,
             Arc::clone(&threads),
             HostId::new("host_local"),
             Arc::new(crate::threads::SystemClock),
@@ -7512,10 +7526,8 @@ async fn a_clear_keeps_a_thread_with_an_enabled_scheduled_task() {
 async fn a_disarmed_scheduled_task_releases_its_checkout() {
     let fixture = Fixture::new();
     let checkout = fixture.add_worktree("wt-disarmed", "disarmed-branch");
-    let (tracker, threads, _subagents) =
-        managers(&fixture, vec![Arc::new(FakeHarness::new())]).await;
-    let journal: Arc<dyn Journal> =
-        Arc::new(SqliteJournal::in_memory().await.expect("schedule journal"));
+    let (tracker, threads, _subagents, journal) =
+        managers_with_journal(&fixture, vec![Arc::new(FakeHarness::new())]).await;
     let open = |journal: Arc<dyn Journal>, threads: Arc<ThreadManager>| {
         crate::schedules::ScheduleService::open(
             journal,
@@ -7589,10 +7601,8 @@ async fn a_disarmed_scheduled_task_releases_its_checkout() {
 async fn a_task_disarmed_on_upgrade_releases_its_checkout() {
     let fixture = Fixture::new();
     let checkout = fixture.add_worktree("wt-upgrade-disarmed", "upgrade-disarmed-branch");
-    let (tracker, threads, _subagents) =
-        managers(&fixture, vec![Arc::new(FakeHarness::new())]).await;
-    let journal: Arc<dyn Journal> =
-        Arc::new(SqliteJournal::in_memory().await.expect("schedule journal"));
+    let (tracker, threads, _subagents, journal) =
+        managers_with_journal(&fixture, vec![Arc::new(FakeHarness::new())]).await;
     let open = |journal: Arc<dyn Journal>, threads: Arc<ThreadManager>| {
         crate::schedules::ScheduleService::open(
             journal,
