@@ -22093,9 +22093,10 @@ That accident was also the only thing that kept the tab current.
    diff that was read here and not for one kept from before. While they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
    and "Revert all" leaves it out and counts it. A file over the read limit is never shown: its one readable
    side would look like the whole change. The panel says so and draws no line, and Revert leaves the file as it
-   is, from the IDE as well and also one the turn created. A first load, or a reload after a revert, still switches Revert off until it lands.
-5. **A diff is read when it nears the view**, within one panel height, still four at a time over all that was asked
-   for: who scrolls on fast waits for a free place, and the newest go first. Until then the
+   is, from the IDE as well and also one the turn created. It is asked for once more with the next list, as it can
+   have grown only for a moment. A first load, or a reload after a revert, still switches Revert off until it lands.
+5. **A diff is read when it nears the view**, within one panel height, still four at a time on one connection, over all
+   comparisons: who scrolls on fast waits for a free place, and the newest go first. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
    IDE (`diffPages.ts`).
 6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes

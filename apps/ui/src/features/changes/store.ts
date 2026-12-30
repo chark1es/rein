@@ -156,37 +156,40 @@ export function showsListed(
   return file.after_etag === null && diff.after === null && !diff.binary;
 }
 
-/** How many diffs the Changes panel asks for at once, however fast somebody scrolls. */
+/** How many diffs are asked for at once on one connection, however fast somebody scrolls. */
 export const DIFF_CONCURRENCY = 4;
 
+/** The line for one connection: how many requests are open, and what sends the next. */
+export type DiffQueue = { open: number; next: () => void };
+
 /**
- * Loads diffs for `paths` in list order, at most `limit` at a time, handing
- * each to `onDiff` as it lands. A 300-file turn used to send 300 requests at
- * once down the one connection, ahead of everything else the app asked for.
- * A failed diff reads as `null`; `cancelled` stops further requests.
+ * Loads diffs for `paths` in list order, handing each to `onDiff` as it lands. All
+ * calls with one `queue` share its {@link DIFF_CONCURRENCY} places, and the last call
+ * has the line: what an earlier one still waited to send is not sent. A 300-file turn
+ * used to send 300 requests at once down the one connection, ahead of everything else
+ * the app asked for. A failed diff reads as `null`; `cancelled` stops further requests.
  */
-export async function loadDiffsBounded(
+export function loadDiffsBounded(
   paths: readonly string[],
   load: (path: string) => Promise<FsDiff | null>,
   onDiff: (path: string, diff: FsDiff | null) => void,
   cancelled: () => boolean,
-  limit: number,
-): Promise<void> {
-  let next = 0;
-  const worker = async () => {
-    while (next < paths.length && !cancelled()) {
-      const path = paths[next++] as string;
-      let diff: FsDiff | null;
-      try {
-        diff = await load(path);
-      } catch {
-        diff = null;
-      }
-      if (cancelled()) return;
-      onDiff(path, diff);
+  queue: DiffQueue,
+): void {
+  let at = 0;
+  queue.next = () => {
+    while (at < paths.length && queue.open < DIFF_CONCURRENCY && !cancelled()) {
+      const path = paths[at++] as string;
+      queue.open += 1;
+      const land = (diff: FsDiff | null) => {
+        queue.open -= 1;
+        if (!cancelled()) onDiff(path, diff);
+        queue.next();
+      };
+      load(path).then(land, () => land(null));
     }
   };
-  await Promise.all(Array.from({ length: Math.min(limit, paths.length) }, worker));
+  queue.next();
 }
 
 /** The comparison a revert always uses: the state just before the turn. */

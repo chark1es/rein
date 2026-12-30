@@ -5,7 +5,7 @@ import {
   CHANGES_SELECT_EVENT,
   type ChangesThread,
   canRevert,
-  DIFF_CONCURRENCY,
+  type DiffQueue,
   type FileRevert,
   loadDiffsBounded,
   loadFileDiff,
@@ -438,9 +438,9 @@ export function usePanelChanges(
     failed: new Map<string, number>(),
     /** The versions that a list was read again for, each once. */
     chased: new Set<string>(),
-    /** The requests without an answer, over all runs of the effect below. */
-    open: new Set<Promise<void>>(),
   });
+  /** Where the diffs of every comparison stand in line, for each connection. */
+  const line = useRef(new WeakMap<object, DiffQueue>());
   /** Reads on their way, by comparison and version: a longer list joins them. */
   const reads = useRef(new Map<string, { work: string; diff: Promise<FsDiff | null> }>());
   useEffect(() => {
@@ -454,10 +454,9 @@ export function usePanelChanges(
         read: new Map(),
         failed: new Map(),
         chased: new Set(),
-        open: new Set(),
       };
     }
-    const { read: done, failed, chased, open } = have.current;
+    const { read: done, failed, chased } = have.current;
     const files = new Map(listed.files.map((file) => [file.path, file]));
     for (const path of done.keys()) if (!files.has(path)) done.delete(path);
     // An etag names a file's bytes, but says nothing about HEAD's: a commit
@@ -520,20 +519,74 @@ export function usePanelChanges(
     setDiffsLoading(true);
     /** What the agent had done when each read here began. */
     const began = new Map<string, string>();
-    void loadDiffsBounded(
-      stale,
-      async (path) => {
-        const file = files.get(path);
-        const key = `${scope}\n${path}\n${file ? version(file) : ""}`;
-        const under = reads.current.get(key);
-        // One that began before the agent's last step may be older than it.
-        if (under?.work === now.current.work) {
-          began.set(path, under.work);
-          return under.diff;
+    let left = stale.length;
+    const onDiff = (path: string, diff: FsDiff | null) => {
+      const file = files.get(path);
+      if (diff && file) {
+        const since = began.get(path) ?? "";
+        const seen = JSON.stringify([path, file.after_etag, diff.after_etag]);
+        // Of a file too large to show the daemon names no version. The next list asks
+        // once more, as it can have grown only for a moment; then that is the answer.
+        const proven =
+          etags &&
+          (diff.too_large ? chased.has(seen) : showsListed(diff, file, { etags, asked: true }));
+        const passing = etags ? !proven : isRunning(since) || since !== now.current.work;
+        const key = keyOf(file);
+        if (key) rememberTurnDiff(key, diff, passing || diff.too_large);
+        if (proven || !etags) done.set(path, { version: version(file), passing, proven });
+        else {
+          // It moved after its list, which is behind now: both are read again. What
+          // was read before is not on screen any more, so it counts no longer.
+          done.delete(path);
+          failed.set(path, round);
+          if (!chased.has(seen)) {
+            chased.add(seen);
+            if (!diff.too_large) {
+              chasing.current = true;
+              setRecheck((value) => value + 1);
+            }
+          }
         }
-        // Scrolling on starts this again, while what was asked before is still open.
-        while (!cancelled && open.size >= DIFF_CONCURRENCY) await Promise.race(open);
-        if (cancelled) return null;
+      } else failed.set(path, round);
+      const readFor = file ? versionOf(file) : "";
+      setKept((current) => {
+        if (current.scope !== scope) return current;
+        // A failed read never takes away a diff that is on screen, which then
+        // stays the one of the version it was read for.
+        if (!diff && path in current.diffs) return current;
+        const isSame = sameDiff(current.diffs[path], diff);
+        if (isSame && current.versions[path] === readFor) return current;
+        return {
+          scope,
+          diffs: isSame ? current.diffs : { ...current.diffs, [path]: diff },
+          versions: { ...current.versions, [path]: readFor },
+        };
+      });
+      left -= 1;
+      if (left === 0) setDiffsLoading(false);
+    };
+    const keyFor = (path: string) => {
+      const file = files.get(path);
+      return `${scope}\n${path}\n${file ? version(file) : ""}`;
+    };
+    // One on its way has its place already. One that began before the agent's last
+    // step may be older than it, and is asked for again.
+    const waiting = stale.filter((path) => {
+      const under = reads.current.get(keyFor(path));
+      if (under?.work !== now.current.work) return true;
+      began.set(path, under.work);
+      const land = (diff: FsDiff | null) => {
+        if (!cancelled) onDiff(path, diff);
+      };
+      under.diff.then(land, () => land(null));
+      return false;
+    });
+    const queue = line.current.get(owner.client) ?? { open: 0, next: () => undefined };
+    line.current.set(owner.client, queue);
+    loadDiffsBounded(
+      waiting,
+      (path) => {
+        const key = keyFor(path);
         const { work: since } = now.current;
         began.set(path, since);
         const reading = {
@@ -542,58 +595,15 @@ export function usePanelChanges(
         };
         reads.current.set(key, reading);
         const over = () => {
-          open.delete(ended);
           if (reads.current.get(key) === reading) reads.current.delete(key);
         };
-        const ended = reading.diff.then(over, over);
-        open.add(ended);
+        reading.diff.then(over, over);
         return reading.diff;
       },
-      (path, diff) => {
-        const file = files.get(path);
-        if (diff && file) {
-          const since = began.get(path) ?? "";
-          // There is nothing to wait for in a file that is too large to show.
-          const proven =
-            etags && (diff.too_large || showsListed(diff, file, { etags, asked: true }));
-          const passing = etags ? !proven : isRunning(since) || since !== now.current.work;
-          const key = keyOf(file);
-          if (key) rememberTurnDiff(key, diff, passing);
-          if (proven || !etags) done.set(path, { version: version(file), passing, proven });
-          else {
-            // It moved after its list, which is behind now: both are read again. What
-            // was read before is not on screen any more, so it counts no longer.
-            done.delete(path);
-            failed.set(path, round);
-            const seen = JSON.stringify([path, file.after_etag, diff.after_etag]);
-            if (!chased.has(seen)) {
-              chased.add(seen);
-              chasing.current = true;
-              setRecheck((value) => value + 1);
-            }
-          }
-        } else failed.set(path, round);
-        const readFor = file ? versionOf(file) : "";
-        setKept((current) => {
-          if (current.scope !== scope) return current;
-          // A failed read never takes away a diff that is on screen, which then
-          // stays the one of the version it was read for.
-          if (!diff && path in current.diffs) return current;
-          const isSame = sameDiff(current.diffs[path], diff);
-          if (isSame && current.versions[path] === readFor) return current;
-          return {
-            scope,
-            diffs: isSame ? current.diffs : { ...current.diffs, [path]: diff },
-            versions: { ...current.versions, [path]: readFor },
-          };
-        });
-      },
+      onDiff,
       () => cancelled,
-      // Each at once: it joins its request, or stands in line for one in this order.
-      stale.length,
-    ).then(() => {
-      if (!cancelled) setDiffsLoading(false);
-    });
+      queue,
+    );
     return () => {
       cancelled = true;
     };
