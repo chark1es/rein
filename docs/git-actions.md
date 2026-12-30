@@ -377,7 +377,12 @@ reason and the same chain.
 
 Every listed path has a checkbox, all on. Taking some out commits only the
 rest, and **Generate** describes only those. A path listed as both staged and
-unstaged is one choice.
+unstaged is one choice. The choice belongs to the branch it was made on: once a
+fresh status names another one, every file is ticked again. It goes along to a
+branch rein makes for the same changes.
+
+A commit forgets the message and the choice it was sent with. What you type
+while it runs is kept for the next one.
 
 - Without **Include unstaged changes** only the staged files are on offer.
 - A commit of chosen files takes each file whole (`git commit --only`), so a

@@ -788,6 +788,61 @@ describe("what the panel sends is what it shows", () => {
     expect(sent("git_push")).toEqual([]);
   });
 
+  it("leaves a file out only on the branch where it was unchecked", async () => {
+    const list = (...paths: string[]) => ({ count: paths.length, paths, truncated: false });
+    now = { ...AT, staged: list("a.ts", "b.ts"), unstaged: list(), staged_renames: [] };
+    renderActions();
+    await screen.findByText("a.ts");
+    fireEvent.click(box("Staged", "a.ts"));
+    expect(box("Staged", "a.ts").checked).toBe(false);
+
+    // A read that fails, and one with no branch checked out, say nothing about it.
+    request.mockRejectedValueOnce(new Error("git timed out"));
+    fireEvent.click(button("Refresh git status"));
+    await screen.findByText("git timed out");
+    const main = now;
+    now = { ...main, branch: null };
+    fireEvent.click(button("Refresh git status"));
+    await screen.findByText(/detached HEAD/);
+    now = main;
+    fireEvent.click(button("Refresh git status"));
+    await waitFor(() => expect(button("Push").disabled).toBe(false));
+    expect(box("Staged", "a.ts").checked).toBe(false);
+
+    // Another branch, switched outside rein: the same path is another change.
+    now = { ...main, branch: "other", head_commit: LATER };
+    await changed();
+    await screen.findByText(/on another branch now/);
+    expect(box("Staged", "a.ts").checked).toBe(false);
+    fireEvent.click(button("Look again"));
+    await waitFor(() => expect(box("Staged", "a.ts").checked).toBe(true));
+    fireEvent.change(screen.getByLabelText("Commit message"), { target: { value: "Mine" } });
+    await waitFor(() => expect(button("Commit").disabled).toBe(false));
+    fireEvent.click(button("Commit"));
+    await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
+    expect(sent("git_commit")[0].paths).toBeNull();
+  });
+
+  it("keeps a message written while the commit before it ran", async () => {
+    let land: () => void = () => undefined;
+    const landed = new Promise<void>((resolve) => {
+      land = resolve;
+    });
+    const answer = request.getMockImplementation() as (body: unknown) => Promise<unknown>;
+    request.mockImplementation(async (body: { type: string }) => {
+      if (body.type === "git_commit") await landed;
+      return answer(body);
+    });
+    await shown();
+    const field = screen.getByLabelText("Commit message") as HTMLTextAreaElement;
+    fireEvent.click(button("Commit"));
+    await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
+    fireEvent.change(field, { target: { value: "The next one" } });
+    await act(async () => land());
+    await waitFor(() => expect(pushToast).toHaveBeenCalled());
+    expect(field.value).toBe("The next one");
+  });
+
   it("pins nothing it was not told by an older daemon", async () => {
     now = STATUS;
     await shown();

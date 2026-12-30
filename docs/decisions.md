@@ -22545,6 +22545,10 @@ workspaces to keep this feature running.
    from the menu's button is decided when the pointer comes onto it. Lost
    pointer capture ends nothing: a touch loses it before its click, and the
    release or the cancel that always follows ends the press.
+8. **A commit takes only what it was sent with.** Its draft is cleared field by
+   field: a message changed since the press stays, the files left out of this
+   commit do not. Those belong to a workspace and branch, and are dropped on a
+   fresh status that names another branch, never on an old or missing one.
 
 Rejected: taking a newer status into an open question and saying so
 afterwards, because a press can already be on its way; and holding every
