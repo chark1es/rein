@@ -28,7 +28,7 @@ struct Forge {
     pulls: Vec<Pull>,
     /// Every write, in order: `merge 1`, `base 2 main`.
     writes: Vec<String>,
-    disconnect: Option<tokio::sync::watch::Sender<()>>,
+    disconnect: Option<tokio::sync::watch::Sender<bool>>,
     reviews_missing: Option<u32>,
 }
 
@@ -78,7 +78,7 @@ impl Respond for FakeGitHub {
                 forge.writes.push(format!("merge {number}"));
                 forge.pull(number).merged = true;
                 if let Some(session) = forge.disconnect.take() {
-                    session.send_replace(());
+                    session.send_replace(true);
                 }
                 answer(json!({"merged": true, "sha": sha(number + 100)}))
             }

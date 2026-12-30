@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::task::JoinHandle;
 
 use crate::jira::into_proto;
-use crate::server::Connection;
+use crate::server::{AppState, Connection, SessionOrigin, record_audit};
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
@@ -128,7 +128,7 @@ pub(super) async fn handle(
         }),
         ClientRequest::JiraSetProjectBinding { project_id, choice } => {
             if choice.is_some() {
-                check_project(conn, &project_id).await?;
+                check_project(&conn.state, &project_id).await?;
             }
             let binding = jira
                 .set_binding(&project_id, choice.as_ref())
@@ -144,14 +144,25 @@ pub(super) async fn handle(
                 bindings: jira.bindings(),
             })
         }
+        other => write(&conn.state, &conn.origin, other).await,
+    }
+}
+
+pub(super) async fn write(
+    state: &AppState,
+    origin: &SessionOrigin,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    let jira = &state.jira;
+    match request {
         ClientRequest::JiraCreateIssue {
             expected,
             project_id,
             issue,
             issue_type,
         } => {
-            check_project(conn, &project_id).await?;
-            let projects = conn.state.projects.list().await;
+            check_project(state, &project_id).await?;
+            let projects = state.projects.list().await;
             let created = jira
                 .create_issue(
                     &projects,
@@ -162,7 +173,9 @@ pub(super) async fn handle(
                 )
                 .await
                 .map_err(into_proto)?;
-            conn.audit(
+            record_audit(
+                state,
+                origin,
                 "jira.issue_created",
                 Some("jira_issue"),
                 Some(&created.summary.key),
@@ -178,12 +191,14 @@ pub(super) async fn handle(
             issue_id,
             update,
         } => {
-            let projects = conn.state.projects.list().await;
+            let projects = state.projects.list().await;
             let issue = jira
                 .update_issue(&projects, &account_id, &issue_id, &update)
                 .await
                 .map_err(into_proto)?;
-            conn.audit(
+            record_audit(
+                state,
+                origin,
                 "jira.issue_updated",
                 Some("jira_issue"),
                 Some(&issue.summary.key),
@@ -205,7 +220,7 @@ pub(super) async fn handle(
             issue_id,
             transition_id,
         } => {
-            let projects = conn.state.projects.list().await;
+            let projects = state.projects.list().await;
             let (issue, _) = jira
                 .move_issue(
                     &projects,
@@ -215,7 +230,9 @@ pub(super) async fn handle(
                 )
                 .await
                 .map_err(into_proto)?;
-            conn.audit(
+            record_audit(
+                state,
+                origin,
                 "jira.issue_moved",
                 Some("jira_issue"),
                 Some(&issue.summary.key),
@@ -232,12 +249,14 @@ pub(super) async fn handle(
             body,
             visibility,
         } => {
-            let projects = conn.state.projects.list().await;
+            let projects = state.projects.list().await;
             let (issue, comment) = jira
                 .comment(&projects, &account_id, &issue_id, &body, visibility)
                 .await
                 .map_err(into_proto)?;
-            conn.audit(
+            record_audit(
+                state,
+                origin,
                 "jira.issue_comment",
                 Some("jira_issue"),
                 Some(&issue.key),
@@ -257,8 +276,8 @@ fn accounts(conn: &Connection) -> ResponseBody {
 }
 
 /// Refuses a project that is no longer on this computer.
-async fn check_project(conn: &Connection, project_id: &str) -> Result<(), ProtoError> {
-    let projects = conn.state.projects.list().await;
+async fn check_project(state: &AppState, project_id: &str) -> Result<(), ProtoError> {
+    let projects = state.projects.list().await;
     if projects.iter().any(|project| project.id == project_id) {
         return Ok(());
     }

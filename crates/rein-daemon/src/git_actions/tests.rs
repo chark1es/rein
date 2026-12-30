@@ -4565,6 +4565,31 @@ fn a_hook_replacing_a_staged_empty_file_with_intent_to_add_keeps_its_intent() {
 
 #[cfg(unix)]
 #[test]
+fn staged_only_rejection_offers_the_empty_blob_a_hook_replaced_with_intent_to_add() {
+    let repo = Repo::new();
+    let backups = tempfile::tempdir().unwrap();
+    repo.write("empty", "");
+    repo.git(&["add", "empty"]);
+    install_hook(
+        &repo,
+        "pre-commit",
+        "git rm -q --cached empty && git add -N empty; exit 1",
+    );
+    let error = commit_pinned(
+        repo.path(),
+        "Rejected",
+        false,
+        None,
+        None,
+        Some(backups.path()),
+    )
+    .unwrap_err();
+    assert_eq!(repo.git(&["diff", "--name-only"]), "empty");
+    assert!(error.to_string().contains("GIT_INDEX_FILE="), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_rejected_commit_that_resets_head_keeps_the_original_partial_staging() {
     for include_unstaged in [true, false] {
         let repo = Repo::new();
