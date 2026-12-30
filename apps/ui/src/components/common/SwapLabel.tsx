@@ -36,3 +36,12 @@ export function SwapLabel({
     </span>
   );
 }
+
+/**
+ * The same for words that wrap: a hint or a note that says something else once
+ * an answer is in. It is as tall as the longest of `texts`, so nothing under it
+ * moves when it changes.
+ */
+export function SwapText({ texts, on }: { texts: readonly string[]; on: number | boolean }) {
+  return <SwapLabel labels={texts} on={on} className="q-swap-lines" />;
+}

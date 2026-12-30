@@ -2847,6 +2847,9 @@ class MockDaemon {
   private limitHistory: LimitStatus[] = [];
   private proxyProfiles: ProxyProfile[] = [];
   private harnessVersions: HarnessVersionInfo[] = mockHarnessVersions();
+  /** Outside agents (Labs) and phone alerts, off as on a new computer. */
+  private outsideAgents = false;
+  private agentAlerts = false;
   private acpAgents: AcpAgent[] = [];
   /** Full configurations; only the admin get request returns these. */
   private acpSpecs = new Map<string, AcpAgentSpec>();
@@ -3797,6 +3800,14 @@ class MockDaemon {
         this.ok(frame.id, {
           type: "guest_settings",
           settings: { enabled: this.guestLinksEnabled },
+        });
+        return;
+      case "get_agent_alert_settings":
+      case "set_agent_alert_settings":
+        if (body.type === "set_agent_alert_settings") this.agentAlerts = body.enabled;
+        this.ok(frame.id, {
+          type: "agent_alert_settings",
+          settings: { enabled: this.agentAlerts },
         });
         return;
       case "get_thread_lifecycle_settings":
@@ -6547,6 +6558,22 @@ class MockDaemon {
           shared_to: current.shared_to.filter((machine) => machine !== request.machine),
         };
         this.ok(id, { type: "ack" });
+        return;
+      }
+      case "outside_agent_settings":
+      case "set_outside_agent_settings_enabled": {
+        if (request.type === "set_outside_agent_settings_enabled") {
+          this.outsideAgents = request.enabled;
+        }
+        this.ok(id, { type: "outside_agent_settings", settings: { enabled: this.outsideAgents } });
+        return;
+      }
+      case "list_outside_agents": {
+        this.ok(id, { type: "outside_agents", agents: [], mcp_url: "http://127.0.0.1:8797/mcp" });
+        return;
+      }
+      case "list_outside_agent_sign_ins": {
+        this.ok(id, { type: "outside_agent_sign_ins", sign_ins: [] });
         return;
       }
       case "agent_tools": {

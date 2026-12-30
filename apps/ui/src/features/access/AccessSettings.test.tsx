@@ -126,14 +126,14 @@ afterEach(() => {
 describe("the Sharing & access page", () => {
   it("names a connected agent and its level", async () => {
     render(<AccessSettings />);
-    expect(await screen.findByText("Claude Code")).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Revoke Claude Code" })).toBeTruthy();
     expect(document.body.textContent).toContain("Read only");
     expect(document.body.textContent).toContain("nothing changes");
   });
 
   it("copies the outside-agent URL", async () => {
     render(<AccessSettings />);
-    await screen.findByText("Claude Code");
+    await screen.findByRole("button", { name: "Revoke Claude Code" });
     fireEvent.click(screen.getByRole("button", { name: "Copy the outside-agent MCP URL" }));
     await waitFor(() =>
       expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
@@ -173,7 +173,7 @@ describe("the Sharing & access page", () => {
 
   it("revokes an agent after confirmation", async () => {
     render(<AccessSettings />);
-    await screen.findByText("Claude Code");
+    await screen.findByRole("button", { name: "Revoke Claude Code" });
     fireEvent.click(screen.getByRole("button", { name: "Revoke Claude Code" }));
     const confirm = screen.getAllByRole("button", { name: "Revoke" }).at(-1);
     expect(confirm).toBeTruthy();
@@ -343,6 +343,23 @@ describe("rein's tools when no computer answers", () => {
     await waitFor(() => expect(group.textContent).toContain("unexpected request"));
     expect(group.querySelector("[aria-busy='true'], [data-slot='skeleton']")).toBeNull();
     expect(screen.getAllByRole("button", { name: "Try again" }).length).toBeGreaterThan(0);
+  });
+});
+
+describe("the outside agents of a computer that cannot say", () => {
+  it("says why and offers another read, never a placeholder that stays", async () => {
+    setAccessRequesterForTests((body) =>
+      body.type === "mcp" && body.request.type === "outside_agent_settings"
+        ? Promise.reject(new Error("This rein does not know that request."))
+        : ok({ type: "ack" }),
+    );
+    render(<AccessSettings />);
+    const group = (await screen.findByRole("heading", { name: "Outside agents" })).closest(
+      ".q-group",
+    ) as HTMLElement;
+    expect(group.textContent).toContain("This rein does not know that request.");
+    expect(group.querySelector("button")?.textContent).toBe("Try again");
+    await waitFor(() => expect(document.querySelector("[aria-busy='true']")).toBeNull());
   });
 });
 

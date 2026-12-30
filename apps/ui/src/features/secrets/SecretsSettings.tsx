@@ -106,32 +106,37 @@ function ComputerSecrets({ client }: { client: ReinClient }) {
         </div>
       </div>
 
-      <div className="q-group">
-        <h2>{t("settings.references")}</h2>
-        <p className="desc">{t("settings.referencesBody")}</p>
-        <ReferenceTest client={client} disabled={!status} />
-      </div>
-
-      <div className="q-group">
-        <h2>{t("settings.cards")}</h2>
-        <p className="desc">{t("settings.cardsBody")}</p>
-        {status?.files_problem ? (
-          <p className="q-secret-off" role="status">
-            {t("settings.filesOff")}
-            <span className="why">{status.files_problem}</span>
-          </p>
-        ) : null}
-        {status && !status.files_problem ? (
-          <div className="q-field">
-            <div className="lab">
-              <div className="t">{t("settings.liveFiles")}</div>
-            </div>
-            <div className="ctl q-num">
-              {t("settings.liveFilesCount", { count: status.delivered_files })}
-            </div>
+      {/* Under a list whose length only the computer knows: they come with it. */}
+      {loading && !status ? null : (
+        <>
+          <div className="q-group">
+            <h2>{t("settings.references")}</h2>
+            <p className="desc">{t("settings.referencesBody")}</p>
+            <ReferenceTest client={client} disabled={!status} />
           </div>
-        ) : null}
-      </div>
+
+          <div className="q-group">
+            <h2>{t("settings.cards")}</h2>
+            <p className="desc">{t("settings.cardsBody")}</p>
+            {status?.files_problem ? (
+              <p className="q-secret-off" role="status">
+                {t("settings.filesOff")}
+                <span className="why">{status.files_problem}</span>
+              </p>
+            ) : null}
+            {status && !status.files_problem ? (
+              <div className="q-field">
+                <div className="lab">
+                  <div className="t">{t("settings.liveFiles")}</div>
+                </div>
+                <div className="ctl q-num">
+                  {t("settings.liveFilesCount", { count: status.delivered_files })}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </>
+      )}
     </>
   );
 }

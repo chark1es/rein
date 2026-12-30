@@ -537,6 +537,21 @@ describe("thread group writes across computers (ADR-145)", () => {
     expect(groups.pendingGroupWrites()).toEqual([]);
   });
 
+  it("lets go of a waiting pin once its thread was settled by hand, even before the sync runs", async () => {
+    setStatus("laptop", "offline");
+    await groups.pinThreadGroup(group(), group().members, true);
+    expect(groups.pendingGroupWrites()).toHaveLength(1);
+    // The laptop is back, still listing its member unpinned in the group, and
+    // the person settles it. The waiting pin would open it again.
+    later();
+    await laptopBack();
+    expect(await store.settleThread(`t_lap@@${LAPTOP}`)).toBe(true);
+    runSync();
+    await settle();
+    expect(pinsTo("laptop")).toEqual([]);
+    expect(groups.pendingGroupWrites()).toEqual([]);
+  });
+
   describe("an ungroup the laptop missed", () => {
     beforeEach(async () => {
       setStatus("laptop", "offline");

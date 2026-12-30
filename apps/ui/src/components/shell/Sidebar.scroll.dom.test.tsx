@@ -31,6 +31,7 @@ const fake = vi.hoisted(() => {
 });
 
 vi.mock("@/lib/client/config", () => ({
+  MOCK_ALLOWED: false,
   createClientFromEnv: () => fake.client,
   readBootConfig: () => ({ remote: false }),
 }));

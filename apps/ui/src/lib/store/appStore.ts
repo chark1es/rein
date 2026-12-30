@@ -54,6 +54,7 @@ import type {
   WorktreeRequest,
 } from "@/gen";
 import { isTurnRunning } from "@/lib/agent";
+import { setBounded } from "@/lib/boundedMap";
 import type { ReinClient, ResponseOf } from "@/lib/client/client";
 import {
   isTransientEvent,
@@ -5539,23 +5540,22 @@ export function inThreadTurn<T>(threadIds: readonly ThreadId[], run: () => Promi
   );
 }
 
-/** What replaces a group's pin or unpin still waiting for the thread's computer. */
+/** What decides a thread's pin, over a group's older pin or unpin still waiting to go. */
 const PLACES_PIN: ReadonlySet<ThreadActionKind> = new Set<ThreadActionKind>([
   "pin",
   "unpin",
   "settle",
   "archive",
 ]);
-type PinPlaced = (threadId: ThreadId, pressedAt: number) => void;
-const pinPlacedListeners = new Set<PinPlaced>();
+const pinsPlaced = new Map<ThreadId, number>();
+const PINS_PLACED_MAX = 200;
 
 /**
- * Hears of each thread whose computer took an action that decides its pin, by
- * its fixed id, with when it was pressed.
+ * When the newest such action a thread's computer took from this device was
+ * pressed, or null; `id` is the thread's fixed one.
  */
-export function onPinPlaced(listener: PinPlaced): () => void {
-  pinPlacedListeners.add(listener);
-  return () => pinPlacedListeners.delete(listener);
+export function pinPlacedAt(id: ThreadId): number | null {
+  return pinsPlaced.get(id) ?? null;
 }
 
 /**
@@ -5576,7 +5576,7 @@ function placeThread(
   const ask = async () => {
     const answer = await askThread(fixed, label, body, how.report);
     if (answer === "accepted" && PLACES_PIN.has(label)) {
-      for (const listener of pinPlacedListeners) listener(fixed, pressedAt);
+      setBounded(pinsPlaced, fixed, pressedAt, PINS_PLACED_MAX);
     }
     return answer;
   };

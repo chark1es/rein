@@ -7,7 +7,7 @@ import { useComposerBox, useComposerEditor } from "@/components/thread/useCompos
 import type { ThreadSummary } from "@/gen";
 import type { ComposerReference } from "@/lib/composerReferences";
 import { ensureNamespaces } from "@/lib/i18n";
-import { getState, store } from "@/lib/store/appStore";
+import { emptySlice, getState, store } from "@/lib/store/appStore";
 import { scopedThreadId } from "@/lib/store/machines";
 
 const actions = vi.hoisted(() => ({
@@ -681,7 +681,7 @@ describe("range action", () => {
       threads: { a1: mixed[0] as ThreadSummary, a3: mixed[2] as ThreadSummary },
       elsewhere: {
         ...state.elsewhere,
-        [LAPTOP]: { ...(state.elsewhere[LAPTOP] ?? {}), threads: { a2: laptopRow } } as never,
+        [LAPTOP]: { ...emptySlice(), threads: { a2: laptopRow } },
       },
     });
     const parts = partitionThreads(mixed, { now: Date.now(), workingSection: false });

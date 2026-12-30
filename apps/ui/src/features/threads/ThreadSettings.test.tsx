@@ -423,3 +423,29 @@ describe("the groups while the computer is asked (ADR-299)", () => {
     expect(shape()).toEqual(loading);
   });
 });
+
+describe("Auto-settle while the computer is asked (ADR-299)", () => {
+  it("has every row it will have, none of them usable", async () => {
+    let answer: () => void = () => undefined;
+    const asked = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    mock.request.mockImplementation(async () => {
+      await asked;
+      return { type: "thread_lifecycle_settings", settings: stored };
+    });
+    const { container } = render(<AutoSettleSettings />);
+    const rows = () =>
+      [...container.querySelectorAll(".q-field")].map((row) => [
+        row.querySelector(".t")?.textContent,
+        row.querySelector(".ctl")?.childElementCount,
+      ]);
+    const held = rows();
+    expect(held).toHaveLength(4);
+    expect(container.querySelector(".q-group")?.hasAttribute("inert")).toBe(true);
+    expect(screen.queryByRole("switch")).toBeNull();
+    await act(async () => answer());
+    await screen.findByRole("switch", { name: "Settle inactive threads" });
+    expect(rows()).toEqual(held);
+  });
+});

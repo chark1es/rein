@@ -1475,10 +1475,19 @@ function ComputerProviders({ part }: { part: SettingsComputer }) {
       key={storeGeneration(store)}
     >
       <ComputerProxy />
-      <TextGenerationScope part={part}>
-        <ComputerGenerators hostName={part.computer.name} />
-      </TextGenerationScope>
+      <GeneratorsBelow part={part} />
     </ProxyScope.Provider>
+  );
+}
+
+/** The generators stand under the profiles, so they come once those are known (ADR-299). */
+function GeneratorsBelow({ part }: { part: SettingsComputer }) {
+  const known = useProxyStore().useProxy((state) => state.loaded || state.profiles.length > 0);
+  if (!known) return null;
+  return (
+    <TextGenerationScope part={part}>
+      <ComputerGenerators hostName={part.computer.name} />
+    </TextGenerationScope>
   );
 }
 
@@ -1490,6 +1499,7 @@ function ComputerProxy() {
   const profiles = proxy.useProxy((state) => state.profiles);
   const selectedId = proxy.useProxy((state) => state.selectedId);
   const loading = proxy.useProxy((state) => state.loading);
+  const loaded = proxy.useProxy((state) => state.loaded);
   const error = proxy.useProxy((state) => state.error);
   const saveError = proxy.useProxy((state) => state.saveError);
   const errorMessage = useRef<HTMLParagraphElement>(null);
@@ -1512,7 +1522,8 @@ function ComputerProxy() {
     [profiles, selectedId],
   );
 
-  if (loading && profiles.length === 0) {
+  // Also before the read starts: "no profile" is said once it is known.
+  if ((loading || (!loaded && connection === "online")) && profiles.length === 0) {
     return (
       <div className="q-group">
         <h2>CLIProxyAPI</h2>
