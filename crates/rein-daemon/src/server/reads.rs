@@ -1,6 +1,49 @@
 //! Bounded work admitted after the handshake, scope and host checks.
 use super::*;
 
+// A timed-out syscall may still be in the kernel. Bound those workers
+// across connections and keep them out of Tokio's shutdown path.
+static FILES: Semaphore = Semaphore::const_new(8);
+static FOLDERS: Semaphore = Semaphore::const_new(4);
+static ROOTS: Semaphore = Semaphore::const_new(8);
+const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn read_timeout() -> ProtoError {
+    ProtoError::new(
+        ProtoErrorCode::RateLimited,
+        "The filesystem did not respond in time.",
+        "Check the drive or network mount and try again.",
+    )
+}
+
+async fn bounded_read<T: Send + 'static>(
+    slots: &'static Semaphore,
+    work: impl FnOnce() -> Result<T, ProtoError> + Send + 'static,
+) -> Result<T, ProtoError> {
+    let slot = tokio::time::timeout(std::time::Duration::from_millis(500), slots.acquire())
+        .await
+        .map_err(|_| {
+            ProtoError::plain(
+                ProtoErrorCode::RateLimited,
+                "Too many filesystem reads in progress. Try again.",
+            )
+        })?
+        .expect("read limits stay open");
+    let (send, receive) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("rein-read".into())
+        .spawn(checked_worker(move || {
+            let _slot = slot;
+            if !send.is_closed() {
+                let _ = send.send(check_effect().and_then(|()| work()));
+            }
+        }))
+        .map_err(|error| ProtoError::plain(ProtoErrorCode::Internal, error.to_string()))?;
+    receive
+        .await
+        .map_err(|_| ProtoError::plain(ProtoErrorCode::Internal, "Filesystem reader stopped."))?
+}
+
 async fn file(
     state: &AppState,
     origin: &SessionOrigin,
@@ -16,8 +59,9 @@ async fn file(
             path,
             bytes_base64,
             max_bytes,
-        } => fs_block(fs, move |fs| {
+        } => bounded_read(&FILES, move || {
             fs.read_with(&workspace, &path, bytes_base64, max_bytes, frame_limit)
+                .map_err(FsError::into_proto)
         })
         .await
         .map(|file| ResponseBody::FsFile { file }),
@@ -199,9 +243,17 @@ pub(super) struct Turn {
 }
 
 async fn real_root(workspace: String) -> Root {
-    tokio::task::spawn_blocking(move || std::fs::canonicalize(workspace).unwrap_or_default())
-        .await
-        .unwrap_or_default()
+    // On saturation assume overlap with every other operation.
+    tokio::time::timeout(
+        READ_WAIT,
+        bounded_read(&ROOTS, move || {
+            Ok(std::fs::canonicalize(workspace).unwrap_or_default())
+        }),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default()
 }
 
 async fn wait_for(before: Vec<Access>, root: &Root) {
@@ -793,11 +845,20 @@ impl Connection {
         let device = self.device_id().map(|id| id.as_str().to_owned());
         let limit = self.frame_limit();
 
+        let timed = matches!(
+            &body,
+            ClientRequest::FsRead { .. }
+                | ClientRequest::BrowseDirectories { .. }
+                | ClientRequest::FsFindFiles { .. }
+                | ClientRequest::FsBranches { .. }
+        );
+        let deadline = tokio::time::Instant::now() + READ_WAIT;
         tokio::spawn(async move {
             let _slot = slot;
             let access = tokio::select! {
                 biased;
                 _ = cancel.changed() => return,
+                _ = tokio::time::sleep_until(deadline), if timed => None,
                 access = async {
                     if let Some(previous) = previous {
                         let _ = previous.await;
@@ -812,6 +873,9 @@ impl Connection {
             // Once writing, a save finishes and is audited even if the socket goes away.
             let mut pending = None;
             let execute = async {
+                if timed && tokio::time::Instant::now() >= deadline {
+                    return Err(read_timeout());
+                }
                 gate.ready().await?;
                 match kind {
                     Kind::Read | Kind::Write => file(&state, &origin, device, limit, body).await,
@@ -823,11 +887,8 @@ impl Connection {
                             unreachable!()
                         };
                         let projects = state.projects.clone();
-                        tokio::task::spawn_blocking(move || projects.browse(path.as_deref()))
+                        bounded_read(&FOLDERS, move || projects.browse(path.as_deref()))
                             .await
-                            .map_err(|error| {
-                                ProtoError::plain(ProtoErrorCode::Internal, error.to_string())
-                            })?
                             .map(|listing| ResponseBody::Directories { listing })
                     }
                     Kind::Review | Kind::Listing => {
@@ -906,6 +967,7 @@ impl Connection {
             let outcome = tokio::select! {
                 biased;
                 _ = cancel.changed(), if !write => return,
+                _ = tokio::time::sleep_until(deadline), if timed => Err(read_timeout()),
                 result = checked_task(gate.permission(), execute) => result,
             };
 
@@ -1030,6 +1092,27 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn abandoned_reads_keep_the_worker_limit_until_the_syscall_returns() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let (started, wait) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let job = tokio::spawn(bounded_read(&SLOT, move || {
+            let _ = started.send(());
+            let _ = blocked.recv();
+            Ok(())
+        }));
+        wait.await.unwrap();
+        job.abort();
+        let _ = job.await;
+        assert_eq!(
+            bounded_read(&SLOT, || Ok(())).await.unwrap_err().code,
+            ProtoErrorCode::RateLimited
+        );
+        release.send(()).unwrap();
+        let _permit = SLOT.acquire().await.unwrap();
+    }
 
     #[tokio::test]
     async fn an_open_save_orders_nested_and_aliased_folders_only() {

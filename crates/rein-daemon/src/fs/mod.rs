@@ -424,7 +424,15 @@ impl FsService {
         } else {
             text_cap
         };
-        let bytes = read_bounded(&path, cap)?;
+        let (bytes, opened) = read_bounded(&path, cap)?;
+        if self.workspace(workspace)? != root
+            || resolve_inside(&root, rel, ResolveMode::Existing)? != path
+            || same_file::Handle::from_path(&path).ok().as_ref() != Some(&opened)
+        {
+            return Err(FsError::Conflict(
+                "The file changed while it was being read. Open it again.".into(),
+            ));
+        }
         // The size the response reports is the number of bytes the read
         // actually delivered, not the metadata sampled before it: a file that
         // shrank in between must not be described by its stale size.
@@ -1504,15 +1512,19 @@ fn entry_at(root: &Path, path: &Path) -> Option<FileEntry> {
 
 /// Reads at most `cap + 1` bytes, so callers can tell an over-limit file from
 /// one that fits without ever loading more than the cap into memory.
-fn read_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, FsError> {
+fn read_bounded(path: &Path, cap: u64) -> Result<(Vec<u8>, same_file::Handle), FsError> {
     use std::io::Read as _;
 
     let file = fs::File::open(path).map_err(|error| FsError::Io(error.to_string()))?;
+    let handle =
+        same_file::Handle::from_file(file).map_err(|error| FsError::Io(error.to_string()))?;
     let mut bytes = Vec::new();
-    file.take(cap.saturating_add(1))
+    handle
+        .as_file()
+        .take(cap.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| FsError::Io(error.to_string()))?;
-    Ok(bytes)
+    Ok((bytes, handle))
 }
 
 /// Bytes the response envelope around one file payload adds at most.
