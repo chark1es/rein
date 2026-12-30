@@ -1655,8 +1655,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // here or left behind. What it does not say already is handed back, by one window: one
   // that has the edit open, or after a while any other.
   const editedId = editing?.messageId ?? null;
+  // The messages that waited while this thread was open here.
+  const waited = useRef({ threadId: summary.thread_id, ids: new Set<string>() });
   useEffect(() => {
     if (!queueRows) return;
+    if (waited.current.threadId !== summary.thread_id) {
+      waited.current = { threadId: summary.thread_id, ids: new Set() };
+    }
+    const { ids } = waited.current;
+    for (const { message_id } of queueRows) ids.add(message_id);
     const isGone = (id: string) => !queueRows.some((item) => item.message_id === id);
     const place = [summary.host, summary.thread_id];
     const open = editedId !== null && isGone(editedId) ? editedId : null;
@@ -1677,7 +1684,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const sent = queuedEdits.read([...place, id])?.sent;
       const stop = whenSaid(summary.thread_id, sent, (said) => {
-        if (id === open) end(id, said);
+        // One that was gone already had its time: a window with the edit open took it.
+        if (id === open || !ids.has(id)) end(id, said);
         else timer = setTimeout(() => end(id, said), OPEN_ELSEWHERE_MS);
       });
       return () => {

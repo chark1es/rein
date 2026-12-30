@@ -8,9 +8,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Enough for three short Git runs on a busy computer.
+const CHECK_WAIT: Duration = Duration::from_secs(5);
+
 impl ProjectService {
-    /// The job still owns the destination until this returns. Spend only
-    /// half the shutdown wait on verification and leave the record on doubt.
+    /// The job still owns the destination until this returns. A check that
+    /// takes too long, or that a shutdown cuts short, leaves the folder and
+    /// its record for a retry.
     pub(super) async fn clean_failed_clone(
         &self,
         record: &Unfinished,
@@ -26,9 +30,8 @@ impl ProjectService {
             if !holds_only_git(path) {
                 return false;
             }
-            let budget = super::SHUTDOWN_CLONE_WAIT / 2;
-            let deadline = Instant::now() + budget;
-            let Ok(Some(expected)) = tokio::time::timeout(budget, pristine(record, url)).await
+            let deadline = Instant::now() + CHECK_WAIT;
+            let Ok(Some(expected)) = tokio::time::timeout(CHECK_WAIT, pristine(record, url)).await
             else {
                 return false;
             };

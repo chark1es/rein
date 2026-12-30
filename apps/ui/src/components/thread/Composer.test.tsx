@@ -3984,10 +3984,8 @@ describe("follow-up behaviour and queued messages", () => {
     const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
     editNewest("changed elsewhere");
     view.unmount();
-    vi.useFakeTimers();
+    // It started while no window was there, so none is waited for.
     render(showQueued({}, []));
-    act(() => void vi.advanceTimersByTime(1_100));
-    vi.useRealTimers();
     expect(textarea().value).toBe("changed elsewhere");
     expect(readThreadDraft(HOST, THREAD)).toBe("changed elsewhere");
     expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toBeNull();

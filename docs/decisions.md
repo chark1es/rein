@@ -3192,8 +3192,8 @@ and drops the last speed during it); nothing for 5 minutes stops it.
 `cancel_project_clone` also stops the transport helper and index-pack.
 The daemon removes only its own marked Git metadata when it is the sole
 entry and still matches the initial Git files (ADR-314), and an empty
-directory it created. Verification has one second. If it runs out of time,
-keep the folder and its record for a retry. Files already checked out may
+directory it created. Verification has five seconds. If it runs out of time,
+or a shutdown cuts it short, keep the folder and its record for a retry. Files already checked out may
 include someone’s work. If they remain, the cancelled snapshot carries an
 error and the app shows the folder and suggests cloning elsewhere. The
 request answers within about three seconds. A still-running reply is
@@ -3214,7 +3214,9 @@ and registration checks the directory identity again. A retry reclaims only
 an otherwise empty folder whose marked `.git` matches a fresh local Git
 initialization with the same templates, saved id and requested origin URL.
 Compare the bytes of HEAD, config, description, info/exclude and each hook.
-Allow Git's temporary unborn HEAD and optional standard fetch refspec.
+Allow Git's temporary unborn HEAD, the optional standard fetch refspec and the pack
+files of a download that was cut off, which nothing can point into yet. A clone that
+failed or was cancelled is checked the same way before its files go.
 Keep anything else and try the alternate name or ask for a different destination
 if the person chose this one. Startup drops records for folders known to be gone.
 
@@ -23325,7 +23327,8 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   say, also the ones from before typed again, are handed back: as the draft, which is stored at once, or in the stash
   beside one. Where nothing tells what the message said, as when it was removed, they are handed back too.
 - **The window that has the edit open hands it back.** One that only shows the thread waits a second longer and takes
-  what is left then, for the typing goes on in the other. Whichever does it takes the edit as it is stored at that
+  what is left then, for the typing goes on in the other. Where the message was gone before the thread was opened, it
+  does not wait. Whichever does it takes the edit as it is stored at that
   moment, never as it had read it. So one window hands it back, unless another had words that were not stored yet: it
   hands those back as well, and both texts are there. A prompt recalled over the edit is on screen alone, so it is
   handed back too, and stays in the box.
