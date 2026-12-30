@@ -450,15 +450,14 @@ describe("catching up once connected", () => {
     const rows = () => app.getState().logs.t1?.pending.map(({ text }) => text);
     expect(rows()).toContain("not sent");
     land();
-    await flush();
-    expect(app.getState().logs.t1).toMatchObject({ saved: true });
+    await vi.waitFor(() => expect(app.getState().logs.t1).toMatchObject({ saved: true }));
     // What the transcript has already is not shown beside it.
     expect(rows()).toEqual(["not sent"]);
     fake.answers.set("get_thread", () =>
       page("t1", [{ seq: 1, event: said("item_client_c_2") }], 41),
     );
     connect(ready());
-    await flush();
+    await vi.waitFor(() => expect(app.getState().logs.t1).toMatchObject({ nextSeq: 41 }));
     expect(app.getState().logs.t1?.saved).toBeUndefined();
     expect(rows()).toEqual(["not sent"]);
   });
