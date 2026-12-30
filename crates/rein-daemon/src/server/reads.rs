@@ -449,6 +449,7 @@ pub(super) fn busy(id: u64) -> String {
 // All requests which can wait on file order enter here or through Job.
 // Thread moves additionally require an account app or administrator.
 pub(super) struct Gate {
+    _request: Option<ActiveRequest>,
     state: AppState,
     origin: SessionOrigin,
     scope: rein_protocol::PairScope,
@@ -489,6 +490,12 @@ impl Gate {
             _ => None,
         };
         Ok(Self {
+            // Watches and downloads can live as long as the connection.
+            _request: if deferred(body) || Job::of(body).is_some() {
+                conn.state.track_request(body)
+            } else {
+                None
+            },
             state: conn.state.clone(),
             origin: conn.origin.clone(),
             scope: body.required_scope(),

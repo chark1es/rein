@@ -19,6 +19,11 @@ use super::{Inner, Record, SubagentError};
 pub(super) struct Places(Arc<Mutex<HashMap<ThreadId, usize>>>);
 
 impl Places {
+    pub(super) fn any_held(&self) -> bool {
+        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        !held.is_empty()
+    }
+
     fn held(&self, parent: &ThreadId) -> usize {
         let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         held.get(parent).copied().unwrap_or(0)
@@ -170,6 +175,11 @@ mod tests {
     async fn only_a_threads_own_unfinished_children_count() {
         let data = tempfile::tempdir().expect("data");
         let subagents = supervisor(data.path()).await;
+        assert!(!subagents.has_pending_work().await);
+        let place = subagents.inner.take_place(&parent()).await.unwrap();
+        assert!(subagents.has_pending_work().await);
+        drop(place);
+        assert!(!subagents.has_pending_work().await);
         for (id, state) in [
             ("sa_1", SubagentState::Starting),
             ("sa_2", SubagentState::Running),
@@ -194,6 +204,7 @@ mod tests {
         .await;
         let inner = &subagents.inner;
         assert_eq!(inner.active_places(&parent()).await, (None, 5));
+        assert!(subagents.has_pending_work().await);
         assert!(inner.take_place(&parent()).await.is_ok(), "no limit is set");
 
         limit_to(&subagents, 6).await;

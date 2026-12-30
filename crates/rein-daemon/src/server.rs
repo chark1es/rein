@@ -70,6 +70,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Shared state for the axum router.
 #[derive(Clone)]
 pub struct AppState {
+    /// Requests that may change state, including deferred writes (ADR-304).
+    pub(crate) active_requests: Arc<AtomicU64>,
     /// Thread manager and live sessions.
     pub manager: Arc<ThreadManager>,
     /// Delegated child threads and their budgets (ADR-038).
@@ -1001,6 +1003,26 @@ async fn secure_mcp_handler(State(state): State<AppState>, ws: WebSocketUpgrade)
     })
 }
 
+/// Covers the handoff from the connection to a worker, including time
+/// waiting for an earlier save. A cancelled request releases its count too.
+struct ActiveRequest(Arc<AtomicU64>);
+
+impl AppState {
+    fn track_request(&self, body: &ClientRequest) -> Option<ActiveRequest> {
+        if body.required_scope() == PairScope::View {
+            return None;
+        }
+        self.active_requests.fetch_add(1, Ordering::SeqCst);
+        Some(ActiveRequest(Arc::clone(&self.active_requests)))
+    }
+}
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Unauthenticated liveness response.
 pub async fn healthz(
     State(state): State<AppState>,
@@ -1010,15 +1032,32 @@ pub async fn healthz(
         return Json(json!({ "status": "ok", "version": crate::version() }));
     }
     let threads = state.manager.list_threads(&Default::default()).await.len();
-    let active_turns = state.manager.active_turn_count().await;
+    let (active_turns, session_work) = state.manager.active_turns_and_session_work().await;
     let running_installs = state.harness_versions.machine_installs().in_flight();
+    let open_terminals = state.terminals.running_count();
+    // Keep the actual turn count for diagnostics. A session can outlive
+    // its turn, and a clone or workflow command may have no turn at all.
+    let restart_idle = active_turns == 0
+        && !session_work
+        && running_installs == 0
+        && open_terminals == 0
+        && !state.subagents.has_pending_work().await
+        && !state.workflows.has_drivers()
+        && !state.schedules.starting_run()
+        && !state.projects.cloning()
+        && !state.import.importing()
+        && !state.host_updates.busy()
+        && !state.thread_starts.any_running()
+        && !state.message_sends.any_running()
+        && state.active_requests.load(Ordering::SeqCst) == 0;
     Json(json!({
         "status": "ok",
         "version": crate::version(),
         "threads": threads,
         "active_turns": active_turns,
         "running_installs": running_installs,
-        "open_terminals": state.terminals.running_count(),
+        "open_terminals": open_terminals,
+        "restart_idle": restart_idle,
         "uptime_ms": state.started.elapsed().as_millis() as u64,
     }))
 }
@@ -2988,6 +3027,7 @@ impl Connection {
             return Some(refused(timer, id, error));
         }
 
+        let _request = self.state.track_request(&body);
         // An action the client may send again after a dropped connection
         // runs once for its id (ADR-210).
         if let ClientRequest::Once { action_id, request } = body {
@@ -7112,8 +7152,7 @@ mod tests {
         assert_eq!(frames, [reply, pushed, after]);
     }
 
-    /// A daemon on a temporary data directory with one thread to append to.
-    async fn replay_fixture() -> (tempfile::TempDir, AppState, rein_protocol::ThreadId) {
+    async fn replay_daemon() -> (tempfile::TempDir, crate::daemon::BoundDaemon) {
         use rein_protocol::HostId;
 
         let data = tempfile::tempdir().expect("daemon dir");
@@ -7137,6 +7176,12 @@ mod tests {
             .await
             .expect("build daemon");
         let bound = daemon.bind().await.expect("bind daemon");
+        (data, bound)
+    }
+
+    /// A daemon on a temporary data directory with one thread to append to.
+    async fn replay_fixture() -> (tempfile::TempDir, AppState, rein_protocol::ThreadId) {
+        let (data, bound) = replay_daemon().await;
         let state = bound.app_state().clone();
         let thread = state
             .manager
@@ -7144,6 +7189,28 @@ mod tests {
             .await
             .expect("create thread");
         (data, state, thread.thread_id)
+    }
+
+    #[tokio::test]
+    async fn health_checks_for_a_deferred_forge_write_even_without_a_turn() {
+        let (_data, bound) = replay_daemon().await;
+        let mut state = bound.app_state().clone();
+        let (_server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let (conn, _rx) = replay_connection(&state, 4);
+        let request = ClientRequest::ForgeComment {
+            account_id: Some("acct_pr".into()),
+            repo,
+            number: 7,
+            body: "review".into(),
+        };
+        let write = reads::Gate::new(&conn, &request).unwrap();
+        let Json(busy) = healthz(State(state.clone()), Query(HashMap::new())).await;
+        assert_eq!(busy["active_turns"], 0);
+        assert_eq!(busy["restart_idle"], false);
+        drop(write);
+        let Json(idle) = healthz(State(state), Query(HashMap::new())).await;
+        assert_eq!(idle["restart_idle"], true);
     }
 
     #[tokio::test]

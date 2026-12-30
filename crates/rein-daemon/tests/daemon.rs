@@ -630,6 +630,49 @@ async fn healthz_reports_no_active_turns_when_idle() {
     assert_eq!(health["status"], "ok");
     assert_eq!(health["version"], rein_daemon::version());
     assert_eq!(health["active_turns"], 0);
+    assert_eq!(health["restart_idle"], true);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_background_agent_keeps_the_daemon_busy_after_its_turn_ends() {
+    use rein_harness::{HarnessEvent, NativeBackgroundTask};
+
+    let harness = FakeHarness::with_events(vec![
+        HarnessEvent::BackgroundWork {
+            tasks: vec![NativeBackgroundTask {
+                task_id: "review".into(),
+                kind: rein_protocol::WaitTaskKind::Agent,
+                label: None,
+            }],
+            wakeup_at: None,
+            crons: Vec::new(),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Default::default(),
+        },
+    ])
+    .with_resumable_sessions();
+    let daemon = boot_inner(ThreadManagerOptions::default(), harness, true).await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    create_with_host(&mut client, host, "review", HarnessKind::ClaudeCode).await;
+    client.wait_for_turn_completed().await;
+    let health: serde_json::Value = reqwest::get(format!("http://{}/healthz", daemon.addr))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["active_turns"], 0);
+    assert_eq!(health["restart_idle"], false);
+    assert!(
+        rein_daemon::update::check_daemon_idle(daemon.addr, false, false)
+            .await
+            .is_err()
+    );
     daemon.stop().await;
 }
 

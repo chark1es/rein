@@ -758,8 +758,9 @@ through so a headless `reind serve` and the desktop UI read the same value.
 
 The desktop SSH tunnel checks readiness with `GET /healthz?probe=1`. The daemon
 returns its status and version without visiting thread records. Plain `/healthz`
-still includes diagnostics. An older daemon ignores the query and the probe
-accepts its full answer.
+still includes diagnostics. Its optional `restart_idle` flag also accounts for work that
+outlives a turn, such as a background agent. An older daemon ignores the query and the
+probe accepts its full answer.
 
 Enabling binds a **dedicated wildcard listener** (`0.0.0.0:47810`, plus
 `[::]:47810` when the host has working IPv6) without restarting and without

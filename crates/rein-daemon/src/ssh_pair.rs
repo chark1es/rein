@@ -181,6 +181,7 @@ async fn wait_until_running(addr: SocketAddr, wait: Duration) -> Option<Running>
         if let DaemonState::Running {
             version,
             active_turns,
+            ..
         } = update::daemon_state(addr, false).await
         {
             return Some(Running {
@@ -1127,6 +1128,7 @@ mod tests {
         DaemonState::Running {
             version: Some(version.into()),
             active_turns: turns,
+            restart_idle: None,
         }
     }
 

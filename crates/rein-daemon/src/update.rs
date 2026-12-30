@@ -2190,6 +2190,8 @@ struct Health {
     version: Option<String>,
     #[serde(default)]
     active_turns: Option<usize>,
+    #[serde(default)]
+    restart_idle: Option<bool>,
 }
 
 /// What can be said about the daemon that owns an installation.
@@ -2203,6 +2205,8 @@ pub enum DaemonState {
         version: Option<String>,
         /// Turns in flight; `None` when the health response omits the field.
         active_turns: Option<usize>,
+        /// Newer daemons also check work that can outlive a turn.
+        restart_idle: Option<bool>,
     },
     /// Something is there (an active service or an open port) but it did not
     /// answer the health check. The guard fails closed.
@@ -2246,6 +2250,7 @@ pub async fn daemon_state(addr: SocketAddr, service_active: bool) -> DaemonState
         return DaemonState::Running {
             version: health.version,
             active_turns: health.active_turns,
+            restart_idle: health.restart_idle,
         };
     }
     if service_active || port_open(addr).await {
@@ -2263,11 +2268,17 @@ pub fn state_refusal(state: &DaemonState) -> Option<String> {
         DaemonState::Stopped => None,
         DaemonState::Running {
             active_turns: Some(0),
+            restart_idle: Some(false),
+            ..
+        } => Some("reind still has work a restart would interrupt".into()),
+        DaemonState::Running {
+            active_turns: Some(0),
             ..
         } => None,
         DaemonState::Running {
             version,
             active_turns: Some(turns),
+            ..
         } => Some(format!(
             "reind {} is running with {turns} active turn(s)",
             version.as_deref().unwrap_or("(unknown version)")
@@ -2275,6 +2286,7 @@ pub fn state_refusal(state: &DaemonState) -> Option<String> {
         DaemonState::Running {
             version,
             active_turns: None,
+            ..
         } => Some(format!(
             "reind {} is running but its health check does not report active turns",
             version.as_deref().unwrap_or("(unknown version)")
@@ -2299,15 +2311,17 @@ pub async fn check_daemon_idle(addr: SocketAddr, service_active: bool, force: bo
     let state = daemon_state(addr, service_active).await;
     if let Some(problem) = state_refusal(&state) {
         if !force {
-            bail!("{problem}; finish the turn, stop the service, or pass --force to update anyway");
+            bail!(
+                "{problem}. Wait for the work to finish, stop the service, or pass --force to update anyway"
+            );
         }
         println!("warning: {problem}; continuing because --force was passed");
         return Ok(());
     }
     if let DaemonState::Running { version, .. } = &state {
         match version {
-            Some(version) => println!("reind {version} is running and idle."),
-            None => println!("reind is running and idle."),
+            Some(version) => println!("reind {version} reports no active turns."),
+            None => println!("reind reports no active turns."),
         }
     }
     Ok(())
@@ -3482,6 +3496,7 @@ mod tests {
     fn a_health_report_without_turns_fails_closed() {
         let running = DaemonState::Running {
             version: Some("1.0.0".into()),
+            restart_idle: None,
             active_turns: Some(2),
         };
         assert!(
@@ -3491,12 +3506,14 @@ mod tests {
         );
         let unknown = DaemonState::Running {
             version: Some("1.0.0".into()),
+            restart_idle: None,
             active_turns: None,
         };
         assert!(state_refusal(&unknown).unwrap().contains("does not report"));
         assert!(
             state_refusal(&DaemonState::Running {
                 version: Some("1.0.0".into()),
+                restart_idle: None,
                 active_turns: Some(0),
             })
             .is_none()
@@ -3556,6 +3573,7 @@ mod tests {
     fn a_turn_that_starts_after_the_install_skips_the_restart() {
         let idle = DaemonState::Running {
             version: Some("1.0.0".into()),
+            restart_idle: None,
             active_turns: Some(0),
         };
         assert!(restart_skip_reason(&idle, false).is_none());
@@ -3563,12 +3581,14 @@ mod tests {
 
         let busy = DaemonState::Running {
             version: Some("1.0.0".into()),
+            restart_idle: None,
             active_turns: Some(1),
         };
         let reason = restart_skip_reason(&busy, false).expect("a started turn skips the restart");
         assert!(reason.contains("1 active turn"), "{reason}");
         let unknown = DaemonState::Running {
             version: Some("1.0.0".into()),
+            restart_idle: None,
             active_turns: None,
         };
         assert!(restart_skip_reason(&unknown, false).is_some());

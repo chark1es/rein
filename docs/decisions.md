@@ -6723,9 +6723,9 @@ skipped, never taken for "none".
 `takeover::decide`:
 
 - a leftover is stopped and this app's own daemon started: at once when it is idle, else in the
-  background once it is (polled every 15 s); the old daemon is used meanwhile. Idle means no turn, no
-  harness install and no terminal whose shell still runs, because only its tab's X ends a terminal
-  (ADR-258); a daemon that does not report one of them is judged by the others. A dev server therefore
+  background once it is (polled every 15 s). The old daemon is used meanwhile. A replacement needs
+  a confirmed idle report covering background work, turns, harness installs and terminals
+  whose shells still run (ADR-258), or ten quiet minutes for an older daemon (ADR-304). A dev server therefore
   keeps an old daemon until it is stopped or the app quits, which is better than ending it unasked. An
   update of a daemon in WSL checks the same before its restart. A missed answer is never taken for idle, at the first
   check or later: only an idle answer, a free port, or four silent checks in a row with the port
@@ -14556,7 +14556,9 @@ into a WSL computer were not translated.
    and resolves its actual loopback bind through the process's listening descriptors, independently
    of the desktop port. Unknown unit state defers changes. The committing shell rechecks the
    service identity before either restart or `service install`, which can itself restart the unit.
-   A fresh sample from the verified process must show zero turns and harness installs. A service
+   A fresh sample from the verified process must show zero turns and harness installs. Respect a
+   busy `restart_idle` report. Background upgrades of daemons without this field require ten
+   quiet minutes (ADR-304) and a fresh check of the same process after staging. A service
    moving from another port uses the in-distro socket so a Windows listener cannot speak for it.
    A pre-proof daemon without an install count requires separate per-distribution user confirmation
    after staging and a fresh zero turn count from that exact process. Automatic updates defer.
@@ -19925,9 +19927,8 @@ without a word.
    connection and gets no token. The app loads when the endpoint is known.
 6. **A slow login shell is asked twice**, 5 s and then 20 s. The daemon starts meanwhile with the last
    good answer (`login-env`, 0600, the allow-list only, for the same `$SHELL`, without an agent socket
-   that is gone). A late answer with another `PATH` restarts an idle sidecar once. Idle means no turn, no
-   install and no running terminal (ADR-258), which `/healthz` counts as `open_terminals`; a daemon that
-   does not say is judged by the other two.
+   that is gone). A late answer with another `PATH` can restart an idle sidecar once. ADR-304
+   covers which changes matter and how the daemon confirms it is idle.
 7. **Downloads.** `reind update`: no answer is brief while bytes are held, else tried once more. The app
    resumes with `Range`/`If-Range`, keeps a verified file across launches until a newer one is ready, and
    leaves a bundle that arrived but could not be used alone for 24 h in the background. A broken connection does not count.
@@ -22457,8 +22458,9 @@ the write and the publication it authorises succeed.
 Store the event kind, turn, prompt and rewind keys with the wire sequence in a separate table.
 Insert, update and delete triggers keep it in step with all writers, including earlier daemons. The
 existing thread and sequence index gives the order. Older events are projected on demand
-until background upkeep catches up. This lets a tail read, a fork or a reconnect decide which
-events to load without parsing discarded tool output.
+until background upkeep catches up. Upkeep advances past invalid JSON without writing a header
+or changing the event, so a replay still reports the damage. A tail read, a fork or a reconnect
+can decide which events to load without parsing discarded tool output.
 
 ### Consequences
 
@@ -22737,8 +22739,22 @@ content, and a broken interface update may never draw at all.
   incoming links stays in setup. A link opened very early may still reach a previous handler.
 - On desktop a saved environment for the same shell is usable immediately unless shell capture
   was disabled. Drop temporary AppImage paths before saving and when reading earlier files.
-  Refresh once with the longer deadline. A change to any effective override may restart a ready,
-  idle sidecar. A busy daemon keeps its environment until the next start.
+  Refresh once with the longer deadline. Compare effective overrides for a ready, idle sidecar,
+  ignoring fnm's per-shell PATH entries and a change of SSH agent while the old socket exists.
+  Keep the fresh answer for the next start even when no restart is needed or the daemon is busy.
+  Require explicit `restart_idle: true` from `/healthz` for an environment-only restart. Count
+  session holds (ADR-228), pending subagents, workflow drivers, scheduled starts, clones,
+  imports, updates and requests that may write alongside turns, installs and terminals.
+  This is an observation. It does not close admission between the probe and the stop.
+- A leftover sidecar (ADR-099) or a managed WSL daemon due for a background upgrade (ADR-179)
+  may predate `restart_idle`. Only when the field is absent, allow replacement after ten minutes
+  of zero reported turns, installs and terminals. This covers pauses between many agent turns,
+  though older reports cannot show background work or other connected clients. Poll every 15 s
+  on desktop and about once a minute in WSL. A busy or missing report, a version change, falling
+  uptime or a gap longer than two poll intervals resets the wait. WSL also checks turns and
+  installs on its five-second supervisor ticks and rechecks the same process after staging.
+  A missing install count there still requires user confirmation. An explicit busy answer never
+  expires. The separate rule for an unresponsive leftover is unchanged.
 - One wall-clock watcher serves every desktop window running rein and all SSH forwards. A clock
   adjustment can cause an extra connection check. Embedded browser pages receive no wake event.
 - The phone starts in the system appearance. A page that has painted its first screen can release

@@ -200,12 +200,14 @@ async fn agents_work_while_a_turn_or_a_background_agent_runs_and_nobody_is_asked
     })
     .await;
     assert!(manager.agents_working().await, "a background agent runs");
+    assert_eq!(manager.active_turns_and_session_work().await, (0, true));
     injector.emit(background(Vec::new(), Vec::new()));
     wait_for_waits(&manager, &thread_id, |waits, generation| {
         !waits.works_in_background(generation)
     })
     .await;
     assert!(!manager.agents_working().await);
+    assert_eq!(manager.active_turns_and_session_work().await, (0, false));
 
     // The gate holds this turn open.
     manager
@@ -519,6 +521,7 @@ async fn a_cron_job_keeps_an_idle_session_past_the_timeout_and_a_settle() {
         waits.crons_of(generation) == 1
     })
     .await;
+    assert_eq!(manager.active_turns_and_session_work().await, (0, true));
 
     manager.inner.tick().await;
     clock.advance(chrono::Duration::minutes(30));

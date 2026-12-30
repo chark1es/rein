@@ -81,8 +81,11 @@ the last answer in `login-env` in its data folder, readable by you only. When th
 same, rein starts with that answer and refreshes it in the background (up to 20 seconds).
 Without one it waits up to about five seconds, then retries a slow shell in the background.
 AppImage mount paths are left out of the saved answer. Once the daemon is ready, rein compares
-what it started with to the refreshed answer. If they differ and the daemon is idle (no turn,
-install or open terminal), it starts again once. Otherwise the next start uses the new answer. A launchd
+what it started with to the refreshed answer. A different per-shell fnm folder or a new SSH agent
+socket while the old one still exists can wait until the next start. Other changes restart the
+daemon once if it confirms it is idle. Background agents, scheduled starts, workflow steps,
+clones, imports and writes can keep it busy even without a turn, install or open terminal.
+Older daemons that cannot confirm this keep running. The next start uses the new answer. A launchd
 service (`reind service install`) reads the shell at start too, and waits for the second try. Set
 `REIN_NO_SHELL_ENV=1` to turn it off.
 

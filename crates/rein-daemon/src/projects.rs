@@ -699,6 +699,12 @@ impl ProjectService {
             .ok_or_else(|| internal("the clone disappeared while it was being cancelled"))
     }
 
+    pub(crate) fn cloning(&self) -> bool {
+        lock(&self.clones)
+            .values()
+            .any(|job| job.clone.state == CloneState::Running)
+    }
+
     /// Stops every running clone and waits, at most
     /// [`SHUTDOWN_CLONE_WAIT`] for all of them together, for their partial
     /// folders to go, so a daemon that quits leaves no half-cloned repository
@@ -2287,7 +2293,9 @@ mod tests {
         projects.note_unfinished(leftover.clone());
         // A clone into the folder started after the caller listed the busy
         // folders: it is running now, and its folder looks half-cloned.
+        assert!(!projects.cloning());
         lock(&projects.clones).insert("cln_running".into(), running_job(&partial));
+        assert!(projects.cloning());
 
         let destination = clone_destination(
             &home.path().join("rein"),

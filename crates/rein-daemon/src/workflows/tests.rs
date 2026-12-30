@@ -514,6 +514,7 @@ prompt = "Think"
         .await;
 
     // Stop the daemon: drivers vanish without recording anything.
+    assert!(h.service.has_drivers());
     let restarted = h.service.restarted_for_tests(h.dir.path()).await;
     restarted.start();
 
