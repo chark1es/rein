@@ -1,12 +1,13 @@
 /**
- * The permission mode a running turn may still have (ADR-322).
+ * The permission mode of a running turn (ADR-322, ADR-325).
  *
  * A thread's `runtime_mode` is what a person chose. A turn that runs already can
- * keep the mode it began in, and the summary does not say so. This remembers it
- * from the summaries as they come, for every thread this app hears of, so that a
- * stricter mode is never shown as in force while an agent still works in the
- * looser one. Of a turn whose mode changed before the app first heard of it
- * nothing is known: that needs the daemon.
+ * have another one, and a daemon that reports `turn_runtime_mode` says which: that
+ * is shown as it is, on every device and after a reload. With an older daemon this
+ * remembers the mode from the summaries as they come, for every thread this app
+ * hears of, so that a stricter mode is never shown as in force while an agent still
+ * works in the looser one. Of a turn whose mode changed before the app first heard
+ * of it nothing is known then.
  */
 import type { HarnessKind, RuntimeMode, ThreadSummary } from "@/gen";
 import { isTurnRunning } from "@/lib/agent";
@@ -57,6 +58,8 @@ type Turn = {
   readonly harness: HarnessKind;
   readonly mode: RuntimeMode;
   readonly may: RuntimeMode;
+  /** `may` is the daemon's own word, not a guess. */
+  readonly said?: true;
   /**
    * What the thread said was missed for a while during this turn: any mode may
    * have been set and taken back. With it, whether the agent was at work by then.
@@ -84,12 +87,17 @@ export function noteTurnMode(id: string, summary: ThreadSummary, log?: ThreadLog
   if (isTurnRunning(summary)) {
     const mode = summary.runtime_mode ?? "approval_required";
     const turnId = summary.active_turn_id ?? "";
-    const { harness } = summary;
-    if (known?.id !== turnId) next = { id: turnId, harness, mode, may: mode };
-    else if (known.mode === mode) return;
+    const { harness, turn_runtime_mode: said } = summary;
+    if (said !== undefined) {
+      if (known?.id === turnId && known.said && known.mode === mode && known.may === said) return;
+      next = { id: turnId, harness, mode, may: said, said: true };
+    } else if (known?.id !== turnId) next = { id: turnId, harness, mode, may: mode };
+    else if (known.mode === mode && !known.said) return;
     else {
-      // A session that is still starting has the settings it was started with.
-      const taken = takenAtOnce(harness, mode) && sessionRuns(log, turnId);
+      // A session that is still starting has the settings it was started with. A
+      // daemon that stopped saying the turn's mode (an older one took its place)
+      // leaves the last one it said as what the turn may have.
+      const taken = !known.said && takenAtOnce(harness, mode) && sessionRuns(log, turnId);
       // Otherwise the looser one, for as long as this turn runs (ADR-322).
       const may = taken ? mode : looser(known.may, mode);
       next = { id: turnId, harness, mode, may, ...(known.gap && !taken ? { gap: known.gap } : {}) };
@@ -119,7 +127,9 @@ export function noteTurnEdge(id: string): void {
 /**
  * What `key`'s threads said since the connection dropped is lost: the daemon has
  * too much to replay and sends a snapshot. For the turns that were running nobody
- * can say which modes they went through meanwhile.
+ * can say which modes they went through meanwhile. Where the daemon says a turn's
+ * mode, the list that is on its way does, so nothing is claimed in between that
+ * would be taken back a moment later; should it say none, the gap counts again.
  */
 export function noteTurnGap(
   key: MachineKey | null,
@@ -142,10 +152,11 @@ export function noteTurnGap(
  */
 export function turnModeUnknown(id: string): boolean {
   const turn = turns.get(id);
+  if (turn?.said) return false;
   return turn?.gap !== undefined && !(turn.gap.worked && takenAtOnce(turn.harness, turn.mode));
 }
 
-/** The mode the running turn of a thread may still have, or null when it is the thread's own. */
+/** The mode the running turn of a thread has, or may have; null when it is the thread's own. */
 export function heldTurnMode(id: string): RuntimeMode | null {
   const turn = turns.get(id);
   return turn && turn.may !== turn.mode ? turn.may : null;
