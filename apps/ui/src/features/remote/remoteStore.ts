@@ -1211,7 +1211,7 @@ export async function refresh(): Promise<boolean> {
     // one of them, or a sign-out). Writing this answer now would put a
     // signed-out store back to signed in with no credentials behind it.
     if (currentConnectClient() !== client) return false;
-    if (read.seq <= lastClaimRead) return refresh();
+    if (read.seq <= lastClaimRead) return againAfterClaim(refresh);
     if (read.seq <= lastRemovalRead) return true;
     const device =
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
@@ -1237,7 +1237,7 @@ export async function refresh(): Promise<boolean> {
     }
     const [machines, linked] = await rest;
     if (currentConnectClient() !== client) return false;
-    if (read.seq <= lastClaimRead) return refresh();
+    if (read.seq <= lastClaimRead) return againAfterClaim(refresh);
     if (read.seq <= lastRemovalRead) return true;
     const fresh = machineReadIsFresh(read);
     if (fresh) {
@@ -1322,6 +1322,16 @@ let lastClaimRead = 0;
 /** Computers claimed since the start, as the claim answered them. */
 const claimedMachines = new Map<string, MachineSummary>();
 let switchChanges = 0;
+
+/**
+ * Asks again for an answer a claim outdated. Whoever waited for the first one
+ * is not kept waiting for this: it is the newer pairing's, and an older code
+ * check that ends here must not hang on it.
+ */
+function againAfterClaim(read: () => Promise<boolean>): boolean {
+  void read();
+  return true;
+}
 
 function noteClaim(machine: MachineSummary): void {
   lastClaimRead = machineReadsStarted;
@@ -1598,7 +1608,7 @@ export async function refreshMachines(): Promise<boolean> {
       client.linkedMachines().catch(() => null as LinkedMachines | null),
     ]);
     if (currentConnectClient() !== client) return false;
-    if (read.seq <= lastClaimRead) return refreshMachines();
+    if (read.seq <= lastClaimRead) return againAfterClaim(refreshMachines);
     // A newer read or a switch flipped here since this one started already
     // says more; this answer would only take it back.
     if (!machineReadIsFresh(read)) return true;
