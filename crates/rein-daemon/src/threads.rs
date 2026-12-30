@@ -5151,7 +5151,6 @@ impl ThreadRecord {
         now: DateTime<Utc>,
         previous: Option<&ThreadSummary>,
     ) -> Option<ThreadSummary> {
-        let tab = tab_for(&self.state, now, settings);
         let state = &self.state;
         let working = rein_core::working_with_grace(state, now, settings);
         let snoozed = is_snoozed(state, now);
@@ -5226,7 +5225,7 @@ impl ThreadRecord {
                     || self.default_levels_unknown(),
                 fast: self.meta.fast,
                 fast_available: self.meta.fast_available(),
-                tab: tab,
+                tab: tab_for(state, now, settings),
                 // True while the person's own placement is the newest thing that
                 // happened to the thread: a turn that starts or ends after it
                 // reports false, so notifiers can tell a move from a finish.
