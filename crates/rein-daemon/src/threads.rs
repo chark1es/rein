@@ -2776,6 +2776,16 @@ impl SessionSlot {
     }
 }
 
+/// Journal work still owed after the harness has taken the prompt.
+/// A boundary retry must never put the user item back in the pending set.
+struct AcceptedWrite {
+    generation: u64,
+    attempt: u64,
+    rewind: Option<u64>,
+    boundary: Option<crate::journal::ProviderTurnRecord>,
+    pending_item: Option<String>,
+}
+
 /// What a delivery claim decided.
 enum DeliveryClaim {
     /// The prompt is this caller's to write on this generation, with
@@ -25985,7 +25995,7 @@ impl Inner {
         drop(write_ticket);
         // Take the adapter's answer before another delivery can acquire
         // this session and replace the boundary it reports.
-        let mut boundary = sent
+        let boundary = sent
             .is_ok()
             .then(|| {
                 let provider = guard.provider_turn();
@@ -26008,6 +26018,14 @@ impl Inner {
                     (memory.filter(|_| !memory_went_stale), self.memory.get())
                 {
                     source.delivered(prepared, Some(turn_id.clone()));
+                }
+                // Record the prompt first. A failure saving any other
+                // metadata (especially its native rewind boundary) must
+                // never leave a restart thinking it should send this again.
+                dispatch.accept_write(attempt);
+                let mut pending_item = dispatch.prompt_item_id();
+                if self.mark_item_accepted(&handle, pending_item.clone()).await {
+                    pending_item = None;
                 }
                 // Remembered as the person wrote it: the memory block and a
                 // handoff are rein's, never part of what a suggestion repeats.
@@ -26040,26 +26058,8 @@ impl Inner {
                     )
                     .await;
                 }
-                // Give the boundary its own write before acceptance. On
-                // failure, keep only this attempt's ids for the durability
-                // retry, never a stale copy of the whole thread row.
-                if let Some(provider) = &boundary
-                    && self
-                        .save_provider_boundary(&handle, &dispatch, generation, attempt, provider)
-                        .await
-                {
-                    boundary = None;
-                }
-                // The harness took the prompt: everything it reported during the
-                // write belongs to this turn. Its acceptance is recorded here,
-                // and its *durability* below, before any of it is published: a
-                // completion exposed before the acceptance is durable can be
-                // settled, switched and handed over while the journal still
-                // calls the person's prompt undelivered. The handoff would then
-                // contain the reply without the request that produced it.
                 {
                     let mut record = handle.lock().await;
-                    dispatch.accept_write(attempt);
                     if record.dispatch_for(&turn_id).is_some() && record.steer_ready() {
                         if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
                             tracing::warn!(%error, "could not publish steer readiness");
@@ -26069,7 +26069,15 @@ impl Inner {
                 // It also ends a promoted claim, before the turn's held
                 // completion is released.
                 self.record_accepted_write(
-                    &handle, &dispatch, generation, attempt, rewind, boundary,
+                    &handle,
+                    &dispatch,
+                    AcceptedWrite {
+                        generation,
+                        attempt,
+                        rewind,
+                        boundary,
+                        pending_item,
+                    },
                 )
                 .await;
                 #[cfg(test)]
@@ -26402,12 +26410,15 @@ impl Inner {
         &self,
         handle: &ThreadHandle,
         dispatch: &Arc<TurnDispatch>,
-        generation: u64,
-        attempt: u64,
-        rewind: Option<u64>,
-        mut boundary: Option<crate::journal::ProviderTurnRecord>,
+        write: AcceptedWrite,
     ) {
-        let prompt_item = dispatch.prompt_item_id();
+        let AcceptedWrite {
+            generation,
+            attempt,
+            rewind,
+            mut boundary,
+            mut pending_item,
+        } = write;
         let mut delay = ACCEPTED_WRITE_RETRY;
         loop {
             if dispatch.state() != DispatchState::Claimed || dispatch.write_attempt() != attempt {
@@ -26422,15 +26433,19 @@ impl Inner {
                 dispatch.note_write_settled();
                 return;
             }
-            if let Some(provider) = &boundary
+            if pending_item.is_some() && self.mark_item_accepted(handle, pending_item.clone()).await
+            {
+                pending_item = None;
+            }
+            if pending_item.is_none()
+                && let Some(provider) = &boundary
                 && self
                     .save_provider_boundary(handle, dispatch, generation, attempt, provider)
                     .await
             {
                 boundary = None;
             }
-            let accepted =
-                boundary.is_none() && self.mark_item_accepted(handle, prompt_item.clone()).await;
+            let accepted = pending_item.is_none() && boundary.is_none();
             let cleared = if accepted && dispatch.handoff_applied() {
                 match dispatch.handoff_generation() {
                     Some(generation) => self.clear_handoff_pending(handle, generation).await,
@@ -33137,7 +33152,8 @@ mod tests {
     /// deterministic test. Everything except `append` is delegated.
     struct FlakyJournal {
         inner: Arc<dyn Journal>,
-        fail_next_boundary: std::sync::atomic::AtomicBool,
+        fail_boundaries: AtomicUsize,
+        boundary_failed: tokio::sync::Notify,
         fail_next_appends: std::sync::atomic::AtomicUsize,
         fail_next_reads: std::sync::atomic::AtomicUsize,
         skip_next_appends: std::sync::atomic::AtomicUsize,
@@ -33206,7 +33222,8 @@ mod tests {
         async fn in_memory() -> Arc<Self> {
             Arc::new(Self {
                 inner: Arc::new(SqliteJournal::in_memory().await.expect("journal")),
-                fail_next_boundary: std::sync::atomic::AtomicBool::new(false),
+                fail_boundaries: AtomicUsize::new(0),
+                boundary_failed: tokio::sync::Notify::new(),
                 fail_next_appends: std::sync::atomic::AtomicUsize::new(0),
                 fail_next_reads: std::sync::atomic::AtomicUsize::new(0),
                 skip_next_appends: std::sync::atomic::AtomicUsize::new(0),
@@ -33331,8 +33348,12 @@ mod tests {
             if matches!(
                 meta.provider_turns,
                 crate::journal::ProviderTurns::Accepted(..)
-            ) && self.fail_next_boundary.swap(false, Ordering::SeqCst)
+            ) && self
+                .fail_boundaries
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
             {
+                self.boundary_failed.notify_one();
                 return Err(crate::journal::JournalError::Io(std::io::Error::other(
                     "injected boundary failure",
                 )));
@@ -60986,7 +61007,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_boundary_is_retried_before_acceptance_without_resending() {
+    async fn a_persistently_refused_boundary_never_makes_continue_resend_an_accepted_prompt() {
+        let journal = FlakyJournal::in_memory().await;
+        let host = HostId::new("host_test");
+        let manager = open_test_manager_with_journal(
+            FakeHarness::new().with_native_rewind(),
+            host.clone(),
+            journal.clone(),
+        )
+        .await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "A"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let thread = &created.thread_id;
+        journal.fail_boundaries.store(usize::MAX, Ordering::SeqCst);
+        let b = manager
+            .send_message(thread, "accepted once".into(), vec![])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), journal.boundary_failed.notified())
+                .await
+                .unwrap();
+        }
+        assert!(journal.pending_item_ids(thread).await.unwrap().is_empty());
+        manager.shutdown().await;
+
+        let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+        let restarted = open_test_manager_with_journal(fake, host, journal).await;
+        let mut events = restarted.subscribe();
+        restarted.continue_thread(thread, &b.turn_id).await.unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        assert_eq!(prompts.get(), vec![RESTART_CONTINUE_PROMPT.to_owned()]);
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_boundary_is_retried_before_completion_without_resending() {
         let journal = FlakyJournal::in_memory().await;
         let host = HostId::new("host_test");
         let (harness, prompts) = FakeHarness::new().with_native_rewind().with_sent_prompts();
@@ -60999,16 +61060,16 @@ mod tests {
             .unwrap();
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
 
-        journal.fail_next_boundary.store(true, Ordering::SeqCst);
-        let gate = journal.hold_next_accept();
+        journal.fail_boundaries.store(1, Ordering::SeqCst);
         let b = manager
             .send_message(&created.thread_id, "B".into(), vec![])
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
-            .await
-            .unwrap();
-        assert!(!journal.fail_next_boundary.load(Ordering::SeqCst));
+        assert_eq!(
+            settled_turn(&mut events, &b.turn_id).await,
+            TurnStatus::Completed
+        );
+        assert_eq!(journal.fail_boundaries.load(Ordering::SeqCst), 0);
         let boundary = journal
             .provider_turn(&created.thread_id, &b.turn_id)
             .await
@@ -61017,11 +61078,6 @@ mod tests {
         assert_eq!(
             boundary.last_message_id.as_deref(),
             Some("provider-message-1")
-        );
-        gate.resume.notify_one();
-        assert_eq!(
-            settled_turn(&mut events, &b.turn_id).await,
-            TurnStatus::Completed
         );
         assert_eq!(prompts.get().len(), 2);
         let edit = manager
