@@ -63,6 +63,7 @@ import type {
 } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
+import type { ReinClient } from "@/lib/client/client";
 import { formatList, formatNumber } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { goUp } from "@/lib/platform/goBack";
@@ -102,6 +103,7 @@ import {
   forgeIssueRow,
   groupLabel,
   ISSUE_FILTERS,
+  type IssueApi,
   type IssueRow,
   issueCapabilitiesFor,
   issueError,
@@ -115,9 +117,6 @@ import {
 } from "./store";
 import { notifyThreadIssueLinks } from "./threadLinks";
 import { useReadAgain, useTrackerReads } from "./useTrackerReads";
-
-const api = () => issueApis().issues;
-const jiraApi = () => issueApis().jira;
 
 const HIDDEN_PROJECTS = "rein:issues:hidden-projects";
 const PROJECT_ACCOUNTS = "rein:issues:project-accounts";
@@ -160,33 +159,41 @@ function writeProjectAccounts(choices: Record<string, string>): void {
 
 /** One page of a tracker that belongs to a project's own choice, not its remote. */
 async function readChosen(
+  apis: IssuePress,
   source: Exclude<Source, { kind: "forge" }>,
   filter: ForgeIssueFilter,
   query: string | null,
 ): Promise<{ rows: IssueRow[]; nextCursor: string | null }> {
   if (source.kind === "jira") {
-    const page = await jiraApi().list(source.projectId, filter, source.cursor, query);
+    const page = await apis.jira.list(source.projectId, filter, source.cursor, query);
     return { ...page, rows: page.issues.map((issue) => jiraIssueRow(source.accountId, issue)) };
   }
-  const page = await api().listLinearIssues(source.projectId, filter, source.cursor, query);
+  const page = await apis.issues.listLinearIssues(source.projectId, filter, source.cursor, query);
   return { ...page, rows: page.issues.map((issue) => linearIssueRow(source.accountId, issue)) };
 }
 
 /** The page of a source after those already read. */
 async function readNextPage(
+  apis: IssuePress,
   source: Source,
   filter: ForgeIssueFilter,
   query: string | null,
 ): Promise<{ source: Source; rows: IssueRow[] }> {
   const page = source.page + 1;
   if (source.kind === "forge") {
-    const result = await api().listForgeIssues(source.accountId, source.repo, filter, page, query);
+    const result = await apis.issues.listForgeIssues(
+      source.accountId,
+      source.repo,
+      filter,
+      page,
+      query,
+    );
     return {
       source: { ...source, page, hasMore: result.hasMore },
       rows: result.issues.map((issue) => forgeIssueRow(source.accountId, issue)),
     };
   }
-  const result = await readChosen(source, filter, query);
+  const result = await readChosen(apis, source, filter, query);
   return {
     source: { ...source, page, cursor: result.nextCursor, hasMore: result.nextCursor !== null },
     rows: result.rows,
@@ -202,11 +209,11 @@ function shallow({ source, error }: Pages, depth: number): boolean {
 
 /**
  * A source read on to as many pages as `depth` says by then. A page that
- * fails leaves those before it, and Load more tries it again. `superseded`
- * stops the reading: the next page would be asked of whichever computer is in
- * front by then.
+ * fails leaves those before it, and Load more tries it again. Every page is
+ * asked of the computer the first one was; `superseded` stops the reading.
  */
 async function readPages(
+  apis: IssuePress,
   from: Pages,
   depth: (source: Source) => number,
   filter: ForgeIssueFilter,
@@ -216,7 +223,7 @@ async function readPages(
   let { source, rows } = from;
   try {
     while (shallow({ ...from, source }, depth(source)) && !superseded()) {
-      const next = await readNextPage(source, filter, query);
+      const next = await readNextPage(apis, source, filter, query);
       source = next.source;
       rows = mergeRows(rows, next.rows);
     }
@@ -302,6 +309,7 @@ export function IssuesPage() {
   return (
     <ComputerIssues
       key={`${machine ?? ""}:${place.visit}`}
+      client={client}
       memory={issuesMemory(client, { machine, host })}
     />
   );
@@ -313,9 +321,13 @@ function onThisPage(): boolean {
   return route.kind === "placeholder" && route.surface === "issues";
 }
 
-function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
+function ComputerIssues({ client, memory: current }: { client: ReinClient; memory: IssuesMemory }) {
   // One mount is one computer's: a host that becomes known changes nothing.
   const [memory] = useState(current);
+  // Everything is read through the client the page was opened with: accounts
+  // and cursors mean nothing to another, which can be in front before this
+  // page is gone.
+  const [apis] = useState(() => issueApis(client));
   const { t } = useTranslation(["issues", "common", "shell", "sidebar"]);
   const isPhone = useIsPhone();
   // Every handshake reads the projects again; the same list is no change.
@@ -457,10 +469,10 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
     // Each discovery can fail on its own: a Linear sign-in that expired must
     // not hide the forge accounts that did load, and vice versa.
     Promise.allSettled([
-      api().forgeAccounts(),
-      api().linearAccounts(),
-      api().projectTeams(),
-      jiraApi().overview(),
+      apis.issues.forgeAccounts(),
+      apis.issues.linearAccounts(),
+      apis.issues.projectTeams(),
+      apis.jira.overview(),
     ]).then(([forge, linear, teams, jiraRead]) => {
       if (cancelled) return;
       const failed = [forge, linear, teams, jiraRead].some((read) => read.status === "rejected");
@@ -509,12 +521,12 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
     return () => {
       cancelled = true;
     };
-  }, [session, interrupted, memory]);
+  }, [session, interrupted, memory, apis]);
 
   useEffect(() => {
     if (session === 0) return;
     let cancelled = false;
-    api()
+    apis.issues
       .issueFilters()
       .then((filters) => {
         if (!cancelled) setSavedFilters(filters);
@@ -525,7 +537,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
     return () => {
       cancelled = true;
     };
-  }, [session, interrupted]);
+  }, [session, interrupted, apis]);
 
   // Detect one forge remote per project; a project without one simply has no
   // forge group.
@@ -539,7 +551,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
       REMOTE_READS,
       async (project) => {
         try {
-          const repo = await api().detectRepo(project.path);
+          const repo = await apis.issues.detectRepo(project.path);
           if (repo) found[project.id] = repo;
         } catch {
           // A workspace without a forge remote is not an error, but a dropped
@@ -554,13 +566,13 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
     return () => {
       cancelled = true;
     };
-  }, [projects, session, interrupted]);
+  }, [projects, session, interrupted, apis]);
 
   useEffect(() => {
     void linkReads;
     if (session === 0 || !selectedThreadId) return;
     let cancelled = false;
-    api()
+    apis.issues
       .threadIssues(selectedThreadId)
       .then((issues: ThreadIssue[]) => {
         if (!cancelled) {
@@ -576,7 +588,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
     return () => {
       cancelled = true;
     };
-  }, [selectedThreadId, linkReads, session, interrupted]);
+  }, [selectedThreadId, linkReads, session, interrupted, apis]);
 
   // Build the account groups from visible projects, then read page one.
   useEffect(() => {
@@ -736,7 +748,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
       // Again when Load more went further while another source was still read.
       while (!superseded() && results.some((result) => shallow(result, depth(result.source)))) {
         results = await Promise.all(
-          results.map((from) => readPages(from, depth, filter, search || null, superseded)),
+          results.map((from) => readPages(apis, from, depth, filter, search || null, superseded)),
         );
       }
       return results;
@@ -815,6 +827,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
     filter,
     search,
     refresh,
+    apis,
   ]);
 
   // A filter one of the shown trackers cannot honour is not offered; if it
@@ -871,7 +884,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
       const additions = await Promise.all(
         active.map(async (source) => {
           try {
-            const next = await readNextPage(source, filter, search || null);
+            const next = await readNextPage(apis, source, filter, search || null);
             return { ...next, error: null as string | null };
           } catch (cause) {
             return {
@@ -920,7 +933,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
         }),
       );
     },
-    [filter, search, interrupted],
+    [filter, search, interrupted, apis],
   );
 
   const toggleProject = (projectId: string) => {
@@ -1082,7 +1095,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
       filters={savedFilters}
       filter={filter}
       query={search}
-      api={api}
+      api={() => apis.issues}
       onChange={setSavedFilters}
       onApply={(saved) => {
         const term = saved.query ?? "";
@@ -1390,6 +1403,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
               linked={linked.has(selected.row.key)}
               fallback={<IssueDetailSkeleton row={selected.row} label={t("detail.reading")} />}
               memory={memory}
+              reader={apis.jira}
               session={session}
               interrupted={interrupted}
               onChanged={() => {
@@ -1411,6 +1425,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
               capabilities={capabilitiesNow ?? selected.capabilities}
               held={!accountsReady}
               memory={memory}
+              reader={apis.issues}
               threadId={threadId}
               linked={linked.has(selected.row.key)}
               session={session}
@@ -1584,6 +1599,7 @@ function IssueDetail({
   capabilities,
   held,
   memory,
+  reader,
   threadId,
   linked,
   session,
@@ -1598,6 +1614,8 @@ function IssueDetail({
   /** What the account may do was not read on this visit yet: nothing is changed. */
   held: boolean;
   memory: IssuesMemory;
+  /** The computer the page was opened on; every page of a read is asked of it. */
+  reader: IssueApi;
   threadId: string | null;
   linked: boolean;
   /** The page's read of its trackers: a new one asks again for an issue that failed. */
@@ -1685,11 +1703,11 @@ function IssueDetail({
     };
     if (row.scope.tracker === "forge" && repo) {
       const commentPage = async (cursor: string | null) => {
-        const page = await api().forgeIssueComments(row.accountId, repo, number, cursor);
+        const page = await reader.forgeIssueComments(row.accountId, repo, number, cursor);
         return { comments: page.comments, next: page.next_cursor };
       };
       Promise.all([
-        api().getForgeIssue(row.accountId, repo, number),
+        reader.getForgeIssue(row.accountId, repo, number),
         pages.reread(commentPage(null), commentPage),
       ])
         .then(([detail, page]) => {
@@ -1702,7 +1720,7 @@ function IssueDetail({
         })
         .catch(failed);
     } else {
-      const read = (cursor: string | null) => api().getLinearIssue(row.accountId, row.id, cursor);
+      const read = (cursor: string | null) => reader.getLinearIssue(row.accountId, row.id, cursor);
       const commentPage = async (from: ReturnType<typeof read>) => {
         const { issue } = await from;
         return { comments: issue.comments, next: issue.comments_next_cursor };
@@ -1723,6 +1741,7 @@ function IssueDetail({
     }
     return () => {
       cancelled = true;
+      pages.stop();
     };
   }, [
     row.id,
@@ -1737,6 +1756,7 @@ function IssueDetail({
     memory,
     detailKey,
     pages,
+    reader,
   ]);
 
   useEffect(() => {
@@ -1840,7 +1860,7 @@ function IssueDetail({
     readMoreComments(async () => {
       if (!repo || !commentsCursor) return;
       await pages.more(
-        () => api().forgeIssueComments(row.accountId, repo, number, commentsCursor),
+        () => reader.forgeIssueComments(row.accountId, repo, number, commentsCursor),
         (page) => {
           setComments((current) => joined(current, page.comments));
           setCommentsCursor(page.next_cursor);
@@ -1852,7 +1872,7 @@ function IssueDetail({
     readMoreComments(async () => {
       if (!linearCommentsCursor) return;
       await pages.more(
-        () => api().getLinearIssue(row.accountId, row.id, linearCommentsCursor),
+        () => reader.getLinearIssue(row.accountId, row.id, linearCommentsCursor),
         ({ issue }) => {
           setLinear((current) =>
             current ? { ...current, comments: joined(current.comments, issue.comments) } : issue,
