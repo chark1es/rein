@@ -962,7 +962,8 @@ function ThreadsSidebar() {
         )}
       </div>
 
-      {noComputer ? null : <HiddenComputers />}
+      {/* With no computer left as well: what was written for the last one is here. */}
+      <HiddenComputers />
 
       {/* With the other late notices, so only the end of the list gives way and
           no row moves under the pointer. */}

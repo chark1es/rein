@@ -207,9 +207,11 @@ import {
   endRefusals,
   expiredTargets,
   keptDataAccess,
+  keptDataTarget,
   nextExpiry,
   noteAccepted,
   noteRefusal,
+  noteReplaced,
   onRefusalsChange,
   refusalOf,
   refuses,
@@ -5014,6 +5016,14 @@ function noteRefusedBy(key: MachineKey): void {
   if (sshIdOf(key) === null) retryRefusedLater();
 }
 
+/** Another pairing is about to take the place of this device's own, kept under `target`. */
+export function notePairingReplaced(target: string): void {
+  const slice = sliceFor(LOCAL_MACHINE);
+  const host = slice?.localHostId ?? null;
+  const known = getState().machines[LOCAL_MACHINE]?.name;
+  noteReplaced(target, { name: known ?? (host ? slice?.hosts[host]?.name : null) ?? "", host });
+}
+
 /** One this tab is connected to accepts this device, whatever another tab was told. */
 function endRefusalsOfConnected(): void {
   for (const key of connectedMachines()) {
@@ -9040,16 +9050,26 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
 /** A reply that did not reach its computer, for offering its words elsewhere. */
 export type UndeliveredReply = { id: string; text: string; at: string };
 
-/** What the person sent to `computer` and it has not taken, oldest first. */
-export function undeliveredReplies(computer: MachineKey): UndeliveredReply[] {
-  return heldFor(computer)
+/**
+ * What the person sent to `computer` and it has not taken, oldest first. `target`
+ * is what its data is kept under: a pairing's name alone is also the next one's.
+ */
+export function undeliveredReplies(
+  computer: MachineKey,
+  target: string = keptDataTarget(computer),
+): UndeliveredReply[] {
+  return heldFor(computer, target)
     .sort((a, b) => a.since - b.since)
     .map(({ localId, text, at }) => ({ id: localId, text, at }));
 }
 
 /** Throws away one of {@link undeliveredReplies}: the person asked. */
-export function discardUndeliveredReply(computer: MachineKey, id: string): void {
-  const entry = heldFor(computer).find((each) => each.localId === id);
+export function discardUndeliveredReply(
+  computer: MachineKey,
+  id: string,
+  target: string = keptDataTarget(computer),
+): void {
+  const entry = heldFor(computer, target).find((each) => each.localId === id);
   if (!entry) return;
   dequeue(entry);
   unsent.delete(id);
@@ -9057,11 +9077,12 @@ export function discardUndeliveredReply(computer: MachineKey, id: string): void 
   patchPending(entry.machine, entry.threadId, id, null);
 }
 
-function heldFor(computer: MachineKey): OutboxEntry[] {
+function heldFor(computer: MachineKey, target: string): OutboxEntry[] {
   const key = computer === getState().focus ? null : computer;
-  return [...outbox, ...unsent.values()].filter(
-    ({ held, machine }) => held && (machine === computer || (key === null && machine === null)),
-  );
+  return [...outbox, ...unsent.values()].filter(({ held, machine, identity }) => {
+    if (!held || identity.target !== null) return held && identity.target === target;
+    return machine === computer || (key === null && machine === null);
+  });
 }
 
 /** Removes a Not sent message the person no longer wants (ADR-093). */

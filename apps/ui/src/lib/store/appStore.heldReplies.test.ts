@@ -182,6 +182,11 @@ describe("the computer a waiting reply is for", () => {
     page.connect(null);
     await settled();
     expect(page.sent()).toEqual([]);
+    // It is offered as the first one's, and not as the new one's.
+    expect(page.app.undeliveredReplies("local")).toEqual([]);
+    expect(page.app.undeliveredReplies("paired:key_a", "paired:key_a")).toMatchObject([
+      { text: "for the first computer" },
+    ]);
 
     // Nor after the app was closed and opened again.
     const later = await openWindow();

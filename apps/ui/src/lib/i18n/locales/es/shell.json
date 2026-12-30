@@ -946,6 +946,8 @@
     "left": "{{name}} ya no está en tu cuenta",
     "leftKept": "Lo que escribiste para ese equipo y no enviaste se queda aquí hasta 30 días.",
     "leftBody": "{{name}} no llegó a recibir esto. Copia lo que aún necesites. Se queda aquí hasta 30 días, hasta que lo descartes o {{name}} vuelva a tu cuenta.",
+    "replaced": "Otro emparejamiento reemplazó a {{name}}",
+    "replacedBody": "{{name}} no llegó a recibir esto. Copia lo que aún necesites. Se queda aquí hasta 30 días, hasta que lo descartes o vuelvas a emparejar {{name}}.",
     "unsent_one": "{{count, number}} sin enviar",
     "unsent_many": "{{count, number}} sin enviar",
     "unsent_other": "{{count, number}} sin enviar",
@@ -956,6 +958,11 @@
     "draft": "Borrador",
     "edit": "Edición sin guardar",
     "comment": "Comentario de revisión",
+    "answer": "Respuesta a una pregunta",
+    "queued": "Edición de un mensaje en cola",
+    "stash": "Prompt guardado aparte",
+    "side": "Mensaje del chat lateral",
+    "form": "Escrito en un formulario",
     "discard": "Descartar"
   }
 }

@@ -39,6 +39,7 @@ vi.mock("@/lib/store/cache/instance", async (importOriginal) => ({
 }));
 
 import { i18n } from "@/lib/i18n";
+import { endRefusals, refusalOf } from "@/lib/store/refusals";
 import { adoptDirectPairing } from "./addComputer";
 
 const DIRECT = "rein://pair?e=ws%3A%2F%2F192.168.1.24%3A47800&d=abcd&p=one-time";
@@ -102,5 +103,12 @@ describe("a direct pairing link in the hosted web app (ADR-098)", () => {
     await adoptDirectPairing(DIRECT);
     expect(calls.setSecret).toHaveBeenCalledTimes(1);
     expect(calls.restartOnOwnWayIn).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a name for what was written for the computer it replaces", async () => {
+    servedFrom("https://relay.example");
+    await adoptDirectPairing(DIRECT);
+    expect(refusalOf("paired:pinned-key")).toMatchObject({ left: true, replaced: true });
+    endRefusals(() => true);
   });
 });
