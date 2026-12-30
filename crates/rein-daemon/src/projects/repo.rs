@@ -57,16 +57,14 @@ pub(super) fn checkout_key(url: &str) -> Option<String> {
         uri.username()
     } else {
         let (authority, path) = url.trim().split_once(':')?;
-        let Some((login, _)) = authority.rsplit_once('@') else {
-            return Some(key);
-        };
         if path.starts_with('/') {
             return Some(key);
         }
-        login
+        authority.rsplit_once('@').map_or("", |(login, _)| login)
     };
     // Keep the conventional forge transport interchangeable with HTTPS.
-    if matches!(login, "" | "git" | "gitea" | "forgejo" | "gogs") {
+    // An empty login leaves the choice to SSH and gets its own digest.
+    if matches!(login, "git" | "gitea" | "forgejo" | "gogs") {
         return Some(key);
     }
     let tag = blake3::hash(login.as_bytes()).to_hex();
@@ -211,6 +209,14 @@ mod tests {
         assert_ne!(
             key("ssh://alice@host/~/repos/api"),
             key("ssh://bob@host/~/repos/api")
+        );
+        let git = key("ssh://git@host/~/repos/api");
+        assert_ne!(key("ssh://host/~/repos/api"), git);
+        assert_eq!(git, key("https://host/~/repos/api"));
+        assert_ne!(key("192.0.2.1:repos/api"), key("git@192.0.2.1:repos/api"));
+        assert_eq!(
+            key("ssh://github.com/~/repos/api"),
+            key("ssh://git@github.com/~/repos/api")
         );
         assert_eq!(
             key("alice@github.com:org/api"),

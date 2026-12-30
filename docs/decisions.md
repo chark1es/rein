@@ -9160,7 +9160,8 @@ was already connected. The `~` home folder was read once and kept across compute
   hosted forges known to ignore its case (github.com, gitlab.com, bitbucket.org, codeberg.org),
   since a self-hosted server may serve `Team/API` and `team/api` as two repositories.
   For a home-relative SSH path on other hosts, grouping and clone reuse prefix the key
-  with a digest of the explicit login. The conventional `git` login keeps the HTTPS key.
+  with a digest of the login. An omitted login gets its own digest because SSH chooses
+  the account. The conventional `git`, `gitea`, `forgejo` and `gogs` logins keep the HTTPS key.
   Memory keeps its existing host/path spelling so saved fork splits still apply. No
   `git` process runs; an older daemon sends none. Every project the daemon returns carries it (an
   add, a rename, a finished clone and a clone that reopened a folder), so a new checkout joins its
