@@ -345,7 +345,7 @@ export type UiState = {
   /** The file the IDE editor currently shows, for the panel tree's selection. */
   ideActivePath: string | null;
   /** The file whose text or diff is on screen in the IDE; null while it loads or cannot be shown. */
-  ideShownPath?: string | null;
+  ideShown?: IdeShown | null;
   /** The HTML file the Preview tab shows, scoped to its thread. */
   /**
    * The open preview: a workspace file, or a dev server's page when `server`
@@ -2208,10 +2208,18 @@ export function openInIde(path: string, line: number | null = null): void {
   });
 }
 
-export function setIdeActivePath(path: string | null, shownPath: string | null = null): void {
+/** A file on screen in the IDE, with whose it is: two threads can have the same path. */
+export type IdeShown = { path: string; threadId: ThreadId; workspace: string };
+
+export function setIdeActivePath(path: string | null, shown: IdeShown | null = null): void {
   const state = getState();
-  if (state.ui.ideActivePath === path && (state.ui.ideShownPath ?? null) === shownPath) return;
-  setState({ ...state, ui: { ...state.ui, ideActivePath: path, ideShownPath: shownPath } });
+  const last = state.ui.ideShown ?? null;
+  const isSame =
+    last?.path === shown?.path &&
+    last?.threadId === shown?.threadId &&
+    last?.workspace === shown?.workspace;
+  if (state.ui.ideActivePath === path && isSame) return;
+  setState({ ...state, ui: { ...state.ui, ideActivePath: path, ideShown: shown } });
 }
 
 export function takePendingIdePath(): string | null {

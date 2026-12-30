@@ -22119,7 +22119,7 @@ That accident was also the only thing that kept the tab current.
    diff that was read here and not for one kept from before. While they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
    and "Revert all" leaves it out and counts it. A file whose changes were not near the view yet is in it, and the
    question before a revert says how many of those there are. Beside the IDE, a file counts as shown once its
-   text or its diff was on screen there. A file over the read limit is never shown: its one readable
+   text or its diff was on screen there for this thread and folder. A file over the read limit is never shown: its one readable
    side would look like the whole change. The panel says so and draws no line, and Revert leaves the file as it
    is, from the IDE as well and also one the turn created. It is asked for once more with the next list, as it can
    have grown only for a moment. A first load, or a reload after a revert, still switches Revert off until it lands.
