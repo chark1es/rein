@@ -190,12 +190,12 @@ impl Titles {
         if let Some(value) = record.ai_title.as_deref().map(str::trim)
             && !value.is_empty()
         {
-            self.ai = title_is_visible(value).then(|| value.to_owned());
+            self.ai = saved_title(value);
         }
         // Claude can flush an AI title after a rename. Only an empty rename
         // clears a saved custom title.
         if let Some(value) = record.custom_title.as_deref().map(str::trim) {
-            self.custom = title_is_visible(value).then(|| value.to_owned());
+            self.custom = saved_title(value);
         }
     }
 
@@ -473,18 +473,23 @@ fn is_visible_block(kind: &str) -> bool {
     matches!(kind, "" | "text" | "input_text" | "output_text")
 }
 
-/// A saved title that is really a user turn's markup is not shown as a title.
-fn title_is_visible(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed == "[Request interrupted by user]"
-        || trimmed == "[Request interrupted by user for tool use]"
+/// Apply the thread rename limit before a saved title can be held in a
+/// session list. Never use a command or interruption marker as a name.
+fn saved_title(value: &str) -> Option<String> {
+    if value.is_empty()
+        || value == "[Request interrupted by user]"
+        || value == "[Request interrupted by user for tool use]"
+        || parse_wrappers(value).is_some()
     {
-        return false;
+        return None;
     }
-    parse_wrappers(trimmed).is_none()
+    let mut chars = value.chars();
+    let mut title: String = chars.by_ref().take(200).collect();
+    if chars.next().is_some() {
+        title.pop();
+        title.push('…');
+    }
+    Some(title)
 }
 
 fn file_session(path: &Path) -> Option<String> {
@@ -617,6 +622,24 @@ mod tests {
             "`<ide_selection>code</ide_selection>`",
         ] {
             assert_eq!(request_title(literal), literal);
+        }
+    }
+
+    #[test]
+    fn long_saved_names_are_bounded_in_both_the_picker_and_the_thread() {
+        let request = record("user", "Keep the request", None);
+        let name = "界".repeat(200);
+        assert_eq!(saved_title(&name).as_deref(), Some(name.as_str()));
+        let expected = format!("{}…", "界".repeat(199));
+        for key in ["customTitle", "aiTitle"] {
+            let mut title = json!({});
+            title[key] = json!(name.repeat(20));
+            let (_dir, path) = write_transcript(&[request.clone(), title]);
+            let head = peek(&path, &Budget::new(super::super::MAX_FILE_BYTES)).unwrap();
+            assert_eq!(head.first_prompt.as_deref(), Some(expected.as_str()));
+            let parsed = parse(&path).unwrap();
+            assert_eq!(parsed.title, expected);
+            assert_eq!(parsed.messages[0].text, "Keep the request");
         }
     }
 

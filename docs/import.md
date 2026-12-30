@@ -105,17 +105,18 @@ commands is skipped; one whose person asked something is kept even when no reply
 arrived yet. A request queued while Claude was answering stays where it was
 written. Errors marked by Claude as synthetic stay out of the transcript
 and the handoff. A reply without model information is still kept. For a title,
-rein prefers a saved custom or AI title, then the first real request. It skips complete leading system reminders and
-IDE context when naming the thread and keeps them in the message.
+rein prefers a saved custom or AI title (up to 200 characters), then the
+first real request. It skips complete leading system reminders and IDE
+context when naming the thread and keeps them in the message.
 
 Malformed records are ignored, and unreadable or empty conversations are skipped.
 Records are streamed one at a time: a record larger than the text worth keeping
 is read past its attachment or tool output, so a short prompt is never lost to a
 screenshot beside it. Discovery reads the same streamed records, so a prompt
 sharing a record with a multi-megabyte attachment is still offered. A conversation
-is skipped with a warning when its transcript is over 4 GiB, when the kept text and metadata need more than 32 MiB,
-when any single record is longer than 48 MiB — the person's text, a tool result
-or an attachment alike, not only user text — or when it has more than 100,000
+is skipped with a warning when its transcript is over 4 GiB, when the kept text
+and metadata need more than 32 MiB, when any single record is longer than
+48 MiB (including a tool result or attachment), or when it has more than 100,000
 message records. Setup and accounting records do not use the message allowance.
 A separate ceiling of 1,000,000 lines bounds decoding work, including malformed
 lines and any inherited rollout history. Retention stops the moment the kept
@@ -123,9 +124,9 @@ text limit is crossed. The kept window and a turn's pending text are released
 at once, so one oversized conversation cannot grow memory toward the size of
 its file.
 
-Each import attempt reads at most 100
-conversations and 4 GiB per project, newest first, and only counts conversations
-that are not already imported and show a visible request or reply. Discovery
+Each import attempt reads at most 100 conversations and 4 GiB per project,
+newest first. Only conversations with a visible request or reply that have
+yet to be imported count toward these limits. Discovery
 looks past the first 200 records when it has seen only setup or commands.
 Command-only files leave room for older requests and are checked again on
 the next scan. If the full read or import fails, the daemon gives untried
