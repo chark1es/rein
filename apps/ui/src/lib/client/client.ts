@@ -1738,6 +1738,11 @@ export class ReinClient {
     this.setSnapshot({ status: "offline", nextRetryAt: null });
   }
 
+  /** Drops the session, if there is one, and dials again: the next hello starts afresh. */
+  renewSession(): void {
+    if (this.socketOpen && this.handshaken) this.abandonTransport(this.transport, 1000, "renewed");
+  }
+
   /** Reset the backoff budget after the user asks to retry. */
   reconnectNow(): void {
     this.clearReconnect();

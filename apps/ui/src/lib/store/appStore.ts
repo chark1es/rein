@@ -5438,13 +5438,16 @@ function noteRefusedBy(key: MachineKey): void {
 function followRefusals(): void {
   for (const key of connectedMachines()) {
     if (!refuses(key)) continue;
-    const slice = sliceFor(key);
+    const connection = sliceFor(key)?.connection;
     const app = clientFor(key);
-    if (slice?.connection.status === "online") noteAccepted(key);
-    else if (app && slice && slice.lastSyncAt !== null) {
+    if (connection?.status === "online") noteAccepted(key);
+    // One that refused this tab itself is hidden already.
+    else if (app && !deviceRefused(connection)) {
       dropQueuedOf(app);
       if (app === client) hideRefusedHost(app);
       else hideRefusedBackground(key, app);
+      // A path can come back to the same session, and nothing would be read again.
+      app.renewSession();
     }
   }
 }

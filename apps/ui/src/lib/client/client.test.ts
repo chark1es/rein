@@ -6091,6 +6091,40 @@ it("replaces a wedged daemon despite fresh control packets without stacking prob
   }
 });
 
+it("starts a session anew whose paths are only down, and leaves a dial alone (`renewSession`)", async () => {
+  vi.useFakeTimers();
+  const { client, transports } = harness();
+  const ready = vi.fn();
+  client.onReady(ready);
+  try {
+    client.start();
+    // Its own hello is on the way already.
+    client.renewSession();
+    await settle();
+    expect(transports).toHaveLength(1);
+    const first = transports[0] as FakeTransport;
+    first.handlers?.onTransportStatus?.({
+      session_id: "00",
+      state: "degraded",
+      active: null,
+      candidates: [],
+      switched: false,
+      detail: null,
+      updated_at: "",
+    });
+    expect(client.getSnapshot().status).toBe("degraded");
+    client.renewSession();
+    expect(first.closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(transports).toHaveLength(2);
+    expect(ready).toHaveBeenCalledTimes(2);
+    expect(client.getSnapshot().status).toBe("online");
+  } finally {
+    client.stop();
+    vi.useRealTimers();
+  }
+});
+
 describe("relay parking", () => {
   it.each([true, false])(
     "parks an established relay session with offline push first: %s",

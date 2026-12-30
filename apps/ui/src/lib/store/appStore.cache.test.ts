@@ -68,6 +68,7 @@ const fake = vi.hoisted(() => {
     onMachineAppearance: () => () => undefined,
     start: () => undefined,
     stop: () => undefined,
+    renewSession: vi.fn(),
     seedCursor: (seed: Promise<unknown>) => seeds.push(seed),
     cursor: () => ({ ...cursor }),
   };
@@ -1092,6 +1093,23 @@ describe("saving a live view", () => {
     // This tab is let in: what the other one was told is over, here and there.
     connect(ready());
     expect(refuses("machine:m_1")).toBe(false);
+  });
+
+  it("hides what came before the first list too, and starts a session that may come back anew", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    live(app, {
+      seq: 41,
+      event: { type: "thread_upserted", ...summary("t1", "Came early") } as Event,
+    });
+    const { connection } = app.getState();
+    app.store.setState({ ...app.getState(), connection: { ...connection, status: "degraded" } });
+    expect(app.getState().lastSyncAt).toBeNull();
+    expect(Object.keys(app.getState().threads)).toEqual(["t1"]);
+    fake.client.renewSession.mockClear();
+    const { noteRefusal } = await import("./refusals");
+    noteRefusal("machine:m_1", { name: "atlas", host: null });
+    expect(app.getState().threads).toEqual({});
+    expect(fake.client.renewSession).toHaveBeenCalledTimes(1);
   });
 
   it("keeps a daemon that revoked this device hidden at the next start, until it accepts it", async () => {
