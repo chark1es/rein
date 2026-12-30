@@ -151,12 +151,25 @@ function serve({
 
 const onWritten = vi.fn();
 
-function Page({ head = HEAD, text = "Mine" }: { head?: string; text?: string }) {
+function Page({
+  head = HEAD,
+  text = "Mine",
+  may = true,
+  shows = may,
+}: {
+  head?: string;
+  text?: string;
+  /** What the page's rule says when something is sent, and when it is drawn. */
+  may?: boolean;
+  shows?: boolean;
+}) {
   const discussion = usePrDiscussion({
     repo,
     number: 7,
     accountId: "acct_1",
     signal: "",
+    can: () => shows,
+    ...(may ? {} : { press: () => null }),
     onWritten,
   });
   const draft = useDraftReview("acme#7", "acct_1");
@@ -277,6 +290,43 @@ describe("reactions and threads", () => {
     expect(screen.getAllByRole("button", { name: "Resolve" })).toHaveLength(1);
     await press("Resolve");
     await waitFor(() => expect(onWritten).toHaveBeenCalledWith("resolve_thread"));
+  });
+});
+
+describe("while the page may not send a change", () => {
+  it("draws every control of the discussion as off", async () => {
+    serve();
+    render(<Page may={false} />);
+    await screen.findByRole("button", { name: "Edit title" });
+    const off = (name: string) =>
+      expect(screen.getByRole<HTMLButtonElement>("button", { name }).disabled, name).toBe(true);
+    off("Resolve");
+    off("Heart: 2");
+    off("Add a reaction");
+    await press("Edit comment");
+    type("Comment", "Better");
+    off("Save");
+    await press("Change labels");
+    fireEvent.click(await screen.findByRole("checkbox", { name: "docs" }));
+    for (const save of screen.getAllByRole<HTMLButtonElement>("button", { name: "Save" })) {
+      expect(save.disabled).toBe(true);
+    }
+  });
+
+  it("sends nothing though a control was still on, and keeps the words", async () => {
+    serve();
+    render(<Page may={false} shows />);
+    await press("Heart: 2");
+    await waitFor(() => expect(mock.toast).toHaveBeenCalled());
+    await press("Resolve");
+    await press("Edit comment");
+    type("Comment", "Better");
+    await press("Save");
+    expect(await screen.findByText(/nothing was sent/)).toBeTruthy();
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Comment" }).value).toBe(
+      "Better",
+    );
+    expect(sent()).toEqual([]);
   });
 });
 

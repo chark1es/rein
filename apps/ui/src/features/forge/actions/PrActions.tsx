@@ -39,8 +39,10 @@ import type {
   ForgePrLifecycleAction,
   ForgePrSummary,
 } from "@/gen";
+import { useLatest } from "@/hooks/use-latest";
 import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
+import type { Press } from "../reads";
 import { usePrApi } from "../route/usePrRoute";
 import { ActButton } from "../SwapLabel";
 import { asksFirst, autoMerge, defaultMethod, type PrPrimary, prActionPlan } from "./plan";
@@ -60,9 +62,10 @@ export function PrActions({
   summary,
   accountId,
   signal,
+  about = "",
   elsewhere,
   held = false,
-  begin,
+  press,
   end,
   onChanged,
   onHeadMoved,
@@ -73,12 +76,17 @@ export function PrActions({
   accountId: string | null;
   /** Changes when the page reloads or its checks do. */
   signal: string;
+  /** The commit, base and round on screen: what is offered was read for these. */
+  about?: string;
   /** Actions the page offers in another place, left out here. */
   elsewhere?: ReadonlySet<ForgePrActionKind>;
   /** Nothing may be done now: something else is on its way, or the state is not known. */
   held?: boolean;
-  /** Claims the pull request for one action; false while it has another. */
-  begin?: (action: ForgePrActionKind) => boolean;
+  /**
+   * Asked when an action is sent: what it goes through, having claimed the pull
+   * request for it. Null while it may not be done, or another one is on its way.
+   */
+  press?: (action: ForgePrActionKind) => Pick<Press, "api"> | null;
   /** The action ended, whether or not this page is still there; `cause` when it failed. */
   end?: (action: ForgePrActionKind, cause?: unknown) => void;
   /** The pull request changed; the page should read it again. */
@@ -90,7 +98,13 @@ export function PrActions({
   const { t } = useTranslation("pullRequests");
   const { repo, number } = summary;
   const api = usePrApi();
-  const { lifecycle, error, reload } = usePrLifecycle(repo, number, accountId, signal);
+  const { lifecycle, current, error, reload } = usePrLifecycle(
+    repo,
+    number,
+    accountId,
+    signal,
+    about,
+  );
   const [picked, setPicked] = useState<ForgeLifecycleMergeMethod | null>(null);
   const [busy, setBusy] = useState<ForgePrActionKind | null>(null);
   // The question stays set while its dialog closes, so the words do not blank.
@@ -110,6 +124,14 @@ export function PrActions({
     updated.current = false;
   }, [movedTo, onHeadMoved]);
 
+  const locked = busy !== null || moved || held || !current;
+  // Whatever holds the buttons takes an open question back, too. It is asked
+  // again from the buttons, about what is on screen by then.
+  const lock = useLatest({ locked, shown });
+  useEffect(() => {
+    if (locked) setAsking(false);
+  }, [locked]);
+
   if (error !== null) {
     return (
       <Tip label={error} type="description">
@@ -124,14 +146,27 @@ export function PrActions({
   const { primary, menu } = prActionPlan(lifecycle, elsewhere);
   const method =
     picked && lifecycle.merge_methods.includes(picked) ? picked : defaultMethod(lifecycle);
-  const locked = busy !== null || moved || held;
 
   const perform = async ({ action, head }: Asked) => {
-    if (begin && !begin(action.type)) return;
+    const now = lock.current;
+    const go =
+      now.locked || (now.shown !== null && now.shown !== head)
+        ? null
+        : press
+          ? press(action.type)
+          : { api: api() };
+    if (!go) {
+      pushToast({
+        title: t("lifecycle.failed"),
+        description: t("notReadYet"),
+        variant: "error",
+      });
+      return;
+    }
     setBusy(action.type);
     let failure: unknown;
     try {
-      const outcome = await api().applyPrLifecycle(repo, number, accountId, head, action);
+      const outcome = await go.api.applyPrLifecycle(repo, number, accountId, head, action);
       if (action.type === "update_branch") updated.current = true;
       pushToast({ title: doneText(outcome), variant: "success" });
       onChanged(action.type);
@@ -232,7 +267,7 @@ export function PrActions({
       ) : null}
       {asked ? (
         <ActionQuestion
-          open={asking}
+          open={asking && !locked}
           asked={asked}
           summary={summary}
           lifecycle={lifecycle}

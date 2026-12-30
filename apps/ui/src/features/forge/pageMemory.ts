@@ -64,6 +64,12 @@ export const MAX_PATCH_CHARS = 3_000_000;
  * and lives in memory only.
  */
 export class PrMemory {
+  /**
+   * Counts how often what was read stopped counting: access was refused, or an
+   * account may do something else. A read from before is not current after it,
+   * on whichever page or layout it was made.
+   */
+  era = 0;
   access: Access | null = null;
   remotes: WorkspaceRemotes = new Map();
   repo: ForgeRepoRef | null = null;
@@ -132,6 +138,7 @@ export class PrMemory {
    * goes, whichever read said so, and with it the reads on their way.
    */
   forgetRepo(account: string | null, repo: ForgeRepoRef): void {
+    this.era += 1;
     const mine = JSON.stringify([account, repoKey(repo)]).slice(0, -1);
     this.lists.drop((key) => key.startsWith(`${mine},`));
     this.details.drop((key) => {
@@ -144,6 +151,7 @@ export class PrMemory {
 
   /** Everything an account read: rows, pull requests and reads on their way. */
   forgetRead(): void {
+    this.era += 1;
     this.lists.clear();
     this.details.clear();
     this.ahead.clear();

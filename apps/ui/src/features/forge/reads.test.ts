@@ -31,7 +31,7 @@ const all = (change: PrReads = {}): PrReads => ({
   diff: stamp(),
   checks: stamp({ base: null }),
   comments: stamp({ head: null }),
-  tools: stamp({ head: null }),
+  tools: stamp({ base: null }),
   thread: stamp(),
   folder: stamp(),
   ...change,
@@ -79,6 +79,45 @@ describe("what may be done with what was read", () => {
 
   it("runs checks again only for the commit on screen", () => {
     expect(mayAct("rerun", all({ checks: stamp({ head: B, base: null }) }), now)).toBe(false);
+  });
+
+  it("takes nothing of an earlier round for a new one, though the commit is the same", () => {
+    const later = { ...now, round: 2 };
+    const header = stamp({ round: 2 });
+    for (const [act, part] of [
+      ["decide", "actions"],
+      ["decide", "diff"],
+      ["rerun", "checks"],
+      ["review", "tools"],
+      ["lines", "diff"],
+    ] as const) {
+      const fresh = Object.fromEntries(
+        Object.entries(all()).map(([name, read]) => [name, read && { ...read, round: 2 }]),
+      ) as PrReads;
+      expect(mayAct(act, fresh, later)).toBe(true);
+      expect(mayAct(act, { ...fresh, header, [part]: stamp() }, later)).toBe(false);
+    }
+  });
+
+  it.each([
+    ["the header's own read", { header: stamp({ forgeHead: B }) }],
+    ["pushed checks", { checks: stamp({ head: B, base: null }) }],
+    ["what the account can do", { actions: stamp({ head: B }) }],
+    ["the review tools", { tools: stamp({ head: B, base: null }) }],
+  ])("holds every decision once %s names a newer commit", (_what, change) => {
+    for (const act of [
+      "decide",
+      "review",
+      "rerun",
+      "resolve",
+      "start",
+      "stack",
+      "lines",
+    ] as const) {
+      expect(mayAct(act, all(change), now)).toBe(false);
+    }
+    // Words are not about a commit.
+    expect(mayAct("reply", all(change), now)).toBe(true);
   });
 
   it("decides nothing in doubt or on the way to other commits, but still takes words", () => {

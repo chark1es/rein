@@ -237,6 +237,7 @@ import { PullRequestsPage } from "./PullRequestsPage";
 import { prMemory, resetPrMemory } from "./pageMemory";
 import { beginPrWrite, endPrWrite, prPlace, resetPrWrites } from "./prWrites";
 import { reloadGuides } from "./review/guideStore";
+import { prKey } from "./review/key";
 import { ACCOUNTS_KEY, accountChoiceKey, parseAccountChoices } from "./route/account";
 import { PR_ACTION_TIMEOUT_MS, parsePatch } from "./store";
 
@@ -1861,7 +1862,15 @@ describe("acting on a pull request", () => {
     const closed = await read({ state: "closed" });
     act(() => {
       beginPrWrite(place, "act", "close");
-      endPrWrite(place, "act", { pr: closed });
+      endPrWrite(place, "act", {
+        pr: closed,
+        from: {
+          client: mock.client as unknown as ReinClient,
+          account: "acct_1",
+          subject: prKey(repo, 7),
+          era: 0,
+        },
+      });
     });
     expect(badge("Closed")).toBe(true);
     await act(async () => late());
@@ -2620,6 +2629,102 @@ describe("acting only on what was read", () => {
     render(<PullRequestsPage />);
     await settle();
     expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull();
+  });
+
+  const replaceClient = async () => {
+    const next = { ...mock.client };
+    await act(async () => {
+      mock.inUse.client = next;
+      for (const listener of [...mock.clientListeners, ...mock.storeListeners]) listener();
+    });
+  };
+  const badge = () => document.querySelector(".q-pr-meta .q-badge")?.textContent;
+
+  it("takes nothing of an old client's late answer but that there is something to read", async () => {
+    await openPr();
+    await usable("Close");
+    const answer = hold("forge_act_on_pr");
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      const body = await served(request);
+      if (request.type !== "forge_act_on_pr") return body;
+      const read = await mock.defaultRequest({ ...request, type: "forge_get_pr" } as ClientRequest);
+      if (read.type !== "forge_pr") throw new Error(read.type);
+      Object.assign(read.pr.summary, { state: "closed" });
+      return { type: "forge_pr_acted", pr: read.pr };
+    });
+    fireEvent.click(button("Close"));
+    await waitFor(() => expect(requestsOfType("forge_act_on_pr")).toBe(1));
+
+    const go = hold("forge_get_pr");
+    await replaceClient();
+    await answer();
+    expect(badge()).not.toBe("Closed");
+    expect(button("Hand PR to agent").disabled).toBe(true);
+    await go();
+    await waitFor(() => expect(badge()).toBe("Open"));
+  });
+
+  it("holds a re-run and an approval once pushed checks name a newer commit", async () => {
+    await openPr();
+    await usable("Re-run failed");
+    await usable("Approve");
+    hold("forge_list_checks");
+    hold("forge_get_pr");
+    act(() => {
+      for (const listener of [...mock.state.listeners]) {
+        listener({
+          event: {
+            type: "forge_checks_updated",
+            repo,
+            number: 7,
+            checks: {
+              ...mock.checksPayload(repo),
+              head_sha: "def456",
+              failed: 1,
+              rerun: { supported: true, reason: null },
+            },
+          },
+        });
+      }
+    });
+    await waitFor(() => expect(button("Approve").disabled).toBe(true));
+    for (const rerun of screen.queryAllByRole<HTMLButtonElement>("button", {
+      name: "Re-run failed",
+    })) {
+      expect(rerun.disabled).toBe(true);
+    }
+  });
+
+  it("reads everything again after a refusal and a reconnect, and nothing spins on", async () => {
+    await openPr();
+    const comments = hold("forge_list_pr_comments");
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    let refuse = true;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      if (refuse && request.type === "forge_get_pr") {
+        throw new ReinRequestError(protoError("forbidden", "no access"));
+      }
+      return served(request);
+    });
+    // The state is asked for again; the conversation is still on its way then.
+    act(() => endPrWrite(prPlace(null, "acct_1", repo, 7), "act", { read: ["pr"] }));
+    await screen.findByText("This pull request did not load");
+    await comments();
+
+    // Turned to another layout meanwhile, the page brings no title back.
+    mock.state.ui.route = { kind: "placeholder", surface: "pulls" };
+    cleanup();
+    render(<PullRequestsPage />);
+    await screen.findByText("This pull request did not load");
+    expect(screen.queryByRole("heading", { name: /Fix the widget/ })).toBeNull();
+
+    refuse = false;
+    await reconnect();
+    expect(await screen.findByRole("heading", { name: /Fix the widget/ })).toBeTruthy();
+    expect(await screen.findByLabelText("Comment on #7")).toBeTruthy();
+    tab(/Commits/);
+    expect(await screen.findByText("No commits")).toBeTruthy();
   });
 
   describe("words that lost their place", () => {

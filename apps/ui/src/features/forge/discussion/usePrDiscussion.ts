@@ -12,7 +12,7 @@ import { useLatest } from "@/hooks/use-latest";
 import { ReinRequestError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { hasNoActions } from "../actions/plan";
-import type { ReadStamp } from "../reads";
+import type { PrAct, Press, ReadStamp } from "../reads";
 import { usePrApi } from "../route/usePrRoute";
 import type { ForgeApi } from "../store";
 import { prScope } from "./keptText";
@@ -34,7 +34,32 @@ export type PrDiscussion = {
    * of a text somebody else changed, {@link EditedMeanwhile} with that text.
    */
   write: (write: ForgePrWrite) => Promise<ForgePrWritten>;
+  /** Whether such a change may be sent now, for drawing its control. */
+  can: (write: WriteKind) => boolean;
 };
+
+/** A change to the discussion, as far as the rule for it goes. */
+export type WriteKind = {
+  type: ForgePrWrite["type"];
+  subject?: ForgePrSubject;
+};
+
+/** Which rule (`reads.ts`) a change to the discussion falls under. */
+export function actOfWrite({ type, subject }: WriteKind): PrAct {
+  switch (type) {
+    case "submit_review":
+      return "review";
+    case "edit_comment":
+    case "resolve_thread":
+      return "discuss";
+    case "react":
+      return subject?.type === "pull_request" ? "edit" : "discuss";
+    case "edit":
+    case "set_labels":
+    case "set_reviewers":
+      return "edit";
+  }
+}
 
 /** An edit was refused, because the forge has other words by now: `theirs`. */
 export class EditedMeanwhile extends Error {
@@ -47,7 +72,6 @@ export class EditedMeanwhile extends Error {
 }
 
 const NO_STAMP = () => null;
-const ALWAYS = () => true;
 
 const keyOf = (subject: ForgePrSubject) =>
   subject.type === "pull_request" ? subject.type : `${subject.type}:${subject.comment_id}`;
@@ -101,7 +125,8 @@ export function usePrDiscussion({
   account = accountId,
   signal,
   stamp = NO_STAMP,
-  allow = ALWAYS,
+  press,
+  can,
   onWritten,
 }: {
   repo: ForgeRepoRef;
@@ -113,15 +138,17 @@ export function usePrDiscussion({
   signal: string;
   /** What a read that starts now is made with. */
   stamp?: () => ReadStamp | null;
-  /** Asked when a change is sent: whether the page has read what it is about. */
-  allow?: (write: ForgePrWrite) => boolean;
+  /** Asked when a change is sent: what it goes through, or null while it may not be done. */
+  press?: (act: PrAct) => Pick<Press, "api"> | null;
+  /** The same question for drawing a control. */
+  can?: (act: PrAct) => boolean;
   /** A change was made; the page should read what it changed. */
   onWritten: (type: ForgePrWrite["type"]) => void;
 }): PrDiscussion {
   const api = usePrApi();
   const [tools, setTools] = useState<ForgePrReviewTools | null>(null);
   const [read, setRead] = useState<ReadStamp | null>(null);
-  const page = useLatest({ stamp, allow });
+  const page = useLatest({ stamp, press });
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
 
@@ -140,7 +167,8 @@ export function usePrDiscussion({
       .then((next) => {
         if (cancelled) return;
         setTools(next);
-        setRead(from);
+        // They are about the commit they name, so a push takes the review back.
+        setRead(from && { ...from, head: next.head_sha });
         setError(null);
       })
       .catch((cause: unknown) => {
@@ -165,16 +193,17 @@ export function usePrDiscussion({
   );
   const write = useCallback(
     async (change: ForgePrWrite) => {
-      if (!page.current.allow(change)) throw new Error(i18n.t("pullRequests:notReadYet"));
-      const at = api();
+      const ask = page.current.press;
+      const go = ask ? ask(actOfWrite(change)) : { api: api() };
+      if (!go) throw new Error(i18n.t("pullRequests:notReadYet"));
       try {
-        const written = await at.writePr(repo, number, accountId, change);
+        const written = await go.api.writePr(repo, number, accountId, change);
         onWritten(change.type);
         return written;
       } catch (cause) {
         // Asked of the same computer and account that refused it.
         const theirs = isConflict(cause)
-          ? await textNow(at, repo, number, accountId, change)
+          ? await textNow(go.api, repo, number, accountId, change)
           : null;
         throw theirs === null ? cause : new EditedMeanwhile(theirs, cause);
       } finally {
@@ -185,8 +214,14 @@ export function usePrDiscussion({
     [api, repo, number, accountId, onWritten, reload],
   );
   const scope = useMemo(() => prScope(account, repo, number), [account, repo, number]);
-  return useMemo(
-    () => ({ scope, tools, read, error, reload, subject, write }),
-    [scope, tools, read, error, reload, subject, write],
-  );
+  return {
+    scope,
+    tools,
+    read,
+    error,
+    reload,
+    subject,
+    write,
+    can: (kind) => can?.(actOfWrite(kind)) ?? true,
+  };
 }
