@@ -7,6 +7,8 @@
  * frame, in the text's own colours. It is not a terminal: it knows the moves
  * progress bars use and SGR colours, and drops every other sequence. Columns
  * count UTF-16 units, so a wide character redrawn in place may be off by one.
+ * A tab moves to the next eighth column. It stays a tab in a line that is only
+ * written once, so tab-separated output is copied as it was printed.
  */
 
 /** The hues a run of text can have; each is a class in `quiet.css`. */
@@ -30,12 +32,15 @@ type Style = Omit<AnsiRun, "text">;
 /** Grey is its own colour here, so a reset of the colour ends it; it reads as dim text. */
 type Ink = AnsiHue | "grey" | null;
 type Pen = { fg: Ink; bg: Ink; bold: boolean; dim: boolean };
-type Line = { runs: AnsiRun[]; length: number };
+/** `length` is in columns: more than its characters where `tabbed` says it holds a tab. */
+type Line = { runs: AnsiRun[]; length: number; tabbed: boolean };
 
 /** Past this many runs the text is shown plain rather than as that many elements. */
 const MAX_RUNS = 5_000;
 /** Farthest a sequence may move the cursor: past any real window. */
 const MAX_MOVE = 1_000;
+/** Columns from one tab stop to the next, as every terminal starts out. */
+const TAB = 8;
 
 const HUES: readonly (AnsiHue | null)[] = [
   null,
@@ -124,40 +129,96 @@ function append(runs: AnsiRun[], text: string, style: Style): void {
   else runs.push({ text, hue: style.hue, bold: style.bold, dim: style.dim });
 }
 
-/** The part of `line` from column `from` up to `to`. */
-function cut(line: Line, from: number, to: number): AnsiRun[] {
-  const runs: AnsiRun[] = [];
-  let at = 0;
-  for (const run of line.runs) {
-    append(runs, run.text.slice(Math.max(0, from - at), Math.max(0, to - at)), run);
-    at += run.text.length;
-    if (at >= to) break;
-  }
-  return runs;
+const nextStop = (column: number): number => column + TAB - (column % TAB);
+
+/** The column after `text`, written from `column` on. */
+function columnAfter(text: string, column: number): number {
+  if (!text.includes("\t")) return column + text.length;
+  const parts = text.split("\t");
+  return parts.reduce((at, part, index) => (index === 0 ? at : nextStop(at)) + part.length, column);
 }
 
-/** Writes `text` over `line` at `column`, padding a line that is shorter. */
-function write(line: Line, column: number, text: string, style: Style): void {
-  if (column > line.length) {
-    append(line.runs, " ".repeat(column - line.length), PLAIN);
-    line.length = column;
+/** Puts spaces for the tabs of a line about to be redrawn: a character is a column then. */
+function flatten(line: Line): void {
+  if (!line.tabbed) return;
+  let at = 0;
+  for (const run of line.runs) {
+    const [first = "", ...rest] = run.text.split("\t");
+    let text = first;
+    at += first.length;
+    for (const part of rest) {
+      const stop = nextStop(at);
+      text += " ".repeat(stop - at) + part;
+      at = stop + part.length;
+    }
+    run.text = text;
   }
-  const end = column + text.length;
+  line.tabbed = false;
+}
+
+/**
+ * Writes `text` at `column`. Past the end of the line it is added as it is.
+ * Over what is there, a tab moves on and leaves what it passes, as in a
+ * terminal. One pass over the line, however many tabs the text has.
+ */
+function write(line: Line, column: number, text: string, style: Style): void {
   if (column === line.length) {
     append(line.runs, text, style);
-    line.length = end;
+    line.length = columnAfter(text, column);
+    line.tabbed ||= text.includes("\t");
     return;
   }
-  const runs = cut(line, 0, column);
-  append(runs, text, style);
-  for (const run of cut(line, end, line.length)) append(runs, run.text, run);
+  flatten(line);
+  const before = line.runs;
+  const runs: AnsiRun[] = [];
+  let index = 0;
+  let offset = 0;
+  let at = 0;
+  /** Moves on to column `to`, over the old line's text or spaces after its end. */
+  const pass = (to: number, keep: boolean) => {
+    while (at < to) {
+      const run = before[index];
+      if (!run) {
+        if (keep) append(runs, " ".repeat(to - at), PLAIN);
+        at = to;
+        return;
+      }
+      const taken = Math.min(run.text.length - offset, to - at);
+      if (keep) append(runs, run.text.slice(offset, offset + taken), run);
+      at += taken;
+      offset += taken;
+      if (offset === run.text.length) {
+        index += 1;
+        offset = 0;
+      }
+    }
+  };
+  let next = column;
+  text.split("\t").forEach((part, place) => {
+    if (place > 0) next = nextStop(next);
+    if (!part) return;
+    pass(next, true);
+    append(runs, part, style);
+    next += part.length;
+    pass(next, false);
+  });
+  const end = Math.max(line.length, at);
+  pass(line.length, true);
   line.runs = runs;
-  line.length = Math.max(line.length, end);
+  line.length = end;
 }
 
 function truncate(line: Line, column: number): void {
   if (column >= line.length) return;
-  line.runs = cut(line, 0, column);
+  flatten(line);
+  const runs: AnsiRun[] = [];
+  let at = 0;
+  for (const run of line.runs) {
+    if (at >= column) break;
+    append(runs, run.text.slice(0, column - at), run);
+    at += run.text.length;
+  }
+  line.runs = runs;
   line.length = column;
 }
 
@@ -182,13 +243,13 @@ export function ansiOutput(raw: string): AnsiOutput {
   // Nearly every output: nothing to do, whatever its size.
   if (!NEEDS_FOLDING.test(source)) return { text: source, runs: null };
 
-  const lines: Line[] = [{ runs: [], length: 0 }];
+  const lines: Line[] = [{ runs: [], length: 0, tabbed: false }];
   let row = 0;
   let column = 0;
   let pen = RESET;
   let style = PLAIN;
   const line = (): Line => {
-    while (lines.length <= row) lines.push({ runs: [], length: 0 });
+    while (lines.length <= row) lines.push({ runs: [], length: 0, tabbed: false });
     return lines[row] as Line;
   };
 
@@ -247,7 +308,7 @@ export function ansiOutput(raw: string): AnsiOutput {
     const text = TEXT.exec(source)?.[0];
     if (text) {
       write(line(), column, text, style);
-      column += text.length;
+      column = columnAfter(text, column);
       at += text.length;
       continue;
     }
