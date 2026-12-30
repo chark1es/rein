@@ -25091,7 +25091,7 @@ impl Inner {
                 Err(error) => break Err(error),
                 Ok(None) => {}
             }
-            // The permit is already released before the bounded folder wait.
+            // The permit is already released before waiting for the folder.
             if !self.worktree_ready(&handle, generation).await {
                 return;
             }
@@ -25320,6 +25320,18 @@ impl Inner {
             started_settings.runtime_mode = runtime_mode;
             if let Some(active) = &mut record.active {
                 active.pinned_mode = Some(runtime_mode);
+            }
+            // The turn was announced before the old session was detached.
+            // Publish a changed mode before the replacement can use it, even
+            // when the harness reports its start only after the first prompt.
+            if record
+                .last_published
+                .as_ref()
+                .and_then(|row| row.turn_runtime_mode)
+                != Some(runtime_mode)
+                && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+            {
+                tracing::warn!(%error, "could not announce the starting turn's permission mode");
             }
             started_settings.foreign = foreign;
             // Whether the provider conversation carries a level rein named:
@@ -63382,6 +63394,7 @@ mod tests {
     async fn raising_the_mode_during_a_capped_turn_waits_for_the_next_turn() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, completion) = FakeHarness::new().with_later_completion_gate();
+        let (harness, replacement) = harness.with_start_gate_after(1);
         let (harness, settings) = harness.with_session_settings();
         let (harness, sends) = harness.with_send_count();
         let host = HostId::new("host_test");
@@ -63458,7 +63471,8 @@ mod tests {
         );
         // The person's next turn has no ceiling, so it gets a session that
         // really runs at the mode they chose.
-        manager
+        let mut launching = manager.subscribe();
+        let uncapped = manager
             .send_message(&created.thread_id, "uncapped".into(), Vec::new())
             .await
             .expect("send");
@@ -63473,6 +63487,18 @@ mod tests {
             "the next turn did not run at full access: {:?}",
             settings.get()
         );
+        // The harness has entered start but cannot report SessionStarted
+        // yet. Check what a subscribed client saw, not a fresh summary read.
+        let mut published = None;
+        while let Ok(wire) = launching.try_recv() {
+            if let Event::ThreadUpserted(row) = wire.event
+                && row.active_turn_id.as_ref() == Some(&uncapped.turn_id)
+            {
+                published = row.turn_runtime_mode;
+            }
+        }
+        assert_eq!(published, Some(RuntimeMode::FullAccess));
+        replacement.release();
         let status = tokio::time::timeout(Duration::from_secs(10), next_turn_status(&mut events))
             .await
             .expect("the uncapped turn completed");
