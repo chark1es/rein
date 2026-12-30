@@ -89,6 +89,8 @@ type DiffViewProps = {
   host: HostId | null;
   harness: HarnessKind | null;
   threadId: ThreadId | null;
+  /** The computer the thread is on, as its review comments are filed (`ReviewComment.computer`). */
+  computer?: string | null;
   /**
    * The daemon's label for the diff on screen ("vs main", "Commit 1a2b3c4"),
    * stored with a new comment so it can name its diff later.
@@ -460,6 +462,7 @@ export function DiffView({
   host,
   harness,
   threadId,
+  computer = null,
   scopeLabel,
   changeTitle,
   changeAt = null,
@@ -508,7 +511,7 @@ export function DiffView({
     row.kind === "removed"
       ? tokens.before?.[(row.oldLine ?? 0) - 1]
       : tokens.after?.[(row.newLine ?? 0) - 1];
-  const comments = useReviewComments(threadId);
+  const comments = useReviewComments(threadId, computer);
   const commentsForPath = useMemo(
     () => comments.filter((comment) => comment.path === path),
     [comments, path],
@@ -521,7 +524,7 @@ export function DiffView({
   const [selection, setSelection] = useState<LineSelection | null>(null);
   // The comment being written stays with the file and scope it is about: it is
   // there again when the person comes back to them.
-  const place: ReviewPlace = { threadId, path, scope: scopeKey };
+  const place: ReviewPlace = { computer, threadId, path, scope: scopeKey };
   const [quoted, setDraft] = useReviewDraft(place);
   /** Counts the times a comment box was opened here, each of which takes the focus. */
   const [draftOpened, setDraftOpened] = useState(0);
@@ -647,6 +650,7 @@ export function DiffView({
     const draft = readReviewDraft(place);
     if (!threadId || !path || !draft) return;
     addReviewComment({
+      computer,
       threadId,
       path,
       ...(draftQuote ?? draft.quote),

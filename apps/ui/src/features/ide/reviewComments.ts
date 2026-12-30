@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 
 import type { ThreadId } from "@/gen";
 import type { DraftRevision } from "@/lib/drafts";
 import { createKeptWork, onWorkForgotten, type WorkOwner } from "@/lib/store/cache/keptWork";
+import type { MachineKey } from "@/lib/store/machines";
 import { leaveGuard } from "./leaveGuard";
 import { DIFF_SOURCES, type DiffSource, sourceDescription } from "./sources";
 
@@ -26,6 +27,11 @@ export type QuotedLine = {
 
 export type ReviewComment = {
   id: string;
+  /**
+   * The computer the thread is on, as {@link useKeptReviewComments} names it:
+   * a thread's id is only unique on its own computer. Null where there is one.
+   */
+  computer?: string | null;
   threadId: ThreadId;
   path: string;
   side: ReviewSide;
@@ -72,9 +78,19 @@ export type SelectableLine = {
 export type ReviewDraft = { quote: ReviewQuote; text: string };
 
 /** The diff a comment is written on: its thread, file and scope (`ReviewComment.scope`). */
-export type ReviewPlace = { threadId: ThreadId | null; path: string | null; scope: string };
+export type ReviewPlace = {
+  computer?: string | null;
+  threadId: ThreadId | null;
+  path: string | null;
+  scope: string;
+};
 
 const EMPTY: ReviewComment[] = [];
+/** A thread on its computer: what every comment is filed under. */
+const threadKey = (computer: string | null | undefined, threadId: string): string =>
+  JSON.stringify([computer ?? null, threadId]);
+const parseThread = (key: string) => JSON.parse(key) as [computer: string | null, threadId: string];
+/** By {@link threadKey}. */
 const byThread = new Map<string, ReviewComment[]>();
 /**
  * What is typed and not saved yet: a new comment by its diff, and a saved
@@ -85,7 +101,6 @@ const drafts = new Map<string, ReviewDraft>();
 const NO_EDITS: Readonly<Record<string, string>> = {};
 let edits = NO_EDITS;
 const listeners = new Set<() => void>();
-let sequence = 0;
 /** Comments keep the order they were written in, also two in one millisecond. */
 let lastCreatedAt = 0;
 
@@ -99,7 +114,7 @@ function emit(): void {
 // ---------------------------------------------------------------------------
 
 /** Characters of kept comments with the lines they quote, over all computers. */
-const MAX_KEPT_REVIEW_CHARS = 400_000;
+const MAX_KEPT_REVIEW_CHARS = 2_000_000;
 
 /** What is kept, by thread: comments and their edits by id, new ones by place. */
 type KeptReview =
@@ -139,6 +154,8 @@ function isComment(value: unknown): value is ReviewComment {
 
 const kept = createKeptWork<KeptReview>("ide-review", {
   maxChars: MAX_KEPT_REVIEW_CHARS,
+  sizeOf: (value) => JSON.stringify(value).length,
+  onElsewhere: changedElsewhere,
   parse(value) {
     const entry = value as Partial<Record<string, unknown>> | null;
     if (entry?.kind === "comment" && isComment(entry.comment)) {
@@ -152,58 +169,72 @@ const kept = createKeptWork<KeptReview>("ide-review", {
   },
 });
 
-/** Whose each thread is, once the connection said so. */
+/** Whose each thread is, by {@link threadKey}, once the connection said so. */
 const owners = new Map<string, WorkOwner>();
 /** Comments that went to the composer, whose kept copy waits for the draft to be stored. */
 const leaving = new Set<string>();
 
 /** Keeps one entry of a thread, or stops keeping it (null). */
-function keep(threadId: string | null, parts: readonly string[], value: KeptReview | null): void {
-  const owner = threadId === null ? undefined : owners.get(threadId);
-  if (!owner || threadId === null) return;
+function keep(thread: string | null, parts: readonly string[], value: KeptReview | null): void {
+  const owner = thread === null ? undefined : owners.get(thread);
+  if (!owner || thread === null) return;
+  const [, threadId] = parseThread(thread);
   if (value) kept.write(owner, [threadId, ...parts], value);
   else kept.remove(owner, [threadId, ...parts]);
 }
 
 const keepComment = (comment: ReviewComment) =>
-  keep(comment.threadId, ["comment", comment.id], { kind: "comment", comment });
+  keep(threadKey(comment.computer, comment.threadId), ["comment", comment.id], {
+    kind: "comment",
+    comment,
+  });
 
+/** The thread a comment is filed under. */
 const threadOf = (id: string): string | null =>
   [...byThread].find(([, comments]) => comments.some((comment) => comment.id === id))?.[0] ?? null;
 
-const parsePlace = (key: string) => JSON.parse(key) as [string | null, string | null, string];
+type PlaceParts = [string | null, string | null, string | null, string];
+const parsePlace = (key: string) => {
+  const [computer, threadId, path, scope] = JSON.parse(key) as PlaceParts;
+  const thread = threadId === null ? null : threadKey(computer, threadId);
+  return { thread, path, scope };
+};
 
 /** A new comment's box with nothing typed in it is not work to keep. */
 function keepDraft(key: string): void {
-  const [threadId, path, scope] = parsePlace(key);
+  const { thread, path, scope } = parsePlace(key);
   const draft = drafts.get(key);
-  keep(
-    threadId,
-    ["draft", path ?? "", scope],
-    draft?.text.trim() ? { kind: "draft", draft } : null,
-  );
+  keep(thread, ["draft", path ?? "", scope], draft?.text.trim() ? { kind: "draft", draft } : null);
 }
 
+type Work = { thread: string | null; parts: string[]; again: () => void };
+
 /** Everything of the threads that a reload has to find again. */
-function work(): Array<{ threadId: string | null; parts: string[]; again: () => void }> {
+function work(): Work[] {
   return [
-    ...[...byThread].flatMap(([threadId, comments]) =>
+    ...[...byThread].flatMap(([thread, comments]) =>
       comments.flatMap((comment) => {
         const edit = edits[comment.id];
         return [
-          { threadId, parts: ["comment", comment.id], again: () => keepComment(comment) },
+          { thread, parts: ["comment", comment.id], again: () => keepComment(comment) },
           ...(edit === undefined || edit === comment.text
             ? []
-            : [{ threadId, parts: ["edit", comment.id], again: () => keepEdit(comment.id) }]),
+            : [{ thread, parts: ["edit", comment.id], again: () => keepEdit(comment.id) }]),
         ];
       }),
     ),
     ...[...drafts].flatMap(([key, draft]) => {
-      const [threadId, path, scope] = parsePlace(key);
+      const { thread, path, scope } = parsePlace(key);
       if (!draft.text.trim()) return [];
-      return [{ threadId, parts: ["draft", path ?? "", scope], again: () => keepDraft(key) }];
+      return [{ thread, parts: ["draft", path ?? "", scope], again: () => keepDraft(key) }];
     }),
   ];
+}
+
+function isKept({ thread, parts }: Work): boolean {
+  const owner = thread === null ? undefined : owners.get(thread);
+  if (!owner || thread === null) return false;
+  return kept.holds(owner, [parseThread(thread)[1], ...parts]);
 }
 
 function keepEdit(id: string): void {
@@ -219,115 +250,141 @@ function holdsWork(): boolean {
 }
 
 const askBeforeLeaving = leaveGuard(() => {
-  const all = work();
-  const isKept = ({ threadId, parts }: (typeof all)[number]) => {
-    const owner = threadId === null ? undefined : owners.get(threadId);
-    return owner !== undefined && kept.holds(owner, [threadId as string, ...parts]);
-  };
-  for (const entry of all) if (!isKept(entry)) entry.again();
-  kept.flush();
-  return !all.every(isKept);
+  const missing = work().filter((entry) => !isKept(entry));
+  for (const entry of missing) entry.again();
+  void kept.flush();
+  return missing.length > 0;
 });
+
+/** Files what was written before the computer's hello under the daemon it named. */
+function moveThread(from: string, to: string): void {
+  if (from === to) return;
+  const [computer] = parseThread(to);
+  const comments = (byThread.get(from) ?? []).map((comment) => ({ ...comment, computer }));
+  byThread.delete(from);
+  if (comments.length > 0) byThread.set(to, [...(byThread.get(to) ?? []), ...comments]);
+  for (const [key, draft] of [...drafts]) {
+    const { thread, path, scope } = parsePlace(key);
+    if (thread !== from) continue;
+    drafts.delete(key);
+    drafts.set(JSON.stringify([computer, parseThread(to)[1], path, scope]), draft);
+  }
+}
 
 /**
  * Keeps a thread's comments for `owner` from now on, and brings back the ones
  * kept before. What is in this page already is newer, and stays.
  */
-export function restoreReviewComments(owner: WorkOwner, threadId: ThreadId): void {
-  if (owners.get(threadId) === owner) return;
-  owners.set(threadId, owner);
-  const here = new Set(listReviewComments(threadId).map((comment) => comment.id));
+export async function restoreReviewComments(owner: WorkOwner, threadId: ThreadId): Promise<void> {
+  const thread = threadKey(owner.hostKey, threadId);
+  const reading = owners.get(thread) === owner ? null : kept.list(owner, [threadId]);
+  owners.set(thread, owner);
+  for (const entry of work()) if (entry.thread === thread && !isKept(entry)) entry.again();
+  if (!reading) return;
+  const entries = await reading;
+  if (owners.get(thread) !== owner) return;
+  const here = new Set((byThread.get(thread) ?? []).map((comment) => comment.id));
   const back: ReviewComment[] = [];
-  const entries = kept.list(owner, [threadId]);
   for (const { rest, value, take } of entries) {
     const [, id = ""] = rest;
-    if (value.kind === "comment" && !here.has(id) && !leaving.has(id)) {
-      take();
-      back.push(value.comment);
+    if (value.kind === "comment" && !here.has(id) && !leaving.has(id) && take()) {
+      back.push({ ...value.comment, computer: owner.hostKey, threadId });
     } else if (value.kind === "draft") {
       const [, path = "", scope = ""] = rest;
-      const key = placeKey({ threadId, path: path || null, scope });
-      if (drafts.get(key)?.text.trim()) continue;
-      take();
-      drafts.set(key, value.draft);
+      const key = placeKey({ computer: owner.hostKey, threadId, path: path || null, scope });
+      if (!drafts.get(key)?.text.trim() && take()) drafts.set(key, value.draft);
     }
   }
   if (back.length > 0) {
-    const all = [...listReviewComments(threadId), ...back];
+    const all = [...(byThread.get(thread) ?? []), ...back];
     byThread.set(
-      threadId,
+      thread,
       all.sort((a, b) => a.createdAt - b.createdAt),
     );
   }
   for (const { rest, value, take } of entries) {
     const [, id = ""] = rest;
-    if (value.kind !== "edit" || id in edits || leaving.has(id)) continue;
-    take();
-    if (threadOf(id) === threadId) edits = { ...edits, [id]: value.text };
+    if (value.kind !== "edit" || id in edits || leaving.has(id) || !take()) continue;
+    if (threadOf(id) === thread) edits = { ...edits, [id]: value.text };
     // Its comment was sent or deleted.
-    else keep(threadId, ["edit", id], null);
-  }
-  for (const entry of work()) {
-    if (entry.threadId === threadId && !kept.holds(owner, [threadId, ...entry.parts])) {
-      entry.again();
-    }
+    else keep(thread, ["edit", id], null);
   }
   emit();
 }
 
-/** Brings back and keeps a thread's comments while a view of it is open. */
-export function useKeptReviewComments(owner: WorkOwner | null, threadId: ThreadId | null): void {
-  useEffect(() => {
-    if (owner && threadId) restoreReviewComments(owner, threadId);
-  }, [owner, threadId]);
+/**
+ * Brings back and keeps a thread's comments while a view of it is open.
+ * Returns what names its computer here: the daemon, once a hello named one.
+ */
+export function useKeptReviewComments(
+  key: MachineKey | null,
+  owner: WorkOwner | null,
+  threadId: ThreadId | null,
+): string | null {
+  const computer = owner?.hostKey ?? key;
+  // Before the pane is drawn, so what was written until now does not blink.
+  useLayoutEffect(() => {
+    if (!owner || !threadId) return;
+    moveThread(threadKey(key, threadId), threadKey(owner.hostKey, threadId));
+    emit();
+    void restoreReviewComments(owner, threadId);
+  }, [key, owner, threadId]);
+  return computer;
 }
 
-function dropThread(threadId: string): void {
-  for (const comment of byThread.get(threadId) ?? []) {
+function dropThread(thread: string): void {
+  for (const comment of byThread.get(thread) ?? []) {
     const { [comment.id]: _gone, ...rest } = edits;
     edits = rest;
   }
-  byThread.delete(threadId);
-  for (const key of [...drafts.keys()]) if (parsePlace(key)[0] === threadId) drafts.delete(key);
+  byThread.delete(thread);
+  for (const key of [...drafts.keys()]) if (parsePlace(key).thread === thread) drafts.delete(key);
 }
 
-onWorkForgotten((gone, left) => {
-  for (const [threadId, owner] of [...owners]) {
-    if (!gone(owner)) continue;
-    owners.delete(threadId);
-    if (left(owner)) dropThread(threadId);
+onWorkForgotten((left) => {
+  for (const [thread, owner] of [...owners]) {
+    if (!left(owner)) continue;
+    owners.delete(thread);
+    dropThread(thread);
   }
   emit();
 });
 
-// Two windows on one thread show the same comments: one sent or deleted in the
-// other must not be sent from here again.
-kept.onElsewhere((hostKey, [threadId = "", kind, id = ""], value) => {
-  if (owners.get(threadId)?.hostKey !== hostKey || kind !== "comment") return false;
+/**
+ * Two windows on one thread show the same comments: one sent or deleted in the
+ * other must not be sent from here again.
+ */
+function changedElsewhere(hostKey: string, parts: string[], value: KeptReview | null): boolean {
+  const [threadId = "", kind, id = ""] = parts;
+  const thread = threadKey(hostKey, threadId);
+  if (!owners.has(thread) || kind !== "comment") return false;
   if (leaving.has(id) || (value && value.kind !== "comment")) return false;
-  const comments = byThread.get(threadId) ?? [];
-  const at = comments.findIndex((comment) => comment.id === id);
+  const comments = byThread.get(thread) ?? [];
   if (!value) {
     // Open for editing here: the words typed are not the other window's to drop.
     if (id in edits) return false;
     byThread.set(
-      threadId,
+      thread,
       comments.filter((comment) => comment.id !== id),
     );
-  } else if (at < 0) byThread.set(threadId, [...comments, value.comment]);
-  else {
+  } else {
+    const comment = { ...value.comment, computer: hostKey, threadId: threadId as ThreadId };
+    const known = comments.some((other) => other.id === id);
     byThread.set(
-      threadId,
-      comments.map((comment, index) => (index === at ? value.comment : comment)),
+      thread,
+      known ? comments.map((other) => (other.id === id ? comment : other)) : [...comments, comment],
     );
   }
   emit();
   return true;
-});
+}
 
-export function listReviewComments(threadId: ThreadId | null): ReviewComment[] {
+export function listReviewComments(
+  threadId: ThreadId | null,
+  computer: string | null = null,
+): ReviewComment[] {
   if (!threadId) return EMPTY;
-  return byThread.get(threadId) ?? EMPTY;
+  return byThread.get(threadKey(computer, threadId)) ?? EMPTY;
 }
 
 export function subscribeReviewComments(listener: () => void): () => void {
@@ -342,10 +399,12 @@ export function addReviewComment(input: ReviewCommentInput): ReviewComment {
   const comment: ReviewComment = {
     ...input,
     text: input.text.trim(),
-    id: `review-${lastCreatedAt.toString(36)}-${sequence++}`,
+    // Two windows can write one in the same millisecond.
+    id: `review-${lastCreatedAt.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     createdAt: lastCreatedAt,
   };
-  byThread.set(comment.threadId, [...(byThread.get(comment.threadId) ?? []), comment]);
+  const thread = threadKey(comment.computer, comment.threadId);
+  byThread.set(thread, [...(byThread.get(thread) ?? []), comment]);
   keepComment(comment);
   emit();
   return comment;
@@ -388,8 +447,8 @@ export function moveReviewComments(moved: readonly ReviewComment[]): void {
   emit();
 }
 
-function placeKey({ threadId, path, scope }: ReviewPlace): string {
-  return JSON.stringify([threadId, path, scope]);
+function placeKey({ computer, threadId, path, scope }: ReviewPlace): string {
+  return JSON.stringify([computer ?? null, threadId, path, scope]);
 }
 
 /** The comment being written on one diff, as it is now. */
@@ -453,12 +512,12 @@ export function editReviewComment(id: string, text: string | null): void {
  * this comment's copy goes, however late that is.
  */
 export function deleteReviewComment(id: string, once?: Promise<unknown>): void {
-  const threadId = threadOf(id);
-  if (threadId === null) return;
+  const thread = threadOf(id);
+  if (thread === null) return;
   const forget = () => {
     leaving.delete(id);
-    keep(threadId, ["edit", id], null);
-    keep(threadId, ["comment", id], null);
+    keep(thread, ["edit", id], null);
+    keep(thread, ["comment", id], null);
   };
   if (once) {
     leaving.add(id);
@@ -467,29 +526,31 @@ export function deleteReviewComment(id: string, once?: Promise<unknown>): void {
   const { [id]: _edit, ...rest } = edits;
   edits = rest;
   byThread.set(
-    threadId,
-    (byThread.get(threadId) ?? []).filter((comment) => comment.id !== id),
+    thread,
+    (byThread.get(thread) ?? []).filter((comment) => comment.id !== id),
   );
   emit();
 }
 
 /** Tests share this module; clear it between cases. What is kept stays, as after a reload. */
 export function resetReviewComments(): void {
-  kept.flush();
+  void kept.flush();
   owners.clear();
   leaving.clear();
   byThread.clear();
   drafts.clear();
   edits = NO_EDITS;
-  sequence = 0;
   emit();
 }
 
 /** Subscribes a component to one thread's pending comments. */
-export function useReviewComments(threadId: ThreadId | null): ReviewComment[] {
+export function useReviewComments(
+  threadId: ThreadId | null,
+  computer: string | null = null,
+): ReviewComment[] {
   return useSyncExternalStore(
     subscribeReviewComments,
-    () => listReviewComments(threadId),
+    () => listReviewComments(threadId, computer),
     () => EMPTY,
   );
 }

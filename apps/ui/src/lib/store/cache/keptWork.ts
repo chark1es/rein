@@ -3,95 +3,189 @@
  * device: file edits and review comments (ADR-309).
  *
  * It holds a computer's code, so it follows the rules of saved threads
- * (ADR-094): bound to the daemon a live connection named, never to a host name
- * or an address, and forgotten with them (`instance.ts`). Forgetting retires
- * the {@link WorkOwner}, so what a page still holds is not written back.
+ * (ADR-094, ADR-297): bound to the daemon a `hello` named, never to a host name
+ * or an address, and forgotten with them (`instance.ts`). A write is asked for
+ * twice: here, whether the threads of that daemon would still be saved
+ * ({@link WorkOwner.stillWanted}), and inside its own transaction, whether any
+ * tab signed out or forgot that computer since this one reached it
+ * (`fence.ts`).
  *
- * It lives in `localStorage`, one key per edit or comment: a page that is
- * closing can still write there, and a read needs no waiting. Two windows can
- * work on one file. Each keeps track of the row it read or wrote, and never
- * writes over or removes another one: its own work is then not kept, which
- * {@link KeptWork.holds} says, so the person is asked before leaving.
+ * Two windows can work on one file. Each knows the revision of the row it read
+ * or wrote, and never writes over or removes another one. Its own work is then
+ * not kept, which {@link KeptWork.holds} says, so the person is asked before
+ * leaving.
+ *
+ * It has a database of its own, for the reason the images have one.
  */
 
 import { useSyncExternalStore } from "react";
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "@/lib/drafts";
-import { browserStorage, setFreeingSpares } from "@/lib/spareBytes";
-import { type MachineKey, sshIdOf } from "../machines";
+import { LOCAL_MACHINE, type MachineKey, sshIdOf } from "../machines";
+import { type CacheBackend, type CacheRow, indexedDbBackend, WORK } from "./backend";
+import { Fence, isGeneration } from "./fence";
 
-/** The daemon work belongs to, and the target it was reached through. */
-export type WorkOwner = { readonly hostKey: string; readonly target: string | null };
+/** The daemon work belongs to, the target it was reached through, and until when it may be kept. */
+export type WorkOwner = {
+  readonly hostKey: string;
+  readonly target: string | null;
+  /** False once this tab forgot that computer, or any tab signed out. */
+  readonly stillWanted: () => boolean;
+};
+type Whose = Pick<WorkOwner, "hostKey" | "target">;
 
-export const KEPT_WORK_PREFIX = "rein.kept-work.v1.";
 /** The longest a value waits to be written while the person types on. */
-const KEPT_WORK_MAX_DELAY_MS = 2_000;
+const MAX_DELAY_MS = 2_000;
 /** How long after a refused write it is tried again. */
 export const KEPT_WORK_RETRY_MS = 15_000;
+/** How often what is too old is looked for, also while the app stays open. */
+export const KEPT_WORK_EXPIRY_MS = 60 * 60 * 1000;
+/** Waits before each new try at a first read the store refused. */
+const READ_RETRY_MS = [1_000, 4_000, 15_000] as const;
+
+type IndexRow = CacheRow & {
+  kind: string;
+  hostKey: string;
+  target: string | null;
+  revision: string;
+  size: number;
+  updatedAt: number;
+};
+type WorkRow = CacheRow & { value: unknown };
+
+const work = (rows: readonly CacheRow[]) => rows.filter((row) => !isGeneration(row)) as IndexRow[];
+
+const bothRows = ({ key }: CacheRow) => [
+  { store: "work" as const, key },
+  { store: "workIndex" as const, key },
+];
+
+/** Every name of a computer whose generation stops a write for it. */
+const namesOf = ({ hostKey, target }: Whose) => (target === null ? [hostKey] : [hostKey, target]);
+
+const isExpired = (row: IndexRow) => Date.now() - row.updatedAt > DRAFT_MAX_AGE_MS;
+
+// ---------------------------------------------------------------------------
+// The database, and the other windows
+// ---------------------------------------------------------------------------
+
+type Database = { backend: CacheBackend; fence: Fence };
+
+let database: Database | null | undefined;
+let queue: Promise<unknown> = Promise.resolve();
+
+/** Every kind of work this page keeps, told when rows change under it. */
+const stores = new Set<{
+  forgotten: (gone: (owner: Whose) => boolean) => void;
+  changed: (keys: readonly string[]) => void;
+}>();
+
+function openDatabase(): Database | null {
+  if (database !== undefined) return database;
+  const backend = indexedDbBackend(undefined, WORK);
+  database = backend && { backend, fence: new Fence(backend, "workIndex") };
+  if (database && typeof window !== "undefined") {
+    void dropExpired();
+    setInterval(() => void dropExpired(), KEPT_WORK_EXPIRY_MS);
+  }
+  return database;
+}
+
+/** Runs `step` after everything asked for before it. Rejects where nothing can be stored. */
+function inTurn<T>(step: (db: Database) => Promise<T>): Promise<T> {
+  const run = async () => {
+    const db = openDatabase();
+    // i18n-ignore-next-line: an internal failure, answered as "not kept"; never shown
+    if (!db) throw new Error("kept work: no database");
+    await db.fence.open();
+    return step(db);
+  };
+  const next = queue.then(run, run);
+  queue = next.catch(() => undefined);
+  return next;
+}
+
+let channel: BroadcastChannel | null | undefined;
+
+/** The windows of this app on this device; each only hears the others. */
+function windows(): BroadcastChannel | null {
+  if (channel !== undefined) return channel;
+  channel =
+    typeof window === "undefined" || typeof BroadcastChannel === "undefined"
+      ? null
+      : new BroadcastChannel("rein.kept-work");
+  if (channel) {
+    channel.onmessage = ({ data }: MessageEvent<{ keys?: unknown }>) => {
+      if (!Array.isArray(data?.keys)) return;
+      const keys = data.keys.filter((key) => typeof key === "string");
+      for (const store of stores) store.changed(keys);
+    };
+  }
+  return channel;
+}
+
+function tellWindows(keys: readonly string[]): void {
+  if (keys.length > 0) windows()?.postMessage({ keys });
+}
+
+/** Work nobody changed for a month goes, as an unsent draft does. */
+async function dropExpired(): Promise<void> {
+  let old: string[] = [];
+  await inTurn(({ backend }) =>
+    backend.change("workIndex", (rows) => {
+      const expired = work(rows).filter(isExpired);
+      old = expired.map((row) => row.key);
+      return expired.length > 0 ? { drop: expired.flatMap(bothRows) } : null;
+    }),
+  ).catch(() => undefined);
+  if (old.length === 0) return;
+  for (const store of stores) store.changed(old);
+  tellWindows(old);
+}
 
 // ---------------------------------------------------------------------------
 // Whose work it is
 // ---------------------------------------------------------------------------
 
-/** Every owner whose work may be written: handed out, and not forgotten since. */
-const current = new Set<WorkOwner>();
-let live: WorkOwner | null = null;
+/** The daemon each connected computer's last hello named. */
+const owners = new Map<MachineKey, WorkOwner>();
 const ownerListeners = new Set<() => void>();
-type ForgetListener = (
-  gone: (owner: WorkOwner) => boolean,
-  left: (owner: WorkOwner) => boolean,
-) => void;
+type ForgetListener = (left: (owner: Whose) => boolean) => void;
 const forgetListeners = new Set<ForgetListener>();
 
-function setLive(next: WorkOwner | null): void {
-  if (live === next) return;
-  live = next;
+/**
+ * Notes the daemon a computer's hello named; null for one too old to name
+ * itself. Nothing of a computer added over SSH is written here (ADR-142).
+ */
+export function noteWorkOwner(key: MachineKey | null, owner: WorkOwner | null): void {
+  const at = key ?? LOCAL_MACHINE;
+  const before = owners.get(at);
+  if (owner === null || sshIdOf(at) !== null) {
+    if (!owners.delete(at)) return;
+  } else {
+    // The same daemon again: whatever is bound to it stays bound.
+    const isSame = before?.hostKey === owner.hostKey && before.target === owner.target;
+    if (isSame && before?.stillWanted()) return;
+    owners.set(at, owner);
+    // Read now: a computer forgotten from here on must stop what comes later.
+    void inTurn(({ fence }) => fence.openScopes(namesOf(owner))).catch(() => undefined);
+  }
   for (const listener of [...ownerListeners]) listener();
 }
 
-/** Notes the daemon the live connection reached (`noteLiveIdentity`). */
-export function noteWorkOwner(identity: WorkOwner | null): void {
-  if (!identity) {
-    setLive(null);
-    return;
-  }
-  const { hostKey, target } = identity;
-  // The same daemon again: whatever is bound to it stays bound.
-  let owner = [...current].find((one) => one.hostKey === hostKey && one.target === target);
-  if (!owner) {
-    owner = { hostKey, target };
-    current.add(owner);
-  }
-  setLive(owner);
-}
-
-function subscribeOwner(listener: () => void): () => void {
+function subscribeOwners(listener: () => void): () => void {
   ownerListeners.add(listener);
   return () => {
     ownerListeners.delete(listener);
   };
 }
 
-/**
- * Whether `owner` is the computer `key` names and may keep work here. Nothing
- * of a computer added over SSH is written to this device (ADR-142).
- */
-function isOwnerOf(owner: WorkOwner, key: MachineKey | null): boolean {
-  if (sshIdOf(key) !== null) return false;
-  const account = key?.startsWith("machine:") || owner.target?.startsWith("machine:");
-  return !account || owner.target === key;
-}
-
 /** Whose work a view of the computer `key` keeps; null while no daemon was named. */
 export function useWorkOwner(key: MachineKey | null): WorkOwner | null {
-  const read = () => (live && isOwnerOf(live, key) ? live : null);
-  return useSyncExternalStore(subscribeOwner, read, read);
+  const read = () => owners.get(key ?? LOCAL_MACHINE) ?? null;
+  return useSyncExternalStore(subscribeOwners, read, read);
 }
 
-/**
- * Tells `listener` when work is forgotten: `gone` says whose may not be
- * written any more, `left` which of those computers this device left, so that
- * a page drops what it holds of them too.
- */
+/** Tells `listener` which computers this device left, so that a page drops their work too. */
 export function onWorkForgotten(listener: ForgetListener): () => void {
   forgetListeners.add(listener);
   return () => {
@@ -99,123 +193,66 @@ export function onWorkForgotten(listener: ForgetListener): () => void {
   };
 }
 
-function forget(
-  gone: (owner: WorkOwner) => boolean,
-  left: (owner: WorkOwner) => boolean = gone,
-): void {
-  for (const owner of [...current]) if (gone(owner)) current.delete(owner);
-  if (live && gone(live)) setLive(null);
-  const storage = browserStorage();
-  for (const key of rowKeys("")) {
-    const row = parseRow(read(key));
-    const hostKey = hostKeyOf(key);
-    // A row nobody can read back is not kept either.
-    if (row && hostKey !== null && !gone({ hostKey, target: row.target })) continue;
-    try {
-      storage?.removeItem(key);
-    } catch {
-      // Storage that refuses the delete refused the writes too.
-    }
-  }
-  for (const listener of [...forgetListeners]) listener(gone, left);
+function tellForgotten(gone: (owner: Whose) => boolean, left: (owner: Whose) => boolean): void {
+  for (const store of stores) store.forgotten(gone);
+  for (const [key, owner] of [...owners]) if (left(owner)) owners.delete(key);
+  for (const listener of [...forgetListeners]) listener(left);
+  for (const listener of [...ownerListeners]) listener();
 }
 
 /**
- * Leaving the account forgets all of it. A page keeps what it holds of its own
- * daemon or a direct pairing, which it can still reach.
+ * Leaving the account forgets all of it, and refuses what other tabs still
+ * write. A page keeps in memory what it holds of its own daemon or a direct
+ * pairing, which it can still reach.
  */
-export function forgetAllWork(): void {
-  forget(
+export async function forgetAllWork(): Promise<void> {
+  tellForgotten(
     () => true,
     (owner) => owner.target?.startsWith("machine:") === true,
   );
+  await inTurn(({ fence }) => fence.reset()).catch(() => undefined);
+}
+
+/** Deletes what `gone` names, and refuses what other tabs still write for `names`. */
+async function forgetIn(
+  gone: (owner: Whose) => boolean,
+  names: (rows: readonly IndexRow[]) => readonly string[],
+): Promise<void> {
+  let deleted: string[] = [];
+  await inTurn(({ fence }) =>
+    fence.forget((rows) => {
+      const all = work(rows);
+      const going = all.filter(gone);
+      deleted = going.map((row) => row.key);
+      return { names: names(all), drop: going.flatMap(bothRows) };
+    }),
+  ).catch(() => undefined);
+  tellWindows(deleted);
 }
 
 /** Forgets the work of one target, and of the daemon last reached through it. */
-export function forgetWorkOf(target: string | null, hostKey: string | null): void {
-  forget(
-    (owner) =>
-      (target !== null && owner.target === target) ||
-      (hostKey !== null && owner.hostKey === hostKey),
-  );
+export async function forgetWorkOf(target: string | null, hostKey: string | null): Promise<void> {
+  const gone = (owner: Whose) =>
+    (target !== null && owner.target === target) || (hostKey !== null && owner.hostKey === hostKey);
+  tellForgotten(gone, gone);
+  await forgetIn(gone, () => [target, hostKey].filter((name) => name !== null));
 }
 
 /** Forgets the work of rein-connect machines not in `keep` (ids). */
-export function forgetWorkOfRemoved(keep: ReadonlySet<string>): void {
-  forget(
-    ({ target }) =>
-      target?.startsWith("machine:") === true && !keep.has(target.slice("machine:".length)),
-  );
+export async function forgetWorkOfRemoved(keep: ReadonlySet<string>): Promise<void> {
+  const gone = ({ target }: Whose) =>
+    target?.startsWith("machine:") === true && !keep.has(target.slice("machine:".length));
+  const reached = [...owners.values()].filter(gone).map(({ target }) => target);
+  if (reached.length > 0) tellForgotten(gone, gone);
+  await forgetIn(gone, (rows) => {
+    const kept = rows.filter(gone).map(({ target }) => target);
+    return [...new Set([...reached, ...kept])].filter((name) => name !== null);
+  });
 }
 
 // ---------------------------------------------------------------------------
-// Rows
+// The work
 // ---------------------------------------------------------------------------
-
-/** One stored row: three header lines, then the value as JSON. */
-type Row = { revision: string; target: string | null; updatedAt: number; json: string };
-
-const encode = (part: string) => encodeURIComponent(part).replace(/\./g, "%2E");
-
-function decode(part: string): string | null {
-  try {
-    return decodeURIComponent(part);
-  } catch {
-    return null;
-  }
-}
-
-function hostKeyOf(key: string): string | null {
-  const part = key.slice(KEPT_WORK_PREFIX.length).split(".")[1];
-  return part === undefined ? null : decode(part);
-}
-
-function read(key: string): string | null {
-  try {
-    return browserStorage()?.getItem(key) ?? null;
-  } catch {
-    return null;
-  }
-}
-
-const revisionOf = (raw: string): string => raw.slice(0, raw.indexOf("\n"));
-
-function parseRow(raw: string | null): Row | null {
-  const parts = raw === null ? null : /^([^\n]+)\n([^\n]*)\n(\d+)\n([\s\S]+)$/.exec(raw);
-  if (!parts) return null;
-  const [, revision = "", target = "", updatedAt = "", json = ""] = parts;
-  return { revision, target: target || null, updatedAt: Number(updatedAt), json };
-}
-
-function rowKeys(rest: string): string[] {
-  const storage = browserStorage();
-  const keys: string[] = [];
-  try {
-    for (let index = 0; index < (storage?.length ?? 0); index += 1) {
-      const key = storage?.key(index);
-      if (key?.startsWith(KEPT_WORK_PREFIX + rest)) keys.push(key);
-    }
-  } catch {
-    // Unreadable storage keeps nothing.
-  }
-  return keys;
-}
-
-let expired = false;
-/** Work nobody touched for a month goes, as an unsent draft does. */
-function dropExpired(): void {
-  if (expired) return;
-  expired = true;
-  for (const key of rowKeys("")) {
-    const row = parseRow(read(key));
-    if (row && Date.now() - row.updatedAt <= DRAFT_MAX_AGE_MS) continue;
-    try {
-      browserStorage()?.removeItem(key);
-    } catch {
-      // The next start tries again.
-    }
-  }
-}
 
 /** Tells this page's rows from another window's. */
 const page = Math.random().toString(36).slice(2);
@@ -225,172 +262,238 @@ export type KeptEntry<T> = {
   /** The rest of its key, after the parts asked for. */
   rest: string[];
   value: T;
-  updatedAt: number;
-  /** This page shows it from now on, and may change or remove the row. */
-  take: () => void;
+  /**
+   * This page shows it from now on, and may change or remove the row. False
+   * when it changed that very entry since it was read: what it read is older.
+   */
+  take: () => boolean;
 };
 
 export type KeptWork<T> = {
   /** The stored entries whose key starts with `parts`, oldest first. */
-  list: (owner: WorkOwner, parts: readonly string[]) => KeptEntry<T>[];
-  /** Keeps a value: written soon, and at once when the page is hidden or closed. */
+  list: (owner: WorkOwner, parts: readonly string[]) => Promise<KeptEntry<T>[]>;
+  /** Keeps a value: written soon, and at once when the page is hidden. */
   write: (owner: WorkOwner, parts: readonly string[], value: T) => void;
-  /** Removes an entry now, unless another window wrote it since. */
+  /** Removes an entry, unless another window wrote it since. */
   remove: (owner: WorkOwner, parts: readonly string[]) => void;
   /** Whether the last value written is stored, so that a reload finds it. */
   holds: (owner: WorkOwner, parts: readonly string[]) => boolean;
+  /** Writes what waits; settles once each write landed or was refused. */
+  flush: () => Promise<void>;
+};
+
+type Options<T> = {
+  /** All of the kind's rows stay under this many characters together. */
+  maxChars: number;
+  sizeOf: (value: T) => number;
+  /** Refuses a stored value it cannot use. */
+  parse: (value: unknown) => T | null;
   /**
    * Another window stored or removed (null) an entry. Answering true takes it,
    * as {@link KeptEntry.take} does.
    */
-  onElsewhere: (listener: (hostKey: string, parts: string[], value: T | null) => boolean) => void;
-  /** Writes what waits. */
-  flush: () => void;
+  onElsewhere?: (hostKey: string, parts: string[], value: T | null) => boolean;
 };
 
 /**
- * A store of one `kind` of work. `parse` refuses a value it cannot use. All of
- * the kind's rows together stay under `maxChars`: past it a value is not kept,
- * rather than that another one is dropped for it.
+ * A store of one `kind` of work. Past `maxChars` a value is not kept, rather
+ * than that another one is dropped for it.
  */
 export function createKeptWork<T>(
   kind: string,
-  { maxChars, parse }: { maxChars: number; parse: (value: unknown) => T | null },
+  { maxChars, sizeOf, parse, onElsewhere }: Options<T>,
 ): KeptWork<T> {
-  /** Values not stored yet. */
-  const pending = new Map<string, { owner: WorkOwner; value: T }>();
-  /** The revision of the row this page read or wrote, by key. */
-  const seen = new Map<string, string>();
+  type Pending = { owner: WorkOwner; value: T | null };
+  /** Values not stored yet, and entries not removed yet (null). */
+  const pending = new Map<string, Pending>();
+  const saving = new Map<string, { entry: Pending; done: Promise<void> }>();
+  /** The revision of the row this page read or wrote, by key, and whose it is. */
+  const seen = new Map<string, { revision: string; owner: Whose }>();
+  /** When this page last changed an entry, in its own order of events. */
+  const touched = new Map<string, number>();
+  let clock = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   /** When the oldest value that waits was written, until the next flush. */
   let waitingSince: number | null = null;
 
   const keyOf = ({ hostKey }: WorkOwner, parts: readonly string[]) =>
-    `${KEPT_WORK_PREFIX}${[kind, hostKey, ...parts].map(encode).join(".")}`;
-
-  const valueIn = (row: Row): T | null => {
-    try {
-      return parse(JSON.parse(row.json));
-    } catch {
-      return null;
-    }
+    JSON.stringify([hostKey, kind, ...parts]);
+  const partsOf = (key: string) => {
+    const [hostKey = "", ofKind, ...parts] = JSON.parse(key) as string[];
+    return ofKind === kind ? { hostKey, parts } : null;
   };
 
-  /** Stores one value; false when it could not be. */
-  function store(key: string, { owner, value }: { owner: WorkOwner; value: T }): boolean {
-    const storage = browserStorage();
-    if (!storage) return false;
-    const json = JSON.stringify(value);
-    const there = read(key);
-    if (there !== null && revisionOf(there) !== seen.get(key)) {
-      // Another window's. The same work is as good as kept; other work stays.
-      const row = parseRow(there);
-      if (row?.json !== json) return false;
-      seen.set(key, row.revision);
-      return true;
-    }
-    written += 1;
-    const revision = `${page}-${written}`;
-    const raw = `${revision}\n${owner.target ?? ""}\n${Date.now()}\n${json}`;
-    const others = rowKeys(`${encode(kind)}.`)
-      .filter((other) => other !== key)
-      .reduce((sum, other) => sum + (read(other)?.length ?? 0), 0);
-    if (others + raw.length > maxChars) return false;
-    try {
-      setFreeingSpares(storage, key, raw);
-    } catch {
-      return false;
-    }
-    seen.set(key, revision);
-    return true;
+  /** Whether the entry needs no further try: stored, removed, or not to be kept any more. */
+  function settle(key: string, { owner, value }: Pending): Promise<boolean> {
+    return inTurn(async ({ backend, fence }) => {
+      const names = namesOf(owner);
+      await fence.openScopes(names);
+      let settled = false;
+      written += 1;
+      const revision = `${page}-${written}`;
+      const wrote = await backend.change("workIndex", (rows) => {
+        settled = !owner.stillWanted() || !fence.allows(rows, names);
+        if (settled) return null;
+        const all = work(rows);
+        const there = all.find((row) => row.key === key);
+        const isOurs = !there || there.revision === seen.get(key)?.revision;
+        if (value === null) {
+          settled = true;
+          return there && isOurs ? { drop: bothRows(there) } : null;
+        }
+        if (!isOurs) return null;
+        const size = sizeOf(value);
+        const others = all.filter((row) => row.kind === kind && row.key !== key);
+        if (others.reduce((sum, row) => sum + row.size, size) > maxChars) return null;
+        settled = true;
+        const { hostKey, target } = owner;
+        const row = { key, kind, hostKey, target, revision, size, updatedAt: Date.now() };
+        const stored: WorkRow = { key, value };
+        return {
+          put: [
+            { store: "workIndex", row },
+            { store: "work", row: stored },
+          ],
+        };
+      });
+      if (wrote) {
+        if (value === null) seen.delete(key);
+        else seen.set(key, { revision, owner });
+        tellWindows([key]);
+      } else if (settled && value !== null) seen.delete(key);
+      return settled;
+    });
   }
 
-  function flush(): void {
+  async function save(key: string, entry: Pending): Promise<void> {
+    const settled = await settle(key, entry).catch(() => false);
+    if (saving.get(key)?.entry === entry) saving.delete(key);
+    if (settled && pending.get(key) === entry) pending.delete(key);
+  }
+
+  async function flush(): Promise<void> {
     if (timer !== null) clearTimeout(timer);
     timer = null;
     waitingSince = null;
-    for (const [key, entry] of [...pending]) {
-      if (!current.has(entry.owner) || store(key, entry)) pending.delete(key);
+    for (const [key, entry] of pending) {
+      if (saving.get(key)?.entry !== entry) saving.set(key, { entry, done: save(key, entry) });
     }
+    await Promise.all([...saving.values()].map(({ done }) => done));
     // Full or blocked: there may be room later.
-    if (pending.size > 0) timer = setTimeout(flush, KEPT_WORK_RETRY_MS);
+    if (pending.size > 0) timer ??= setTimeout(flush, KEPT_WORK_RETRY_MS);
   }
+
+  function put(owner: WorkOwner, parts: readonly string[], value: T | null): void {
+    const key = keyOf(owner, parts);
+    clock += 1;
+    touched.set(key, clock);
+    pending.set(key, { owner, value });
+  }
+
+  async function readAll(owner: WorkOwner, parts: readonly string[]): Promise<KeptEntry<T>[]> {
+    const asOf = clock;
+    const rows = await inTurn(async ({ backend, fence }) => {
+      await fence.openScopes(namesOf(owner));
+      const index = work(await backend.getAll("workIndex"));
+      const found = index.flatMap((row) => {
+        const at = row.hostKey === owner.hostKey && !isExpired(row) ? partsOf(row.key) : null;
+        return at && parts.every((part, place) => at.parts[place] === part)
+          ? [{ row, rest: at.parts.slice(parts.length) }]
+          : [];
+      });
+      return Promise.all(
+        found.map(async ({ row, rest }) => {
+          const stored = await backend.get<WorkRow>("work", row.key);
+          return { row, rest, value: stored ? parse(stored.value) : null };
+        }),
+      );
+    });
+    // Forgotten while it was read.
+    if (!owner.stillWanted()) return [];
+    return rows
+      .sort((a, b) => a.row.updatedAt - b.row.updatedAt)
+      .flatMap(({ row, rest, value }) => {
+        if (value === null) return [];
+        const take = () => {
+          if ((touched.get(row.key) ?? 0) > asOf) return false;
+          seen.set(row.key, { revision: row.revision, owner });
+          return true;
+        };
+        return [{ rest, value, take }];
+      });
+  }
+
+  /** Another window changed a row: what this page knew of it is not so any more. */
+  async function changedElsewhere(key: string): Promise<void> {
+    const at = partsOf(key);
+    if (!at || pending.has(key)) return;
+    const [row, stored] = await inTurn(async ({ backend }) => [
+      await backend.get<IndexRow>("workIndex", key),
+      await backend.get<WorkRow>("work", key),
+    ]);
+    if (pending.has(key) || row?.revision === seen.get(key)?.revision) return;
+    seen.delete(key);
+    const value = stored ? parse(stored.value) : null;
+    if (onElsewhere?.(at.hostKey, at.parts, value) && row) {
+      seen.set(key, { revision: row.revision, owner: row });
+    }
+  }
+
+  stores.add({
+    forgotten(gone) {
+      for (const [key, { owner }] of [...pending]) if (gone(owner)) pending.delete(key);
+      for (const [key, { owner }] of [...seen]) if (gone(owner)) seen.delete(key);
+    },
+    changed(keys) {
+      for (const key of keys) void changedElsewhere(key).catch(() => undefined);
+    },
+  });
 
   if (typeof window !== "undefined") {
     installDraftFlushHandlers(
       window,
       () => typeof document !== "undefined" && document.visibilityState === "hidden",
-      flush,
+      () => void flush(),
     );
   }
 
   return {
-    list(owner, parts) {
-      if (!current.has(owner)) return [];
-      dropExpired();
-      const start = `${keyOf(owner, parts)}.`;
-      return rowKeys(start.slice(KEPT_WORK_PREFIX.length))
-        .flatMap((key) => {
-          const row = parseRow(read(key));
-          const value = row && valueIn(row);
-          const rest = key.slice(start.length).split(".").map(decode);
-          if (!row || value === null || rest.includes(null)) return [];
-          return {
-            rest: rest as string[],
-            value,
-            updatedAt: row.updatedAt,
-            take: () => void seen.set(key, row.revision),
-          };
-        })
-        .sort((a, b) => a.updatedAt - b.updatedAt);
+    async list(owner, parts) {
+      windows();
+      for (const wait of READ_RETRY_MS) {
+        try {
+          return await readAll(owner, parts);
+        } catch {
+          if (openDatabase() === null) return [];
+          await new Promise((resolve) => setTimeout(resolve, wait));
+        }
+      }
+      return readAll(owner, parts).catch(() => []);
     },
     write(owner, parts, value) {
-      if (!current.has(owner)) return;
-      pending.set(keyOf(owner, parts), { owner, value });
+      if (!owner.stillWanted()) return;
+      put(owner, parts, value);
       const now = Date.now();
       waitingSince ??= now;
-      const left = waitingSince + KEPT_WORK_MAX_DELAY_MS - now;
+      const left = waitingSince + MAX_DELAY_MS - now;
       if (timer !== null) clearTimeout(timer);
       timer = setTimeout(flush, Math.max(0, Math.min(DRAFT_WRITE_DELAY_MS, left)));
     },
     remove(owner, parts) {
-      const key = keyOf(owner, parts);
-      pending.delete(key);
-      const there = read(key);
-      if (there === null || revisionOf(there) !== seen.get(key)) return;
-      try {
-        browserStorage()?.removeItem(key);
-        seen.delete(key);
-      } catch {
-        // It is offered again after a reload, which loses nothing.
-      }
+      put(owner, parts, null);
+      void flush();
     },
     holds(owner, parts) {
       const key = keyOf(owner, parts);
-      const there = current.has(owner) && !pending.has(key) ? read(key) : null;
-      return there !== null && revisionOf(there) === seen.get(key);
-    },
-    onElsewhere(listener) {
-      if (typeof window === "undefined") return;
-      const start = `${KEPT_WORK_PREFIX}${encode(kind)}.`;
-      window.addEventListener("storage", (event) => {
-        const { key } = event;
-        if (!key?.startsWith(start) || pending.has(key)) return;
-        const row = parseRow(event.newValue);
-        const [hostKey, ...parts] = key.slice(start.length).split(".").map(decode);
-        if (!hostKey || parts.includes(null)) return;
-        if (!listener(hostKey, parts as string[], row && valueIn(row))) return;
-        if (row) seen.set(key, row.revision);
-        else seen.delete(key);
-      });
+      return !pending.has(key) && seen.has(key) && owner.stillWanted();
     },
     flush,
   };
 }
 
-/** Back to a fresh page, for tests; what is stored stays, as after a reload. */
+/** Back to a page just opened, for tests; what is stored stays, as after a reload. */
 export function resetKeptWorkForTests(): void {
-  current.clear();
-  setLive(null);
-  expired = false;
+  owners.clear();
+  database = undefined;
+  for (const listener of [...ownerListeners]) listener();
 }

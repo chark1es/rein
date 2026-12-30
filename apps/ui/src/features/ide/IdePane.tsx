@@ -174,7 +174,7 @@ export function IdePane() {
     () => workspaceFor(thread, latestTurn, computer),
     [thread, latestTurn, computer],
   );
-  useKeptReviewComments(useWorkOwner(computer), threadId);
+  const reviewComputer = useKeptReviewComments(computer, useWorkOwner(computer), threadId);
 
   const [panel, setPanel] = useState<"search" | "diff" | null>(null);
   const session = useIdeSession(workspace, panel === "diff");
@@ -876,6 +876,7 @@ export function IdePane() {
                 host={workspace.host}
                 harness={workspace.harness}
                 threadId={workspace.threadId}
+                computer={reviewComputer}
                 scopeLabel={state.diff?.label ?? state.diffFiles?.label ?? null}
                 changeTitle={workspace.threadTitle}
                 changeAt={

@@ -18,7 +18,9 @@ import type {
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 import { forgetSavedThreads } from "@/lib/store/cache/instance";
-import { noteWorkOwner } from "@/lib/store/cache/keptWork";
+import { noteWorkOwner, resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
+import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
+import { reachDaemon } from "@/test/workOwner";
 
 import {
   DIFF_REFRESH_MS,
@@ -2723,7 +2725,15 @@ describe("watcher batches and searches (ADR-209)", () => {
 describe("unsaved edits are kept on this device (ADR-309)", () => {
   const tab = (path: string) => latest?.state.tabs.tabs.find((entry) => entry.path === path);
   const writes = () => state.requests.filter((request) => request.type === "fs_write");
-  const rows = () => Object.keys(localStorage).filter((key) => key.includes("ide-edit"));
+  let idb: FakeIndexedDb;
+  const rows = () =>
+    [...(idb.rows("rein-kept-work", "work")?.keys() ?? [])].map((key) => String(key));
+
+  /** What was asked of the database has been answered, and drawn. */
+  const settled = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
 
   /** Opens a file and types in it. */
   async function edit(path: string, disk: string, mine: string): Promise<void> {
@@ -2737,12 +2747,14 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
   /** The page goes, with everything in its memory, and the IDE is opened again. */
   async function reload(): Promise<void> {
     window.dispatchEvent(new Event("pagehide"));
+    await settled();
     for (const root of roots) act(() => root.unmount());
     roots = [];
     ideCacheForTests().clear();
     state.requests = [];
     latest = null;
     await mount();
+    await settled();
   }
 
   /** Whether the browser would ask before the page is left. */
@@ -2754,15 +2766,18 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
 
   beforeEach(() => {
     localStorage.clear();
+    idb = fakeIndexedDb();
+    vi.stubGlobal("indexedDB", idb.factory);
+    resetKeptWorkForTests();
     ideCacheForTests().clear();
     workspace.computer = null;
     state.checkEtags = true;
-    noteWorkOwner({ target: null, hostKey: "journal:a" });
+    reachDaemon("journal:a");
   });
 
   afterEach(() => {
-    noteWorkOwner(null);
     delete workspace.computer;
+    vi.unstubAllGlobals();
   });
 
   it("brings an edit back after a reload, and saves it over the file it was made on", async () => {
@@ -2802,35 +2817,42 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     await waitFor(() => tab("a.ts")?.unsettled === false);
     expect(latest?.state.external).toEqual({});
     expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+    await settled();
     expect(rows()).toEqual([]);
   });
 
   it("does not bring back an edit that was given up", async () => {
     await edit("a.ts", "one\n", "mine\n");
     window.dispatchEvent(new Event("pagehide"));
+    await settled();
     expect(rows()).toHaveLength(1);
     await act(async () => latest?.confirmClose("a.ts"));
+    await settled();
     expect(rows()).toEqual([]);
   });
 
   it("brings edits back once a late connection says whose they are", async () => {
     await edit("a.ts", "one\n", "mine\n");
-    noteWorkOwner(null);
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    act(() => noteWorkOwner(null, null));
     await reload();
     await waitFor(() => tab("a.ts")?.loading === false);
     expect(tab("a.ts")?.content).toBe("one\n");
-    await act(async () => noteWorkOwner({ target: null, hostKey: "journal:a" }));
-    await flush();
+    act(() => void reachDaemon("journal:a"));
+    await settled();
     expect(tab("a.ts")?.content).toBe("mine\n");
     expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
   });
 
   it("keeps them apart from the same path on another computer", async () => {
+    reachDaemon("journal:a", "machine:m_1");
+    reachDaemon("journal:b", "machine:m_2");
     workspace.computer = "machine:m_1";
-    noteWorkOwner({ target: "machine:m_1", hostKey: "journal:a" });
     await edit("a.ts", "one\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
     workspace.computer = "machine:m_2";
-    noteWorkOwner({ target: "machine:m_2", hostKey: "journal:b" });
     await reload();
     await waitFor(() => tab("a.ts")?.loading === false);
     expect(tab("a.ts")?.content).toBe("one\n");
@@ -2839,14 +2861,16 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
 
   it("forgets them at sign-out, and writes none of them back", async () => {
     workspace.computer = "machine:m_1";
-    noteWorkOwner({ target: "machine:m_1", hostKey: "journal:a" });
+    reachDaemon("journal:a", "machine:m_1");
     await edit("a.ts", "one\n", "mine\n");
     window.dispatchEvent(new Event("pagehide"));
+    await settled();
     expect(rows()).toHaveLength(1);
     await act(async () => forgetSavedThreads());
-    await flush();
+    await settled();
     expect(rows()).toEqual([]);
     window.dispatchEvent(new Event("pagehide"));
+    await settled();
     expect(rows()).toEqual([]);
     expect(tab("a.ts")).toBeUndefined();
   });
@@ -2855,20 +2879,27 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     await edit("a.ts", "one\n", "one\n");
     expect(asks()).toBe(false);
     await act(async () => latest?.setTabContent("a.ts", "mine\n"));
-    // Not written yet: leaving writes it.
+    // Not written yet; asking writes it.
+    expect(asks()).toBe(true);
+    await settled();
     expect(asks()).toBe(false);
 
-    const refuse = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
+    idb.failWrites("rein-kept-work", "work");
     await act(async () => latest?.setTabContent("a.ts", "mine, longer\n"));
+    await settled();
     expect(asks()).toBe(true);
-    refuse.mockRestore();
+    await settled();
+    expect(asks()).toBe(true);
+    idb.allowWrites("rein-kept-work", "work");
+    await settled();
     expect(asks()).toBe(false);
 
     await act(async () => latest?.confirmClose("a.ts"));
+    await settled();
     // A file for secrets is never put in web storage.
     await edit(".env", "KEY=a\n", "KEY=b\n");
+    asks();
+    await settled();
     expect(asks()).toBe(true);
     expect(rows()).toEqual([]);
     await act(async () => expect(await latest?.saveTab(".env")).toBe(true));

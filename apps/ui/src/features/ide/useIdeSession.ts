@@ -2048,21 +2048,27 @@ export function useIdeSession(
   const owner = useWorkOwner(workspace?.computer ?? null);
   useEffect(() => {
     if (!owner || !workspaceKey || !workspaceHost || !workspacePath) return;
-    const entries = bindEdits(workspaceKey, owner, { host: workspaceHost, path: workspacePath });
-    const now = IDE_CACHE.get(workspaceKey) ?? { ...initialState(), workspaceKey };
+    let live = true;
+    const reading = bindEdits(workspaceKey, owner, { host: workspaceHost, path: workspacePath });
     // What is unsaved here already was typed before the connection answered.
-    keepEdits(workspaceKey, [], now.tabs.tabs);
-    const kept = entries.flatMap(({ rest: [path = ""], value, take }) => {
-      const open = tabAt(now, path);
-      if (!path || now.conflict?.path === path || (open && isDirty(open))) return [];
-      take();
-      mayHaveBeenSent(fileKey(workspaceKey, path), value.content);
-      return tabFromKept(path, value);
+    keepEdits(workspaceKey, [], IDE_CACHE.get(workspaceKey)?.tabs.tabs ?? []);
+    void reading.then((entries) => {
+      if (!live) return;
+      const now = IDE_CACHE.get(workspaceKey) ?? { ...initialState(), workspaceKey };
+      const kept = entries.flatMap(({ rest: [path = ""], value, take }) => {
+        const open = tabAt(now, path);
+        if (!path || now.conflict?.path === path || (open && isDirty(open)) || !take()) return [];
+        mayHaveBeenSent(fileKey(workspaceKey, path), value.content);
+        return tabFromKept(path, value);
+      });
+      if (kept.length === 0) return;
+      remember(workspaceKey, withKeptTabs(now, kept));
+      setStateFor(workspaceKey, (current) => withKeptTabs(current, kept));
+      void rescan();
     });
-    if (kept.length === 0) return;
-    remember(workspaceKey, withKeptTabs(now, kept));
-    setStateFor(workspaceKey, (current) => withKeptTabs(current, kept));
-    void rescan();
+    return () => {
+      live = false;
+    };
   }, [owner, workspaceKey, workspaceHost, workspacePath, rescan, setStateFor]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: agentRetry retries a failed read after reconnect

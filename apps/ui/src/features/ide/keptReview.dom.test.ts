@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 
+import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadId } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import { forgetSavedThreads } from "@/lib/store/cache/instance";
-import * as keptWork from "@/lib/store/cache/keptWork";
-import { noteWorkOwner } from "@/lib/store/cache/keptWork";
+import { resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
+import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
+import { reachDaemon } from "@/test/workOwner";
 import {
   addReviewComment,
   deleteReviewComment,
@@ -18,6 +20,7 @@ import {
   restoreReviewComments,
   sendCommentsToDraft,
   updateReviewComment,
+  useKeptReviewComments,
   useReviewDraft,
   useReviewEdit,
 } from "./reviewComments";
@@ -25,7 +28,9 @@ import {
 await ensureNamespaces(["ide"]);
 
 const thread = "th_1" as ThreadId;
+const HOST = "journal:a";
 const input: ReviewCommentInput = {
+  computer: HOST,
   threadId: thread,
   path: "a.ts",
   side: "new",
@@ -37,61 +42,91 @@ const input: ReviewCommentInput = {
   source: "head",
   sourceLabel: "HEAD",
 };
-const place: ReviewPlace = { threadId: thread, path: "a.ts", scope: "head" };
-const words = () => listReviewComments(thread).map((comment) => comment.text);
+const place: ReviewPlace = { computer: HOST, threadId: thread, path: "a.ts", scope: "head" };
+const words = (computer = HOST) =>
+  listReviewComments(thread, computer).map((comment) => comment.text);
+
+let idb: FakeIndexedDb;
+const rows = () =>
+  [...(idb.rows("rein-kept-work", "work")?.keys() ?? [])].map((key) => String(key));
 
 /** The thread's view opens on a live connection to the daemon. */
-async function open(hostKey = "journal:a", target: string | null = null): Promise<void> {
-  const { renderHook } = await import("@testing-library/react");
-  noteWorkOwner({ hostKey, target });
-  const { result } = renderHook(() => keptWork.useWorkOwner(target));
-  if (!result.current) throw new Error("no owner");
-  restoreReviewComments(result.current, thread);
-}
+const open = (hostKey = HOST, target: string | null = null): Promise<void> =>
+  restoreReviewComments(reachDaemon(hostKey, target), thread);
 
 /** Everything in the page's memory goes; what was kept comes back. */
 async function restart(): Promise<void> {
+  await settled();
   resetReviewComments();
   expect(words()).toEqual([]);
   await open();
 }
 
-async function type(text: string): Promise<void> {
-  const { act, renderHook } = await import("@testing-library/react");
+function type(text: string): void {
   const { result } = renderHook(() => useReviewDraft(place));
   const { side, startLine, endLine, lines } = input;
   act(() => result.current[1](() => ({ quote: { side, startLine, endLine, lines }, text })));
 }
 
+/** Whether the browser would ask now; asking also writes what is not stored yet. */
 function leave(): boolean {
   const event = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(event);
   return event.defaultPrevented;
 }
 
+/** Everything written so far has landed or was refused. */
+async function settled(): Promise<void> {
+  leave();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+}
+
 beforeEach(() => {
-  // What the last case left waiting is written first, then cleared.
-  resetReviewComments();
   localStorage.clear();
+  idb = fakeIndexedDb();
+  vi.stubGlobal("indexedDB", idb.factory);
+  resetKeptWorkForTests();
+  resetReviewComments();
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 describe("review comments kept on this device", () => {
   it("come back after a restart, with the edit and the new comment being typed", async () => {
-    const { renderHook } = await import("@testing-library/react");
     await open();
     const first = addReviewComment(input);
     addReviewComment({ ...input, path: "b.ts", text: "And here.", scope: "base:main" });
     updateReviewComment(first.id, "Keep it const, please.");
     editReviewComment(first.id, "Keep it const, or");
-    await type("Half a thought");
+    type("Half a thought");
     await restart();
 
     expect(words()).toEqual(["Keep it const, please.", "And here."]);
-    expect(listReviewComments(thread)[0]).toMatchObject({ lines: input.lines, scope: "head" });
+    expect(listReviewComments(thread, HOST)[0]).toMatchObject({
+      lines: input.lines,
+      scope: "head",
+    });
     expect(renderHook(() => useReviewEdit(first.id)).result.current).toBe("Keep it const, or");
     expect(readReviewDraft(place)?.text).toBe("Half a thought");
     expect(leave()).toBe(false);
+  });
+
+  it("belong to one computer's thread, not to another's with the same id", async () => {
+    await open();
+    addReviewComment(input);
+    await settled();
+    await open("journal:b", "machine:m_1");
+    expect(words("journal:b")).toEqual([]);
+    addReviewComment({ ...input, computer: "journal:b", text: "On the other one." });
+    await settled();
+    resetReviewComments();
+    await open("journal:b", "machine:m_1");
+    expect(words("journal:b")).toEqual(["On the other one."]);
+    expect(words()).toEqual([]);
+    await open();
+    expect(words()).toEqual(["Keep it const."]);
   });
 
   it("stay gone once deleted", async () => {
@@ -102,13 +137,17 @@ describe("review comments kept on this device", () => {
     deleteReviewComment(id);
     await restart();
     expect(words()).toEqual([]);
-    expect(Object.keys(localStorage).filter((key) => key.includes(id))).toEqual([]);
+    expect(rows()).toEqual([]);
   });
 
   it("are kept when they were written before the connection answered", async () => {
-    addReviewComment(input);
+    const owner = reachDaemon(HOST);
+    addReviewComment({ ...input, computer: "local" });
     expect(leave()).toBe(true);
-    await open();
+    const { result } = renderHook(() => useKeptReviewComments("local", owner, thread));
+    expect(result.current).toBe(HOST);
+    expect(words()).toEqual(["Keep it const."]);
+    await settled();
     expect(leave()).toBe(false);
     await restart();
     expect(words()).toEqual(["Keep it const."]);
@@ -116,13 +155,13 @@ describe("review comments kept on this device", () => {
 
   it("stay on screen when storage refuses them, and the page asks before it is left", async () => {
     await open();
-    const refuse = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
+    idb.failWrites("rein-kept-work", "work");
     addReviewComment(input);
+    await settled();
     expect(leave()).toBe(true);
     expect(words()).toEqual(["Keep it const."]);
-    refuse.mockRestore();
+    idb.allowWrites("rein-kept-work", "work");
+    await settled();
     expect(leave()).toBe(false);
     await restart();
     expect(words()).toEqual(["Keep it const."]);
@@ -136,7 +175,7 @@ describe("review comments kept on this device", () => {
       sendCommentsToDraft({
         host: "host_1",
         threadId: thread,
-        comments: listReviewComments(thread),
+        comments: listReviewComments(thread, HOST),
         read: () => "",
         write: () => ({ updatedAt: 1, nonce: "a" }),
         stored: () => new Promise<void>((resolve) => (stored = resolve)),
@@ -151,32 +190,19 @@ describe("review comments kept on this device", () => {
     send();
     addReviewComment({ ...input, text: "Written since." });
     stored();
-    await Promise.resolve();
     await restart();
     expect(words()).toEqual(["Written since."]);
   });
 
   it("go at sign-out, and are not written back from the page", async () => {
-    await open("journal:a", "machine:m_1");
+    await open(HOST, "machine:m_1");
     addReviewComment(input);
+    await settled();
+    expect(rows()).toHaveLength(1);
     await forgetSavedThreads();
     expect(words()).toEqual([]);
-    await type("After");
-    window.dispatchEvent(new Event("pagehide"));
-    expect(Object.keys(localStorage).filter((key) => key.includes("ide-review"))).toEqual([]);
-  });
-
-  it("follow another window that deletes or adds one", async () => {
-    await open();
-    const { id } = addReviewComment(input);
-    window.dispatchEvent(new Event("pagehide"));
-    const key = Object.keys(localStorage).find((name) => name.includes(id)) as string;
-    const row = localStorage.getItem(key) as string;
-    window.dispatchEvent(new StorageEvent("storage", { key, newValue: null }));
-    expect(words()).toEqual([]);
-    window.dispatchEvent(
-      new StorageEvent("storage", { key, newValue: row.replace("Keep it const.", "Theirs.") }),
-    );
-    expect(words()).toEqual(["Theirs."]);
+    type("After");
+    await settled();
+    expect(rows()).toEqual([]);
   });
 });

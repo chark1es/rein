@@ -122,8 +122,14 @@ export function fakeIndexedDb(): FakeIndexedDb {
         },
       };
       setTimeout(() => {
+        const before = [storeNames].flat().flatMap((name) => {
+          const store = database.stores.get(name);
+          return store ? [{ store, rows: new Map(store.rows) }] : [];
+        });
         for (const step of pending) step();
         if (tx.error) {
+          // All of a transaction or none of it.
+          for (const { store, rows } of before) store.rows = rows;
           tx.onerror?.();
         } else {
           tx.oncomplete?.();

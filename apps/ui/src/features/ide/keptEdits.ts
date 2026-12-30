@@ -19,16 +19,14 @@ import { createTab, type IdeTab, isDirty, nextDiskRevision } from "./tabs";
  */
 type KeptEdit = Pick<IdeTab, "content" | "savedContent" | "etag" | "encoding" | "lineEnding">;
 
-/**
- * Characters of kept edits, over all computers. A browser gives the page about
- * 2.5 to 5 million, which drafts and settings need too.
- */
-export const MAX_KEPT_EDIT_CHARS = 1_000_000;
+/** Characters of kept edits with the text they are based on, over all computers. */
+export const MAX_KEPT_EDIT_CHARS = 20_000_000;
 
 const LINE_ENDINGS: readonly LineEnding[] = ["\n", "\r\n", "\r"];
 
 const edits = createKeptWork<KeptEdit>("ide-edit", {
   maxChars: MAX_KEPT_EDIT_CHARS,
+  sizeOf: ({ content, savedContent }) => content.length + savedContent.length,
   parse(value) {
     const edit = value as Partial<KeptEdit> | null;
     return typeof edit?.content === "string" &&
@@ -62,9 +60,13 @@ const partsOf = ({ host, path }: Place, file: string) => [host, path, file];
  * the ones kept before. A workspace already bound to another daemon stays that
  * one's: its text is not this computer's.
  */
-export function bindEdits(key: string, owner: WorkOwner, place: Place): KeptEntry<KeptEdit>[] {
+export function bindEdits(
+  key: string,
+  owner: WorkOwner,
+  place: Place,
+): Promise<KeptEntry<KeptEdit>[]> {
   const before = bound.get(key);
-  if (before && before.owner.hostKey !== owner.hostKey) return [];
+  if (before && before.owner.hostKey !== owner.hostKey) return Promise.resolve([]);
   bound.set(key, { owner, place });
   return edits.list(owner, [place.host, place.path]);
 }
@@ -114,32 +116,39 @@ export function keepEdits(key: string, before: readonly IdeTab[], now: readonly 
       if (was && isDirty(was)) edits.remove(owner, partsOf(place, tab.path));
       continue;
     }
-    if (!was || !isSameEdit(was, tab)) keepEdit(owner, place, tab);
+    // One that came back is stored already, with the day it was last changed.
+    const isStored = was ? isSameEdit(was, tab) : edits.holds(owner, partsOf(place, tab.path));
+    if (!isStored) keepEdit(owner, place, tab);
   }
   for (const [path, tab] of left) {
     if (isDirty(tab)) edits.remove(owner, partsOf(place, path));
   }
 }
 
-/** Whether a reload now would find every one of these unsaved tabs again. */
+/**
+ * Whether a reload now would find every one of these unsaved tabs again. One
+ * that would not is written at once: what was just typed is there a moment
+ * later, when the person has read the browser's question.
+ */
 export function editsAreKept(key: string, tabs: readonly IdeTab[]): boolean {
   const binding = bound.get(key);
   if (!binding) return false;
   const { owner, place } = binding;
   const isKept = (tab: IdeTab) => edits.holds(owner, partsOf(place, tab.path));
   // Another window may have removed one it saved or closed.
-  for (const tab of tabs) if (!isKept(tab)) keepEdit(owner, place, tab);
-  edits.flush();
-  return tabs.every(isKept);
+  const missing = tabs.filter((tab) => !isKept(tab));
+  for (const tab of missing) keepEdit(owner, place, tab);
+  void edits.flush();
+  return missing.length === 0;
 }
 
 /** Tells `drop` the workspaces of computers this device left. */
 export function onEditsLeft(drop: (key: string) => void): void {
-  onWorkForgotten((gone, left) => {
+  onWorkForgotten((left) => {
     for (const [key, { owner }] of [...bound]) {
-      if (!gone(owner)) continue;
+      if (!left(owner)) continue;
       bound.delete(key);
-      if (left(owner)) drop(key);
+      drop(key);
     }
   });
 }

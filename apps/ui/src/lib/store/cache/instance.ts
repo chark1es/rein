@@ -203,7 +203,7 @@ export function savedThreadsEpoch({ target, hostKey }: SaveScope = {}): number {
 export async function forgetSavedThreads(): Promise<void> {
   epoch += 1;
   markForgotten();
-  forgetAllWork();
+  const work = forgetAllWork();
   // Both start now, whoever waits for this; the images not only through hosts
   // still saved.
   const images = savedImages()
@@ -215,7 +215,7 @@ export async function forgetSavedThreads(): Promise<void> {
   } catch {
     // Storage that refuses the delete refused the writes too.
   }
-  await images;
+  await Promise.all([images, work]);
 }
 
 /**
@@ -228,24 +228,25 @@ export async function forgetSavedTarget(target: string): Promise<void> {
   forget(targetEpochs, target);
   if (connected !== undefined) forget(hostEpochs, connected);
   reached.delete(target);
-  forgetWorkOf(target, connected ?? null);
+  const work = forgetWorkOf(target, connected ?? null);
   const cache = savedThreads();
-  if (!cache) return;
   try {
-    await cache.clearTarget(target);
-    if (connected !== undefined) await cache.clearHost(connected);
+    await cache?.clearTarget(target);
+    if (connected !== undefined) await cache?.clearHost(connected);
   } catch {
     // Storage that refuses the delete refused the writes too.
   }
+  await work;
 }
 
 /** Forgets one daemon's saved threads by its host key, whatever target reached it. */
 export async function forgetSavedHost(hostKey: string): Promise<void> {
   forget(hostEpochs, hostKey);
-  forgetWorkOf(null, hostKey);
+  const work = forgetWorkOf(null, hostKey);
   await savedThreads()
     ?.clearHost(hostKey)
     .catch(() => undefined);
+  await work;
 }
 
 /**
@@ -254,7 +255,7 @@ export async function forgetSavedHost(hostKey: string): Promise<void> {
  */
 export function forgetRemovedMachines(machineIds: Iterable<string>): void {
   const keep = new Set(machineIds);
-  forgetWorkOfRemoved(keep);
+  void forgetWorkOfRemoved(keep);
   const cache = savedThreads();
   if (!cache) return;
   // A connected computer left the account: nothing it shows may be written

@@ -3601,6 +3601,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   const scope = { target: cacheTargetFor(key), hostKey };
   if (hostKey !== null) noteLiveIdentity({ target: scope.target, hostKey });
   entry.savedEpoch = savedThreadsEpoch(scope);
+  noteWorkOf(key, scope, entry.savedEpoch);
   if (!keepList) {
     entry.listed = false;
     entry.listedBoot = null;
@@ -4284,7 +4285,6 @@ function adoptKeptSession(key: MachineKey, entry: BackgroundMachine): void {
   lastLiveHostKey = hostKey;
   liveTarget = cacheTargetKey;
   if (hostKey !== null) noteLiveIdentity({ target: liveTarget, hostKey });
-  noteWorkOwner(hostKey === null ? null : { target: liveTarget, hostKey });
   liveMachineId = info.daemonMachineId ?? machineIdOf(key);
   // What was forgotten of it while it was in the back stays so.
   liveEpoch = entry.savedEpoch;
@@ -4845,6 +4845,17 @@ function catchUpLog(threadId: ThreadId, log: ThreadLog): Promise<void> {
     : loadThread(threadId, log.nextSeq);
 }
 
+/** Unsaved IDE work of `key` is kept from this hello on, as long as its threads would be. */
+function noteWorkOf(
+  key: MachineKey | null,
+  scope: { target: string | null; hostKey: string | null },
+  epoch: number,
+): void {
+  const { target, hostKey } = scope;
+  const stillWanted = () => epoch === savedThreadsEpoch(scope);
+  noteWorkOwner(key, hostKey === null ? null : { hostKey, target, stillWanted });
+}
+
 /**
  * Records which saved host the live connection reached, and the target it was
  * reached through. Anything on screen from another identity (a saved list of
@@ -4864,9 +4875,10 @@ function adoptLiveHost(info: ReadyInfo): void {
   cacheTargetKey = cacheTarget();
   liveTarget = cacheTargetKey;
   if (hostKey !== null) noteLiveIdentity({ target: liveTarget, hostKey });
-  noteWorkOwner(hostKey === null ? null : { target: liveTarget, hostKey });
   liveMachineId = info.daemonMachineId ?? (activeMachineId() || null);
   liveEpoch = savedThreadsEpoch({ target: liveTarget, hostKey });
+  const key = (client && clientKeys.get(client)) ?? getState().focus;
+  noteWorkOf(key, { target: liveTarget, hostKey }, liveEpoch);
   // The list on screen is this connection's only once it sends one.
   listedHostKey = null;
   listedBootId = null;
