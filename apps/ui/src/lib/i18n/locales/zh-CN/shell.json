@@ -93,7 +93,9 @@
     "approvalsAway_other": "{{count, number}} 个工具审批待处理",
     "approvalsFailed": "无法读取共享工具的审批。",
     "answerFailed": "无法答复该审批。",
-    "callBlocked": "该调用仍被阻止。"
+    "callBlocked": "该调用仍被阻止。",
+    "answerUnclear": "你的回答可能没有送达。",
+    "answerUnclearHint": "如果该请求还在这里，请再回答一次。"
   },
   "skills": {
     "folderKept": "{{name}} 在“已移到一旁”中",

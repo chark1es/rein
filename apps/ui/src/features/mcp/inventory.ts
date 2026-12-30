@@ -15,7 +15,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
+import { answerOf, getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
 
 export type McpState = {
   servers: McpServerView[];
@@ -289,6 +289,15 @@ export async function respondMcpApproval(
     if (asked && !answer.settled && pendingMcpApprovals([asked]).length > 0) {
       const others = state.approvals.filter((approval) => approval.approval_id !== approvalId);
       hub.set({ approvals: sortApprovals([...others, asked]) });
+    }
+    // Written, but no answer came back: the call may have run (ADR-210).
+    if (answerOf(error) === "unclear") {
+      pushToast({
+        title: i18n.t("shell:mcp.answerUnclear"),
+        description: i18n.t("shell:mcp.answerUnclearHint"),
+        variant: "info",
+      });
+      return false;
     }
     pushToast({
       title: i18n.t("shell:mcp.answerFailed"),
