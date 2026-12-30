@@ -269,6 +269,12 @@ impl History {
     /// released and later messages are ignored, so one oversized conversation
     /// cannot grow memory toward the size of its file.
     pub(crate) fn push(&mut self, message: KeptMessage) {
+        let request = message.role == MessageRole::User;
+        self.push_message(message, request);
+    }
+
+    /// Some user-role messages are commands or setup, not requests.
+    fn push_message(&mut self, message: KeptMessage, request: bool) {
         if self.overflow {
             return;
         }
@@ -276,7 +282,7 @@ impl History {
         if self.first_at.is_none() {
             self.first_at = Some(message.at);
         }
-        if message.role == MessageRole::User && self.first_user.is_none() {
+        if request && self.first_user.is_none() {
             self.first_position = Some(self.total);
             self.first_user = Some(message.clone());
         }

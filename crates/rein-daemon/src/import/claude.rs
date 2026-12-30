@@ -204,7 +204,7 @@ impl Titles {
             && let Turn::User(user) = turn
             && user.is_prompt
         {
-            let title = request_title(&user.text);
+            let title = derive_title(without_context(&user.text));
             self.request = (!title.is_empty()).then_some(title);
         }
     }
@@ -214,8 +214,9 @@ impl Titles {
     }
 }
 
-/// Only for naming. The message itself keeps every byte of context.
-fn request_title(mut text: &str) -> String {
+/// Identify the request for naming and retention. The message itself
+/// keeps every byte of context.
+fn without_context(mut text: &str) -> &str {
     const BLOCKS: &[(&str, &str)] = &[
         ("<system-reminder>", "</system-reminder>"),
         ("<ide_opened_file>", "</ide_opened_file>"),
@@ -228,7 +229,7 @@ fn request_title(mut text: &str) -> String {
     }) {
         text = rest;
     }
-    derive_title(text)
+    text.trim_start()
 }
 
 /// Parses one conversation, streaming its records one at a time.
@@ -287,10 +288,11 @@ pub(super) fn parse_with_budget(
         budget.message()?;
         titles.observe_request(&turn);
         let at = parse_time(record.timestamp.as_deref()).unwrap_or(fallback);
-        let (role, text) = match turn {
+        let (role, text, request) = match turn {
             Turn::User(user) => {
                 has_real_prompt |= user.is_prompt;
-                (MessageRole::User, user.text)
+                let request = user.is_prompt && !without_context(&user.text).is_empty();
+                (MessageRole::User, user.text, request)
             }
             Turn::Reply {
                 text,
@@ -300,10 +302,10 @@ pub(super) fn parse_with_budget(
                     model = Some(recorded.to_owned());
                 }
                 has_model_reply = true;
-                (MessageRole::Assistant, text)
+                (MessageRole::Assistant, text, false)
             }
         };
-        history.push(KeptMessage { role, text, at });
+        history.push_message(KeptMessage { role, text, at }, request);
     }
 
     let Some(cwd) = cwd else {
@@ -621,8 +623,34 @@ mod tests {
             "<system-reminder>unfinished",
             "`<ide_selection>code</ide_selection>`",
         ] {
-            assert_eq!(request_title(literal), literal);
+            assert_eq!(without_context(literal), literal);
         }
+    }
+
+    #[test]
+    fn commands_and_context_do_not_displace_the_first_request_in_a_long_thread() {
+        let request = "<ide_selection>code</ide_selection>\n  Keep this request\n";
+        let mut lines = vec![
+            record("user", "<command-name>/clear</command-name>", None),
+            record("user", "<system-reminder>context</system-reminder>", None),
+            record("user", request, None),
+        ];
+        for n in 1..=202 {
+            lines.push(record("assistant", &format!("answer {n}"), None));
+        }
+        let (_dir, path) = write_transcript(&lines);
+        let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.title, "Keep this request");
+        assert_eq!(parsed.messages.len(), 200);
+        assert_eq!(parsed.messages[0].text, request);
+        assert_eq!(parsed.messages[1].text, "answer 4");
+        assert_eq!(parsed.messages[199].text, "answer 202");
+        let gaps: Vec<_> = parsed
+            .gaps
+            .iter()
+            .map(|g| (g.before, g.start, g.end))
+            .collect();
+        assert_eq!(gaps, [(0, 1, 2), (1, 4, 6)]);
     }
 
     #[test]

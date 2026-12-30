@@ -77,7 +77,9 @@ Import is best effort and keeps the useful conversation without tool noise:
 - the conversation's title and working folder, and its model when the transcript
   records one.
 
-If a conversation exceeds 200 visible messages, a notice at each gap names
+Leading Claude commands and context blocks do not take the first request’s
+place in a long conversation. If a conversation exceeds 200 visible
+messages, a notice at each gap names
 the omitted message numbers and the original total. These notices remain in
 the thread after a restart. Search and agent handoffs skip them.
 
