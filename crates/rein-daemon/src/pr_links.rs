@@ -1114,6 +1114,13 @@ impl PrLinkService {
     }
 
     async fn save_watches(&self) -> Result<(), PrLinkError> {
+        self.save_after_removal(None).await
+    }
+
+    async fn save_after_removal(
+        &self,
+        removed: Option<(&ThreadId, Option<(&ForgeRepoRef, u32)>)>,
+    ) -> Result<(), PrLinkError> {
         // The whole snapshot-and-write is one ordered step. Without this, a
         // persist that snapshotted before an unwatch could write after the
         // unwatch's own persist and bring the removed watch back on restart.
@@ -1170,7 +1177,7 @@ impl PrLinkService {
                 pause.hold().await;
             }
         }
-        Ok(self.journal.replace_pr_watches(&rows).await?)
+        Ok(self.journal.save_pr_watches(&rows, removed).await?)
     }
 
     /// Links a PR after reading it once, so the caller gets its current state.
@@ -1747,6 +1754,15 @@ impl PrLinkService {
                     repo.full_name()
                 ))
             })?;
+        // The in-memory watch cannot preserve a grant we could not load.
+        // Require an explicit stop before starting this watch from scratch.
+        if let Some(pool)=self.journal.recovery_reader()
+            && let Some(row)=sqlx::query("SELECT * FROM daemon_pr_watches WHERE thread_id=? AND forge=? AND base_url=? AND owner=? AND repo=? AND number=?")
+                .bind(thread_id.as_str()).bind(repo.forge.slug()).bind(&repo.base_url).bind(&repo.owner).bind(&repo.repo).bind(i64::from(number))
+                .fetch_optional(pool).await.map_err(|e|PrLinkError::Journal(e.to_string()))?
+            && crate::journal::pr_watch_from_row(row).is_err(){
+                return Err(PrLinkError::Journal("This saved watch is unreadable. Stop watching this pull request before watching it again.".into()));
+            }
         let key = PrKey::from_record(&record);
         // Registered under the thread's record lock, after checking its
         // stored settlement there (ADR-056): a settled thread watches nothing,
@@ -1874,8 +1890,9 @@ impl PrLinkService {
 
     /// Stops every watch one thread holds (settling ends them, ADR-056).
     pub async fn unwatch_thread(&self, thread_id: &ThreadId) {
-        if self.drop_thread_watches(thread_id) {
-            self.persist_watches().await;
+        self.drop_thread_watches(thread_id);
+        if let Err(error) = self.save_after_removal(Some((thread_id, None))).await {
+            tracing::warn!(%error, "could not stop this thread's watches");
         }
     }
 
@@ -1926,7 +1943,8 @@ impl PrLinkService {
         number: u32,
     ) -> Result<(), PrLinkError> {
         self.unwatch_unpersisted(thread_id, repo, number);
-        self.save_watches().await
+        self.save_after_removal(Some((thread_id, Some((repo, number)))))
+            .await
     }
 
     fn unwatch_unpersisted(&self, thread_id: &ThreadId, repo: &ForgeRepoRef, number: u32) {
@@ -4469,6 +4487,51 @@ pub(crate) mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_watch_can_be_removed_or_replaced_without_losing_its_neighbours() {
+        let (first, _, sink) = service().await;
+        let ids = [
+            thread("unwatch"),
+            thread("unlink"),
+            thread("again"),
+            thread("keep"),
+            thread("all"),
+        ];
+        for id in &ids {
+            watched(&first, &sink, id).await;
+        }
+        let pool = first.journal.sql_pool().unwrap();
+        sqlx::query("UPDATE daemon_pr_watches SET watched_at='invalid'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let (later, _, sink) = service_with_journal(first.journal.clone());
+        for id in &ids {
+            sink.add(id);
+        }
+        later.restore_watches().await;
+        later.unwatch(&ids[0], &repo(), 7).await.unwrap();
+        later.unlink(&ids[1], &repo(), 7).await.unwrap();
+        later.unwatch_thread(&ids[4]).await;
+        assert!(
+            matches!(later.watch(&ids[2],&repo(),7).await,Err(PrLinkError::Journal(reason)) if reason.contains("unreadable"))
+        );
+        later.save_watches().await.unwrap();
+        later.unwatch(&ids[2], &repo(), 7).await.unwrap();
+        later.watch(&ids[2], &repo(), 7).await.unwrap();
+        later.save_watches().await.unwrap();
+        let saved = sqlx::query_as::<_, (String, String)>(
+            "SELECT thread_id,watched_at FROM daemon_pr_watches ORDER BY thread_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].0, ids[2].as_str());
+        assert_ne!(saved[0].1, "invalid");
+        assert_eq!(saved[1], (ids[3].as_str().to_owned(), "invalid".to_owned()));
     }
 
     #[tokio::test]

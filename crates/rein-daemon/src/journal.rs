@@ -2542,7 +2542,17 @@ pub trait Journal: Send + Sync {
     /// any path cannot be left behind and restored after a restart. The grant
     /// travels with the watcher.
     async fn replace_pr_watches(&self, watches: &[StoredPrWatch]) -> Result<(), JournalError> {
-        let _ = watches;
+        self.save_pr_watches(watches, None).await
+    }
+
+    /// An explicit stop also covers the matching unreadable row, which is
+    /// absent from a normal snapshot. A missing PR means the whole thread.
+    async fn save_pr_watches(
+        &self,
+        watches: &[StoredPrWatch],
+        removed: Option<(&ThreadId, Option<(&ForgeRepoRef, u32)>)>,
+    ) -> Result<(), JournalError> {
+        let _ = (watches, removed);
         Ok(())
     }
 
@@ -6537,8 +6547,24 @@ impl Journal for SqliteJournal {
         Ok(messages)
     }
 
-    async fn replace_pr_watches(&self, watches: &[StoredPrWatch]) -> Result<(), JournalError> {
+    async fn save_pr_watches(
+        &self,
+        watches: &[StoredPrWatch],
+        removed: Option<(&ThreadId, Option<(&ForgeRepoRef, u32)>)>,
+    ) -> Result<(), JournalError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some((thread, pr)) = removed {
+            if let Some((repo, number)) = pr {
+                sqlx::query("DELETE FROM daemon_pr_watches WHERE thread_id=? AND forge=? AND base_url=? AND owner=? AND repo=? AND number=?")
+                   .bind(thread.as_str()).bind(repo.forge.slug()).bind(&repo.base_url).bind(&repo.owner).bind(&repo.repo).bind(i64::from(number))
+                   .execute(&mut *transaction).await?;
+            } else {
+                sqlx::query("DELETE FROM daemon_pr_watches WHERE thread_id=?")
+                    .bind(thread.as_str())
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
         // Unreadable rows are not represented in a snapshot. Leave them
         // byte-for-byte intact, including the grant, on every replacement.
         let mut keep = Vec::new();
@@ -7807,7 +7833,9 @@ fn pr_link_from_row(row: sqlx::sqlite::SqliteRow) -> Result<PrLinkRecord, Journa
     })
 }
 
-fn pr_watch_from_row(row: sqlx::sqlite::SqliteRow) -> Result<StoredPrWatch, JournalError> {
+pub(crate) fn pr_watch_from_row(
+    row: sqlx::sqlite::SqliteRow,
+) -> Result<StoredPrWatch, JournalError> {
     let forge: String = row.try_get("forge")?;
     let number: i64 = row.try_get("number")?;
     let client_id: Option<String> = row.try_get("client_id")?;

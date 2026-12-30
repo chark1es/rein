@@ -197,7 +197,25 @@ impl ThreadManager {
         schedules: Option<HashMap<ThreadId, u32>>,
     ) -> Result<Vec<DamagedThread>, ManagerError> {
         let pool = self.recovery_pool()?;
-        let watches = self.inner.journal.pr_watches().await.ok();
+        // A filtered list of live watches would report zero for a thread
+        // whose only watch had an unreadable grant or timestamp.
+        let watches = sqlx::query("SELECT * FROM daemon_pr_watches")
+            .fetch_all(pool)
+            .await
+            .ok()
+            .and_then(|rows| {
+                let mut counts: HashMap<String, Option<u32>> = HashMap::new();
+                for row in rows {
+                    let id: String = row.try_get("thread_id").ok()?;
+                    let count = counts.entry(id).or_insert(Some(0));
+                    *count = if crate::journal::pr_watch_from_row(row).is_err() {
+                        None
+                    } else {
+                        count.and_then(|n| n.checked_add(1))
+                    };
+                }
+                Some(counts)
+            });
         let mut result = Vec::new();
         let children = sqlx::query_as::<_, (String, i64)>(
             "SELECT owner, COUNT(*) FROM (
@@ -249,9 +267,9 @@ impl ThreadManager {
                 children: children.as_ref().and_then(|counts| {
                     u32::try_from(counts.get(id.as_str()).copied().unwrap_or(0)).ok()
                 }),
-                watches: watches.as_ref().and_then(|items| {
-                    u32::try_from(items.iter().filter(|watch| &watch.thread_id == id).count()).ok()
-                }),
+                watches: watches
+                    .as_ref()
+                    .and_then(|counts| counts.get(id.as_str()).copied().unwrap_or(Some(0))),
                 schedules: schedules
                     .as_ref()
                     .map(|counts| counts.get(id).copied().unwrap_or(0)),

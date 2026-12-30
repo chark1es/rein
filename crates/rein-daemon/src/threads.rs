@@ -33977,6 +33977,10 @@ mod tests {
         assert_eq!(list[0].reason, "queue");
         assert_eq!(list[0].queued, None);
         assert_eq!(list[0].schedules, Some(2));
+        assert_eq!(list[0].watches, Some(0));
+        sqlx::query("INSERT INTO daemon_pr_watches (thread_id,account_id,forge,base_url,owner,repo,number,watched_at) VALUES (?, 'a','github','https://github.com','o','r',7,'invalid')")
+            .bind(id.as_str()).execute(pool).await.unwrap();
+        assert_eq!(manager.recovery_list(None).await.unwrap()[0].watches, None);
         assert!(manager.retry_damaged_thread(&id).await.is_err());
         // Keep valid JSON in the expression indexes but make one event unreadable.
         sqlx::query("UPDATE daemon_wire_events SET event_json='{}' WHERE seq=2")
