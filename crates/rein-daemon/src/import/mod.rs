@@ -11,12 +11,12 @@
 
 mod claude;
 mod codex;
+mod input;
 mod record;
 mod session;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,6 +27,7 @@ use rein_protocol::{
 };
 use tokio::sync::{Mutex, broadcast};
 
+use self::input::Budget;
 use crate::journal::Journal;
 use crate::projects::ProjectService;
 use crate::threads::{ImportedThreadMessage, NewImportedThread, ThreadManager};
@@ -95,6 +96,9 @@ pub(crate) struct Peek {
 pub(crate) enum SkipReason {
     /// The file could not be opened or read.
     Unreadable,
+    MissingDecoder,
+    BadStream,
+    ByteLimit,
     /// No record named a working directory.
     NoWorkingDirectory,
     /// The conversation has no visible message.
@@ -114,6 +118,11 @@ impl SkipReason {
 
     fn message(self) -> &'static str {
         match self {
+            Self::MissingDecoder => {
+                "Reading compressed Codex history requires zstd on this computer."
+            }
+            Self::BadStream => "a compressed Codex transcript could not be decoded",
+            Self::ByteLimit => "a transcript exceeded the 4 GiB file or project limit",
             Self::Unreadable => "a transcript could not be read",
             Self::NoWorkingDirectory => "a transcript named no working folder",
             Self::Empty => "an empty conversation was skipped",
@@ -914,6 +923,7 @@ impl ImportRunner {
             {
                 progress.warnings.push(warning);
             }
+            let mut remaining = MAX_PROJECT_BYTES;
             for file in group.files {
                 if file.already_imported {
                     progress.conversations_done += 1;
@@ -921,7 +931,7 @@ impl ImportRunner {
                     self.publish(&progress).await;
                     continue;
                 }
-                let result = self.import_one(&file).await;
+                let result = self.import_one(&file, &mut remaining).await;
                 progress.conversations_done += 1;
                 match result {
                     Ok(Imported::Created) => progress.imported += 1,
@@ -954,8 +964,12 @@ impl ImportRunner {
     }
 
     /// Parses and creates one thread.
-    async fn import_one(&self, file: &ConversationFile) -> Result<Imported, ImportFailure> {
-        let Some(request) = prepare(file, &self.host, &self.home).await? else {
+    async fn import_one(
+        &self,
+        file: &ConversationFile,
+        remaining: &mut u64,
+    ) -> Result<Imported, ImportFailure> {
+        let Some(request) = prepare(file, &self.host, &self.home, remaining).await? else {
             return Ok(Imported::Nothing);
         };
         // The whole file can name another conversation than its head did, and
@@ -1015,13 +1029,14 @@ async fn prepare(
     file: &ConversationFile,
     host: &HostId,
     home: &Path,
+    remaining: &mut u64,
 ) -> Result<Option<NewImportedThread>, ImportFailure> {
     // Parsing streams a whole transcript from disk. It runs off the async
     // runtime, the same way a discovery scan does, so a long conversation
     // cannot hold a worker thread that other requests need.
     let path = file.path.clone();
     let source = file.source;
-    let parsed = match parse_off_runtime(source, path).await {
+    let parsed = match parse_off_runtime(source, path, remaining).await {
         Ok(parsed) => parsed,
         Err(failure) => return Err(failure),
     };
@@ -1095,15 +1110,30 @@ async fn prepare(
 async fn parse_off_runtime(
     source: ImportSource,
     path: PathBuf,
+    remaining: &mut u64,
 ) -> Result<ParsedConversation, ImportFailure> {
-    let parsed = tokio::task::spawn_blocking(move || match source {
-        ImportSource::ClaudeCode => claude::parse(&path),
-        ImportSource::Codex => codex::parse(&path),
+    struct StopOnDrop(crate::process_tree::Cancel);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+
+    let budget = Budget::new(*remaining);
+    let _stop = StopOnDrop(budget.cancel.clone());
+    let parsed = tokio::task::spawn_blocking(move || {
+        let result = match source {
+            ImportSource::ClaudeCode => claude::parse_with_budget(&path, &budget),
+            ImportSource::Codex => codex::parse_with_budget(&path, &budget),
+        };
+        (result, budget.remaining.get())
     })
     .await;
     match parsed {
-        Ok(Ok(conversation)) => Ok(conversation),
-        Ok(Err(reason)) => Err(ImportFailure::Skipped(reason)),
+        Ok((result, left)) => {
+            *remaining = left;
+            result.map_err(ImportFailure::Skipped)
+        }
         Err(error) => {
             tracing::warn!(%error, "a transcript parser did not finish");
             Err(ImportFailure::Failed)
@@ -1632,10 +1662,11 @@ fn collect_files(
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.ends_with(".jsonl") {
-            continue;
-        }
-        if rollout_only && !name.starts_with("rollout-") {
+        if rollout_only {
+            if !name.starts_with("rollout-") || codex::rollout_stem(&name).is_none() {
+                continue;
+            }
+        } else if !name.ends_with(".jsonl") {
             continue;
         }
         let Ok(metadata) = std::fs::metadata(&path) else {
@@ -1656,12 +1687,6 @@ fn collect_files(
             mtime,
         });
     }
-}
-
-/// Opens a transcript for streaming, or reports it unreadable.
-pub(crate) fn open_reader(path: &Path) -> Result<BufReader<File>, SkipReason> {
-    let file = File::open(path).map_err(|_| SkipReason::Unreadable)?;
-    Ok(BufReader::new(file))
 }
 
 /// A record count that skips a transcript past the limit.
@@ -2408,10 +2433,10 @@ mod tests {
             *heartbeat_mark.lock().expect("mark") = Some(Instant::now());
         });
         let parse_path = path.clone();
-        let parse =
-            tokio::spawn(
-                async move { parse_off_runtime(ImportSource::ClaudeCode, parse_path).await },
-            );
+        let parse = tokio::spawn(async move {
+            let mut remaining = MAX_PROJECT_BYTES;
+            parse_off_runtime(ImportSource::ClaudeCode, parse_path, &mut remaining).await
+        });
 
         let parsed = tokio::time::timeout(Duration::from_secs(20), parse)
             .await

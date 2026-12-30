@@ -33,8 +33,11 @@ opens the journal. It cannot recover session IDs that had already been discarded
   resolves it (a `~` is expanded; a relative value is taken from the process's
   working directory) and an override that cannot be resolved is reported in the
   import list instead of being ignored.
-- **Codex** reads `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl`, defaulting
-  to `~/.codex/sessions`. `CODEX_HOME` is resolved the same way.
+- **Codex** reads `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl` and
+  `.jsonl.zst` rollouts, defaulting to `~/.codex/sessions`. `CODEX_HOME` is
+  resolved the same way. Compressed history needs the `zstd` command on
+  the daemon's PATH. If it is missing, the scan warns and plain rollouts
+  remain available.
 
 rein scans both folders together and sorts the combined results by last write
 time, newest first. Conversations are grouped by the folder they ran in. A git checkout groups all of
@@ -80,7 +83,11 @@ indentation and trailing newline included; only the comparison used for dedupe
 is trimmed. A rewound Codex rollout declares a byte prefix of the rollout it
 replaced, and that prefix streams before the rollout's own records, so the
 original request and reply stay in the imported conversation; when the prefix
-cannot be read the rollout is imported on its own. For Claude Code, a whole
+is missing the rollout is imported on its own. Offsets for compressed history
+count decoded bytes. A corrupt or truncated compressed stream, including a
+rewind base, stops that import before a thread is created. Both the decoded
+rollout and its inherited history count toward the project byte limit.
+For Claude Code, a whole
 harness element is recognised by its
 content block — a command or notification must be complete, so a prompt that
 merely begins with `<task-notification` is still a prompt. Slash commands and

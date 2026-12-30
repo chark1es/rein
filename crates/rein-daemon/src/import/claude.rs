@@ -18,8 +18,7 @@ use serde::Deserialize;
 
 use super::record::{Content, RawText, RecordBudget, RecordReader};
 use super::{
-    History, KeptMessage, ParsedConversation, Peek, SkipReason, derive_title, open_reader,
-    parse_time,
+    Budget, History, KeptMessage, ParsedConversation, Peek, SkipReason, derive_title, parse_time,
 };
 
 /// Reads just enough of a transcript to group it by folder.
@@ -28,7 +27,8 @@ use super::{
 /// multi-megabyte attachment beside a short prompt still shows its prompt; a
 /// fixed line cap would hide the conversation from discovery altogether.
 pub(crate) fn peek(path: &Path) -> Result<Peek, SkipReason> {
-    let mut records = RecordReader::new(open_reader(path)?);
+    let head = Budget::new(super::MAX_FILE_BYTES);
+    let mut records = RecordReader::new(head.open(path)?);
     let mut budget = RecordBudget::default();
     let mut cwd: Option<PathBuf> = None;
     let mut session_id: Option<String> = None;
@@ -233,8 +233,16 @@ fn request_title(mut text: &str) -> String {
 }
 
 /// Parses one conversation, streaming its records one at a time.
-pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
-    let reader = open_reader(path)?;
+#[cfg(test)]
+fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
+    parse_with_budget(path, &Budget::new(super::MAX_FILE_BYTES))
+}
+
+pub(super) fn parse_with_budget(
+    path: &Path,
+    bytes: &Budget,
+) -> Result<ParsedConversation, SkipReason> {
+    let reader = bytes.open(path)?;
     let fallback = file_time(path);
     let mut records = RecordReader::new(reader);
     let mut budget = RecordBudget::default();

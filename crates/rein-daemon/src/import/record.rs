@@ -54,20 +54,25 @@ impl RecordBudget {
     ) -> Result<Option<T>, super::SkipReason> {
         use super::SkipReason;
         loop {
-            let record = records.next().map_err(|_| SkipReason::Unreadable)?;
+            let record = records.next()?;
             if matches!(record, Record::End) {
                 return Ok(None);
             }
-            self.lines += 1;
-            if self.lines > 1_000_000 {
-                return Err(SkipReason::TooManyRecords);
-            }
+            self.line()?;
             match record {
                 Record::Parsed(value) => return Ok(Some(value)),
                 Record::OverLimit => return Err(SkipReason::TooMuchText),
                 Record::Blank | Record::Malformed | Record::End => continue,
             }
         }
+    }
+
+    pub(super) fn line(&mut self) -> Result<(), super::SkipReason> {
+        self.lines += 1;
+        if self.lines > 1_000_000 {
+            return Err(super::SkipReason::TooManyRecords);
+        }
+        Ok(())
     }
 
     pub(super) fn message(&mut self) -> Result<(), super::SkipReason> {
@@ -132,11 +137,10 @@ impl<R: BufRead> RecordReader<R> {
         });
         // A failed read (including a decoder's final status) is not a
         // malformed JSON line. Retrying it could turn the error into EOF.
-        if let Err(error) = &parsed
-            && error.is_io()
-        {
-            return Err(io::Error::other("could not read a transcript record"));
-        }
+        let parsed = match parsed {
+            Err(error) if error.is_io() => return Err(error.into()),
+            other => other,
+        };
         let content = self.finish_line()?;
         Ok(match content {
             Line::End => Record::End,

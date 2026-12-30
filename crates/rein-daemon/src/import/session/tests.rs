@@ -554,8 +554,27 @@ fn a_file_name_carries_the_whole_session_id() {
     assert!(named("/p/abc.jsonl", "abc"));
     assert!(named("/p/rollout-2026-11-20T10-00-00-abc.jsonl", "abc"));
     assert!(named("/p/base_abc.jsonl", "abc"));
+    assert!(named("/p/base_abc.jsonl.zst", "abc"));
     assert!(!named("/p/xabc.jsonl", "abc"));
     assert!(!named("/p/abc-2.jsonl", "abc"));
+}
+
+#[tokio::test]
+async fn plain_and_compressed_copies_share_one_session_and_claim() {
+    let fixture = Fixture::new().await;
+    let path = fixture.codex(Some("older"), "Port the importer", 300);
+    let compressed = input::compressed_copy(&path);
+    if let Err(SkipReason::MissingDecoder) = codex::peek(&compressed) {
+        fixture.manager.shutdown().await;
+        return;
+    }
+    let found = fixture.find(Some("older")).await.unwrap();
+    assert_eq!(found.file.path, compressed);
+    assert_eq!(ids(&fixture.page(0, 10).await), ["older"]);
+    fixture.import_project().await;
+    assert_eq!(fixture.threads().await, 1);
+    assert!(!fixture.import(Some("older")).await.created);
+    fixture.manager.shutdown().await;
 }
 
 #[tokio::test]

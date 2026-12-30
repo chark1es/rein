@@ -331,8 +331,9 @@ fn claimed_session(source: ImportSource, claim: &str) -> Option<String> {
 /// Whether a transcript's file name carries `id`: Claude Code names the file
 /// after the session, Codex ends the name with it.
 fn file_names_session(path: &Path, id: &str) -> bool {
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(codex::rollout_stem)
         .and_then(|stem| stem.strip_suffix(id))
         .is_some_and(|rest| rest.is_empty() || rest.ends_with(['-', '_']))
 }
@@ -418,7 +419,8 @@ impl ImportService {
         {
             return Ok(existing(thread_id));
         }
-        let request = prepare(&found.file, &self.host, &self.home)
+        let mut remaining = MAX_PROJECT_BYTES;
+        let request = prepare(&found.file, &self.host, &self.home, &mut remaining)
             .await
             .map_err(|failure| match failure {
                 ImportFailure::Skipped(reason) => nothing_to_import(reason.message()),

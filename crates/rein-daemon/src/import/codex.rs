@@ -41,8 +41,8 @@ use serde::Deserialize;
 
 use super::record::{Content, Record, RecordBudget, RecordReader, maybe_text};
 use super::{
-    History, KeptMessage, MAX_FILE_BYTES, ParsedConversation, Peek, SkipReason, derive_title,
-    open_reader, parse_time,
+    Budget, History, KeptMessage, MAX_FILE_BYTES, ParsedConversation, Peek, SkipReason,
+    derive_title, parse_time,
 };
 
 /// How many rollouts back a rewind chain may go.
@@ -64,7 +64,8 @@ struct HistoryBase {
 /// Uses the same streaming record reader as the import, so a record with a
 /// multi-megabyte attachment beside a short prompt still shows its prompt.
 pub(crate) fn peek(path: &Path) -> Result<Peek, SkipReason> {
-    let mut records = RecordReader::new(open_reader(path)?);
+    let head = Budget::new(super::MAX_FILE_BYTES);
+    let mut records = RecordReader::new(head.open(path)?);
     let mut budget = RecordBudget::default();
     let mut cwd: Option<PathBuf> = None;
     let mut session_id: Option<String> = None;
@@ -81,6 +82,16 @@ pub(crate) fn peek(path: &Path) -> Result<Peek, SkipReason> {
         }
         if session_id.is_none() {
             session_id = record.session_id();
+        }
+        // A rewind can end immediately after its inherited history.
+        if record.kind.as_deref() == Some("session_meta")
+            && record
+                .payload
+                .as_ref()
+                .and_then(Payload::history_base)
+                .is_some()
+        {
+            has_visible = true;
         }
         if !has_visible && record.is_visible_message() {
             has_visible = true;
@@ -232,36 +243,85 @@ impl TranscriptRecord {
 /// own `session_meta`. Those inherited records stream first, so the original
 /// request and reply are part of the conversation; when the prefix cannot be
 /// read the rollout is imported on its own, as before.
-pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
+#[cfg(test)]
+fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
+    parse_with_budget(path, &Budget::new(super::MAX_FILE_BYTES))
+}
+
+pub(super) fn parse_with_budget(
+    path: &Path,
+    bytes: &Budget,
+) -> Result<ParsedConversation, SkipReason> {
     let fallback = file_time(path);
     let mut parser = RolloutParser::new(fallback);
-    let prefixes = inherited_rollouts(path)?;
+    // A rollout without a rewind only needs one pass. Fold the first
+    // records as we look for session_meta. Only restart when there is
+    // inherited history to put before them.
+    let mut reader = bytes.open(path)?;
+    let mut records = RecordReader::new(&mut reader);
+    let mut base = None;
+    for _ in 0..8 {
+        let Some(record) = parser.budget.next::<TranscriptRecord>(&mut records)? else {
+            return parser.finish(path);
+        };
+        let meta = record.kind.as_deref() == Some("session_meta");
+        if meta {
+            base = record.payload.as_ref().and_then(Payload::history_base);
+        }
+        parser.consume(record, true)?;
+        if meta {
+            break;
+        }
+    }
+    drop(records);
+    let Some(base) = base else {
+        stream_records(reader, &mut parser, true)?;
+        return parser.finish(path);
+    };
+    drop(reader);
+    parser = RolloutParser::new(fallback);
+    let prefixes = inherited_rollouts(path, base, bytes)?;
     for prefix in prefixes.iter().rev() {
         // An inherited record counts toward the same record and text limits as
         // the rollout's own records.
-        match read_prefix(prefix, &mut parser) {
+        match read_prefix(prefix, &mut parser, bytes) {
             Ok(()) => {}
             // The prefix is gone or unreadable: import this rollout on its own
             // rather than inventing or dropping its own turns.
-            Err(SkipReason::Unreadable | SkipReason::NoWorkingDirectory) => {
+            Err(SkipReason::Unreadable | SkipReason::NoWorkingDirectory)
+                if !super::input::compressed(&prefix.path) =>
+            {
                 parser = RolloutParser::new(fallback);
                 break;
             }
             Err(reason) => return Err(reason),
         }
     }
-    let reader = open_reader(path)?;
-    stream_records(reader, &mut parser, true)?;
+    stream_records(bytes.open(path)?, &mut parser, true)?;
     parser.finish(path)
 }
 
-/// The number of bytes of a transcript read in one bounded line.
-fn read_prefix(prefix: &InheritedRollout, parser: &mut RolloutParser) -> Result<(), SkipReason> {
+/// Offsets count decoded bytes. A decoder can emit a whole prefix and
+/// only discover a corrupt frame at EOF. Validate it before claiming the
+/// conversation, charging discarded output to the same allowance.
+fn read_prefix(
+    prefix: &InheritedRollout,
+    parser: &mut RolloutParser,
+    bytes: &Budget,
+) -> Result<(), SkipReason> {
     if prefix.end_byte_offset > MAX_FILE_BYTES {
-        return Err(SkipReason::TooMuchText);
+        return Err(SkipReason::ByteLimit);
     }
-    let reader = open_reader(&prefix.path)?;
-    stream_records(reader.take(prefix.end_byte_offset), parser, false)
+    let mut reader = bytes.open(&prefix.path)?;
+    let mut part = reader.by_ref().take(prefix.end_byte_offset);
+    stream_records(&mut part, parser, false)?;
+    if part.limit() != 0 {
+        return Err(SkipReason::Unreadable);
+    }
+    if super::input::compressed(&prefix.path) {
+        std::io::copy(&mut reader, &mut std::io::sink())?;
+    }
+    Ok(())
 }
 
 /// Streams every record of one rollout (or its inherited prefix) in order.
@@ -288,13 +348,14 @@ struct InheritedRollout {
 ///
 /// A missing or malformed link ends the chain: the caller then reads whatever
 /// prefixes it could resolve, which is the rollout's own history.
-fn inherited_rollouts(path: &Path) -> Result<Vec<InheritedRollout>, SkipReason> {
+fn inherited_rollouts(
+    path: &Path,
+    mut base: HistoryBase,
+    bytes: &Budget,
+) -> Result<Vec<InheritedRollout>, SkipReason> {
     let mut prefixes = Vec::new();
     let mut visited = HashSet::new();
-    let mut base = match rollout_history_base(path)? {
-        Some(base) => base,
-        None => return Ok(prefixes),
-    };
+    let mut paths = HashSet::from([path.to_path_buf()]);
     while prefixes.len() < MAX_HISTORY_CHAIN {
         if !visited.insert(base.thread_id.clone()) {
             break;
@@ -302,7 +363,10 @@ fn inherited_rollouts(path: &Path) -> Result<Vec<InheritedRollout>, SkipReason> 
         let Some(predecessor) = find_rollout(path, &base.thread_id) else {
             break;
         };
-        let next = rollout_history_base(&predecessor)?;
+        if !paths.insert(predecessor.clone()) {
+            break;
+        }
+        let next = rollout_history_base(&predecessor, bytes)?;
         prefixes.push(InheritedRollout {
             path: predecessor,
             end_byte_offset: base.end_byte_offset,
@@ -316,11 +380,12 @@ fn inherited_rollouts(path: &Path) -> Result<Vec<InheritedRollout>, SkipReason> 
 }
 
 /// Reads a rollout's own `history_base` from the `session_meta` near its start.
-fn rollout_history_base(path: &Path) -> Result<Option<HistoryBase>, SkipReason> {
-    let reader = match open_reader(path) {
+fn rollout_history_base(path: &Path, bytes: &Budget) -> Result<Option<HistoryBase>, SkipReason> {
+    let reader = match bytes.open(path) {
         Ok(reader) => reader,
         // A missing predecessor is not this rollout's failure.
-        Err(_) => return Ok(None),
+        Err(SkipReason::Unreadable) => return Ok(None),
+        Err(error) => return Err(error),
     };
     let mut records = RecordReader::new(reader);
     for _ in 0..8 {
@@ -333,10 +398,15 @@ fn rollout_history_base(path: &Path) -> Result<Option<HistoryBase>, SkipReason> 
             Ok(Record::End) => return Ok(None),
             Ok(Record::Blank | Record::Malformed) => continue,
             Ok(Record::OverLimit) => return Err(SkipReason::TooMuchText),
-            Err(_) => return Ok(None),
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(None)
+}
+
+pub(super) fn rollout_stem(name: &str) -> Option<&str> {
+    name.strip_suffix(".jsonl")
+        .or_else(|| name.strip_suffix(".jsonl.zst"))
 }
 
 /// Finds the newest rollout file that names `id` in its file name.
@@ -373,10 +443,13 @@ fn find_rollout_in(
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let Some(stem) = name.strip_suffix(".jsonl") else {
+        let Some(stem) = rollout_stem(name) else {
             continue;
         };
         if !(stem.ends_with(&format!("-{id}")) || stem.ends_with(&format!("_{id}")) || stem == id) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
         let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
@@ -976,6 +1049,57 @@ mod tests {
         let parsed = parse(&path).expect("parse");
         assert_eq!(user_texts(&parsed), [canonical]);
         assert_eq!(parsed.title, "Keep the canonical prompt");
+    }
+
+    #[test]
+    fn compressed_rollouts_use_decoded_limits_and_validate_the_final_frame() {
+        let (_dir, path) = write_rollout(&[meta(), event_user("hello"), assistant("world")]);
+        let compressed = super::super::input::compressed_copy(&path);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let plain = parse(&path).unwrap();
+        let decoded = match parse_with_budget(&compressed, &Budget::new(size)) {
+            Err(SkipReason::MissingDecoder) => return,
+            result => result.unwrap(),
+        };
+        assert_eq!(decoded.messages, plain.messages);
+        assert_eq!(decoded.session_id, plain.session_id);
+        assert_eq!(
+            parse_with_budget(&compressed, &Budget::new(size - 1)).unwrap_err(),
+            SkipReason::ByteLimit
+        );
+        // All JSON records were valid. An incomplete following frame must
+        // still reject this import.
+        let mut data = std::fs::read(&compressed).unwrap();
+        data.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+        std::fs::write(&compressed, data).unwrap();
+        assert_eq!(parse(&compressed).unwrap_err(), SkipReason::BadStream);
+    }
+
+    #[test]
+    fn a_compressed_base_contributes_only_the_declared_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = body_of(&[meta(), event_user("keep me")]);
+        let (base, _) = write_named_rollout(
+            dir.path(),
+            "rollout-base.jsonl",
+            &[meta(), event_user("keep me"), assistant("rewound")],
+        );
+        super::super::input::compressed_copy(&base);
+        std::fs::remove_file(base).unwrap();
+        let mut header = meta();
+        header["payload"]["history_base"] =
+            json!({"thread_id":"base","end_byte_offset":kept.len()});
+        let (child, _) = write_named_rollout(
+            dir.path(),
+            "rollout-child.jsonl",
+            &[header, event_user("again")],
+        );
+        let parsed = match parse(&child) {
+            Err(SkipReason::MissingDecoder) => return,
+            result => result.unwrap(),
+        };
+        assert_eq!(user_texts(&parsed), ["keep me", "again"]);
+        assert_eq!(parsed.messages.len(), 2);
     }
 
     #[test]
