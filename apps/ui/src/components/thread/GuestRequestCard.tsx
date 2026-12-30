@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { formatBytes } from "@/features/attachments/upload";
 import { dismissGuestRequest, sendGuestRequest, useGuest } from "@/features/guest/guestStore";
 import type { GuestRequest, ThreadId } from "@/gen";
-import { usePress } from "@/hooks/use-press";
+import { aboveIn, usePress } from "@/hooks/use-press";
 import { absoluteTime } from "@/lib/format";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -19,6 +19,7 @@ export function GuestRequestCard({ threadId }: { threadId: ThreadId }) {
   const { t } = useTranslation("thread");
   const answering = useGuest().answering;
   if (!requests || requests.length === 0) return null;
+  const above = aboveIn(requests.map((request) => request.request_id));
   return (
     <section className="q-guest-reqs" aria-label={t("guest.requests")}>
       {requests.map((request) => (
@@ -26,6 +27,7 @@ export function GuestRequestCard({ threadId }: { threadId: ThreadId }) {
           key={request.request_id}
           threadId={threadId}
           request={request}
+          above={above(request.request_id)}
           busy={answering[request.request_id] ?? false}
         />
       ))}
@@ -36,15 +38,17 @@ export function GuestRequestCard({ threadId }: { threadId: ThreadId }) {
 function GuestRequestRow({
   threadId,
   request,
+  above,
   busy,
 }: {
   threadId: ThreadId;
   request: GuestRequest;
+  above: string;
   busy: boolean;
 }) {
   const { t } = useTranslation("thread");
   const attachments = request.attachments ?? [];
-  const press = usePress();
+  const press = usePress({ asks: above });
   // Sending it is a yes to the thread's permission mode as well.
   const mode = useApp((state) => state.threads[threadId]?.runtime_mode);
   const about = (what: string) =>

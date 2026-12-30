@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/popover";
 import type { ConnectDevice, DeviceApproval } from "@/gen";
 import { useNow } from "@/hooks/use-now";
-import { usePress } from "@/hooks/use-press";
+import { AskingRow, aboveIn } from "@/hooks/use-press";
 import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import { useBackHold } from "@/lib/platform/backStack";
 import {
@@ -97,7 +97,6 @@ export function NewDeviceNotice({ phone = false }: { phone?: boolean }) {
   const userId = user?.id ?? null;
   // "It's me" writes the mark to storage; this re-reads it.
   const [, setSeenVersion] = useState(0);
-  const press = usePress();
 
   useVisibleInterval(() => void refresh(), ACCOUNT_POLL_MS, signedIn);
 
@@ -112,68 +111,79 @@ export function NewDeviceNotice({ phone = false }: { phone?: boolean }) {
   if (pending.length === 0 && fresh.length === 0) return null;
   const nameOf = (id: string) => devices.find((device) => device.id === id)?.name ?? t("unnamed");
 
+  const above = aboveIn([...pending.map((entry) => entry.device_id), ...fresh.map(({ id }) => id)]);
   const notice = (
     <section className="q-device-notice" aria-label={t("region")}>
       {pending.map((entry) => (
-        <div key={entry.device_id} className="q-device-notice-row">
-          <ShieldAlertIcon className="q-icon s16" strokeWidth={1.5} aria-hidden />
-          <span className="q-device-notice-text">
-            {t("waitingRow", {
-              name: nameOf(entry.device_id),
-              code: entry.code,
-              time: timeLeft(entry.expires_at, now),
-            })}
-          </span>
-          <span className="q-device-notice-actions">
-            <button
-              type="button"
-              className="q-btn primary sm"
-              {...press.button(JSON.stringify(["approve", entry.device_id, entry.code]), {
-                onClick: () => void approveWaitingDevice(entry.device_id),
-              })}
-            >
-              {t("approve")}
-            </button>
-            <button
-              type="button"
-              className="q-btn ghost sm"
-              {...press.button(JSON.stringify(["remove", entry.device_id]), {
-                onClick: () => void revokeDevice(entry.device_id),
-              })}
-            >
-              {t("remove")}
-            </button>
-          </span>
-        </div>
+        <AskingRow key={entry.device_id} above={above(entry.device_id)}>
+          {(press) => (
+            <div className="q-device-notice-row">
+              <ShieldAlertIcon className="q-icon s16" strokeWidth={1.5} aria-hidden />
+              <span className="q-device-notice-text">
+                {t("waitingRow", {
+                  name: nameOf(entry.device_id),
+                  code: entry.code,
+                  time: timeLeft(entry.expires_at, now),
+                })}
+              </span>
+              <span className="q-device-notice-actions">
+                <button
+                  type="button"
+                  className="q-btn primary sm"
+                  {...press.button(JSON.stringify(["approve", entry.device_id, entry.code]), {
+                    onClick: () => void approveWaitingDevice(entry.device_id),
+                  })}
+                >
+                  {t("approve")}
+                </button>
+                <button
+                  type="button"
+                  className="q-btn ghost sm"
+                  {...press.button(JSON.stringify(["remove", entry.device_id]), {
+                    onClick: () => void revokeDevice(entry.device_id),
+                  })}
+                >
+                  {t("remove")}
+                </button>
+              </span>
+            </div>
+          )}
+        </AskingRow>
       ))}
       {fresh.map((device: ConnectDevice) => (
-        <div key={device.id} className="q-device-notice-row">
-          <ShieldAlertIcon className="q-icon s16" strokeWidth={1.5} aria-hidden />
-          <span className="q-device-notice-text">{t("signedInRow", { name: device.name })}</span>
-          <span className="q-device-notice-actions">
-            <button
-              type="button"
-              className="q-btn secondary sm"
-              {...press.button(JSON.stringify(["seen", device.id]), {
-                onClick: () => {
-                  markDevicesSeen(userId, Date.parse(device.created_at));
-                  setSeenVersion((version) => version + 1);
-                },
-              })}
-            >
-              {t("itsMe")}
-            </button>
-            <button
-              type="button"
-              className="q-btn ghost sm"
-              {...press.button(JSON.stringify(["remove", device.id]), {
-                onClick: () => void revokeDevice(device.id),
-              })}
-            >
-              {t("remove")}
-            </button>
-          </span>
-        </div>
+        <AskingRow key={device.id} above={above(device.id)}>
+          {(press) => (
+            <div className="q-device-notice-row">
+              <ShieldAlertIcon className="q-icon s16" strokeWidth={1.5} aria-hidden />
+              <span className="q-device-notice-text">
+                {t("signedInRow", { name: device.name })}
+              </span>
+              <span className="q-device-notice-actions">
+                <button
+                  type="button"
+                  className="q-btn secondary sm"
+                  {...press.button(JSON.stringify(["seen", device.id]), {
+                    onClick: () => {
+                      markDevicesSeen(userId, Date.parse(device.created_at));
+                      setSeenVersion((version) => version + 1);
+                    },
+                  })}
+                >
+                  {t("itsMe")}
+                </button>
+                <button
+                  type="button"
+                  className="q-btn ghost sm"
+                  {...press.button(JSON.stringify(["remove", device.id]), {
+                    onClick: () => void revokeDevice(device.id),
+                  })}
+                >
+                  {t("remove")}
+                </button>
+              </span>
+            </div>
+          )}
+        </AskingRow>
       ))}
     </section>
   );

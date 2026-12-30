@@ -23937,7 +23937,9 @@ hold, buttons that did nothing.
   card, and lets nothing begun within 600 ms at that place act on another button.
 - **Nobody has read a request in its first moment.** Another device can answer one, or it can run out, just as it is
   pressed, and the next takes its place. A press that begins within 600 ms of a card's appearance is not for it and
-  says so (`usePress({ asks: true })`), and a chord does nothing for as long after one card replaced another.
+  says so (`usePress({ asks: true })`). In a list of requests the same goes for a row that moved, since what stands
+  above it changed: waiting devices, pairings, outside agents' sign-ins, guests' messages and workflows' questions.
+  A chord does nothing for as long after one card replaced another.
 - **An answer is decided when its press begins** (`usePress`, ADR-301), also when its card has given way to
   another by the release. The approval's card, a question's choices, a guest's message, a shared tool's card and
   the phone's sheet use it, and so do the other answers: a waiting device, an outside agent's sign-in, an app's

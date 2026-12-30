@@ -23,7 +23,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { WslSection } from "@/features/wsl/WslSection";
 import type { ConnectDevice, PairingConfirmation, PairScope } from "@/gen";
 import { useNow } from "@/hooks/use-now";
-import { usePress } from "@/hooks/use-press";
+import { AskingRow, aboveIn } from "@/hooks/use-press";
 import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { rememberNeighbours } from "@/lib/focus";
@@ -742,55 +742,62 @@ export function PairingConfirmations() {
     changed,
     decide: decidePairing,
   } = usePairingConfirmations(isSignedIn && local);
-  // The digits can change while a button is down: a press is a yes to those it began on.
-  const press = usePress();
   if (confirmations.length === 0) return null;
+  const above = aboveIn(confirmations.map((entry) => entry.device_id));
   return (
     <div className="q-group">
       {confirmations.map((entry) => (
-        <fieldset key={entry.device_id} className="q-sas-host">
-          <legend className="q-muted text-xs">
-            {t("devices.pairing.wantsToConnect", { name: entry.device_name })}
-          </legend>
-          <div className="q-sas-code num" data-testid="host-sas">
-            {entry.sas}
-          </div>
-          <div className="q-faint" style={{ fontSize: 12 }}>
-            {t("devices.pairing.compare")}
-          </div>
-          {changed.has(entry.device_id) ? (
-            <p className="m-0 text-xs text-danger" role="alert">
-              {t("devices.pairing.changed")}
-            </p>
-          ) : null}
-          {entry.confirmation_id === undefined ? (
-            <p className="m-0 text-xs">{t("devices.pairing.outdated")}</p>
-          ) : null}
-          <div className="q-acts">
-            <button
-              type="button"
-              className="q-btn danger"
-              data-testid="reject-pairing"
-              {...press.button(JSON.stringify(["reject", entry.device_id, comparedBy(entry)]), {
-                onClick: () => void decidePairing(entry, false),
-              })}
-            >
-              {t("devices.pairing.reject")}
-            </button>
-            <button
-              type="button"
-              className="q-btn primary"
-              data-testid="confirm-pairing"
-              // It would take the yes for whichever key the device has by then.
-              disabled={entry.confirmation_id === undefined}
-              {...press.button(JSON.stringify(["confirm", entry.device_id, comparedBy(entry)]), {
-                onClick: () => void decidePairing(entry, true),
-              })}
-            >
-              {t("devices.pairing.confirm")}
-            </button>
-          </div>
-        </fieldset>
+        // The digits can change while a button is down: a press is a yes to those it began on.
+        <AskingRow key={entry.device_id} above={above(entry.device_id)}>
+          {(press) => (
+            <fieldset className="q-sas-host">
+              <legend className="q-muted text-xs">
+                {t("devices.pairing.wantsToConnect", { name: entry.device_name })}
+              </legend>
+              <div className="q-sas-code num" data-testid="host-sas">
+                {entry.sas}
+              </div>
+              <div className="q-faint" style={{ fontSize: 12 }}>
+                {t("devices.pairing.compare")}
+              </div>
+              {changed.has(entry.device_id) ? (
+                <p className="m-0 text-xs text-danger" role="alert">
+                  {t("devices.pairing.changed")}
+                </p>
+              ) : null}
+              {entry.confirmation_id === undefined ? (
+                <p className="m-0 text-xs">{t("devices.pairing.outdated")}</p>
+              ) : null}
+              <div className="q-acts">
+                <button
+                  type="button"
+                  className="q-btn danger"
+                  data-testid="reject-pairing"
+                  {...press.button(JSON.stringify(["reject", entry.device_id, comparedBy(entry)]), {
+                    onClick: () => void decidePairing(entry, false),
+                  })}
+                >
+                  {t("devices.pairing.reject")}
+                </button>
+                <button
+                  type="button"
+                  className="q-btn primary"
+                  data-testid="confirm-pairing"
+                  // It would take the yes for whichever key the device has by then.
+                  disabled={entry.confirmation_id === undefined}
+                  {...press.button(
+                    JSON.stringify(["confirm", entry.device_id, comparedBy(entry)]),
+                    {
+                      onClick: () => void decidePairing(entry, true),
+                    },
+                  )}
+                >
+                  {t("devices.pairing.confirm")}
+                </button>
+              </div>
+            </fieldset>
+          )}
+        </AskingRow>
       ))}
     </div>
   );
