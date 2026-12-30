@@ -388,9 +388,30 @@ export function noteWorkOwner(
     stillWanted: () => !retired.has(owner) && !signedOut(),
   };
   owners.set(at, owner);
+  for (const listener of [...helloListeners]) listener(owner);
   ownersChanged();
   return owner;
 }
+
+const helloListeners = new Set<(owner: WorkOwner) => void>();
+
+/**
+ * Told of each new owner. A sign-out ends the one before, and a page goes on holding what
+ * is unsaved for its own computer: from here on that can be kept again.
+ */
+export function onWorkOwner(listener: (owner: WorkOwner) => void): () => void {
+  helloListeners.add(listener);
+  return () => {
+    helloListeners.delete(listener);
+  };
+}
+
+/** Whether `owner` is the computer of `before`, whose leave to write has ended. */
+export const takesOver = (owner: WorkOwner, before: WorkOwner): boolean =>
+  owner !== before &&
+  owner.hostKey === before.hostKey &&
+  owner.target === before.target &&
+  !before.stillWanted();
 
 function subscribeOwners(listener: () => void): () => void {
   ownerListeners.add(listener);

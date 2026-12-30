@@ -668,6 +668,20 @@ describe("review comments kept on this device", () => {
     );
   });
 
+  it("are stored again after a sign-out without a view of their thread", async () => {
+    await open();
+    addReviewComment(input);
+    await settled();
+    expect(rows()).toHaveLength(1);
+    await forgetSavedThreads();
+    await settled();
+    expect(rows()).toHaveLength(0);
+    // The connection's next hello.
+    reachDaemon(HOST, "local");
+    await settled();
+    expect(rows()).toHaveLength(1);
+  });
+
   it("come back with their edit when the app ended before the draft had them", async () => {
     await open();
     const { id } = addReviewComment(input);

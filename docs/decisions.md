@@ -23202,7 +23202,8 @@ covered only a browser tab, and not a process that is killed.
 A file's edit has no claim. Where one window closes or saves the same edit, another that still has it open and
 unsaved stores it again. What is done with a file, one step after another, is for the computer it was begun on: with
 another one in front, or another pairing in its place, the next step is refused, and that computer's tabs are its own.
-A computer goes by its lasting name there: a sign-out leaves the tabs of this device's own computer open.
+A computer goes by its lasting name there: a sign-out leaves the tabs of this device's own computer open. What is
+unsaved in them is stored again at that computer's next hello, in every folder and thread and not only the one shown.
 Words that were undone while a save of others was out come back as unsaved, whatever the file holds: nobody heard
 whether the save landed, so a save then asks.
 
