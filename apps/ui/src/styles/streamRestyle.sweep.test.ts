@@ -21,6 +21,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { inApp, type SweepApp, settle, startSweepApp, sweepOrSkip } from "@/test/chromiumSweep";
 
 const BLOCKS = 20;
+const MAXIMIZE = "store.togglePanelMaximized();";
 /**
  * Elements restyled per appended block, on average: the block itself, plus
  * room for an unrelated re-render (a relative time ticking over) during the
@@ -97,16 +98,26 @@ sweepOrSkip("restyle cost of a streamed block", () => {
     const seen: string[] = [];
     for (const path of ["/t/thr_h", "/settings/general", "/pulls"]) {
       await page.goto(`${app.base}${path}?mock=1`);
+      // The shell hangs the panel on a thread, and draws its own frame before it
+      // has one: steps taken then would all be over by the time it arrives.
+      const onThread = path.startsWith("/t/");
+      if (onThread) {
+        await page.locator('[aria-label="Thread stream"] [data-find-item]').first().waitFor();
+      }
       await settle(page, ".q-side, .q-rp, .q-main");
       for (const step of [
         "",
         "store.togglePanel();",
-        "store.togglePanelMaximized();",
+        MAXIMIZE,
         "store.togglePanelMaximized(); store.toggleSidebar();",
         "store.togglePanel();",
       ]) {
         if (step) {
           await inApp(page, step);
+          // Asked for alone, so it must come, whether the panel's code is in or not.
+          if (onThread && step === MAXIMIZE) {
+            await page.locator(".q-pane-host > .q-rp-max").waitFor();
+          }
           await settle(page, ".q-side, .q-rp, .q-main");
         }
         const state = await page.evaluate(() => {
