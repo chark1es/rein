@@ -828,6 +828,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         workspace_updates: bool,
+        /// Working file diffs include the etag of the bytes read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        diff_etags: Option<bool>,
         /// Message identities, progressive file lists and branch pages (ADR-314).
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]

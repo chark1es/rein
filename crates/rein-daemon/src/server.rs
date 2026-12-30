@@ -3323,6 +3323,7 @@ impl Connection {
                             terminal_paste: true,
                             terminal_paste_ack: true,
                             workspace_updates: true,
+                            diff_etags: Some(true),
                             search_details: true,
                             long_push: true,
                             idempotent_actions: true,

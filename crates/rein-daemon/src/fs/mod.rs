@@ -1296,6 +1296,7 @@ impl FsService {
                     label: "HEAD".into(),
                     before: before_text.map(|decoded| decoded.text),
                     after: working.after,
+                    after_etag: working.etag,
                     binary,
                     too_large,
                     note: if too_large {
@@ -1367,6 +1368,7 @@ impl FsService {
                     label: format!("Turn {}", short_turn(turn_id.as_str())),
                     before: before_text.map(|decoded| decoded.text),
                     after: working.after,
+                    after_etag: working.etag,
                     binary,
                     too_large: working.too_large,
                     note: if working.too_large {
@@ -1417,6 +1419,7 @@ impl FsService {
                     label: format!("vs {}", info.name),
                     before: before_text.map(|decoded| decoded.text),
                     after: working.after,
+                    after_etag: working.etag,
                     binary,
                     too_large,
                     note,
@@ -1483,6 +1486,7 @@ impl FsService {
                     label: format!("Commit {short}"),
                     before: before_text.map(|decoded| decoded.text),
                     after: after_text.map(|decoded| decoded.text),
+                    after_etag: None,
                     binary,
                     too_large,
                     note,
@@ -1864,6 +1868,7 @@ struct WorkingSide {
     present: bool,
     /// Decoded text, or `None` when the file is missing, oversized or binary.
     after: Option<String>,
+    etag: Option<String>,
     /// The bytes are not text.
     binary: bool,
 }
@@ -1878,6 +1883,7 @@ fn working_git_side(root: &Path, rel: &str, path: Option<&Path>) -> Result<Worki
             too_large: false,
             present: true,
             after: Some(after),
+            etag: None,
             binary: false,
         });
     }
@@ -1894,15 +1900,12 @@ fn working_side(path: Option<&Path>) -> WorkingSide {
             too_large,
             present: true,
             after: None,
+            etag: None,
             binary: false,
         };
     }
     let bytes = path.and_then(|path| fs::read(path).ok());
     let present = bytes.is_some();
-    let binary = bytes
-        .as_deref()
-        .map(|bytes| text::decode(bytes).is_none())
-        .unwrap_or(false);
     let after = bytes
         .as_deref()
         .and_then(text::decode)
@@ -1910,8 +1913,9 @@ fn working_side(path: Option<&Path>) -> WorkingSide {
     WorkingSide {
         too_large: false,
         present,
+        binary: present && after.is_none(),
         after,
-        binary,
+        etag: bytes.as_deref().map(text::etag),
     }
 }
 
@@ -2008,6 +2012,31 @@ fn first_symlink(root: &Path, rel: &str) -> Result<Option<String>, FsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_identifies_the_original_bytes_even_when_decoding_strips_the_bom() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = FsService::new(data.path()).unwrap();
+        let workspace = service
+            .allow_root(folder.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let file = folder.path().join("note");
+        let bytes = b"\xef\xbb\xbfhello";
+        fs::write(&file, bytes).unwrap();
+        let read = || {
+            service
+                .diff(&workspace, "note", &DiffAgainst::Head)
+                .unwrap()
+        };
+        let diff = read();
+        assert_eq!(diff.after.as_deref(), Some("hello"));
+        assert_eq!(diff.after_etag, Some(text::etag(bytes)));
+        fs::remove_file(file).unwrap();
+        assert_eq!(read().after_etag, None);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

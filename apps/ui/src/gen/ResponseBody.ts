@@ -664,6 +664,10 @@ terminal_paste_ack?: boolean,
  */
 workspace_updates?: boolean, 
 /**
+ * Working file diffs include the etag of the bytes read.
+ */
+diff_etags?: boolean, 
+/**
  * Message identities, progressive file lists and branch pages (ADR-314).
  */
 search_details?: boolean, 
