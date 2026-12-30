@@ -181,7 +181,8 @@ export function asLineComment(draft: DraftComment): ForgeLineComment {
     previous_path: draft.previousPath,
     old_line: draft.oldLine,
     new_line: draft.newLine,
-    body: draft.body.trim(),
+    // Spaces that start a line are Markdown: they can make it code.
+    body: draft.body,
   };
 }
 

@@ -151,6 +151,7 @@ import { userSeed } from "@/lib/entities";
 import { formatAge, formatList, formatNumber, formatRelativeTime } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { formDrafts } from "@/lib/sideDrafts";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { navigate, openNewThread, openThread, pushToast, useApp } from "@/lib/store/appStore";
 import { frontThreadId, stableThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
@@ -1998,8 +1999,8 @@ function PrDetail({
 
   const submitReply = async (thread: ForgeReviewThread) => {
     const id = thread.thread_id;
-    const body = drafts.read(id).trim();
-    if (!body || !beginPrWrite(place, `reply:${id}`)) return;
+    const body = drafts.read(id);
+    if (!body.trim() || !beginPrWrite(place, `reply:${id}`)) return;
     const temporaryId = `tmp_${Date.now()}`;
     const inThread =
       (change: (items: ForgeReviewThread["comments"]) => ForgeReviewThread["comments"]) =>
@@ -2059,8 +2060,8 @@ function PrDetail({
   };
 
   const submitComment = async () => {
-    const body = commentDraft.trim();
-    if (!body || !comments || acting !== null || !beginPrWrite(place, "comment")) return;
+    const body = commentDraft;
+    if (!body.trim() || !comments || acting !== null || !beginPrWrite(place, "comment")) return;
     const temporaryId = `tmp_${Date.now()}`;
     const optimistic: ForgeComment = {
       comment_id: temporaryId,
@@ -2622,7 +2623,9 @@ function PrDetail({
                             if (
                               event.key === "Enter" &&
                               (event.metaKey || event.ctrlKey) &&
-                              !event.nativeEvent.isComposing
+                              !event.shiftKey &&
+                              !event.altKey &&
+                              !isImeKey(event)
                             ) {
                               event.preventDefault();
                               void submitComment();

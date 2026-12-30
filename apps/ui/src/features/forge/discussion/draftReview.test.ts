@@ -86,7 +86,7 @@ it("names both sides of the diff and trims the text", () => {
     previous_path: "b.ts",
     old_line: 1,
     new_line: 2,
-    body: "Why?",
+    body: " Why? ",
   });
 });
 
