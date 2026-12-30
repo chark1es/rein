@@ -777,14 +777,68 @@ describe("terminal controller query replies", () => {
       ]);
       toasts.pushed[1]?.action?.onClick();
       expect(sent.map(payload)).toEqual(["ls"]);
+      // Pressed twice it is one paste.
+      toasts.pushed[1]?.action?.onClick();
+      expect(sent).toHaveLength(1);
       controller.dispose();
-      // There is nothing left to paste into.
-      expect(toasts.dismissed).toEqual(["Nothing was pasted"]);
     } finally {
       vi.unstubAllGlobals();
       vi.useRealTimers();
     }
   });
+
+  it.each(["hidden", "reconnect", "typing", "paste", "closed"])(
+    "withdraws the offer of a paste on %s",
+    async (reason) => {
+      vi.useFakeTimers();
+      toasts.pushed.length = 0;
+      toasts.dismissed.length = 0;
+      vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText: async () => "" } });
+      try {
+        const sent: BinaryFrame[] = [];
+        const { client, link } = linkedClient(sent);
+        const input = surface();
+        const { controller, term } = await startController(sent, 0, {
+          client,
+          view: { element: input },
+        });
+        Object.assign(term, { textarea: input });
+        const native = (text: string) =>
+          input.dispatchEvent(
+            Object.assign(new Event("paste", { cancelable: true }), {
+              clipboardData: { getData: () => text },
+            }),
+          );
+        term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+        window.dispatchEvent(new Event("blur"));
+        native("rm -r build");
+        const offer = toasts.pushed.at(-1);
+        expect(offer?.title).toBe("Nothing was pasted");
+        // What a program hears of the pointer and the focus is not typing.
+        term.input("\x1b[O");
+        expect(toasts.dismissed).toEqual([]);
+        sent.length = 0;
+        // What its view does as it is hidden or shows another terminal.
+        if (reason === "hidden") controller.clipboard.cancel();
+        if (reason === "reconnect") {
+          link.drop();
+          link.hello();
+          await flush();
+        }
+        if (reason === "typing") input.dispatchEvent(new Event("keydown"));
+        if (reason === "paste") native("ls");
+        if (reason === "closed") controller.dispose();
+        expect(toasts.dismissed).toHaveLength(1);
+        offer?.action?.onClick();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(sent.map(payload)).toEqual(reason === "paste" ? ["ls"] : []);
+        controller.dispose();
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each(["cancelled", "pasted"])(
     "ignores the browser's late event of a paste that was %s, whatever is typed before it",

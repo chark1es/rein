@@ -1,5 +1,5 @@
 import { i18n } from "@/lib/i18n";
-import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
+import { dismissToast, pushToast } from "@/lib/toast";
 
 /** Some webviews send no paste event for the platform's second paste chord. */
 const PASTE_EVENT_WAIT_MS = 150;
@@ -10,6 +10,7 @@ const READ_LIMIT_MS = 10_000;
 const LATE_PASTE_MS = 1500;
 /** Long enough to read the notice and press its button. */
 const OFFER_MS = 8000;
+let offers = 0;
 
 /** Says that a paste was cancelled, and that what was typed behind it went with it. */
 export const pasteCancelled = () => ({
@@ -24,15 +25,24 @@ export class TerminalClipboard {
   private late: (() => void) | null = null;
   /** That gesture was cancelled, so nothing of it was pasted. */
   private lateCancelled = false;
-  private offer: ToastId | null = null;
+  private offer: string | null = null;
 
   constructor(
     private readonly paste: (text: string) => void,
     private readonly reserve?: () => (text: string | null) => void,
   ) {}
 
+  /** The terminal is hidden, closed or cut off, or something else is done in it. */
   cancel(): void {
+    this.withdraw();
     this.finish?.(true);
+  }
+
+  /** Ends the offer of a paste: it was for the terminal as the person saw it then. */
+  withdraw(): void {
+    if (this.offer === null) return;
+    dismissToast(this.offer);
+    this.offer = null;
   }
 
   /** Intercept the textarea and the xterm root before either can send
@@ -41,6 +51,7 @@ export class TerminalClipboard {
     const native = (event: ClipboardEvent) => {
       event.preventDefault();
       event.stopImmediatePropagation();
+      this.withdraw();
       const text = event.clipboardData?.getData("text/plain") ?? "";
       if (this.finish) this.finish(false, text);
       else if (this.late) {
@@ -58,15 +69,22 @@ export class TerminalClipboard {
       this.cancel();
       this.paste(transfer.getData("text/plain"));
     };
+    // Keys and not the bytes that go out: a program can be told of the pointer or the
+    // focus too, which move on the way to the notice.
+    const typed = () => this.withdraw();
+    surface.addEventListener("keydown", typed, true);
+    surface.addEventListener("beforeinput", typed, true);
     surface.addEventListener("paste", native, true);
     surface.addEventListener("dragover", drag, true);
     surface.addEventListener("drop", drag, true);
     return () => {
+      surface.removeEventListener("keydown", typed, true);
+      surface.removeEventListener("beforeinput", typed, true);
       surface.removeEventListener("paste", native, true);
       surface.removeEventListener("dragover", drag, true);
       surface.removeEventListener("drop", drag, true);
       this.late?.();
-      if (this.offer !== null) dismissToast(this.offer);
+      this.withdraw();
     };
   }
 
@@ -76,11 +94,23 @@ export class TerminalClipboard {
    * command that somebody called off, so it is one press away instead.
    */
   private offerLate(text: string): void {
-    this.offer = pushToast({
+    offers += 1;
+    const id = `terminal-paste-${offers}`;
+    this.offer = id;
+    pushToast({
+      id,
       title: i18n.t("thread:terminal.pasteHeld"),
       description: i18n.t("thread:terminal.pasteHeldHint"),
       ttlMs: OFFER_MS,
-      action: { label: i18n.t("thread:terminal.pasteNow"), onClick: () => this.paste(text) },
+      action: {
+        label: i18n.t("thread:terminal.pasteNow"),
+        onClick: () => {
+          // A notice can still be pressed while it goes.
+          if (this.offer !== id) return;
+          this.offer = null;
+          this.paste(text);
+        },
+      },
     });
   }
 

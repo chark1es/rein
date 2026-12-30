@@ -23072,7 +23072,8 @@ cannot show a completed question the program is still waiting on.
   the read, wait 1.5 seconds more for its own paste event, which some webviews deliver late. Drop the typing on
   cancellation, ten seconds without a clipboard result, refusal, loss of the viewer or 20 seconds
   without confirmation. A paste event within 1.5 seconds of a cancelled paste does not say whether it is that
-  one or a new one from a menu: offer it in a notice and paste nothing unasked. Ctrl+C discards held typing and interrupts without waiting for either
+  one or a new one from a menu: offer it in a notice and paste nothing unasked. The offer
+  ends when its terminal is hidden or cut off, and with the next key or paste there. Ctrl+C discards held typing and interrupts without waiting for either
   result. If the send window is full, remove the queued paste and its following keys and abort
   any unfinished reservation before sending the interrupt. A complete paste cannot be retracted.
   Accepted into the queue is not written: with the viewer, the daemon drops what still waits there. So when a
