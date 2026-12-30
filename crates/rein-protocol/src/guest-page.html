@@ -561,6 +561,8 @@
         const completed = new Set();
         let turn = null;
         let files = [];
+        /** Counts what is typed, so a send clears only the words it carried. */
+        let edits = 0;
         let busy = false;
 
         function el(tag, className, text) {
@@ -1005,7 +1007,10 @@
           await addFiles(event.target.files);
           event.target.value = "";
         });
-        els.message.addEventListener("input", renderFiles);
+        els.message.addEventListener("input", () => {
+          edits += 1;
+          renderFiles();
+        });
         els.message.addEventListener("paste", (event) => {
           const items = event.clipboardData && event.clipboardData.files;
           if (items && items.length) {
@@ -1021,9 +1026,13 @@
           if (event.dataTransfer) void addFiles(event.dataTransfer.files);
         });
         els.message.addEventListener("keydown", (event) => {
-          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-            els.composer.requestSubmit();
-          }
+          // Only the chord itself: with Shift or Alt it is another one, and an
+          // input method's Enter picks a word.
+          if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
+          if (event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229) return;
+          event.preventDefault();
+          // A held key sends one message, not the next one too.
+          if (!event.repeat) els.composer.requestSubmit();
         });
 
         els.composer.addEventListener("submit", async (event) => {
@@ -1031,13 +1040,17 @@
           if (state !== "active" || els.composer.dataset.sending === "true") return;
           const text = els.message.value.trim();
           if (!text && files.length === 0) return;
+          // What this press sends. The box stays open while it is on its way:
+          // only these words and files leave it when they arrive.
+          const sent = [...files];
+          const sentEdits = edits;
           els.composer.dataset.sending = "true";
           els.send.disabled = true;
           els.note.textContent = "Sending to the owner…";
           try {
             const body = {
               text,
-              attachments: files.map((entry) => ({
+              attachments: sent.map((entry) => ({
                 name: entry.name,
                 mime: entry.mime,
                 data: entry.data.includes(",") ? entry.data.slice(entry.data.indexOf(",") + 1) : entry.data,
@@ -1050,8 +1063,8 @@
               body: JSON.stringify(body),
             });
             if (!response.ok) throw new Error(await response.text());
-            els.message.value = "";
-            files = [];
+            if (edits === sentEdits) els.message.value = "";
+            files = files.filter((entry) => !sent.includes(entry));
             renderFiles();
             els.note.textContent = "Waiting for the owner to send it.";
           } catch (error) {
