@@ -17,6 +17,7 @@ import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
 import { type ForgeAccounts, ForgeApi, forgeLabel } from "@/features/forge/store";
 import { forgetIssueEdits } from "@/features/issues/issueEdits";
 import { EachComputer } from "@/features/settingsScope/ScopedPage";
+import { SectionOnline } from "@/features/settingsScope/sectionLink";
 import type {
   ForgeAccount,
   ForgeCredentialSource,
@@ -695,6 +696,7 @@ function ComputerForges({ computer }: { computer: string }) {
   const [answered, setAnswered] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
+  const online = useContext(SectionOnline);
   const [removing, setRemoving] = useState<ForgeAccount | null>(null);
   const [tokenForge, setTokenForge] = useState<ForgeKind>("github");
   // One host per computer, shared by the token form and CLI import.
@@ -752,6 +754,7 @@ function ComputerForges({ computer }: { computer: string }) {
 
   useEffect(() => {
     void reload;
+    if (!online) return;
     let cancelled = false;
     setLoading(true);
     api(forgeClient)
@@ -772,7 +775,7 @@ function ComputerForges({ computer }: { computer: string }) {
     return () => {
       cancelled = true;
     };
-  }, [reload, forgeClient]);
+  }, [reload, forgeClient, online]);
 
   const remove = async (account: ForgeAccount) => {
     try {

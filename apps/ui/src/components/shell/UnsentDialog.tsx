@@ -1,0 +1,91 @@
+import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import { SwapLabel } from "@/components/common/SwapLabel";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+
+/** Words the person wrote for a computer that never got them. */
+export type Unsent = { id: string; kind: "reply" | "draft"; text: string; discard: () => void };
+
+/** What was written for a computer that refuses this device, to copy or discard (ADR-297). */
+export function UnsentDialog({
+  open,
+  onOpenChange,
+  name,
+  unsent,
+  onDiscarded,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  name: string;
+  unsent: Unsent[];
+  onDiscarded: () => void;
+}) {
+  const { t } = useTranslation("shell");
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent size="md">
+        <DialogHeader>
+          <DialogTitle>{t("hiddenComputer.title", { name })}</DialogTitle>
+          <DialogDescription>
+            {t(unsent.length > 0 ? "hiddenComputer.body" : "hiddenComputer.empty", { name })}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody>
+          <ul className="flex flex-col gap-3">
+            {unsent.map((words) => (
+              <UnsentRow
+                key={words.id}
+                words={words}
+                onDiscard={() => {
+                  words.discard();
+                  onDiscarded();
+                }}
+              />
+            ))}
+          </ul>
+        </DialogBody>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function UnsentRow({ words, onDiscard }: { words: Unsent; onDiscard: () => void }) {
+  const { t } = useTranslation(["shell", "common"]);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1_500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const copy = () => {
+    void navigator.clipboard?.writeText(words.text).then(
+      () => setCopied(true),
+      () => undefined,
+    );
+  };
+  return (
+    <li className="flex flex-col gap-1.5 rounded-lg border border-line p-3">
+      <span className="text-small text-fg-2">{t(`hiddenComputer.${words.kind}`)}</span>
+      <p className="max-h-48 overflow-y-auto text-sm break-words whitespace-pre-wrap" dir="auto">
+        {words.text}
+      </p>
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="ghost" size="sm" onClick={onDiscard}>
+          {t("hiddenComputer.discard")}
+        </Button>
+        <Button type="button" variant="secondary" size="sm" onClick={copy}>
+          <SwapLabel labels={[t("common:copy"), t("connection.copied")]} on={copied} />
+        </Button>
+      </div>
+    </li>
+  );
+}

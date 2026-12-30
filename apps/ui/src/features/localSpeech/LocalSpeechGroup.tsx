@@ -210,7 +210,13 @@ export function LocalSpeechGroup() {
     return () => window.clearInterval(timer);
   }, [running, online]);
 
-  if (!online) return null;
+  // What is open stays through a drop (ADR-297); its actions name a failure.
+  const gone = useApp(
+    ({ connection }) =>
+      connection.status === "offline" ||
+      (connection.status !== "online" && connection.lastConnectedAt === null),
+  );
+  if (gone) return null;
   if (!view) {
     if (!error || error.code === "unsupported") return null;
     return (

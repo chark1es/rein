@@ -129,6 +129,7 @@ import {
 import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
 import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
+import { HiddenComputers } from "./HiddenComputers";
 import { hostStatus } from "./hostStatus";
 import { McpApprovalsAway } from "./McpApprovalNotice";
 import { useSidebarOfflineNotice } from "./useConnectionProblem";
@@ -960,6 +961,8 @@ function ThreadsSidebar() {
           />
         )}
       </div>
+
+      {noComputer ? null : <HiddenComputers />}
 
       {/* With the other late notices, so only the end of the list gives way and
           no row moves under the pointer. */}

@@ -35,6 +35,8 @@ import { recoverFromStaleChunks } from "./lib/platform/staleChunks";
 // The Windows desktop app draws its own title bar (ADR-131): marked on
 // <html> before the first render, so the layout never shifts under it.
 import { bootWindowChrome } from "./lib/platform/windowChrome";
+// The threads this device saved are in the first frame (ADR-297).
+import { primeSavedThreads } from "./lib/store/appStore";
 
 const container = document.getElementById("root");
 
@@ -56,7 +58,9 @@ void import("./lib/platform/portForward")
   .then((module) => module.resetShellForwards())
   .catch(() => undefined);
 const languageReady = prepareI18n();
-void Promise.allSettled([preparePlatform(), languageReady]).finally(() => {
+// The secrets and the link that opened the app decide which computer's.
+const threadsReady = preparePlatform().then(primeSavedThreads);
+void Promise.allSettled([threadsReady, languageReady]).finally(() => {
   createRoot(container).render(
     <StrictMode>
       <App />

@@ -478,7 +478,8 @@ export function withoutDeliveredPending(log: ThreadLog): ThreadLog {
   return pending.length === log.pending.length ? log : { ...log, pending };
 }
 
-function messageExists(log: ThreadLog, itemId: string): boolean {
+/** Whether the transcript holds the message `itemId`. */
+export function messageExists(log: ThreadLog, itemId: string): boolean {
   return log.turns.some((turn) =>
     turn.items.some((item) => item.kind === "message" && item.itemId === itemId),
   );

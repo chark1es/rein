@@ -571,6 +571,7 @@
       "unsupportedVersionUnnamed": "Your computer runs a rein version this app can't use"
     },
     "offlineSince": "since {{time}}",
+    "threadsHidden": "its threads are hidden here",
     "savedThreads": "showing saved threads",
     "savedThreadsAt": "showing threads from {{time}}",
     "savedFrom": "showing saved threads from {{time}}",
@@ -627,6 +628,7 @@
       "hostDisabled1": "Switch {{name}} back on in Settings → Hosts & devices.",
       "signedOut1": "Sign in to rein-connect again on this device. Your threads stay where they are.",
       "authExpired1": "Pair this device with {{name}} again from Settings → Hosts & devices.",
+      "authExpired2": "Until then, what this device saved of {{name}} stays hidden. rein asks {{name}} again by itself and shows it all once this device is accepted. After 7 days, the saved threads and images are deleted; what you wrote stays.",
       "approvalPending1": "Approve this device on {{name}}, where the code check is shown.",
       "unsupportedVersion1": "Update rein on {{name}} and on this device so both run the same version."
     },
@@ -741,6 +743,10 @@
   },
   "composerToasts": {
     "steerFallback": "Queued first because the agent declined the steer",
+    "steerOver": {
+      "title": "The turn you steered is over.",
+      "description": "Your message stays in the thread, marked Not sent. Retry sends it as a new message."
+    },
     "unrecorded": {
       "title": "Delivered, but this thread couldn’t record it.",
       "description": "{{host}} has your message; its transcript row is missing.",
@@ -898,5 +904,17 @@
     "leftOut_one": "{{count, number}} shared item was not added",
     "leftOut_other": "{{count, number}} shared items were not added",
     "leftOutBody": "rein takes up to {{max}} images, text files, PDFs or archives at once, each up to {{size}}."
+  },
+  "hiddenComputer": {
+    "hidden": "Its threads are hidden until it does.",
+    "deleted": "Its saved threads were deleted after 7 days.",
+    "unsent_one": "{{count, number}} unsent",
+    "unsent_other": "{{count, number}} unsent",
+    "title": "Not sent to {{name}}",
+    "body": "{{name}} never got this. Copy what you still need. It stays here until you discard it or {{name}} accepts this device again.",
+    "empty": "Nothing is left here.",
+    "reply": "Reply",
+    "draft": "Draft",
+    "discard": "Discard"
   }
 }

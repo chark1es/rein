@@ -22188,6 +22188,82 @@ early, through one overlay for the whole list.
 A row can move and come back when a daemon refuses for a reason its summary does not show. The daemon
 needs no change, and one from before ADR-056 shows its answer as before.
 
+## ADR-297: The app goes on through a lost link, and opens on what it last knew
+
+**Status:** accepted. Extends ADR-094, ADR-113, ADR-114, ADR-115, ADR-159 and ADR-221.
+
+### Context
+
+A connection drops often and for a moment: a relay restart, a laptop lid, a phone put away. The transport
+already recovers from that quickly. What the app did above it was worse than the drop: it read what it had
+just been sent, emptied Settings pages with what was typed in them, flipped the open thread to an offline
+state and back, and at launch showed one computer out of several.
+
+### Decision
+
+- **A replayed gap is not read again, only when that is certain.** A log stays live across a reconnect when
+  the subscribe resumed from this client's cursor on the same journal and daemon run, skipped nothing and
+  named the thread, the daemon had confirmed it followed the thread before the drop, and the log was live.
+  Computers in the background follow the same rule. In every other case the thread is read as before. A log
+  whose events may have been filtered out stops at its own cursor before the replay is folded, so a later
+  event never moves the cursor past a hole.
+- **A drop is shown after three seconds.** `useLinkDown()` is the one answer for the open thread, the
+  composer, approvals and Usage: at once when the client gave up, after 3 s while it reconnects, never for a
+  first connect that has not failed. It decides what is shown and offered, not what is sent. A Stop with no turn
+  to name is the exception: held for the reconnect it could stop a later turn, so it is offered and sent only
+  while connected. A steer that waited, a reload included, keeps the turn it was for. If that turn is over by the
+  time the live list is read, the text stays as Not sent for the person to decide. Settings keeps
+  an open section mounted for the whole visit and waits 10 s before it calls a computer unreachable.
+- **Every known computer is there at launch.** The computers the last complete account read kept are saved in
+  `localStorage` with their pinned daemon keys, for one account, device and rein-connect. They are dialed only
+  if they pass the rules again: not removed here, not last seen switched off, and vouched for by the account or
+  still on the list of compared codes with that key. The next complete read decides, and one without the
+  account's devices (which carry the keys) decides nothing. A computer already in front goes too when the answer
+  withdraws its trust: this device is no longer linked, or the key it publishes was never compared. An answer
+  asked for before a pairing was claimed judges nothing and is asked for again. Saved copies of every computer
+  are kept current, and forgetting one computer never stops the saves of another.
+- **A refusal hides, it never deletes.** A refusal is sent before the connection is encrypted, so anyone on the
+  way can fake "device was revoked", and daemons also send it for a loss of access that passes. Any refusal
+  ("revoked", "not paired", a refused hello) takes the computer's threads, images and kept work off the screen at
+  once, stops their use and says why. `keptDataAccess(computer)` (`lib/store/refusals.ts`) is the one place that
+  decides what may be done with anything kept per computer: `use`, `hide` or `delete`. "Handshake failed", `Busy`
+  and any reason this engine does not know are failed connections: tried again, with no other meaning.
+- **What deletes is authenticated, or the person's.** That is the account's own answer over TLS that the
+  computer or this device is gone, a sign-out, and Remove here. The third way is time: 7 days from the first
+  refusal without one connection the computer accepts. One such connection ends the record, and what was hidden
+  is back by itself. rein asks a computer that refuses again, after 30 s at first and at most every 10 minutes
+  while the app is in view, and when the app or the network comes back. One added over SSH waits for Pair again.
+- **Undelivered words outlive both.** Held replies, drafts and typed answers for such a computer are never
+  deleted by a refusal or the 7 days, and do not expire meanwhile. Replies and drafts can be copied or discarded
+  from the notice after the thread list. A held reply older than a week is never sent by itself: it comes back as
+  Not sent, and is dropped after 30 days, as a draft is.
+- **An app put away does not dial.** On Android a drop is left alone until the app is back, unless a reply, a
+  start or an upload waits for that computer.
+- **A late tick means the device slept.** The transport compares the wall clock with the time each tick was
+  due, on a page in view, and runs the resume path (ADR-113) on every platform.
+- **Chat images are kept beside the saved threads.** They have a database of their own, because an older
+  build cannot open a thread database with a newer version, and could then neither show nor delete it.
+  Orphans an older build leaves are dropped at the next start. A saved message keeps an image's address apart
+  from its id, to look on this device only: nothing that asks a computer reads it.
+- **Signing out wins over every write.** It empties each database in one transaction that also names a new
+  generation, and every write checks that generation inside its own transaction, so neither a tab left open nor
+  a write already under way puts anything back. A mark in `localStorage` tells the other tabs, which then keep
+  no thread, image or resume ticket until they are loaded again. This device lists the computers it keeps a
+  ticket for, because a keychain cannot be listed and a switched-off computer is in no other list.
+- **A computer restored from a backup is read from the start.** Its journal ends below what this device has
+  read, so reads under way end, and no cursor or row from before counts.
+
+### Consequences
+
+An action pressed in the first three seconds of a drop waits for the reconnect. It can end as "may not have
+been sent", which was already worded. A computer that left the account while the app was closed is dialed once
+more with the key it had, until rein-connect answers; its daemon still decides whether to let the device in.
+
+The merged list still moves once for each computer whose live list differs from its saved one. Holding the
+order until all have caught up was left out: rows are named relative to the computer in front, so a held list
+can name the wrong thread after a switch, and letting go of it on a touch moves the rows under the finger.
+Settling and snoozing while a computer is offline still fail; queueing them would be a new promise.
+
 ## ADR-299: Nothing on screen moves by itself
 
 **Status:** accepted. Extends ADR-072, ADR-102, ADR-114 and ADR-131, and replaces where ADR-092's desktop

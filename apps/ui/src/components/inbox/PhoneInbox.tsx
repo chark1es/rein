@@ -10,6 +10,7 @@ import { MachineMark } from "@/components/common/MachineMark";
 import { NoComputer } from "@/components/inbox/NoComputer";
 import { SavedDrafts } from "@/components/inbox/SavedDrafts";
 import { ThreadRows, ThreadSections } from "@/components/inbox/ThreadSections";
+import { HiddenComputers } from "@/components/shell/HiddenComputers";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { LoadingState } from "@/components/ui/skeleton";
 import { PhoneLoadGate } from "@/features/hostLoad/LoadGate";
@@ -173,6 +174,7 @@ export function PhoneInbox() {
               }
             />
           )}
+          {noComputer ? null : <HiddenComputers />}
           <div className={noComputer ? "h-4" : "q-ph-fab-gap"} />
         </div>
         {noComputer ? null : <NewThreadFab />}

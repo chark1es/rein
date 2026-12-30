@@ -553,6 +553,7 @@
       "unsupportedVersionUnnamed": "你的电脑运行的 rein 版本此应用无法使用"
     },
     "offlineSince": "自 {{time}} 起",
+    "threadsHidden": "其对话已在此隐藏",
     "savedThreads": "正在显示已保存的对话",
     "savedThreadsAt": "正在显示 {{time}} 的对话",
     "savedFrom": "正在显示 {{time}} 保存的对话",
@@ -609,6 +610,7 @@
       "hostDisabled1": "在 设置 → 主机与设备 中重新启用 {{name}}。",
       "signedOut1": "在此设备上重新登录 rein-connect。你的对话不受影响。",
       "authExpired1": "在 设置 → 主机与设备 中将此设备与 {{name}} 重新配对。",
+      "authExpired2": "在此之前，此设备保存的 {{name}} 的内容会保持隐藏。rein 会自动再次询问 {{name}}，一旦此设备被接受就会全部显示。7 天后，已保存的对话和图片会被删除；你写的内容会保留。",
       "approvalPending1": "在 {{name}} 上显示验证码核对的地方批准此设备。",
       "unsupportedVersion1": "更新 {{name}} 和此设备上的 rein，使两者版本一致。"
     },
@@ -723,6 +725,10 @@
   },
   "composerToasts": {
     "steerFallback": "代理拒绝了引导，消息已放在队首",
+    "steerOver": {
+      "title": "你要引导的回合已经结束。",
+      "description": "你的消息会留在对话中并标记为“未发送”。重试会把它作为新消息发送。"
+    },
     "unrecorded": {
       "title": "已送达，但此对话未能记录。",
       "description": "{{host}} 已收到你的消息，但对话记录中缺少这一行。",
@@ -867,5 +873,16 @@
     "choose": "选择项目",
     "leftOut_other": "有 {{count, number}} 项分享内容未添加",
     "leftOutBody": "rein 一次最多接收 {{max}} 个图片、文本文件、PDF 或压缩包，每个不超过 {{size}}。"
+  },
+  "hiddenComputer": {
+    "hidden": "在它接受之前，其对话会保持隐藏。",
+    "deleted": "其已保存的对话在 7 天后被删除。",
+    "unsent_other": "{{count, number}} 条未发送",
+    "title": "未发送到 {{name}}",
+    "body": "{{name}} 从未收到这些内容。请复制你仍需要的部分。它们会留在这里，直到你丢弃它们，或 {{name}} 再次接受此设备。",
+    "empty": "这里已经没有内容了。",
+    "reply": "回复",
+    "draft": "草稿",
+    "discard": "丢弃"
   }
 }

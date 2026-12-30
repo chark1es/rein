@@ -18,6 +18,7 @@ import {
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import { type ScopeComputer, useResolvedSettingsScope } from "@/features/settingsScope/scope";
+import { useReadWhileOnline } from "@/features/settingsScope/sectionLink";
 import type {
   MemoryDeleteScope,
   MemorySettingsUpdate,
@@ -539,9 +540,7 @@ function Storage({
       setStatsError(toProtoError(error));
     }
   }, [client]);
-  useEffect(() => {
-    void loadStats();
-  }, [loadStats]);
+  useReadWhileOnline(loadStats);
   const deleteAllMemory = async (scope: MemoryDeleteScope) => {
     setDeleting(true);
     try {

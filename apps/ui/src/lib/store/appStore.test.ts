@@ -122,7 +122,7 @@ import {
   unsettleThread,
   WORKTREE_START_TIMEOUT_MS,
 } from "./appStore";
-import { setHeldReplyStorageForTests } from "./heldReplies";
+import { readAllHeldReplies, setHeldReplyStorageForTests } from "./heldReplies";
 import { mergedRows } from "./machines";
 import { createThreadLog, foldEvents } from "./projection";
 
@@ -1682,6 +1682,34 @@ describe("actions cut off by a dropped connection (ADR-210)", () => {
     expect(approvalStatus("thread_replayed")).toBe("resolved");
   });
 
+  it("send a Stop that names no turn only while the computer is connected (ADR-297)", async () => {
+    const link = (status: "online" | "degraded") => {
+      const state = getState();
+      store.setState({ ...state, connection: { ...state.connection, status } });
+    };
+    const before = getState().connection;
+    try {
+      // It only ends a wait: after a reconnect it would stop whatever runs then.
+      seedThread("thread_waits");
+      link("degraded");
+      await interruptThread("thread_waits");
+      expect(sentBodies()).toEqual([]);
+      expect(getState().pendingActions.thread_waits).toBeUndefined();
+      link("online");
+      await interruptThread("thread_waits");
+      expect(sentBodies()).toEqual([{ type: "interrupt", thread_id: "thread_waits" }]);
+
+      // One that names its turn is safe to hold.
+      fake.request.mockClear();
+      seedThread("thread_runs", { active_turn_id: "turn_seen" });
+      link("degraded");
+      await interruptThread("thread_runs");
+      expect(sentBodies()).toHaveLength(1);
+    } finally {
+      store.setState({ ...getState(), connection: before });
+    }
+  });
+
   it("name the turn a Stop is for", async () => {
     seedThread("thread_stop", { active_turn_id: "turn_seen" });
     await interruptThread("thread_stop");
@@ -3089,6 +3117,82 @@ describe("the send outbox (ADR-093)", () => {
       } as EventEnvelope),
     );
     expect(pending()).toHaveLength(0);
+  });
+
+  describe("a steer whose answer was lost, once its turn is over (ADR-297)", () => {
+    const held = () => readAllHeldReplies().flatMap((thread) => thread.replies);
+    /** The steer leaves, the connection drops before its answer, and its turn ends. */
+    const loseAnswer = async () => {
+      setTurn("turn_1");
+      fake.request.mockImplementationOnce(async () => {
+        setConnection("offline");
+        throw dropped();
+      });
+      const outcome = await sendMessage(threadId, "use the other API", [], {
+        steer: true,
+        observedTurnId: "turn_1",
+      });
+      expect(outcome).toBe("queued");
+      expect(held()).toHaveLength(1);
+      setTurn(null);
+      return `item_client_${sends()[0]?.client_message_id}`;
+    };
+    const setTurn = (turn: string | null) => {
+      const state = getState();
+      const summary = state.threads[threadId];
+      if (!summary) throw new Error("no thread");
+      store.setState({
+        ...state,
+        lastSyncAt: 1,
+        loadingThreads: false,
+        savedData: null,
+        threads: {
+          ...state.threads,
+          [threadId]: { ...summary, active_turn_id: turn } as ThreadSummary,
+        },
+      });
+    };
+    const arrive = (itemId: string) =>
+      store.setState(
+        applyEvent(getState(), {
+          seq: 60,
+          event: {
+            type: "item_completed",
+            thread_id: threadId,
+            turn_id: "turn_1",
+            item: {
+              kind: "message",
+              item_id: itemId,
+              role: "user",
+              text: "use the other API",
+              attachments: [],
+            },
+          },
+        } as EventEnvelope),
+      );
+
+    it("is over with when the transcript shows it before the reconnect is done", async () => {
+      const itemId = await loseAnswer();
+      arrive(itemId);
+      setConnection("online");
+      await settle();
+      expect(pending()).toEqual([]);
+      expect(held()).toEqual([]);
+      expect(sends()).toHaveLength(1);
+    });
+
+    it("is over with when the transcript shows it only later", async () => {
+      const itemId = await loseAnswer();
+      setConnection("online");
+      await settle();
+      expect(pending()[0]).toMatchObject({ unsent: true, uncertain: true });
+      expect(held()).toHaveLength(1);
+
+      arrive(itemId);
+      expect(pending()).toEqual([]);
+      expect(held()).toEqual([]);
+      expect(sends()).toHaveLength(1);
+    });
   });
 
   it("still reports a real refusal as failed and keeps the draft", async () => {

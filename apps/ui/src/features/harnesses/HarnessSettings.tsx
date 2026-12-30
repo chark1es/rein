@@ -56,6 +56,7 @@ import { useRemote } from "@/features/remote/remoteStore";
 import { storeGeneration } from "@/features/settingsScope/perComputer";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import { useResolvedSettingsScope } from "@/features/settingsScope/scope";
+import { useReadWhileOnline } from "@/features/settingsScope/sectionLink";
 import type {
   AcpAgent,
   HarnessKind,
@@ -1342,9 +1343,7 @@ function ClientVersions({ computer }: { computer: string }) {
   const loaded = harnesses.useHarnesses((state) => state.loaded);
   const loading = harnesses.useHarnesses((state) => state.loading);
   const error = harnesses.useHarnesses((state) => state.error);
-  useEffect(() => {
-    void harnesses.loadHarnessVersions();
-  }, [harnesses]);
+  useReadWhileOnline(harnesses.loadHarnessVersions);
   const source: RowSource = {
     updating: false,
     output: undefined,
