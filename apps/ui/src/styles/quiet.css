@@ -2116,33 +2116,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   text-align: left;
   transition: background-color var(--duration-micro);
 }
-/* A running call: a narrow highlight crosses its words, in steps, the way
-   T3 Code marks live tool work. It is not the agent's orb, which stays the
-   one sign of the agent itself. Without motion the words simply sit still
-   and the meta says "running".
-   The highlight is a bright copy of the words behind a masked window. The
-   window moves and the copy moves back by as much, so only transforms change
-   and the page paints nothing while a tool runs (ADR-295). The copy's words
-   are drawn from attributes: Find, Copy and screen readers never meet them. */
-@keyframes q-tool-shine {
-  from {
-    transform: translateX(-4.5rem);
-  }
-  to {
-    transform: translateX(100%);
-  }
-}
-@keyframes q-tool-shine-words {
-  from {
-    transform: translateX(4.5rem);
-  }
-  to {
-    transform: translateX(-100%);
-  }
-}
-.q-tool-shine {
-  display: none;
-}
 .q-changes {
   position: relative;
   border-radius: 12px;
