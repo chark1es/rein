@@ -379,8 +379,8 @@ export type KeptHosts = {
   ofComputer: (machine: string | null) => string | null;
   /** The owner of the computer a connection is with. */
   ofClient: (client: object) => string | null;
-  /** The way in to the computer in front, which a thread's plain id is on. */
-  front: () => string | null;
+  /** The way in to the computer in front, which a thread's plain id is on. There always is one. */
+  front: () => string;
   /** How many connected computers have a thread of that id: a restored copy has the same ones. */
   countOf: (host: string, threadId: string) => number;
   /** Whether that computer listed the thread since it last answered. */

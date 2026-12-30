@@ -11,6 +11,8 @@ const world = vi.hoisted(() => ({
     lastSyncAt: number | null;
   },
   mark: null as string | null,
+  /** The account's store has changed. */
+  tell: null as (() => void) | null,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -21,7 +23,12 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 vi.mock("@/features/remote/remoteStore", () => ({
   getRemoteState: () => world.remote,
-  remoteStore: { subscribe: () => () => undefined },
+  remoteStore: {
+    subscribe: (listener: () => void) => {
+      world.tell = listener;
+      return () => undefined;
+    },
+  },
 }));
 vi.mock("@/lib/store/cache/instance", () => ({
   accountMark: () => world.mark,
@@ -43,13 +50,11 @@ const listed = (id: string) => ({
   hosts: [{ id: `h_${id}`, name: "studio", kind: "host", distro: null, enabled: true }],
 });
 
-/** Loads the module, lets it look once, and says what it would offer. */
+/** Loads the module, and says what it would offer. */
 async function look(): Promise<string[]> {
   vi.resetModules();
   const { onUnsureHosts, unsureHosts } = await import("./oldHosts");
-  await new Promise<void>((resolve) => {
-    onUnsureHosts(resolve);
-  });
+  onUnsureHosts(() => undefined);
   return unsureHosts().map(({ name }) => name);
 }
 
@@ -90,6 +95,15 @@ describe("words an older build kept under a host's name (ADR-323)", () => {
     expect(await look()).toEqual([]);
     const { oldHostOf } = await import("./keptHost");
     expect(oldHostOf(`${HOST}@@machine:a`)).toBeNull();
+
+    const { onUnsureHosts, unsureHosts } = await import("./oldHosts");
+    await new Promise<void>((resolve) => {
+      onUnsureHosts(resolve);
+      world.remote = { ...world.remote, lastSyncAt: 1 };
+      world.tell?.();
+    });
+    expect(unsureHosts()).toMatchObject([{ host: HOST, name: "studio" }]);
+    expect(oldHostOf(`${HOST}@@machine:a`)).toBe(HOST);
   });
 
   it("are offered where nobody has the name", async () => {
