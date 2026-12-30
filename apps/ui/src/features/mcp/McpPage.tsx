@@ -1,3 +1,5 @@
+import { SwapLabel } from "@/components/common/SwapLabel";
+import { Tip } from "@/components/ui/tooltip";
 import "@/styles/settings.css";
 import {
   CheckCircle2Icon,
@@ -248,7 +250,7 @@ function ResolvePanel({ server, close }: { server: McpServerView; close: () => v
           {t("common:cancel")}
         </button>
         <button type="submit" className="q-btn primary" disabled={busy || !target}>
-          {busy ? t("mcp.resolve.resolving") : t("mcp.resolve.resolve")}
+          <SwapLabel labels={[t("mcp.resolve.resolve"), t("mcp.resolve.resolving")]} on={busy} />
         </button>
       </div>
     </form>
@@ -307,40 +309,40 @@ function Targets({ server }: { server: McpServerView }) {
               const checked = enabledFor(server, harness, null);
               const delivery = deliveryLabel(harness);
               return (
-                <button
-                  key={harness}
-                  type="button"
-                  role="switch"
-                  aria-checked={checked}
-                  className="mcp-harness"
-                  aria-describedby={localOff ? offNote : undefined}
-                  aria-label={t(checked ? "mcp.where.turnOff" : "mcp.where.turnOn", {
-                    name: server.name,
-                    harness: harnessName(harness),
-                    host: hosts[local]?.name ?? local,
-                  })}
-                  title={delivery}
-                  disabled={
-                    server.status === "waiting" || pending[`${server.name}:toggle:${harness}`]
-                  }
-                  onClick={() => void setMcpEnabled(server.name, { harness }, !checked)}
-                >
-                  <span className="flex flex-wrap items-center gap-x-1.5">
-                    <EntityAvatar
-                      seed={harnessSeed(local, harness)}
-                      kind="harness"
-                      label={harnessName(harness)}
-                      size={14}
-                    />
-                    {harnessName(harness)}
-                    {checked ? (
-                      <CheckIcon className="q-icon s14 ms-auto" aria-hidden />
-                    ) : (
-                      <span className="q-faint ms-auto">{t("common:off")}</span>
-                    )}
-                  </span>
-                  <span className="q-faint">{delivery}</span>
-                </button>
+                <Tip key={harness} label={delivery} type="description">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={checked}
+                    className="mcp-harness"
+                    aria-describedby={localOff ? offNote : undefined}
+                    aria-label={t(checked ? "mcp.where.turnOff" : "mcp.where.turnOn", {
+                      name: server.name,
+                      harness: harnessName(harness),
+                      host: hosts[local]?.name ?? local,
+                    })}
+                    disabled={
+                      server.status === "waiting" || pending[`${server.name}:toggle:${harness}`]
+                    }
+                    onClick={() => void setMcpEnabled(server.name, { harness }, !checked)}
+                  >
+                    <span className="flex flex-wrap items-center gap-x-1.5">
+                      <EntityAvatar
+                        seed={harnessSeed(local, harness)}
+                        kind="harness"
+                        label={harnessName(harness)}
+                        size={14}
+                      />
+                      {harnessName(harness)}
+                      {checked ? (
+                        <CheckIcon className="q-icon s14 ms-auto" aria-hidden />
+                      ) : (
+                        <span className="q-faint ms-auto">{t("common:off")}</span>
+                      )}
+                    </span>
+                    <span className="q-faint">{delivery}</span>
+                  </button>
+                </Tip>
               );
             })}
           </div>
@@ -370,9 +372,10 @@ function Targets({ server }: { server: McpServerView }) {
                       void unshareMcpServer(server.name, id).finally(() => setUnsharing(false));
                     })}
                   >
-                    {unshare.armed === id
-                      ? t("mcp.confirmUnshare")
-                      : t("mcp.sharedFromHere.unshare")}
+                    <SwapLabel
+                      labels={[t("mcp.sharedFromHere.unshare"), t("mcp.confirmUnshare")]}
+                      on={unshare.armed === id}
+                    />
                   </Button>
                 </>
               ) : null}
@@ -701,7 +704,10 @@ function EmptyState({
           </Button>
           <Button variant="secondary" onClick={onImport}>
             <UploadIcon className="q-icon s14" aria-hidden />{" "}
-            {found > 0 ? t("mcp.empty.importFound", { count: found }) : t("mcp.import")}
+            <SwapLabel
+              labels={[t("mcp.import"), t("mcp.empty.importFound", { count: found })]}
+              on={found > 0}
+            />
           </Button>
         </div>
       </div>

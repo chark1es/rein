@@ -344,9 +344,9 @@ async fn run(
                 None => {
                     let thread_title = state
                         .manager
-                        .get_thread(&thread_id, 0)
+                        .thread_meta(&thread_id)
                         .await
-                        .map(|snapshot| snapshot.summary.title)
+                        .map(|meta| meta.title)
                         .unwrap_or_default();
                     (input.fallback_text(&thread_title), true)
                 }
@@ -395,12 +395,10 @@ async fn thread_harness(
     state: &AppState,
     thread_id: &rein_protocol::ThreadId,
 ) -> Result<rein_protocol::HarnessKind, ProtoError> {
-    let snapshot = state
-        .manager
-        .get_thread(thread_id, 0)
+    let meta = crate::git_actions::thread_info(&state.manager, thread_id)
         .await
         .map_err(|error| error.into_proto())?;
-    Ok(snapshot.summary.harness)
+    Ok(meta.harness)
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@
  */
 
 import type { HostSummary, MachineColor, ThreadSummary } from "@/gen";
+import { type PatchedThreads, shownThreads } from "./pendingPatches";
 
 /**
  * `local` for this device's own way in, `machine:<id>` for a computer on the
@@ -293,26 +294,26 @@ let lastMerge: {
 
 /**
  * Every connected computer's threads in one list (ADR-115), from the store's
- * own fields: the computer in front under its own ids, the others scoped.
+ * own fields: the computer in front under its own ids, the others scoped,
+ * each as its pending actions leave it (ADR-296).
  * The answer is kept while none of the lists or host maps it read changed,
  * so a background computer's connection state moving does not rebuild it.
  */
-export function mergedRows(state: {
-  threads: Record<string, ThreadSummary>;
-  hosts: Record<string, HostSummary>;
-  elsewhere?: Record<
-    MachineKey,
-    { threads: Record<string, ThreadSummary>; hosts: Record<string, HostSummary> }
-  >;
-}): { threads: Record<string, ThreadSummary>; hosts: Record<string, HostSummary> } {
+export function mergedRows(
+  state: PatchedThreads & {
+    hosts: Record<string, HostSummary>;
+    elsewhere?: Record<MachineKey, PatchedThreads & { hosts: Record<string, HostSummary> }>;
+  },
+): { threads: Record<string, ThreadSummary>; hosts: Record<string, HostSummary> } {
   const others: MachineRows[] = Object.entries(state.elsewhere ?? {}).map(([key, slice]) => ({
     key,
-    threads: slice.threads,
+    threads: shownThreads(slice),
     hosts: slice.hosts,
   }));
+  const threads = shownThreads(state);
   if (
     lastMerge !== null &&
-    lastMerge.threads === state.threads &&
+    lastMerge.threads === threads &&
     lastMerge.hosts === state.hosts &&
     lastMerge.others.length === others.length &&
     lastMerge.others.every(
@@ -324,8 +325,8 @@ export function mergedRows(state: {
   ) {
     return lastMerge.result;
   }
-  const result = mergeMachineRows({ threads: state.threads, hosts: state.hosts }, others);
-  lastMerge = { threads: state.threads, hosts: state.hosts, others, result };
+  const result = mergeMachineRows({ threads, hosts: state.hosts }, others);
+  lastMerge = { threads, hosts: state.hosts, others, result };
   return result;
 }
 

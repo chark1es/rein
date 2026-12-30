@@ -88,6 +88,11 @@
     "open": "Abrir"
   },
   "mcp": {
+    "later": "Ahora no",
+    "approvalArrived": "Aprobación de herramienta compartida: {{machine}} quiere ejecutar {{tool}}",
+    "approvalsAway_one": "{{count, number}} aprobación de herramienta pendiente",
+    "approvalsAway_many": "{{count, number}} aprobaciones de herramientas pendientes",
+    "approvalsAway_other": "{{count, number}} aprobaciones de herramientas pendientes",
     "saveFailed": "No se pudo guardar {{name}}.",
     "nothingChanged": "No cambió nada en esta máquina.",
     "removeFailed": "No se pudo quitar {{name}}.",
@@ -754,6 +759,10 @@
   },
   "composerToasts": {
     "steerFallback": "El agente rechazó la indicación. El mensaje quedó primero en la cola.",
+    "steerOver": {
+      "title": "El turno al que iba tu indicación ya terminó.",
+      "description": "Tu mensaje se queda en el hilo, marcado como No enviado. Reintentar lo envía como un mensaje nuevo."
+    },
     "unrecorded": {
       "title": "Entregado, pero este hilo no pudo registrarlo.",
       "description": "{{host}} tiene tu mensaje; falta su fila en la transcripción.",

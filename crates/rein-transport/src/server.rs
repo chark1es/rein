@@ -1073,12 +1073,10 @@ impl SecureService {
             self.options.handshake_timeout
         };
         let deadline = Instant::now() + initial_wait;
-        let prepared = tokio::time::timeout_at(
-            deadline,
-            self.prepare_open(link, origin, initial_packet),
-        )
-        .await
-        .map_err(|_| SecureError::Link("handshake timed out".into()))??;
+        let prepared =
+            tokio::time::timeout_at(deadline, self.prepare_open(link, origin, initial_packet))
+                .await
+                .map_err(|_| SecureError::Link("handshake timed out".into()))??;
 
         // Only a known device on a relay can reach this longer wait. A
         // Welcome behind a sibling's replay can take most of the browser's
@@ -3812,11 +3810,12 @@ mod tests {
                 }
                 let mut delivered = 0;
                 while delivered < 240 {
-                    let packet = tokio::time::timeout(Duration::from_millis(200), client_link.recv_packet())
-                        .await
-                        .expect("the stream must not wait for a retransmit")
-                        .unwrap()
-                        .unwrap();
+                    let packet =
+                        tokio::time::timeout(Duration::from_millis(200), client_link.recv_packet())
+                            .await
+                            .expect("the stream must not wait for a retransmit")
+                            .unwrap()
+                            .unwrap();
                     for effect in engine.on_packet(path, &packet, 50).unwrap() {
                         match effect {
                             Effect::Frame(frame) => {

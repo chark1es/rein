@@ -79,6 +79,12 @@ export const IDLE_TICK_MS = 250;
 export const HIDDEN_TICK_MS = 500;
 
 /**
+ * A tick this much later than it was set for, by the wall clock, means the
+ * device slept in between: well past any delay of a busy page.
+ */
+export const SLEEP_GAP_MS = 5_000;
+
+/**
  * How long after the last frame in or out the fast tick is kept: enough for
  * the delayed ack (40 ms) and several retransmits (250 ms each).
  */
@@ -458,6 +464,11 @@ export class SecureTransport implements Transport {
   private timerDelay = 0;
   /** The `nowMs()` target of the pending engine-deadline timer. */
   private timerDeadline = 0;
+  /**
+   * The wall-clock time the pending tick is due, or null when the page was
+   * hidden as it was set: a browser holds back a hidden page's timers itself.
+   */
+  private timerDueAt: number | null = null;
   /** When `wasm.tick` last ran, used to enforce `MIN_TICK_GAP_MS`. */
   private lastTickAt = 0;
   /**
@@ -1774,6 +1785,12 @@ export class SecureTransport implements Transport {
     this.timer = null;
     this.timerDeadline = 0;
     if (!this.wasm) return;
+    const slept =
+      this.timerDueAt !== null && !pageHidden() && Date.now() - this.timerDueAt > SLEEP_GAP_MS;
+    this.timerDueAt = null;
+    // Before the engine judges its paths by a silence that was this device's.
+    if (slept) this.handlers?.onSlept?.();
+    if (!this.wasm || this.notifiedClose || this.closedByUs) return;
     this.dropSilentRelay();
     // Dropping the last path can end the session, and may have set a timer.
     if (!this.wasm || this.notifiedClose || this.closedByUs) return;
@@ -1821,7 +1838,7 @@ export class SecureTransport implements Transport {
       sinceTrafficMs: nowMs() - this.lastTrafficAt,
       hidden: pageHidden(),
     });
-    this.timer = setTimeout(() => this.tick(), this.timerDelay);
+    this.startTimer(this.timerDelay);
   }
 
   /**
@@ -1880,7 +1897,7 @@ export class SecureTransport implements Transport {
     this.stopTimer();
     this.timerDeadline = target;
     this.timerDelay = delay;
-    this.timer = setTimeout(() => this.tick(), delay);
+    this.startTimer(delay);
   }
 
   /** A frame went out or came in: ticks come fast again, from now. */
@@ -2142,6 +2159,11 @@ export class SecureTransport implements Transport {
     const client = error instanceof ReinRequestError ? clientSource(error.proto) : null;
     this.handlers?.onError(client ?? { kind: "transportFailed", message });
     this.finishClose(1011, message, false);
+  }
+
+  private startTimer(delay: number): void {
+    this.timerDueAt = pageHidden() ? null : Date.now() + delay;
+    this.timer = setTimeout(() => this.tick(), delay);
   }
 
   private stopTimer(): void {

@@ -565,7 +565,7 @@ impl Inner {
         };
         let turns = self
             .journal
-            .read_journaled_turns(thread_id)
+            .read_turns_for(thread_id, crate::journal::TurnRead::Outline)
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
         turns

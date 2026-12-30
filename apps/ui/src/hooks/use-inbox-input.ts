@@ -23,12 +23,11 @@ export function useInboxInput(): InboxInput {
   // every event its open threads stream, its thread list does not, and
   // `mergedRows` keeps its answer while every list and host map is the same.
   const merged = useApp(mergedRows);
-  const dropOverlay = useApp((state) => state.dropOverlay);
   const query = useApp((state) => state.ui.query);
   const filter = useApp((state) => state.ui.filter);
   return useMemo(
-    () => ({ threads: merged.threads, dropOverlay, hosts: merged.hosts, ui: { query, filter } }),
-    [merged, dropOverlay, query, filter],
+    () => ({ threads: merged.threads, hosts: merged.hosts, ui: { query, filter } }),
+    [merged, query, filter],
   );
 }
 

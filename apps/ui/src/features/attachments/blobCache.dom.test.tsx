@@ -4,6 +4,14 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReinClient } from "@/lib/client/client";
 import { ensureNamespaces } from "@/lib/i18n";
+import { memoryBackend } from "@/lib/store/cache/backend";
+import { ImageCache } from "@/lib/store/cache/imageCache";
+import {
+  forgetSavedThreads,
+  loadSavedImage,
+  replaceSavedImages,
+  setImageHost,
+} from "@/lib/store/cache/instance";
 import {
   blobCacheStats,
   cachedBlob,
@@ -220,6 +228,72 @@ describe("an image whose connection dropped", () => {
     expect(await first).toBe(await second);
     expect((await first).size).toBe(4);
     expect(requests()).toBe(2);
+  });
+});
+
+describe("images kept on the device (ADR-297)", () => {
+  /** A second start of the app: nothing in memory, another client. */
+  const restart = () => {
+    clearBlobCache();
+    daemon = fakeDaemon();
+  };
+
+  beforeEach(() => {
+    replaceSavedImages(
+      new ImageCache(memoryBackend(), { totalBytes: 1_000, imageBytes: 1_000, maxAgeMs: 60_000 }),
+    );
+    setImageHost(() => "journal:jrn_a");
+  });
+  afterEach(() => {
+    setImageHost(() => null);
+    replaceSavedImages(null);
+  });
+
+  async function download(id: string): Promise<Blob> {
+    const loading = cachedBlob(daemon.client, id);
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    daemon.finishAll();
+    return loading;
+  }
+
+  it("draws one again after a restart without asking the computer", async () => {
+    await download("a");
+    await waitFor(async () =>
+      expect(
+        await loadSavedImage({ hostKey: "journal:jrn_a", id: "a", thumbnail: false }),
+      ).not.toBeNull(),
+    );
+    restart();
+    const blob = await cachedBlob(daemon.client, "a");
+    expect(blob).toMatchObject({ size: 4, type: "image/png" });
+    expect(requests()).toBe(0);
+  });
+
+  it("finds what an earlier client of the same computer downloaded this session", async () => {
+    const first = await download("b");
+    daemon = fakeDaemon();
+    expect(await cachedBlob(daemon.client, "b")).toBe(first);
+    expect(requests()).toBe(0);
+  });
+
+  it("stores nothing of a computer whose threads are not saved", async () => {
+    setImageHost(() => null);
+    await download("c");
+    setImageHost(() => "journal:jrn_a");
+    expect(
+      await loadSavedImage({ hostKey: "journal:jrn_a", id: "c", thumbnail: false }),
+    ).toBeNull();
+  });
+
+  it("stores nothing when the person signs out during the download", async () => {
+    const loading = cachedBlob(daemon.client, "d");
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    await forgetSavedThreads();
+    daemon.finishAll();
+    await loading;
+    expect(
+      await loadSavedImage({ hostKey: "journal:jrn_a", id: "d", thumbnail: false }),
+    ).toBeNull();
   });
 });
 

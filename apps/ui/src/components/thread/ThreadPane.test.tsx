@@ -228,7 +228,12 @@ vi.mock("./PhoneApprovalSummary", () => ({
     </button>
   ),
 }));
-vi.mock("@/features/terminal/TerminalPanel", () => ({ TerminalPanel: () => null }));
+vi.mock("@/components/shell/lazyPanes", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/shell/lazyPanes")>()),
+  TerminalPanel: ({ threadId, hidden }: { threadId: string; hidden?: boolean }) => (
+    <div data-testid="terminal" data-thread={threadId} data-hidden={hidden ?? false} />
+  ),
+}));
 vi.mock("@/features/usage/AutoResumeCard", () => ({ AutoResumeCards: () => null }));
 vi.mock("@/features/usage/UsageFooter", () => ({
   UsageFooter: () => <div className="q-usage-foot" />,
@@ -290,6 +295,38 @@ describe("ThreadPane move ownership", () => {
     rerender(<ThreadPane threadId="thread_ui" />);
     expect(composer()).toBeTruthy();
     expect(screen.getByText(/Claude Code isn’t installed on Studio/)).toBeTruthy();
+  });
+});
+
+describe("ThreadPane's terminal", () => {
+  const original = mock.state;
+  afterEach(() => {
+    mock.state.threads = original.threads;
+    mock.state.ui = { ...mock.state.ui, layout: { terminalOpen: false, view: "thread" } };
+  });
+
+  it("stays mounted for the thread it was opened on, and for no other", () => {
+    const other = { ...mock.state.threads.thread_ui, thread_id: "thread_b" };
+    Object.assign(mock.state.threads, { thread_b: other });
+    Object.assign(mock.state.logs, { thread_b: mock.state.logs.thread_ui });
+    const terminal = (open: boolean) => {
+      mock.state.ui = { ...mock.state.ui, layout: { terminalOpen: open, view: "thread" } };
+    };
+    terminal(true);
+    const { rerender } = render(<ThreadPane threadId="thread_ui" />);
+    expect(screen.getByTestId("terminal").dataset.hidden).toBe("false");
+    // Closed: kept, so its screen is still there when it opens again.
+    terminal(false);
+    rerender(<ThreadPane threadId="thread_ui" />);
+    expect(screen.getByTestId("terminal").dataset.hidden).toBe("true");
+    // Another thread, and back: nobody opened a terminal there.
+    rerender(<ThreadPane threadId="thread_b" />);
+    expect(screen.queryByTestId("terminal")).toBeNull();
+    rerender(<ThreadPane threadId="thread_ui" />);
+    expect(screen.queryByTestId("terminal")).toBeNull();
+    terminal(true);
+    rerender(<ThreadPane threadId="thread_b" />);
+    expect(screen.getByTestId("terminal").dataset.thread).toBe("thread_b");
   });
 });
 

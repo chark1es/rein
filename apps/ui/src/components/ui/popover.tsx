@@ -12,7 +12,9 @@ import { cn } from "@/lib/utils";
 
 /** Motion every anchored popup shares: fade and scale from the trigger, faster out. */
 const popupMotionClassName = cn(
-  "origin-(--transform-origin) transition-[opacity,scale] duration-popup ease-enter",
+  // Its own layer throughout: at odd zoom levels one that ends with the
+  // animation is placed again and lands a pixel aside.
+  "origin-(--transform-origin) transition-[opacity,scale] duration-popup ease-enter will-change-[scale]",
   "data-starting-style:scale-96 data-starting-style:opacity-0",
   "data-ending-style:scale-96 data-ending-style:opacity-0 data-ending-style:duration-popup-exit data-ending-style:ease-exit",
   "motion-reduce:transition-opacity",

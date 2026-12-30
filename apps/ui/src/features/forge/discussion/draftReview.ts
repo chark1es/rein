@@ -1,7 +1,8 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
-import type { ForgeDraftReviewVerdict, ForgeFileDiff, ForgeLineComment } from "@/gen";
+import type { ForgeDraftReviewVerdict, ForgeFileDiff, ForgeLineComment, ForgeRepoRef } from "@/gen";
 import { storedSetting } from "@/lib/storedSetting";
+import { prKey } from "../review/key";
 import { type PatchRow, parsePatch } from "../store";
 
 /**
@@ -23,6 +24,8 @@ export type DraftComment = {
 
 export type DraftReview = {
   at: number;
+  /** Whose review it is, so removing the account removes it. Older ones do not say. */
+  account?: string;
   summary: string;
   comments: DraftComment[];
 };
@@ -63,6 +66,7 @@ export function parseReviews(raw: string | null): DraftReviews {
       if (!entry || typeof entry.at !== "number" || !Array.isArray(entry.comments)) continue;
       reviews[key] = {
         at: entry.at,
+        ...(typeof entry.account === "string" ? { account: entry.account } : {}),
         summary: typeof entry.summary === "string" ? entry.summary : "",
         comments: entry.comments.filter(isDraftComment),
       };
@@ -103,6 +107,33 @@ function change(key: string, next: (review: DraftReview) => DraftReview): void {
   });
 }
 
+/** Drops the reviews an account started: without it nothing can submit them. */
+export function forgetReviews(account: string): void {
+  if (!Object.values(setting.get()).some((review) => review.account === account)) return;
+  setting.update((latest) =>
+    Object.fromEntries(Object.entries(latest).filter(([, review]) => review.account !== account)),
+  );
+}
+
+/** The reviews started in a repository, or on one pull request of it, that may be this account's. */
+export function reviewsIn(account: string | null, repo: ForgeRepoRef, number: number | null) {
+  const start = prKey(repo, number ?? 0).slice(0, number === null ? -1 : undefined);
+  return Object.entries(setting.get())
+    .filter(([key]) => (number === null ? key.startsWith(start) : key === start))
+    .filter(([, review]) => review.account === undefined || review.account === (account ?? ""))
+    .map(([key, review]) => ({
+      key,
+      review,
+      remove: (id: string) =>
+        change(key, (before) => ({
+          ...before,
+          comments: before.comments.filter((item) => item.id !== id),
+        })),
+      clearSummary: () => change(key, (before) => ({ ...before, summary: "" })),
+    }));
+}
+export const onReviews = subscribe;
+
 function subscribe(listener: () => void) {
   listeners.add(listener);
   return () => {
@@ -110,27 +141,34 @@ function subscribe(listener: () => void) {
   };
 }
 
-export type ReviewDraft = {
-  review: DraftReview;
+/** What a line of the diff does with the comments on it. */
+export type DraftLines = {
   add: (comment: Omit<DraftComment, "id">) => void;
   edit: (id: string, body: string) => void;
   remove: (id: string) => void;
-  setSummary: (summary: string) => void;
-  clear: () => void;
 };
 
-/** The review started on the pull request that `key` names (see `prKey`). */
-export function useDraftReview(key: string): ReviewDraft {
+export type ReviewDraft = DraftLines & {
+  review: DraftReview;
+  /** The same functions as one object that stays while the pull request does. */
+  lines: DraftLines;
+  setSummary: (summary: string) => void;
+  /** The forge has these words. Anything written or changed since is not among them. */
+  submitted: (sent: DraftReview) => void;
+};
+
+/** The review `account` started on the pull request that `key` names (see `prKey`). */
+export function useDraftReview(key: string, account?: string | null): ReviewDraft {
   const review = useSyncExternalStore(
     subscribe,
     useCallback(() => setting.get()[key] ?? EMPTY, [key]),
   );
-  return useMemo(
+  const lines = useMemo<DraftLines>(
     () => ({
-      review,
       add: (comment) =>
         change(key, (before) => ({
           ...before,
+          ...(account ? { account } : {}),
           comments: [...before.comments, { ...comment, id: draftId() }],
         })),
       edit: (id, body) =>
@@ -143,11 +181,36 @@ export function useDraftReview(key: string): ReviewDraft {
           ...before,
           comments: before.comments.filter((item) => item.id !== id),
         })),
-      setSummary: (summary) => change(key, (before) => ({ ...before, summary })),
-      clear: () => change(key, () => EMPTY),
     }),
-    [key, review],
+    [key, account],
   );
+  return useMemo(
+    () => ({
+      review,
+      ...lines,
+      lines,
+      setSummary: (summary) =>
+        change(key, (before) => ({ ...before, ...(account ? { account } : {}), summary })),
+      submitted: (sent) =>
+        change(key, (before) => ({
+          ...before,
+          summary: before.summary === sent.summary ? "" : before.summary,
+          comments: before.comments.filter(
+            (item) => !sent.comments.some(({ id, body }) => id === item.id && body === item.body),
+          ),
+        })),
+    }),
+    [key, account, review, lines],
+  );
+}
+
+const parsed = new WeakMap<ForgeFileDiff, PatchRow[]>();
+
+/** A file's lines, read once: whether a comment still has its line is asked with every key typed. */
+export function rowsOf(file: ForgeFileDiff): PatchRow[] {
+  const known = parsed.get(file) ?? parsePatch(file.patch);
+  parsed.set(file, known);
+  return known;
 }
 
 /** Whether a drafted comment is about this row. */
@@ -170,7 +233,7 @@ export function placeOf(
   if (draft.head === head) return "placed";
   const file = files.find((candidate) => candidate.path === draft.path);
   if (!file) return more ? "unknown" : "moved";
-  return parsePatch(file.patch).some((row) => isAt(draft, row) && row.text === draft.line)
+  return rowsOf(file).some((row) => isAt(draft, row) && row.text === draft.line)
     ? "placed"
     : "moved";
 }

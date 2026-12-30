@@ -35,7 +35,10 @@
     "assigneePlaceholder": "名前またはメールアドレス",
     "submit": "Issue を作成",
     "submitting": "作成中…",
-    "leftOut": "Issue は作成されましたが、一部のラベルまたは担当者は設定されませんでした"
+    "leftOut": "Issue は作成されましたが、一部のラベルまたは担当者は設定されませんでした",
+    "targetChanged": "このプロジェクトの Issue の作成先が変わったため、何も送信していません。作成先を確認してから、もう一度作成してください。",
+    "useTarget": "{{target}} を使う",
+    "checking": "このプロジェクトの Issue の作成先を確認しています…"
   },
   "projects": {
     "label": "プロジェクト",

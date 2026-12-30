@@ -2,7 +2,7 @@ import { MessageSquareDiffIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { Button } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogBody,
@@ -15,6 +15,7 @@ import {
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
 import type { ForgeDraftReviewVerdict, ForgeFileDiff } from "@/gen";
 import { pushToast } from "@/lib/store/appStore";
+import { ActButton, SwapLabel } from "../SwapLabel";
 import { forgeLabel, shortSha } from "../store";
 import { asLineComment, missingFrom, placeOf, type ReviewDraft } from "./draftReview";
 import { errorText, type PrDiscussion } from "./usePrDiscussion";
@@ -25,6 +26,8 @@ type FormProps = {
   draft: ReviewDraft;
   /** The commit on screen. */
   head: string | null;
+  /** Its files are not on screen yet: no review of it starts, and an open one stays. */
+  held?: boolean;
   files: ForgeFileDiff[];
   /** The diff has files that are not loaded. */
   more: boolean;
@@ -35,15 +38,15 @@ type FormProps = {
 export function ReviewButton(props: FormProps) {
   const { t } = useTranslation("pullRequests");
   const [open, setOpen] = useState(false);
-  const { discussion, draft, head } = props;
+  const { discussion, draft, head, held = false } = props;
   const count = draft.review.comments.length;
   if (!head || !discussion.tools || discussion.tools.verdicts.length === 0) return null;
   return (
     <>
-      <button type="button" className="q-btn secondary" onClick={() => setOpen(true)}>
+      <ActButton className="q-btn secondary" disabled={held} onClick={() => setOpen(true)}>
         <MessageSquareDiffIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         {count === 0 ? t("discussion.review") : t("discussion.reviewCount", { count })}
-      </button>
+      </ActButton>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
           {open ? <ReviewForm {...props} head={head} onClose={() => setOpen(false)} /> : null}
@@ -81,12 +84,14 @@ function ReviewForm({
   const unknown = places.filter((place) => place === "unknown").length;
   const missing = verdict ? missingFrom(verdict, review.summary, review.comments.length) : null;
   const pushed = head !== reviewed;
-  const ready = !busy && !pushed && verdict !== null && !missing && moved + unknown === 0;
+  const complete = !pushed && verdict !== null && !missing && moved + unknown === 0;
+  const ready = !busy && complete;
 
   const submit = async () => {
     if (!ready || !verdict) return;
     setBusy(true);
     setError(null);
+    const sent = review;
     try {
       const { problem } = await discussion.write({
         type: "submit_review",
@@ -95,7 +100,8 @@ function ReviewForm({
         comments: review.comments.map(asLineComment),
         expected_head: reviewed,
       });
-      draft.clear();
+      // Also with a `problem`: that is about the verdict, and the words are there.
+      draft.submitted(sent);
       onClose();
       pushToast(
         problem
@@ -202,16 +208,25 @@ function ReviewForm({
         ) : null}
       </DialogBody>
       <DialogFooter>
-        <Button variant="ghost" disabled={busy} onClick={onClose}>
+        <ActButton
+          className={buttonVariants({ variant: "ghost" })}
+          disabled={busy}
+          onClick={onClose}
+        >
           {t("common:cancel")}
-        </Button>
-        <Button
-          disabled={!ready}
+        </ActButton>
+        <ActButton
+          className={buttonVariants()}
+          busy={busy}
+          disabled={!complete}
           aria-describedby={error ? errorId : undefined}
           onClick={() => void submit()}
         >
-          {busy ? t("discussion.submitting") : t("discussion.submit")}
-        </Button>
+          <SwapLabel
+            on={busy ? 1 : 0}
+            labels={[t("discussion.submit"), t("discussion.submitting")]}
+          />
+        </ActButton>
       </DialogFooter>
     </>
   );

@@ -102,6 +102,7 @@ import type { CommandId } from "@/lib/keybindings";
 import { paletteScore } from "@/lib/palette";
 import { recentThreads } from "@/lib/recentThreads";
 import { threadUrl } from "@/lib/router";
+import { askRowReveal } from "@/lib/rowReveal";
 import { pickSnoozePreset, resolveSnoozePresets } from "@/lib/snooze";
 import {
   type AppState,
@@ -276,15 +277,22 @@ export function rankGroups(groups: PaletteGroup[], query: string): PaletteGroup[
     .filter((group) => group.rows.length > 0);
 }
 
+/** Opens a thread and shows its row in the list, which the person was not looking at. */
+function openFromPalette(threadId: string): void {
+  askRowReveal(threadId);
+  openThread(threadId);
+}
+
 export function CommandPalette() {
   const open = useApp((state) => state.ui.paletteOpen);
   const route = useWhileOpen((state) => state.ui.route);
   const localThreads = useWhileOpen((state) => state.threads);
   const localHosts = useWhileOpen((state) => state.hosts);
   const elsewhere = useWhileOpen((state) => state.elsewhere);
+  const pendingPatches = useWhileOpen((state) => state.pendingPatches);
   const { threads, hosts } = useMemo(
-    () => mergedRows({ threads: localThreads, hosts: localHosts, elsewhere }),
-    [localThreads, localHosts, elsewhere],
+    () => mergedRows({ threads: localThreads, hosts: localHosts, elsewhere, pendingPatches }),
+    [localThreads, localHosts, elsewhere, pendingPatches],
   );
   const focus = useWhileOpen((state) => state.focus);
   const memoryOn = useMemoryOn();
@@ -377,7 +385,7 @@ export function CommandPalette() {
   const openFound = (threadId: string, findText?: string) =>
     close(() => {
       rememberSearch(query);
-      openThread(threadId);
+      openFromPalette(threadId);
       if (findText !== undefined) openThreadFind(threadId, findText);
     });
 
@@ -392,7 +400,7 @@ export function CommandPalette() {
     ),
     trailing: `${hosts[thread.host]?.name ?? thread.host} · ${harnessLabel(thread.harness)}`,
     onSelect: () =>
-      searching ? openFound(thread.thread_id) : close(() => openThread(thread.thread_id)),
+      searching ? openFound(thread.thread_id) : close(() => openFromPalette(thread.thread_id)),
   });
 
   const close = (action: () => void) => {
@@ -777,7 +785,7 @@ export function CommandPalette() {
               synonyms: "recent previous switch back last thread",
               icon: <HistoryIcon aria-hidden />,
               command: "thread.recent",
-              onSelect: () => close(() => openThread(recent.thread_id)),
+              onSelect: () => close(() => openFromPalette(recent.thread_id)),
             }),
           ]
         : []),

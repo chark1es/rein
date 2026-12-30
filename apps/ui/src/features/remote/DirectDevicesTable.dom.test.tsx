@@ -103,9 +103,9 @@ describe("DirectDevicesTable", () => {
     });
     expect(onRevoke).toHaveBeenCalledWith(KEYS[0]);
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-    await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: `Revoke ${second}` })),
-    );
+    // The next device's row, not its Revoke: Enter must not ask about that one.
+    const next = screen.getByRole("button", { name: `Revoke ${second}` });
+    await waitFor(() => expect(document.activeElement).toBe(next.closest("tr, li, [role='row']")));
   });
 
   it("moves focus to the control after the table when the last device goes", async () => {
@@ -129,7 +129,7 @@ describe("DirectDevicesTable", () => {
     await waitFor(() => expect(screen.getByText(/No devices/i)).toBeTruthy());
     const refresh = screen.getByRole("button", { name: "Refresh" });
     expect(refresh).not.toBe(before);
-    await waitFor(() => expect(document.activeElement).toBe(refresh));
+    await waitFor(() => expect(document.activeElement).toBe(refresh.parentElement));
   });
 
   it("returns focus to the row's Revoke when a slow revoke fails", async () => {

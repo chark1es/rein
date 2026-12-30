@@ -603,6 +603,28 @@ describe("TerminalPanel", () => {
       Element.prototype.scrollIntoView = original;
     }
   });
+  it("starts nothing while hidden, and a shell once it is shown", async () => {
+    const panel = (hidden: boolean) => (
+      <TerminalPanel
+        threadId="thread_1"
+        host="host_1"
+        cwd={"C:\\Users\\ada\\code"}
+        hidden={hidden}
+        onClose={() => {}}
+      />
+    );
+    const mounts = fakes.mounts;
+    const view = render(panel(true));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(fakes.requests.some((request) => request.type === "terminal_list")).toBe(false);
+    expect(fakes.mounts).toBe(mounts);
+    view.rerender(panel(false));
+    await screen.findByRole("tab", { name: /cmd/ });
+    expect(fakes.mounts).toBe(mounts + 1);
+  });
+
   it("moves focus from the terminal to its row with the focus-controls chord", async () => {
     render(
       <>

@@ -16,14 +16,25 @@ import {
   MessageSquareTextIcon,
   RefreshCwIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { PhoneBackBar } from "@/components/shell/PhoneBack";
 import { PhoneBackButton, PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogBody,
@@ -34,15 +45,26 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
-import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
+import {
+  LoadingAnnouncement,
+  LoadingState,
+  Skeleton,
+  SkeletonText,
+} from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
 import { PrActions } from "@/features/forge/actions/PrActions";
 import { hasNoActions, PANEL_ACTIONS } from "@/features/forge/actions/plan";
 import { PrArtifacts } from "@/features/forge/artifacts";
 import { draftPlace, useCommentDrafts } from "@/features/forge/commentDrafts";
-import { DiffLines } from "@/features/forge/discussion/DiffLines";
-import { useDraftReview } from "@/features/forge/discussion/draftReview";
+import {
+  type DraftComment,
+  isAt,
+  rowsOf,
+  useDraftReview,
+} from "@/features/forge/discussion/draftReview";
+import { type KeptPlace, type KeptText, KeptTexts } from "@/features/forge/discussion/KeptTexts";
+import { isOnRow, type KeptLine, NEW, useKeptLines } from "@/features/forge/discussion/keptText";
 import { ResolveThread } from "@/features/forge/discussion/ResolveThread";
 import { ReviewButton } from "@/features/forge/discussion/ReviewForm";
 import {
@@ -55,31 +77,52 @@ import { usePrDiscussion } from "@/features/forge/discussion/usePrDiscussion";
 import {
   matchesRefine,
   NO_REFINE,
+  type PrList,
   type PrRefine,
   sameRefine,
 } from "@/features/forge/list/listView";
 import { PrListTools } from "@/features/forge/list/PrListTools";
 import { CloseQuestion, PrRow } from "@/features/forge/list/PrRow";
+import { usePrList } from "@/features/forge/list/usePrList";
 import { useRowActions } from "@/features/forge/list/useRowActions";
+import { useRowIntent } from "@/features/forge/list/useRowIntent";
 import {
   actingName,
   BlockReasons,
   PrActionsPanel,
   ReviewButtons,
 } from "@/features/forge/PrActions";
+import { mayNotRead, type PrMemory, type PrTab, prMemory } from "@/features/forge/pageMemory";
+import { type PrThread, usePrThreads } from "@/features/forge/prThreads";
 import {
   beginPrWrite,
   endPrWrite,
   type PrOutcome,
+  prPlace,
   usePrOutcomes,
   usePrWrites,
 } from "@/features/forge/prWrites";
+import {
+  type Code,
+  mayAct,
+  NOTHING,
+  type Part,
+  type PrAct,
+  type PrReads,
+  type ReadSource,
+  type ReadStamp,
+  remembered,
+  sameCode,
+  sameCommit,
+  sameSource,
+} from "@/features/forge/reads";
 import { prKey, prRevision } from "@/features/forge/review/fingerprint";
 import { GuideBar, GuidePanel } from "@/features/forge/review/GuidePanel";
-import { diffFileId, useDiffJump } from "@/features/forge/review/useDiffJump";
-import { FileViewed, ViewedProgress } from "@/features/forge/review/ViewedControls";
+import { PrFile } from "@/features/forge/review/PrFile";
+import { useDiffJump } from "@/features/forge/review/useDiffJump";
+import { ViewedProgress } from "@/features/forge/review/ViewedControls";
 import { useViewedFiles } from "@/features/forge/review/viewedFiles";
-import type { AccessRead } from "@/features/forge/route/account";
+import type { Access, AccessRead } from "@/features/forge/route/account";
 import { repoKey } from "@/features/forge/route/choice";
 import {
   AccountPicker,
@@ -96,6 +139,8 @@ import {
   usePrRoute,
   useRouteReturn,
 } from "@/features/forge/route/usePrRoute";
+import { useWorkspaceRemotes } from "@/features/forge/route/useWorkspaceRemotes";
+import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import { StackMenu } from "@/features/forge/stack/StackMenu";
 import {
   accountName,
@@ -108,6 +153,7 @@ import {
   logCheck,
   mergeableLabel,
   mergeDiffPages,
+  type PatchRow,
   parsePatch,
   removeComment,
   requiredMark,
@@ -118,59 +164,53 @@ import {
   summaryChecksLabel,
 } from "@/features/forge/store";
 import { sameRepo } from "@/features/git-actions/logic";
+import { useTrackerReads } from "@/features/issues/useTrackerReads";
 import { useProjects } from "@/features/projects/store";
 import type {
   ForgeAccount,
-  ForgeCapabilityEntry,
   ForgeChecks,
   ForgeComment,
   ForgeCommentPage,
-  ForgeCommits,
   ForgeDiffPage,
   ForgeFileDiff,
   ForgePrAction,
   ForgePrActionKind,
   ForgePrActions,
-  ForgePrFilter,
+  ForgePrSummary,
   ForgePrWrite,
   ForgePullRequest,
-  ForgeRemote,
   ForgeRepoRef,
   ForgeReviewThread,
   PrLinkedThread,
   Project,
   ProtoErrorCode,
-  ThreadSummary,
 } from "@/gen";
 import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
 import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { glyphForThread } from "@/lib/agent";
+import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { userSeed } from "@/lib/entities";
 import { formatAge, formatList, formatNumber, formatRelativeTime } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { formDrafts } from "@/lib/sideDrafts";
-import { navigate, openNewThread, openThread, pushToast, useApp } from "@/lib/store/appStore";
+import {
+  clientFor,
+  getClient,
+  getState,
+  limitThreadReads,
+  navigate,
+  onClientChange,
+  openNewThread,
+  openThread,
+  pushToast,
+  useApp,
+} from "@/lib/store/appStore";
 import { frontThreadId, stableThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 
-type FilterKey = "open" | "mine" | "review" | "branch";
-
-const FILTERS: FilterKey[] = ["open", "mine", "review"];
-
-function filterFor(key: FilterKey, branch: string | null): ForgePrFilter {
-  switch (key) {
-    case "mine":
-      return { type: "mine" };
-    case "review":
-      return { type: "review_requested" };
-    case "branch":
-      return branch ? { type: "by_branch", branch } : { type: "open" };
-    default:
-      return { type: "open" };
-  }
-}
+const FILTERS: PrList[] = ["open", "mine", "review"];
 
 function repoFromQuery(): ForgeRepoRef | null {
   if (typeof window === "undefined") return null;
@@ -229,20 +269,25 @@ const CHECKING_RETRIES = 8;
 
 /**
  * The folder a thread on this repository starts in: a project that is a
- * checkout of it, else where the latest thread in it works.
+ * checkout of it, else where the latest thread in it works. `from` is that
+ * thread's workspace, whose remotes said so.
  */
 function startFolder(
   repo: ForgeRepoRef,
   projects: readonly Project[],
-  threads: readonly ThreadSummary[],
-): { host: string; workspace: string } | null {
+  threads: readonly PrThread[],
+): { host: string; workspace: string; from: string | null } | null {
   const host = URL.canParse(repo.base_url) ? new URL(repo.base_url).host : "";
   const name = `${host}/${repo.owner}/${repo.repo}`.toLowerCase();
   const project = projects.find((item) => item.git && item.repo?.toLowerCase() === name);
-  if (project) return { host: project.host, workspace: project.path };
+  if (project) return { host: project.host, workspace: project.path, from: null };
   const thread = threads[0];
   return thread
-    ? { host: thread.host, workspace: thread.project_path ?? thread.workspace_path }
+    ? {
+        host: thread.host,
+        workspace: thread.project_path ?? thread.workspace_path,
+        from: thread.workspace_path,
+      }
     : null;
 }
 
@@ -256,19 +301,12 @@ function atHead(pr: ForgePullRequest, head: string | null): ForgePullRequest {
 }
 
 /** What a thread is picked by: its title, then its branch. */
-function threadOptions(threads: ThreadSummary[]) {
+function threadOptions(threads: PrThread[]) {
   return threads.map((thread) => ({
     value: thread.thread_id,
     label: thread.title,
     ...(thread.branch ? { hint: thread.branch } : {}),
   }));
-}
-
-function splitPath(path: string): { directory: string; name: string } {
-  const index = path.lastIndexOf("/");
-  return index < 0
-    ? { directory: "", name: path }
-    : { directory: path.slice(0, index + 1), name: path.slice(index + 1) };
 }
 
 /** A check's run time in the narrow column: "42s", "3m 5s", "3min 5s". */
@@ -295,14 +333,19 @@ function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-/** One tab's own load failure, with the rest of the PR still on screen. */
+/**
+ * One tab's own load failure, with the rest of the PR still on screen. It stays
+ * until the next answer: a Retry makes its button busy, not the error go.
+ */
 function TabError({
   title,
   message,
+  busy,
   onRetry,
 }: {
   title: string;
   message: string;
+  busy: boolean;
   onRetry: () => void;
 }) {
   const { t } = useTranslation("common");
@@ -310,10 +353,40 @@ function TabError({
     <div className="q-empty" style={{ margin: "18px 0" }}>
       <h3>{title}</h3>
       <p>{message}</p>
-      <button type="button" className="q-btn secondary" onClick={onRetry}>
+      <ActButton className="q-btn secondary" busy={busy} onClick={onRetry}>
         {t("retry")}
-      </button>
+      </ActButton>
     </div>
+  );
+}
+
+/** Above rows that could not be read again. They stay. */
+function NotReadAgain({
+  message,
+  busy,
+  onRetry,
+}: {
+  message: string;
+  busy: boolean;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation(["pullRequests", "common"]);
+  return (
+    <p className="q-pr-why" role="alert">
+      {t("notReadAgain")} {message}{" "}
+      <ActButton className="q-link" busy={busy} onClick={onRetry}>
+        {t("common:retry")}
+      </ActButton>
+    </p>
+  );
+}
+
+/** A tab's count. Until it is known it is blank, in the room it will take. */
+function Count({ value, title }: { value: number | string | null; title?: string | undefined }) {
+  return (
+    <TabsCount className="q-pr-count" title={title}>
+      {typeof value === "number" ? formatNumber(value) : value}
+    </TabsCount>
   );
 }
 
@@ -421,11 +494,14 @@ function PrRowsSkeleton({ rows }: { rows: number }) {
 function ChecksActions({
   checks,
   busy,
+  held,
   onRerun,
   showLog = true,
 }: {
   checks: ForgeChecks;
   busy: boolean;
+  /** The pull request was not read yet, so nothing is run on it. */
+  held: boolean;
   onRerun: () => void;
   /** The Checks tab already has a View log on every row. */
   showLog?: boolean;
@@ -447,9 +523,9 @@ function ChecksActions({
         </a>
       ) : null}
       <span title={blocked ? rerun.reason : undefined}>
-        <button type="button" className="q-btn ghost" disabled={blocked || busy} onClick={onRerun}>
-          {busy ? t("checks.rerunning") : t("checks.rerunFailed")}
-        </button>
+        <ActButton className="q-btn ghost" disabled={blocked || held} busy={busy} onClick={onRerun}>
+          <SwapLabel on={busy ? 1 : 0} labels={[t("checks.rerunFailed"), t("checks.rerunning")]} />
+        </ActButton>
       </span>
     </div>
   );
@@ -484,17 +560,28 @@ function CheckIcon({ status }: { status: string }) {
   return <CircleDashedIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />;
 }
 
+/** The list before anything is known of it, in the frame it will have. */
 function PrSkeleton() {
   const { t } = useTranslation("pullRequests");
+  const isPhone = useIsPhone();
   return (
-    <LoadingState className="q-page" label={t("loading")}>
-      <div style={{ maxWidth: 860, margin: "0 auto", padding: "24px 32px" }}>
-        <Skeleton width={220} height={18} className="mb-4" />
-        <div className="q-rows">
-          <PrRowsSkeleton rows={4} />
-        </div>
+    <main className="q-main" aria-label={t("title")}>
+      {isPhone ? <PhoneLargeTitle title={t("title")} /> : null}
+      <header className="q-page-head q-pr-list-head">
+        {isPhone ? null : <h1>{t("title")}</h1>}
+        <Skeleton width={96} height={9} className="q-skel-wait" />
+      </header>
+      <div className="q-scroll">
+        <LoadingState label={t("loading")}>
+          <div className="q-pr-tools">
+            <Skeleton shape="block" height={28} style={{ flex: 1 }} />
+          </div>
+          <div className="q-rows q-pr-rows">
+            <PrRowsSkeleton rows={5} />
+          </div>
+        </LoadingState>
       </div>
-    </LoadingState>
+    </main>
   );
 }
 
@@ -536,184 +623,181 @@ function NoRepo({ onSettings }: { onSettings: () => void }) {
 
 /**
  * Accounts, repositories and pull requests are read through the computer in
- * front, so another one starts afresh.
+ * front, so another one starts afresh. So does another daemon that answers at
+ * the same address, which has its own host id. A client that was replaced for
+ * the same computer (a sign-in, a pairing) keeps the page, with what is typed on
+ * it, but nothing the old one read.
  */
 export function PullRequestsPage() {
   const front = useApp((state) => state.focus);
-  return <PullRequests key={front ?? ""} />;
+  const client = useSyncExternalStore(onClientChange, getClient, getClient);
+  const host = useApp((state) => state.localHostId) ?? null;
+  const [place, setPlace] = useState({ host, visit: 0 });
+  if (host !== null && place.host !== host) {
+    setPlace({ host, visit: place.host === null ? place.visit : place.visit + 1 });
+  }
+  return (
+    <PullRequests
+      key={`${front ?? ""}:${place.visit}`}
+      client={client}
+      memory={prMemory(client, { machine: front, host })}
+    />
+  );
 }
 
-function PullRequests() {
+/** Whether the page is still where the app is: only its layout goes away, not the visit. */
+function onThisPage(): boolean {
+  const { route } = getState().ui;
+  return route.kind === "placeholder" && route.surface === "pulls";
+}
+
+type Opened = NonNullable<PrMemory["open"]>;
+
+function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory }) {
   const { t } = useTranslation(["pullRequests", "common"]);
   const isPhone = useIsPhone();
-  const threads = useApp((state) => state.threads);
+  const threads = usePrThreads();
   const openThreadId = useApp((state) => frontThreadId(state.ui.selectedThreadId));
   // A cold deep link mounts this page before the socket handshake finishes.
   const connection = useApp((state) => state.connection.status);
-  const [accounts, setAccounts] = useState<ForgeAccount[]>([]);
-  const [capabilities, setCapabilities] = useState<ForgeCapabilityEntry[]>([]);
-  // Whether the account list ever arrived. Until then no request may leave the
+  // Null until the account list arrived. Until then no request may leave the
   // choice of account to the daemon: another one could match by the time it
   // answers.
-  const [accountsRead, setAccountsRead] = useState(false);
+  const [access, setAccess] = useState<Access | null>(memory.access);
+  /** The client that said so on this visit; until then the accounts are remembered. */
+  const [accessBy, setAccessBy] = useState<ReinClient | null>(null);
   const [loadingAccounts, setLoadingAccounts] = useState(true);
   const [accountsError, setAccountsError] = useState<string | null>(null);
-  const [repos, setRepos] = useState<ForgeRemote[]>([]);
-  const [repo, setRepo] = useState<ForgeRepoRef | null>(() => repoFromQuery());
-  // Which repositories each thread workspace has a remote for.
-  const [workspaceRepos, setWorkspaceRepos] = useState<ReadonlyMap<string, ForgeRemote[]>>(
-    () => new Map(),
-  );
-  /** The remotes last read, for a workspace that cannot be read now. */
-  const knownRepos = useLatest(workspaceRepos);
+  const [repo, setRepo] = useState<ForgeRepoRef | null>(() => repoFromQuery() ?? memory.repo);
   /** The repository on screen, for an answer about the one before. */
   const shownRepo = useLatest(repo);
-  const [defaultBranch, setDefaultBranch] = useState<string | null>(null);
-  const [detecting, setDetecting] = useState(true);
-  const [filter, setFilter] = useState<FilterKey>("open");
-  const [page, setPage] = useState(1);
-  const [prs, setPrs] = useState<ForgePullRequest["summary"][]>([]);
-  const [hasMore, setHasMore] = useState(false);
-  const [listLoading, setListLoading] = useState(false);
-  const [listError, setListError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<number | null>(null);
+  const [base, setBase] = useState(memory.base);
+  const [filter, setFilter] = useState<PrList>(memory.list);
+  const [opened, setOpened] = useState<Opened | null>(memory.open);
   const [reloadNonce, setReloadNonce] = useState(0);
-  const [refine, setRefine] = useState<PrRefine>(NO_REFINE);
+  const [refine, setRefine] = useState<PrRefine>(memory.refine ?? NO_REFINE);
+  const { session, interrupted } = useTrackerReads(connection, access !== null, client);
 
-  const threadList = useMemo(() => Object.values(threads), [threads]);
   // Paths as one string: a thread that only did some work changes nothing here.
   const workspaceKey = useMemo(
     () =>
-      JSON.stringify([
-        ...new Set(threadList.map((thread) => thread.workspace_path).filter(Boolean)),
-      ]),
-    [threadList],
+      JSON.stringify([...new Set(threads.map((thread) => thread.workspace_path).filter(Boolean))]),
+    [threads],
+  );
+  const openWorkspace =
+    threads.find((thread) => thread.thread_id === openThreadId)?.workspace_path ?? null;
+
+  const frontAccess = useMemo<AccessRead>(
+    () => access ?? (accountsError ? "failed" : undefined),
+    [access, accountsError],
+  );
+  const route = usePrRoute(repo, frontAccess, reloadNonce);
+  const { status: accountStatus, id: accountId } = route.account;
+  const baseOf = JSON.stringify([route.machine, repo && repoKey(repo), accountId]);
+  const defaultBranch = base?.of === baseOf ? base.branch : null;
+  const canRead = (access?.accounts.length ?? 0) > 0 || route.elsewhere;
+
+  const openSettings = useCallback(
+    () => navigate({ kind: "placeholder", surface: "settings", path: "/settings/forges" }),
+    [],
+  );
+
+  // Read once per daemon connection. A drop the transport resumes reads
+  // nothing: `useTrackerReads` starts another session only for a new handshake,
+  // or for a read the drop cut off.
+  useEffect(() => {
+    void reloadNonce;
+    if (session === 0) return;
+    let cancelled = false;
+    setLoadingAccounts(true);
+    const asked = getClient();
+    frontApi()
+      .accounts()
+      .then((result) => {
+        if (cancelled) return;
+        setAccess(memory.keepAccess(result));
+        setAccessBy(asked);
+        setAccountsError(null);
+        setLoadingAccounts(false);
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return;
+        if (mayNotRead(cause)) {
+          // This device may not read them any more, so neither what they read.
+          memory.forgetRead();
+          memory.access = null;
+          setAccess(null);
+        } else if (interrupted()) {
+          return;
+        }
+        setAccountsError(errorMessage(cause));
+        setLoadingAccounts(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadNonce, session, interrupted, memory]);
+
+  // Each workspace's remotes say which threads work in the chosen repository,
+  // and choose the first one unless the URL or the last visit named it.
+  const {
+    remotes: workspaceRepos,
+    readBy,
+    settled,
+  } = useWorkspaceRemotes({
+    ready: canRead && session > 0,
+    workspaces: workspaceKey,
+    open: openWorkspace,
+    round: `${session}:${reloadNonce}`,
+    known: memory.remotes,
+    interrupted,
+    onFirst: (first) => setRepo((current) => current ?? first),
+  });
+  // Two workspaces in the same checkout report the same remote; React and the
+  // repository picker want one entry per remote and repository.
+  const repos = useMemo(
+    () => [
+      ...new Map(
+        [...workspaceRepos.values()]
+          .flat()
+          .map((item) => [`${item.remote}:${repoKey(item.repo)}`, item] as const),
+      ).values(),
+    ],
+    [workspaceRepos],
   );
   // Only a thread that works in this repository may push to it or get its
   // pull requests. The open thread comes first, then the latest active.
   const repoThreads = useMemo(() => {
     if (!repo) return [];
-    const rank = (thread: ThreadSummary) => (thread.thread_id === openThreadId ? 0 : 1);
-    return threadList
+    const rank = (thread: PrThread) => (thread.thread_id === openThreadId ? 0 : 1);
+    return threads
       .filter(
         (thread) =>
           !thread.parent_thread_id &&
           workspaceRepos.get(thread.workspace_path)?.some((remote) => sameRepo(remote.repo, repo)),
       )
       .sort((a, b) => rank(a) - rank(b) || b.last_activity.localeCompare(a.last_activity));
-  }, [threadList, workspaceRepos, repo, openThreadId]);
+  }, [threads, workspaceRepos, repo, openThreadId]);
   const branchThreads = useMemo(
     () => repoThreads.filter((thread) => thread.branch && thread.branch !== defaultBranch),
     [repoThreads, defaultBranch],
   );
   const threadBranch = branchThreads[0]?.branch ?? null;
-  const listBranch = filter === "branch" ? threadBranch : null;
   const filters = useMemo(
     () => (threadBranch ? [...FILTERS, "branch" as const] : FILTERS),
     [threadBranch],
   );
 
-  const frontAccess = useMemo<AccessRead>(
-    () => (accountsRead ? { accounts, capabilities } : accountsError ? "failed" : undefined),
-    [accountsRead, accountsError, accounts, capabilities],
-  );
-  const route = usePrRoute(repo, frontAccess, reloadNonce);
-  const { status: accountStatus, id: accountId } = route.account;
-  const canRead = accounts.length > 0 || route.elsewhere;
-
-  const openSettings = () =>
-    navigate({ kind: "placeholder", surface: "settings", path: "/settings/forges" });
-
-  useEffect(() => {
-    void reloadNonce;
-    // The first paint can beat the handshake; wait for it instead of showing
-    // "daemon is not connected" as a forge failure.
-    if (connection === "connecting") return;
-    let cancelled = false;
-    setLoadingAccounts(true);
-    setAccountsError(null);
-    frontApi()
-      .accounts()
-      .then((result) => {
-        if (cancelled) return;
-        setAccounts(result.accounts);
-        setCapabilities(result.capabilities);
-        setAccountsRead(true);
-        setLoadingAccounts(false);
-      })
-      .catch((cause: unknown) => {
-        if (cancelled) return;
-        setAccountsError(cause instanceof Error ? cause.message : String(cause));
-        setLoadingAccounts(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [reloadNonce, connection]);
-
-  // Read each workspace's remotes. They say which threads work in the chosen
-  // repository, and choose the first one unless the URL names it.
-  useEffect(() => {
-    void accounts;
-    const fromQuery = repoFromQuery();
-    if (fromQuery) {
-      // The same repository stays the same object, so nothing loads again.
-      setRepo((current) => (current && sameRepo(current, fromQuery) ? current : fromQuery));
-    }
-    if (!canRead) {
-      setDetecting(false);
-      return;
-    }
-    let cancelled = false;
-    setDetecting(!fromQuery);
-    void (async () => {
-      const found = new Map<string, ForgeRemote[]>();
-      for (const workspace of JSON.parse(workspaceKey) as string[]) {
-        if (cancelled) return;
-        try {
-          found.set(workspace, await frontApi().detectRepo(workspace));
-        } catch {
-          // A workspace without a forge remote is not an error, and one that
-          // cannot be read during a dropped connection keeps its remotes.
-          const known = knownRepos.current.get(workspace);
-          if (known) found.set(workspace, known);
-        }
-      }
-      if (cancelled) return;
-      setWorkspaceRepos(found);
-      if (fromQuery) return;
-      // Two workspaces in the same checkout report the same remote; React and
-      // the repository picker want one entry per remote and repository.
-      const unique = [
-        ...new Map(
-          [...found.values()]
-            .flat()
-            .map((item) => [
-              `${item.remote}:${item.repo.forge}:${item.repo.base_url}:${item.repo.owner}/${item.repo.repo}`,
-              item,
-            ]),
-        ).values(),
-      ];
-      setRepos(unique);
-      setRepo((current) => current ?? unique[0]?.repo ?? null);
-      setDetecting(false);
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [accounts, canRead, workspaceKey]);
-
   // The branch pull requests open into, and the one no request starts from.
   const hasAccount = accountStatus === "ready" && route.account.account !== undefined;
   useEffect(() => {
-    setDefaultBranch(null);
-    if (!repo || !hasAccount) return;
+    if (!repo || !hasAccount || session === 0) return;
     let cancelled = false;
     route
       .api()
       .repoInfo(repo, accountId)
       .then((info) => {
-        if (!cancelled) setDefaultBranch(info.default_branch);
+        if (!cancelled) setBase({ of: baseOf, branch: info.default_branch });
       })
       .catch(() => {
         // The person names the base branch themselves.
@@ -721,107 +805,153 @@ function PullRequests() {
     return () => {
       cancelled = true;
     };
-  }, [repo, route.api, accountId, hasAccount]);
+  }, [repo, route.api, accountId, hasAccount, session, baseOf]);
 
-  // Rows are acted on through the route of the repository they came from.
-  const clearRows = () => {
-    setPrs([]);
-    setHasMore(false);
-    setPage(1);
-  };
-  // Rows, and the page reached in them, belong to one repository as one
-  // account on one computer sees it. Whatever changes that, a pick or an
-  // account that went away, the old rows leave before anything else is read.
-  const source = [
-    route.machine ?? "",
-    repo ? repoKey(repo) : "",
-    accountStatus,
-    accountId ?? "",
-  ].join(" ");
-  const [listed, setListed] = useState<string | null>(null);
-  if (listed !== source) {
-    setListed(source);
-    clearRows();
-    setListError(null);
-    setListLoading(repo !== null);
-  }
-
-  // The list reloads when the repo, account, filter or page changes.
-  useEffect(() => {
-    void reloadNonce;
-    if (!repo) {
-      setPrs([]);
-      setListLoading(false);
-      return;
-    }
-    if (accountStatus !== "ready") {
-      setListLoading(accountStatus === "reading");
-      return;
-    }
-    let cancelled = false;
-    setListLoading(true);
-    setListError(null);
-    route
-      .api()
-      .listPrs(repo, filterFor(filter, listBranch), page, accountId)
-      .then((result) => {
-        if (cancelled) return;
-        setPrs((current) => (page === 1 ? result.prs : [...current, ...result.prs]));
-        setHasMore(result.hasMore);
-        setListLoading(false);
-      })
-      .catch((cause: unknown) => {
-        if (cancelled) return;
-        setListError(cause instanceof Error ? cause.message : String(cause));
-        setListLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [repo, route.api, accountStatus, accountId, filter, page, reloadNonce, listBranch]);
-
-  // A refresh reads the list again from page one. Re-reading the current page
-  // after "Load more" would append that page a second time.
-  const reloadList = () => {
-    setPage(1);
-    setReloadNonce((value) => value + 1);
-  };
-  useRouteReturn(route.online, () => {
-    if (listError) reloadList();
-  });
-  const closeDetail = () => {
-    setSelected(null);
-    reloadList();
-  };
-  // Shown in place of the list, unless there is no account to read it with.
+  // Shown over the list, unless there is no account to read it with.
   const onDetail =
-    selected !== null &&
-    repo !== null &&
-    (accountStatus === "reading" || accountStatus === "ready");
-  useBackLayer(onDetail, closeDetail);
+    opened !== null && repo !== null && (accountStatus === "reading" || accountStatus === "ready");
+  const store = route.client ? prMemory(route.client) : null;
+  // Grows with each refusal. What was asked for before one, or read before it,
+  // is not current after it, whichever read was refused.
+  const era = useRef(0);
+  const [refusals, setRefusals] = useState(0);
+  const readsWith = useLatest(() => ({
+    client: route.machine === null ? getClient() : clientFor(route.machine),
+    account: accountId,
+    era: era.current,
+  }));
+  const onRefused = useLatest(() => {
+    if (repo) store?.forgetRepo(accountId, repo);
+    era.current += 1;
+    setRefusals(era.current);
+  });
+  const list = usePrList({
+    memory: store,
+    route,
+    repo,
+    list: filter,
+    branch: filter === "branch" ? threadBranch : null,
+    active: !onDetail,
+    session,
+    round: reloadNonce,
+    refusals,
+    source: () => ({ ...readsWith.current(), subject: repo ? repoKey(repo) : "" }),
+    onRefused: () => onRefused.current(),
+    interrupted,
+  });
+  const listLoading = list.pending !== null;
 
-  const visiblePrs = useMemo(() => prs.filter((pr) => matchesRefine(pr, refine)), [prs, refine]);
+  // What the next visit starts from. The pull request on screen is kept only
+  // for a layout that mounts the page again, such as a phone turned sideways.
+  useEffect(() => {
+    memory.remotes = workspaceRepos;
+    memory.repo = repo;
+    memory.base = base;
+    memory.list = filter;
+    memory.refine = refine;
+    memory.open = opened;
+  }, [memory, workspaceRepos, repo, base, filter, refine, opened]);
+  useEffect(
+    () => () => {
+      if (!onThisPage()) memory.open = null;
+    },
+    [memory],
+  );
+
+  const reload = () => setReloadNonce((value) => value + 1);
+  useRouteReturn(route.online, () => {
+    if (list.error) reload();
+  });
+
+  const scroller = useRef<HTMLDivElement>(null);
+  const place = useRef(memory.place);
+  /** The row a pull request was opened from. */
+  const pressed = useRef<number | null>(null);
+  // A hidden list may lose its place, and a new one has none. Both have their
+  // rows by now, so this is before anything is painted.
+  const listKey = useLatest(list.key);
+  useLayoutEffect(() => {
+    if (onDetail) return;
+    const box = scroller.current;
+    if (box && place.current?.list === listKey.current) box.scrollTop = place.current.top;
+    if (pressed.current === null) return;
+    const row = box?.querySelector<HTMLElement>(`[data-pr-number="${pressed.current}"] > .q-row`);
+    pressed.current = null;
+    if (document.activeElement === null || document.activeElement === document.body) {
+      row?.focus({ preventScroll: true });
+    }
+  }, [onDetail]);
+
+  /** The pull request as its own page showed it last, for its row. */
+  const seen = useRef<ForgePrSummary | null>(null);
+  const openPr = useCallback((number: number, summary: ForgePrSummary | null = null) => {
+    pressed.current ??= number;
+    setOpened({ number, summary, tab: "conversation" });
+  }, []);
+  // The list is still there, with every page and its place. It is read again
+  // in place, and until then the row says what was just seen.
+  const closeDetail = () => {
+    const now = seen.current;
+    seen.current = null;
+    if (now) {
+      list.change((prs) =>
+        prs.map((pr) =>
+          prKey(pr.repo, pr.number) === prKey(now.repo, now.number)
+            ? // Not its checks and review: the page's own read may not say them.
+              { ...pr, title: now.title, state: now.state, draft: now.draft }
+            : pr,
+        ),
+      );
+    }
+    setOpened(null);
+  };
+  useBackLayer(onDetail, closeDetail);
+  const onTab = useCallback((tab: PrTab) => {
+    setOpened((current) => (current && current.tab !== tab ? { ...current, tab } : current));
+  }, []);
+
+  // Rows from an earlier visit have no actions until the list was read again.
   const canAct = route.access.capabilities.some(
     (entry) => entry.forge === repo?.forge && entry.capabilities.pull_request_actions,
   );
+  const visiblePrs = useMemo(
+    () => list.rows.filter((pr) => matchesRefine(pr, refine)),
+    [list.rows, refine],
+  );
+  const front = useApp((state) => state.focus);
+  const placeOf = (pr: ForgePrSummary) =>
+    prPlace(route.machine ?? front, accountId, pr.repo, pr.number);
   const rowActions = useRowActions({
     rows: visiblePrs,
-    accountId: canAct ? accountId : null,
+    accountId: canAct && list.fresh ? accountId : null,
     openApi: route.api,
-    onChanged: (changed, state) =>
-      setPrs((current) =>
-        current.map((pr) =>
+    guard: list.guard,
+    onChanged: (changed, state) => {
+      store?.forgetDetail(placeOf(changed));
+      list.change((prs) =>
+        prs.map((pr) =>
           prKey(pr.repo, pr.number) === prKey(changed.repo, changed.number)
             ? { ...pr, state, draft: state === "draft" }
             : pr,
         ),
-      ),
+      );
+    },
   });
+  // The press comes before the click that opens a row: its pull request is read
+  // from then on, unless the link has no room for a guess.
+  const intent = useRowIntent<ForgePrSummary>(
+    (pr) => {
+      const connected = route.client?.getSnapshot();
+      if (accountStatus !== "ready" || !store || !connected) return;
+      if (connected.status !== "online" || limitThreadReads(connected)) return;
+      store.ahead.start(placeOf(pr), () => route.api().getPr(pr.repo, pr.number, accountId));
+    },
+    () => store?.ahead.leave(),
+  );
 
   // Read again after a dropped connection, the accounts already here stay, and
   // with them the page and what is being written on it.
-  if (loadingAccounts && !accountsRead) return <PrSkeleton />;
-  if (accountsError && accounts.length === 0 && !route.away) {
+  if (accountsError && !access && !route.away) {
     return (
       <main className="q-main" aria-label={t("title")}>
         <div className="q-page">
@@ -830,54 +960,21 @@ function PullRequests() {
               <CircleAlertIcon className="q-icon s22 q-danger" strokeWidth={1.5} aria-hidden />
               <h3>{t("accountsFailed")}</h3>
               <p>{accountsError}</p>
-              <button
-                type="button"
-                className="q-btn secondary"
-                onClick={() => setReloadNonce((value) => value + 1)}
-              >
+              <ActButton className="q-btn secondary" busy={loadingAccounts} onClick={reload}>
                 {t("common:retry")}
-              </button>
+              </ActButton>
             </div>
           </div>
         </div>
       </main>
     );
   }
+  if (loadingAccounts && !access) return <PrSkeleton />;
   if (!canRead && route.reading) return <PrSkeleton />;
   if (!canRead) return <EmptyForge onSettings={openSettings} />;
 
-  if (selected !== null && repo && accountStatus === "reading") {
-    return (
-      <>
-        <PhoneBackBar label={t("title")} ariaLabel={t("detail.back")} onBack={closeDetail} />
-        <PrSkeleton />
-      </>
-    );
-  }
-  // Without an account to use, the list below asks for one first. Another
-  // account starts the detail afresh (its key), so nothing it did not read or
-  // write itself stays on the page.
-  if (selected !== null && repo && accountStatus === "ready") {
-    return (
-      <PrApiProvider value={route.api}>
-        <PrDetail
-          key={`${route.machine ?? ""}:${accountId ?? ""}:${repoKey(repo)}#${selected}`}
-          repo={repo}
-          number={selected}
-          route={route}
-          threads={threadList}
-          repoThreads={repoThreads}
-          defaultBranch={defaultBranch}
-          onBack={closeDetail}
-          onOpenSettings={openSettings}
-          onOpenPr={setSelected}
-        />
-      </PrApiProvider>
-    );
-  }
-
   if (!repo) {
-    if (detecting) return <PrSkeleton />;
+    if (!settled) return <PrSkeleton />;
     return (
       <main className="q-main" aria-label={t("title")}>
         <header className="q-page-head">
@@ -888,243 +985,311 @@ function PullRequests() {
     );
   }
 
+  const notRead = list.error && !list.error.more && list.rows.length > 0;
   return (
-    <main className="q-main" aria-label={t("title")}>
-      {isPhone ? (
-        <PhoneLargeTitle
-          title={t("title")}
-          actions={
-            <PhoneNavButton label={t("refresh")} onClick={reloadList}>
-              <RefreshCwIcon
-                className={cn("q-icon s22", listLoading && "q-spin")}
-                strokeWidth={1.5}
-                aria-hidden
-              />
-            </PhoneNavButton>
-          }
-        />
-      ) : null}
-      <header className="q-page-head q-pr-list-head">
-        {isPhone ? null : <h1>{t("title")}</h1>}
-        <span className="q-faint text-xs">
-          {repo.owner}/{repo.repo}
-        </span>
-        {repos.length > 1 ? (
-          <ChipSelect
-            label={t("repository")}
-            value={repoKey(repo)}
-            options={repos.map((item) => ({
-              value: repoKey(item.repo),
-              label: `${item.repo.owner}/${item.repo.repo}`,
-              hint: item.remote,
-            }))}
-            onChange={(value) => {
-              const next = repos.find((item) => repoKey(item.repo) === value);
-              if (next) {
-                // The same repository reads nothing again, so its rows stay.
-                if (next.repo !== repo) clearRows();
-                setRepo(next.repo);
-                setPage(1);
-                // The next repository's threads are on other branches.
-                setFilter((current) => (current === "branch" ? "open" : current));
-              }
-            }}
+    <>
+      <main className="q-main" aria-label={t("title")} hidden={onDetail}>
+        {isPhone ? (
+          <PhoneLargeTitle
+            title={t("title")}
+            actions={
+              <PhoneNavButton label={t("refresh")} onClick={reload}>
+                <RefreshCwIcon
+                  className={cn("q-icon s22", listLoading && "q-spin")}
+                  strokeWidth={1.5}
+                  aria-hidden
+                />
+              </PhoneNavButton>
+            }
           />
         ) : null}
-        <RoutePicker route={route} repo={repo} onChosen={clearRows} />
-        <AccountPicker route={route} repo={repo} />
-        <span className="grow" />
-        <SegmentedControl
-          className="max-[760px]:order-last max-[760px]:basis-full max-[760px]:overflow-x-auto max-[760px]:[scrollbar-width:none] max-[760px]:[&>[data-slot=segmented-control-item]]:flex-1"
-          aria-label={t("filters.label")}
-          value={filter}
-          onValueChange={(value) => {
-            if (!value) return;
-            setFilter(value as typeof filter);
-            setPage(1);
-          }}
-        >
-          {filters.map((key) => (
-            <SegmentedControlItem key={key} value={key}>
-              {t(`filters.${key}`)}
-            </SegmentedControlItem>
-          ))}
-        </SegmentedControl>
-        <OpenPrButton
-          key={repoKey(repo)}
-          repo={repo}
-          threads={branchThreads}
-          defaultBranch={defaultBranch}
-          accounts={accountsForRepo(accounts, repo)}
-          onOpened={(pr, shown) => {
-            // The list may be another repository's by now, and the person may
-            // be reading something else.
-            if (!shownRepo.current || !sameRepo(shownRepo.current, repo)) return;
-            setPrs((current) => [pr.summary, ...current]);
-            if (shown) setSelected(pr.summary.number);
-          }}
-        />
-        {isPhone ? null : (
-          <Tip label={t("refresh")}>
-            <button
-              type="button"
-              className="q-ibtn"
-              aria-label={t("refresh")}
-              aria-busy={listLoading || undefined}
-              onClick={reloadList}
-            >
-              <RefreshCwIcon
-                className={cn("q-icon", listLoading && "q-spin")}
-                strokeWidth={1.5}
-                aria-hidden
-              />
-            </button>
-          </Tip>
-        )}
-      </header>
-      <div className="q-scroll">
-        <PrListTools
-          list={filter}
-          lists={filters}
-          refine={refine}
-          onRefine={setRefine}
-          onApply={(view) => {
-            const { name: _name, list, ...next } = view;
-            setRefine(next);
-            setFilter(list);
-            setPage(1);
-          }}
-        />
-        {accountStatus === "choose" ? (
-          <AccountQuestion route={route} repo={repo} />
-        ) : listError && route.offers.length > 0 ? (
-          <RouteOffer route={route} repo={repo} onChosen={clearRows} />
-        ) : listError ? (
-          <div className="q-center-empty">
-            <div className="q-empty w-105">
-              <CircleAlertIcon className="q-icon s22 q-danger" strokeWidth={1.5} aria-hidden />
-              <h3>{t("listFailed")}</h3>
-              <p>{listError}</p>
+        <header className="q-page-head q-pr-list-head">
+          {isPhone ? null : <h1>{t("title")}</h1>}
+          <span className="q-faint text-xs">
+            {repo.owner}/{repo.repo}
+          </span>
+          {repos.length > 1 ? (
+            <ChipSelect
+              label={t("repository")}
+              value={repoKey(repo)}
+              options={repos.map((item) => ({
+                value: repoKey(item.repo),
+                label: `${item.repo.owner}/${item.repo.repo}`,
+                hint: item.remote,
+              }))}
+              onChange={(value) => {
+                const next = repos.find((item) => repoKey(item.repo) === value);
+                // The same repository reads nothing again, so its rows stay.
+                if (!next || sameRepo(next.repo, repo)) return;
+                setRepo(next.repo);
+                // The next repository's threads are on other branches.
+                setFilter((current) => (current === "branch" ? "open" : current));
+              }}
+            />
+          ) : null}
+          <RoutePicker route={route} repo={repo} />
+          <AccountPicker route={route} repo={repo} />
+          <span className="grow" />
+          <SegmentedControl
+            className="max-[760px]:order-last max-[760px]:basis-full max-[760px]:overflow-x-auto max-[760px]:[scrollbar-width:none] max-[760px]:[&>[data-slot=segmented-control-item]]:flex-1"
+            aria-label={t("filters.label")}
+            value={filter}
+            onValueChange={(value) => {
+              if (value) setFilter(value as PrList);
+            }}
+          >
+            {filters.map((key) => (
+              <SegmentedControlItem key={key} value={key}>
+                {t(`filters.${key}`)}
+              </SegmentedControlItem>
+            ))}
+          </SegmentedControl>
+          <OpenPrButton
+            key={repoKey(repo)}
+            repo={repo}
+            threads={branchThreads}
+            defaultBranch={defaultBranch}
+            accounts={accountsForRepo(access?.accounts ?? [], repo)}
+            mayOpen={(workspace) => {
+              const now = getClient();
+              return accessBy === now && readBy.get(workspace) === now;
+            }}
+            onOpened={(pr, shown) => {
+              // The list may be another repository's by now, and the person may
+              // be reading something else.
+              if (!shownRepo.current || !sameRepo(shownRepo.current, repo)) return;
+              list.change((prs) => [pr.summary, ...prs]);
+              if (shown) openPr(pr.summary.number, pr.summary);
+            }}
+          />
+          {isPhone ? null : (
+            <Tip label={t("refresh")}>
               <button
                 type="button"
-                className="q-btn secondary"
-                onClick={() => setReloadNonce((value) => value + 1)}
+                className="q-ibtn"
+                aria-label={t("refresh")}
+                aria-busy={listLoading || undefined}
+                onClick={reload}
               >
-                {t("common:retry")}
+                <RefreshCwIcon
+                  className={cn("q-icon", listLoading && "q-spin")}
+                  strokeWidth={1.5}
+                  aria-hidden
+                />
               </button>
-            </div>
-          </div>
-        ) : listLoading && prs.length === 0 ? (
-          <LoadingState className="q-rows" label={t("loading")}>
-            <PrRowsSkeleton rows={5} />
-          </LoadingState>
-        ) : prs.length === 0 ? (
-          <div className="q-center-empty">
-            <div className="q-empty w-95">
-              <GitPullRequestIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
-              <h3>
-                {filter === "review"
-                  ? t("empty.review")
-                  : filter === "branch"
-                    ? t("empty.branch")
-                    : t("empty.open")}
-              </h3>
-              <p>
-                {filter === "mine"
-                  ? t("empty.mineBody")
-                  : filter === "review"
-                    ? t("empty.reviewBody")
-                    : filter === "branch"
-                      ? threadBranch
-                        ? t("empty.branchBody", { branch: threadBranch })
-                        : t("empty.thisBranchBody")
-                      : t("empty.openBody")}
-              </p>
-            </div>
-          </div>
-        ) : (
-          <div className="q-rows q-pr-rows">
-            {visiblePrs.length === 0 ? (
-              <p className="q-muted px-2.5 py-3" role="status">
-                {t("refine.noMatch")}
-              </p>
-            ) : null}
-            {visiblePrs.map((pr, index) => {
-              const state = stateLabel(pr.state);
-              const checks = summaryChecksLabel(pr.checks);
-              const review = reviewChip(pr.review);
-              return (
-                <PrRow
-                  key={`${pr.repo.owner}/${pr.repo.repo}#${pr.number}`}
-                  pr={pr}
-                  index={index}
-                  actions={rowActions}
-                >
-                  <button type="button" className="q-row" onClick={() => setSelected(pr.number)}>
-                    <span className={`q-row-st q-pr-st ${pr.state}`}>
-                      <PrStateIcon state={pr.state} />
-                    </span>
-                    <span className="q-row-main">
-                      <span className="q-row-l1">
-                        <span className="q-row-title" title={pr.title}>
-                          {pr.title}
-                        </span>
-                        <span className="q-pr-num q-num">#{pr.number}</span>
-                      </span>
-                      <span className="q-row-l2">
-                        <span className={`q-pr-state ${state.tone}`}>{state.label}</span>
-                        <span
-                          className="q-pr-branch"
-                          title={`${pr.head_branch} → ${pr.base_branch}`}
-                        >
-                          <span className="q-pr-head-ref">{pr.head_branch}</span>
-                          <span className="q-pr-arrow" aria-hidden>
-                            →
-                          </span>
-                          <span className="q-pr-base-ref">{pr.base_branch}</span>
-                        </span>
-                        {checks || review ? (
-                          <span className="q-pr-signals">
-                            {checks ? (
-                              <span className={`q-pr-checks ${pr.checks}`}>{checks}</span>
-                            ) : null}
-                            {review ? (
-                              <span className={`q-pr-review ${review.tone}`}>{review.label}</span>
-                            ) : null}
-                          </span>
-                        ) : null}
-                      </span>
-                    </span>
-                  </button>
-                </PrRow>
-              );
-            })}
-            {/* Only a later page adds rows below the list; a refresh or a filter
-                change reloads page one in place, so it adds no placeholder rows. */}
-            {listLoading && page > 1 ? (
-              <LoadingState label={t("common:loading")}>
-                <PrRowsSkeleton rows={2} />
-              </LoadingState>
-            ) : hasMore ? (
-              <div className="py-3 px-2">
-                {sameRefine(refine, NO_REFINE) ? null : (
-                  <p className="q-faint mb-2 text-xs">{t("refine.loadedOnly")}</p>
-                )}
-                <button
-                  type="button"
-                  className="q-btn secondary"
-                  disabled={listLoading}
-                  onClick={() => setPage((value) => value + 1)}
-                >
-                  {t("loadMore")}
-                </button>
+            </Tip>
+          )}
+        </header>
+        <div
+          ref={scroller}
+          className="q-scroll"
+          onScroll={(event) => {
+            if (event.currentTarget.clientHeight === 0) return;
+            place.current = { list: list.key, top: event.currentTarget.scrollTop };
+            memory.place = place.current;
+          }}
+        >
+          <PrListTools
+            list={filter}
+            lists={filters}
+            refine={refine}
+            onRefine={setRefine}
+            onApply={(view) => {
+              const { name: _name, list: wanted, ...next } = view;
+              setRefine(next);
+              setFilter(wanted);
+            }}
+          />
+          {accountStatus === "choose" ? (
+            <AccountQuestion route={route} repo={repo} />
+          ) : list.error && route.offers.length > 0 ? (
+            <RouteOffer route={route} repo={repo} />
+          ) : list.error && list.rows.length === 0 ? (
+            // It stays, with its button busy, until the next answer.
+            <div className="q-center-empty">
+              <div className="q-empty w-105">
+                <CircleAlertIcon className="q-icon s22 q-danger" strokeWidth={1.5} aria-hidden />
+                <h3>{t("listFailed")}</h3>
+                <p>{list.error.message}</p>
+                <ActButton className="q-btn secondary" busy={listLoading} onClick={reload}>
+                  {t("common:retry")}
+                </ActButton>
+                <KeptTexts account={accountId} repo={repo} number={null} />
               </div>
-            ) : null}
-          </div>
-        )}
-      </div>
-      <CloseQuestion actions={rowActions} />
-    </main>
+            </div>
+          ) : listLoading && list.rows.length === 0 ? (
+            <LoadingState className="q-rows q-pr-rows" label={t("loading")}>
+              <PrRowsSkeleton rows={5} />
+            </LoadingState>
+          ) : list.rows.length === 0 ? (
+            <div className="q-center-empty">
+              <div className="q-empty w-95">
+                <GitPullRequestIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
+                <h3>
+                  {filter === "review"
+                    ? t("empty.review")
+                    : filter === "branch"
+                      ? t("empty.branch")
+                      : t("empty.open")}
+                </h3>
+                <p>
+                  {filter === "mine"
+                    ? t("empty.mineBody")
+                    : filter === "review"
+                      ? t("empty.reviewBody")
+                      : filter === "branch"
+                        ? threadBranch
+                          ? t("empty.branchBody", { branch: threadBranch })
+                          : t("empty.thisBranchBody")
+                        : t("empty.openBody")}
+                </p>
+              </div>
+            </div>
+          ) : (
+            <div className="q-rows q-pr-rows">
+              {visiblePrs.length === 0 ? (
+                <p className="q-muted px-2.5 py-3" role="status">
+                  {t("refine.noMatch")}
+                </p>
+              ) : null}
+              {visiblePrs.map((pr, index) => {
+                const state = stateLabel(pr.state);
+                const checks = summaryChecksLabel(pr.checks);
+                const review = reviewChip(pr.review);
+                return (
+                  <PrRow
+                    key={`${pr.repo.owner}/${pr.repo.repo}#${pr.number}`}
+                    pr={pr}
+                    index={index}
+                    actions={rowActions}
+                    waiting={canAct && !list.fresh}
+                  >
+                    <button
+                      type="button"
+                      className="q-row"
+                      {...intent(pr)}
+                      onClick={() => openPr(pr.number, pr)}
+                    >
+                      <span className={`q-row-st q-pr-st ${pr.state}`}>
+                        <PrStateIcon state={pr.state} />
+                      </span>
+                      <span className="q-row-main">
+                        <span className="q-row-l1">
+                          <span className="q-row-title" title={pr.title}>
+                            {pr.title}
+                          </span>
+                          <span className="q-pr-num q-num">#{pr.number}</span>
+                        </span>
+                        <span className="q-row-l2">
+                          <span className={`q-pr-state ${state.tone}`}>{state.label}</span>
+                          <span
+                            className="q-pr-branch"
+                            title={`${pr.head_branch} → ${pr.base_branch}`}
+                          >
+                            <span className="q-pr-head-ref">{pr.head_branch}</span>
+                            <span className="q-pr-arrow" aria-hidden>
+                              →
+                            </span>
+                            <span className="q-pr-base-ref">{pr.base_branch}</span>
+                          </span>
+                          {checks || review ? (
+                            <span className="q-pr-signals">
+                              {checks ? (
+                                <span className={`q-pr-checks ${pr.checks}`}>{checks}</span>
+                              ) : null}
+                              {review ? (
+                                <span className={`q-pr-review ${review.tone}`}>{review.label}</span>
+                              ) : null}
+                            </span>
+                          ) : null}
+                        </span>
+                      </span>
+                    </button>
+                  </PrRow>
+                );
+              })}
+              {/* Only a later page adds rows below the list; a refresh or a filter
+                  change replaces the rows in place, so it adds no placeholder rows. */}
+              {list.pending === "more" ? (
+                <LoadingState label={t("common:loading")}>
+                  <PrRowsSkeleton rows={2} />
+                </LoadingState>
+              ) : null}
+              {list.hasMore ? (
+                <div className="py-3 px-2">
+                  {sameRefine(refine, NO_REFINE) ? null : (
+                    <p className="q-faint mb-2 text-xs">{t("refine.loadedOnly")}</p>
+                  )}
+                  <ActButton
+                    className="q-btn secondary"
+                    disabled={listLoading || !list.fresh}
+                    onClick={() => void list.loadMore()}
+                  >
+                    {t("loadMore")}
+                  </ActButton>
+                  {list.error?.more ? (
+                    <p className="q-pr-why" role="alert">
+                      {list.error.message}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
+        {/* Over the list, so the rows keep their place. */}
+        {notRead ? (
+          <p className="q-pr-float" role="alert">
+            {t("notReadAgain")} {list.error?.message}{" "}
+            <ActButton className="q-link" busy={listLoading} onClick={reload}>
+              {t("common:retry")}
+            </ActButton>
+          </p>
+        ) : list.pending === "list" && list.rows.length > 0 && !list.fresh ? (
+          <RefreshingNote />
+        ) : null}
+        <CloseQuestion actions={rowActions} />
+      </main>
+      {/* Without an account to use, the list asks for one first. Another account
+          starts the detail afresh (its key), so nothing it did not read or write
+          itself stays on the page. */}
+      {onDetail && opened ? (
+        <PrApiProvider value={route.api}>
+          <PrDetail
+            key={`${route.machine ?? ""}:${accountStatus === "ready" ? (accountId ?? "") : "?"}:${repoKey(repo)}#${opened.number}`}
+            repo={repo}
+            number={opened.number}
+            seed={opened.summary ?? list.rows.find((pr) => pr.number === opened.number) ?? null}
+            tab={opened.tab}
+            ready={accountStatus === "ready" && session > 0}
+            memory={store}
+            readBy={readBy}
+            readsWith={readsWith}
+            refusals={refusals}
+            onRefused={onRefused}
+            seen={seen}
+            route={route}
+            threads={threads}
+            repoThreads={repoThreads}
+            defaultBranch={defaultBranch}
+            onTab={onTab}
+            onBack={closeDetail}
+            onOpenSettings={openSettings}
+            onOpenPr={openPr}
+          />
+        </PrApiProvider>
+      ) : null}
+    </>
+  );
+}
+
+/** Says that what is shown is from an earlier visit, once reading it again takes a moment. */
+function RefreshingNote() {
+  const { t } = useTranslation("common");
+  return (
+    <p className="q-pr-float q-pr-refreshing" role="status">
+      {t("refreshing")}
+    </p>
   );
 }
 
@@ -1132,7 +1297,7 @@ function PullRequests() {
 type PrHead = { host: string; threadId: string; branch: string; title: string };
 
 /** `thread` as it is now, or null without a branch. */
-function headOf(thread: ThreadSummary): PrHead | null {
+function headOf(thread: PrThread): PrHead | null {
   const { host, thread_id: threadId, branch, title } = thread;
   return branch ? { host, threadId, branch, title } : null;
 }
@@ -1149,14 +1314,17 @@ function OpenPrButton({
   threads,
   defaultBranch,
   accounts,
+  mayOpen,
   onOpened,
 }: {
   repo: ForgeRepoRef;
   /** Threads whose branch can become a pull request on `repo`. */
-  threads: ThreadSummary[];
+  threads: PrThread[];
   defaultBranch: string | null;
   /** The accounts for `repo` on the computer in front, which opens it. */
   accounts: ForgeAccount[];
+  /** Whether the accounts and this workspace's remotes were read on this visit. */
+  mayOpen: (workspace: string) => boolean;
   /** `shown`: the dialog it was opened from is still there. */
   onOpened: (pr: ForgePullRequest, shown: boolean) => void;
 }) {
@@ -1176,9 +1344,11 @@ function OpenPrButton({
     },
     [],
   );
-  const ready =
-    head !== null &&
-    threads.some((item) => item.thread_id === head.threadId && item.branch === head.branch);
+  const from = threads.find(
+    (item) => item.thread_id === head?.threadId && item.branch === head.branch,
+  );
+  const ready = from !== undefined;
+  const allowed = useLatest(() => from !== undefined && mayOpen(from.workspace_path));
   const written = useFormDraft(openPrDraft(repo, head));
   const title = written.typed.title ?? head?.title ?? "";
   const body = written.typed.body ?? "";
@@ -1217,7 +1387,7 @@ function OpenPrButton({
   };
 
   const submit = async () => {
-    if (!head || !ready) return;
+    if (!head || !allowed.current()) return;
     const dialog = shown.current;
     const sent = written.read();
     setBusy(true);
@@ -1263,7 +1433,7 @@ function OpenPrButton({
       <button
         type="button"
         className="q-btn secondary"
-        disabled={refused !== null}
+        disabled={refused !== null || !first || !mayOpen(first.workspace_path)}
         title={refused ?? undefined}
         onClick={start}
       >
@@ -1328,12 +1498,20 @@ function OpenPrButton({
           <Button variant="ghost" onClick={close}>
             {t("common:cancel")}
           </Button>
-          <Button
-            disabled={busy || blocked !== null || title.trim() === "" || base.trim() === ""}
+          <ActButton
+            className={buttonVariants()}
+            busy={busy}
+            disabled={
+              blocked !== null ||
+              !from ||
+              !mayOpen(from.workspace_path) ||
+              title.trim() === "" ||
+              base.trim() === ""
+            }
             onClick={() => void submit()}
           >
-            {busy ? t("open.submitting") : t("open.submit")}
-          </Button>
+            <SwapLabel on={busy ? 1 : 0} labels={[t("open.submit"), t("open.submitting")]} />
+          </ActButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -1344,13 +1522,20 @@ function OpenPrButton({
 const focusOnMount = (element: HTMLElement | null) => element?.focus();
 
 /** The diff lines a review thread is anchored to, quoted above its comments. */
-function ThreadQuote({ thread, files }: { thread: ForgeReviewThread; files: ForgeFileDiff[] }) {
-  const file = files.find((candidate) => candidate.path === thread.path);
-  if (!file || thread.line === null) return null;
-  const rows = parsePatch(file.patch).filter((row) => row.kind !== "hunk");
-  const at = rows.findIndex((row) => (row.newLine ?? row.oldLine) === thread.line);
-  if (at < 0) return null;
-  const quoted = rows.slice(Math.max(0, at - 1), at + 1);
+const ThreadQuote = memo(function ThreadQuote({
+  file,
+  line,
+}: {
+  file: ForgeFileDiff | undefined;
+  line: number | null;
+}) {
+  const quoted = useMemo(() => {
+    if (!file || line === null) return [];
+    const rows = parsePatch(file.patch).filter((row) => row.kind !== "hunk");
+    const at = rows.findIndex((row) => (row.newLine ?? row.oldLine) === line);
+    return at < 0 ? [] : rows.slice(Math.max(0, at - 1), at + 1);
+  }, [file, line]);
+  if (quoted.length === 0) return null;
   return (
     <div className="q-hunk q-quote" role="presentation">
       {quoted.map((row) => (
@@ -1367,38 +1552,166 @@ function ThreadQuote({ thread, files }: { thread: ForgeReviewThread; files: Forg
       ))}
     </div>
   );
+});
+
+/** A thread in the side column. It alone follows what that thread does. */
+function ThreadLine({
+  threadId,
+  title,
+  place = false,
+  children,
+}: {
+  threadId: string;
+  title: string;
+  /** Also says the folder and the computer it works in. */
+  place?: boolean;
+  children?: ReactNode;
+}) {
+  const thread = useApp((state) => state.threads[threadId]);
+  const host = useApp((state) => (thread ? state.hosts[thread.host] : undefined));
+  return (
+    <button
+      type="button"
+      className="q-chk"
+      style={{ width: "100%", textAlign: "start" }}
+      onClick={() => openThread(threadId)}
+    >
+      {thread ? (
+        <AgentGlyph glyph={glyphForThread(thread, host?.online ?? false)} size={14} />
+      ) : null}
+      <span className="grow">{title}</span>
+      {place && thread ? (
+        <span className="q-faint" style={{ fontSize: 12 }}>
+          {[thread.workspace_path.split("/").filter(Boolean).pop(), host?.name]
+            .filter(Boolean)
+            .join(" · ")}
+        </span>
+      ) : null}
+      {children}
+    </button>
+  );
 }
 
+/** Comments still on their way are not the forge's: another visit reads them. */
+function posted(page: ForgeCommentPage | null): ForgeCommentPage | null {
+  if (!page) return null;
+  const real = (comment: { comment_id: string }) => !comment.comment_id.startsWith("tmp_");
+  return {
+    ...page,
+    comments: page.comments.filter(real),
+    threads: page.threads.map((thread) => ({ ...thread, comments: thread.comments.filter(real) })),
+  };
+}
+
+/** `next`, with the files that are as they were kept, so they are not drawn again. */
+function sameFiles(before: ForgeFileDiff[], next: ForgeFileDiff[]): ForgeFileDiff[] {
+  const known = new Map(before.map((file) => [file.path, file]));
+  return next.map((file) => {
+    const old = known.get(file.path);
+    return old && JSON.stringify(old) === JSON.stringify(file) ? old : file;
+  });
+}
+
+/** What a change to the discussion acts on. */
+function writeAct(write: ForgePrWrite): PrAct {
+  switch (write.type) {
+    case "submit_review":
+      return "review";
+    case "edit_comment":
+    case "resolve_thread":
+      return "discuss";
+    case "react":
+      return write.subject.type === "pull_request" ? "edit" : "discuss";
+    default:
+      return "edit";
+  }
+}
+
+const NO_FILES: ForgeFileDiff[] = [];
+const NO_COMMENTS: DraftComment[] = [];
+const NO_LINES: KeptLine[] = [];
+const NO_LABELS: ForgePullRequest["labels"] = [];
+const NO_REVIEWS: ForgePullRequest["reviewers"] = [];
+
+/**
+ * One pull request. It opens in its final frame with what is known: the row it
+ * was opened from, or what this page showed on an earlier visit. Nothing can be
+ * done with either (ADR-298): actions come with the first read of this visit.
+ */
 function PrDetail({
   repo,
   number,
+  seed,
+  tab,
+  ready,
+  memory,
+  readBy,
+  readsWith,
+  refusals,
+  onRefused,
+  seen,
   route,
   threads,
   repoThreads,
   defaultBranch,
+  onTab,
   onBack,
   onOpenSettings,
   onOpenPr,
 }: {
   repo: ForgeRepoRef;
   number: number;
+  /** The row it was opened from. */
+  seed: ForgePrSummary | null;
+  tab: PrTab;
+  /** The account to read it with is known, and there was a connection. */
+  ready: boolean;
+  /** What was read through the route's computer. */
+  memory: PrMemory | null;
+  /** Through which client each thread workspace's remotes were read on this visit. */
+  readBy: ReadonlyMap<string, ReinClient>;
+  /** The client, account and era a read or an action has at this moment. */
+  readsWith: RefObject<() => Omit<ReadSource, "subject">>;
+  /** How often access was refused on this page, by whichever read. */
+  refusals: number;
+  /** The forge refused the account here: nothing it read may stay, anywhere. */
+  onRefused: RefObject<() => void>;
+  /** Gets the pull request as it is shown, for the list's row. */
+  seen: RefObject<ForgePrSummary | null>;
   route: PrRoute;
-  threads: ThreadSummary[];
+  threads: PrThread[];
   /** The threads that work in `repo`. */
-  repoThreads: ThreadSummary[];
+  repoThreads: PrThread[];
   defaultBranch: string | null;
+  onTab: (tab: PrTab) => void;
   onBack: () => void;
   onOpenSettings: () => void;
   onOpenPr: (number: number) => void;
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
   const isPhone = useIsPhone();
-  const [pr, setPr] = useState<ForgePullRequest | null>(null);
-  const [comments, setComments] = useState<ForgeCommentPage | null>(null);
-  const [checks, setChecks] = useState<ForgeChecks | null>(null);
-  const [commits, setCommits] = useState<ForgeCommits | null>(null);
-  const [diffFiles, setDiffFiles] = useState<ForgeFileDiff[]>([]);
-  const [diffPage, setDiffPage] = useState<ForgeDiffPage | null>(null);
+  const machine = useApp((state) => state.focus);
+  // The page is mounted for one account, so this holds for its whole life.
+  const { account, id: accountId, candidates } = route.account;
+  // What is on its way outlives the page, by computer, account and number.
+  const place = prPlace(route.machine ?? machine, accountId, repo, number);
+  const [kept] = useState(() => memory?.detail(place) ?? null);
+  const store = useLatest(memory);
+  // Every part comes with what it was read with; what an earlier visit left has
+  // nothing. Whether something may be done is asked of those alone (`reads.ts`).
+  const [header, setHeader] = useState(() => remembered(kept?.pr));
+  const pr = header.value;
+  /** The first read was refused: what was known before is not shown either. */
+  const [refused, setRefused] = useState(false);
+  const [talk, setTalk] = useState(() => remembered(kept?.comments));
+  const comments = talk.value;
+  const [run, setRun] = useState(() => remembered(kept?.checks));
+  const checks = run.value;
+  const [history, setHistory] = useState(() => remembered(kept?.commits));
+  const commits = history.value;
+  const [change, setChange] = useState(() => remembered(kept?.diff));
+  const diffFiles = change.value?.files ?? NO_FILES;
+  const diffPage = change.value?.page ?? null;
   const [diffLoading, setDiffLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   /** Why the last read of the pull request failed; what is shown is from before. */
@@ -1407,7 +1720,7 @@ function PrDetail({
   const [inDoubt, setInDoubt] = useState(false);
   const [commentsLoading, setCommentsLoading] = useState(true);
   const [commentsError, setCommentsError] = useState<string | null>(null);
-  const [diffInitialLoading, setDiffInitialLoading] = useState(true);
+  const [diffReading, setDiffReading] = useState(true);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [commitsLoading, setCommitsLoading] = useState(true);
   const [commitsError, setCommitsError] = useState<string | null>(null);
@@ -1417,9 +1730,6 @@ function PrDetail({
   // update carries an older generation, so its late answer (or failure) must
   // not overwrite the fresher snapshot the daemon pushed.
   const checksGeneration = useRef(0);
-  const [tab, setTab] = useState<
-    "conversation" | "guide" | "commits" | "checks" | "artifacts" | "files"
-  >("conversation");
   // One nonce per request. A tab's Retry bumps only its own, so the PR header
   // and the checks stay on screen while that tab loads again.
   const [detailNonce, setDetailNonce] = useState(0);
@@ -1427,19 +1737,29 @@ function PrDetail({
   const [checksNonce, setChecksNonce] = useState(0);
   const [commitsNonce, setCommitsNonce] = useState(0);
   const [diffNonce, setDiffNonce] = useState(0);
+  // Which time the page asks for the commits the pull request has now. The
+  // earlier files stay on screen until the new ones are there.
+  const [round, setRound] = useState(1);
+  const askedRound = useLatest(round);
   const [replyOpen, setReplyOpen] = useState<Record<string, boolean>>({});
-  const machine = useApp((state) => state.focus);
   /** This pull request is on screen: a late answer opens nothing over another page. */
   const onScreen = useRef(false);
+  const page = useRef<HTMLElement>(null);
   useEffect(() => {
     onScreen.current = true;
+    // The row that was pressed is hidden now, and the focus went with it.
+    if (document.activeElement === null || document.activeElement === document.body) {
+      page.current?.focus({ preventScroll: true });
+    }
     return () => {
       onScreen.current = false;
     };
   }, []);
-  const [linkedThreads, setLinkedThreads] = useState<PrLinkedThread[]>([]);
+  const [links, setLinks] = useState<{ list: PrLinkedThread[]; by: ReinClient } | null>(null);
+  const linkedThreads = links?.list ?? null;
   const [chosenThreadId, setChosenThreadId] = useState<string | null>(null);
-  const [actions, setActions] = useState<ForgePrActions | null>(null);
+  const [offer, setOffer] = useState<Part<ForgePrActions>>(NOTHING);
+  const actions = offer.value;
   const [actionsError, setActionsError] = useState<string | null>(null);
   /** rein has no such actions for this forge, whatever the daemon can do elsewhere. */
   const [actionless, setActionless] = useState(false);
@@ -1454,8 +1774,6 @@ function PrDetail({
 
   const api = usePrApi();
   const { capabilities } = route.access;
-  // The page is mounted for one account, so this holds for its whole life.
-  const { account, id: accountId, candidates } = route.account;
   // A saved id alone cannot confirm whose diff the daemon would return.
   const guideSource = account
     ? { machine: route.machine ?? route.front, accountId: account.account_id }
@@ -1482,8 +1800,6 @@ function PrDetail({
   );
   const posting = draftPlace(accountId ?? "", "pull", repo, number);
   const drafts = useCommentDrafts(posting);
-  // What is on its way outlives the page, by computer, account and number.
-  const place = JSON.stringify([route.machine ?? machine, ...posting]);
   const writes = usePrWrites(place);
   const acting = writes.get("act") ?? null;
   const commentBusy = writes.has("comment");
@@ -1492,11 +1808,39 @@ function PrDetail({
   const handBusy = handoff !== null;
   const commentDraft = drafts.read();
   const caps = capabilities.find((entry) => entry.forge === repo.forge)?.capabilities ?? null;
-  const hosts = useApp((state) => state.hosts);
+  const subject = prKey(repo, number);
+  /** What a read or an action has at this moment, whatever the page last drew. */
+  const live = useCallback(
+    (): ReadSource => ({ ...readsWith.current(), subject }),
+    [readsWith, subject],
+  );
+  /** Whether an answer still belongs here: neither the client nor the right to read it changed. */
+  const lands = useCallback(
+    (from: ReadSource) => {
+      const now = live();
+      return (
+        from.era === now.era &&
+        (from.client === null || now.client === null || from.client === now.client)
+      );
+    },
+    [live],
+  );
+  const source: ReadSource = { client: route.client, account: accountId, subject, era: refusals };
+  /** It was read on this visit. What it shows before that offers nothing. */
+  const fresh = header.read !== null && sameSource(header.read, source);
+  /** The newest that is known: the row can be ahead of an earlier visit, or behind it. */
+  const summary: ForgePrSummary | null = fresh
+    ? (pr?.summary ?? null)
+    : refused
+      ? null
+      : pr && !(seed && seed.updated_at > pr.summary.updated_at)
+        ? pr.summary
+        : seed;
+  const headBranch = summary?.head_branch;
   // The threads that may get this PR: the ones linked to it, wherever they
   // work, then the ones in its repository.
   const agentThreads = useMemo(() => {
-    const linked = linkedThreads
+    const linked = (linkedThreads ?? [])
       .map((link) => threads.find((thread) => thread.thread_id === link.thread_id))
       .filter((thread) => thread !== undefined);
     return [...new Set([...linked, ...repoThreads])];
@@ -1505,37 +1849,87 @@ function PrDetail({
   // branch. Any other thread works on something else: it is only offered.
   const agentThread = useMemo(() => {
     const byId = (id: string | undefined) => agentThreads.find((thread) => thread.thread_id === id);
-    const branch = pr?.summary.head_branch;
+    const branch = headBranch;
     return (
       byId(chosenThreadId ?? undefined) ??
       agentThreads.find((thread) =>
-        linkedThreads.some((link) => link.thread_id === thread.thread_id),
+        linkedThreads?.some((link) => link.thread_id === thread.thread_id),
       ) ??
       (branch && branch !== defaultBranch
         ? repoThreads.find((thread) => thread.branch === branch)
         : undefined) ??
       null
     );
-  }, [agentThreads, chosenThreadId, linkedThreads, repoThreads, defaultBranch, pr]);
+  }, [agentThreads, chosenThreadId, linkedThreads, repoThreads, defaultBranch, headBranch]);
 
-  const shownPr = useLatest(pr);
+  const shown = useLatest(fresh ? header : null);
+  // The commit and base the page knows of. A diff does not say what it is of, so
+  // one counts for a commit only when that commit was known as it was asked for
+  // and is still the one afterwards. The row's own is known from the start; without
+  // it, and for each later round, the pull request answers first.
+  const code: (Code & { forgeHead?: string | null }) | null = fresh
+    ? header.read && header.read.round === round
+      ? header.read
+      : null
+    : header.read === null && round === 1 && summary?.head_sha
+      ? { head: summary.head_sha, base: summary.base_branch, baseSha: null }
+      : null;
+  const codeNow = useLatest(code);
+  const codeKey = code && JSON.stringify([code.head, code.base, code.baseSha]);
+  const offerKey = code && JSON.stringify([code.head, code.base]);
+  const stamp = useCallback(
+    (of: Code | null = null): ReadStamp => ({
+      ...live(),
+      round: askedRound.current,
+      head: of?.head ?? null,
+      base: of?.base ?? null,
+      baseSha: of?.baseSha ?? null,
+    }),
+    [live],
+  );
+  const refusedHere = useRef(false);
+  /** This read, or the list's, was refused: nothing here stays. */
+  const drop = useCallback(() => {
+    setHeader(NOTHING);
+    setTalk(NOTHING);
+    setRun(NOTHING);
+    setChange(NOTHING);
+    setOffer(NOTHING);
+    setHistory(NOTHING);
+    setLinks(null);
+    setRefused(true);
+  }, []);
   useEffect(() => {
-    void detailNonce;
+    if (!ready) return;
     let cancelled = false;
     detailRead.current += 1;
     const read = detailRead.current;
-    const current = () => !cancelled && read === detailRead.current;
+    const from = stamp();
+    const current = () => !cancelled && read === detailRead.current && lands(from);
     setLoading(true);
-    // The first read gates the page; what a later one replaces stays on screen
-    // until it answers. Every tab owns its own request, so one failed request
-    // (a diff, a comment page) cannot hide the PR header and the checks.
-    api()
-      .getPr(repo, number, accountId)
+    // What a read replaces stays on screen until it answers, an error too. Every
+    // tab owns its own request, so one failed request (a diff, a comment page)
+    // cannot hide the PR header and the checks. The press that opened the page
+    // may have started the first one already.
+    const ahead = detailNonce === 0 ? store.current?.ahead.take(place) : null;
+    (ahead ?? api().getPr(repo, number, accountId))
       .then((detail) => {
         if (!current()) return;
-        const shown = takeHead.current ? undefined : shownPr.current?.summary.head_sha;
+        const { head_sha: forgeHead, base_branch: base } = detail.summary;
+        const pinned = takeHead.current ? undefined : shown.current?.value?.summary.head_sha;
         takeHead.current = false;
-        setPr(shown === undefined ? detail : atHead(detail, shown));
+        const value = pinned === undefined ? detail : atHead(detail, pinned);
+        setHeader({
+          value,
+          read: {
+            ...from,
+            head: value.summary.head_sha,
+            base,
+            baseSha: detail.base_sha,
+            forgeHead,
+          },
+        });
+        setRefused(false);
         setError(null);
         setInDoubt(false);
         setLoading(false);
@@ -1544,133 +1938,229 @@ function PrDetail({
         if (!current()) return;
         setError(errorMessage(cause));
         setLoading(false);
+        if (mayNotRead(cause)) {
+          // Not even what was read a moment ago stays, here or in memory.
+          drop();
+          refusedHere.current = true;
+          onRefused.current();
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, detailNonce]);
+  }, [api, repo, number, accountId, detailNonce, ready, place, stamp, lands, drop, onRefused]);
+  const [refusalsSeen] = useState(() => ({ count: refusals }));
+  const readAll = useLatest(() => retryPage());
+  useEffect(() => {
+    if (refusalsSeen.count === refusals) return;
+    refusalsSeen.count = refusals;
+    if (refusedHere.current) {
+      refusedHere.current = false;
+      return;
+    }
+    // The list behind the page was refused: this read says for itself whether it is.
+    drop();
+    readAll.current();
+  }, [refusals, refusalsSeen, drop]);
 
   // Linked threads are their own read: a forge failure there must not hide the
   // PR header, and the reverse lookup can lag without the page looking broken.
   useEffect(() => {
     void detailNonce;
+    if (!ready) return;
     let cancelled = false;
+    const by = getClient();
     frontApi()
       .prThreads(repo, number)
-      .then((links) => {
-        if (!cancelled) setLinkedThreads(links);
+      .then((list) => {
+        if (!cancelled) setLinks({ list, by });
       })
       .catch(() => {
-        if (!cancelled) setLinkedThreads([]);
+        if (!cancelled) setLinks({ list: [], by });
       });
     return () => {
       cancelled = true;
     };
-  }, [repo, number, detailNonce]);
+  }, [repo, number, detailNonce, ready]);
 
   useEffect(() => {
     void commentsNonce;
+    if (!ready) return;
     let cancelled = false;
+    const from = stamp();
     setCommentsLoading(true);
     api()
       .comments(repo, number, accountId)
       .then((page) => {
-        if (cancelled) return;
-        setComments(page);
+        if (cancelled || !lands(from)) return;
+        setTalk({ value: page, read: from });
         setCommentsError(null);
         setCommentsLoading(false);
       })
       .catch((cause: unknown) => {
-        if (cancelled) return;
+        if (cancelled || !lands(from)) return;
+        // Refused for this part alone, by a token without the scope for it.
+        if (mayNotRead(cause)) setTalk(NOTHING);
         setCommentsError(errorMessage(cause));
         setCommentsLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, commentsNonce]);
+  }, [api, repo, number, accountId, commentsNonce, ready, stamp, lands]);
 
   useEffect(() => {
     void checksNonce;
+    if (!ready) return;
     let cancelled = false;
     const generation = checksGeneration.current;
+    const from = stamp();
+    const current = () => !cancelled && generation === checksGeneration.current && lands(from);
     setChecksLoading(true);
-    setChecksError(null);
     api()
       .checks(repo, number, accountId)
       .then((result) => {
-        if (cancelled || generation !== checksGeneration.current) return;
-        setChecks(result);
+        if (!current()) return;
+        setRun({ value: result, read: { ...from, head: result.head_sha } });
+        setChecksError(null);
         setChecksLoading(false);
       })
       .catch((cause: unknown) => {
-        if (cancelled || generation !== checksGeneration.current) return;
+        if (!current()) return;
+        if (mayNotRead(cause)) setRun(NOTHING);
         setChecksError(errorMessage(cause));
         setChecksLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, checksNonce]);
+  }, [api, repo, number, accountId, checksNonce, ready, stamp, lands]);
 
+  // Checks of another commit than the header's say nothing about it.
+  const otherChecks =
+    fresh &&
+    run.read !== null &&
+    header.read !== null &&
+    sameCommit(header.read.head, header.read.forgeHead ?? null) &&
+    !sameCommit(run.read.head, header.read.head);
   useEffect(() => {
-    void diffNonce;
-    let cancelled = false;
-    setDiffInitialLoading(true);
-    setDiffError(null);
-    api()
-      .getDiff(repo, number, 1, null, accountId)
-      .then((diff) => {
-        if (cancelled) return;
-        setDiffPage(diff);
-        setDiffFiles(diff.files);
-        setDiffInitialLoading(false);
-      })
-      .catch((cause: unknown) => {
-        if (cancelled) return;
+    if (otherChecks) setChecksNonce((value) => value + 1);
+  }, [otherChecks]);
+
+  /** Counts the reads of the changed files, so a page asked for before a refresh is dropped. */
+  const diffRead = useRef(0);
+  const shownDiff = useLatest(change);
+  /** What the changed files were last asked for. */
+  const diffAsked = useRef<{ nonce: number; of: ReadStamp } | null>(null);
+  useEffect(() => {
+    void codeKey;
+    const of = codeNow.current;
+    if (!ready || !of) return;
+    // While the page shows an earlier commit than the forge has, a diff read now
+    // would be the newer one's. The person asks for that with "Show them".
+    if (of.forgeHead && of.head && !sameCommit(of.forgeHead, of.head)) return;
+    const from = stamp(of);
+    const asked = diffAsked.current;
+    if (
+      asked &&
+      asked.nonce === diffNonce &&
+      asked.of.round === from.round &&
+      sameSource(asked.of, from) &&
+      sameCode(asked.of, from)
+    ) {
+      return;
+    }
+    diffAsked.current = { nonce: diffNonce, of: from };
+    diffRead.current += 1;
+    const read = diffRead.current;
+    const current = () => read === diffRead.current && lands(from);
+    // As many pages as are on screen, so a refresh leaves nobody at the top.
+    const depth = shownDiff.current.value?.page.page ?? 1;
+    setDiffReading(true);
+    setDiffLoading(false);
+    void (async () => {
+      try {
+        let files: ForgeFileDiff[] = [];
+        let last: ForgeDiffPage | null = null;
+        do {
+          const next: ForgeDiffPage = await api().getDiff(
+            repo,
+            number,
+            (last?.page ?? 0) + 1,
+            null,
+            accountId,
+          );
+          if (!current()) return;
+          files = last ? mergeDiffPages(files, next) : next.files;
+          last = next;
+        } while (last.has_more && last.page < depth);
+        const page = last;
+        setChange((before) => ({
+          value: { page, files: sameFiles(before.value?.files ?? NO_FILES, files) },
+          read: from,
+        }));
+        setDiffError(null);
+      } catch (cause) {
+        if (!current()) return;
+        // Files stay only while they are known to be this commit's: from another
+        // one, another base or an earlier visit they would pass for it.
+        const { read: had } = shownDiff.current;
+        if (mayNotRead(cause) || !had || !sameSource(had, from) || !sameCode(had, from)) {
+          setChange(NOTHING);
+        }
         setDiffError(errorMessage(cause));
-        setDiffInitialLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, repo, number, accountId, diffNonce]);
+      }
+      setDiffReading(false);
+    })();
+  }, [api, repo, number, accountId, diffNonce, ready, codeKey, stamp, lands]);
+  useEffect(
+    () => () => {
+      diffRead.current += 1;
+      diffAsked.current = null;
+    },
+    [],
+  );
 
   useEffect(() => {
     void commitsNonce;
+    if (!ready) return;
     let cancelled = false;
+    const from = stamp();
     setCommitsLoading(true);
-    setCommitsError(null);
     api()
       .commits(repo, number, accountId)
       .then((commitList) => {
-        if (cancelled) return;
-        setCommits(commitList);
+        if (cancelled || !lands(from)) return;
+        setHistory({ value: commitList, read: from });
+        setCommitsError(null);
         setCommitsLoading(false);
       })
       .catch((cause: unknown) => {
-        if (cancelled) return;
+        if (cancelled || !lands(from)) return;
+        if (mayNotRead(cause)) setHistory(NOTHING);
         setCommitsError(errorMessage(cause));
         setCommitsLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, commitsNonce]);
+  }, [api, repo, number, accountId, commitsNonce, ready, stamp, lands]);
 
   // What the account can do depends on the head, the checks and the rules, so
   // it is read again after anything that may change it.
   useEffect(() => {
     void actionsNonce;
     void detailNonce;
-    if (!canAct) return;
+    void offerKey;
+    if (!canAct || !ready || !codeNow.current) return;
     let cancelled = false;
+    const from = stamp(codeNow.current);
     let retry: ReturnType<typeof setTimeout> | undefined;
     api()
       .prActions(repo, number, accountId)
       .then((result) => {
-        if (cancelled) return;
-        setActions(result);
+        if (cancelled || !lands(from)) return;
+        setOffer({ value: result, read: { ...from, head: result.head_sha, baseSha: null } });
         setActionless(false);
         setActionsError(null);
         // GitHub works mergeability out only once someone asks.
@@ -1690,7 +2180,19 @@ function PrDetail({
       cancelled = true;
       clearTimeout(retry);
     };
-  }, [api, repo, number, accountId, canAct, actionsNonce, detailNonce]);
+  }, [
+    api,
+    repo,
+    number,
+    accountId,
+    canAct,
+    actionsNonce,
+    detailNonce,
+    ready,
+    offerKey,
+    stamp,
+    lands,
+  ]);
 
   // Live checks: the daemon broadcasts a transient update when a watched PR's
   // checks change, so the side column never needs to poll. A real update is
@@ -1705,9 +2207,10 @@ function PrDetail({
     // Order account-specific reads by the notification that started them.
     // Only a successful update should invalidate the initial load.
     let latestRead = 0;
-    const show = (next: ForgeChecks) => {
+    const show = (next: ForgeChecks, from: ReadStamp) => {
+      if (!lands(from)) return;
       checksGeneration.current += 1;
-      setChecks(next);
+      setRun({ value: next, read: { ...from, head: next.head_sha } });
       setChecksError(null);
       setChecksLoading(false);
     };
@@ -1722,14 +2225,15 @@ function PrDetail({
       // A merge the checks held back may be possible now.
       setActionsNonce((value) => value + 1);
       if (ownUpdates) {
-        show(event.checks);
+        show(event.checks, stamp());
         return;
       }
       const read = ++latestRead;
+      const from = stamp();
       api()
         .checks(repo, number, accountId)
         .then((next) => {
-          if (!closed && read === latestRead) show(next);
+          if (!closed && read === latestRead) show(next, from);
         })
         .catch(() => {
           // What is on screen stays; its own request reports a failure.
@@ -1739,7 +2243,7 @@ function PrDetail({
       closed = true;
       stop?.();
     };
-  }, [route.client, api, repo, number, accountId, ownUpdates]);
+  }, [route.client, api, repo, number, accountId, ownUpdates, stamp, lands]);
 
   /** Reads what did not load, for a connection that is back. */
   const readMissing = useLatest(() => {
@@ -1762,38 +2266,104 @@ function PrDetail({
     });
   }, [route.client]);
 
+  // Another client for the same computer (a sign-in, a pairing) says so with
+  // its first handshake, not with a reconnect: everything is read again, at the
+  // commit there is now, and nothing the old one read is acted on.
+  const readFrom = useRef(route.client);
+  useEffect(() => {
+    if (!route.client || readFrom.current === route.client) return;
+    const replaced = readFrom.current !== null;
+    readFrom.current = route.client;
+    if (replaced) readAll.current();
+  }, [route.client]);
+
+  // What another visit starts with: what this client and account read, and
+  // nothing else. A state nobody could confirm is not kept.
+  const agrees = change.read && header.read && sameCode(change.read, header.read);
+  useEffect(() => {
+    const read = header.read;
+    const by = live();
+    if (!pr || !read || !sameSource(read, by) || route.client !== by.client) return;
+    seen.current = pr.summary;
+    if (inDoubt) {
+      memory?.forgetDetail(place);
+      return;
+    }
+    const mine = <T,>(part: Part<T>) =>
+      part.read && sameSource(part.read, read) ? part.value : null;
+    memory?.keepDetail(place, {
+      pr,
+      comments: posted(mine(talk)),
+      checks: mine(run),
+      commits: mine(history),
+      diff: agrees ? mine(change) : null,
+    });
+  }, [
+    header,
+    pr,
+    inDoubt,
+    talk,
+    run,
+    history,
+    change,
+    agrees,
+    memory,
+    place,
+    seen,
+    live,
+    route.client,
+  ]);
+  /** Ends an action. What was read before it says nothing about the pull request now. */
+  const endAct = (outcome: PrOutcome) => {
+    store.current?.forgetDetail(place);
+    endPrWrite(place, "act", outcome);
+  };
+
   // An answer is shown by the page that is open when it comes, which need not
   // be the one the write was sent from.
   const commentsReading = useLatest(commentsLoading);
   const [talkVersion, setTalkVersion] = useState(0);
-  usePrOutcomes(place, ({ pr: after, comments: change, read = [], doubt }, slot) => {
-    const shown = shownPr.current;
-    if (after && shown) {
+  /** Changes the conversation on screen; what it was read with stays. */
+  const sayHere = (edit: (page: ForgeCommentPage) => ForgeCommentPage) =>
+    setTalk((now) => (now.value ? { ...now, value: edit(now.value) } : now));
+  usePrOutcomes(place, ({ pr: after, comments: edit, read = [], doubt }, slot) => {
+    const now = shown.current;
+    if (after && now?.value && now.read?.round === askedRound.current) {
       detailRead.current += 1;
-      setPr(atHead(after, shown.summary.head_sha));
+      const { head_sha: head } = now.value.summary;
+      setHeader({
+        value: atHead(after, head),
+        read: {
+          ...now.read,
+          base: after.summary.base_branch,
+          baseSha: after.base_sha,
+          forgeHead: after.summary.head_sha,
+        },
+      });
       setError(null);
       setInDoubt(false);
       setLoading(false);
       // What could be done with an open one says nothing about a closed one.
-      if (after.summary.state !== shown.summary.state) setActions(null);
+      if (after.summary.state !== now.value.summary.state) setOffer(NOTHING);
     } else if (after || read.includes("pr")) {
       setDetailNonce((value) => value + 1);
     }
     if (doubt) setInDoubt(true);
-    if (change) setComments((current) => (current ? change(current) : current));
+    if (edit) sayHere(edit);
     // A list asked for before the write may arrive without it.
-    if (read.includes("comments") || (change && commentsReading.current)) {
+    if (read.includes("comments") || (edit && commentsReading.current)) {
       setCommentsNonce((value) => value + 1);
     }
     // Several requests at the forge, and a comment changes nothing in them.
     if (slot === "act") setActionsNonce((value) => value + 1);
     // What was posted here can be edited once the discussion is read again.
-    else if (change) setTalkVersion((value) => value + 1);
+    else if (edit) setTalkVersion((value) => value + 1);
   });
 
   /** Everything again, at the head the forge has now: the person asked. */
   const retryPage = () => {
     takeHead.current = true;
+    setRound((value) => value + 1);
     setDetailNonce((value) => value + 1);
     setCommentsNonce((value) => value + 1);
     setChecksNonce((value) => value + 1);
@@ -1809,6 +2379,7 @@ function PrDetail({
   const refreshInPlace = useCallback((code: boolean) => {
     if (code) {
       takeHead.current = true;
+      setRound((value) => value + 1);
       setCommitsNonce((value) => value + 1);
       setDiffNonce((value) => value + 1);
     }
@@ -1817,7 +2388,7 @@ function PrDetail({
   }, []);
   const onHeadMoved = useCallback(
     (ours: boolean) => {
-      const theirs = !ours && shownPr.current?.summary.state !== "merged";
+      const theirs = !ours && shown.current?.value?.summary.state !== "merged";
       // Someone else's commits wait for Show them. A daemon without the side
       // column's actions has no such button, so the page says it and shows them.
       if (theirs && panel) {
@@ -1844,29 +2415,33 @@ function PrDetail({
     // An approval or a resolved conversation can be what a merge waited for.
     setActionsNonce((value) => value + 1);
   }, []);
-  const discussionAccount = pr && caps?.pull_request_review ? accountId : null;
+  const discussionAccount = fresh && caps?.pull_request_review ? accountId : null;
   const discussion = usePrDiscussion({
     repo,
     number,
     accountId: discussionAccount,
+    account: accountId,
     signal: `${pr?.summary.head_sha ?? ""} ${pr?.summary.state ?? ""} ${commentsNonce} ${talkVersion}`,
+    stamp,
+    allow: (write) => may(writeAct(write)),
     onWritten: onDiscussionWritten,
   });
-  const draftReview = useDraftReview(prKey(repo, number));
+  const draftReview = useDraftReview(prKey(repo, number), accountId);
   /**
    * Sends one action for the commit this page shows. The daemon refuses it
    * when the head has moved; the next read of the actions then says so.
    */
   const act = async (action: ForgePrAction) => {
-    const seen = pr?.summary.head_sha;
-    if (!seen || !beginPrWrite(place, "act", actingName(action))) return;
+    const seenHead = pr?.summary.head_sha;
+    if (!seenHead || !may(action.type === "resolve_thread" ? "resolve" : "decide")) return;
+    if (!beginPrWrite(place, "act", actingName(action))) return;
     const words = action.type === "review" ? action.body : "";
     const settle = words === "" ? undefined : drafts.send(words);
     // Only these can leave the pull request merged, closed or open.
     const changesState = action.type !== "review" && action.type !== "resolve_thread";
     let outcome: PrOutcome = {};
     try {
-      const { pr: after, notice } = await api().actOnPr(repo, number, seen, action, accountId);
+      const { pr: after, notice } = await api().actOnPr(repo, number, seenHead, action, accountId);
       if (action.type === "resolve_thread") {
         outcome = {
           comments: (page) => ({
@@ -1920,21 +2495,22 @@ function PrDetail({
         variant: "error",
       });
     } finally {
-      endPrWrite(place, "act", outcome);
+      endAct(outcome);
     }
   };
 
   const startOnPr = () => {
-    const seen = pr?.summary.head_sha;
-    if (!pr || !seen || !startIn) return;
+    const seenHead = pr?.summary.head_sha;
+    if (!pr || !seenHead || !startIn || !may("start")) return;
     openNewThread({
-      ...startIn,
+      host: startIn.host,
+      workspace: startIn.workspace,
       carry: {
         text: t("start.prompt"),
         pull: {
           repo,
           number,
-          headSha: seen,
+          headSha: seenHead,
           title: pr.summary.title,
           ...(frontAccount.id ? { accountId: frontAccount.id } : {}),
         },
@@ -1944,12 +2520,13 @@ function PrDetail({
   };
 
   const rerunFailed = async () => {
-    if (!beginPrWrite(place, "rerun")) return;
+    if (!may("rerun") || !beginPrWrite(place, "rerun")) return;
     const generation = checksGeneration.current;
+    const from = stamp();
     try {
       const result = await api().rerunChecks(repo, number, accountId);
-      if (generation !== checksGeneration.current) return;
-      setChecks(result);
+      if (generation !== checksGeneration.current || !lands(from)) return;
+      setRun({ value: result, read: { ...from, head: result.head_sha } });
       pushToast({ title: t("toast.rerunStarted"), variant: "success" });
     } catch (cause) {
       if (generation !== checksGeneration.current) return;
@@ -1963,43 +2540,174 @@ function PrDetail({
     }
   };
 
+  /** The forge has other commits than the page shows, so a page of the diff would be theirs. */
+  const behind = () => {
+    const { header: at, actions: may } = asIs.current.reads;
+    return [at?.forgeHead, may?.head].some((head) => !!head && !sameCommit(head, at?.head ?? null));
+  };
   const loadMoreDiff = async () => {
-    if (!diffPage?.has_more || diffLoading) return;
+    if (!diffPage?.has_more || diffLoading || diffReading || behind()) return;
+    const read = diffRead.current;
+    const of = change.read;
     setDiffLoading(true);
     try {
       const next = await api().getDiff(repo, number, diffPage.page + 1, null, accountId);
-      setDiffPage(next);
-      setDiffFiles((current) => mergeDiffPages(current, next));
+      if (read !== diffRead.current || (of && !lands(of))) return;
+      if (behind()) {
+        setDiffLoading(false);
+        return;
+      }
+      setChange((before) =>
+        before.value
+          ? { ...before, value: { page: next, files: mergeDiffPages(before.value.files, next) } }
+          : before,
+      );
     } catch (cause) {
+      if (read !== diffRead.current) return;
       pushToast({
         title: t("toast.diffMoreFailed"),
-        description: cause instanceof Error ? cause.message : String(cause),
+        description: errorMessage(cause),
         variant: "error",
       });
-    } finally {
-      setDiffLoading(false);
     }
+    setDiffLoading(false);
   };
 
+  const labels = pr?.labels ?? NO_LABELS;
+  /** The commit a review started here is of. */
+  const reviewHead = fresh ? (pr?.summary.head_sha ?? null) : null;
+  const draftsByPath = useMemo(() => {
+    const byPath = new Map<string, DraftComment[]>();
+    for (const comment of draftReview.review.comments) {
+      byPath.set(comment.path, [...(byPath.get(comment.path) ?? []), comment]);
+    }
+    return byPath;
+  }, [draftReview.review.comments]);
+  // ---- What was typed and is not finished ----
+  const filesHead = change.read?.head ?? null;
+  const unfinished = useKeptLines(discussion.scope);
+  const unfinishedByPath = useMemo(() => {
+    const byPath = new Map<string, KeptLine[]>();
+    for (const line of unfinished) {
+      // A new comment belongs to the commit it was typed on, and to no other.
+      if (line.what === NEW && !sameCommit(line.head, filesHead)) continue;
+      byPath.set(line.path, [...(byPath.get(line.path) ?? []), line]);
+    }
+    return byPath;
+  }, [unfinished, filesHead]);
+  /** Where words that were typed belong now; what has no place is listed, not moved. */
+  const placeOfText = (item: KeptText): KeptPlace => {
+    const files = change.read || diffError ? diffFiles : null;
+    const onScreen = (path: string, on: (row: PatchRow) => boolean): KeptPlace => {
+      // Still being read: nothing is said to be gone.
+      if (!files) return "here";
+      if (!change.value) return "unread";
+      const file = files.find((candidate) => candidate.path === path);
+      if (!file) return diffPage?.has_more ? "later" : "gone";
+      return rowsOf(file).some(on) ? "here" : "gone";
+    };
+    // The conversation did not load at all, so nothing typed in it has its box.
+    const noTalk: KeptPlace = !comments && commentsError ? "unread" : "here";
+    switch (item.kind) {
+      case "line": {
+        const { line } = item;
+        if (line.what === NEW) {
+          if (files && filesHead && !sameCommit(line.head, filesHead)) return "gone";
+          return onScreen(line.path, (row) => isOnRow(line, row));
+        }
+        const comment = draftReview.review.comments.find(({ id }) => id === line.what);
+        return comment ? onScreen(comment.path, (row) => isAt(comment, row)) : "gone";
+      }
+      case "drafted":
+        // The review itself lists them, wherever one can be opened.
+        return discussion.tools?.verdicts.length === 0
+          ? onScreen(item.comment.path, (row) => isAt(item.comment, row))
+          : "here";
+      case "reply":
+        if (!talk.read) return noTalk;
+        return comments?.threads.some(({ thread_id: id }) => id === item.thread) ? "here" : "gone";
+      case "edit": {
+        const id = item.subject.split(":").slice(1).join(":");
+        const all = [
+          ...(comments?.comments ?? []),
+          ...(comments?.threads.flatMap((thread) => thread.comments) ?? []),
+        ];
+        if (id === "") return "here";
+        if (!talk.read) return noTalk;
+        return all.some((comment) => comment.comment_id === id) ? "here" : "gone";
+      }
+      case "comment":
+        return noTalk;
+      default:
+        return "here";
+    }
+  };
+  const keptTexts = (
+    <KeptTexts
+      account={accountId}
+      repo={repo}
+      number={number}
+      placeOf={placeOfText}
+      onOpenFile={(path) => openFile(path)}
+    />
+  );
+  // ---- What may be done now. One question, asked of what was really read ----
+  const frontNow = links?.by ?? null;
+  const linked = linkedThreads?.some((link) => link.thread_id === agentThread?.thread_id) ?? false;
+  const boundBy = linked ? frontNow : (readBy.get(agentThread?.workspace_path ?? "") ?? null);
+  const by = (client: ReinClient | null): ReadStamp => ({
+    ...source,
+    client,
+    round,
+    head: null,
+    base: null,
+    baseSha: null,
+  });
+  const reads: PrReads = {
+    header: header.read,
+    ...(offer.value ? { actions: offer.read } : {}),
+    ...(change.value ? { diff: change.read } : {}),
+    ...(run.value ? { checks: run.read } : {}),
+    ...(talk.value ? { comments: talk.read } : {}),
+    ...(discussion.tools ? { tools: discussion.read } : {}),
+    ...(agentThread ? { thread: by(boundBy) } : {}),
+    // A project comes from the computer's own live list; a thread's folder is
+    // one whose remotes were read.
+    ...(startIn
+      ? { folder: by(startIn.from === null ? getClient() : (readBy.get(startIn.from) ?? null)) }
+      : {}),
+  };
+  /** For drawing: the page as it is on screen. */
+  const can = (what: PrAct) =>
+    mayAct(what, reads, { ...source, front: getClient(), round, doubt: inDoubt });
+  /** For sending: the same question, about this very moment. */
+  const asIs = useLatest({ reads, round, inDoubt });
+  const may = (what: PrAct) =>
+    mayAct(what, asIs.current.reads, {
+      ...live(),
+      front: getClient(),
+      round: asIs.current.round,
+      doubt: asIs.current.inDoubt,
+    });
   const revision = pr ? prRevision(pr.summary) : "";
   const viewed = useViewedFiles(prKey(repo, number), revision);
   const jumpToFile = useDiffJump({
-    active: tab === "files" && diffError === null,
+    active: tab === "files" && (diffError === null || change.value !== null),
     page: diffPage?.page ?? 0,
     hasMore: diffPage?.has_more ?? false,
-    loading: diffInitialLoading || diffLoading,
+    loading: diffReading || diffLoading,
     loadMore: loadMoreDiff,
   });
   const openFile = (path: string) => {
     viewed.setOpen(path, true);
-    setTab("files");
+    onTab("files");
     jumpToFile(path);
   };
 
   const submitReply = async (thread: ForgeReviewThread) => {
     const id = thread.thread_id;
     const body = drafts.read(id).trim();
-    if (!body || !beginPrWrite(place, `reply:${id}`)) return;
+    if (!body || !may("reply") || !beginPrWrite(place, `reply:${id}`)) return;
     const temporaryId = `tmp_${Date.now()}`;
     const inThread =
       (change: (items: ForgeReviewThread["comments"]) => ForgeReviewThread["comments"]) =>
@@ -2009,7 +2717,7 @@ function PrDetail({
           item.thread_id === id ? { ...item, comments: change(item.comments) } : item,
         ),
       });
-    const shown = inThread((items) => [
+    const added = inThread((items) => [
       ...items,
       {
         comment_id: temporaryId,
@@ -2025,7 +2733,7 @@ function PrDetail({
         in_reply_to: thread.comments.at(-1)?.comment_id ?? null,
       },
     ]);
-    setComments((current) => (current ? shown(current) : current));
+    sayHere(added);
     const settle = drafts.send(body, id);
     let outcome: PrOutcome = {};
     try {
@@ -2060,7 +2768,8 @@ function PrDetail({
 
   const submitComment = async () => {
     const body = commentDraft.trim();
-    if (!body || !comments || acting !== null || !beginPrWrite(place, "comment")) return;
+    if (!body || acting !== null || !may("comment")) return;
+    if (!beginPrWrite(place, "comment")) return;
     const temporaryId = `tmp_${Date.now()}`;
     const optimistic: ForgeComment = {
       comment_id: temporaryId,
@@ -2070,7 +2779,7 @@ function PrDetail({
       updated_at: null,
       web_url: null,
     };
-    setComments({ ...comments, comments: appendComment(comments.comments, optimistic) });
+    sayHere((page) => ({ ...page, comments: appendComment(page.comments, optimistic) }));
     const settle = drafts.send(body);
     let outcome: PrOutcome = {};
     try {
@@ -2108,6 +2817,7 @@ function PrDetail({
       });
       return;
     }
+    if (!may(thread ? "handConversation" : "hand")) return;
     if (!beginPrWrite(place, "hand", thread?.thread_id ?? "general")) return;
     try {
       const result = await frontApi().handToAgent(
@@ -2143,76 +2853,64 @@ function PrDetail({
     }
   };
 
-  // Once it was read it stays on screen, whatever a later read says.
-  if (!pr && loading) {
-    return (
-      <main className="q-main" aria-label={t("detail.label")}>
-        <PhoneBackBar label={t("title")} ariaLabel={t("detail.back")} onBack={onBack} />
-        <header className="q-page-head q-pr-head">
-          <div className="q-skel-wait flex flex-1 flex-col gap-2" aria-hidden="true">
-            <Skeleton width={320} height={16} />
-            <Skeleton width={180} height={9} />
-          </div>
-        </header>
-        <LoadingState className="q-page" label={t("loading")}>
-          <div style={{ maxWidth: 860, margin: "0 auto", padding: "24px 32px" }}>
-            <SkeletonText lines={4} />
-            <TabSkeleton kind="comments" />
-          </div>
-        </LoadingState>
-      </main>
-    );
-  }
-
-  if (!pr) {
-    return (
-      <main className="q-main" aria-label={t("detail.label")}>
-        <div className="q-page">
-          <div className="q-center-empty">
-            <div className="q-empty w-105">
-              <CircleAlertIcon className="q-icon s22 q-danger" strokeWidth={1.5} aria-hidden />
-              <h3>{t("detail.failed")}</h3>
-              <p>{error ?? t("detail.noDetail")}</p>
-              <div className="flex gap-1.5 justify-center">
-                <button type="button" className="q-btn secondary" onClick={onBack}>
-                  {t("detail.back")}
-                </button>
-                <button type="button" className="q-btn secondary" onClick={retryPage}>
-                  {t("common:retry")}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </main>
-    );
-  }
-
   const state = inDoubt
     ? ({ label: t("detail.stateUnknown"), tone: "" } as const)
-    : stateLabel(pr.summary.state);
-  const mergeable = inDoubt ? null : mergeableLabel(pr.mergeable);
-  const unresolved = comments?.threads.filter((thread) => !thread.resolved).length ?? 0;
-  const passed = checks?.passed ?? 0;
-  const total = checks?.total ?? 0;
-  const moved = actions !== null && actions.head_sha !== pr.summary.head_sha;
-  // Nothing is offered for commits the page does not show.
-  const offered = panel && !moved && !inDoubt ? actions : null;
-  const reasonWords = { forge: forgeLabel(repo.forge), base: pr.summary.base_branch };
+    : summary && stateLabel(summary.state);
+  // What an earlier visit read of these is not what holds now.
+  const mergeable = inDoubt || !fresh || !pr ? null : mergeableLabel(pr.mergeable);
+  const talkCount = comments
+    ? comments.comments.length + comments.threads.filter((thread) => !thread.resolved).length
+    : null;
+  /** The person was told of newer commits, and the page shows the ones before. */
+  const moved =
+    fresh &&
+    offer.read !== null &&
+    header.read?.round === round &&
+    offer.read.round === round &&
+    sameSource(offer.read, source) &&
+    !sameCommit(offer.read.head, header.read.head);
+  // What the account may do with the state on screen. Whether it can be done
+  // now is `can`'s to say: the buttons stay, and wait.
+  const offered = panel && fresh && !moved && !inDoubt ? actions : null;
+  const reasonWords = { forge: forgeLabel(repo.forge), base: summary?.base_branch ?? "" };
   const resolveBlock = offered ? blockReason(offered.resolve_threads.block, reasonWords) : null;
   const startBlock = offered
     ? (blockReason(offered.start.block, reasonWords) ??
       handoffNeeds ??
       (startIn ? null : t("start.needsProject")))
     : null;
+  const deciding = can("decide");
+  /** The lines on screen are of the commit in the header. */
+  const lines = can("lines");
+  /** Nothing but its row is known, and the read failed. */
+  const failed = !pr && error !== null;
   /** The discussion's own tools know this conversation, and say so per thread. */
   const resolvesItself = ({ thread_id: id }: ForgeReviewThread) =>
     discussion.tools !== null &&
     (discussion.tools.resolvable_threads.includes(id) ||
       discussion.tools.reopenable_threads.includes(id));
 
+  const opened = !pr
+    ? null
+    : isNow(pr.created_at)
+      ? t("detail.openedByNow", { author: pr.summary.author })
+      : t("detail.openedBy", {
+          author: pr.summary.author,
+          when: formatRelativeTime(pr.created_at),
+        });
+  const onForge = t("detail.onForge", {
+    repo: `${repo.owner}/${repo.repo}`,
+    forge: forgeLabel(repo.forge),
+  });
+  /** A word of the header that only the pull request itself says. */
+  const unknown = (width: number) => (
+    <span className="q-pr-blank q-skel-wait">
+      <Skeleton width={width} height={9} />
+    </span>
+  );
+
   return (
-    <main className="q-main" aria-label={t("detail.label")}>
+    <main ref={page} className="q-main q-pr-page" tabIndex={-1} aria-label={t("detail.label")}>
       {isPhone ? (
         <div className="q-ph-nav">
           <PhoneBackButton label={t("title")} ariaLabel={t("detail.back")} onClick={onBack} />
@@ -2239,41 +2937,39 @@ function PrDetail({
               <span aria-current="page">#{number}</span>
             </nav>
           )}
-          <SubjectTitle
-            discussion={discussion}
-            title={pr.summary.title}
-            number={number}
-            style={isPhone ? undefined : { fontSize: 16, lineHeight: "22px" }}
-          />
-          {isPhone ? (
+          {summary ? (
+            <SubjectTitle
+              discussion={discussion}
+              title={summary.title}
+              number={number}
+              style={isPhone ? undefined : { fontSize: 16, lineHeight: "22px" }}
+            />
+          ) : (
+            <h1 style={isPhone ? undefined : { fontSize: 16, lineHeight: "22px" }}>
+              {failed ? null : unknown(280)} <span className="q-faint font-normal">#{number}</span>
+            </h1>
+          )}
+          {!summary && failed ? null : isPhone ? (
             // On a phone the line flows as text. Each "·" is held to the item
             // before it by a no-break space, so a wrapped line never starts
             // with a separator.
             <p className="q-muted q-pr-meta-flow">
-              <span className={`q-badge ${state.tone}`}>{state.label}</span>{" "}
-              <span className="mono">{pr.summary.head_branch}</span>
-              {"\u00a0→ "}
-              <span className="mono">{pr.summary.base_branch}</span>
+              {summary && state ? (
+                <>
+                  <span className={`q-badge ${state.tone}`}>{state.label}</span>{" "}
+                  <span className="mono">{summary.head_branch}</span>
+                  {"\u00a0→ "}
+                  <span className="mono">{summary.base_branch}</span>
+                </>
+              ) : (
+                unknown(180)
+              )}
               {[
-                ["commits", t("detail.commits", { count: pr.commits })],
-                [
-                  "opened",
-                  isNow(pr.created_at)
-                    ? t("detail.openedByNow", { author: pr.summary.author })
-                    : t("detail.openedBy", {
-                        author: pr.summary.author,
-                        when: formatRelativeTime(pr.created_at),
-                      }),
-                ],
-                [
-                  "forge",
-                  t("detail.onForge", {
-                    repo: `${repo.owner}/${repo.repo}`,
-                    forge: forgeLabel(repo.forge),
-                  }),
-                ],
+                ["commits", pr ? t("detail.commits", { count: pr.commits }) : unknown(56)],
+                ["opened", opened ?? unknown(150)],
+                ["forge", onForge],
               ].map(([key, item]) => (
-                <span key={key}>
+                <span key={key as string}>
                   {"\u00a0· "}
                   {item}
                 </span>
@@ -2281,45 +2977,42 @@ function PrDetail({
             </p>
           ) : (
             <div className="q-muted q-pr-meta">
-              <span className={`q-badge ${state.tone}`} style={{ height: 18 }}>
-                {state.label}
-              </span>
-              <span className="mono text-xs">{pr.summary.head_branch}</span> →{" "}
-              <span className="mono text-xs">{pr.summary.base_branch}</span> ·{" "}
-              {t("detail.commits", { count: pr.commits })} ·{" "}
-              {isNow(pr.created_at)
-                ? t("detail.openedByNow", { author: pr.summary.author })
-                : t("detail.openedBy", {
-                    author: pr.summary.author,
-                    when: formatRelativeTime(pr.created_at),
-                  })}{" "}
-              ·{" "}
-              {t("detail.onForge", {
-                repo: `${repo.owner}/${repo.repo}`,
-                forge: forgeLabel(repo.forge),
-              })}
+              {summary && state ? (
+                <>
+                  <span className={`q-badge ${state.tone}`} style={{ height: 18 }}>
+                    {state.label}
+                  </span>
+                  <span className="mono text-xs">{summary.head_branch}</span> →{" "}
+                  <span className="mono text-xs">{summary.base_branch}</span> ·{" "}
+                </>
+              ) : (
+                <>{unknown(220)} · </>
+              )}
+              {pr ? t("detail.commits", { count: pr.commits }) : unknown(56)} ·{" "}
+              {opened ?? unknown(150)} · {onForge}
             </div>
           )}
           <RouteNote route={route} />
         </div>
-        {account && caps?.pull_request_actions ? (
+        {fresh && pr && account && caps?.pull_request_actions ? (
           <StackMenu
             summary={pr.summary}
             accountId={account.account_id}
+            allow={() => may("stack")}
             onOpenPr={onOpenPr}
             onChanged={() => refreshInPlace(true)}
           />
         ) : null}
-        {account && caps?.pull_request_actions ? (
+        {fresh && pr && account && caps?.pull_request_actions ? (
           <PrActions
             summary={pr.summary}
             accountId={account.account_id}
             signal={`${pr.summary.updated_at} ${pr.summary.state} ${checks?.state ?? ""}`}
             {...(panel ? { elsewhere: PANEL_ACTIONS } : {})}
-            held={acting !== null || inDoubt}
-            begin={(action) => beginPrWrite(place, "act", action)}
+            held={acting !== null || !can("lifecycle")}
+            begin={(action) => may("lifecycle") && beginPrWrite(place, "act", action)}
             end={(action, cause) =>
-              endPrWrite(place, "act", {
+              endAct({
                 read: ["pr"],
                 ...(CHANGES_STATE.has(action) && !(cause && wasRefused(cause))
                   ? { doubt: true }
@@ -2331,63 +3024,85 @@ function PrDetail({
             onOpenPr={onOpenPr}
           />
         ) : null}
-        <a
-          className="q-btn secondary"
-          href={pr.summary.web_url}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <ExternalLinkIcon className="q-icon s14" aria-hidden />
-          {t("detail.openOn", { forge: forgeLabel(repo.forge) })}
-        </a>
+        {summary ? (
+          <a
+            className="q-btn secondary"
+            href={summary.web_url}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <ExternalLinkIcon className="q-icon s14" aria-hidden />
+            {t("detail.openOn", { forge: forgeLabel(repo.forge) })}
+          </a>
+        ) : null}
       </header>
 
+      {/* Named here, beside what is busy: the frame's own bars say nothing. */}
+      {pr || failed ? null : <LoadingAnnouncement label={t("loading")} />}
       <div className="q-page">
-        {error && !loading ? (
+        {error && pr ? (
           <p className="q-pr-stale" role="alert">
             {t("detail.notRead", { number })} {error}{" "}
-            <button
-              type="button"
+            <ActButton
               className="q-link"
+              busy={loading}
               onClick={() => setDetailNonce((value) => value + 1)}
             >
               {t("common:retry")}
-            </button>
+            </ActButton>
           </p>
         ) : null}
-        <div className="q-pr-cols">
+        {failed ? (
+          <div className="q-center-empty">
+            <div className="q-empty w-105">
+              <CircleAlertIcon className="q-icon s22 q-danger" strokeWidth={1.5} aria-hidden />
+              <h3>{t("detail.failed")}</h3>
+              <p>{error}</p>
+              <div className="flex gap-1.5 justify-center">
+                <button type="button" className="q-btn secondary" onClick={onBack}>
+                  {t("detail.back")}
+                </button>
+                <ActButton className="q-btn secondary" busy={loading} onClick={retryPage}>
+                  {t("common:retry")}
+                </ActButton>
+              </div>
+              {/* The words only, and nothing of where they were typed. */}
+              <KeptTexts account={accountId} repo={repo} number={number} />
+            </div>
+          </div>
+        ) : null}
+        <div className="q-pr-cols" hidden={failed}>
           <div className="q-pr-main">
             <Tabs
               className="mb-5 border-b border-border"
               value={tab}
               onValueChange={(value) => {
-                if (value) setTab(value as typeof tab);
+                if (value) onTab(value as PrTab);
               }}
             >
               <TabsList aria-label={t("tabs.label")} className="-mb-px gap-5 overflow-x-auto">
                 <TabsTab value="conversation">
                   {t("tabs.conversation")}
-                  <TabsCount>
-                    {formatNumber((comments?.comments.length ?? 0) + unresolved)}
-                  </TabsCount>
+                  <Count value={talkCount} />
                 </TabsTab>
                 <TabsTab value="guide">{t("tabs.guide")}</TabsTab>
                 <TabsTab value="commits">
                   {t("tabs.commits")}
-                  <TabsCount>{formatNumber(commits?.commits.length ?? pr.commits)}</TabsCount>
+                  <Count value={commits?.commits.length ?? pr?.commits ?? null} />
                 </TabsTab>
                 <TabsTab value="checks">
                   {t("tabs.checks")}
-                  <TabsCount>{formatNumber(total)}</TabsCount>
+                  <Count value={checks?.total ?? null} />
                 </TabsTab>
                 {caps?.pull_request_artifacts ? (
                   <TabsTab value="artifacts">{t("tabs.artifacts")}</TabsTab>
                 ) : null}
                 <TabsTab value="files">
                   {t("tabs.files")}
-                  <TabsCount title={pr.changed_files_known ? undefined : t("tabs.filesUnknown")}>
-                    {pr.changed_files_known ? formatNumber(pr.changed_files) : "—"}
-                  </TabsCount>
+                  <Count
+                    value={!pr ? null : pr.changed_files_known ? pr.changed_files : "—"}
+                    title={!pr || pr.changed_files_known ? undefined : t("tabs.filesUnknown")}
+                  />
                 </TabsTab>
               </TabsList>
             </Tabs>
@@ -2396,28 +3111,45 @@ function PrDetail({
               <>
                 <div className="q-cmt" style={{ paddingTop: 0 }}>
                   <div className="q-cmt-h">
-                    <EntityAvatar
-                      seed={userSeed(pr.summary.author)}
-                      kind="user"
-                      label={pr.summary.author}
-                      size={18}
-                    />
-                    <b>{pr.summary.author}</b> · {formatAge(pr.created_at)}
+                    {summary ? (
+                      <>
+                        <EntityAvatar
+                          seed={userSeed(summary.author)}
+                          kind="user"
+                          label={summary.author}
+                          size={18}
+                        />
+                        <b>{summary.author}</b>
+                      </>
+                    ) : (
+                      <>
+                        <Skeleton shape="circle" width={18} height={18} />
+                        {unknown(80)}
+                      </>
+                    )}{" "}
+                    · {pr ? formatAge(pr.created_at) : unknown(28)}
                   </div>
-                  <SubjectText
-                    discussion={discussion}
-                    subject={{ type: "pull_request" }}
-                    text={pr.body}
-                    empty={<p className="q-faint">{t("conversation.noDescription")}</p>}
-                  />
+                  {pr ? (
+                    <SubjectText
+                      discussion={discussion}
+                      subject={{ type: "pull_request" }}
+                      text={pr.body}
+                      empty={<p className="q-faint">{t("conversation.noDescription")}</p>}
+                    />
+                  ) : (
+                    <div className="q-skel-wait" aria-busy="true">
+                      <SkeletonText lines={4} />
+                    </div>
+                  )}
                 </div>
 
-                {!comments && commentsLoading ? (
+                {!comments && !commentsError ? (
                   <TabLoading kind="comments" label={t("conversation.loading")} />
                 ) : !comments && commentsError ? (
                   <TabError
                     title={t("conversation.failed")}
                     message={commentsError}
+                    busy={commentsLoading}
                     onRetry={() => setCommentsNonce((value) => value + 1)}
                   />
                 ) : (
@@ -2470,7 +3202,10 @@ function PrDetail({
                             <span className="q-faint">· {t("conversation.outdated")}</span>
                           ) : null}
                         </div>
-                        <ThreadQuote thread={thread} files={diffFiles} />
+                        <ThreadQuote
+                          file={diffFiles.find((file) => file.path === thread.path)}
+                          line={thread.line}
+                        />
                         {thread.comments.map((comment) => (
                           <div className="mb-2.5" key={comment.comment_id}>
                             <div className="q-cmt-h" style={{ marginBottom: 2 }}>
@@ -2515,23 +3250,31 @@ function PrDetail({
                               aria-label={t("conversation.replyLabel", { path: thread.path })}
                             />
                             <div className="q-cmt-a">
-                              <button
-                                type="button"
+                              <ActButton
                                 className="q-btn primary"
+                                busy={writes.has(`reply:${thread.thread_id}`)}
                                 disabled={
-                                  drafts.read(thread.thread_id).trim() === "" ||
-                                  writes.has(`reply:${thread.thread_id}`)
+                                  !can("reply") || drafts.read(thread.thread_id).trim() === ""
                                 }
                                 onClick={() => void submitReply(thread)}
                               >
-                                {writes.has(`reply:${thread.thread_id}`)
-                                  ? t("conversation.sendingReply")
-                                  : t("conversation.sendReply")}
-                              </button>
+                                <SwapLabel
+                                  on={writes.has(`reply:${thread.thread_id}`) ? 1 : 0}
+                                  labels={[
+                                    t("conversation.sendReply"),
+                                    t("conversation.sendingReply"),
+                                  ]}
+                                />
+                              </ActButton>
                               <button
                                 type="button"
                                 className="q-btn ghost"
-                                onClick={() => {
+                                onClick={(event) => {
+                                  // The box goes away with the focus in it.
+                                  event.currentTarget
+                                    .closest(".q-cmt")
+                                    ?.querySelector<HTMLElement>("[data-reply]")
+                                    ?.focus({ preventScroll: true });
                                   setReplyOpen((current) => ({
                                     ...current,
                                     [thread.thread_id]: false,
@@ -2548,6 +3291,7 @@ function PrDetail({
                           <button
                             type="button"
                             className="q-btn secondary"
+                            data-reply
                             onClick={() =>
                               setReplyOpen((current) => ({ ...current, [thread.thread_id]: true }))
                             }
@@ -2558,10 +3302,14 @@ function PrDetail({
                           {resolvesItself(thread) ? (
                             <ResolveThread discussion={discussion} threadId={thread.thread_id} />
                           ) : offered && offered.resolve_threads.block !== "not_applicable" ? (
-                            <button
-                              type="button"
+                            <ActButton
                               className="q-btn secondary"
-                              disabled={acting !== null || !offered.resolve_threads.available}
+                              busy={acting === `thread:${thread.thread_id}`}
+                              disabled={
+                                !can("resolve") ||
+                                acting !== null ||
+                                !offered.resolve_threads.available
+                              }
                               aria-describedby={resolveBlock ? resolveWhy : undefined}
                               onClick={() =>
                                 void act({
@@ -2571,15 +3319,16 @@ function PrDetail({
                                 })
                               }
                             >
-                              {thread.resolved
-                                ? t("conversation.unresolve")
-                                : t("conversation.resolve")}
-                            </button>
+                              <SwapLabel
+                                on={thread.resolved ? 1 : 0}
+                                labels={[t("conversation.resolve"), t("conversation.unresolve")]}
+                              />
+                            </ActButton>
                           ) : null}
-                          <button
-                            type="button"
+                          <ActButton
                             className="q-btn secondary"
-                            disabled={handBusy || !agentThread || handoffNeeds !== null}
+                            busy={handoff === thread.thread_id}
+                            disabled={!can("handConversation") || handBusy || handoffNeeds !== null}
                             title={
                               handoffNeeds ??
                               (agentThread
@@ -2591,95 +3340,107 @@ function PrDetail({
                             onClick={() => void handToAgent(thread)}
                           >
                             <HandIcon className="q-icon s14" aria-hidden />
-                            {handoff === thread.thread_id
-                              ? t("conversation.handing")
-                              : t("conversation.handToAgent")}
-                          </button>
+                            <SwapLabel
+                              on={handoff === thread.thread_id ? 1 : 0}
+                              labels={[t("conversation.handToAgent"), t("conversation.handing")]}
+                            />
+                          </ActButton>
                         </div>
                       </div>
                     ))}
 
-                    {comments && commentsError && !commentsLoading ? (
+                    {comments && commentsError ? (
                       <p className="q-pr-why" role="status">
                         {t("conversation.notRead")} {commentsError}{" "}
-                        <button
-                          type="button"
+                        <ActButton
                           className="q-link"
+                          busy={commentsLoading}
                           onClick={() => setCommentsNonce((value) => value + 1)}
                         >
                           {t("common:retry")}
-                        </button>
+                        </ActButton>
                       </p>
                     ) : null}
-                    <div className="mt-4">
-                      <div className="q-composer">
-                        <textarea
-                          aria-label={t("conversation.commentOn", { number })}
-                          placeholder={t("conversation.commentOn", { number })}
-                          value={commentDraft}
-                          onChange={(event) => drafts.write(event.target.value)}
-                          onKeyDown={(event) => {
-                            if (
-                              event.key === "Enter" &&
-                              (event.metaKey || event.ctrlKey) &&
-                              !event.nativeEvent.isComposing
-                            ) {
-                              event.preventDefault();
-                              void submitComment();
-                            }
-                          }}
-                        />
-                        <div className="q-comp-f q-pr-comp-f">
-                          <span className="q-pr-comp-note">
-                            {account && candidates.length > 1
-                              ? t("conversation.postsToAs", {
-                                  forge: forgeLabel(repo.forge),
-                                  username: accountName(account),
-                                })
-                              : t("conversation.postsTo", { forge: forgeLabel(repo.forge) })}
-                          </span>
-                          <span className="grow" />
-                          {offered ? (
-                            <ReviewButtons
-                              actions={offered}
-                              acting={acting}
-                              disabled={commentBusy}
-                              body={commentDraft.trim()}
-                              why={reviewWhy}
-                              onAct={(action) => void act(action)}
-                            />
-                          ) : null}
-                          <button
-                            type="button"
-                            className="q-btn primary"
-                            disabled={commentDraft.trim() === "" || commentBusy || acting !== null}
-                            onClick={() => void submitComment()}
-                          >
-                            <MessageSquareTextIcon className="q-icon s14" aria-hidden />
-                            {commentBusy ? t("conversation.posting") : t("conversation.comment")}
-                          </button>
+                    {/* Nothing is sent from what an earlier visit read. */}
+                    {header.read === null ? null : (
+                      <div className="mt-4">
+                        <div className="q-composer">
+                          <textarea
+                            aria-label={t("conversation.commentOn", { number })}
+                            placeholder={t("conversation.commentOn", { number })}
+                            value={commentDraft}
+                            onChange={(event) => drafts.write(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (
+                                event.key === "Enter" &&
+                                (event.metaKey || event.ctrlKey) &&
+                                !event.nativeEvent.isComposing
+                              ) {
+                                event.preventDefault();
+                                void submitComment();
+                              }
+                            }}
+                          />
+                          <div className="q-comp-f q-pr-comp-f">
+                            <span className="q-pr-comp-note">
+                              {account && candidates.length > 1
+                                ? t("conversation.postsToAs", {
+                                    forge: forgeLabel(repo.forge),
+                                    username: accountName(account),
+                                  })
+                                : t("conversation.postsTo", { forge: forgeLabel(repo.forge) })}
+                            </span>
+                            <span className="grow" />
+                            {offered ? (
+                              <ReviewButtons
+                                actions={offered}
+                                acting={acting}
+                                disabled={commentBusy || !deciding}
+                                body={commentDraft.trim()}
+                                why={reviewWhy}
+                                onAct={(action) => void act(action)}
+                              />
+                            ) : null}
+                            <ActButton
+                              className="q-btn primary"
+                              busy={commentBusy}
+                              disabled={
+                                !can("comment") || commentDraft.trim() === "" || acting !== null
+                              }
+                              onClick={() => void submitComment()}
+                            >
+                              <MessageSquareTextIcon className="q-icon s14" aria-hidden />
+                              <SwapLabel
+                                on={commentBusy ? 1 : 0}
+                                labels={[t("conversation.comment"), t("conversation.posting")]}
+                              />
+                            </ActButton>
+                          </div>
                         </div>
+                        {offered && summary ? (
+                          <BlockReasons
+                            id={reviewWhy}
+                            pr={summary}
+                            blocks={[offered.approve.block, offered.request_changes.block]}
+                            hint={
+                              offered.request_changes.available && commentDraft.trim() === ""
+                                ? t("actions.requestNeedsBody")
+                                : null
+                            }
+                          />
+                        ) : null}
                       </div>
-                      {offered ? (
-                        <BlockReasons
-                          id={reviewWhy}
-                          pr={pr.summary}
-                          blocks={[offered.approve.block, offered.request_changes.block]}
-                          hint={
-                            offered.request_changes.available && commentDraft.trim() === ""
-                              ? t("actions.requestNeedsBody")
-                              : null
-                          }
-                        />
-                      ) : null}
-                    </div>
+                    )}
                   </>
                 )}
+                {keptTexts}
               </>
             ) : null}
 
             {tab === "guide" ? (
-              guideSource ? (
+              !pr ? (
+                <TabLoading kind="commits" label={t("loading")} />
+              ) : guideSource ? (
                 <GuidePanel
                   repo={repo}
                   number={number}
@@ -2688,6 +3449,7 @@ function PrDetail({
                   revision={revision}
                   files={diffFiles}
                   viewed={viewed}
+                  held={!lines}
                   thread={agentThread}
                   onJump={openFile}
                 />
@@ -2699,17 +3461,25 @@ function PrDetail({
             ) : null}
 
             {tab === "commits" ? (
-              <div>
-                {commitsLoading ? (
+              <div aria-busy={(commits !== null && commitsLoading) || undefined}>
+                {!commits && !commitsError ? (
                   <TabLoading kind="commits" label={t("commits.loading")} />
-                ) : commitsError ? (
+                ) : !commits && commitsError ? (
                   <TabError
                     title={t("commits.failed")}
                     message={commitsError}
+                    busy={commitsLoading}
                     onRetry={() => setCommitsNonce((value) => value + 1)}
                   />
                 ) : commits && commits.commits.length > 0 ? (
                   <>
+                    {commitsError ? (
+                      <NotReadAgain
+                        message={commitsError}
+                        busy={commitsLoading}
+                        onRetry={() => setCommitsNonce((value) => value + 1)}
+                      />
+                    ) : null}
                     {commits.commits.map((commit) => (
                       <div className="q-commit" key={commit.sha}>
                         <div className="grow">
@@ -2753,17 +3523,25 @@ function PrDetail({
             ) : null}
 
             {tab === "checks" ? (
-              <div>
-                {checksLoading ? (
+              <div aria-busy={(checks !== null && checksLoading) || undefined}>
+                {!checks && !checksError ? (
                   <TabLoading kind="checks" label={t("checks.loading")} />
-                ) : checksError ? (
+                ) : !checks && checksError ? (
                   <TabError
                     title={t("checks.failed")}
                     message={checksError}
+                    busy={checksLoading}
                     onRetry={() => setChecksNonce((value) => value + 1)}
                   />
                 ) : checks ? (
                   <>
+                    {checksError ? (
+                      <NotReadAgain
+                        message={checksError}
+                        busy={checksLoading}
+                        onRetry={() => setChecksNonce((value) => value + 1)}
+                      />
+                    ) : null}
                     <div className="q-muted mb-2.5">
                       {checksLabel(checks.state, checks.passed, checks.total)} ·{" "}
                       <span className="q-mono">{checks.head_sha.slice(0, 8)}</span>
@@ -2798,6 +3576,7 @@ function PrDetail({
                     <ChecksActions
                       checks={checks}
                       busy={rerunBusy}
+                      held={!can("rerun")}
                       onRerun={rerunFailed}
                       showLog={false}
                     />
@@ -2812,118 +3591,96 @@ function PrDetail({
             ) : null}
 
             {tab === "artifacts" ? (
-              <PrArtifacts
-                repo={repo}
-                number={number}
-                accountId={accountId}
-                head={pr.summary.head_sha ?? null}
-                commits={commits?.commits ?? []}
-              />
+              pr ? (
+                <PrArtifacts
+                  repo={repo}
+                  number={number}
+                  accountId={accountId}
+                  head={pr.summary.head_sha ?? null}
+                  commits={commits?.commits ?? []}
+                />
+              ) : (
+                <TabLoading kind="commits" label={t("loading")} />
+              )
             ) : null}
 
             {tab === "files" ? (
-              <div>
-                {diffInitialLoading ? (
+              <div aria-busy={(change.value !== null && diffReading) || undefined}>
+                {keptTexts}
+                {!change.value && diffError ? (
+                  <TabError
+                    title={t("files.failed")}
+                    message={diffError}
+                    busy={diffReading}
+                    onRetry={() => setDiffNonce((value) => value + 1)}
+                  />
+                ) : !change.value ? (
                   <TabLoading kind="files" label={t("files.loading")} />
                 ) : (
                   <>
                     {diffError ? (
-                      <TabError
-                        title={t("files.failed")}
+                      <NotReadAgain
                         message={diffError}
+                        busy={diffReading}
                         onRetry={() => setDiffNonce((value) => value + 1)}
                       />
                     ) : null}
-                    {!diffError ? (
-                      <>
-                        {guideSource ? (
-                          <GuideBar
-                            repo={repo}
-                            number={number}
-                            source={guideSource}
-                            head={pr.summary.head_sha}
-                            revision={revision}
-                            files={diffFiles}
-                            onJump={openFile}
-                            onOpenGuide={() => setTab("guide")}
-                          />
-                        ) : null}
-                        <ViewedProgress
-                          files={diffFiles}
-                          more={diffPage?.has_more ?? false}
-                          viewed={viewed}
-                        />
-                        <div className="mb-2.5">
-                          <ReviewButton
-                            discussion={discussion}
-                            draft={draftReview}
-                            head={pr.summary.head_sha}
-                            files={diffFiles}
-                            more={diffPage?.has_more ?? false}
-                            onOpenFile={openFile}
-                          />
-                        </div>
-                      </>
+                    {guideSource && pr ? (
+                      <GuideBar
+                        repo={repo}
+                        number={number}
+                        source={guideSource}
+                        head={pr.summary.head_sha}
+                        revision={revision}
+                        files={diffFiles}
+                        onJump={openFile}
+                        onOpenGuide={() => onTab("guide")}
+                      />
                     ) : null}
-                    {!diffError
-                      ? diffFiles.map((file) => {
-                          const { directory, name } = splitPath(file.path);
-                          const rows = parsePatch(file.patch);
-                          return (
-                            <div
-                              key={file.path}
-                              id={diffFileId(file.path)}
-                              className="q-dfile"
-                              tabIndex={-1}
-                            >
-                              <div className="q-dfile-h">
-                                <span className="p q-mono">
-                                  <span className="q-faint">{directory}</span>
-                                  {name}
-                                </span>
-                                <span className="grow" />
-                                <span className="q-num q-pm">
-                                  <span className="q-add">+{file.additions}</span>{" "}
-                                  <span className="q-del">−{file.deletions}</span>
-                                </span>
-                                <FileViewed file={file} viewed={viewed} />
-                              </div>
-                              {viewed.folded(file) ? null : rows.length > 0 ? (
-                                <DiffLines
-                                  file={file}
-                                  rows={rows}
-                                  draft={draftReview}
-                                  head={
-                                    discussion.tools?.verdicts.length ? pr.summary.head_sha : null
-                                  }
-                                />
-                              ) : (
-                                <div className="q-hunk">
-                                  <div className="hh">
-                                    {file.binary
-                                      ? t("files.binary")
-                                      : file.truncated
-                                        ? t("files.truncated")
-                                        : t("files.noPatch")}
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })
-                      : null}
-                    {diffLoading && !diffInitialLoading ? (
-                      <TabLoading kind="files" label={t("files.loading")} />
-                    ) : diffPage?.has_more && !diffError ? (
+                    <ViewedProgress
+                      files={diffFiles}
+                      more={diffPage?.has_more ?? false}
+                      viewed={viewed}
+                    />
+                    <div className="mb-2.5">
+                      <ReviewButton
+                        discussion={discussion}
+                        draft={draftReview}
+                        head={reviewHead}
+                        held={!can("review")}
+                        files={diffFiles}
+                        more={diffPage?.has_more ?? false}
+                        onOpenFile={openFile}
+                      />
+                    </div>
+                    {diffFiles.map((file) => (
+                      <PrFile
+                        key={file.path}
+                        file={file}
+                        state={viewed.state(file)}
+                        folded={viewed.folded(file)}
+                        held={!lines}
+                        onSet={viewed.set}
+                        onOpen={viewed.setOpen}
+                        drafted={draftsByPath.get(file.path) ?? NO_COMMENTS}
+                        draft={draftReview.lines}
+                        scope={discussion.scope}
+                        unfinished={unfinishedByPath.get(file.path) ?? NO_LINES}
+                        head={filesHead}
+                        writable={(discussion.tools?.verdicts.length ?? 0) > 0}
+                      />
+                    ))}
+                    {diffLoading ? <TabLoading kind="files" label={t("files.loading")} /> : null}
+                    {diffPage?.has_more ? (
                       <div className="py-3 px-0">
-                        <button
-                          type="button"
+                        <ActButton
                           className="q-btn secondary"
-                          disabled={diffLoading}
+                          busy={diffLoading}
+                          disabled={diffReading}
                           onClick={() => void loadMoreDiff()}
                         >
                           {t("files.loadMore")}
-                        </button>
+                        </ActButton>
                       </div>
                     ) : null}
                   </>
@@ -2934,9 +3691,9 @@ function PrDetail({
 
           <aside className="q-pr-side">
             {mergeable ||
-            pr.labels.length > 0 ||
+            labels.length > 0 ||
             discussion.tools?.can_label ||
-            (panel && (inDoubt ? loading : pr.summary.state !== "merged")) ? (
+            (panel && (inDoubt ? loading : summary?.state !== "merged")) ? (
               <div className="q-side-sec">
                 {mergeable ? (
                   <h3>
@@ -2946,12 +3703,15 @@ function PrDetail({
                     </span>
                   </h3>
                 ) : null}
-                {panel ? (
+                {panel && !summary ? (
+                  <Skeleton shape="block" height={28} className="q-skel-wait" />
+                ) : panel && summary ? (
                   <PrActionsPanel
-                    pr={pr.summary}
-                    actions={actions}
-                    checks={checks}
+                    pr={summary}
+                    actions={fresh ? actions : null}
+                    checks={run.read && !otherChecks ? checks : null}
                     error={actionsError}
+                    settling={!deciding}
                     moved={moved}
                     doubt={inDoubt ? (loading ? "reading" : "failed") : null}
                     acting={acting}
@@ -2960,9 +3720,9 @@ function PrDetail({
                     onRetry={() => setActionsNonce((value) => value + 1)}
                   />
                 ) : null}
-                {pr.labels.length > 0 ? (
+                {labels.length > 0 ? (
                   <div className="q-pr-labels">
-                    {pr.labels.map((label) => (
+                    {labels.map((label) => (
                       <span key={label.name} className="q-badge" style={{ height: 18 }}>
                         {label.name}
                       </span>
@@ -2974,7 +3734,7 @@ function PrDetail({
                   repo={repo}
                   number={number}
                   accountId={discussionAccount}
-                  labels={pr.labels}
+                  labels={labels}
                 />
               </div>
             ) : null}
@@ -2982,17 +3742,17 @@ function PrDetail({
               <h3>
                 <span>{t("side.checks")}</span>
                 <span>
-                  {checksLoading
-                    ? null
-                    : checks
-                      ? t("side.passedOf", {
-                          passed: formatNumber(passed),
-                          total: formatNumber(total),
-                        })
-                      : t("common:unknown")}
+                  {checks
+                    ? t("side.passedOf", {
+                        passed: formatNumber(checks.passed),
+                        total: formatNumber(checks.total),
+                      })
+                    : checksError
+                      ? t("common:unknown")
+                      : null}
                 </span>
               </h3>
-              {checksLoading ? (
+              {!checks && !checksError ? (
                 <LoadingState label={t("checks.loading")}>
                   {PR_SKEL_WIDTHS.slice(0, 3).map((width) => (
                     <div className="q-chk" key={width}>
@@ -3022,14 +3782,28 @@ function PrDetail({
                 </p>
               )}
               {checks && checks.checks.length > 0 ? (
-                <ChecksActions checks={checks} busy={rerunBusy} onRerun={rerunFailed} />
+                <ChecksActions
+                  checks={checks}
+                  busy={rerunBusy}
+                  held={!can("rerun")}
+                  onRerun={rerunFailed}
+                />
               ) : null}
             </div>
             <div className="q-side-sec">
               <h3>
                 <span>{t("side.reviews")}</span>
               </h3>
-              {pr.reviewers.length === 0 ? (
+              {!pr ? (
+                failed ? null : (
+                  <div className="q-chk q-skel-wait">
+                    <Skeleton shape="circle" width={14} height={14} />
+                    <span className="grow">
+                      <Skeleton width="52%" height={10} />
+                    </span>
+                  </div>
+                )
+              ) : pr.reviewers.length === 0 ? (
                 <p className="q-faint" style={{ fontSize: 12, margin: "4px 0" }}>
                   {t("side.noReviews")}
                 </p>
@@ -3063,14 +3837,15 @@ function PrDetail({
                 repo={repo}
                 number={number}
                 accountId={discussionAccount}
-                reviews={pr.reviewers}
+                reviews={pr?.reviewers ?? NO_REVIEWS}
               />
               <DiscussionError discussion={discussion} />
               <div className="mt-2">
                 <ReviewButton
                   discussion={discussion}
                   draft={draftReview}
-                  head={pr.summary.head_sha}
+                  head={reviewHead}
+                  held={!can("review")}
                   files={diffFiles}
                   more={diffPage?.has_more ?? false}
                   onOpenFile={openFile}
@@ -3081,38 +3856,26 @@ function PrDetail({
               <h3>
                 <span>{t("side.linkedThreads")}</span>
               </h3>
-              {linkedThreads.length === 0 ? (
+              {linkedThreads === null ? (
+                <div className="q-chk q-skel-wait">
+                  <Skeleton width="60%" height={10} />
+                </div>
+              ) : linkedThreads.length === 0 ? (
                 <p className="q-faint" style={{ fontSize: 12, margin: "4px 0" }}>
                   {t("side.noLinkedThreads")}
                 </p>
               ) : (
-                linkedThreads.map((link) => {
-                  const thread = threads.find((item) => item.thread_id === link.thread_id);
-                  return (
-                    <button
-                      type="button"
-                      className="q-chk"
-                      key={link.thread_id}
-                      style={{ width: "100%", textAlign: "left" }}
-                      onClick={() => openThread(link.thread_id)}
-                    >
-                      {thread ? (
-                        <AgentGlyph
-                          glyph={glyphForThread(thread, hosts[thread.host]?.online ?? false)}
-                          size={14}
-                        />
-                      ) : null}
-                      <span className="grow">{link.title}</span>
-                      {link.watching ? (
-                        <EyeIcon
-                          className="q-icon s14 q-faint"
-                          strokeWidth={1.5}
-                          aria-label={t("side.watching")}
-                        />
-                      ) : null}
-                    </button>
-                  );
-                })
+                linkedThreads.map((link) => (
+                  <ThreadLine key={link.thread_id} threadId={link.thread_id} title={link.title}>
+                    {link.watching ? (
+                      <EyeIcon
+                        className="q-icon s14 q-faint"
+                        strokeWidth={1.5}
+                        aria-label={t("side.watching")}
+                      />
+                    ) : null}
+                  </ThreadLine>
+                ))
               )}
             </div>
             <div className="q-side-sec" style={{ border: 0 }}>
@@ -3120,26 +3883,7 @@ function PrDetail({
                 <span>{t("side.agentThread")}</span>
               </h3>
               {agentThread ? (
-                <button
-                  type="button"
-                  className="q-chk"
-                  style={{ width: "100%", textAlign: "left" }}
-                  onClick={() => openThread(agentThread.thread_id)}
-                >
-                  <AgentGlyph
-                    glyph={glyphForThread(agentThread, hosts[agentThread.host]?.online ?? false)}
-                    size={14}
-                  />
-                  <span className="grow">{agentThread.title}</span>
-                  <span className="q-faint" style={{ fontSize: 12 }}>
-                    {[
-                      agentThread.workspace_path.split("/").filter(Boolean).pop(),
-                      hosts[agentThread.host]?.name,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </span>
-                </button>
+                <ThreadLine threadId={agentThread.thread_id} title={agentThread.title} place />
               ) : agentThreads.length > 0 ? null : (
                 <p className="q-faint" style={{ fontSize: 12, margin: "4px 0" }}>
                   {t("side.noAgentThread")}
@@ -3156,15 +3900,18 @@ function PrDetail({
                 />
               ) : null}
               <div className="mt-2">
-                <button
-                  type="button"
+                <ActButton
                   className="q-btn ghost"
-                  disabled={handBusy || !agentThread || handoffNeeds !== null}
+                  busy={handoff === "general"}
+                  disabled={!can("hand") || handBusy || handoffNeeds !== null}
                   onClick={() => void handToAgent(null)}
                 >
                   <HandIcon className="q-icon s14" aria-hidden />
-                  {handoff === "general" ? t("conversation.handing") : t("side.handPr")}
-                </button>
+                  <SwapLabel
+                    on={handoff === "general" ? 1 : 0}
+                    labels={[t("side.handPr"), t("conversation.handing")]}
+                  />
+                </ActButton>
                 {handoffNeeds ? (
                   <p className="q-faint" style={{ fontSize: 12, margin: "4px 0" }}>
                     {handoffNeeds}
@@ -3177,7 +3924,7 @@ function PrDetail({
                     <button
                       type="button"
                       className="q-btn ghost"
-                      disabled={startBlock !== null}
+                      disabled={!can("start") || startBlock !== null}
                       onClick={startOnPr}
                     >
                       <FolderGit2Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -3201,6 +3948,7 @@ function PrDetail({
           </aside>
         </div>
       </div>
+      {pr && !fresh && loading ? <RefreshingNote /> : null}
     </main>
   );
 }

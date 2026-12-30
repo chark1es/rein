@@ -35,7 +35,10 @@
     "assigneePlaceholder": "Name or email",
     "submit": "Create issue",
     "submitting": "Creating…",
-    "leftOut": "The issue was created, but the tracker left out some labels or assignees"
+    "leftOut": "The issue was created, but the tracker left out some labels or assignees",
+    "targetChanged": "Where this project files issues has changed, so nothing was sent. Check the target, then create the issue again.",
+    "useTarget": "Use {{target}}",
+    "checking": "Checking where this project files issues…"
   },
   "projects": {
     "label": "Projects",

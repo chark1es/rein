@@ -1232,6 +1232,42 @@ changes branch or goes, Open waits until the person picks a thread again. The
 title, base and description are kept by repository and thread until the request
 is open, through a closed dialog, a failed open and a dropped connection.
 
+The page draws what it knows while it reads ([ADR-298](decisions.md)):
+
+- **A second visit** shows the last repository, filter, rows and place at once and reads them again behind
+  them. This is kept in memory only, per computer. It goes when the app closes, when the client is replaced,
+  when an account or what it may do changes, and, for that repository, when the forge refuses access to it.
+- **Remembered rows and pull requests offer no action.** Each action waits until this visit has read every part
+  it needs, for the same commit and base: a reply needs the conversation, a re-run needs the checks of the commit
+  on screen, and a merge or an approval needs the diff on screen to be that commit's.
+- **Opening a row** shows its title, state, branches and author in the page's final frame. Pressing a mouse button on
+  a row, or holding a finger on it for 50 ms, starts reading that pull request before the click opens it. A slow or
+  metered connection skips this. A pointer that only rests on a row reads nothing, because reading a pull request
+  makes the computer watch its checks for 30 minutes.
+- **A refresh or reconnect keeps what is shown.** Rows, checks, commits and files stay until their
+  replacement arrives. An error stays until the next answer, and Retry shows that one is on its way. A count is
+  blank until it is known. A connection that resumes the same session reads nothing.
+- **When the page moves to newer commits**, the earlier files stay until the new diff arrives. Until then
+  nothing can be merged, reviewed, commented on by line or marked as viewed.
+- **Closing a pull request** returns to the list with every page from **Load more** and its place, and reads
+  as many pages again.
+- **Workspace remotes** are read four at a time. The first repository in order is chosen as soon as it is
+  known, with the open thread's workspace first.
+- **A long file** in Files shows 2,000 lines, then **Show more**. A line with a drafted comment is always there.
+
+**What you type stays on this device** until the forge has it or you discard it: comments, replies, unfinished comments
+on a line, changes to drafted ones, and edits of the title, the description or a comment. An unfinished line comment is
+kept for its account, pull request, commit, path, side and line, and comes back there without taking the focus. When
+that commit, line or conversation is gone, or could not be read, the words are listed under **Text you have not sent**
+to copy or discard. They are never put on another line. After the forge refuses access, that list shows the words and
+nothing else of the repository. Removing the account in Settings removes them. As with other unsent text, an entry is
+dropped after 30 days, and only the newest 100 of each kind of store are kept.
+
+Turning a phone, or resizing the window past the phone layout, keeps the open pull request and its tab. The
+Issues page keeps its rows, filter, search, place and open issue in the same way. **New issue** sends nothing until
+this visit has read where the project files issues. For Linear and Jira it reads that again when you press **Create
+issue**, and asks first if the team or project has changed.
+
 Writes (`reply`, `comment`, `open_pr`, pull request actions and discussion changes, and follow-up
 messages from `hand_pr_to_agent`) are appended to `<data-dir>/forge-audit.jsonl` with time,
 action, account, forge, repository, PR number and non-secret metadata. The file

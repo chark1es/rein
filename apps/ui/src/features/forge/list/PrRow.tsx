@@ -15,6 +15,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import type { ForgePrSummary } from "@/gen";
 import { hasNoActions } from "../actions/plan";
+import { ActButton } from "../SwapLabel";
 import { canClose, ROW_ACTIONS, type RowAction } from "./listActions";
 import type { RowActions } from "./useRowActions";
 import "./list.css";
@@ -24,11 +25,14 @@ export function PrRow({
   pr,
   index,
   actions,
+  waiting = false,
   children,
 }: {
   pr: ForgePrSummary;
   index: number;
   actions: RowActions;
+  /** The actions come once the list was read again: only their room is there. */
+  waiting?: boolean;
   /** The row's own button. */
   children: ReactNode;
 }) {
@@ -47,6 +51,8 @@ export function PrRow({
           {canClose(pr) ? <CloseHandle pr={pr} actions={actions} /> : null}
           <RowMenu pr={pr} actions={actions} />
         </div>
+      ) : waiting ? (
+        <div className="q-pr-item-tools" />
       ) : null}
       {mark?.state === "failed" ? (
         <div className="q-pr-item-note q-danger" role="alert">
@@ -75,8 +81,7 @@ function CloseHandle({ pr, actions }: { pr: ForgePrSummary; actions: RowActions 
   const dragged = useRef(false);
   const label = t("rows.close", { number: pr.number });
   return (
-    <button
-      type="button"
+    <ActButton
       className="q-ibtn q-pr-close"
       aria-label={label}
       aria-keyshortcuts="Shift+ArrowUp Shift+ArrowDown"
@@ -125,7 +130,7 @@ function CloseHandle({ pr, actions }: { pr: ForgePrSummary; actions: RowActions 
       }}
     >
       <GitPullRequestClosedIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-    </button>
+    </ActButton>
   );
 }
 
@@ -136,7 +141,7 @@ function RowMenu({ pr, actions }: { pr: ForgePrSummary; actions: RowActions }) {
       <MenuTrigger
         className="q-ibtn"
         aria-label={t("rows.more", { number: pr.number })}
-        disabled={actions.busy}
+        aria-busy={actions.busy || undefined}
       >
         <EllipsisIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       </MenuTrigger>
@@ -179,6 +184,8 @@ function RowMenuItems({ pr, actions }: { pr: ForgePrSummary; actions: RowActions
   return offered.map((action) => (
     <MenuItem
       key={action}
+      // The button keeps the focus while an action runs; what it offers waits.
+      disabled={actions.busy}
       onSelect={() => (action === "close" ? actions.ask([pr]) : actions.act(pr, action))}
     >
       {t(`lifecycle.${action}`)}

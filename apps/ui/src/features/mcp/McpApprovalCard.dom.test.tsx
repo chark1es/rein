@@ -1,0 +1,151 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { McpApprovalAnnouncer, McpApprovalsAway } from "@/components/shell/McpApprovalNotice";
+import { keepFocus } from "@/lib/focus";
+import { ensureNamespaces } from "@/lib/i18n";
+import { getState, store } from "@/lib/store/appStore";
+import { unfoldMcpApprovals } from "./approvals";
+import { McpApprovalCard } from "./McpApprovalCard";
+import { applyMcpEvent, resetMcpStore, setMcpRequesterForTests } from "./store";
+
+await ensureNamespaces(["library", "shell"]);
+
+const initial = getState();
+const answered: unknown[] = [];
+const request = (id: string, tool: string, expiresInMs = 600_000) => ({
+  approval_id: id,
+  machine: "atlas",
+  server: "github",
+  tool,
+  arguments_preview: "{}",
+  requested_at: new Date(Date.now()).toISOString(),
+  expires_at: new Date(Date.now() + expiresInMs).toISOString(),
+});
+const arrive = (...approvals: ReturnType<typeof request>[]) =>
+  act(() => {
+    for (const approval of approvals) {
+      applyMcpEvent({ type: "mcp_share_approval_requested", approval });
+    }
+  });
+const connection = (status: "online" | "offline") =>
+  act(() => store.setState({ ...getState(), connection: { ...getState().connection, status } }));
+const approve = () => screen.getByRole("button", { name: "Approve once" });
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  resetMcpStore();
+  unfoldMcpApprovals();
+  answered.length = 0;
+  setMcpRequesterForTests(async (body) => {
+    answered.push(body);
+    return { type: "ok" } as never;
+  });
+  connection("online");
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  setMcpRequesterForTests(null);
+  resetMcpStore();
+  store.setState(initial);
+});
+
+describe("a second request behind the first", () => {
+  it("is not approved by the Enter that approved the first", async () => {
+    const stop = keepFocus();
+    try {
+      render(
+        <main>
+          <McpApprovalCard />
+        </main>,
+      );
+      arrive(request("one", "read_file"), request("two", "delete_repo"));
+      const first = approve();
+      first.focus();
+      await act(async () => {
+        fireEvent.keyDown(first, { key: "Enter", code: "Enter" });
+        first.click();
+        fireEvent.keyUp(document.body, { key: "Enter", code: "Enter" });
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.getByText("github__delete_repo")).toBeTruthy();
+      // Another button, and the focus is on none.
+      expect(approve()).not.toBe(first);
+      expect(document.activeElement?.closest("button") ?? null).toBeNull();
+      expect(answered).toEqual([
+        { type: "respond_approval", approval_id: "one", decision: "approve" },
+      ]);
+    } finally {
+      stop();
+    }
+  });
+});
+
+describe("a request nobody can answer", () => {
+  it("leaves when it runs out, with no word from the computer", () => {
+    render(<McpApprovalCard />);
+    arrive(request("one", "read_file", 60_000));
+    connection("offline");
+    expect((approve() as HTMLButtonElement).disabled).toBe(true);
+    act(() => vi.advanceTimersByTime(59_000));
+    expect(screen.queryByText("github__read_file")).not.toBeNull();
+    act(() => vi.advanceTimersByTime(1_500));
+    expect(screen.queryByText("github__read_file")).toBeNull();
+  });
+
+  it("can be put away offline, unanswered, and brought back", () => {
+    render(
+      <>
+        <McpApprovalCard />
+        <McpApprovalsAway />
+      </>,
+    );
+    arrive(request("one", "read_file"));
+    connection("offline");
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    expect(screen.queryByText("github__read_file")).toBeNull();
+    expect(answered).toEqual([]);
+    // A new one is shown: only the one put away stays away.
+    arrive(request("two", "write_file"));
+    expect(screen.getByText("github__write_file")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "1 tool approval waiting" }));
+    expect(screen.getByText("github__read_file")).toBeTruthy();
+  });
+});
+
+describe("announcing a request", () => {
+  const line = () => document.querySelector("[data-mcp-approval-live]") as HTMLElement;
+  const later = () => act(() => vi.advanceTimersByTime(150));
+
+  it("says each one as it arrives, in a line that was there before it", () => {
+    render(<McpApprovalAnnouncer />);
+    const live = line();
+    expect(live.getAttribute("aria-live")).toBe("polite");
+    expect(live.textContent).toBe("");
+    arrive(request("one", "read_file"));
+    later();
+    expect(line()).toBe(live);
+    expect(live.textContent).toBe("Shared tool approval: atlas wants to run github__read_file");
+    // The same tool again reads the same, so the line is emptied in between.
+    arrive(request("two", "read_file"));
+    expect(live.textContent).toBe("");
+    later();
+    expect(live.textContent).toContain("github__read_file");
+  });
+
+  it("says nothing again for one it already said", () => {
+    render(<McpApprovalAnnouncer />);
+    arrive(request("one", "read_file"), request("two", "write_file"));
+    later();
+    act(() =>
+      applyMcpEvent({ type: "mcp_share_approval_resolved", approval_id: "two", decision: "deny" }),
+    );
+    expect(line().textContent).toContain("github__write_file");
+    act(() =>
+      applyMcpEvent({ type: "mcp_share_approval_resolved", approval_id: "one", decision: "deny" }),
+    );
+    expect(line().textContent).toBe("");
+  });
+});

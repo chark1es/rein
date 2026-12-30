@@ -35,7 +35,10 @@
     "assigneePlaceholder": "Nombre o correo",
     "submit": "Crear issue",
     "submitting": "Creando…",
-    "leftOut": "El issue se creó, pero el gestor omitió algunas etiquetas o asignados"
+    "leftOut": "El issue se creó, pero el gestor omitió algunas etiquetas o asignados",
+    "targetChanged": "Ha cambiado el lugar donde este proyecto crea los issues, así que no se envió nada. Revisa el destino y vuelve a crear el issue.",
+    "useTarget": "Usar {{target}}",
+    "checking": "Comprobando dónde crea los issues este proyecto…"
   },
   "projects": {
     "label": "Proyectos",

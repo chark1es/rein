@@ -452,8 +452,11 @@ describe("harness rows, as T3 Code lists providers", () => {
     front({ canUpdate: false });
     renderOpen(<HarnessSettings />);
     const install = screen.getByRole("button", { name: "Install Antigravity" });
-    expect((install as HTMLButtonElement).disabled).toBe(true);
-    expect(install.getAttribute("title")).toBe("Installing needs admin access on this machine.");
+    // Focusable, so its tip can say why it does nothing.
+    expect(install.getAttribute("aria-disabled")).toBe("true");
+    vi.mocked(fleet.installMachineHarness).mockClear();
+    fireEvent.click(install);
+    expect(fleet.installMachineHarness).not.toHaveBeenCalled();
     cleanup();
     front({ online: false });
     renderOpen(<HarnessSettings />);

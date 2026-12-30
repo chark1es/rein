@@ -1,6 +1,7 @@
 import { CheckCircle2Icon, KeyRoundIcon } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { TwoStepNote, useTwoStep } from "@/components/common/twoStep";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -107,7 +108,7 @@ export function McpSignInCard({ server, host }: { server: McpServerView; host: s
                 disabled={!navigator.clipboard}
                 onClick={() => void copy(signIn.authorization_url)}
               >
-                {copied ? t("common:copied") : t("mcp.signIn.copy")}
+                <SwapLabel labels={[t("mcp.signIn.copy"), t("common:copied")]} on={copied} />
               </Button>
             </>
           ) : null}
@@ -117,11 +118,10 @@ export function McpSignInCard({ server, host }: { server: McpServerView; host: s
             disabled={busy !== null}
             onClick={() => void start()}
           >
-            {busy === "start"
-              ? t("mcp.signIn.starting")
-              : started
-                ? t("mcp.signIn.again")
-                : t("mcp.signIn.start")}
+            <SwapLabel
+              labels={[t("mcp.signIn.start"), t("mcp.signIn.starting"), t("mcp.signIn.again")]}
+              on={busy === "start" ? 1 : started ? 2 : 0}
+            />
           </Button>
           {pasting ? null : (
             <Button variant="ghost" onClick={() => setPasting(true)}>
@@ -155,7 +155,10 @@ export function McpSignInCard({ server, host }: { server: McpServerView; host: s
                 onChange={(event) => setAddress(event.target.value)}
               />
               <Button type="submit" variant="secondary" disabled={!address.trim() || busy !== null}>
-                {busy === "finish" ? t("mcp.signIn.finishing") : t("mcp.signIn.finish")}
+                <SwapLabel
+                  labels={[t("mcp.signIn.finish"), t("mcp.signIn.finishing")]}
+                  on={busy === "finish"}
+                />
               </Button>
             </div>
           </form>

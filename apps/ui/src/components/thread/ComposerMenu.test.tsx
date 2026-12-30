@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 
 // The app sets up translations in main.tsx; a component test loads them itself.
 import "@/lib/i18n";
 
-import { ComposerMenu, type ComposerMenuRow } from "./ComposerMenu";
+import { ComposerMenu, type ComposerMenuRow, MENU_PAGE } from "./ComposerMenu";
 
 await ensureNamespaces(["composer"]);
 
@@ -331,6 +332,118 @@ describe("ComposerMenu groups", () => {
     for (const child of Array.from(listbox.children)) {
       const role = child.getAttribute("role") ?? (child.tagName === "FIELDSET" ? "group" : null);
       expect(["option", "group"]).toContain(role);
+    }
+  });
+});
+
+/** The menu with the highlight held as the composer holds it. */
+function SteppedMenu({ rows, query = "" }: { rows: ComposerMenuRow[]; query?: string }) {
+  const [active, setActive] = useState(0);
+  return (
+    <>
+      <button type="button" onClick={() => setActive((at) => at + 1)}>
+        down
+      </button>
+      <ComposerMenu
+        kind="command"
+        rows={rows}
+        activeIndex={active}
+        anchor={{ left: 0, bottom: 0 }}
+        loading={false}
+        error={null}
+        workspaceName="code"
+        query={query}
+        isPhone={false}
+        indexedCount={0}
+        truncated={false}
+        listId="menu"
+        onSelect={() => undefined}
+        onHighlight={setActive}
+        onClose={() => undefined}
+      />
+    </>
+  );
+}
+
+describe("a long list and a resting pointer", () => {
+  /** Labels read since the last reset: one per row drawn. */
+  let drawn = 0;
+  const skills = (count: number): ComposerMenuRow[] =>
+    Array.from({ length: count }, (_, index) => ({
+      kind: "entity",
+      entity: "skill",
+      id: `skill:${index}`,
+      get label() {
+        drawn += 1;
+        return `/skill-${index}`;
+      },
+    }));
+
+  const options = () => screen.getAllByRole("option");
+  const selected = () => options().findIndex((row) => row.getAttribute("aria-selected") === "true");
+  const down = () => fireEvent.click(screen.getByRole("button", { name: "down" }));
+
+  it("draws two rows again for one move of the highlight", () => {
+    render(<SteppedMenu rows={skills(40)} />);
+    drawn = 0;
+    down();
+    expect(selected()).toBe(1);
+    expect(drawn).toBe(2);
+  });
+
+  it("draws a page of rows, and more as the highlight or the scroll gets there", () => {
+    render(<SteppedMenu rows={skills(500)} />);
+    expect(options()).toHaveLength(MENU_PAGE);
+    expect(options()[3]?.getAttribute("aria-setsize")).toBe("500");
+    expect(options()[3]?.getAttribute("aria-posinset")).toBe("4");
+    for (let step = 0; step < MENU_PAGE; step += 1) down();
+    expect(selected()).toBe(MENU_PAGE);
+    expect(options()).toHaveLength(MENU_PAGE * 2);
+
+    const list = screen.getByRole("listbox");
+    Object.defineProperty(list, "scrollHeight", { value: 3_200, configurable: true });
+    Object.defineProperty(list, "clientHeight", { value: 264, configurable: true });
+    list.scrollTop = 500;
+    fireEvent.scroll(list);
+    expect(options()).toHaveLength(MENU_PAGE * 2);
+    list.scrollTop = 2_900;
+    fireEvent.scroll(list);
+    expect(options()).toHaveLength(MENU_PAGE * 3);
+  });
+
+  it("picks a row for a pointer that moves, not for one the list opened under", () => {
+    render(<SteppedMenu rows={skills(5)} />);
+    const row = options()[3] as HTMLElement;
+    // What a browser sends when a row appears or scrolls under a still pointer.
+    fireEvent.mouseEnter(row);
+    fireEvent.mouseOver(row);
+    const still = new MouseEvent("mousemove", { bubbles: true });
+    Object.defineProperties(still, { movementX: { value: 0 }, movementY: { value: 0 } });
+    fireEvent(row, still);
+    expect(selected()).toBe(0);
+    const moved = new MouseEvent("mousemove", { bubbles: true });
+    Object.defineProperties(moved, { movementX: { value: 2 }, movementY: { value: 0 } });
+    fireEvent(row, moved);
+    expect(selected()).toBe(3);
+  });
+
+  it("scrolls to a highlight the keyboard moved, or a new query, not the pointer's", () => {
+    const original = Element.prototype.scrollIntoView;
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = scrolled;
+    try {
+      const rows = skills(5);
+      const view = render(<SteppedMenu rows={rows} />);
+      scrolled.mockClear();
+      fireEvent.mouseMove(options()[3] as HTMLElement);
+      expect(selected()).toBe(3);
+      expect(scrolled).not.toHaveBeenCalled();
+      down();
+      expect(scrolled).toHaveBeenCalledTimes(1);
+      view.rerender(<SteppedMenu rows={rows} query="sk" />);
+      expect(scrolled).toHaveBeenCalledTimes(2);
+    } finally {
+      Element.prototype.scrollIntoView = original;
     }
   });
 });

@@ -156,8 +156,9 @@ until you press Send. The comments then leave the pane. One whose edit is still 
   final newline changes the last line, which is marked `No newline at end of file`. The lists
   use git's numstat only where it provably is the pane's count: the run that counts a CR change
   and the run that ignores it (which also hides a final-newline change) agree, and the total is
-  within the pane's edit budget for the file's size (past it the pane draws every middle line
-  removed and added). Both runs ask git for a shortest diff (`--diff-algorithm=minimal`), whatever
+  within the pane's edit budget for the file's size. Lines found on just one side cost no
+  budget, so even a large rewrite can keep its unchanged lines (ADR-306).
+  Both runs ask git for a shortest diff (`--diff-algorithm=minimal`), whatever
   algorithm the user configured, and a file with a UTF-8 byte-order mark on either side (found
   with one `git grep` per side; git counts the mark, the pane decodes it away) is never taken from
   git. Every other text file is re-counted from its two sides, streamed one file
@@ -171,7 +172,8 @@ until you press Send. The comments then leave the pane. One whose edit is still 
   a rename that kept every line (with its line-ending change, if any); and, for a turn with no
   pre-turn snapshot, that there is no earlier version to compare with — with no rows and no
   counts, never drawn as an added file.
-- The counts in the diff bar are the lines of the diff on screen. A list's counts (a turn's, read
+- An older daemon may count an entire rewrite in file lists and Changes headers. The IDE
+  diff bar counts the lines on screen. A list's counts (a turn's, read
   when the turn was listed) stand in only for a file with no text diff to count. A Branch or
   Commits list kept after switching to Uncommitted or Turn lends nothing to that diff: its rename
   and counts are used only while the diff on screen is the comparison the list describes.

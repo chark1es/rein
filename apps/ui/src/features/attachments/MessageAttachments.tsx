@@ -5,23 +5,39 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { Attachment } from "@/gen";
 import { getClient, pushToast } from "@/lib/store/appStore";
+import { deviceImageOf } from "@/lib/store/cache/threadCache";
 import { cn } from "@/lib/utils";
 import { saveBlob } from "./download";
 import { attachmentKey } from "./keys";
 import { LazyImageViewer } from "./LazyMedia";
 import { formatBytes } from "./upload";
-import { useBlobUrl } from "./use-blob";
+import { useBlobUrl, useDeviceImage } from "./use-blob";
 
 function isImage(mime: string): boolean {
   return mime.startsWith("image/");
 }
 
 /**
- * An attachment shown from the saved copy: its name and size only. There is
- * nothing to fetch or download until the thread reloads from the computer.
+ * An attachment shown from the saved copy: an image this device kept, else its
+ * name and size. There is nothing to fetch or download until the thread
+ * reloads from the computer.
  */
 function SavedAttachment({ attachment }: { attachment: Attachment }) {
   const { t } = useTranslation("thread");
+  const url = useDeviceImage(deviceImageOf(attachment));
+  if (url) {
+    return (
+      <div className="relative aspect-[4/3] min-h-24 w-full overflow-hidden rounded-lg border border-line bg-bg-side">
+        <img src={url} alt={attachment.name} className="size-full object-cover" />
+        <span
+          className="absolute inset-x-0 bottom-0 truncate border-t border-line bg-bg-raised px-2 py-1 text-start text-small text-fg"
+          aria-hidden
+        >
+          {attachment.name}
+        </span>
+      </div>
+    );
+  }
   return (
     <div className="flex min-h-12 w-full items-center gap-2 rounded-lg border border-line bg-bg-sunk px-3 py-2">
       <FileTextIcon className="size-4 shrink-0 text-fg-3" aria-hidden />

@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 
-import { paletteScore } from "./palette";
+import { fold, paletteScore } from "./palette";
+
+describe("fold", () => {
+  it("reads the same whether or not the text is plain ASCII", () => {
+    expect(fold("Plain TEXT, 1-2\n")).toBe("plain text, 1-2\n");
+    expect(fold("Configuración É")).toBe("configuracion e");
+    expect(fold("が")).toBe("が");
+  });
+});
 
 describe("paletteScore", () => {
   it("ranks a prefix above a word start above a substring", () => {

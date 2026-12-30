@@ -316,6 +316,213 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     expect(await cache.loadHost("journal:jrn_box")).toBeNull();
   });
 
+  /** A thread's summary as the computer sends it live. */
+  function upsert(name: string, seq: number, summary: ThreadSummary): void {
+    for (const listener of clientNamed(name).handlers.event) {
+      listener({ seq, event: { type: "thread_upserted", ...summary } } as unknown as EventEnvelope);
+    }
+  }
+
+  const savedTitles = async (journal: string) =>
+    (await cache.loadHost(`journal:${journal}`))?.threads.map((row) => row.title) ?? null;
+
+  it("keeps the saved copy of a computer in the background current while it changes (ADR-297)", async () => {
+    await vi.waitFor(async () =>
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+    );
+    vi.useFakeTimers();
+    try {
+      upsert("laptop", 5, thread("t_2", "host_laptop", "Finished"));
+      upsert("box", 5, thread("t_3", "host_box", "Finished"));
+      await flush();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]);
+      await vi.advanceTimersByTimeAsync(11_000);
+      await flush();
+      expect(await savedTitles("jrn_laptop")).toEqual(["Finished"]);
+      expect(await savedTitles("jrn_box")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("saves nothing more once another tab of this device signed out", async () => {
+    await vi.waitFor(async () =>
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+    );
+    // What the other tab leaves: an empty store, and its mark.
+    await cache.clearAll();
+    window.localStorage.setItem("rein.saved.forgotten", "elsewhere");
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      upsert("laptop", 6, thread("t_2", "host_laptop", "After"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      // A new hello does not start its saves again either.
+      connectClient("laptop", journalReady("host_laptop", "m_laptop", "jrn_laptop"));
+      await flush();
+      document.dispatchEvent(new Event("visibilitychange"));
+      await flush();
+      expect(await savedTitles("jrn_laptop")).toBeNull();
+      expect(await savedTitles("jrn_desk")).toBeNull();
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it("forgets a computer in the background that refuses this device", async () => {
+    const { saveImage, loadSavedImage, replaceSavedImages } = await import("./cache/instance");
+    const { ImageCache } = await import("./cache/imageCache");
+    const { memoryBackend } = await import("./cache/backend");
+    const { saveMachines, savedMachineIds } = await import("@/features/remote/savedMachines");
+    replaceSavedImages(
+      new ImageCache(memoryBackend(), { totalBytes: 100, imageBytes: 100, maxAgeMs: 60_000 }),
+    );
+    await vi.waitFor(async () =>
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+    );
+    const { savedThreadsEpoch } = await import("./cache/instance");
+    const image = { hostKey: "journal:jrn_laptop", id: "img", thumbnail: true };
+    await saveImage(
+      image,
+      { bytes: new Uint8Array(3), mime: "image/png" },
+      savedThreadsEpoch(image),
+    );
+    const descriptor = {
+      connectUrl: "https://connect.example",
+      machineId: "m_laptop",
+      machineName: "Laptop",
+      daemonNoiseKey: "key",
+      addresses: [],
+      online: true,
+      relay: true,
+    };
+    saveMachines({ userId: "u", deviceId: "d", connectUrl: "https://connect.example" }, [
+      { descriptor, accountTrusted: true },
+    ]);
+
+    for (const listener of clientNamed("laptop").handlers.status) {
+      listener({
+        ...online(),
+        status: "offline",
+        error: { code: "unauthorized", message: "revoked", hint: null },
+      });
+    }
+    await flush();
+    expect(store.getState().elsewhere[LAPTOP]).toMatchObject({
+      threads: {},
+      logs: {},
+      loadingThreads: false,
+      connection: { error: { code: "unauthorized" } },
+    });
+    await vi.waitFor(async () => expect(await savedTitles("jrn_laptop")).toBeNull());
+    expect(await cache.loadTarget(LAPTOP)).toBeNull();
+    expect(await loadSavedImage(image)).toBeNull();
+    expect(savedMachineIds()).toEqual([]);
+    // The others keep theirs.
+    expect(store.getState().threads.t_1?.title).toBe("On the desktop");
+  });
+
+  it("goes on saving a computer after another one was removed", async () => {
+    await vi.waitFor(async () =>
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+    );
+    const { forgetSavedTarget } = await import("./cache/instance");
+    await forgetSavedTarget("machine:m_elsewhere");
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      upsert("laptop", 6, thread("t_2", "host_laptop", "Still saved"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(async () =>
+        expect(await savedTitles("jrn_laptop")).toEqual(["Still saved"]),
+      );
+
+      // Its own removal stops its saves, for good.
+      await forgetSavedTarget("machine:m_laptop");
+      upsert("laptop", 7, thread("t_2", "host_laptop", "Removed"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await flush();
+      expect(await savedTitles("jrn_laptop")).toBeNull();
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it("shows the saved lists of computers kept together in one go (ADR-297)", async () => {
+    for (const id of ["one", "two"]) {
+      await cache.saveHost(`machine:m_${id}`, {
+        hostKey: `journal:jrn_${id}`,
+        journalId: `jrn_${id}`,
+        machineId: `m_${id}`,
+        cursor: 1,
+        threads: [thread("t_9", `host_${id}`, `Saved on ${id}`)],
+        threadSeqs: {},
+        hosts: [],
+        localHostId: `host_${id}`,
+      });
+    }
+    const read = cache.loadTarget.bind(cache);
+    let release: () => void = () => undefined;
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(cache, "loadTarget").mockImplementation(async (target) => {
+      if (target === "machine:m_two") await slow;
+      return read(target);
+    });
+    const shown = (id: string) => store.getState().elsewhere[`machine:m_${id}`]?.threads.t_9?.title;
+    for (const id of ["one", "two"]) {
+      store.keepMachine(
+        `machine:m_${id}`,
+        { name: id },
+        () => fake.makeClient(id, fake.answerFor(id)) as unknown as ReinClient,
+      );
+    }
+    await flush();
+    // The first is read, and waits a moment for the other.
+    expect(shown("one")).toBeUndefined();
+    release();
+    await vi.waitFor(() => expect(shown("two")).toBe("Saved on two"));
+    expect(shown("one")).toBe("Saved on one");
+  });
+
+  it("keeps chat images only for a computer whose threads are saved here (ADR-297)", async () => {
+    const { savedImageHost } = await import("./cache/instance");
+    expect(savedImageHost(clientNamed("laptop"))).toBe("journal:jrn_laptop");
+    // Added over SSH, and this device's own daemon.
+    expect(savedImageHost(clientNamed("box"))).toBeNull();
+    expect(savedImageHost(clientNamed("local"))).toBeNull();
+    // In front as in the background.
+    store.focusMachine(LAPTOP);
+    expect(savedImageHost(clientNamed("laptop"))).toBe("journal:jrn_laptop");
+    store.focusMachine(BOX);
+    expect(savedImageHost(clientNamed("box"))).toBeNull();
+    // Another client of nobody's.
+    expect(savedImageHost({})).toBeNull();
+  });
+
+  it("writes every computer at once when the page is hidden, and nothing after a sign-out", async () => {
+    await vi.waitFor(async () =>
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+    );
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      // Still in the queue: it is folded before anything is written.
+      upsert("laptop", 6, thread("t_2", "host_laptop", "Hidden now"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(async () => expect(await savedTitles("jrn_laptop")).toEqual(["Hidden now"]));
+      expect(await savedTitles("jrn_box")).toBeNull();
+
+      const { forgetSavedThreads } = await import("./cache/instance");
+      await forgetSavedThreads();
+      upsert("laptop", 7, thread("t_2", "host_laptop", "After"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await flush();
+      expect(await savedTitles("jrn_laptop")).toBeNull();
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it("neither shows nor writes anything saved while it is in front", async () => {
     // An older build saved this daemon's list under its journal.
     await cache.saveHost(null, {

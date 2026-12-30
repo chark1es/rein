@@ -51,6 +51,21 @@ export function machineTrusted(input: TrustInput, machine: MachineSummary): bool
   );
 }
 
+/**
+ * Whether the account's answer takes back the trust in a computer already in
+ * use: rein-connect lists this device's links and it is not among them, or it
+ * publishes a daemon key that nobody vouches for and this device never
+ * compared. What is not known (a link list not read, an allowlist not begun, no
+ * key published) takes nothing back.
+ */
+export function trustWithdrawn(input: TrustInput, machine: MachineSummary): boolean {
+  if (input.fixtures) return false;
+  if (input.link(machine.id) === "unlinked") return true;
+  const key = input.keyOf(machine.id);
+  if (key === null || input.verified === null || machine.account_trusted === true) return false;
+  return !isVerified(input.verified, input.deviceId, machine.id, key);
+}
+
 /** {@link machineTrusted} on what this device knows now. */
 export function machineTrustedNow(machine: MachineSummary): boolean {
   const remote = getRemoteState();

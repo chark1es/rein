@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useReducer } from "react";
 import type { ForgeRepoRef } from "@/gen";
 import { createSideDrafts } from "@/lib/sideDrafts";
+import { forgetReviews } from "./discussion/draftReview";
+import { forgetKeptText } from "./discussion/keptText";
 
 /**
  * Comments and replies on pull requests and issues that were not posted yet.
@@ -65,11 +67,30 @@ export function draftPlace(
   return [accountId, kind, repo.base_url, `${repo.owner}/${repo.repo}`, String(number)];
 }
 
+/** Every unsent comment and reply of an account in a repository, or on one pull request of it. */
+export function commentDraftsIn(
+  accountId: string | null,
+  repo: ForgeRepoRef,
+  number: number | null,
+): { parts: string[]; thread: string; text: string }[] {
+  const all = draftPlace(accountId ?? "", "pull", repo, number ?? 0);
+  const at = number === null ? all.slice(0, -1) : all;
+  return drafts.list(at).map(({ rest, value }) => ({
+    parts: [...at, ...rest],
+    thread: rest.at(-1) ?? "",
+    text: value,
+  }));
+}
+export const onCommentDrafts = drafts.subscribe;
+export const dropCommentDraft = (parts: readonly string[]) => drafts.write(parts, null);
+
 /** Drops an account's drafts: without the account nothing can post them. */
 export function forgetAccountDrafts(accountId: string): void {
   for (const store of [drafts, sent]) {
     for (const { rest } of store.list([accountId])) store.write([accountId, ...rest], null);
   }
+  forgetKeptText(accountId);
+  forgetReviews(accountId);
 }
 
 /**

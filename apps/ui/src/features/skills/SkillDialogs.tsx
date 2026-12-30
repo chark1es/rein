@@ -10,6 +10,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -300,7 +301,10 @@ export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () =
                     onClick={() => void listPackage()}
                     disabled={listing || busy || !parsed}
                   >
-                    {listing ? t("skills.add.skillsSh.listing") : t("skills.add.skillsSh.list")}
+                    <SwapLabel
+                      labels={[t("skills.add.skillsSh.list"), t("skills.add.skillsSh.listing")]}
+                      on={listing}
+                    />
                   </Button>
                 </div>
                 <span className="text-xs text-[var(--fg-3)]">
@@ -428,11 +432,14 @@ export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () =
             {t("common:cancel")}
           </Button>
           <Button onClick={() => void submit()} disabled={busy || listing}>
-            {busy
-              ? mode === "skills_sh"
-                ? t("skills.add.skillsSh.installing")
-                : t("skills.add.adding")
-              : t("skills.add.submit")}
+            <SwapLabel
+              labels={[
+                t("skills.add.submit"),
+                t("skills.add.skillsSh.installing"),
+                t("skills.add.adding"),
+              ]}
+              on={busy ? (mode === "skills_sh" ? 1 : 2) : 0}
+            />
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -902,7 +909,10 @@ export function SkillDetailsDialog({
               onChange={setTo}
             />
             <Button variant="secondary" onClick={() => void compare()} disabled={busy}>
-              {busy ? t("skills.details.comparing") : t("skills.details.compare")}
+              <SwapLabel
+                labels={[t("skills.details.compare"), t("skills.details.comparing")]}
+                on={busy}
+              />
             </Button>
           </div>
 
@@ -954,7 +964,7 @@ export function SkillDetailsDialog({
                 {t("common:cancel")}
               </Button>
               <Button variant="destructive" size="sm" onClick={() => void remove()} disabled={busy}>
-                {busy ? t("removing") : t("common:remove")}
+                <SwapLabel labels={[t("common:remove"), t("removing")]} on={busy} />
               </Button>
             </div>
           ) : null}

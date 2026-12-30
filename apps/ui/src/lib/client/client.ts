@@ -897,7 +897,9 @@ const UNKNOWN_OUTCOME_KINDS = new Set([
  *
  * A permission mode change is not here: it is never resent. A copy of a
  * raise that never arrived would still land after a change made meanwhile
- * on another device, so its outcome is left unknown instead.
+ * on another device, so its outcome is left unknown instead. Nor is `snooze`:
+ * the daemon takes no snooze inside `once`, and a bare second copy would put
+ * a thread back to sleep that was woken elsewhere since.
  */
 const ONCE_ACTIONS = new Set<ClientRequest["type"]>([
   "pin_thread",
@@ -933,7 +935,10 @@ function onceRequestType(body: ClientRequest): ClientRequest["type"] {
 /** Reads that can wait behind a large, partially reassembled reply. */
 function bulkRead(type: ClientRequest["type"]): boolean {
   return (
-    type === "get_thread" || type === "list_threads" || type === "get_blob" || type === "fs_download"
+    type === "get_thread" ||
+    type === "list_threads" ||
+    type === "get_blob" ||
+    type === "fs_download"
   );
 }
 
@@ -1330,6 +1335,12 @@ export class ReinClient {
   private latencyTimer: ReturnType<typeof setInterval> | null = null;
   /** Kept in the background (ADR-115): slower liveness, no latency refresh. */
   private background = false;
+  /** Set while the app is put away; see {@link holdRetries}. */
+  private retryNeeded: (() => boolean) | null = null;
+  /** A dial was due and held back. */
+  private retryHeld = false;
+  /** What needs the connection meanwhile; see {@link needLink}. */
+  private linkUsers = 0;
   /** When the shown latency was last measured (ms). */
   private latencyAt = 0;
   /** The transport reports its own round trip, so no request is spent on it. */
@@ -2613,6 +2624,7 @@ export class ReinClient {
 
   private openSocket(): void {
     if (this.stopped || this.fatal) return;
+    this.retryHeld = false;
     // A new socket is a new daemon connection: the old one's state is gone.
     this.endSession();
 
@@ -2656,6 +2668,9 @@ export class ReinClient {
       },
       onTransportStatus: (status) => {
         if (current()) this.handleTransportStatus(status);
+      },
+      onSlept: () => {
+        if (current()) this.wake({ redial: true, resume: true });
       },
       onError: (failure) => {
         if (!current()) return;
@@ -3801,6 +3816,11 @@ export class ReinClient {
    */
   private retryImmediately(pathsSuspect = false): void {
     if (this.stopped || this.fatal || this.suspended || this.socketOpen) return;
+    // Put away: the network may come and go, and nobody is waiting.
+    if (this.retriesHeld()) {
+      this.retryHeld ||= this.transport === null;
+      return;
+    }
     // A wake during the very first connect is not a retry: nothing has failed
     // yet, and turning `connecting` into `degraded` would flash the reconnect
     // banner while the first socket is still opening. Once the client has
@@ -3882,6 +3902,18 @@ export class ReinClient {
         status: "offline",
         attempt: this.attempt,
         error: this.snapshot.error ?? clientProto("internal", "offline"),
+        downSince: this.snapshot.downSince ?? Date.now(),
+        nextRetryAt: null,
+      });
+      return;
+    }
+
+    if (this.retriesHeld()) {
+      this.retryHeld = true;
+      this.setSnapshot({
+        status: "degraded",
+        attempt: this.attempt,
+        latencyMs: null,
         downSince: this.snapshot.downSince ?? Date.now(),
         nextRetryAt: null,
       });
@@ -4058,6 +4090,41 @@ export class ReinClient {
       this.probeLink(LIVENESS_DEAD_MS);
     }
     if (this.livenessTimer) this.scheduleLiveness();
+  }
+
+  /**
+   * The app is put away (ADR-221, ADR-297): with `needed` set, a connection
+   * that is down is not dialed again, whatever wakes it, unless `needed()`
+   * says something still waits for it or an upload is running. The dial under
+   * way finishes, and an open connection stays. `null` is the app coming
+   * back: a dial that was held starts at once.
+   */
+  holdRetries(needed: (() => boolean) | null): void {
+    this.retryNeeded = needed;
+    if (this.retriesHeld()) {
+      if (!this.reconnectTimer) return;
+      this.clearReconnect();
+      this.retryHeld = true;
+      this.patchSnapshot({ nextRetryAt: null });
+      return;
+    }
+    if (this.retryHeld) this.retryImmediately(true);
+  }
+
+  /** Something needs this connection until the returned function is called (an upload). */
+  needLink(): () => void {
+    this.linkUsers += 1;
+    if (this.retryHeld) this.retryImmediately(true);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.linkUsers -= 1;
+    };
+  }
+
+  private retriesHeld(): boolean {
+    return this.retryNeeded !== null && this.linkUsers === 0 && !this.retryNeeded();
   }
 
   /** Whether this connection is kept in the background (ADR-115). */

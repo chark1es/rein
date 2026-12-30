@@ -1,29 +1,56 @@
-import { Fragment, useState } from "react";
+import { Fragment, memo, useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ForgeFileDiff } from "@/gen";
+import { useFormDraft } from "@/hooks/use-form-draft";
+import type { FormDraft } from "@/lib/sideDrafts";
 import type { PatchRow } from "../store";
-import { type DraftComment, isAt, type ReviewDraft } from "./draftReview";
+import { useReturnFocus } from "../useReturnFocus";
+import { type DraftComment, type DraftLines, isAt } from "./draftReview";
+import { aboutLine, isOnRow, type KeptLine, lineDraft, NEW } from "./keptText";
+import { LINE_PAGE, type LineRange, mountedRanges } from "./linePages";
 import "./discussion.css";
 
 const focusOnMount = (element: HTMLElement | null) => element?.focus();
 
 function LineEditor({
+  parts,
+  about,
+  focus,
   label,
   body,
+  held = false,
+  onFocus,
   onSave,
   onClose,
 }: {
+  /** Where the typed text is kept until it is saved or cancelled. */
+  parts: readonly string[];
+  /** What finds its line again. */
+  about: FormDraft;
+  /** The person opened it. One that comes back with its text takes no focus. */
+  focus: boolean;
   label: string;
   body: string;
+  /** The lines are being replaced, so nothing can be written on one now. */
+  held?: boolean;
+  onFocus?: () => void;
   onSave: (body: string) => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
-  const [draft, setDraft] = useState(body);
+  const kept = useFormDraft(parts);
+  const draft = kept.typed.text ?? body;
+  const setDraft = (next: string) => {
+    if (next === body) kept.clear();
+    else kept.type({ ...about, text: next });
+  };
   const save = () => {
-    if (draft.trim() === "") return;
+    if (held || draft.trim() === "") return;
+    // In the review first: the words are never in neither place.
+    const sent = kept.read();
     onSave(draft);
+    kept.clear(sent);
     onClose();
   };
   return (
@@ -31,7 +58,8 @@ function LineEditor({
       <textarea
         className="q-input"
         rows={3}
-        ref={focusOnMount}
+        ref={focus ? focusOnMount : undefined}
+        onFocus={onFocus}
         aria-label={label}
         placeholder={label}
         value={draft}
@@ -51,12 +79,19 @@ function LineEditor({
         <button
           type="button"
           className="q-btn primary"
-          disabled={draft.trim() === ""}
+          disabled={held || draft.trim() === ""}
           onClick={save}
         >
           {t(body === "" ? "discussion.addToReview" : "common:save")}
         </button>
-        <button type="button" className="q-btn ghost" onClick={onClose}>
+        <button
+          type="button"
+          className="q-btn ghost"
+          onClick={() => {
+            kept.clear();
+            onClose();
+          }}
+        >
           {t("common:cancel")}
         </button>
       </div>
@@ -64,12 +99,28 @@ function LineEditor({
   );
 }
 
-function DraftedComment({ draft, comment }: { draft: ReviewDraft; comment: DraftComment }) {
+function DraftedComment({
+  scope,
+  draft,
+  comment,
+  kept,
+}: {
+  scope: readonly string[];
+  draft: DraftLines;
+  comment: DraftComment;
+  /** A change to it was typed and not saved. */
+  kept: boolean;
+}) {
   const { t } = useTranslation(["pullRequests", "common"]);
-  const [editing, setEditing] = useState(false);
+  const [pressed, setEditing] = useState(false);
+  const editing = pressed || kept;
+  const opener = useReturnFocus(editing);
   if (editing) {
     return (
       <LineEditor
+        parts={lineDraft(scope, comment, comment.id)}
+        about={aboutLine(comment, comment.line)}
+        focus={pressed}
         label={t("discussion.commentText")}
         body={comment.body}
         onSave={(body) => draft.edit(comment.id, body)}
@@ -82,7 +133,7 @@ function DraftedComment({ draft, comment }: { draft: ReviewDraft; comment: Draft
       <span className="q-faint">{t("discussion.draft")}</span>
       <p>{comment.body}</p>
       <div className="q-cmt-a">
-        <button type="button" className="q-btn ghost" onClick={() => setEditing(true)}>
+        <button ref={opener} type="button" className="q-btn ghost" onClick={() => setEditing(true)}>
           {t("common:edit")}
         </button>
         <button type="button" className="q-btn ghost" onClick={() => draft.remove(comment.id)}>
@@ -93,85 +144,198 @@ function DraftedComment({ draft, comment }: { draft: ReviewDraft; comment: Draft
   );
 }
 
-/** One file's diff. With a `head`, its lines take comments for the review. */
+const lineKey = (row: PatchRow) => `${row.oldLine ?? ""}:${row.newLine ?? ""}`;
+
+/** One line of code. It redraws only when its own editor opens or closes. */
+const Line = memo(function Line({
+  row,
+  writable,
+  writing,
+  onWrite,
+}: {
+  row: PatchRow;
+  /** Its number opens a comment. */
+  writable: boolean;
+  writing: boolean;
+  onWrite: (key: string) => void;
+}) {
+  const { t } = useTranslation("pullRequests");
+  const line = row.newLine ?? row.oldLine;
+  const key = lineKey(row);
+  return (
+    <div className={row.kind === "add" ? "q-ln a" : row.kind === "del" ? "q-ln d" : "q-ln"}>
+      {writable ? (
+        <button
+          type="button"
+          className="n q-dsc-line"
+          data-line={key}
+          aria-label={t("discussion.commentOnLine", { line })}
+          aria-expanded={writing}
+          onClick={() => onWrite(key)}
+        >
+          {line}
+        </button>
+      ) : (
+        <span className="n">{line}</span>
+      )}
+      <span className="sg" aria-hidden>
+        {row.kind === "add" ? "+" : row.kind === "del" ? "−" : " "}
+      </span>
+      <span className="q-cx">{row.text || " "}</span>
+    </div>
+  );
+});
+
+/**
+ * One file's diff. With a `head`, its lines take comments for the review. A
+ * long one mounts a page of lines at a time; a drafted comment past it is
+ * always there, with the lines around it.
+ */
 export function DiffLines({
   file,
   rows,
+  drafted,
   draft,
+  scope,
+  unfinished,
   head,
+  writable,
+  held = false,
 }: {
   file: ForgeFileDiff;
   rows: PatchRow[];
-  draft: ReviewDraft;
-  /** The commit on screen, or null where no review can be submitted. */
+  /** The comments drafted on this file. */
+  drafted: readonly DraftComment[];
+  draft: DraftLines;
+  /** The pull request and the account, for what is typed here. */
+  scope: readonly string[];
+  /** Comments typed on this file and not finished; each shows on its own line only. */
+  unfinished: readonly KeptLine[];
+  /** The commit these lines are of. */
   head: string | null;
+  /** The account can submit a review here. */
+  writable: boolean;
+  /** The lines of a newer commit are on their way: no comment is added until then. */
+  held?: boolean;
 }) {
   const { t } = useTranslation("pullRequests");
   const [writing, setWriting] = useState<string | null>(null);
-  const drafted = draft.review.comments.filter((comment) => comment.path === file.path);
-  return (
-    <div className="q-hunk" style={{ font: "12px/18px var(--mono)", background: "var(--bg-sunk)" }}>
-      {rows.map((row) => {
-        if (row.kind === "hunk") {
-          return (
-            <div className="hh" key={`hunk:${row.text}`}>
-              {row.text}
-            </div>
-          );
-        }
-        const key = `${row.oldLine ?? ""}:${row.newLine ?? ""}`;
-        const line = row.newLine ?? row.oldLine;
-        const label = t("discussion.commentOnLine", { line });
-        const here = drafted.filter((comment) => isAt(comment, row));
-        return (
-          <Fragment key={key}>
-            <div className={row.kind === "add" ? "q-ln a" : row.kind === "del" ? "q-ln d" : "q-ln"}>
-              {head ? (
-                <button
-                  type="button"
-                  className="n q-dsc-line"
-                  aria-label={label}
-                  aria-expanded={writing === key}
-                  onClick={() => setWriting(key)}
-                >
-                  {line}
-                </button>
-              ) : (
-                <span className="n">{line}</span>
-              )}
-              <span className="sg" aria-hidden>
-                {row.kind === "add" ? "+" : row.kind === "del" ? "−" : " "}
-              </span>
-              <span className="q-cx">{row.text || " "}</span>
-            </div>
-            {here.length > 0 || writing === key ? (
-              <div className="q-dsc-at-line">
-                {here.map((comment) => (
-                  <DraftedComment key={comment.id} draft={draft} comment={comment} />
-                ))}
-                {writing === key && head ? (
-                  <LineEditor
-                    label={label}
-                    body=""
-                    onSave={(body) =>
-                      draft.add({
-                        path: file.path,
-                        previousPath: file.previous_path,
-                        oldLine: row.oldLine,
-                        newLine: row.newLine,
-                        line: row.text,
-                        head,
-                        body,
-                      })
-                    }
-                    onClose={() => setWriting(null)}
-                  />
-                ) : null}
-              </div>
+  const [expanded, setExpanded] = useState<LineRange[]>([]);
+  const box = useRef<HTMLDivElement>(null);
+  const write = useCallback((key: string) => setWriting(key), []);
+
+  const at = (index: number) => rows[index] as PatchRow;
+  const keptOn = (row: PatchRow) =>
+    unfinished.find((line) => line.what === NEW && isOnRow(line, row));
+  const pinned = rows.flatMap((row, index) =>
+    index >= LINE_PAGE &&
+    row.kind !== "hunk" &&
+    (lineKey(row) === writing ||
+      drafted.some((comment) => isAt(comment, row)) ||
+      keptOn(row) !== undefined)
+      ? [index]
+      : [],
+  );
+  const ranges = mountedRanges(rows.length, expanded, pinned);
+
+  const closeEditor = (key: string) => {
+    setWriting(null);
+    // The editor goes away with the focus in it: back to the line it was for.
+    box.current?.querySelector<HTMLElement>(`[data-line="${key}"]`)?.focus({ preventScroll: true });
+  };
+  const more = (start: number, end: number) => (
+    // Named by its end: it stays the same button, and keeps the focus, while
+    // the lines it adds come in above it.
+    <div key={`more:${end}`} className="q-dsc-more">
+      <button
+        type="button"
+        className="q-btn ghost"
+        onClick={(event) => {
+          // The last press takes the button away.
+          if (end - start <= LINE_PAGE && document.activeElement === event.currentTarget) {
+            box.current?.focus({ preventScroll: true });
+          }
+          setExpanded((current) => [...current, [start, Math.min(end, start + LINE_PAGE)]]);
+        }}
+      >
+        {t("files.showMore", { count: end - start })}
+      </button>
+    </div>
+  );
+
+  const line = (index: number) => {
+    const row = at(index);
+    if (row.kind === "hunk") {
+      return (
+        <div className="hh" key={`hunk:${index}`}>
+          {row.text}
+        </div>
+      );
+    }
+    const key = lineKey(row);
+    const here = drafted.filter((comment) => isAt(comment, row));
+    const kept = keptOn(row);
+    const spot = { path: file.path, head: head ?? "", oldLine: row.oldLine, newLine: row.newLine };
+    const open = kept !== undefined || (writing === key && head !== null);
+    return (
+      <Fragment key={key}>
+        <Line row={row} writable={writable && head !== null} writing={open} onWrite={write} />
+        {here.length > 0 || open ? (
+          <div className="q-dsc-at-line">
+            {here.map((comment) => (
+              <DraftedComment
+                key={comment.id}
+                scope={scope}
+                draft={draft}
+                comment={comment}
+                kept={unfinished.some((line) => line.what === comment.id)}
+              />
+            ))}
+            {open ? (
+              <LineEditor
+                parts={kept?.parts ?? lineDraft(scope, spot)}
+                about={aboutLine(spot, row.text)}
+                focus={writing === key}
+                // From here on it is the open one, also when it is emptied.
+                onFocus={() => write(key)}
+                label={t("discussion.commentOnLine", { line: row.newLine ?? row.oldLine })}
+                body=""
+                held={held || !writable || head === null}
+                onSave={(body) => {
+                  if (!head) return;
+                  draft.add({
+                    path: file.path,
+                    previousPath: file.previous_path,
+                    oldLine: row.oldLine,
+                    newLine: row.newLine,
+                    line: row.text,
+                    head,
+                    body,
+                  });
+                }}
+                onClose={() => closeEditor(key)}
+              />
             ) : null}
-          </Fragment>
-        );
+          </div>
+        ) : null}
+      </Fragment>
+    );
+  };
+
+  let shown = 0;
+  return (
+    <div
+      ref={box}
+      className="q-hunk q-dsc-lines"
+      tabIndex={-1}
+      style={{ font: "12px/18px var(--mono)", background: "var(--bg-sunk)" }}
+    >
+      {ranges.flatMap(([start, end]) => {
+        const gap = start > shown ? [more(shown, start)] : [];
+        shown = end;
+        return [...gap, ...Array.from({ length: end - start }, (_, index) => line(start + index))];
       })}
+      {shown < rows.length ? more(shown, rows.length) : null}
     </div>
   );
 }

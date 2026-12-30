@@ -91,6 +91,20 @@ describe("useSmoothText", () => {
     expect(painted.at(-1)).toBe("word ".repeat(40));
   });
 
+  it("shows what a running reply already says on mount, and paces only what follows", () => {
+    // Opening a running thread, or scrolling its row back, is not a new reply.
+    painted.length = 0;
+    const before = "word ".repeat(200);
+    const { rerender } = render(<Probe text={before} />);
+    expect(painted[0]).toBe(before);
+    act(() => rerender(<Probe text={`${before}${"more ".repeat(40)}`} />));
+    expect(painted.at(-1)).toBe(before);
+    advance(40);
+    const partial = painted.at(-1) ?? "";
+    expect(partial.length).toBeGreaterThan(before.length);
+    expect(partial.length).toBeLessThan(before.length + 200);
+  });
+
   it("snaps to the whole text when its open block is big, so each delta paints once", () => {
     const { text, perSecond, deltasPerSecond } = stream(12_000, 400, false);
     // Past ~2 KB the open block is shown as it arrives: about one paint per
