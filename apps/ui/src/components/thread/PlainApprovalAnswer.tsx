@@ -8,6 +8,7 @@ import {
 } from "@/features/subagents/subagentStore";
 import type { ThreadSummary } from "@/gen";
 import { answerApproval } from "@/lib/answerApproval";
+import { useApp } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { PlainQuestionFields, RetryRow } from "./lazyAnswers";
@@ -35,6 +36,8 @@ export function PlainApprovalAnswer({
   const asker = useApprovalAskerLine(thread.thread_id, approval);
   const unreachable = useApprovalUnreachable(thread.thread_id, approval);
   const draft = useQuestionDraft(approval, thread.thread_id);
+  // A copy saved on this device: no answer is taken until the thread is read.
+  const saved = useApp((state) => state.logs[thread.thread_id]?.cached === true);
   const answer = (decision: "approve" | "deny", optionId?: string) => {
     void answerApproval(thread.thread_id, approval.approvalId, decision, optionId);
     onDone();
@@ -58,7 +61,7 @@ export function PlainApprovalAnswer({
       {isQuestion ? (
         <PlainQuestionFields
           draft={draft}
-          disabled={false}
+          disabled={saved}
           onSend={(optionId) => answer("approve", optionId)}
           retry={retry}
         />
@@ -73,8 +76,14 @@ export function PlainApprovalAnswer({
           </div>
         </>
       )}
+      {saved ? <div role="status">{t("approval.savedCopy")}</div> : null}
       <div className="flex flex-wrap justify-end gap-2">
-        <button type="button" className="q-btn secondary" onClick={() => answer("deny")}>
+        <button
+          type="button"
+          className="q-btn secondary"
+          disabled={saved}
+          onClick={() => answer("deny")}
+        >
           {isQuestion
             ? t("approval.skip")
             : isPlan
@@ -85,7 +94,7 @@ export function PlainApprovalAnswer({
           <button
             type="button"
             className="q-btn primary"
-            disabled={isQuestion && !draft.complete}
+            disabled={saved || (isQuestion && !draft.complete)}
             onClick={() => {
               if (!isQuestion) return answer("approve");
               const optionId = draft.optionId();

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { ShortcutCaps } from "@/components/ui/kbd";
+import { HeldButton } from "@/components/ui/tips";
 import { giveFocusBack } from "@/features/composer/autofocus";
 import {
   approvalPromptText,
@@ -91,10 +92,13 @@ function ApprovalCardBody({
   const hostName = place.host;
   const harness = place.harness;
   const hostOnline = hosts[summary?.host ?? ""]?.online ?? false;
-  // A copy saved on this device leaves the command out. Until the thread is
-  // read, nobody can say what they would be approving.
-  const unread = log?.cached === true && first.prompt.trim() === "";
-  const blocked = linkDown || firstConnect || !hostOnline || unread;
+  const away = linkDown || firstConnect || !hostOnline;
+  // A copy saved on this device may be out of date, and can leave the command
+  // out. No answer is taken for it until the thread is read (`answerApproval`).
+  const saved = log?.cached === true;
+  const blocked = away || saved;
+  /** Why the buttons do nothing though the computer is there; null otherwise. */
+  const held = saved && !away ? t("approval.savedCopy") : null;
   const sending = status === "sending";
   const waiting = blocked || sending;
   // An answer that went out may have arrived: "Nothing runs until you do"
@@ -176,9 +180,9 @@ function ApprovalCardBody({
           {first.options.length > 0 ? (
             <div className="q-ask-f" style={{ marginTop: 8 }}>
               {first.options.map((option) => (
-                <button
+                <HeldButton
                   key={option.id}
-                  type="button"
+                  reason={held}
                   className="q-btn secondary"
                   disabled={blocked}
                   aria-disabled={waiting || undefined}
@@ -187,7 +191,7 @@ function ApprovalCardBody({
                   onClick={() => respond(optionDecision(option), option.id)}
                 >
                   {option.label}
-                </button>
+                </HeldButton>
               ))}
             </div>
           ) : null}
@@ -206,14 +210,14 @@ function ApprovalCardBody({
           >
             {t("approval.mayNotHaveSent")}
           </span>
-        ) : blocked && !unread ? (
+        ) : blocked ? (
           <span className="q-faint" style={{ fontSize: 12 }}>
-            {t("approval.reconnect")}
+            {held ?? t("approval.reconnect")}
           </span>
         ) : null}
         <span className="grow" />
-        <button
-          type="button"
+        <HeldButton
+          reason={held}
           className="q-btn secondary"
           disabled={blocked}
           aria-disabled={waiting || undefined}
@@ -230,10 +234,10 @@ function ApprovalCardBody({
               className={isPlan && feedback ? "invisible" : undefined}
             />
           ) : null}
-        </button>
+        </HeldButton>
         {isQuestion && !draft.showSend ? null : (
-          <button
-            type="button"
+          <HeldButton
+            reason={held}
             className="q-btn primary"
             data-approval-action="approve"
             disabled={blocked || (isQuestion && !draft.complete)}
@@ -262,7 +266,7 @@ function ApprovalCardBody({
                 className={sending || (isPlan && feedback) ? "invisible" : undefined}
               />
             ) : null}
-          </button>
+          </HeldButton>
         )}
       </div>
     </section>

@@ -1,7 +1,7 @@
 import "@/styles/conversation.css";
 import "@/styles/viewParts.css";
 
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { buttonVariants } from "@/components/ui/button";
@@ -15,6 +15,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { HeldButton } from "@/components/ui/tips";
 import {
   approvalPromptText,
   useApprovalAskerLine,
@@ -26,6 +27,7 @@ import type { ApprovalDecision, ThreadSummary } from "@/gen";
 import { answerApproval } from "@/lib/answerApproval";
 import { optionDecision } from "@/lib/approvalOptions";
 import { harnessSeed } from "@/lib/entities";
+import { useApp } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
 import { PlanBody, PlanFeedback, QuestionFields } from "./lazyAnswers";
@@ -37,6 +39,32 @@ function shortPath(path: string): string {
 }
 
 export { PhoneApprovalSummary } from "./PhoneApprovalSummary";
+
+/** An answer that closes the sheet; while it is held it says why, and closes nothing. */
+function SheetAnswer({
+  held,
+  className,
+  action,
+  children,
+}: {
+  held: string | null;
+  className: string;
+  action: () => void;
+  children: ReactNode;
+}) {
+  if (held !== null) {
+    return (
+      <HeldButton reason={held} className={className}>
+        {children}
+      </HeldButton>
+    );
+  }
+  return (
+    <SheetClose className={className} action={action}>
+      {children}
+    </SheetClose>
+  );
+}
 
 /** Phone review sheet with the real deny/approve actions. */
 export function PhoneApprovalSheet({
@@ -61,13 +89,16 @@ export function PhoneApprovalSheet({
   const draft = useQuestionDraft(approval, thread.thread_id);
   const { feedback, setFeedback } = draft;
   const [open, setOpen] = useState(true);
+  // A copy saved on this device: no answer is taken until the thread is read.
+  const saved = useApp((state) => state.logs[thread.thread_id]?.cached === true);
+  const held = saved ? t("approval.savedCopy") : null;
   const respond = (decision: ApprovalDecision, optionId?: string) => () => {
     void answerApproval(thread.thread_id, approval.approvalId, decision, optionId);
   };
   // A question or a plan is answered in the sheet, then the sheet closes.
   const answer = (decision: "approve" | "deny", optionId?: string) => {
     // A second tap or Enter while the sheet slides away answers nothing.
-    if (!open) return;
+    if (!open || saved) return;
     void answerApproval(thread.thread_id, approval.approvalId, decision, optionId);
     setOpen(false);
   };
@@ -101,10 +132,16 @@ export function PhoneApprovalSheet({
         </SheetHeader>
         <SheetBody className="gap-4 px-0 pt-1">
           {asker !== undefined ? <AskerLine asker={asker} unreachable={unreachable} sheet /> : null}
+          {held ? (
+            // A phone shows no tooltip.
+            <p className="mx-4 my-0 text-small text-fg-2" role="status">
+              {held}
+            </p>
+          ) : null}
           {isQuestion ? (
             <QuestionFields
               draft={draft}
-              disabled={false}
+              disabled={saved}
               onSend={(optionId) => answer("approve", optionId)}
             />
           ) : isPlan ? (
@@ -113,7 +150,7 @@ export function PhoneApprovalSheet({
               <PlanFeedback
                 value={feedback}
                 onChange={setFeedback}
-                disabled={false}
+                disabled={saved}
                 onKeepPlanning={() => answer("deny", feedback.trim() || undefined)}
               />
             </>
@@ -123,8 +160,9 @@ export function PhoneApprovalSheet({
               {approval.options.length > 0 ? (
                 <div className="mx-4 flex flex-col gap-2">
                   {approval.options.map((option) => (
-                    <SheetClose
+                    <SheetAnswer
                       key={option.id}
+                      held={held}
                       className={cn(
                         buttonVariants({ variant: "secondary" }),
                         "h-auto min-h-11 whitespace-normal wrap-anywhere",
@@ -132,7 +170,7 @@ export function PhoneApprovalSheet({
                       action={respond(optionDecision(option), option.id)}
                     >
                       {option.label}
-                    </SheetClose>
+                    </SheetAnswer>
                   ))}
                 </div>
               ) : null}
@@ -155,16 +193,16 @@ export function PhoneApprovalSheet({
         </SheetBody>
         {isQuestion ? (
           <SheetFooter>
-            <button
-              type="button"
+            <HeldButton
+              reason={held}
               className={buttonVariants({ variant: "secondary" })}
               onClick={() => answer("deny")}
             >
               {t("approval.skip")}
-            </button>
+            </HeldButton>
             {draft.showSend ? (
-              <button
-                type="button"
+              <HeldButton
+                reason={held}
                 className={buttonVariants()}
                 disabled={!draft.complete}
                 onClick={() => {
@@ -173,33 +211,38 @@ export function PhoneApprovalSheet({
                 }}
               >
                 {t("approval.sendAnswer")}
-              </button>
+              </HeldButton>
             ) : null}
           </SheetFooter>
         ) : isPlan ? (
           <SheetFooter>
-            <button
-              type="button"
+            <HeldButton
+              reason={held}
               className={buttonVariants({ variant: "secondary" })}
               onClick={() => answer("deny", feedback.trim() || undefined)}
             >
               {t("approval.keepPlanning")}
-            </button>
-            <button type="button" className={buttonVariants()} onClick={() => answer("approve")}>
+            </HeldButton>
+            <HeldButton
+              reason={held}
+              className={buttonVariants()}
+              onClick={() => answer("approve")}
+            >
               {t("approval.approvePlan")}
-            </button>
+            </HeldButton>
           </SheetFooter>
         ) : (
           <SheetFooter>
-            <SheetClose
+            <SheetAnswer
+              held={held}
               className={buttonVariants({ variant: "secondary" })}
               action={respond("deny")}
             >
               {t("approval.deny")}
-            </SheetClose>
-            <SheetClose className={buttonVariants()} action={respond("approve")}>
+            </SheetAnswer>
+            <SheetAnswer held={held} className={buttonVariants()} action={respond("approve")}>
               {t("approval.approve")}
-            </SheetClose>
+            </SheetAnswer>
           </SheetFooter>
         )}
       </SheetContent>

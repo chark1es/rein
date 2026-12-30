@@ -77,6 +77,60 @@ const colorQuestion = {
   multi_select: false,
 };
 
+describe("a card from this device's saved copy (ADR-322)", () => {
+  const approval = {
+    kind: "approval",
+    itemId: "approval:s1",
+    approvalId: "s1",
+    approvalKind: "command",
+    prompt: "cargo test",
+    options: [{ id: "once", label: "Allow once", decision: "approve" }],
+  } as ApprovalItem;
+  const cached = (is: boolean) =>
+    act(() => {
+      const log = getState().logs[thread.thread_id] ?? createThreadLog();
+      store.setState({
+        ...getState(),
+        logs: { [thread.thread_id]: { ...log, cached: is } as typeof log },
+      });
+    });
+  const names = ["Allow once", /^Deny/, /^Approve/] as const;
+
+  it.each([
+    ["the card", () => <ApprovalCard threadId={thread.thread_id} />],
+    [
+      "the phone's sheet",
+      () => (
+        <PhoneApprovalSheet
+          thread={thread}
+          hostName="atlas"
+          approval={approval}
+          onClose={() => undefined}
+        />
+      ),
+    ],
+  ])("holds its answers back and says why, on %s", async (_, view) => {
+    seed(approval);
+    cached(true);
+    render(view());
+    const button = (name: string | RegExp) => screen.findByRole("button", { name });
+    for (const name of names) {
+      const answer = await button(name);
+      expect(answer.getAttribute("aria-disabled")).toBe("true");
+      fireEvent.click(answer);
+    }
+    expect(respondApproval).not.toHaveBeenCalled();
+    expect(screen.getByText(/copy saved on this device/)).toBeTruthy();
+    // The thread was read: the same request can be answered.
+    cached(false);
+    expect(screen.queryByText(/copy saved on this device/)).toBeNull();
+    const approve = await button(/^Approve/);
+    expect(approve.getAttribute("aria-disabled")).toBeNull();
+    fireEvent.click(approve);
+    await waitFor(() => expect(respondApproval).toHaveBeenCalledTimes(1));
+  });
+});
+
 describe("an approval's own options (ADR-253)", () => {
   const approval: ApprovalItem = {
     kind: "approval",
