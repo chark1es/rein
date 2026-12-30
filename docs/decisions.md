@@ -22079,3 +22079,48 @@ That accident was also the only thing that kept the tab current.
   the next refresh, not at once.
 - The browser's own find does not see a diff that was never near the view.
 - Between a change and its refresh, a revert can be refused because the file moved. Nothing is lost.
+
+## ADR-309: Unsaved IDE work is kept on the device, for the daemon it belongs to
+
+**Status:** Accepted (2026-12-30). Extends ADR-094 and ADR-100.
+
+### Context
+
+Unsaved file edits and review comments not sent yet lived in page memory. A reload, a restart or a
+phone ending the app's process dropped them without a word. A question before leaving would have
+covered only a browser tab, and not a process that is killed.
+
+### Decision
+
+1. **The work is kept, and the question is the fallback.** Edits and comments are stored as they are
+   typed. A browser tab asks before it is left only when something in it could not be stored, and has
+   no `beforeunload` listener while nothing is unsaved.
+2. **It is stored in `localStorage`,** one key per edit or comment (`lib/store/cache/keptWork.ts`). A page
+   that is closing can still write there, which IndexedDB does not promise. The price is room: edits
+   get a million characters and comments 400,000, over all computers. Past that a new value is
+   refused; no older work is dropped for it.
+3. **It follows the rules of saved threads.** A row is keyed by the journal id a live `hello` named, never
+   by a host name or an address, and nothing comes back before that `hello`. Sign-out, a removed
+   computer and a replaced pairing forget it in the same calls. Each forget retires the owner that
+   writes are made for, which is what the epoch does for threads, so a page cannot write back what it
+   still holds. Nothing is kept for a computer added over SSH (ADR-142).
+4. **An edit comes back as an unsaved tab with the etag it was based on.** The file is then read like any
+   other tab's. The conflict checks that were there decide the rest, and the daemon refuses a save over
+   a file that changed.
+5. **Windows do not overwrite each other.** A row carries a revision, and a window changes or removes only
+   the row it read or wrote. When two windows hold different text for one file, the first keeps the
+   row and the second asks before it is left.
+6. **Comments sent to the composer are forgotten once the draft is stored,** by their ids. A late answer
+   cannot take a newer comment with it.
+7. **Files made to hold secrets are not kept** (`.env`, private keys, credential files): no secret goes
+   into web storage (ADR-038). Other text is not redacted as saved threads are, because an edit with a
+   part replaced would be saved over the real file.
+8. **A closed connection to the browser's secret database is opened again,** once per call, and reads its
+   own wrapping key. A sign-out that the store refused is retried like a save.
+
+### Consequences
+
+- Code a person is editing lies unencrypted in the browser's storage until it is saved, up to 30 days.
+  `PRIVACY.md` says so.
+- Undo history does not survive a reload; a phone still does not apply an update over an unsaved edit.
+- An older daemon that names no journal and is signed out keeps no work here, and the tab asks.

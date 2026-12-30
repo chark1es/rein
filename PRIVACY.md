@@ -185,6 +185,23 @@ only the thread's title and that it needs input. When you use a 1Password
 reference (`op://…`), your computer reads the value from 1Password when it needs
 it and keeps it only in memory; nothing about it reaches the rein server.
 
+### What the app keeps on your device
+
+So that a reload or a restart loses nothing, the app keeps some of your work on the device you use
+it on. None of this is sent to the rein server.
+
+- **Drafts:** messages you have not sent, with their attachments.
+- **Saved threads:** copies of recent conversations, so they show before your computer answers.
+- **Unsaved file edits:** the text of a file you changed in the IDE and have not saved, with the text
+  it was based on.
+- **Review comments you have not sent,** with the lines of code they quote.
+
+Unsaved edits and comments are stored as they are, not encrypted by the app. They go when you save,
+send or discard them, or after 30 days without a change. Edits to files made to hold secrets, such
+as `.env` or a private key, are never stored this way. Signing out removes saved threads, unsaved
+edits and comments from the device, and removing a computer removes that computer's. Drafts stay
+until you send or clear them, or for 30 days.
+
 ## What we don't collect
 
 - Your prompts, the agents' replies, their reasoning, tool output, diffs, file
