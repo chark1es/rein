@@ -1091,7 +1091,8 @@ impl Inner {
     /// harness sessions, so it is folded into `Failed` with an explicit reason
     /// instead of leaving a phantom `Running` card.
     async fn restore(&self) {
-        let stored = match self.store.load().await {
+        let mut reserved = Vec::new();
+        let stored = match self.store.restore(&mut reserved).await {
             Ok(stored) => stored,
             Err(error) => {
                 tracing::warn!(%error, "could not restore subagent records");
@@ -1100,6 +1101,11 @@ impl Inner {
         };
         let now = Instant::now();
         let now_ms = Utc::now().timestamp_millis();
+        self.records
+            .lock()
+            .await
+            .quarantined
+            .extend(reserved.into_iter().map(|id| (id, None)));
         let mut restored = Vec::with_capacity(stored.len());
         for stored in stored {
             if stored.view.remote.is_none()

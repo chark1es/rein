@@ -199,17 +199,31 @@ impl SubagentStore {
 
     /// Loads every record, newest first.
     pub async fn load(&self) -> Result<Vec<StoredRecord>, sqlx::Error> {
-        let rows = sqlx::query("SELECT record_json FROM daemon_subagents ORDER BY created_at DESC")
-            .fetch_all(&self.pool)
-            .await?;
+        self.restore(&mut Vec::new()).await
+    }
+
+    pub(super) async fn restore(
+        &self,
+        reserved: &mut Vec<String>,
+    ) -> Result<Vec<StoredRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT subagent_id, record_json FROM daemon_subagents ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
-            let json: String = row.try_get("record_json")?;
-            match serde_json::from_str::<StoredRecord>(&json) {
-                Ok(record) => records.push(record),
-                // A row written by an older build with an incompatible shape
-                // is skipped rather than failing daemon boot.
-                Err(error) => tracing::warn!(%error, "skipping an unreadable subagent record"),
+            let id: String = row.try_get("subagent_id")?;
+            match row
+                .try_get::<&str, _>("record_json")
+                .ok()
+                .and_then(|json| serde_json::from_str::<StoredRecord>(json).ok())
+            {
+                Some(record) if record.view.subagent_id.as_str() == id => records.push(record),
+                _ => {
+                    tracing::warn!(%id, "reserving an unreadable subagent record");
+                    reserved.push(id);
+                }
             }
         }
         Ok(records)
@@ -327,5 +341,12 @@ mod tests {
         assert!(!legacy.grant_recorded);
         assert!(!legacy.waiting);
         assert!(!legacy.answered);
+        sqlx::query("UPDATE daemon_subagents SET record_json='{'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let mut held = Vec::new();
+        assert!(store.restore(&mut held).await.unwrap().is_empty());
+        assert_eq!(held, vec![view.subagent_id.as_str().to_owned()]);
     }
 }
