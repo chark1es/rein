@@ -233,6 +233,19 @@ refuses a step because the workspace moved, the toast says what changed and
 offers the same look, never a retry. The panel's own Commit, Push and Commit &
 push carry the same pin.
 
+The panel, the push question and the pull request dialogs name the branch, the
+short commit and the whole address a push goes to; the button says it in its
+tip. After **Look again** the panel shows both, before and now, until the next
+press: an amended commit or another push address changes no count.
+
+Without one confirmed address nothing is pushed, and the panel says why: no
+remote, several and none chosen, or a remote whose single address could not be
+confirmed, such as one with two push URLs.
+
+A press is decided when it begins. If the commit, the place or the files
+change while a button is down, letting go does nothing and rein says so. A
+held Enter is one press.
+
 With a daemon that names no commit, branch and remote are checked as before.
 
 The chain stops at the first step that fails. The toast names the step
@@ -285,6 +298,10 @@ commit (when there is something to commit), push, pull request.
   agent there would go on on another branch.
 - The chain that follows is pinned to the new branch, so nothing it writes can
   reach `main`. When the branch cannot be created, nothing runs.
+- The new branch must push to the remote and address the question named. A
+  setting of `main` alone (`branch.main.pushRemote`) does not come along, and
+  git would fall back to `origin`. rein then stops after making the branch,
+  names both places and commits nothing.
 
 ### Pull
 
