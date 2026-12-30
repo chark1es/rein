@@ -22051,15 +22051,26 @@ the loaded pages and the scroll position. Turning a phone started the page again
   For pull requests it holds 12 lists of up to 500 rows, 20 pull requests and 3 million characters of patches. For
   issues it holds the last listing, up to 300 rows per tracker, and 20 issues.
 - **It is cleared when access may have changed:** the account list or a capability differs, the person picks another
-  account, or a read is answered with `unauthorized`, `forbidden` or `not_found`.
-- **Nothing remembered carries an action.** A `fresh` flag turns true only with a read of this visit. Before that
-  there are no row actions, no composer, no merge or review buttons and no editable fields. A row's summary that opens
-  a pull request counts as remembered. An action that ends also drops what was remembered of its pull request.
-- **Old files never stand under a new commit's actions.** Showing newer commits starts a new round. Files of an earlier
-  round stay on screen so the page does not jump, but until the diff of the current round is there every action, line
-  comment and viewed mark waits. If that diff cannot be read, the old files go.
-- **A read ahead is the page's first read, not a second one.** A press or a rested pointer starts it, one at a time, and
-  the page takes it over if it began less than 10 seconds before. A write to that pull request discards it.
+  account, or the list or a pull request is answered with `unauthorized`, `forbidden` or `not_found`. A refusal
+  clears everything of that repository and account, whichever of the two reads it was, and what was asked for before
+  it lands nowhere. A refused comment, check, commit or diff read clears that part only: a token can lack the scope
+  for one of them.
+- **Every part has a stamp, and one function decides** (`features/forge/reads.ts`). The header, the account's actions,
+  the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
+  account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a
+  row, has no stamp. `mayAct` has a rule per action that names the parts it needs, and compares their stamps with the
+  page's and with the header's. A button asks it when it is drawn, and the function that sends asks it again with the
+  client of that moment, so a shortcut or a dialog that was already open gets no further than the button.
+- **A diff counts only for a commit that was known when it was asked for.** The answer does not name one. The page asks
+  with the row's commit and base at once, and again if the pull request then names another commit or base. Files of
+  another commit or base stay on screen meanwhile, so the page does not jump, but nothing is decided over them. If
+  their replacement cannot be read, they go.
+- **Only a press reads ahead.** `ForgeGetPr` puts the pull request on the daemon's checks poll for 30 minutes, and no
+  request a client can send reads one without that. A press starts the read, one at a time, and the page takes it over
+  if it began less than 10 seconds before. A write to that pull request discards it.
+- **A new issue goes where the person saw it go.** Linear and Jira are asked for a project, and the daemon picks the
+  team or project mapped by then. The dialog accepts only a mapping read on this visit, reads it once more when it
+  sends, and asks when it is another one. It never changes the target by itself.
 - **The list stays mounted under the pull request.** It is not read while hidden. When the pull request closes, it reads
   as many pages as it had and replaces them at once.
 - **The open pull request or issue is kept for a change of layout only.** The page remembers it while the route is still
@@ -22070,10 +22081,15 @@ the loaded pages and the scroll position. Turning a phone started the page again
 - A remembered row can be out of date for as long as the read takes. The page says **Refreshing…** when that takes
   more than a moment.
 - Closing a pull request after several **Load more** presses costs one request per loaded page.
+- A mapping that changes between that last read and the daemon's write still wins. Closing that gap needs the expected
+  team in the request.
+- A refusal closes what was being written on a line of the diff, since its line may not be shown any more. Comments and
+  replies are kept on the device as before.
 - A refresh to newer commits holds Merge and Approve until the diff has arrived, where before they were offered as soon
   as the pull request had been read.
 - Issues are not read ahead: the row fills the pane's header, and the read starts with the press.
 
 **Rejected.** Saving the copy on the device (private code would outlive the session, and rows would be older); showing
 actions on remembered rows and relying on the daemon's head check (it protects a merge, not a close or a comment
-made on a state that has changed); blanking the files on every refresh (it loses the reader's place).
+made on a state that has changed); a flag per case (a review found six holes, one for each way the flags could disagree); reading a
+pull request when the pointer rests on its row (each glance at a list would add polls); blanking the files on every refresh (it loses the reader's place).

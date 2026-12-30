@@ -1236,12 +1236,14 @@ The page draws what it knows while it reads ([ADR-298](decisions.md)):
 
 - **A second visit** shows the last repository, filter, rows and place at once and reads them again behind
   them. This is kept in memory only, per computer. It goes when the app closes, when the client is replaced,
-  when an account or what it may do changes, and when the forge refuses the read.
-- **Remembered rows and pull requests offer no action.** Actions appear once this visit has read the list, or
-  the pull request, itself.
-- **Opening a row** shows its title, state, branches and author in the page's final frame. A mouse resting on
-  a row for 120 ms, or a finger held on it for 50 ms, starts reading that pull request early, one at a time.
-  A slow or metered connection skips this, as it does for threads.
+  when an account or what it may do changes, and, for that repository, when the forge refuses access to it.
+- **Remembered rows and pull requests offer no action.** Each action waits until this visit has read every part
+  it needs, for the same commit and base: a reply needs the conversation, a re-run needs the checks of the commit
+  on screen, and a merge or an approval needs the diff on screen to be that commit's.
+- **Opening a row** shows its title, state, branches and author in the page's final frame. Pressing a mouse button on
+  a row, or holding a finger on it for 50 ms, starts reading that pull request before the click opens it. A slow or
+  metered connection skips this. A pointer that only rests on a row reads nothing, because reading a pull request
+  makes the computer watch its checks for 30 minutes.
 - **A refresh or reconnect keeps what is shown.** Rows, checks, commits and files stay until their
   replacement arrives. An error stays until the next answer, and Retry shows that one is on its way. A count is
   blank until it is known. A connection that resumes the same session reads nothing.
@@ -1254,7 +1256,9 @@ The page draws what it knows while it reads ([ADR-298](decisions.md)):
 - **A long file** in Files shows 2,000 lines, then **Show more**. A line with a drafted comment is always there.
 
 Turning a phone, or resizing the window past the phone layout, keeps the open pull request and its tab. The
-Issues page keeps its rows, filter, search, place and open issue in the same way.
+Issues page keeps its rows, filter, search, place and open issue in the same way. **New issue** sends nothing until
+this visit has read where the project files issues. For Linear and Jira it reads that again when you press **Create
+issue**, and asks first if the team or project has changed.
 
 Writes (`reply`, `comment`, `open_pr`, pull request actions and discussion changes, and follow-up
 messages from `hand_pr_to_agent`) are appended to `<data-dir>/forge-audit.jsonl` with time,
