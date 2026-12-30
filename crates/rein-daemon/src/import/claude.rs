@@ -37,7 +37,7 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     // A copy's filename can be unrelated to its identity. Only use that
     // fallback after a bounded read establishes that no record has an id.
     loop {
-        let head_only = cwd.unavailable() || (has_visible && session_id.is_some());
+        let head_only = has_visible && session_id.is_some() && cwd.usable.is_some();
         let Some(record) = budget.next_bounded::<TranscriptRecord>(&mut records, head_only)? else {
             break;
         };

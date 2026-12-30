@@ -79,7 +79,7 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     let mut has_visible = false;
     let mut first_prompt: Option<String> = None;
     loop {
-        let head_only = cwd.unavailable() || (has_visible && session_id.is_some());
+        let head_only = has_visible && session_id.is_some() && cwd.usable.is_some();
         let Some(record) = budget.next_bounded::<TranscriptRecord>(&mut records, head_only)? else {
             break;
         };

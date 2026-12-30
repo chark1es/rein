@@ -1336,13 +1336,13 @@ async fn discovery_keeps_looking_after_a_deleted_first_folder_even_for_cached_he
         serde_json::json!({"type":"session_meta","payload":{"id":"later","cwd":old}}),
         serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Second"}}),
     ];
-    // The last line of the preview can still supply the folder.
-    records.extend((0..197).map(|_| serde_json::json!({"type":"progress"})));
+    // The usable folder is well past the ordinary 200-line preview.
+    records.extend((0..500).map(|_| serde_json::json!({"type":"progress"})));
     records.push(serde_json::json!({"type":"turn_context","payload":{"cwd":f.workspace}}));
     write(&codex, &records, 20);
     let body = std::fs::read_to_string(&claude).unwrap();
     let visit = serde_json::json!({"type":"progress","cwd":f.workspace});
-    let filler = "{\"type\":\"progress\"}\n".repeat(197);
+    let filler = "{\"type\":\"progress\"}\n".repeat(500);
     std::fs::write(claude, format!("{body}{filler}{visit}\n")).unwrap();
     assert_eq!(
         f.import.scan().await.projects[0].path,
@@ -1372,9 +1372,51 @@ async fn discovery_keeps_looking_after_a_deleted_first_folder_even_for_cached_he
 }
 
 #[tokio::test]
-async fn missing_folders_stop_at_line_200_and_stay_cached_until_one_returns() {
+async fn discovery_stops_when_the_late_folder_completes_the_preview() {
     let mut f = Fixture::new().await;
     let later = f.workspace.clone();
+    f.workspace = f.home.join("gone");
+    let claude = f.claude("first", Some("first"), "First", 10);
+    let codex = f.codex(Some("second"), "Second", 20);
+    for path in [&claude, &codex] {
+        let body = std::fs::read_to_string(path).unwrap();
+        let visit = serde_json::json!({"type":"progress","cwd":later});
+        let preview = format!("{body}{}{visit}\n", "{}\n".repeat(198));
+        // Exactly enough decoded bytes for the folder on line 201.
+        // Even probing the next record would fail with ByteLimit.
+        std::fs::write(path, format!("{preview}{{}}\n")).unwrap();
+        let budget = Budget::new(preview.len() as u64);
+        let head = if path == &claude {
+            claude::peek(path, &budget)
+        } else {
+            codex::peek(path, &budget)
+        };
+        assert_eq!(head.unwrap().cwd, later);
+    }
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_transcript_without_a_folder_is_read_once_until_it_grows() {
+    let f = Fixture::new().await;
+    let path = f.claude("late", Some("late"), "Start", 10);
+    let prompt =
+        serde_json::json!({"type":"user","sessionId":"late","message":{"content":"Start"}});
+    let body = format!("{prompt}\n{}", "{}\n".repeat(200));
+    std::fs::write(&path, &body).unwrap();
+    for _ in 0..2 {
+        assert!(f.import.scan().await.projects.is_empty());
+        assert_eq!(f.import.cache.reads(), 1);
+    }
+    let visit = serde_json::json!({"type":"progress","cwd":f.workspace});
+    std::fs::write(path, format!("{body}{visit}\n")).unwrap();
+    assert_eq!(f.import.scan().await.projects[0].key, f.key());
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_folders_past_line_200_stay_cached_until_one_returns() {
+    let mut f = Fixture::new().await;
     f.workspace = f.home.join("gone");
     let second = f.home.join("also-gone");
     for path in [
@@ -1383,11 +1425,9 @@ async fn missing_folders_stop_at_line_200_and_stay_cached_until_one_returns() {
     ] {
         let body = std::fs::read_to_string(&path).unwrap();
         let missing = serde_json::json!({"type":"progress","cwd":second});
-        let visit = serde_json::json!({"type":"progress","cwd":later});
-        // Two messages, a second missing path, 197 malformed lines, then
-        // a usable path at line 201 that discovery must never reach.
-        let filler = "bad\n".repeat(197);
-        std::fs::write(path, format!("{body}{missing}\n{filler}{visit}\n")).unwrap();
+        // The second missing path is on line 201, after malformed input.
+        let filler = "bad\n".repeat(198);
+        std::fs::write(path, format!("{body}{filler}{missing}\n")).unwrap();
     }
     for _ in 0..2 {
         assert!(f.import.scan().await.projects.is_empty());

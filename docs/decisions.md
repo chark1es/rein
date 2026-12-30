@@ -23075,10 +23075,12 @@ conversation. Keep the existing line, retained text and message limits.
 Charge decoded bytes, including rewind history, to the 4 GiB project budget.
 Check each predecessor's session id and declared base again when reading
 its prefix. If an inherited working folder is gone, keep its messages with
-a warning when the current checkout can be verified. Discovery looks for a
-replacement for a missing initial folder within the first 200 lines. Cache
+a warning when the current checkout can be verified. If the initial folder
+is gone, continue the same scan beyond the 200-line preview until a usable
+folder appears or the transcript ends, within the line and byte limits. Cache
 the preview until a missing folder returns, the chosen folder disappears or
-the transcript changes. Outside Git, keep the first usable folder as the
+the transcript changes. Allow one minute for the picker or a batch start
+to respond while discovery runs. Outside Git, keep the first usable folder as the
 project when visiting its descendants.
 A nested Git checkout is still a different project. Check the Downloads
 exclusion before treating any visit as a subfolder of the project.
