@@ -595,6 +595,10 @@ thread_tail?: boolean,
  */
 terminal_paste?: boolean, 
 /**
+ * The daemon confirms complete PTY pastes on request (ADR-307).
+ */
+terminal_paste_ack?: boolean, 
+/**
  * A thread action, a Stop or an approval answer may be sent again
  * after a dropped connection (ADR-210): the daemon runs a request
  * wrapped in `once` at most once per action id and answers later

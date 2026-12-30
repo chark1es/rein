@@ -11,7 +11,7 @@
 //!                           3 = pty_input, 4 = blob_chunk, 5 = ack,
 //!                           6 = resize, 7 = tunnel_data,
 //!                           8 = tunnel_ack, 9 = device_frame, 10 = pty_snapshot_part,
-//!                           11 = browser_frame)
+//!                           11 = browser_frame, 12 = pty_paste_result)
 //! 4       4     stream_id   u32
 //! 8       8     seq         u64, per-stream monotonic
 //! 16      ...   payload     rest of the message
@@ -163,6 +163,9 @@ pub enum BinaryKind {
     /// to client (ADR-283); `seq` counts the stills on that stream. The
     /// client answers with an empty one carrying the `seq` it drew.
     BrowserFrame = 11,
+    /// A single or final paste frame requested a result (ADR-307).
+    /// Echo its stream and seq with one byte: 1 accepted, 0 refused.
+    PtyPasteResult = 12,
 }
 
 impl BinaryKind {
@@ -180,6 +183,7 @@ impl BinaryKind {
             9 => Some(Self::DeviceFrame),
             10 => Some(Self::PtySnapshotPart),
             11 => Some(Self::BrowserFrame),
+            12 => Some(Self::PtyPasteResult),
             _ => None,
         }
     }
@@ -302,6 +306,7 @@ mod tests {
             BinaryKind::TunnelAck,
             BinaryKind::DeviceFrame,
             BinaryKind::BrowserFrame,
+            BinaryKind::PtyPasteResult,
         ] {
             let frame = BinaryFrame {
                 kind,

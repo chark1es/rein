@@ -173,6 +173,9 @@ mod tests {
             last_seq: Arc::new(AtomicU64::new(0)),
             device: None,
             viewer_id: state.terminals.next_viewer_id(),
+            paste_budget: Arc::new(tokio::sync::Semaphore::new(
+                crate::terminal::session::INPUT_QUEUE_BYTES,
+            )),
             tx: tx.clone(),
             origin,
             watches: HashMap::new(),

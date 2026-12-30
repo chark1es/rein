@@ -2007,7 +2007,9 @@ impl Session {
             self.winding_down.store(false, Ordering::SeqCst);
         }
         let owner = Arc::downgrade(&entry.viewer);
-        let result = if let QueryReply::Paste { id, part } = reply {
+        let result = if let QueryReply::Paste { id, part } = reply
+            && part != PastePart::Single
+        {
             self.input.paste(viewer_id, owner, id, part, data)
         } else {
             self.input.push(InputItem {
@@ -2718,6 +2720,8 @@ fn answers_position(
 /// One part of a multi-frame paste (ADR-307).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PastePart {
+    /// A complete marked paste, with a requested result.
+    Single,
     /// Opens one place in the writer queue.
     Begin,
     /// Adds bytes to that place.
@@ -2761,7 +2765,8 @@ impl QueryReply {
         let part = match seq & 15 {
             2 => PastePart::Begin,
             4 => PastePart::Continue,
-            6 => PastePart::End,
+            6 | 12 => PastePart::End,
+            10 => PastePart::Single,
             8 => PastePart::Abort,
             _ => return Self::No,
         };
@@ -3219,6 +3224,17 @@ impl InputQueue {
             }
         }
         let bytes = item.data.len();
+        if bytes > INPUT_QUEUE_BYTES
+            && matches!(
+                item.source,
+                InputSource::Viewer {
+                    reply: QueryReply::Paste { .. },
+                    ..
+                }
+            )
+        {
+            return Err(ViewerInputError::PasteTooLarge);
+        }
         if state.bytes > 0 && state.bytes.saturating_add(bytes) > INPUT_QUEUE_BYTES {
             return Err(ViewerInputError::Backpressure);
         }
@@ -5340,6 +5356,27 @@ mod tests {
             assert!(send(PastePart::End, b"late").is_err());
             assert_eq!(queue.queued_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn marked_pastes_do_not_guess_the_end_from_a_frame_boundary() {
+        let session = output_session();
+        session.add_viewer(1, 80, 24, true, viewer().0);
+        let frame = [PASTE_START, &vec![b'x'; 32756], PASTE_END].concat();
+        session
+            .write_viewer_input(1, &frame, QueryReply::input(26))
+            .unwrap();
+        assert_eq!(session.input.next().unwrap().data, frame);
+        session
+            .write_viewer_input(1, &frame, QueryReply::input(34))
+            .unwrap();
+        session
+            .write_viewer_input(1, PASTE_END, QueryReply::input(44))
+            .unwrap();
+        assert_eq!(
+            session.input.next().unwrap().data.len(),
+            frame.len() + PASTE_END.len()
+        );
     }
 
     #[test]

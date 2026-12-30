@@ -528,6 +528,9 @@ mod tests {
             last_seq: Arc::new(AtomicU64::new(0)),
             device: None,
             viewer_id: state.terminals.next_viewer_id(),
+            paste_budget: Arc::new(tokio::sync::Semaphore::new(
+                crate::terminal::session::INPUT_QUEUE_BYTES,
+            )),
             tx: tx.clone(),
             origin: SessionOrigin::relay(Some("dev_remote_owner".into()), None),
             watches: HashMap::new(),
@@ -699,6 +702,9 @@ mod tests {
             last_seq: Arc::new(AtomicU64::new(0)),
             device: None,
             viewer_id: state.terminals.next_viewer_id(),
+            paste_budget: Arc::new(tokio::sync::Semaphore::new(
+                crate::terminal::session::INPUT_QUEUE_BYTES,
+            )),
             tx: tx.clone(),
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
