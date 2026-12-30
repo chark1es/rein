@@ -1079,6 +1079,21 @@ describe("saving a live view", () => {
     expect(await cache.loadHost(JRN_A)).not.toBeNull();
   });
 
+  it("hides it as well when another tab was refused and this one has no connection", async () => {
+    const cache = await savedCache();
+    const app = await boot(cache);
+    expect(app.getState().savedData).not.toBeNull();
+    const { noteRefusal, refuses } = await import("./refusals");
+    noteRefusal("machine:m_1", { name: "atlas", host: null });
+    await flush();
+    expect(app.getState().savedData).toBeNull();
+    expect(app.getState().threads).toEqual({});
+    expect(await cache.loadTarget("machine:m_1")).not.toBeNull();
+    // This tab is let in: what the other one was told is over, here and there.
+    connect(ready());
+    expect(refuses("machine:m_1")).toBe(false);
+  });
+
   it("keeps a daemon that revoked this device hidden at the next start, until it accepts it", async () => {
     const cache = await savedCache();
     let app = await boot(cache);

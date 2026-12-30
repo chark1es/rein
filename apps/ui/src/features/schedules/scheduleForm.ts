@@ -529,13 +529,32 @@ export function formatDateTime(at: Date): string {
   }
 }
 
+/** The daemon sends these notices as English text, including to older clients.
+ * Translate only exact matches and preserve other diagnostics verbatim. */
+export function scheduleNotice(detail: string): string {
+  const source = i18n.getFixedT("en", "settings", "schedules.run");
+  const t = i18n.getFixedT(null, "settings", "schedules.run");
+  for (const key of [
+    "heldReceipt",
+    "heldThread",
+    "heldInterrupted",
+    "heldRepair",
+    "heldWebhook",
+    "heldRun",
+    "unsavedLaunch",
+  ] as const) {
+    if (detail === source(key)) return t(key);
+  }
+  return detail;
+}
+
 /** The outcome of the last run in the list, with its detail. */
 export function describeRun(run: ScheduleRun | null): string {
   const t = i18n.getFixedT(null, "settings", "schedules.run");
   if (!run) return t("never");
   const at = new Date(run.started_at);
   const when = Number.isNaN(at.getTime()) ? "" : formatDateTime(at);
-  const detail = run.detail ? ` · ${run.detail}` : "";
+  const detail = run.detail ? ` · ${scheduleNotice(run.detail)}` : "";
   switch (run.outcome) {
     case "started":
       return t("ran", { when });

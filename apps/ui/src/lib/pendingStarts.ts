@@ -16,7 +16,9 @@ import type { CreateThreadInput } from "@/lib/store/appStore";
 export type PendingDraftStart = {
   startId: string;
   /** What Start sent, so a reopen or a reload can send the same start. */
-  input: Omit<CreateThreadInput, "fromDraft" | "startId">;
+  input: Omit<CreateThreadInput, "fromDraft" | "startId" | "sentTo">;
+  /** The run of the daemon it was sent to: only one that goes on from there is sent it again. */
+  sentTo?: string;
   /** The draft text it sent and the slot revision it came from. */
   submission: NewThreadDraftSubmission;
   /**

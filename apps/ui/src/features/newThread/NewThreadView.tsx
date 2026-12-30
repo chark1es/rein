@@ -122,6 +122,7 @@ import type {
   WorktreeRequest,
 } from "@/gen";
 import { useIsPhone, useMediaQuery } from "@/hooks/use-media-query";
+import { usePress } from "@/hooks/use-press";
 import { draftPrompts } from "@/lib/composerHistory";
 import { type ComposerPicker, useComposerPicker } from "@/lib/composerPickers";
 import {
@@ -377,6 +378,7 @@ export function NewThreadView() {
   const { t } = useTranslation(["dialogs", "common", "composer", "threadShell"]);
   const open = useApp((state) => state.ui.newThreadOpen);
   const onStartScreen = useApp((state) => state.ui.route.kind === "inbox");
+  const press = usePress();
   const hosts = useApp((state) => state.hosts);
   const localHostId = useApp((state) => state.localHostId);
   // The computer's own host goes by the computer's name (ADR-141).
@@ -1299,7 +1301,11 @@ export function NewThreadView() {
    * that is already running in this window is joined, not sent twice.
    */
   const runStart = useCallback(
-    async (pending: PendingDraftStart | null, input: PendingDraftStart["input"], key: string) => {
+    async (
+      pending: PendingDraftStart | null,
+      input: PendingDraftStart["input"] & Pick<PendingDraftStart, "sentTo">,
+      key: string,
+    ) => {
       setActiveStart({ id: key, mode: input.runtimeMode ?? "approval_required" });
       setOriginError(null);
       const result = await startThread({
@@ -1348,7 +1354,9 @@ export function NewThreadView() {
   const resendSaved = useCallback(
     async (pending: PendingDraftStart) => {
       setSavedStart(null);
-      const result = await runStart(pending, pending.input, pending.startId);
+      const { sentTo } = pending;
+      const again = { ...pending.input, ...(sentTo === undefined ? {} : { sentTo }) };
+      const result = await runStart(pending, again, pending.startId);
       if (result.ok) settleStarted(pending);
       else if (result.error.code === "origin_unavailable") setOriginError(result.error);
     },
@@ -1497,7 +1505,12 @@ export function NewThreadView() {
     // Saved with the draft's slot before it is sent, so a lost answer is
     // asked for again under the same id instead of starting twice.
     const pending: PendingDraftStart | null = startIdsSupported()
-      ? { ...start, startId: newStartId(), at: Date.now() }
+      ? {
+          ...start,
+          startId: newStartId(),
+          at: Date.now(),
+          ...(computer?.history === undefined ? {} : { sentTo: computer.history }),
+        }
       : null;
     if (pending) writePendingDraftStart(pending);
     const result = await runStart(pending, input, pending?.startId ?? "local");
@@ -2422,7 +2435,11 @@ export function NewThreadView() {
               type="button"
               className={cn("q-send", canStart && "ready")}
               disabled={!canStart}
-              onClick={() => void submit()}
+              // For the draft that was there as the press began, and its computer.
+              {...press.button(
+                JSON.stringify([slotHost, workspace, preset?.machine, savedStart?.startId]),
+                { onClick: () => void submit() },
+              )}
               aria-description={disabledReason ?? undefined}
               aria-label={
                 starting

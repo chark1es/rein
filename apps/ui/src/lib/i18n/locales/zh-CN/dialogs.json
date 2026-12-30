@@ -207,6 +207,7 @@
     "indexLocked": "Git 状态为只读。请等待 Git 操作完成。如果崩溃后遗留了 {{path}}，请先确认没有 Git 进程在运行，再删除该文件并刷新。",
     "unconfirmed": "无法确认结果",
     "pushUnconfirmed": "推送可能已成功。请先检查远程分支，再决定是否重试。",
+    "commitUnconfirmed": "提交可能已完成。请先查看该分支的最新提交，再决定是否重试。",
     "pushed": "已将 {{branch}} 推送到 {{upstream}}。",
     "partlyStaged": "部分暂存",
     "tooManyToChoose": "改动太多，无法在这里选择单个文件。",
@@ -233,6 +234,8 @@
     "leftOut": "你排除了 {{paths}}，但这里无法逐个选择改动，因此 rein 无法继续排除它。在你决定之前不会提交任何内容。请在改动减少后刷新，或者：",
     "onlyStaged": "仅已暂存的文件",
     "takeEverything": "包含所有文件",
+    "leftOutUnnamed": "你排除了 {{paths}}，但 rein 无法为此次提交逐一指定其他文件，如果它届时已暂存，就可能一并提交。在它被排除期间不会提交任何内容。",
+    "leaveNothingOut": "不排除任何文件",
     "tickedAgain": "在另一个分支上排除、在此分支上又会被提交的文件：{{paths}}。"
   },
   "pullRequest": {

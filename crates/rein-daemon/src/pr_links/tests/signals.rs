@@ -170,6 +170,30 @@ async fn a_push_between_the_checks_and_the_signals_starts_the_read_over() {
 }
 
 #[tokio::test]
+async fn retargeting_to_another_branch_at_the_same_commit_restarts_the_read() {
+    let (service, source, sink) = watching(|_| {}).await;
+    source.reset_calls();
+    let (started, release) = source.gate_next_checks();
+    let poll = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move { service.poll_once().await }
+    });
+    started.await.expect("checks in flight");
+    source.set(|state| {
+        state.pr.summary.base_branch = "Main".into();
+        state.signals.base_branch = Some("Main".into());
+        state.signals.base_sha = state.pr.base_sha.clone();
+        state.signals.rebase_required = Some(true);
+    });
+    release.send(()).expect("release checks");
+    poll.await.expect("poll");
+    assert_eq!(source.get_pr_calls(), 2);
+    let told = messages(&sink);
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains("behind “Main”"), "{told:?}");
+}
+
+#[tokio::test]
 async fn a_head_that_keeps_moving_wakes_nothing_and_keeps_the_baseline() {
     let (service, source, sink) = watching(|_| {}).await;
     source.reset_calls();
@@ -500,7 +524,8 @@ async fn an_unknown_status_holds_a_pass_back_and_a_held_run_is_named_in_it() {
 
 #[tokio::test]
 async fn silence_is_reported_after_the_timeout_and_once() {
-    let (service, _source, sink) =
+    use crate::threads::LinkFactsSource;
+    let (service, source, sink) =
         watching(|state| state.checks = checks("sha-1", Vec::new())).await;
     let start = Utc::now();
     service
@@ -515,6 +540,15 @@ async fn silence_is_reported_after_the_timeout_and_once() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("No checks have reported"));
     assert!(told[0].contains("after 15 minutes"));
+    let queued = sink.last_news.lock().unwrap()[0].clone();
+    source.set(|s| s.pr.base_sha = Some("new-base".into()));
+    service.poll_at(start + NO_CHECKS_AFTER * 4).await;
+    assert!(service.current_news(&thread("th_signals"), &queued));
+    let mut expected = check("new rule", ForgeCheckStatus::Queued, Some(true), None);
+    expected.expected = Some(true);
+    set_checks(&source, "sha-1", vec![expected]);
+    service.poll_at(start + NO_CHECKS_AFTER * 5).await;
+    assert!(!service.current_news(&thread("th_signals"), &queued));
 }
 
 #[tokio::test]
@@ -675,6 +709,39 @@ async fn queued_merge_instructions_follow_the_latest_condition_on_the_same_head(
     restored.restore_watches().await;
     assert!(!restored.current_news(&id, &release));
     assert!(restored.current_news(&id, removal));
+}
+
+#[tokio::test]
+async fn a_block_that_returns_after_its_notice_was_pruned_while_busy_is_news() {
+    use crate::threads::LinkFactsSource;
+    for conflict in [true, false] {
+        let (service, source, sink) = watching(|_| {}).await;
+        let id = thread("th_signals");
+        let blocked = |state: &mut MockState| {
+            if conflict {
+                state.pr.mergeable = ForgeMergeable::Conflicting;
+            } else {
+                state.signals.rebase_required = Some(true);
+            }
+        };
+        source.set(blocked);
+        service.poll_once().await;
+        let queued = sink.last_news.lock().unwrap()[0].clone();
+        sink.set_busy(&id, true);
+        source.set(|s| {
+            s.pr.mergeable = ForgeMergeable::Mergeable;
+            s.signals.rebase_required = Some(false);
+        });
+        service.poll_once().await;
+        assert!(!service.current_news(&id, &queued));
+        source.set(blocked);
+        service.poll_once().await;
+        assert_eq!(messages(&sink).len(), 1);
+        sink.set_busy(&id, false);
+        service.poll_held(&id).await;
+        service.poll_once().await;
+        assert_eq!(messages(&sink), vec![queued.text.clone(), queued.text]);
+    }
 }
 
 // R015: removal from the merge queue.
@@ -1109,6 +1176,37 @@ async fn restart_does_not_repeat_an_accepted_approval() {
     source.set(|s| s.signals.approvals = Some(vec![held("78", None)]));
     restored.poll_once().await;
     assert_eq!(messages(&sink).len(), 2);
+}
+
+#[tokio::test]
+async fn workflows_without_jobs_neither_retire_nor_repeat_a_failure() {
+    use crate::threads::LinkFactsSource;
+    use rein_forge::{WorkflowRun, WorkflowRuns};
+
+    let (service, source, sink) = watching(|_| {}).await;
+    let failed = check("failed", ForgeCheckStatus::Failure, Some(true), Some(3));
+    set_checks(&source, "sha-1", vec![failed.clone()]);
+    service.poll_once().await;
+    let part = sink.last_news.lock().unwrap()[0].clone();
+    assert!(part.text.contains("Checks failed"));
+    for run in ["123", "456"] {
+        source.set(|state| {
+            state.checks = checks("sha-1", vec![]);
+            state.signals.workflows = WorkflowRuns::Unfinished(vec![WorkflowRun {
+                id: run.into(),
+                name: "queued".into(),
+                url: None,
+            }]);
+        });
+        service.poll_once().await;
+        assert!(service.current_news(&thread("th_signals"), &part));
+    }
+    source.set(|state| {
+        state.checks = checks("sha-1", vec![failed]);
+        state.signals.workflows = WorkflowRuns::Unfinished(vec![]);
+    });
+    service.poll_once().await;
+    assert_eq!(messages(&sink).len(), 1);
 }
 
 #[tokio::test]

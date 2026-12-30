@@ -726,6 +726,14 @@ pub(crate) struct FolderHold {
     folder: Arc<Folder>,
 }
 
+impl FolderHold {
+    fn begin_inspection(&self) -> tokio::time::Instant {
+        let deadline = tokio::time::Instant::now() + INSPECTION_LIMIT;
+        *lock(&self.folder.inspection_deadline) = Some(deadline);
+        deadline
+    }
+}
+
 impl Drop for FolderHold {
     fn drop(&mut self) {
         // Also clear a panicked worker's deadline before yielding the lock.
@@ -801,8 +809,7 @@ async fn inspect_folder(
     folder: FolderHold,
     inspect: impl FnOnce() -> Result<Look, RestoreError> + Send + 'static,
 ) -> Result<(Look, FolderHold), RestoreError> {
-    let deadline = tokio::time::Instant::now() + INSPECTION_LIMIT;
-    *lock(&folder.folder.inspection_deadline) = Some(deadline);
+    let deadline = folder.begin_inspection();
     let worker = tokio::task::spawn_blocking(move || {
         let look = inspect()?;
         *lock(&folder.folder.inspection_deadline) = None;
@@ -831,9 +838,11 @@ impl WorktreeCreator {
         self.restoring.for_start(path).await
     }
 
-    /// [`Self::hold_folder`], unless somebody has it.
-    pub(crate) fn try_hold_folder(&self, path: &Path) -> Option<FolderHold> {
-        self.restoring.try_hold(path)
+    /// The environment check can outlive the launch that requested it.
+    pub(crate) fn try_inspect_folder(&self, path: &Path) -> Option<FolderHold> {
+        let hold = self.restoring.try_hold(path)?;
+        hold.begin_inspection();
+        Some(hold)
     }
 
     /// How the project in a folder has its submodules checked out.

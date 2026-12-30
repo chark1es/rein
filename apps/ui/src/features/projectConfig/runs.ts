@@ -49,8 +49,11 @@ type State = {
   entries: Record<string, ConfigEntry>;
   runs: Record<string, ProjectActionRun & { client: ReinClient }>;
   defaults: { value: ProjectConfigDefaults; client: ReinClient } | null;
-  /** Everything asked from the review goes to `client`, whichever computer is in front by then. */
-  reviewing: (Reviewing & { client: ReinClient; threadId: string | null }) | null;
+  /**
+   * Everything asked from the review goes to `client`, whichever computer is in front by
+   * then, and only while it leads to the computer it `reached` as the review opened.
+   */
+  reviewing: (Reviewing & { client: ReinClient; reached: number; threadId: string | null }) | null;
 };
 
 let state: State = { entries: {}, runs: {}, defaults: null, reviewing: null };
@@ -80,7 +83,8 @@ export function getProjectConfigState(): State {
 
 /** Opens the review of `path`'s file; `runAfter` runs that action once approved. */
 export function openReview(review: Reviewing, threadId: string | null = null): void {
-  set({ reviewing: { ...review, client: review.client ?? getClient(), threadId } });
+  const client = review.client ?? getClient();
+  set({ reviewing: { ...review, client, reached: client.computer, threadId } });
 }
 
 export function closeReview(): void {

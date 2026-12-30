@@ -275,6 +275,11 @@ fn refund(task: &mut ScheduleTask, intent: &Intent) -> bool {
     {
         task.once_consumed_slot = None;
         task.once_consumed = false;
+        if let Some(due) = intent.task.next_run_at {
+            // A paused task has no visible clock. Keep the original slot
+            // resumable even if its date passes before it is enabled.
+            task.once_retry.get_or_insert((due, 0));
+        }
         if task.enabled {
             task.next_run_at = intent.task.next_run_at;
         }

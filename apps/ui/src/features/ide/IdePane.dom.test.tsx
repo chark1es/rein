@@ -18,7 +18,7 @@ import type {
   ThreadId,
   TurnId,
 } from "@/gen";
-import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
+import { readThreadDraft, subscribeDraftChanges, writeThreadDraft } from "@/lib/drafts";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
@@ -1460,9 +1460,18 @@ describe("comments sent while another computer comes to the front", () => {
     if (isRepaired) {
       idb.allowWrites("rein-kept-work", "workIndex");
       fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
-    } else act(() => mock.toastActions.at(-1)?.());
+    }
+    // The thread can be open again by now: its box is told, or the next letter would
+    // write its older text over them.
+    const box = vi.fn();
+    const close = subscribeDraftChanges(box);
+    if (!isRepaired) act(() => mock.toastActions.at(-1)?.());
     await waitFor(() => expect(listReviewComments(thread, "journal:a")).toHaveLength(0));
+    close();
     expect(draftOn("machine:a")).toContain("Only for A.");
+    expect(box).toHaveBeenCalledWith(
+      expect.objectContaining({ scope: "thread", target: thread, text: draftOn("machine:a") }),
+    );
   });
 });
 

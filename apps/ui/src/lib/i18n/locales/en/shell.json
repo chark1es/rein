@@ -16,7 +16,7 @@
     "failed": "Couldn't start the thread on {{host}}.",
     "nothingRunning": "Nothing is running.",
     "unknown": "The thread may have started on {{host}}.",
-    "unknownHint": "That computer went back to an earlier state and no longer knows. Your draft is still here: look at its threads before you start it again.",
+    "unknownHint": "The connection was lost before the answer came, and rein there can no longer tell. Your draft is still here: look at its threads before you start it again.",
     "stillStarting": "Still starting on {{host}}.",
     "stillStartingHint": "Getting the branch can take a few minutes. The thread opens here when it's ready; there's no need to start it again.",
     "stillStartingOfflineHint": "The connection dropped while it started. rein asks the server again when it reconnects; there's no need to start it again.",
@@ -101,7 +101,9 @@
     "answerUnclear": "Your answer may not have arrived.",
     "answerUnclearHint": "If the request is still here, answer it again.",
     "answerOver": "That request is no longer waiting.",
-    "answerOverHint": "It was answered on another device, or it ran out."
+    "answerOverHint": "It was answered on another device, or it ran out.",
+    "approvedNext": "Approved. The next step is on another page.",
+    "openNext": "Open"
   },
   "skills": {
     "folderKept": "{{name}} is under Moved aside",
@@ -740,7 +742,8 @@
       "behind": "It stays here, and rein tries to read it again the next time it opens. What was waiting after it in the same thread was not sent, so nothing goes out of order: Retry sends it.",
       "alone": "It stays here. rein tries again the next time it opens.",
       "unknown": "Messages kept on this device can’t be read.",
-      "unknownHint": "If any were waiting, they stay here. rein tries again the next time it opens."
+      "unknownHint": "If any were waiting, they stay here. rein tries again the next time it opens.",
+      "unknownBehind": "They stay here, and rein tries to read them again the next time it opens. What you wrote since it opened was not sent, so nothing goes out of order: Retry sends it."
     },
     "notSent": {
       "title": "A reply wasn’t sent.",

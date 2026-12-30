@@ -196,6 +196,8 @@ pub(super) enum Kind {
     Import,
     Forge,
     ForgeChange,
+    LinearChange,
+    JiraChange,
     LinkChange,
     LinkList,
     Tools,
@@ -254,15 +256,31 @@ impl<'a> Job<'a> {
             ForgeHandPrToAgent { target, .. } => {
                 (Kind::ForgeChange, target.as_ref().map(|t| &t.host))
             }
-            ForgeRerunChecks { .. }
+            ForgeListAccounts
+            | ForgeAddAccount { .. }
+            | ForgeDeviceFlowStart { .. }
+            | ForgeDeviceFlowPoll { .. }
+            | ForgeImportCli { .. }
+            | ForgeRemoveAccount { .. }
+            | ForgeRerunChecks { .. }
             | ForgeCreateIssue { .. }
-            | ForgeUpdateIssue { .. }
+            | ForgeUpdateIssue { .. } => (Kind::ForgeChange, None),
+            LinearListAccounts
+            | LinearConnect { .. }
+            | LinearRemoveAccount { .. }
+            | LinearProjectTeams
+            | LinearSetProjectTeam { .. }
             | LinearCreateIssue { .. }
-            | LinearCommentIssue { .. }
+            | LinearCommentIssue { .. } => (Kind::LinearChange, None),
+            JiraListAccounts
+            | JiraConnect { .. }
+            | JiraRemoveAccount { .. }
+            | JiraProjectBindings
+            | JiraSetProjectBinding { .. }
             | JiraCreateIssue { .. }
             | JiraUpdateIssue { .. }
             | JiraTransitionIssue { .. }
-            | JiraCommentIssue { .. } => (Kind::ForgeChange, None),
+            | JiraCommentIssue { .. } => (Kind::JiraChange, None),
             _ if handlers::forge::independent_read(body) => (Kind::Forge, None),
             _ => return None,
         };
@@ -270,11 +288,11 @@ impl<'a> Job<'a> {
     }
 }
 
-// Older pages have their own arrival order.
-type Tail = Option<oneshot::Receiver<()>>;
+// Dropping the sender releases all requests waiting for this change.
+type Tail = Option<watch::Receiver<()>>;
 
-fn append(tail: &mut Tail) -> (Tail, Option<oneshot::Sender<()>>) {
-    let (done, wait) = oneshot::channel();
+fn append(tail: &mut Tail) -> (Tail, Option<watch::Sender<()>>) {
+    let (done, wait) = watch::channel(());
     (tail.replace(wait), Some(done))
 }
 
@@ -295,7 +313,7 @@ pub(super) struct Turn {
     before: Vec<Access>,
     announce: watch::Sender<Option<Arc<Root>>>,
     #[cfg(test)]
-    held: Tail,
+    held: Option<oneshot::Receiver<()>>,
 }
 
 async fn real_root(workspace: String) -> Root {
@@ -370,12 +388,14 @@ fn workspace(body: &ClientRequest) -> Option<&str> {
 
 pub(super) struct Work {
     #[cfg(test)]
-    pub(super) files: Tail,
+    pub(super) files: Option<oneshot::Receiver<()>>,
     active: Vec<Access>,
     pub(super) pages: Tail,
     projects: Tail,
     links: Tail,
     forge_changes: Tail,
+    linear_changes: Tail,
+    jira_changes: Tail,
     cancel_slots: Arc<Semaphore>,
     cancel_input: Arc<Semaphore>,
     slots: Arc<Semaphore>,
@@ -397,6 +417,8 @@ impl Default for Work {
             projects: None,
             links: None,
             forge_changes: None,
+            linear_changes: None,
+            jira_changes: None,
             cancel_slots: Arc::new(Semaphore::new(4)),
             cancel_input: Arc::new(Semaphore::new(64 * 1024)),
             slots: Arc::new(Semaphore::new(32)),
@@ -431,13 +453,16 @@ impl Work {
         ))
     }
 
-    pub(super) fn order(&mut self, kind: Kind) -> (Tail, Option<oneshot::Sender<()>>) {
+    pub(super) fn order(&mut self, kind: Kind) -> (Tail, Option<watch::Sender<()>>) {
         match kind {
             Kind::History => append(&mut self.pages),
             Kind::Project => append(&mut self.projects),
             // An unlink must follow the slow lookup that creates the link.
-            Kind::LinkList | Kind::LinkChange => append(&mut self.links),
+            Kind::LinkChange => append(&mut self.links),
+            Kind::LinkList => (self.links.clone(), None),
             Kind::ForgeChange => append(&mut self.forge_changes),
+            Kind::LinearChange => append(&mut self.linear_changes),
+            Kind::JiraChange => append(&mut self.jira_changes),
             _ => (None, None),
         }
     }
@@ -513,6 +538,8 @@ impl Work {
         self.projects = None;
         self.links = None;
         self.forge_changes = None;
+        self.linear_changes = None;
+        self.jira_changes = None;
     }
 }
 
@@ -757,17 +784,17 @@ impl Gate {
     }
 
     pub(super) async fn answer(&self, id: u64, text: String) -> Result<(), ()> {
-        self.enqueue(id, text, false, None).await
+        self.enqueue(id, text, false, None, false).await
     }
 
     // Keep the byte charge through the last fragment or until the queued
     // reply is dropped. A full queue can refuse a read, never a landed write.
-    async fn charged_reply<'a>(
+    pub(super) async fn charged_reply<'a>(
         &self,
         id: u64,
         mut text: String,
         replies: &'a Semaphore,
-        write: bool,
+        dispatched_write: bool,
         bulk: bool,
     ) -> Option<(tokio::sync::SemaphorePermit<'a>, oneshot::Receiver<()>)> {
         if text.len() > BYTES {
@@ -783,7 +810,7 @@ impl Gate {
         let budget = match replies.try_acquire_many(text.len() as u32) {
             Ok(permit) => permit,
             Err(_) => {
-                if !write {
+                if !dispatched_write {
                     text = busy(id);
                 }
                 tokio::select! {
@@ -793,7 +820,9 @@ impl Gate {
             }
         };
         let (written, accepted) = oneshot::channel();
-        self.enqueue(id, text, bulk, Some(written)).await.ok()?;
+        self.enqueue(id, text, bulk, Some(written), dispatched_write)
+            .await
+            .ok()?;
         Some((budget, accepted))
     }
 
@@ -803,7 +832,22 @@ impl Gate {
         text: String,
         bulk: bool,
         written: Option<oneshot::Sender<()>>,
+        dispatched_write: bool,
     ) -> Result<(), ()> {
+        // Neither publication check can turn a possibly completed change
+        // into a refusal. Do not reveal the old account's result either.
+        let withheld = |error| {
+            let error = if dispatched_write {
+                ProtoError::new(
+                    ProtoErrorCode::DeliveryUnclear,
+                    "The change may have been made, but its answer is no longer available.",
+                    "Check the destination before trying again",
+                )
+            } else {
+                error
+            };
+            self.tx.reply(error_frame(id, error))
+        };
         let mut session = self.generation.clone();
         let room = tokio::select! {
             biased;
@@ -814,7 +858,7 @@ impl Gate {
             if !matches!(session.has_changed(), Ok(false)) {
                 return Err(());
             }
-            room.send(self.tx.reply(error_frame(id, e)));
+            room.send(withheld(e));
             return Err(());
         }
         self.account.publish(&self.state, |result| match result {
@@ -833,7 +877,7 @@ impl Gate {
                 Ok(())
             }
             Err(error) => {
-                room.send(self.tx.reply(error_frame(id, error)));
+                room.send(withheld(error));
                 Err(())
             }
         })
@@ -845,6 +889,17 @@ impl Gate {
 // Streams, interactive input and their queues always belong to the viewer.
 fn durable_write(body: &ClientRequest) -> bool {
     use ClientRequest::*;
+    // These lists follow earlier account changes but belong to the viewer.
+    if matches!(
+        body,
+        ForgeListAccounts
+            | LinearListAccounts
+            | LinearProjectTeams
+            | JiraListAccounts
+            | JiraProjectBindings
+    ) {
+        return false;
+    }
     matches!(
         body,
         FsWrite { .. }
@@ -886,7 +941,7 @@ fn durable_write(body: &ClientRequest) -> bool {
             | InstallAcpRegistryAgent { .. }
     ) || matches!(
         Job::of(body).map(|job| job.kind),
-        Some(Kind::LinkChange | Kind::ForgeChange)
+        Some(Kind::LinkChange | Kind::ForgeChange | Kind::LinearChange | Kind::JiraChange)
     )
 }
 
@@ -1030,8 +1085,10 @@ impl Connection {
                 _ = cancel.changed() => return,
                 permits = saved => permits,
             };
+            let mut dispatched_write = false;
             let result = checked_task(permission, async {
                 let workspace = gate.ready_workspace().await?;
+                dispatched_write = write;
                 match task {
                     Task::Worktree(deferred) => {
                         handlers::worktrees::handle_deferred(&state, deferred).await
@@ -1072,7 +1129,13 @@ impl Connection {
             })
             .await;
             if let Some((_budget, accepted)) = gate
-                .charged_reply(id, outcome_frame(id, result, limit), &replies, write, false)
+                .charged_reply(
+                    id,
+                    outcome_frame(id, result, limit),
+                    &replies,
+                    dispatched_write,
+                    false,
+                )
                 .await
             {
                 let _ = accepted.await;
@@ -1125,8 +1188,8 @@ impl Connection {
                 _ = cancel.changed() => return,
                 _ = tokio::time::sleep_until(deadline), if timed => None,
                 access = async {
-                    if let Some(previous) = previous {
-                        let _ = previous.await;
+                    if let Some(mut previous) = previous {
+                        let _ = previous.changed().await;
                     }
                     match file_turn {
                         Some((turn, path)) => Some(turn.enter(path).await),
@@ -1137,11 +1200,13 @@ impl Connection {
             let current = || gate.check().is_ok();
             // Once writing, a save finishes and is audited even if the socket goes away.
             let mut pending = None;
+            let mut dispatched_write = false;
             let execute = async {
                 if timed && tokio::time::Instant::now() >= deadline {
                     return Err(read_timeout());
                 }
                 gate.ready().await?;
+                dispatched_write = write;
                 match kind {
                     Kind::Read | Kind::Write => file(&state, &origin, device, limit, body).await,
                     Kind::Import => {
@@ -1198,7 +1263,10 @@ impl Connection {
                         };
                         state.mcp.handle(request).await
                     }
-                    Kind::LinkChange | Kind::ForgeChange => {
+                    Kind::LinkChange
+                    | Kind::ForgeChange
+                    | Kind::LinearChange
+                    | Kind::JiraChange => {
                         handlers::forge::change(&state, &origin, viewer, current, body).await
                     }
                     Kind::Forge | Kind::LinkList => {
@@ -1252,7 +1320,13 @@ impl Connection {
             drop(input);
             let text = outcome_frame(id, outcome, limit);
             let Some((budget, accepted)) = gate
-                .charged_reply(id, text, &replies, write, matches!(kind, Kind::History))
+                .charged_reply(
+                    id,
+                    text,
+                    &replies,
+                    dispatched_write,
+                    matches!(kind, Kind::History),
+                )
                 .await
             else {
                 return;
@@ -1342,11 +1416,8 @@ mod tests {
         assert!(work.admit(kind, 100).is_some());
         assert!(work.order(kind).0.is_none());
         assert!(work.admit(Kind::Project, 100).is_none());
-        let mut next = work.order(Kind::Project).0.unwrap();
-        assert!(matches!(
-            next.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
+        let next = work.order(Kind::Project).0.unwrap();
+        assert!(!next.has_changed().unwrap());
         drop(held);
     }
 
@@ -1446,16 +1517,45 @@ fn forge_changes_keep_their_host_check_and_grant_after_dispatch() {
         number: 7,
     };
     assert!(durable_write(&unlink));
-    let mut prior = work.order(Job::of(&unlink).unwrap().kind).0.unwrap();
-    assert!(matches!(
-        prior.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
+    let prior = work.order(Job::of(&unlink).unwrap().kind).0.unwrap();
+    assert!(!prior.has_changed().unwrap());
     drop(slow);
-    assert!(matches!(
-        prior.try_recv(),
-        Err(oneshot::error::TryRecvError::Closed)
-    ));
+    assert!(prior.has_changed().is_err());
+}
+
+#[test]
+fn a_stalled_tracker_blocks_only_changes_to_its_own_service() {
+    let mut work = Work::default();
+    let jira = ClientRequest::JiraTransitionIssue {
+        account_id: "jira".into(),
+        issue_id: "OPS-3".into(),
+        transition_id: "2".into(),
+    };
+    let linear = ClientRequest::LinearCommentIssue {
+        account_id: "linear".into(),
+        issue_id: "ENG-4".into(),
+        body: "Done".into(),
+    };
+    let (_, held) = work.order(Job::of(&jira).unwrap().kind);
+    assert!(work.order(Job::of(&linear).unwrap().kind).0.is_none());
+    assert!(work.order(Kind::ForgeChange).0.is_none());
+    let next = work.order(Job::of(&jira).unwrap().kind).0.unwrap();
+    assert!(!next.has_changed().unwrap());
+    drop(held);
+    assert!(next.has_changed().is_err());
+}
+
+#[test]
+fn linked_lists_wait_for_the_last_change_but_never_for_each_other() {
+    let mut work = Work::default();
+    let (_, change) = work.order(Kind::LinkChange);
+    let (first, _reading) = work.order(Kind::LinkList);
+    let (second, _also_reading) = work.order(Kind::LinkList);
+    let (unlink, _removing) = work.order(Kind::LinkChange);
+    let waits = [first, second, unlink].map(Option::unwrap);
+    assert!(waits.iter().all(|wait| !wait.has_changed().unwrap()));
+    drop(change);
+    assert!(waits.iter().all(|wait| wait.has_changed().is_err()));
 }
 
 #[test]

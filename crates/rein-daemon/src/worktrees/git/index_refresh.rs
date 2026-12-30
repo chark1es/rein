@@ -1100,14 +1100,20 @@ impl IndexBackup {
         (!found || !self.shared).then_some(found)
     }
 
-    pub(crate) fn recovery(&self, root: &Path) -> Option<String> {
+    pub(crate) fn recovery(&self, root: &Path, base: Option<&str>) -> Option<String> {
         let before = self.before.as_ref()?;
         Some(
             match crate::worktrees::staging::save(root, &self.index, &before.0) {
                 Ok(path) => {
                     let path = path.to_string_lossy().replace('\'', "'\\''");
+                    let inspect = match base {
+                        Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                            format!("diff --cached {id} --")
+                        }
+                        _ => "ls-files --stage".to_owned(),
+                    };
                     format!(
-                        "To inspect the original staging from this checkout, run in Git Bash or a POSIX shell: GIT_INDEX_FILE='{path}' git diff --cached"
+                        "To inspect the original staging from this checkout, run in Git Bash or a POSIX shell: GIT_INDEX_FILE='{path}' git {inspect}"
                     )
                 }
                 Err(error) => format!("Could not save the original index for inspection: {error}"),

@@ -398,6 +398,9 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
             .account_for(None, repo)
             .map(Account::Forge)
             .map_err(ForgeServiceError::into_proto),
+        LinearSetProjectTeam {
+            team: Some(team), ..
+        } => Ok(Account::Linear(linear(&team.account_id)?, None)),
         LinearListTeams { account_id }
         | LinearGetIssue { account_id, .. }
         | LinearCommentIssue { account_id, .. } => Ok(Account::Linear(linear(account_id)?, None)),
@@ -408,6 +411,10 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
                 .map_err(ForgeServiceError::into_proto)?;
             Ok(Account::Linear(linear(&project.account_id)?, Some(project)))
         }
+        JiraSetProjectBinding {
+            choice: Some(choice),
+            ..
+        } => Ok(Account::Jira(jira(&choice.account_id)?, None)),
         JiraListProjects { account_id }
         | JiraGetIssue { account_id, .. }
         | JiraUpdateIssue { account_id, .. }
@@ -997,19 +1004,8 @@ pub(crate) async fn change(
                 .map(|comment| ResponseBody::LinearIssueCommentPosted { comment })
                 .map_err(ForgeServiceError::into_proto)
         }
-        other if super::jira::matches(&other) => super::jira::write(state, origin, other).await,
-        other => Err(crate::server::not_implemented(&other)),
-    }
-}
-
-/// Handles one forge request.
-pub(super) async fn handle(
-    conn: &Connection,
-    request: ClientRequest,
-) -> Result<ResponseBody, ProtoError> {
-    match request {
         ClientRequest::ForgeListAccounts => {
-            let (accounts, capabilities) = conn.state.forge.list_accounts();
+            let (accounts, capabilities) = state.forge.list_accounts();
             Ok(ResponseBody::ForgeAccounts {
                 accounts,
                 capabilities,
@@ -1023,40 +1019,104 @@ pub(super) async fn handle(
             username,
             source,
             repository,
-        } => conn
-            .state
+        } => state
             .forge
             .add_account(forge, &base_url, &token, username, source, repository)
             .await
             .map(|account| ResponseBody::ForgeAccount { account })
             .map_err(ForgeServiceError::into_proto),
-        ClientRequest::ForgeDeviceFlowStart { base_url } => conn
-            .state
+        ClientRequest::ForgeDeviceFlowStart { base_url } => state
             .forge
             .start_device_flow(base_url)
             .await
             .map(|flow| ResponseBody::ForgeDeviceFlow { flow })
             .map_err(ForgeServiceError::into_proto),
-        ClientRequest::ForgeDeviceFlowPoll { flow_id } => conn
-            .state
+        ClientRequest::ForgeDeviceFlowPoll { flow_id } => state
             .forge
             .poll_device_flow(&flow_id)
             .await
             .map(|status| ResponseBody::ForgeDeviceFlowStatus { status })
             .map_err(ForgeServiceError::into_proto),
-        ClientRequest::ForgeImportCli { forge, base_url } => conn
-            .state
+        ClientRequest::ForgeImportCli { forge, base_url } => state
             .forge
             .import_cli_account(forge, base_url)
             .await
             .map(|account| ResponseBody::ForgeAccount { account })
             .map_err(ForgeServiceError::into_proto),
-        ClientRequest::ForgeRemoveAccount { account_id } => conn
-            .state
+        ClientRequest::ForgeRemoveAccount { account_id } => state
             .forge
             .remove_account(&account_id)
             .map(|()| ResponseBody::Ack)
             .map_err(ForgeServiceError::into_proto),
+        ClientRequest::LinearListAccounts => Ok(ResponseBody::LinearAccounts {
+            accounts: state.linear.list_accounts(),
+        }),
+        ClientRequest::LinearConnect { api_key } => state
+            .linear
+            .connect(&api_key)
+            .await
+            .map(|account| {
+                record_audit(
+                    state,
+                    origin,
+                    "linear.connected",
+                    Some("linear"),
+                    Some(&account.name),
+                    json!({}),
+                );
+                ResponseBody::LinearAccounts {
+                    accounts: state.linear.list_accounts(),
+                }
+            })
+            .map_err(ForgeServiceError::into_proto),
+        ClientRequest::LinearRemoveAccount { account_id } => {
+            let result = state.linear.remove(&account_id);
+            if result.is_ok() {
+                record_audit(
+                    state,
+                    origin,
+                    "linear.removed",
+                    Some("linear"),
+                    Some(&account_id),
+                    json!({}),
+                );
+            }
+            result
+                .map(|()| ResponseBody::Ack)
+                .map_err(ForgeServiceError::into_proto)
+        }
+        ClientRequest::LinearProjectTeams => Ok(ResponseBody::LinearProjectTeams {
+            teams: state.linear.project_teams(),
+        }),
+        ClientRequest::LinearSetProjectTeam { project_id, team } => {
+            let result = state.linear.set_project_team(&project_id, team).await;
+            if let Ok(Some(mapping)) = &result {
+                record_audit(
+                    state,
+                    origin,
+                    "linear.team_set",
+                    Some("project"),
+                    Some(&project_id),
+                    json!({"account": mapping.account_id, "team": mapping.team_key}),
+                );
+            }
+            result
+                .map(|_| ResponseBody::LinearProjectTeams {
+                    teams: state.linear.project_teams(),
+                })
+                .map_err(ForgeServiceError::into_proto)
+        }
+        other if super::jira::matches(&other) => super::jira::ordered(state, origin, other).await,
+        other => Err(crate::server::not_implemented(&other)),
+    }
+}
+
+/// Handles one forge request.
+pub(super) async fn handle(
+    conn: &Connection,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    match request {
         ClientRequest::ListIssueFilters => issue_filters(conn.state.forge.issue_filters().list()),
         ClientRequest::SaveIssueFilter {
             filter_id,
@@ -1071,59 +1131,6 @@ pub(super) async fn handle(
         )),
         ClientRequest::DeleteIssueFilter { filter_id } => {
             issue_filters(conn.state.forge.issue_filters().delete(&filter_id))
-        }
-        ClientRequest::LinearListAccounts => Ok(ResponseBody::LinearAccounts {
-            accounts: conn.state.linear.list_accounts(),
-        }),
-        ClientRequest::LinearConnect { api_key } => conn
-            .state
-            .linear
-            .connect(&api_key)
-            .await
-            .map(|account| {
-                conn.audit(
-                    "linear.connected",
-                    Some("linear"),
-                    Some(&account.name),
-                    json!({}),
-                );
-                ResponseBody::LinearAccounts {
-                    accounts: conn.state.linear.list_accounts(),
-                }
-            })
-            .map_err(ForgeServiceError::into_proto),
-        ClientRequest::LinearRemoveAccount { account_id } => {
-            let result = conn.state.linear.remove(&account_id);
-            if result.is_ok() {
-                conn.audit(
-                    "linear.removed",
-                    Some("linear"),
-                    Some(&account_id),
-                    json!({}),
-                );
-            }
-            result
-                .map(|()| ResponseBody::Ack)
-                .map_err(ForgeServiceError::into_proto)
-        }
-        ClientRequest::LinearProjectTeams => Ok(ResponseBody::LinearProjectTeams {
-            teams: conn.state.linear.project_teams(),
-        }),
-        ClientRequest::LinearSetProjectTeam { project_id, team } => {
-            let result = conn.state.linear.set_project_team(&project_id, team).await;
-            if let Ok(Some(mapping)) = &result {
-                conn.audit(
-                    "linear.team_set",
-                    Some("project"),
-                    Some(&project_id),
-                    json!({"account": mapping.account_id, "team": mapping.team_key}),
-                );
-            }
-            result
-                .map(|_| ResponseBody::LinearProjectTeams {
-                    teams: conn.state.linear.project_teams(),
-                })
-                .map_err(ForgeServiceError::into_proto)
         }
         request @ (ClientRequest::ListPrThreads { .. }
         | ClientRequest::ListThreadPullRequests { .. }

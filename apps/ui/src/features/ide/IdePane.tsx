@@ -42,7 +42,7 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import { glyphForAgentState, glyphForThread } from "@/lib/agentGlyph";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { drafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
+import { drafts, readThreadDraft, writeDraftFromOutside } from "@/lib/drafts";
 import { machineSeed } from "@/lib/entities";
 import { monogram } from "@/lib/grouping";
 import { formatNumber, i18n } from "@/lib/i18n";
@@ -432,7 +432,7 @@ export function IdePane() {
           threadId: target,
           comments,
           read: readThreadDraft,
-          write: writeThreadDraft,
+          write: writeDraftFromOutside,
           stored: (_host, _thread, revision) =>
             drafts.slots.kept({ scope: "thread", host, target }, revision),
           remove: deleteReviewComment,

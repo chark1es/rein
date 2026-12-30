@@ -52,8 +52,20 @@ impl RecordBudget {
         &mut self,
         records: &mut RecordReader<impl BufRead>,
     ) -> Result<Option<T>, super::SkipReason> {
+        self.next_bounded(records, false)
+    }
+
+    pub(super) fn next_bounded<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        records: &mut RecordReader<impl BufRead>,
+        head_only: bool,
+    ) -> Result<Option<T>, super::SkipReason> {
         use super::SkipReason;
         loop {
+            // Blank and malformed lines count towards the preview too.
+            if head_only && self.lines >= 200 {
+                return Ok(None);
+            }
             let record = records.next()?;
             if !matches!(record, Record::End) {
                 self.lines += 1;
@@ -73,12 +85,6 @@ impl RecordBudget {
     pub(super) fn message(&mut self) -> Result<(), super::SkipReason> {
         self.messages += 1;
         super::record_limit(self.messages)
-    }
-
-    /// Ordinarily stop after the head. Setup and commands alone don't
-    /// establish that the rest of the file is empty.
-    pub(super) fn need_head(&self, visible: bool) -> bool {
-        self.lines < 200 || !visible
     }
 }
 

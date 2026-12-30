@@ -98,9 +98,17 @@ pub(super) async fn handle(
     conn: &Connection,
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
-    let jira = &conn.state.jira;
+    ordered(&conn.state, &conn.origin, request).await
+}
+
+pub(super) async fn ordered(
+    state: &AppState,
+    origin: &SessionOrigin,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    let jira = &state.jira;
     match request {
-        ClientRequest::JiraListAccounts => Ok(accounts(conn)),
+        ClientRequest::JiraListAccounts => Ok(accounts(state)),
         ClientRequest::JiraConnect {
             site,
             email,
@@ -110,17 +118,26 @@ pub(super) async fn handle(
                 .connect(&site, &email, &api_token)
                 .await
                 .map_err(into_proto)?;
-            conn.audit(
+            record_audit(
+                state,
+                origin,
                 "jira.connected",
                 Some("jira"),
                 Some(&account.site),
                 json!({"account": account.account_id}),
             );
-            Ok(accounts(conn))
+            Ok(accounts(state))
         }
         ClientRequest::JiraRemoveAccount { account_id } => {
             jira.remove(&account_id).map_err(into_proto)?;
-            conn.audit("jira.removed", Some("jira"), Some(&account_id), json!({}));
+            record_audit(
+                state,
+                origin,
+                "jira.removed",
+                Some("jira"),
+                Some(&account_id),
+                json!({}),
+            );
             Ok(ResponseBody::Ack)
         }
         ClientRequest::JiraProjectBindings => Ok(ResponseBody::JiraProjectBindings {
@@ -128,13 +145,15 @@ pub(super) async fn handle(
         }),
         ClientRequest::JiraSetProjectBinding { project_id, choice } => {
             if choice.is_some() {
-                check_project(&conn.state, &project_id).await?;
+                check_project(state, &project_id).await?;
             }
             let binding = jira
                 .set_binding(&project_id, choice.as_ref())
                 .await
                 .map_err(into_proto)?;
-            conn.audit(
+            record_audit(
+                state,
+                origin,
                 "jira.project_set",
                 Some("project"),
                 Some(&project_id),
@@ -144,17 +163,6 @@ pub(super) async fn handle(
                 bindings: jira.bindings(),
             })
         }
-        other => write(&conn.state, &conn.origin, other).await,
-    }
-}
-
-pub(super) async fn write(
-    state: &AppState,
-    origin: &SessionOrigin,
-    request: ClientRequest,
-) -> Result<ResponseBody, ProtoError> {
-    let jira = &state.jira;
-    match request {
         ClientRequest::JiraCreateIssue {
             expected,
             project_id,
@@ -268,9 +276,9 @@ pub(super) async fn write(
     }
 }
 
-fn accounts(conn: &Connection) -> ResponseBody {
+fn accounts(state: &AppState) -> ResponseBody {
     ResponseBody::JiraAccounts {
-        accounts: conn.state.jira.list_accounts(),
+        accounts: state.jira.list_accounts(),
         capabilities: rein_forge::jira::capabilities(),
     }
 }

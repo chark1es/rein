@@ -830,11 +830,20 @@ impl HarnessSession for OpenCodeSession {
                 message: "OpenCode did not confirm the steer".into(),
             },
         };
-        let held = lock(&self.parser).admission.withdraw(&id);
-        if let Some(event) = held
+        let held = {
+            let mut parser = lock(&self.parser);
+            parser
+                .admission
+                .withdraw(&id)
+                .map(|end| (parser.flush_unplaced(), end))
+        };
+        if let Some((tail, end)) = held
             && let Some(tx) = self.completion.as_ref().and_then(|tx| tx.upgrade())
         {
-            let _ = tx.send(event).await;
+            if let Some(tail) = tail {
+                let _ = tx.send(tail).await;
+            }
+            let _ = tx.send(end).await;
         }
         Err(error)
     }
@@ -998,7 +1007,7 @@ impl HarnessSession for OpenCodeSession {
                     let mut parser = lock(&parser);
                     stops.fetch_add(1, Ordering::SeqCst);
                     if parser.admission.holds() {
-                        parser.admission.close()
+                        parser.close_inbox()
                     } else {
                         Vec::new()
                     }
@@ -2344,8 +2353,11 @@ async fn report_exit(
     events_tx: &mpsc::Sender<HarnessEvent>,
     message: String,
 ) {
-    let tail = lock(parser).flush_resumed_text();
-    if let Some(tail) = tail {
+    let tails = {
+        let mut parser = lock(parser);
+        [parser.flush_resumed_text(), parser.flush_unplaced()]
+    };
+    for tail in tails.into_iter().flatten() {
         let _ = events_tx.send(tail).await;
     }
     let _ = events_tx

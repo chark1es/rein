@@ -864,6 +864,19 @@ pub(crate) async fn serve_webhook_request(
             })),
         )
             .into_response(),
+        crate::schedules::WebhookOutcome::Held => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "skipped",
+                "reason": "the task is waiting for recovery",
+            })),
+        )
+            .into_response(),
+        crate::schedules::WebhookOutcome::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "could not save this launch; try again later" })),
+        )
+            .into_response(),
         crate::schedules::WebhookOutcome::NotFound => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no webhook task owns this path" })),
@@ -8734,7 +8747,7 @@ mod tests {
         let frame = |id, body| serde_json::to_string(&ClientFrame { id, body }).unwrap();
         let (files, wait) = oneshot::channel();
         connection.reads.files = Some(wait);
-        let (pages, wait) = oneshot::channel();
+        let (pages, wait) = watch::channel(());
         connection.reads.pages = Some(wait);
         for request in [
             frame(
@@ -9079,6 +9092,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pending_device_poll_and_account_list_leave_stop_free() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut conn, mut rx) = replay_connection(&state, 4);
+        let (_, held) = conn.reads.order(reads::Kind::ForgeChange);
+        let poll = ClientRequest::ForgeDeviceFlowPoll {
+            flow_id: "no-such-flow".into(),
+        };
+        for (id, body) in [(1, poll), (2, ClientRequest::ForgeListAccounts)] {
+            let text = serde_json::to_string(&ClientFrame { id, body }).unwrap();
+            assert!(within("dispatch", conn.handle_text(&text)).await.is_none());
+        }
+        let stop = ClientFrame {
+            id: 3,
+            body: ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        };
+        let text = serde_json::to_string(&stop).unwrap();
+        assert!(within("Stop", conn.handle_text(&text)).await.is_some());
+        assert!(rx.try_recv().is_err());
+        drop(held);
+        for expected in [1, 2] {
+            let Some(Outbound::Reply { text, .. }) = within("account reply", rx.recv()).await
+            else {
+                panic!("missing account reply")
+            };
+            let ServerFrame::Response { id, result } = serde_json::from_str(&text).unwrap() else {
+                panic!("{text}")
+            };
+            assert_eq!(id, expected);
+            assert_eq!(result.is_ok(), id == 2);
+        }
+    }
+
+    #[tokio::test]
     async fn stalled_forge_changes_leave_stop_free_and_recheck_accounts_before_dispatch() {
         let (_data, mut state, thread_id) = replay_fixture().await;
         let (server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
@@ -9147,6 +9196,45 @@ mod tests {
             ));
         }
         assert_eq!(server.received_requests().await.unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn losing_an_account_after_dispatch_never_invites_a_duplicate_write() {
+        let (_data, mut state, _) = replay_fixture().await;
+        let (_server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let (conn, mut rx) = replay_connection(&state, 4);
+        let request = ClientRequest::ForgeCommentIssue {
+            account_id: None,
+            repo,
+            number: 7,
+            body: "once".into(),
+        };
+        let gate = reads::Gate::new(&conn, &request).unwrap();
+        gate.ready().await.unwrap();
+        state.forge.remove_account("acct_pr").unwrap();
+        for dispatched in [true, false] {
+            assert!(
+                gate.charged_reply(
+                    1,
+                    "private result".into(),
+                    &conn.reads.replies,
+                    dispatched,
+                    false,
+                )
+                .await
+                .is_none()
+            );
+            let Some(Outbound::Text(text)) = rx.recv().await else {
+                panic!("missing answer")
+            };
+            assert!(!text.contains("private result"));
+            let ServerFrame::Response { result: Err(e), .. } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("{text}")
+            };
+            assert_eq!(e.code == ProtoErrorCode::DeliveryUnclear, dispatched);
+        }
     }
 
     #[tokio::test]
@@ -9613,7 +9701,7 @@ mod tests {
     async fn a_full_read_queue_refuses_more_work_without_holding_stop() {
         let (_data, state, thread_id) = replay_fixture().await;
         let (mut connection, mut rx) = replay_connection(&state, 4);
-        let (gate, wait) = oneshot::channel();
+        let (gate, wait) = watch::channel(());
         connection.reads.pages = Some(wait);
         for id in 1..=33 {
             let frame = ClientFrame {

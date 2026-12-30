@@ -202,6 +202,10 @@ pub enum WebhookOutcome {
     /// Another delivery for this task is starting; this one was recorded as a
     /// skip.
     Skipped,
+    /// The task is waiting for recovery, and this delivery was skipped.
+    Held,
+    /// The daemon could not save this delivery for launch.
+    Unavailable,
     /// No enabled webhook task owns this path (or it was rotated away).
     NotFound,
     /// The task is over its per-minute delivery limit.
@@ -467,7 +471,17 @@ impl ScheduleService {
         // all its threads are available.
         recovered.retry.retain(|id, _| !holds.contains_key(id));
         let mut wakeups = HashMap::new();
+        let mut retries = HashMap::new();
+        let mut admission_retry = HashMap::new();
         for task in &stored {
+            if task.enabled
+                && let Some((due, failures)) = task.once_retry
+                && task.next_run_at == Some(due)
+                && let Some(at) = task.once_retry_at
+            {
+                retries.insert(task.task_id.clone(), failures);
+                admission_retry.insert(task.task_id.clone(), at);
+            }
             note_wakeup(&mut wakeups, task);
         }
         let tasks = stored
@@ -488,8 +502,8 @@ impl ScheduleService {
                 resumed: Mutex::new(recovered.retry),
                 started_threads: AsyncMutex::new(started_threads),
                 pending: Mutex::new(HashMap::new()),
-                retries: Mutex::new(HashMap::new()),
-                admission_retry: Mutex::new(HashMap::new()),
+                retries: Mutex::new(retries),
+                admission_retry: Mutex::new(admission_retry),
                 events,
                 wakeups: Mutex::new(wakeups),
                 wake: Notify::new(),
@@ -710,6 +724,7 @@ impl ScheduleService {
             .cloned()
             .ok_or_else(|| ScheduleServiceError::NotFound(task_id.clone()))?;
         task.enabled = enabled;
+        task.once_retry_at = None;
         task.once_retry = task.once_retry.map(|(due, _)| (due, 0));
         task.updated_at = revision(task.updated_at, now);
         if enabled && !task.schedule.is_webhook() {
@@ -819,6 +834,9 @@ impl ScheduleService {
             )),
             Err(AdmissionError::Held) => Err(ScheduleServiceError::Conflict(
                 "This task is waiting for its launch receipt or previous thread to be verified. Check the daemon log.".into(),
+            )),
+            Err(AdmissionError::Storage) => Err(ScheduleServiceError::Internal(
+                "Rein could not save this launch. Check available disk space and try again.".into(),
             )),
             Err(AdmissionError::Pending) => Err(ScheduleServiceError::Conflict(
                 "The daemon is still saving the previous run. Try again in a moment.".into(),
@@ -950,7 +968,7 @@ impl ScheduleService {
                 {
                     tracing::warn!(%task_id, %error, "could not save a skipped webhook");
                 }
-                return WebhookOutcome::Skipped;
+                return WebhookOutcome::Held;
             }
             result.map(|(task, reservation)| (task, reservation, prompt))
         };
@@ -964,6 +982,7 @@ impl ScheduleService {
             // The previous run is still waiting for its journal write. Do not
             // queue another delivery behind it.
             Err(AdmissionError::Pending) => return WebhookOutcome::Skipped,
+            Err(AdmissionError::Storage) => return WebhookOutcome::Unavailable,
             Err(_) => return WebhookOutcome::NotFound,
         };
         let service = self.clone();
@@ -1403,6 +1422,9 @@ impl ScheduleService {
         }
         task.once_consumed_slot = spent.previous_slot.clone();
         task.once_consumed = spent.previous_consumed;
+        if let Some(due) = spent.original_due {
+            task.once_retry.get_or_insert((due, 0));
+        }
         if task.enabled && task.next_run_at.is_none() {
             task.next_run_at = spent.original_due;
         }
@@ -1727,6 +1749,7 @@ impl ScheduleService {
                 lock(&self.inner.in_flight).remove(task_id);
                 return Err(AdmissionError::StaleSlot);
             }
+            task.once_retry_at = None;
             let previous_slot = task.once_consumed_slot.replace(slot_id.clone());
             let previous_consumed = std::mem::replace(&mut task.once_consumed, true);
             if manual_wakeup {
@@ -1745,7 +1768,7 @@ impl ScheduleService {
             if matches!(trigger, Trigger::Scheduled) {
                 self.defer_admission(task_id);
             }
-            return Err(AdmissionError::Pending);
+            return Err(AdmissionError::Storage);
         }
         lock(&self.inner.admission_retry).remove(task_id);
         if once_spent.is_some() {
@@ -2541,13 +2564,12 @@ impl ScheduleService {
         // a Once slot. Do not publish this copy before the receipt guard,
         // history and clock have committed, including on a history retry.
         let mut refunded = None;
-        let mut retry_revision = None;
         if run.outcome == ScheduleRunOutcome::Failed
             && task.once_consumed
             && let Some(key) = launch
         {
             let mut candidate = task.clone();
-            retry_revision =
+            let retry_revision =
                 dispatch::refund_failed(self.inner.journal.as_ref(), &mut candidate, key).await?;
             if retry_revision.is_some() {
                 // Once the next wait would be an hour, ask the person to
@@ -2560,6 +2582,14 @@ impl ScheduleService {
                     candidate.enabled = false;
                     candidate.next_run_at = None;
                     candidate.updated_at = revision(candidate.updated_at, self.inner.clock.now());
+                }
+                // Commit the wait with the returned slot. Restart must
+                // neither retry immediately nor start the count over.
+                if candidate.enabled
+                    && retry_revision == Some(candidate.updated_at)
+                    && let Some((_, failures)) = candidate.once_retry
+                {
+                    candidate.once_retry_at = Some(self.inner.clock.now() + backoff_for(failures));
                 }
                 refunded = Some(candidate);
             }
@@ -2575,8 +2605,9 @@ impl ScheduleService {
             .await?;
         if let Some(saved) = refunded {
             *task = saved;
-            if task.enabled && retry_revision == Some(task.updated_at) {
-                self.defer_admission(&task.task_id);
+            if let (Some((_, failures)), Some(at)) = (task.once_retry, task.once_retry_at) {
+                lock(&self.inner.retries).insert(task.task_id.clone(), failures);
+                lock(&self.inner.admission_retry).insert(task.task_id.clone(), at);
                 return Ok(());
             }
         }
@@ -2849,6 +2880,7 @@ impl ScheduleService {
             once_consumed,
             once_consumed_slot,
             once_retry,
+            once_retry_at: None,
             next_run_at,
             last_run: existing.and_then(|task| task.last_run.clone()),
             created_at,
@@ -2947,10 +2979,10 @@ enum AdmissionError {
     Held,
     NotDue,
     StaleSlot,
-    /// The task's previous write has not landed yet: a run waiting for its own
-    /// retry, or a once marker that could not be made durable. Nothing new is
-    /// dispatched behind it.
+    /// The previous run is waiting for its history write.
     Pending,
+    /// This launch could not be saved.
+    Storage,
     /// The schedule cannot name the slot after this one, so the run is not
     /// dispatched and the task is disarmed with a visible reason.
     Uncomputable(String),

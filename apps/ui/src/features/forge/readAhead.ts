@@ -14,12 +14,13 @@ const AHEAD_MAX = 5;
 export class ReadAhead<T> {
   private readonly kept = new Map<string, { at: number; read: Promise<T> }>();
   private running = false;
-  private next: { key: string; start: () => Promise<T> } | null = null;
+  private next: Parameters<ReadAhead<T>["start"]> | null = null;
 
-  start(key: string, start: () => Promise<T>): void {
+  /** `failed` is told why a read ended that no page took over; the page that did hears it itself. */
+  start(key: string, start: () => Promise<T>, failed?: (cause: unknown) => void): void {
     if (this.fresh(key)) return;
     if (this.running) {
-      this.next = { key, start };
+      this.next = [key, start, failed];
       return;
     }
     this.running = true;
@@ -34,11 +35,14 @@ export class ReadAhead<T> {
       this.running = false;
       const waiting = this.next;
       this.next = null;
-      if (waiting) this.start(waiting.key, waiting.start);
+      if (waiting) this.start(...waiting);
     };
-    read.then(done, () => {
+    read.then(done, (cause: unknown) => {
       // Nobody asked for it yet: the page reads for itself and words its own error.
-      if (this.kept.get(key)?.read === read) this.kept.delete(key);
+      if (this.kept.get(key)?.read === read) {
+        this.kept.delete(key);
+        failed?.(cause);
+      }
       done();
     });
   }
@@ -50,7 +54,7 @@ export class ReadAhead<T> {
 
   /** The read for `key`, once, while it is recent enough to stand for a new one. */
   take(key: string): Promise<T> | null {
-    if (this.next?.key === key) this.next = null;
+    if (this.next?.[0] === key) this.next = null;
     const entry = this.fresh(key);
     this.kept.delete(key);
     return entry?.read ?? null;
@@ -59,7 +63,7 @@ export class ReadAhead<T> {
   /** Something changed: a read from before says nothing about it now. */
   forget(key: string): void {
     this.kept.delete(key);
-    if (this.next?.key === key) this.next = null;
+    if (this.next?.[0] === key) this.next = null;
   }
 
   clear(): void {

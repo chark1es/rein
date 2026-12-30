@@ -42,6 +42,7 @@
     "other": "Your message is kept as a draft.",
     "open": "Open thread"
   },
+  "otherComputer": "Another computer answers here now, so nothing was sent. Your draft stays with the first one.",
   "edit": {
     "title": "Editing a queued message",
     "titleNoSteer": "Editing a queued message · this agent cannot take it mid-turn",

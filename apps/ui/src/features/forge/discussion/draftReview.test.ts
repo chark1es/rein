@@ -188,6 +188,38 @@ describe("a started review", () => {
     expect(result.current.review.comments).toEqual([]);
   });
 
+  it("keeps the words another window gave a comment and a summary, when a refused discard runs", () => {
+    const pull = prKey(github, 31);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    act(() => void result.current.add({ ...comment, body: "Taken out here" }));
+    act(() => void result.current.add({ ...comment, body: "Taken out as well" }));
+    act(() => result.current.setSummary("Summary to discard"));
+    const [first, second] = result.current.review.comments;
+    if (!first || !second) throw new Error("no comments");
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    act(() => result.current.remove(first.id));
+    act(() => result.current.remove(second.id));
+    act(() => reviewsIn("acct_1", github, 31)[0]?.clearSummary());
+    expect(result.current.review.comments).toEqual([]);
+    full.mockRestore();
+    const theirs = {
+      at: 5,
+      summary: "Summary written there",
+      comments: [{ ...first, body: "Written there since" }, second],
+    };
+    const key = JSON.stringify(["acct_1", pull]);
+    window.localStorage.setItem(REVIEWS_KEY, JSON.stringify({ [key]: theirs }));
+    window.dispatchEvent(new Event("pagehide"));
+    act(() => reloadReviews());
+    expect(result.current.review).toMatchObject({
+      summary: "Summary written there",
+      comments: [{ id: first.id, body: "Written there since" }],
+    });
+    expect(result.current.review.comments).toHaveLength(1);
+  });
+
   it("of an account that left goes also when storage answers only at the second look", () => {
     const { result } = renderHook(() => useDraftReview(prKey(github, 22), "acct_1"));
     act(() => result.current.setSummary("Private words"));

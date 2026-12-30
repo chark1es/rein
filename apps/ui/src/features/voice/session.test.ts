@@ -664,6 +664,10 @@ describe("a recording the host transcribes", () => {
     expect(
       await failWith(new ReinRequestError(clientProto("internal", "requestTimeout"))),
     ).toBeInstanceOf(Blob);
+    // A transport expiry on daemon restart can recover before suspension.
+    expect(
+      await failWith(new ReinRequestError(clientProto("internal", "sessionExpired"))),
+    ).toBeInstanceOf(Blob);
     // A rejected key or missing settings fail the same way again: not kept.
     expect(await failWith(daemon("unauthorized"))).toBeNull();
     expect(await failWith(daemon("not_found"))).toBeNull();

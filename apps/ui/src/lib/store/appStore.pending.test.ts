@@ -44,6 +44,7 @@ const fake = vi.hoisted(() => {
     followThreads: () => undefined,
     cursor: () => ({ journalId: null, seq: 0 }),
     clientMessageIds: true,
+    goesOnFrom: () => true,
     threadTail: false,
   };
   return { held, client, lost };
@@ -515,6 +516,7 @@ describe("settle and next", () => {
     "a key": () => new KeyboardEvent("keydown", { key: "h", bubbles: true }),
     "a press": () => new Event("pointerdown", { bubbles: true }),
     "dictated words": () => new Event("input", { bubbles: true }),
+    "the wheel": () => new Event("wheel", { bubbles: true }),
   };
   type Offer = { type?: string; action?: { label: string; onClick: () => void } };
   /** The newest notice that offers a thread; one with the same id keeps its place in the history. */

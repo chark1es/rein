@@ -260,6 +260,8 @@ export class StreamFollow {
    * app makes itself (find, a turn shortcut) leaves its own scroll running.
    */
   release({ cancel }: { cancel: boolean }): void {
+    // With nothing to scroll, a jump the app makes leaves the end where it is.
+    if (!cancel && this.element && this.element.scrollHeight <= this.element.clientHeight) return;
     if (this.frame !== null) cancelAnimationFrame(this.frame);
     this.frame = null;
     if (cancel) this.options.cancel();

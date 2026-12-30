@@ -1,15 +1,23 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { ClientRequest, SkillInventory } from "@/gen";
+import type { ClientRequest, ResponseBody, SkillInventory } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
+import { type KeptHosts, setKeptHosts } from "@/lib/keptHost";
 import { getState, store } from "@/lib/store/appStore";
+import { frontOwner } from "@/lib/store/pageOwner";
 import { expectSkeletonLoad } from "@/test/loading";
 import { ManagedReviewDialog } from "./ManagedSkills";
 import { SkillImportDialog } from "./SkillDialogs";
-import { loadSkills, resetSkillsStore, setSkillsRequesterForTests } from "./store";
+import {
+  commitSkillImport,
+  loadSkills,
+  resetSkillsStore,
+  setSkillsManaged,
+  setSkillsRequesterForTests,
+} from "./store";
 
 await ensureNamespaces(["dialogs", "library"]);
 
@@ -127,5 +135,78 @@ describe("folder scans", () => {
       render(<ManagedReviewDialog open onClose={() => undefined} />);
     });
     await expectSkeletonLoad("Scanning harness folders…", screen.getByRole("dialog"));
+  });
+});
+
+/** Two computers can have the same host name, folders and skills (ADR-321). */
+describe("a preview of the computer that was in front", () => {
+  let front = "paired:a";
+  const sent: ClientRequest[] = [];
+  const bring = (computer: string) =>
+    act(async () => {
+      front = computer;
+      store.setState({ ...getState() });
+    });
+  const answer = (request: ClientRequest): ResponseBody => {
+    sent.push(request);
+    const name = `of ${front.slice("paired:".length)}`;
+    switch (request.type) {
+      case "skills_import_preview": {
+        const found = { id: "1", name, description: "", version: "v1", source_path: "/s" };
+        const state = { harness: "codex" as const, conflict: null, duplicate: false };
+        const candidates = [{ ...found, ...state, managed: false }];
+        return { type: request.type, preview: { candidates, conflicts: 0, duplicates: 0 } };
+      }
+      case "skills_managed_preview":
+        return { type: request.type, preview: { foreign: [] } };
+      case "skills_import_commit":
+        return { type: "ack" };
+      case "skills_list":
+        return { type: "skills", inventory: managedInventory };
+      default:
+        return { type: "skill_conflicts", conflicts: [] };
+    }
+  };
+  const types = () => sent.map(({ type }) => type);
+
+  beforeEach(() => {
+    front = "paired:a";
+    sent.length = 0;
+    setKeptHosts({ ofComputer: () => front, front: () => "local" } as unknown as KeptHosts);
+    setSkillsRequesterForTests(async (request) => answer(request));
+  });
+  afterEach(() => setKeptHosts(null));
+
+  it("gives way to a scan of the one that took its place", async () => {
+    render(<SkillImportDialog open onClose={() => undefined} />);
+    expect(await screen.findByText("of a")).toBeTruthy();
+    await bring("paired:b");
+    expect(await screen.findByText("of b")).toBeTruthy();
+    expect(screen.queryByText("of a")).toBeNull();
+    expect(types().filter((type) => type === "skills_import_preview")).toHaveLength(2);
+    // An ordinary change of the app scans nothing again.
+    await bring("paired:b");
+    expect(types().filter((type) => type === "skills_import_preview")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: /1 skill/ }));
+    await waitFor(() => expect(types()).toContain("skills_import_commit"));
+  });
+
+  it("scans again for the choice of folders to manage as well", async () => {
+    render(<ManagedReviewDialog open onClose={() => undefined} />);
+    await waitFor(() => expect(types()).toEqual(["skills_managed_preview"]));
+    await bring("paired:b");
+    await waitFor(() =>
+      expect(types()).toEqual(["skills_managed_preview", "skills_managed_preview"]),
+    );
+  });
+
+  it("is never carried out on another one", async () => {
+    const owner = frontOwner();
+    front = "paired:b";
+    expect(await commitSkillImport(["1"], { owner })).toBe(false);
+    expect(await setSkillsManaged({ enabled: true, choices: [], owner })).toBe(false);
+    expect(sent).toEqual([]);
+    expect(await commitSkillImport(["1"], { owner: frontOwner() })).toBe(true);
+    expect(types()).toContain("skills_import_commit");
   });
 });

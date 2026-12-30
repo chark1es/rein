@@ -36,7 +36,8 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { pushToast } from "@/lib/store/appStore";
+import { pushToast, useApp } from "@/lib/store/appStore";
+import { frontOwner } from "@/lib/store/pageOwner";
 import { cn } from "@/lib/utils";
 import { SkillRowsSkeleton } from "./SkillDialogs";
 import { BulkErrors, checkStyle, NAME_LIMIT, toggleRows, useEscapeClears } from "./selection";
@@ -257,25 +258,28 @@ export function ManagedReviewDialog({ open, onClose }: { open: boolean; onClose:
   // Scan once per opening, after render; a fresh opening rescans. The ref
   // marks the opening being scanned, so StrictMode's second effect run (and
   // any re-render) never sends a second request, and a result that arrives
-  // after the dialog closed or reopened is dropped.
-  const opening = useRef<object | null>(null);
+  // after the dialog closed or reopened is dropped. Another computer in front has
+  // folders of its own, so for that one it is a fresh opening as well.
+  const owner = useApp(() => frontOwner());
+  const opening = useRef<{ owner: string } | null>(null);
   useEffect(() => {
     if (!open) {
       opening.current = null;
       return;
     }
-    if (opening.current) return;
-    const current = {};
+    if (opening.current?.owner === owner) return;
+    const current = { owner };
     opening.current = current;
     setPreview(null);
     setChoices({});
+    setConfirmDelete(false);
     setScanning(true);
     void previewManagedSkills().then((result) => {
       if (opening.current !== current) return;
       setPreview(result);
       setScanning(false);
     });
-  }, [open]);
+  }, [open, owner]);
 
   const foreign = preview?.foreign ?? NONE_FOREIGN;
   const plan = managedChoices(foreign, choices);
@@ -286,7 +290,7 @@ export function ManagedReviewDialog({ open, onClose }: { open: boolean; onClose:
 
   const apply = async () => {
     setBusy(true);
-    const ok = await setSkillsManaged({ enabled: true, choices: plan });
+    const ok = await setSkillsManaged({ enabled: true, choices: plan, owner });
     setBusy(false);
     if (ok) onClose();
   };

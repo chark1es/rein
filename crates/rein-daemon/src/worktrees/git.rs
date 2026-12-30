@@ -1416,19 +1416,27 @@ pub(crate) fn run_network_read(
     args: &[&str],
     limit: Duration,
 ) -> Result<RawOutput, String> {
-    run_network_read_with_ssh(dir, args, limit, uses_default_ssh)
+    run_network_read_with_ssh(dir, args, limit, uses_default_ssh, || Ok(()))
 }
 
-fn run_network_read_with_ssh(
+pub(crate) fn run_network_read_with_ssh(
     dir: &Path,
     args: &[&str],
     limit: Duration,
     choose_ssh: impl FnOnce(&Path) -> bool,
+    before_spawn: impl Fn() -> Result<(), String>,
 ) -> Result<RawOutput, String> {
     let deadline = Instant::now() + limit;
     let default_ssh = choose_ssh(dir);
-    crate::server::check_effect().map_err(|e| e.message)?;
-    let first = run_raw_command(network_command(dir, true, default_ssh).args(args), limit)?;
+    let run = |stall| {
+        before_spawn()?;
+        crate::server::check_effect().map_err(|e| e.message)?;
+        run_raw_command(
+            network_command(dir, stall, default_ssh).args(args),
+            deadline.saturating_duration_since(Instant::now()),
+        )
+    };
+    let first = run(true)?;
     let (status, _, stderr) = &first;
     let remaining = deadline.saturating_duration_since(Instant::now());
     if status.success()
@@ -1437,11 +1445,7 @@ fn run_network_read_with_ssh(
     {
         return Ok(first);
     }
-    crate::server::check_effect().map_err(|e| e.message)?;
-    run_raw_command(
-        network_command(dir, false, default_ssh).args(args),
-        remaining,
-    )
+    run(false)
 }
 
 /// Runs a network git exactly once: a real push. Rerunning one after a
@@ -5242,11 +5246,17 @@ pub(crate) mod network_unix_tests {
 
     fn fetch(dir: &Path) -> RawOutput {
         // Ask only the fake git, regardless of the caller's SSH environment.
-        run_network_read_with_ssh(dir, &["fetch", "origin"], Duration::from_secs(20), |dir| {
-            let default_ssh = ssh_config_is_default(dir);
-            assert!(default_ssh, "the fake git has no core.sshCommand");
-            default_ssh
-        })
+        run_network_read_with_ssh(
+            dir,
+            &["fetch", "origin"],
+            Duration::from_secs(20),
+            |dir| {
+                let default_ssh = ssh_config_is_default(dir);
+                assert!(default_ssh, "the fake git has no core.sshCommand");
+                default_ssh
+            },
+            || Ok(()),
+        )
         .expect("ran")
     }
 

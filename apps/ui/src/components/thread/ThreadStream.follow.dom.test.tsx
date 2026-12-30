@@ -514,6 +514,20 @@ describe("Jump to latest", () => {
     expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
   });
 
+  it("is not shown for a turn or a match when nothing can be scrolled", () => {
+    const { scroller } = mount();
+    const jump = () =>
+      act(() => {
+        window.dispatchEvent(new CustomEvent("rein:turn", { detail: { direction: -1 } }));
+      });
+    layout(scroller, { top: 0, height: 400, client: 500 });
+    jump();
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+    layout(scroller, { top: 4_500 });
+    jump();
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+  });
+
   it("goes away when the reader scrolls back to the end themselves", () => {
     const { scroller } = mount();
     fireEvent.wheel(scroller, { deltaY: -200 });

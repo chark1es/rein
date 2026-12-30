@@ -5836,8 +5836,9 @@ shows a second copy that could be sent again.
 
 The resend rule tracks every attempt: each attempt that may have arrived
 records whether its daemon deduplicated. A reply is sent again under its id
-only if the daemon reached now deduplicates and every such attempt went to a
-deduplicating daemon; an older daemon may have appended it under an id of its
+only if the daemon reached now deduplicates, every such attempt went to a
+deduplicating daemon, and the run reached now is that one or confirmed to go
+on from it (ADR-321); an older daemon may have appended it under an id of its
 own that no later daemon can recognise.
 
 Rejected: a receipts table written after the append (a crash between the two
@@ -22088,12 +22089,13 @@ That accident was also the only thing that kept the tab current.
    shown, so a file that moved since is refused. That is not enough while an older diff is still on screen:
    the list's new etag would be accepted, and edits nobody was shown would be gone. So Revert goes by one rule
    (`showsListed`), wherever the diff came from: the version it was made from has to be the listed one. A diff
-   that names none is shown and not reverted by. With an older daemon the version it was asked for stands in. While
-   they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
+   that names none is shown and not reverted by. With an older daemon the version it was asked for stands in, for a
+   diff that was read here and not for one kept from before. While they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
    and "Revert all" leaves it out and counts it. A file over the read limit is never shown: its one readable
    side would look like the whole change. The panel says so and draws no line, and Revert leaves the file as it
-   is, from the IDE as well. A first load, or a reload after a revert, still switches Revert off until it lands.
-5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
+   is, from the IDE as well and also one the turn created. A first load, or a reload after a revert, still switches Revert off until it lands.
+5. **A diff is read when it nears the view**, within one panel height, still four at a time over all that was asked
+   for: who scrolls on fast waits for a free place, and the newest go first. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
    IDE (`diffPages.ts`).
 6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes
@@ -22208,7 +22210,7 @@ early, through one overlay for the whole list.
   snooze the daemon may refuse waits for the answer. A settle that shows early gives way if the agent
   starts to work, and anything that hides a thread gives way the moment the thread newly needs the person.
 - **"Settle and next" moves on at the press.** A refusal comes back to the thread only while the person has
-  done nothing since: no key, press or dictated word, and nothing else opened. The next thread's box has the
+  done nothing since: no key, press, scroll or dictated word, and nothing else opened. The next thread's box has the
   focus by then, so going back in the middle of a sentence would put the rest of it, and the Enter, in the
   other thread. Otherwise they stay, and the notice of the refusal offers to open the thread. A lost answer
   is not a refusal: what the request answered decides, never what the list shows by then. Whatever else moves
@@ -22228,8 +22230,9 @@ early, through one overlay for the whole list.
   fails, what is kept for the retry has the thread and its time too. A daemon that does not read `thread_ids`
   (no `hello.ungroup_members`) is not asked: the thread stays in the group, in sight. An ungroup names the group,
   so a thread that another device moved to another group meanwhile stays there. Taking one thread out goes the
-  same way: it names the group on screen at the press. An older daemon, which has no such request, is asked only
-  after a look at which group the thread is in.
+  same way: it names the group on screen at the press. An older daemon, which has no such request, is first asked
+  which group the thread is in; its row here may be late. A thread that left its group and came back goes by the
+  later join.
 
 ### Consequences
 
@@ -22341,8 +22344,9 @@ the loaded pages and the scroll position. Turning a phone started the page again
   A refused part goes from the kept copy at once, also before the pull request was read, whichever read said so, and an
   answer asked for before that is not shown after it (`refusePart`). On the Issues page a refused listing also takes the
   remembered issues it had. A refusal counts when nobody waits for it any more, too: it takes what was remembered through
-  the client that was asked, since the next visit would start with it. Where a page is still open, that page then reads
-  again and says for itself what may stay.
+  the client that was asked, since the next visit would start with it. That goes for a read that only a press began, too.
+  Where a page is still open, that page then reads again and says for itself what may stay. Refusals are told apart by
+  repository and account. On the Issues page a refused listing closes the issue that is open from it.
 - **Every part has a stamp, and one function decides** (`features/forge/reads.ts`). The header, the account's actions,
   the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
   account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a
@@ -22567,10 +22571,15 @@ Each page carries the cursor for continuing where it left off.
 
 Queued work checks the device's permission, engine and thread again after
 waiting and before replying. An account-backed read verifies its account
-generation when publishing. Link changes and listings keep their arrival
-order on a separate queue. Reruns, issue edits and handoffs use the same
-connection budgets and leave Stop and typing free. Disconnect and engine
-replacement cancel outstanding reads and writes waiting for dispatch.
+generation when publishing. Link changes keep their arrival order. Lists
+wait only for preceding changes, so one slow list never delays another.
+Forge, Linear and Jira changes have separate queues within the same
+connection budgets and leave Stop and typing free. Account setup and
+account listings follow that service's queue. A connection must still have
+permission to save credentials after validation. If a publication check
+withholds the result of a dispatched write, the client learns the outcome
+is uncertain. Disconnect and engine replacement cancel outstanding reads
+and writes waiting for dispatch.
 The socket reader signals closure before the ordered lane drains. Once a
 write passes its dispatch check, losing the session cannot interrupt it halfway.
 A stack merge can finish retargeting its dependents. Device, scope and
@@ -22761,13 +22770,18 @@ replacement beside its destination, flush the file with its mode, rename and flu
 directory. This applies in both directions. Shutdown can interrupt rollback between files.
 The next attempt skips completed paths and rechecks the others before writing.
 Live rollback after an apply or commit failure visits only paths actually
-replaced or removed. Verify the staged mode before replacing a file. Write the
+replaced or removed. Remove skipped paths from the durable journal before
+continuing, so a restart leaves those files alone too. Verify the staged mode
+where the drive supports it. If the worktree probe finds synthetic modes,
+record that the mode is unknown and compare regular files by contents.
+Publish backup blobs atomically and check their bytes before reuse. Write the
 staging names into the journal before use and verify abandoned files against
 the recorded contents before removing them. Durably assign a new name before
 retrying a rollback if the old name is occupied by an unverifiable file.
 Active journals block pruning. Retired `.json.aside` journals keep their backup
 blobs referenced, and an unreadable one stops blob deletion. Temporary journal
-files have no such effect. Keep the recorded canonical checkout path as it was at restore time.
+files have no such effect. Collect abandoned temporary files after a day.
+Keep the recorded canonical checkout path as it was at restore time.
 Resolve the requested path off the runtime workers and outside the reservation
 lock. A replacement symlink cannot transfer an existing hold to another checkout.
 
@@ -23042,10 +23056,13 @@ conversation. Keep the existing line, retained text and message limits.
 Charge decoded bytes, including rewind history, to the 4 GiB project budget.
 Check each predecessor's session id and declared base again when reading
 its prefix. If an inherited working folder is gone, keep its messages with
-a warning when the current checkout can be verified. Discovery looks beyond a
-missing initial folder, even when the transcript itself is unchanged. Outside
-Git, keep the first usable folder as the project when visiting its descendants.
-A nested Git checkout is still a different project.
+a warning when the current checkout can be verified. Discovery looks for a
+replacement for a missing initial folder within the first 200 lines. Cache
+the preview until a missing folder returns, the chosen folder disappears or
+the transcript changes. Outside Git, keep the first usable folder as the
+project when visiting its descendants.
+A nested Git checkout is still a different project. Check the Downloads
+exclusion before treating any visit as a subfolder of the project.
 
 Use the host's optional `zstd` through the daemon's supervised process tree.
 Pass the open file on stdin and limit the decoder window and lifetime.
@@ -23138,6 +23155,7 @@ covered only a browser tab, and not a process that is killed.
 - Undo history does not survive a reload; a phone still does not apply an update over an unsaved edit.
 - Of a comment that was sent or deleted a print of its key and of its words stays for a month (`textPrint`). It
   shows neither, and would not hide a guess that somebody with this device's storage tries, as in ADR-321.
+- An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
 
 ### The life of a review comment, in two windows
 
@@ -23148,6 +23166,7 @@ covered only a browser tab, and not a process that is killed.
 | Typed (new) | after a pause, a row for its place | nothing. A window that opens the thread later shows it in its box, too |
 | Added | a row for the comment; the one for its place goes | shows it, and empties a box that only held A's words |
 | Stored by both with the same words, as when its lines moved | the first one's row | takes that row for its own |
+| Its edit is opened, and nothing typed | nothing | nothing. If B changes the comment, the open edit in A shows the new words |
 | Its edit is typed | a row for the edit, and the comment's month starts anew | nothing. Its own edit of the same comment is not stored beside A's: B asks before it is left |
 | Its edit is saved | the comment's row, by its revision | shows the new words, or keeps its open edit. If nothing told it, its next claim says that the comment changed, and it reads it then |
 | Claimed (Send to agent) | a mark: A has it, renewed every few seconds | hides the comment, unless its edit is open here. Can neither claim nor change it |
@@ -23169,7 +23188,9 @@ unsaved stores it again. What is done with a file, one step after another, is fo
 another one in front, or another pairing in its place, the next step is refused, and that computer's tabs are its own.
 Words that were undone while a save of others was out come back as unsaved, whatever the file holds: nobody heard
 whether the save landed, so a save then asks.
-- An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
+
+Comments can reach the draft seconds after the press, when the claim was slow or the person chose **Add anyway**. The
+thread may be open again by then, so its box is told: else the next letter would write its older text over them.
 
 ## ADR-310: Writing a message never loses, changes or sends something by accident
 
@@ -23202,7 +23223,8 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
 - **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
-  leaving and coming back cannot save twice. Newer words stay in the box. What became of the edit is read from
+  leaving and coming back cannot save twice. Newer words stay in the box. Two windows share one place for an unsaved
+  edit: one of another message that is there is stashed, never written over or deleted. What became of the edit is read from
   what is kept of it, under the place named at the press, never from the box: that can be closed by the time of the
   answer, and whichever box shows the thread then is told.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
@@ -23257,23 +23279,26 @@ turn, because every place rein keeps is a row, and a turn is one row.
 
 - **Each held reply has a record of its own,** so keeping one never reads another. The old list is still
   read, and written only after it was read whole. What this build does not know in it stays. A reply that is
-  over with while the list cannot be changed leaves a mark, so that it cannot come back and go twice. A record,
+  over with while the list cannot be changed leaves a mark, so that it cannot come back and go twice. Where the list has
+  a reply, it says the same as the record: an older build on this storage reads the list alone, and would send
+  again what left already. A record,
   also one that cannot be read, hides the same reply in the old list: it may say that the reply gave up. A read
   the browser refuses is tried again for half a minute, and a write it refuses is said once. The limit of 20
   kept replies is gone: it deleted words nobody had sent. The limit on how many wait at once stays.
 - **Nothing goes out for a thread before its replies are all back.** One that cannot be read yet may have been
   written first. Each reply keeps its place in the thread, apart from the clock that a start gives it anew, so one
   that comes back late goes before those written after it. If a reply is still unreadable after that half minute, the
-  hold ends: what waited in that thread is kept as Not sent, a notice says why, and Retry sends it. Sending it by
+  hold ends: what waited in that thread (in any, where storage does not even say which have replies) is kept as Not sent, a notice says why, and Retry sends it. Sending it by
   itself would have put it before the missing one, and holding it on would have stopped the thread for good. What the
   person writes from then on goes. The unreadable reply stays stored, and the next start asks for it again. The
   notice says so, as it is sent by itself then. Where storage does not even say which threads have
   replies, the hold ends the same way, with a notice of its own. A stored copy that cannot be read at the moment of a send is not
   taken for one that never left, by a press on Retry neither: another window may have noted there that it went. One that is gone once
-  it can be read was settled by another window, and is not written back. It is
+  it can be read was settled by another window, and is not written back. What ended a reply is noted beside it: one that
+  a daemon has never goes again by a Retry in a window that did not hear of it, and one that was discarded does. The copy is
   not written over, and a daemon that takes repeats twice gets nothing until it can be read. After two minutes the
   reply is May have been delivered, and only Send again sends it. Where the
-  browser cannot even list what is stored, every thread is held for the same time, and then goes on. A browser that
+  browser cannot even list what is stored, every thread is held for the same time, and what is written after it goes. A browser that
   keeps the page from its storage altogether kept nothing there, so nothing is held.
 - **A refusal asks the box, not the caller.** That somebody waits for the answer says nothing about what the
   box holds. If the draft, its files and its chips are all still there, the box keeps them. If not, the
@@ -23289,6 +23314,8 @@ turn, because every place rein keeps is a row, and a turn is one row.
 - **An answered question keeps its answer as it was read,** labels and typed words, in its place in the turn.
   The raw answer names suggestions by opaque ids and is not kept. The saved copy goes through the same
   redaction as the question. Nothing of a permission or a withdrawn question is kept.
+  If Codex marks any question in a batch `isSecret`, Rein declines the batch before opening
+  a card and directs the agent to `request_secret` (ADR-151).
 - **What Find opens is not the person's choice.** It is not remembered, and closing a row closes it under the
   match until the next step.
 - **One region reads the thread out,** from the log. Virtual rows cannot: they are not there while the reader
@@ -23459,7 +23486,8 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
   it is left. That question now covers everything of a started review that is not stored. A changed comment that
-  waits for storage is a draft of its own once another window has submitted or removed the comment it changed.
+  waits for storage is a draft of its own once another window has submitted or removed the comment it changed. A
+  comment or summary that is discarded while storage refuses goes only as it was then: words another window gave it since stay.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.
@@ -23614,12 +23642,22 @@ deletes reads it again and decides.
   every request but the hello, the subscribe and the list asked for along with them. One that may have gone has an
   unknown outcome, any other was not sent. What another computer is, one rule says (`reached.ts`): another
   rein-connect machine or another journal, and without journals another host id. A restart, an update, a sign-in and
-  another host name change nothing. A copied disk names the same journal. Where it says that it does not go on from
-  what this device read, nothing with an id is sent to it again, as the ids are in the history it lacks. That holds
-  beyond one request: a waiting reply and a start note how many histories the connection had lost before their first
-  copy (`historiesLost`). A reply then stays as May have been delivered, and a start looks for its thread in the list
-  and else says that nobody knows. A gap that was only too long looks the same, so a few more replies ask the person.
-  Work of more than one request passes the computer it began with to each (`client.computer`).
+  another host name change nothing. Work of more than one request passes the computer it began with to each (`client.computer`).
+- **What may have arrived goes again only to a daemon that still has it.** That is the run it went to, or one that is
+  confirmed to go on from it. Another run can stand on a restored backup, or on a copied disk, without the id.
+  `ReinClient.history` names the run. A request with an id, a waiting reply (also one of an earlier page) and a start
+  (also one saved with its draft) keep the name their first copy went to, and `goesOnFrom` decides about the next one.
+  A run is confirmed when it resumed from a cursor that the earlier one issued, in the same journal, and looked that
+  up (ADR-325). The runs which that one went on from count as well. So an ordinary restart or update sends again what
+  was on its way. It is settled before anything goes on after a hello. A journal that is behind, a gap that was
+  skipped, a resume that is not answered in time, no cursor (such as after a reload without a saved one) and an older
+  daemon that does not look the cursor up confirm nothing. A reply then stays as May have been delivered, unless the
+  thread shows it by then, and a start looks for its thread in the list and else says that nobody knows. An action
+  that the daemon remembers in memory only (ADR-210) goes to the very run alone. A daemon that does not name its run
+  counts as another one when it is behind the cursor or does not answer the subscribe in time, and one that names no
+  journal either, with every connection.
+  Accepted: a backup taken when this device had read everything up to its cursor, and before the message came, goes on
+  from there as well. Restored while the answer is still outstanding, it is sent the message a second time.
 - **A connection says which computer it is.** Its threads, images and unsaved edits are saved under the journal its
   hello named and the owner of that computer (ADR-323). Two computers restored from one disk name the same journal.
   They share nothing, and removing one leaves the other's. What a released version saved, by the journal alone, goes
@@ -23664,7 +23702,9 @@ deletes reads it again and decides.
   goes to the one that was asked. The panes of a thread are mounted anew for another computer: what is typed, open or
   being recorded there never goes along. A notice remembers the computer it is about, from the moment its news came, and
   its buttons act there or say that it is not connected. The review of a `rein.json` keeps the connection it was
-  opened for: approving, withdrawing and running go there, whichever computer is in front by then. `ownedState.sweep.test.ts` refuses new keys of a bare thread, host or folder.
+  opened for: approving, withdrawing and running go there, whichever computer is in front by then. It closes when
+  another computer answers on that connection. An import of skills, or a choice of folders to manage, is only for the
+  computer that was scanned; for another one in front the dialog scans again. `ownedState.sweep.test.ts` refuses new keys of a bare thread, host or folder.
 - **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
   start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
   written over is put back first, and its copy goes only once all of it is there.
@@ -23872,7 +23912,7 @@ gives itself. That is made from the host's name. Two computers named alike had o
   as well. Words written after the sign-out are as before, and the computers of the account that left do not count for
   them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
   the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
-  checked a computer for an account.
+  checked a computer for an account. A sign-in that is on its way or failed is no evidence either.
 - **Where a thread's words are is remembered with its computer**, not only with the way in, which another pairing takes
   over. A box that opened before its computer was known keeps its place. It is the first computer's that answers
   there, and no later one's.
@@ -23963,13 +24003,16 @@ Before delivery check each part under the thread lock against its watch
 and account, including the account creation time for final notices. Check
 passes against the head, base, checked commit and revision of the jobs
 that decide the result. If the newest pass is retired before delivery,
-the next fresh passing read owes a replacement. Match a failure to its
+the next fresh passing read owes a replacement. Save that obligation
+before committing the queue removal. A failed removal can safely be
+retried with the old notice still queued. Match a failure to its
 attempt even after a base change and each approval to its run and
 environment. Progress elsewhere leaves them queued. Check conflicts and
 required rebases independently against the latest known condition and
 the target branch named in a rebase instruction. A push
 leaves remarks in the queue. If the registry could not load, preserve
-guarded rows until the daemon can validate them. A person's edit
+guarded rows until the daemon can validate them and refuse new watches
+while earlier registrations remain unrestored. A person's edit
 removes the automatic guards.
 
 With Keep Awake enabled, a watched build counts as work for four minutes
@@ -24007,8 +24050,10 @@ entry only if the same launch still has no receipt and remains unaccepted.
 A pause still returns the slot but leaves the task disabled. For an enabled task
 the admission backoff applies again. A successful edit clears that wait and
 failure count, keeping the original due time if the Once schedule and time
-zone are unchanged. Store the returned time and failed starts with the slot
-identity so a pause and restart retain it. Pause after eight unsuccessful starts,
+zone are unchanged. Keep the original due time even when a pause cancels
+the first launch. Save it and the failure count with the slot identity.
+Save the retry deadline with the task revision so restart keeps the remaining
+wait. Pause after eight unsuccessful starts,
 when the next delay would reach an hour. A late history write applies a retry
 delay only to its own task revision. A recovered manual request cancelled by an
 edit gives back its slot and retires the launch under the task lock. A failed
@@ -24018,6 +24063,8 @@ Unreadable receipts and missing thread records hold dispatch. The task list
 shows the hold in the last-run field while the daemon rechecks the task.
 Publish changes to the hold with the task. The hold never enters history.
 A webhook skipped during a hold appends history without rewriting the task.
+The response names the hold. Failure to save a new launch returns HTTP 503
+so the sender can retry.
 An older spent marker with no launch record
 stays spent. The guarantee ends at acceptance by
 rein. A provider can lose the connection after taking a message. If an older
@@ -24183,8 +24230,11 @@ may remove its own marked Git metadata only in the initial unborn layout with no
 refs, logs or index, and an empty folder it created. Leave unmarked older partial
 clones and any folder with other entries for manual inspection. Compare remotes
 as the project list does (including non-default ports and case-sensitive paths).
-File URLs refer to distinct directories even when only a `.git` suffix differs.
-Recheck Files access after waits and before creating, initializing or registering a project.
+For local file URLs accept an optional `.git` suffix unless the two paths
+name different directories or the comparison fails.
+Keep the new folder's handle across Git initialization and verify it again
+at registration. Recheck Files access after waits and before creating,
+initializing or registering a project.
 
 Registry changes keep their arrival order. Clone cancellation has reserved capacity
 and can pass a waiting project list. Read up to four remote names concurrently,
@@ -24219,10 +24269,10 @@ sequence numbers a device remembers, even with the same journal id.
 - A queue action can name the revision of that message. The daemon checks it under the lock that
   edits, removes, moves or claims the row, including after waiting for a session or attachments.
   An edit or a change in delivery certainty changes that revision. The sender's message id stays
-  with the row. Another message moving in the queue leaves this revision alone. A new row starts
-  at Unix time in microseconds. A change takes the larger of that reading and the previous revision
-  plus one. This avoids counting back through the same versions after restoring a backup, and
-  advances within a row even if the clock moves back. During startup assign and persist fresh
+  with the row. Another message moving in the queue leaves this revision alone. Draw a fresh
+  nonzero 53-bit random token on creation and each change, excluding the current value. This
+  fits a JavaScript integer and avoids replaying a sequence after restoring a backup, even if
+  the clock has moved back. During startup assign and persist fresh
   revisions for legacy queue rows and claims before recovering them. The page counter remains
   local to one boot.
 - Linear and Jira pages return the account and team or project used for the read. The next
@@ -24293,7 +24343,7 @@ itself.
   edit on this device. After a save that was overtaken by more typing, the edit goes on from what was
   saved, the text and the revision together: typing the old words again is a change by then. An edit begun on an
   older daemon names no revision. Once the daemon names them, its text says whether the row is still the one it was
-  begun from. A refused save whose row has the very words that were sent is that save, its answer lost before.
+  begun from. Any other action on such a row reads the queue first, and goes on only if the message is the same. A refused save whose row has the very words that were sent is that save, its answer lost before.
 - **A waiting message is one's own by `client_message_id` alone.** Words decide only with a daemon that names none.
   A reply whose answer was lost is settled by its queue row, as it is by its transcript row.
 - **A side question has one id until the daemon answers it,** by computer, thread and words, together with the turn it
@@ -24324,7 +24374,7 @@ itself.
   occurrence in the quote. Until then no match is current, and none is chosen instead of a message that is gone.
   Another query, a step by hand, a rewind or another thread ends the jump. A thread that was read again from a later
   end after a gap does not: the old end is among the older pages. Where the message breaks the quoted words
-  over lines, Find looks for the longest part it has whole.
+  over lines, Find looks for its longest word there.
 - **What a person chooses among stays where it is.** While a list still fills, the best match may come first. From the
   first move of the highlight or the pointer the files on screen keep their places and new ones join after them. Under a
   highlighted thread, project or model nothing joins the files above it. What joined is held too, once it is chosen from. We did not freeze the list from the start:

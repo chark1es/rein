@@ -8,8 +8,11 @@ import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
+  owner: "original",
   app: { connection: { status: "online" }, focus: null as string | null },
 }));
+
+vi.mock("@/lib/store/pageOwner", () => ({ frontOwner: () => mocks.owner }));
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: mocks.request }),
@@ -68,6 +71,7 @@ async function show(next: LocalSpeechView): Promise<void> {
 }
 
 beforeEach(() => {
+  mocks.owner = "original";
   mocks.request.mockReset();
   mocks.request.mockImplementation(async () => ({ type: "local_speech", view: answer }));
   resetLocalSpeechForTests();
@@ -144,6 +148,27 @@ describe("LocalSpeechGroup", () => {
     expect(sent()).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(sent()).toEqual([{ type: "remove", model_id: "small" }]));
+  });
+
+  it("dismisses removal when another computer takes over the same address", async () => {
+    answer = view({ models: [model("small", ready)] });
+    const group = render(<LocalSpeechGroup />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove SMALL" }));
+    await screen.findByRole("alertdialog");
+    mocks.owner = "replacement";
+    group.rerender(<LocalSpeechGroup />);
+    await screen.findByRole("button", { name: "Remove SMALL" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(sent()).toEqual([]);
+  });
+
+  it("checks the removal owner again before the next render", async () => {
+    await show(view({ models: [model("small", ready)] }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove SMALL" }));
+    const confirm = await screen.findByRole("button", { name: "Remove" });
+    mocks.owner = "replacement";
+    fireEvent.click(confirm);
+    expect(sent()).toEqual([]);
   });
 
   it("requires a new choice when the saved local choice cannot be read", async () => {

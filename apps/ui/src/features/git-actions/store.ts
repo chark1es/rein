@@ -15,7 +15,7 @@ import { setBounded } from "@/lib/boundedMap";
 import { i18n } from "@/lib/i18n";
 import { clientFor, getClient } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
-import { threadKey } from "@/lib/store/pageOwner";
+import { dropWithOwner, isRetired, threadKey } from "@/lib/store/pageOwner";
 import type { ChainPhase } from "./chain";
 import type { ForgeContext, GitChainAction } from "./logic";
 
@@ -298,6 +298,9 @@ const NO_DRAFT: CommitDraft = {
 const drafts = new Map<string, CommitDraft>();
 /** The message being written for each thread, while nothing newer took its place. */
 const writing = new Map<string, symbol>();
+// They go with their computer, and what comes for them later is not kept.
+dropWithOwner(drafts);
+dropWithOwner(writing);
 const draftListeners = new Set<() => void>();
 
 function subscribeDrafts(listener: () => void): () => void {
@@ -314,6 +317,7 @@ function draftsChanged(): void {
  * counts, not one still being written.
  */
 export function editCommitDraft(thread: string, patch: Partial<CommitDraft>): void {
+  if (isRetired(thread)) return;
   if (patch.message !== undefined) writing.delete(thread);
   drafts.set(thread, { ...(drafts.get(thread) ?? NO_DRAFT), ...patch });
   draftsChanged();
@@ -389,7 +393,7 @@ export function clearCommitDraft(thread: string, sent?: SentCommitDraft): void {
  */
 export function startCommitMessage(thread: string): (message: string) => void {
   const mine = Symbol(thread);
-  writing.set(thread, mine);
+  if (!isRetired(thread)) writing.set(thread, mine);
   return (message) => {
     if (writing.get(thread) === mine) editCommitDraft(thread, { message });
   };
@@ -545,6 +549,7 @@ export type GitQuestion =
   | { kind: "details"; status: GitThreadStatus; forge: ForgeContext };
 
 const questions = new Map<string, GitQuestion>();
+dropWithOwner(questions);
 const askers = new Map<string, () => void>();
 
 /**
@@ -552,6 +557,7 @@ const askers = new Map<string, () => void>();
  * (true), else when the thread is opened again. Never on another thread.
  */
 export function askGitQuestion(thread: string, question: GitQuestion): boolean {
+  if (isRetired(thread)) return false;
   questions.set(thread, question);
   const ask = askers.get(thread);
   ask?.();

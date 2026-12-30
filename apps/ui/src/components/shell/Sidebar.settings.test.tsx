@@ -10,12 +10,14 @@ vi.mock("@/features/harnesses/harnessStore", async (importOriginal) => {
 });
 
 import { resetMcpStore, setMcpRequesterForTests } from "@/features/mcp/store";
+import { resetSkillsStore, setSkillsRequesterForTests } from "@/features/skills/inventory";
 import {
   applyWorkflowEvent,
   resetWorkflowsForTests,
   setWorkflowRequesterForTests,
 } from "@/features/workflows/store";
 import { ensureNamespaces, i18n } from "@/lib/i18n";
+import { type KeptHosts, setKeptHosts } from "@/lib/keptHost";
 import { getState, store } from "@/lib/store/appStore";
 import { Sidebar } from "./Sidebar";
 
@@ -109,6 +111,36 @@ describe("settings sidebar", () => {
     await waitFor(() => expect(count()).toBe("0"));
     setMcpRequesterForTests(null);
     resetMcpStore();
+  });
+
+  it("reads the counts again for another computer with the same host name", async () => {
+    let front = "paired:first";
+    setKeptHosts({ ofComputer: () => front, front: () => "local" } as unknown as KeptHosts);
+    let lists = 0;
+    resetSkillsStore();
+    setSkillsRequesterForTests(async (request) => {
+      if (request.type === "skills_list") lists += 1;
+      throw new Error("offline");
+    });
+    try {
+      store.setState({
+        ...getState(),
+        localHostId: "host_1",
+        ui: {
+          ...getState().ui,
+          route: { kind: "placeholder", surface: "settings", path: "/settings/general" },
+        },
+      });
+      render(<Sidebar />);
+      await waitFor(() => expect(lists).toBe(1));
+      front = "paired:second";
+      act(() => store.setState({ ...getState() }));
+      await waitFor(() => expect(lists).toBe(2));
+    } finally {
+      setKeptHosts(null);
+      setSkillsRequesterForTests(null);
+      resetSkillsStore();
+    }
   });
 
   it("shows how many harness updates are available", () => {

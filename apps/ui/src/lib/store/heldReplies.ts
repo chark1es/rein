@@ -69,6 +69,11 @@ export type HeldReply = {
   identity?: ComputerIdentity;
   maybeSent: boolean;
   maybeSentUnkeyed: boolean;
+  /**
+   * The run of the daemon it may have arrived at (`ReinClient.history`). Missing with
+   * `maybeSent` on a reply an older build sent: no run is known to have it.
+   */
+  sentTo?: string;
   status: HeldStatus;
   /** It was meant to steer the turn `observedTurn` names, not to follow it. */
   steer?: boolean;
@@ -154,6 +159,7 @@ function isHeldReply(value: unknown): value is HeldReply {
     (reply.order === undefined || typeof reply.order === "number") &&
     typeof reply.maybeSent === "boolean" &&
     typeof reply.maybeSentUnkeyed === "boolean" &&
+    (reply.sentTo === undefined || typeof reply.sentTo === "string") &&
     (reply.machine === undefined || typeof reply.machine === "string") &&
     (reply.identity === undefined || isIdentity(reply.identity)) &&
     (reply.steer === undefined || typeof reply.steer === "boolean") &&
@@ -199,10 +205,33 @@ function writeList(store: HeldReplyStorage, key: string, list: readonly unknown[
  */
 export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply): boolean {
   try {
-    openStorage()?.setItem(recordKey(host, threadId, reply.clientMessageId), JSON.stringify(reply));
+    const store = openStorage();
+    store?.setItem(recordKey(host, threadId, reply.clientMessageId), JSON.stringify(reply));
+    if (store) noteInList(store, threadKey(host, threadId), reply);
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * A build from before ADR-315 reads the old list alone. Where that has the reply, it says
+ * the same as the record: that it left already, or such a build would send it once more.
+ */
+function noteInList(store: HeldReplyStorage, key: string, reply: HeldReply): void {
+  try {
+    const list = readList(store, key);
+    const isIt = (held: unknown) =>
+      isHeldReply(held) && held.clientMessageId === reply.clientMessageId;
+    if (list.some(isIt)) {
+      writeList(
+        store,
+        key,
+        list.map((held) => (isIt(held) ? reply : held)),
+      );
+    }
+  } catch {
+    // The record says it, for this build.
   }
 }
 
@@ -241,7 +270,10 @@ export function heldReplyIdIn(key: string): string | null {
  *   send that a daemon without message ids would take a second time.
  * - Else whether it may have reached a daemon, and one that knows no repeats.
  */
-export type HeldCopy = "over" | "unread" | Pick<HeldReply, "maybeSent" | "maybeSentUnkeyed">;
+export type HeldCopy =
+  | "over"
+  | "unread"
+  | Pick<HeldReply, "maybeSent" | "maybeSentUnkeyed" | "sentTo">;
 
 export function heldReplyCopy(host: string, threadId: ThreadId, clientMessageId: string): HeldCopy {
   try {

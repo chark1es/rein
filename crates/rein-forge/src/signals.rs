@@ -19,6 +19,8 @@ pub struct PrWatchSignals {
     pub head_sha: Option<String>,
     /// Base from the last GitHub detail read, for checking the test merge.
     pub base_sha: Option<String>,
+    /// The target branch whose rules were read. Branches can share a commit.
+    pub base_branch: Option<String>,
     /// The PR ended after an earlier read still showed it as open.
     pub ended: bool,
     /// Whether the forge refuses to merge the branch until it is brought up

@@ -201,11 +201,13 @@ It skips slots that passed while it was paused.
 If the journal confirms that a **Once** prompt failed before acceptance,
 the task gets its original due time back. That includes a wake-up you tried
 to run early. The first retry waits at least 30 seconds. The wait doubles
-after each failure. After eight failed starts the task pauses. Saving a
+after each failure. Restarting rein preserves both the remaining wait and the
+failure count. After eight failed starts the task pauses. Saving a
 change clears the wait and failure count. You can fix the prompt or model
 without moving the original date, even if it has passed. Pausing keeps the
-returned slot. If the time has passed when you resume the task, it can run
-immediately.
+returned slot, even if you paused while the first launch was starting and
+the prompt never arrived. If the time has passed when you resume the task,
+it can run immediately.
 
 If saving the history fails, rein retries only that write, with the same
 backoff. An accepted prompt never runs a second time, and a webhook or manual
@@ -253,7 +255,8 @@ at 64 KiB (413 when larger) and one task accepts 30 deliveries in a rolling
 minute (429 after that). An accepted request answers 202 immediately and starts
 the run on its own task, so a slow harness never delays the caller. Two
 deliveries that arrive while one is starting start one run; the other is
-recorded as a skip.
+recorded as a skip. A skip during recovery names that reason in the response.
+If rein cannot save the launch, it returns HTTP 503 so the sender can retry.
 
 ### Filters
 

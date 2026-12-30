@@ -70,10 +70,12 @@ GitHub repository appear separately, even when both display the same
 and a symbolic link to it count as one project. Outside Git, visits to
 subfolders keep the conversation in its original folder unless it enters a
 separate checkout. If the initial folder has disappeared, the picker looks
-for the first usable folder later in the transcript and warns about the gap.
+for a usable folder in the first 200 lines and warns about the gap. If none
+is found there, the conversation stays out of the picker.
 
-Conversations under `~/Downloads` are excluded, including when that folder
-is a symlink or the path has a Windows extended-length prefix. Both project
+Conversations that visit `~/Downloads` are excluded even if they started in
+the home folder. This includes a symlinked Downloads folder and paths with
+a Windows extended-length prefix. Both project
 and individual imports check the full transcript and skip conversations
 that switch between different checkouts. If a folder in the history cannot be resolved,
 rein keeps the messages and the last usable folder, then checks that folder
@@ -156,13 +158,16 @@ its file.
 Each import attempt reads at most 100 conversations and 4 GiB per project,
 newest first. Only conversations with a visible request or reply that have
 yet to be imported count toward these limits. Discovery
-looks past the first 200 records when it has seen only setup or commands,
-or when a transcript has yet to name its session. A renamed copy
+looks past the first 200 lines when it has seen only setup or commands,
+or when a transcript has yet to name its session, unless all folders seen
+so far are missing. A renamed copy
 therefore appears under its original session ID when one is available.
 
 Scans and starts run in the background so the connection can still handle
 other requests. The daemon keeps up to 4,096 small previews in memory and
 reuses them while each file's path, size and modification time match.
+It remembers missing folders too. If one returns or the chosen folder
+disappears, the next scan reads that preview again.
 Import reads the transcript again and checks its identity before creating
 a thread. If the full read fails or reveals a different project or session,
 the next scan reads a fresh preview even if the size and time stayed the same.

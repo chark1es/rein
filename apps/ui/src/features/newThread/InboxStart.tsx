@@ -23,8 +23,9 @@ export type ProjectsStatus = "loading" | "loaded" | "failed";
  * Where the start screen's draft opens: the project this device last drafted
  * in, while it is still a registered project on the host, else a chat with
  * no project. `null` while the project list it needs is still loading. When
- * the list could not be read, the saved project is trusted rather than
- * forgotten (the daemon still checks the folder when the thread starts).
+ * the list could not be read, a project that is known to be this computer's is
+ * trusted rather than forgotten (the daemon still checks the folder when the
+ * thread starts). A bare host name an older build saved proves nothing then.
  */
 export function homeDraftTarget(
   saved: HomeTarget | null,
@@ -39,9 +40,8 @@ export function homeDraftTarget(
     const isHere = saved.host === host || saved.host === newThreadHost(host);
     if (saved.host !== undefined && !isHere) return { host, chat: true, auto: true };
     if (status === "loading") return null;
-    // Only a project saved on this host is trusted without a list.
     if (status === "failed") {
-      return isHere
+      return saved.host === newThreadHost(host)
         ? { host, workspace: saved.workspace, auto: true }
         : { host, chat: true, auto: true };
     }

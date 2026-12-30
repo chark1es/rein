@@ -40,6 +40,7 @@ vi.mock("@/features/projects/store", () => ({
 }));
 
 import { setLocalePreference } from "@/lib/i18n";
+import { type KeptHosts, newThreadHost, setKeptHosts } from "@/lib/keptHost";
 import { homeDraftTarget, InboxStart } from "./InboxStart";
 import { writeHomeTarget } from "./prefs";
 
@@ -88,6 +89,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   cleanup();
+  setKeptHosts(null);
   await act(() => setLocalePreference("system"));
 });
 
@@ -127,6 +129,27 @@ describe("home draft target", () => {
       chat: true,
       auto: true,
     });
+  });
+
+  it("trusts a bare host name of an older build only with a list that has the project", () => {
+    setKeptHosts({
+      ofComputer: () => "machine:m_home",
+      front: () => "machine:m_home",
+      remember: () => undefined,
+    } as unknown as KeptHosts);
+    const workspace = "/home/me/code/api";
+    const old = { workspace, host: "host_local" };
+    // It can be of an earlier account's computer, which had the same name.
+    expect(homeDraftTarget(old, "host_local", [], "failed")).toEqual({
+      host: "host_local",
+      chat: true,
+      auto: true,
+    });
+    const here = { host: "host_local", workspace, auto: true };
+    expect(homeDraftTarget(old, "host_local", [project("p", workspace)], "loaded")).toEqual(here);
+    const own = { workspace, host: newThreadHost("host_local") };
+    expect(own.host).not.toBe("host_local");
+    expect(homeDraftTarget(own, "host_local", [], "failed")).toEqual(here);
   });
 
   it("never matches a project saved on another host, even at the same path", () => {

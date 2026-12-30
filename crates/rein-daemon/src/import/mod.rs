@@ -140,32 +140,38 @@ impl RetryOrder {
 /// Keep progress independently for each project still on disk.
 type RetryHistory = HashMap<String, RetryOrder>;
 
-/// Keep reading within the normal record and byte limits until a folder
-/// can locate the conversation. Keep the first failure for the Downloads
-/// exclusion and for the warning when no usable folder turns up.
+/// Remember missing folders before the first usable one. Any of them can
+/// return without the transcript changing.
 #[derive(Default)]
 struct HeadFolder {
     usable: Option<PathBuf>,
-    missing: Option<PathBuf>,
+    missing: Vec<PathBuf>,
+    missing_bytes: usize,
 }
 
 impl HeadFolder {
     fn observe(&mut self, value: &str) {
         let path = Path::new(value);
-        if self.usable.is_some() || self.missing.as_deref() == Some(path) {
+        if self.usable.is_some() || self.missing.iter().any(|p| p == path) {
             return;
         }
         if path.is_dir() {
             self.usable = Some(path.to_owned());
-        } else if self.missing.is_none() {
-            self.missing = Some(path.to_owned());
+        } else if self.missing_bytes <= cache::MAX_ENTRY_BYTES {
+            // Once too large to cache, don't retain any more paths.
+            self.missing_bytes += size_of::<PathBuf>() + value.len();
+            self.missing.push(path.to_owned());
         }
     }
 
-    fn finish(self) -> Result<(PathBuf, Option<PathBuf>), SkipReason> {
+    fn unavailable(&self) -> bool {
+        self.usable.is_none() && !self.missing.is_empty()
+    }
+
+    fn finish(self) -> Result<(PathBuf, Vec<PathBuf>), SkipReason> {
         let cwd = self
             .usable
-            .or_else(|| self.missing.clone())
+            .or_else(|| self.missing.first().cloned())
             .ok_or(SkipReason::NoWorkingDirectory)?;
         Ok((cwd, self.missing))
     }
@@ -176,7 +182,7 @@ impl HeadFolder {
 pub(crate) struct Peek {
     /// Working directory the conversation ran in.
     pub cwd: PathBuf,
-    first_missing: Option<PathBuf>,
+    missing: Vec<PathBuf>,
     /// Harness-native session id, when the record names one.
     ///
     /// A harness that names a transcript by its file falls back to the file
@@ -720,8 +726,8 @@ const FOLDER_WARNING: &str = "A working folder could not be resolved. Its messag
 
 /// Keep the last usable working folder. A removed directory cannot
 /// establish a new project or erase evidence of an earlier checkout.
-#[derive(Default)]
 struct WorkingFolder {
+    downloads: PathBuf,
     current: Option<PathBuf>,
     // Once established, a checkout remains evidence even if a later
     // visit finds its working directory gone.
@@ -732,16 +738,31 @@ struct WorkingFolder {
 }
 
 impl WorkingFolder {
+    fn new(home: &Path) -> Self {
+        Self {
+            downloads: normalise_path(&home.join("Downloads")),
+            current: None,
+            verified_root: None,
+            skipped: false,
+            ignored: None,
+        }
+    }
+
     fn observe(&mut self, value: &str) -> Result<(), SkipReason> {
         let next = Path::new(value);
         if self.ignored.as_deref() == Some(next) {
             return Ok(());
         }
         self.ignored = None;
+        if self.current.as_deref() == Some(next) {
+            return Ok(());
+        }
+        // A visit can be excluded even when it leaves the workspace
+        // unchanged, for example from home into Downloads.
+        if normalise_path(next).starts_with(&self.downloads) {
+            return Err(SkipReason::DifferentProject);
+        }
         if let Some(previous) = self.current.as_deref() {
-            if previous == next {
-                return Ok(());
-            }
             let Ok(folder) = checkout(next) else {
                 self.skipped = true;
                 self.ignored = Some(next.to_owned());
@@ -1138,7 +1159,6 @@ impl ImportService {
     }
 }
 
-/// The work of one import run.
 /// The source keys of the conversations rein's threads run.
 async fn owned_keys(journal: &dyn Journal) -> HashSet<String> {
     match journal.owned_sessions().await {
@@ -1150,6 +1170,7 @@ async fn owned_keys(journal: &dyn Journal) -> HashSet<String> {
     }
 }
 
+/// The work of one import run.
 struct ImportRunner {
     journal: Arc<dyn Journal>,
     cache: cache::HeadCache,
@@ -1356,7 +1377,7 @@ async fn prepare_thread(
     // cannot hold a worker thread that other requests need.
     let path = file.candidate.path.clone();
     let source = file.candidate.source;
-    let parsed = parse_off_runtime(source, path, remaining, file.codex_names.clone()).await?;
+    let parsed = parse_off_runtime(source, path, remaining, file.codex_names.clone(), home).await?;
     // A replacement file may name a different checkout than discovery did.
     let cwd = parsed.cwd.clone();
     let home = home.to_path_buf();
@@ -1447,21 +1468,25 @@ async fn parse_off_runtime(
     path: PathBuf,
     remaining: &mut u64,
     codex_names: Option<Arc<names::CodexNames>>,
+    home: &Path,
 ) -> Result<ParsedConversation, ImportFailure> {
+    let home = home.to_owned();
     let budget = Budget::new(*remaining);
     let _stop = StopOnDrop(budget.cancel.clone());
     let parsed = tokio::task::spawn_blocking(move || {
         let result = match source {
-            ImportSource::ClaudeCode => claude::parse_with_budget(&path, &budget),
-            ImportSource::Codex => codex::parse_with_budget(&path, &budget).map(|mut parsed| {
-                if let Some(title) = codex_names
-                    .as_ref()
-                    .and_then(|names| names.get(parsed.session_id.as_deref()))
-                {
-                    parsed.title = title.to_owned();
-                }
-                parsed
-            }),
+            ImportSource::ClaudeCode => claude::parse_with_budget(&path, &budget, &home),
+            ImportSource::Codex => {
+                codex::parse_with_budget(&path, &budget, &home).map(|mut parsed| {
+                    if let Some(title) = codex_names
+                        .as_ref()
+                        .and_then(|names| names.get(parsed.session_id.as_deref()))
+                    {
+                        parsed.title = title.to_owned();
+                    }
+                    parsed
+                })
+            }
         };
         (result, budget.remaining.get())
     })
@@ -1680,7 +1705,7 @@ fn scan_blocking(
         if located.claim.is_none() && imported.owned.contains(&located.head_key) {
             continue;
         }
-        if located.peek.first_missing.is_some() {
+        if !located.peek.missing.is_empty() {
             warnings.push(FOLDER_WARNING.to_owned());
         }
         let already_imported = located.claim.is_some();
@@ -1952,10 +1977,7 @@ fn examine(
     }
     if !peek.has_visible
         || is_under_downloads(&peek.cwd, home)
-        || peek
-            .first_missing
-            .as_deref()
-            .is_some_and(|p| is_under_downloads(p, home))
+        || peek.missing.iter().any(|p| is_under_downloads(p, home))
     {
         return Examined::Hidden;
     }
@@ -2907,9 +2929,17 @@ mod tests {
             *heartbeat_mark.lock().expect("mark") = Some(Instant::now());
         });
         let parse_path = path.clone();
+        let home = dir.path().to_owned();
         let parse = tokio::spawn(async move {
             let mut remaining = MAX_PROJECT_BYTES;
-            parse_off_runtime(ImportSource::ClaudeCode, parse_path, &mut remaining, None).await
+            parse_off_runtime(
+                ImportSource::ClaudeCode,
+                parse_path,
+                &mut remaining,
+                None,
+                &home,
+            )
+            .await
         });
 
         let parsed = tokio::time::timeout(Duration::from_secs(20), parse)

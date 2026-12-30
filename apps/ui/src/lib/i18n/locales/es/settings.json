@@ -595,6 +595,13 @@
       "deleteLabel": "Eliminar {{name}}"
     },
     "run": {
+      "heldReceipt": "Rein no puede leer el recibo de inicio o la programación guardados. Volverá a comprobarlos automáticamente.",
+      "heldThread": "La conversación anterior de la tarea no está disponible. Consulta el registro del daemon y restaura la conversación.",
+      "heldInterrupted": "El inicio se interrumpió. Rein comprobará si llegó el mensaje antes de volver a intentarlo.",
+      "heldRepair": "La conversación de la tarea necesita reparación. Revisa las conversaciones dañadas en este equipo y reinicia rein tras repararlas.",
+      "heldWebhook": "Se omitió el webhook mientras se recupera la tarea.",
+      "heldRun": "La tarea espera a que se verifique el recibo de inicio o la conversación anterior. Consulta el registro del daemon.",
+      "unsavedLaunch": "Rein no pudo guardar este inicio. Comprueba el espacio disponible en disco y vuelve a intentarlo.",
       "never": "Nunca se ha ejecutado",
       "ran": "Se ejecutó {{when}}",
       "skipped": "Se omitió {{when}}",
@@ -998,7 +1005,8 @@
       "terminalNote": "Los comandos se ejecutan con el usuario de ese ordenador, así que también pueden cambiar sus archivos",
       "adminNote": "El dispositivo vinculado puede cambiar los ajustes de {{host}} y añadir o quitar otros dispositivos.",
       "changedTitle": "Los códigos han cambiado",
-      "changed": "El código de este dispositivo ha cambiado, así que no se decidió nada. Compara el nuevo."
+      "changed": "El código de este dispositivo ha cambiado, así que no se decidió nada. Compara el nuevo.",
+      "outdated": "rein en este equipo es demasiado antiguo para confirmar un dispositivo con seguridad: el código podría cambiar mientras lo comparas. Actualízalo, inícialo de nuevo y vuelve a comparar. Aún puedes rechazar el dispositivo."
     },
     "previousInstall": "Instalación anterior",
     "includesApp": "Incluye la app de rein",

@@ -38,6 +38,8 @@ import type {
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatDateTime, formatList, formatNumber, i18n } from "@/lib/i18n";
 import { formatRelativeTime } from "@/lib/i18n/durations";
+import { useApp } from "@/lib/store/appStore";
+import { frontOwner } from "@/lib/store/pageOwner";
 import { cn } from "@/lib/utils";
 import { homePath, placeLabel } from "./labels";
 import { parseSkillsShInput } from "./skillsSh";
@@ -492,7 +494,10 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
   // `busy` is the import the person started and says so on its button.
   const [scanning, setScanning] = useState(false);
   const [problem, setProblem] = useState<ImportProblem | null>(null);
+  // Another computer in front has folders of its own: they are scanned instead.
+  const owner = useApp(() => frontOwner());
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the scan is of the computer in front.
   useEffect(() => {
     if (!open) return;
     setPreview(null);
@@ -533,7 +538,7 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [open, owner]);
 
   const candidates = preview?.candidates ?? [];
   const selectable = (candidate: SkillImportCandidate) => {
@@ -549,7 +554,7 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
     setBusy(true);
     const ok = await commitSkillImport(
       chosen.map((candidate) => candidate.id),
-      { manage },
+      { manage, owner },
     );
     setBusy(false);
     if (ok) onClose();

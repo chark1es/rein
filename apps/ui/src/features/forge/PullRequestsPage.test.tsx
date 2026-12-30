@@ -3076,6 +3076,58 @@ describe("acting only on what was read", () => {
     },
   );
 
+  it("forgets the repository when a read that a press began is refused, though nothing opened", async () => {
+    await openPr();
+    await usable("Approve");
+    const memory = prMemory(mock.client as unknown as ReinClient);
+    const place = prPlace(null, "acct_1", repo, 7);
+    await waitFor(() => expect(memory.detail(place)).not.toBeNull());
+    cleanup();
+
+    const lists = requestsOfType("forge_list_prs");
+    const refuse = refuseLater("forge_get_pr");
+    const before = requestsOfType("forge_get_pr");
+    render(<PullRequestsPage />);
+    const row = await screen.findByRole("button", { name: /Fix the widget/ });
+    await waitFor(() => expect(requestsOfType("forge_list_prs")).toBe(lists + 1));
+    await settle();
+    // Let go beside the row: there is no click.
+    fireEvent.pointerDown(row, { pointerType: "mouse", button: 0 });
+    await waitFor(() => expect(requestsOfType("forge_get_pr")).toBe(before + 1));
+    expect(memory.detail(place)).not.toBeNull();
+    await refuse();
+    expect(memory.detail(place)).toBeNull();
+  });
+
+  it("takes comments off the next visit too, when the one before is refused them late", async () => {
+    await openPr();
+    await screen.findByRole("button", { name: "Reply" });
+    await usable("Approve");
+    cleanup();
+
+    // Until the pull request itself is read, both visits show what the first one kept.
+    hold("forge_get_pr");
+    const answering = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    const refuse = refuseLater("forge_list_pr_comments");
+    const before = requestsOfType("forge_list_pr_comments");
+    await openPr();
+    await waitFor(() => expect(requestsOfType("forge_list_pr_comments")).toBe(before + 1));
+    cleanup();
+
+    // Its own read is on its way, and what the first visit left is there meanwhile.
+    mock.client.request.mockImplementation(answering);
+    const go = hold("forge_list_pr_comments");
+    await openPr();
+    await screen.findByRole("button", { name: "Reply" });
+    await waitFor(() => expect(requestsOfType("forge_list_pr_comments")).toBe(before + 2));
+    await refuse();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+    // What it asked for before that counts no more: it asks again, and that answer stands.
+    await waitFor(() => expect(requestsOfType("forge_list_pr_comments")).toBe(before + 3));
+    await go();
+    expect(await screen.findByRole("button", { name: "Reply" })).toBeTruthy();
+  });
+
   it("reads the list again when a pull request that was closed is refused", async () => {
     const refuse = refuseLater("forge_get_pr");
     render(<PullRequestsPage />);

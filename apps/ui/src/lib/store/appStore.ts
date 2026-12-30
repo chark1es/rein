@@ -85,7 +85,7 @@ import { meetThread, setKeptHosts } from "@/lib/keptHost";
 import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { trimMessage } from "@/lib/messageText";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
-import { typedCount } from "@/lib/personInput";
+import { pressCount, typedCount } from "@/lib/personInput";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { localDaemonShell } from "@/lib/platform/localDaemonShell";
 import { addBusyCheck } from "@/lib/platform/otaSafeApply";
@@ -5431,13 +5431,24 @@ function noteRefusedBy(key: MachineKey): void {
   if (sshIdOf(key) === null) retryRefusedLater();
 }
 
-/** One this tab is connected to accepts this device, whatever another tab was told. */
-function endRefusalsOfConnected(): void {
+/**
+ * What another tab was told. One this tab is connected to accepts this device all the
+ * same; of any other nothing stays on the screen here either.
+ */
+function followRefusals(): void {
   for (const key of connectedMachines()) {
-    if (sliceFor(key)?.connection.status === "online" && refuses(key)) noteAccepted(key);
+    if (!refuses(key)) continue;
+    const slice = sliceFor(key);
+    const app = clientFor(key);
+    if (slice?.connection.status === "online") noteAccepted(key);
+    else if (app && slice && slice.lastSyncAt !== null) {
+      dropQueuedOf(app);
+      if (app === client) hideRefusedHost(app);
+      else hideRefusedBackground(key, app);
+    }
   }
 }
-onRefusalsChange(endRefusalsOfConnected);
+onRefusalsChange(followRefusals);
 
 let sweepTimer: ReturnType<typeof setTimeout> | null = null;
 /** The longest a due deletion waits for the clock to be looked at again. */
@@ -7203,8 +7214,8 @@ export function fixedThreadId(id: string, state: AppState = getState()): ThreadI
 }
 
 /** Starts an Undo claim for a thread (any merged-list id), by its computer-scoped identity. */
-export function claimThreadUndo(kind: UndoKind, id: string): UndoClaim {
-  return beginUndoClaim(kind, undoIdentity(id));
+export function claimThreadUndo(kind: UndoKind, id: string, pressedAt?: number): UndoClaim {
+  return beginUndoClaim(kind, undoIdentity(id), pressedAt);
 }
 
 /** Drops an Undo claim for a thread (any merged-list id) a later action replaced. */
@@ -8714,11 +8725,8 @@ type OutboxEntry = {
    * discards it, so a reload brings it back (`heldReplies`).
    */
   held: boolean;
-  /**
-   * The connection its first copy left by, and how many histories that had lost by then
-   * (`ReinClient.historiesLost`).
-   */
-  sentBy?: { app: ReinClient; lost: number };
+  /** The run of the daemon its first copy went to (`ReinClient.history`). */
+  sentTo?: string | undefined;
   /** This window claimed it, for a daemon that knows no repeats (`mayReplyGo`). */
   claimed?: boolean;
   /**
@@ -8785,17 +8793,21 @@ type UnsentEntry = OutboxEntry & { reason: UnsentReason; why?: string | undefine
 /**
  * The one rule for sending a message again under its id (ADR-093): fine if
  * no attempt may have arrived; otherwise only to a daemon that deduplicates
- * now, and only if every attempt that may have arrived went to one too. Nor to
- * one whose history may lack the id: it went back to a backup since (ADR-321). A
- * reply that left by another connection, or before the app was opened again,
- * goes by what this one lost from its start.
+ * now, and only if every attempt that may have arrived went to one too. It also
+ * has to have what the run it went to had: another one may stand on a backup
+ * without the id (ADR-321).
  */
 function mayResend(entry: OutboxEntry, deduplicates: boolean): boolean {
   if (!entry.maybeSent) return true;
   if (!deduplicates || entry.maybeSentUnkeyed) return false;
-  const app = outboxClient(entry.machine);
-  const before = entry.sentBy && entry.sentBy.app === app ? entry.sentBy.lost : 0;
-  return !(app && app.historiesLost > before);
+  return outboxClient(entry.machine)?.goesOnFrom(entry.sentTo) === true;
+}
+
+/** Another window noted on the stored copy that the reply may have arrived. */
+function takeNoted(entry: OutboxEntry, copy: Exclude<HeldCopy, "over" | "unread">): void {
+  if (copy.maybeSent && !entry.maybeSent) entry.sentTo = copy.sentTo;
+  entry.maybeSent ||= copy.maybeSent;
+  entry.maybeSentUnkeyed ||= copy.maybeSentUnkeyed;
 }
 
 /**
@@ -8881,10 +8893,7 @@ function persistHeld(
   if (there === "unread") return false;
   // Another window is done with it: written again, it would come back and go twice.
   if (isAsked && entry.stored && there === "over") return false;
-  if (there !== "over") {
-    entry.maybeSent ||= there.maybeSent;
-    entry.maybeSentUnkeyed ||= there.maybeSentUnkeyed;
-  }
+  if (there !== "over") takeNoted(entry, there);
   const stored = saveHeldReply(entry.host, entry.threadId, {
     clientMessageId: entry.clientMessageId,
     text: entry.text,
@@ -8897,6 +8906,7 @@ function persistHeld(
     identity: entry.identity,
     maybeSent: entry.maybeSent || inFlight !== undefined,
     maybeSentUnkeyed: entry.maybeSentUnkeyed || (inFlight !== undefined && !inFlight.deduplicates),
+    ...(entry.sentTo === undefined ? {} : { sentTo: entry.sentTo }),
     status,
     ...(entry.steer ? { steer: true, observedTurn: entry.observedTurn ?? null } : {}),
   });
@@ -8962,8 +8972,8 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 addBusyCheck(() => [...outbox, ...unsent.values()].some(({ held, stored }) => held && !stored));
 
 /** Forgets a reply's stored copy once nothing more can happen to it. */
-function release(entry: OutboxEntry): void {
-  if (entry.held) void endReply(entry.clientMessageId);
+function release(entry: OutboxEntry, how: "discarded" | "accepted" = "discarded"): void {
+  if (entry.held) void endReply(entry.clientMessageId, how);
   removeHeldReply(entry.host, entry.threadId, entry.clientMessageId);
   entry.held = false;
 }
@@ -8988,7 +8998,7 @@ function delivered(entry: OutboxEntry): boolean {
 function settleDelivered(entry: OutboxEntry): void {
   dequeue(entry);
   unsent.delete(entry.localId);
-  release(entry);
+  release(entry, "accepted");
   report(entry, "sent");
   patchPending(entry.machine, entry.threadId, entry.localId, null);
   entry.arrived?.();
@@ -9340,6 +9350,9 @@ async function pumpOutbox(
       // socket's hello.
       const deduplicates = outboxClient(machine)?.clientMessageIds ?? false;
       if (!mayResend(entry, deduplicates)) {
+        // What the connection just brought can have it: then there is nothing to ask.
+        flushEvents();
+        if (!outbox.includes(entry)) continue;
         report(entry, "queued");
         keepUnsent(entry, "uncertain");
         continue;
@@ -9368,8 +9381,7 @@ async function pumpOutbox(
       }
       entry.isUnread = false;
       if (copy !== "over" && copy !== "unread" && copy.maybeSent) {
-        entry.maybeSent = true;
-        entry.maybeSentUnkeyed ||= copy.maybeSentUnkeyed;
+        takeNoted(entry, copy);
         continue;
       }
       // Every window that read the stored copy has the reply. One of them may have
@@ -9410,11 +9422,8 @@ async function pumpOutbox(
       // A daemon that names its own item ids leaves equal text as the only
       // way to match the transcript row to this one.
       patchPending(machine, threadId, entry.localId, { waiting: false, legacy: !deduplicates });
+      if (!entry.maybeSent) entry.sentTo = outboxClient(machine)?.history;
       persistHeld(entry, "waiting", { deduplicates });
-      const by = outboxClient(machine);
-      if (by && !(entry.maybeSent && entry.sentBy?.app === by)) {
-        entry.sentBy = { app: by, lost: by.historiesLost };
-      }
       const attempt = await answerOrArrival(entry, deduplicates);
       // It is in the thread and settled; the next message can go. Or it was
       // discarded on its way: no answer brings it back.
@@ -9461,7 +9470,7 @@ async function pumpOutbox(
                   ...(attempt.queuedId ? { queuedId: attempt.queuedId } : {}),
                 },
           );
-          release(entry);
+          release(entry, "accepted");
           report(entry, "sent");
           break;
         }
@@ -9471,7 +9480,7 @@ async function pumpOutbox(
           // never invites a resend automatically.
           dequeue(entry);
           patchPending(machine, threadId, entry.localId, { sending: false, waiting: false });
-          release(entry);
+          release(entry, "accepted");
           const composer = report(entry, "unclear");
           pushToast({
             variant: "info",
@@ -9700,7 +9709,8 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
   const fresh = reason !== "gaveUp";
   // A new id is a new message: the old stored copy goes, the new one is held.
   if (fresh) release(entry);
-  // Before anything the outbox asks about it: this press comes after a discard.
+  // Before anything the outbox asks about it: this press comes after a discard. One that
+  // a daemon has stays over, whichever window had the answer.
   else void reviveReply(entry.clientMessageId);
   const clientMessageId = fresh ? newStartId() : entry.clientMessageId;
   const nextLocalId = fresh ? clientItemId(clientMessageId) : localId;
@@ -9836,7 +9846,15 @@ function withHeldRows(
   machine: MachineKey | null,
   logs: Record<ThreadId, ThreadLog>,
 ): Record<ThreadId, ThreadLog> {
-  const held = [...outbox, ...unsent.values()].filter((entry) => entry.machine === machine);
+  const key = machine ?? getState().focus;
+  const target = key === null ? null : cacheTargetFor(key);
+  // A direct pairing has one key whichever computer it is with. What was written for the
+  // one before is offered apart (`undeliveredReplies`), never on a thread of this one.
+  const isOther = ({ identity }: OutboxEntry) =>
+    target !== null && identity.target !== null && identity.target !== target;
+  const held = [...outbox, ...unsent.values()].filter(
+    (entry) => entry.machine === machine && !isOther(entry),
+  );
   if (held.length === 0) return logs;
   // Oldest first, in the order the replies were written.
   held.sort((a, b) => a.order - b.order);
@@ -9894,15 +9912,7 @@ function takeBackHeld(tries: number): void {
       if (generation === outboxGeneration) takeBackHeld(tries + 1);
     }, wait);
   } else {
-    for (const threadId of unread) if (threadId !== null) stopAfterUnread(threadId);
-    // Not even which threads have any could be read. What is written from now on goes.
-    if (unread.has(null)) {
-      pushToast({
-        variant: "error",
-        title: i18n.t("shell:composerToasts.unread.unknown"),
-        description: i18n.t("shell:composerToasts.unread.unknownHint"),
-      });
-    }
+    for (const threadId of unread) stopAfterUnread(threadId);
     recovering = new Set();
   }
   wakeRecovery();
@@ -9915,16 +9925,28 @@ function wakeRecovery(): void {
 }
 
 /**
- * A reply of this thread stays unreadable. It is where it was, and the next start asks
+ * A reply of this thread stays unreadable, or null: not even which threads have any
+ * could be read, so it can be any. It is where it was, and the next start asks
  * for it again. What waited behind it is not sent past it, nor held any longer: it is
  * kept as Not sent, for the person to decide. What they write from now on goes.
  */
-function stopAfterUnread(threadId: ThreadId): void {
-  const behind = outbox.filter((entry) => entry.threadId === threadId);
+function stopAfterUnread(threadId: ThreadId | null): void {
+  const behind = outbox.filter((entry) => threadId === null || entry.threadId === threadId);
   for (const entry of behind) {
     report(entry, "queued");
     const deduplicates = outboxClient(entry.machine)?.clientMessageIds ?? false;
     keepUnsent(entry, mayResend(entry, deduplicates) ? "gaveUp" : "uncertain");
+  }
+  if (threadId === null) {
+    pushToast({
+      variant: "error",
+      title: i18n.t("shell:composerToasts.unread.unknown"),
+      description:
+        behind.length > 0
+          ? i18n.t("shell:composerToasts.unread.unknownBehind")
+          : i18n.t("shell:composerToasts.unread.unknownHint"),
+    });
+    return;
   }
   pushToast({
     variant: "error",
@@ -9999,6 +10021,7 @@ function putBack(restored: readonly HeldThread[]): void {
         },
         maybeSent: reply.maybeSent,
         maybeSentUnkeyed: reply.maybeSentUnkeyed,
+        sentTo: reply.sentTo,
         host,
         at: reply.at,
         held: true,
@@ -10055,7 +10078,8 @@ export function resetOutboxForTests(): void {
  * `revision` is the version of the message that was on screen. A computer that
  * compares it (ADR-325) refuses the action on a message somebody changed since. The
  * queue is read again then, nothing is asked a second time, and the message is
- * returned as it is now: the person looks at it and presses again.
+ * returned as it is now: the person looks at it and presses again. A row from before
+ * such a computer named versions is read again first, and goes on if it is the same.
  */
 async function runQueueAction(
   threadId: ThreadId,
@@ -10066,9 +10090,39 @@ async function runQueueAction(
 ): Promise<boolean | QueuedMessage> {
   // The thread's own computer (ADR-115): asked there, and its rows kept there.
   const { key, threadId: own, client: app } = threadTarget(threadId);
-  const expected = app?.queueRevisions ? revision : undefined;
+  let expected = app?.queueRevisions ? revision : undefined;
+  const rowNow = () =>
+    sliceFor(key)?.queues[own]?.queued.find((row) => row.message_id === messageId);
+  const wordsOf = ({ text, attachments }: QueuedMessage) =>
+    JSON.stringify([text, attachments.map(({ id }) => id)]);
+  const refuse = (now: QueuedMessage): QueuedMessage => {
+    // One's own words, whose first Save was not answered, are no news.
+    if (action.type !== "edit" || trimMessage(action.text) !== trimMessage(now.text)) {
+      pushToast({
+        variant: "info",
+        title: i18n.t("shell:composerToasts.queueChanged.title"),
+        description: i18n.t(
+          `shell:composerToasts.queueChanged.${verb === "edit" ? "edit" : "other"}`,
+        ),
+      });
+    }
+    return now;
+  };
   try {
     if (!app) throw new Error(i18n.t("shell:errors.notConnected.message"));
+    if (app.queueRevisions && expected === undefined) {
+      const seen = rowNow();
+      await loadThreadQueue(idOn(key, own));
+      const now = rowNow();
+      // Without a version still, it could not be read.
+      if (now && now.revision === undefined) {
+        throw new Error(i18n.t("shell:errors.notConnected.message"));
+      }
+      if (now && (seen?.revision !== undefined || !seen || wordsOf(seen) !== wordsOf(now))) {
+        return refuse(now);
+      }
+      expected = now?.revision;
+    }
     const response = await app.request({
       type: "queue_message",
       thread_id: own,
@@ -10103,17 +10157,8 @@ async function runQueueAction(
     const proto = toProtoError(error);
     if (expected !== undefined && proto.code === "conflict") {
       await loadThreadQueue(idOn(key, own));
-      const now = sliceFor(key)?.queues[own]?.queued.find((row) => row.message_id === messageId);
-      if (now && now.revision !== expected) {
-        pushToast({
-          variant: "info",
-          title: i18n.t("shell:composerToasts.queueChanged.title"),
-          description: i18n.t(
-            `shell:composerToasts.queueChanged.${verb === "edit" ? "edit" : "other"}`,
-          ),
-        });
-        return now;
-      }
+      const now = rowNow();
+      if (now && now.revision !== expected) return refuse(now);
     }
     const unclear = proto.code === "delivery_unclear";
     pushToast(
@@ -10402,6 +10447,11 @@ export type CreateThreadInput = {
    */
   fixedWorkspace?: boolean;
   /**
+   * It was sent before, to this run of the daemon (`ReinClient.history`): a start
+   * saved with its draft. Only one that goes on from there is sent it again.
+   */
+  sentTo?: string;
+  /**
    * Leave the new-thread draft on screen until the start succeeds, and let
    * the caller handle a refusal it can recover from in place.
    */
@@ -10525,7 +10575,7 @@ export const WORKTREE_START_TIMEOUT_MS = 900_000;
  * that is already back, so a socket that keeps failing is not hammered.
  */
 export const START_RESEND_PAUSE_MS = 500;
-/** How long a start whose id was forgotten waits for the thread list, to look for its thread. */
+/** How long a start whose id may be forgotten waits for the thread list, to look for its thread. */
 const START_LOOK_MS = 10_000;
 
 /** Starts this client is running, by start id; a second caller joins. */
@@ -10836,13 +10886,14 @@ async function runStart(
     return { ok: true };
   };
 
-  // The histories this connection had lost when the first copy may have gone. A daemon
-  // that went back to a backup since forgot the id with the rest, and would start it a
-  // second time (ADR-321).
-  let lostBefore: number | null = null;
-  const isForgotten = () => lostBefore !== null && app.historiesLost > lostBefore;
+  // The run of the daemon the first copy may have gone to. One that does not go on from it
+  // may have forgotten the id with the rest, and would start it a second time (ADR-321).
+  let sentTo = input.sentTo ?? null;
+  let going = app.history;
+  const isForgotten = () => sentTo !== null && !app.goesOnFrom(sentTo);
   /** The thread may be there all the same: a gap that was only too long looks alike. */
   const lookForIt = async (why: ProtoError): Promise<StartThreadResult> => {
+    await untilOnline(key, START_LOOK_MS);
     await untilListIsLive(key, START_LOOK_MS);
     const { threads = {}, pendingCreates = [] } = sliceFor(key) ?? {};
     if (!pendingCreates.some((pending) => pending.tempId === tempId)) return done();
@@ -10854,13 +10905,12 @@ async function runStart(
   let lastError: ProtoError = clientProto("internal", "closed");
 
   for (;;) {
-    if (isForgotten()) return lookForIt(lastError);
     if (!isItsComputer()) {
       waitsForItsComputer();
       if (await untilStartCanResend(key, tempId, false, isItsComputer)) return done();
       continue;
     }
-    const lostNow = app.historiesLost;
+    if (isForgotten()) return lookForIt(lastError);
     try {
       const create: ClientRequest = {
         type: "create_thread",
@@ -10893,7 +10943,10 @@ async function runStart(
           : create,
         {
           ...(input.worktree || input.pull ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {}),
-          isForDaemon: () => !isForgotten(),
+          isForDaemon: () => {
+            going = app.history;
+            return !isForgotten();
+          },
         },
       );
       if (response.type === "thread_created") {
@@ -10906,7 +10959,7 @@ async function runStart(
       // What the computer that answers there now supports says nothing of the first one.
       const isKeyed = startId !== undefined && (startIdsSupported() || !isItsComputer());
       if (isKeyed && outcomeUnknown(error)) {
-        if (!neverDispatched(error)) lostBefore ??= lostNow;
+        if (!neverDispatched(error)) sentTo ??= going;
         lastError = proto;
         if (isForgotten()) continue;
         // The daemon may have the start, or may finish it later: ask again
@@ -10932,7 +10985,7 @@ function failStart(
   tempId: ThreadId,
   proto: ProtoError,
   keep: { keepNewThread: boolean },
-  /** Nobody can say whether it runs: the computer lost the history that would. */
+  /** Nobody can say whether it runs: not the run of the daemon that got it. */
   isUnknown = false,
 ): StartThreadResult {
   // Removed from the start's own computer, wherever it is now (ADR-115).
@@ -11025,6 +11078,11 @@ export function screenMark(state: AppState = getState()): string {
   const { route, newThreadOpen, newThreadPreset } = state.ui;
   const draft = newThreadOpen && newThreadPreset?.auto !== true ? (newThreadPreset ?? true) : null;
   return JSON.stringify([state.focus ?? null, route, draft, typedCount()]);
+}
+
+/** {@link screenMark}, and that the person has pressed or scrolled nothing since. */
+export function untouchedMark(): string {
+  return `${screenMark()} ${pressCount()}`;
 }
 
 /**

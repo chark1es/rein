@@ -134,13 +134,21 @@ function notifyClaims(): void {
   for (const listener of claimListeners) listener();
 }
 
-export function beginUndoClaim(kind: UndoKind, threadId: string): UndoClaim {
+/** The press of now, for a claim that is only made once its action was answered. */
+export function undoPress(): number {
+  return releases;
+}
+
+export function beginUndoClaim(
+  kind: UndoKind,
+  threadId: string,
+  pressedAt: number = releases,
+): UndoClaim {
   const key = claimKey(kind, threadId);
   const token = Symbol(key);
   currentActions.set(key, token);
   notifyClaims();
   const isCurrent = () => currentActions.get(key) === token;
-  const pressedAt = releases;
   return {
     isCurrent,
     isLatest: () => releases === pressedAt,

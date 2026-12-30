@@ -1605,13 +1605,8 @@ export class ReinClient {
   private knownComputer = 0;
   /** The last hello the listeners know, for {@link knownComputer}. */
   private knownHello: Offers = {};
-  /**
-   * How often a daemon came back without the history this client had read from it: the
-   * ids it took before are in there. {@link request} sends nothing with an id again
-   * past such a loss. Who asks anew after a lost answer notes the number before the
-   * first copy, and holds to the same.
-   */
-  historiesLost = 0;
+  /** Another one each time a daemon whose run says nothing may not be the one before. */
+  private lostMark = "";
   terminalPaste = false;
   terminalPasteAck = false;
   workspaceUpdatesSupported = false;
@@ -2501,10 +2496,8 @@ export class ReinClient {
     // the resend is written) cannot say the action never arrived: the outcome
     // stays unknown and this error is what the caller gets.
     let written: ReinRequestError | null = null;
-    // The daemon process the cut-off copies went to.
-    let writtenTo: string | null = null;
-    // How many histories were lost here when the first copy went.
-    const lostBefore = this.historiesLost;
+    // The run of the daemon that the cut-off copies went to.
+    let writtenTo = "";
     for (;;) {
       if (options.pipelineAfterHello) {
         // It says who answers, also when it is sent again.
@@ -2538,7 +2531,7 @@ export class ReinClient {
           resendable() &&
           deadline - Date.now() > 0
         ) {
-          if (written === null) writtenTo = this.daemonBootIdNow;
+          if (written === null) writtenTo = this.history;
           written ??= error;
           try {
             await this.untilHandshaken(Math.max(1, deadline - Date.now()));
@@ -2550,13 +2543,12 @@ export class ReinClient {
           // (an older build after an update was rolled back) leaves the
           // outcome unknown instead of risking a second copy.
           if (!resendable()) throw written;
-          // A daemon that restarted since forgot which actions it ran: the
-          // copy may have landed before the restart, so a resend could run it
-          // twice. The outcome stays unknown instead.
-          if (actionId !== undefined && this.daemonBootIdNow !== writtenTo) throw written;
-          // So did one that went back to a backup, or a copy of its disk: the ids of
-          // messages and starts are in the history it lost.
-          if (this.historiesLost !== lostBefore && !isRepeatableRead(body)) throw written;
+          // The copy may have landed before, so another one could run it twice. A daemon
+          // that was started again forgot which actions it ran, and may stand on a
+          // restored backup, without the ids of messages and starts.
+          const isKnown =
+            actionId === undefined ? this.goesOnFrom(writtenTo) : this.history === writtenTo;
+          if (!isKnown && !isRepeatableRead(body)) throw written;
           continue;
         }
         throw error;
@@ -2571,6 +2563,30 @@ export class ReinClient {
    */
   get computer(): number {
     return this.knownComputer;
+  }
+
+  /**
+   * Which run of the daemon answers, from the end of its handshake on. Who may ask anew
+   * after a lost answer notes this as the first copy goes, and sends another only while
+   * {@link goesOnFrom} says yes to it.
+   */
+  history = "";
+  /** The runs that a run is confirmed to go on from, by {@link nameOf}. */
+  private readonly goesOn = new Map<string, readonly string[]>();
+
+  private nameOf(bootId: string | null): string {
+    return `${bootId ?? ""}:${this.lostMark}`;
+  }
+
+  /**
+   * Whether the run that answers has what was sent to `run`, so an id it took is known: it
+   * is that run, or it confirmed as it resumed that its journal holds everything up to
+   * the cursor which that one issued (ADR-325). Another one may stand on a restored
+   * backup. A backup from the cursor on, but before what was sent, is not told apart.
+   */
+  goesOnFrom(run: string | undefined): boolean {
+    if (run === undefined) return false;
+    return run === this.history || this.goesOn.get(this.history)?.includes(run) === true;
   }
 
   /** The number of the computer that said `hello`. */
@@ -3091,6 +3107,8 @@ export class ReinClient {
       this.longPushSupported = hello.long_push ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;
+      // An older one names neither its run nor its journal: it can be another each time.
+      if (!hello.daemon_boot_id && !hello.journal_id) this.lostMark = newActionId();
 
       this.everReady = true;
       // Sequence numbers only mean something inside one journal. A daemon
@@ -3254,12 +3272,17 @@ export class ReinClient {
         // replays the same range. Reads and lists still work meanwhile.
         // A late answer can say the daemon skipped the gap after ready has
         // already fired. Rebuild now if this resume is still unconfirmed.
-        if (live() && this.subscribeSince !== null) this.snapshotPending = true;
+        if (live() && this.subscribeSince !== null) {
+          this.snapshotPending = true;
+          // Nor did one whose run says nothing confirm that it goes on from there.
+          if (this.daemonBootIdNow === null) this.lostMark = newActionId();
+        }
       }
       // The subscribe also ends when its socket closes. Then there is no
       // session: waiting requests stay for the next socket's handshake.
       if (!live()) return;
       this.handshaken = true;
+      this.history = this.nameOf(this.daemonBootIdNow);
       this.reachedComputer = this.numberOf(hello);
       this.lastInboundAt = Date.now();
       // Only now is the link back: a daemon that answers hello and drops during
@@ -3860,12 +3883,23 @@ export class ReinClient {
           this.subscribeSince = null;
           this.skippedReplay = true;
           this.snapshotPending = true;
-          if (behind) this.historyReplaced = true;
-          // Another run that does not go on from the cursor: only too long a gap, or a
-          // history without what was read.
-          if (behind || (issuedBy !== null && issuedBy !== this.daemonBootIdNow)) {
-            this.historiesLost += 1;
+          if (behind) {
+            this.historyReplaced = true;
+            this.lostMark = newActionId();
+            if (this.handshaken) this.history = this.nameOf(this.daemonBootIdNow);
           }
+        } else if (
+          this.subscribeSince !== null &&
+          issuedBy !== null &&
+          issuedBy !== this.daemonBootIdNow &&
+          // Only such a daemon looks up which run issued the cursor.
+          this.lastHello.resume_boot_ids === true &&
+          // What waited for a later answer was given up already.
+          !this.handshaken
+        ) {
+          const before = this.nameOf(issuedBy);
+          const earlier = this.goesOn.get(before) ?? [];
+          this.goesOn.set(this.nameOf(this.daemonBootIdNow), [before, ...earlier]);
         }
         this.finishSubscribe(answer.replay_through ?? null, true);
         // It came after the handshake stopped waiting for it.

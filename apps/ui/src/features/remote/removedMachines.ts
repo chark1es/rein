@@ -79,6 +79,15 @@ export function useRemovedMachines(): ReadonlySet<string> {
   return useSyncExternalStore(onRemovedMachinesChange, removedMachines, removedMachines);
 }
 
+// Another window removed one, or added one back: this one lets go of it, too.
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", ({ key }) => {
+    if ((key !== KEY && key !== null) || signedOutElsewhere()) return;
+    removed = shared.read();
+    for (const listener of [...listeners]) listener();
+  });
+}
+
 /** Takes the stored list for this tab's: somebody signs in here (`joinStoredAccount`). */
 export function rereadRemovedMachines(): void {
   shared.reset();

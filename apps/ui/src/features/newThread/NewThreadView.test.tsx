@@ -1841,6 +1841,32 @@ describe("NewThreadView drafts", () => {
     expect(screen.queryByText("Effort")).toBeNull();
   });
 
+  it("does not start the draft that took the pressed one's place", async () => {
+    mock.createThread.mockResolvedValue(true);
+    writeNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE, "for alpha");
+    writeNewThreadDraft("host_b", DEFAULT_NEW_THREAD_WORKSPACE, "for beta");
+    flushDrafts();
+    mock.state.hosts = { host_a: host("host_a", "alpha") };
+    mock.state.localHostId = "host_a";
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().value).toBe("for alpha"));
+    const start = () => screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
+    fireEvent.pointerDown(start());
+    mock.state.hosts = { host_b: host("host_b", "beta") };
+    mock.state.localHostId = "host_b";
+    view.rerender(<NewThreadView />);
+    await waitFor(() => expect(textarea().value).toBe("for beta"));
+    await waitFor(() => expect(start().disabled).toBe(false));
+    mock.pushToast.mockClear();
+    fireEvent.click(start(), { detail: 1 });
+    // Said at once, and nothing is on its way: Start is still there to press.
+    expect(mock.pushToast).toHaveBeenCalledTimes(1);
+    expect(start().disabled).toBe(false);
+    fireEvent.click(start());
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalled());
+    expect(mock.createThread.mock.calls.map(([input]) => input.prompt)).toEqual(["for beta"]);
+  });
+
   it("starts on the visible host and folder and clears the submitted draft", async () => {
     mock.createThread.mockResolvedValue(true);
     mock.state.hosts = { host_a: host("host_a", "atlas") };
@@ -2319,6 +2345,7 @@ describe("NewThreadView drafts", () => {
       },
       attachmentKeys: ["att-saved"],
       at: Date.now(),
+      sentTo: "run_before_reload",
     });
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
@@ -2347,6 +2374,7 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
     expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
       startId: "start-before-reload",
+      sentTo: "run_before_reload",
       runtimeMode: "full_access",
       prompt: "saved prompt",
       fromDraft: true,

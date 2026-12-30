@@ -43,14 +43,19 @@ const OLDER: Offers = {
   thread_search: true,
 };
 
+/** The end of a history, as its subscribe says it; null where that is not answered. */
+type Head = number | "skipped" | null;
+
 class Socket implements Transport {
   readonly kind = "mock" as const;
   readonly asked: ClientRequest[] = [];
   private handlers: TransportHandlers | null = null;
+  private subscribeId: ClientFrame["id"] | null = null;
 
   constructor(
     private readonly hello: Offers,
     private readonly answers = true,
+    private readonly head: Head = 0,
   ) {}
 
   connect(handlers: TransportHandlers): void {
@@ -77,11 +82,25 @@ class Socket implements Transport {
         daemon_timezone: "UTC",
         ...this.hello,
       });
-    } else if (body.type === "subscribe") reply({ type: "subscribed", replay_through: 0 });
-    else {
+    } else if (body.type === "subscribe") {
+      this.subscribeId = id;
+      // The one sent before the hello said that the cursor's run is looked up.
+      const isFirst = this.hello.resume_boot_ids === true && !body.since_boot_id;
+      if (this.head === "skipped") {
+        reply({ type: "subscribed", replay_through: 90, snapshot_required: true });
+      } else if (this.head !== null || isFirst) {
+        reply({ type: "subscribed", replay_through: this.head ?? 90 });
+      }
+    } else {
       this.asked.push(body.type === "once" ? body.request : body);
       if (this.answers) reply({ type: "ack" });
     }
+  }
+
+  /** The answer to its last subscribe, once nobody waits for it. */
+  answerLate(replay_through: number): void {
+    const result = { Ok: { type: "subscribed", replay_through } };
+    this.handlers?.onMessage(JSON.stringify({ kind: "response", id: this.subscribeId, result }));
   }
 
   close(): void {}
@@ -150,10 +169,10 @@ describe("a request belongs to the computer it was made for", () => {
     const again = new Socket(at("jrn_a", { daemon_boot_id: "two", daemon_machine_id: "m_1" }));
     const client = through(first, again);
     await pass();
-    const cut = client.request(message);
+    const cut = client.request(search);
     await pass();
     first.drop();
-    const waiting = client.request(search);
+    const waiting = client.request(message);
     await pass(20);
     await expect(cut).resolves.toEqual({ type: "ack" });
     await expect(waiting).resolves.toEqual({ type: "ack" });
@@ -190,30 +209,106 @@ describe("a request belongs to the computer it was made for", () => {
     client.stop();
   });
 
-  it("is not sent again to a history that may not know its id", async () => {
-    // A restored copy: the same journal, from before what this device read of it.
-    const copy = new Socket(at("jrn_a", { daemon_boot_id: "two", resume_boot_ids: true }));
-    const send = copy.send.bind(copy);
-    copy.send = (data) => {
-      const { id, body } = JSON.parse(String(data)) as ClientFrame;
-      if (body.type !== "subscribe") return send(data);
-      const Ok = { type: "subscribed", replay_through: 90, snapshot_required: true };
-      (copy as unknown as { handlers: TransportHandlers }).handlers.onMessage(
-        JSON.stringify({ kind: "response", id, result: { Ok } }),
-      );
-    };
-    const first = new Socket(at("jrn_a", { daemon_boot_id: "one" }), false);
-    const client = through(first, copy);
+  const run = (daemon_boot_id: string, more: Offers = {}) =>
+    at("jrn_a", { daemon_boot_id, resume_boot_ids: true, ...more });
+  const unchecked = run("two", { resume_boot_ids: false });
+  const nameless = at("jrn_a");
+  it.each<[string, boolean, [Offers, Head], [Offers, Head]]>([
+    ["the same run", true, [run("one"), 90], [run("one"), 90]],
+    ["another run that goes on from the cursor", true, [run("one"), 90], [run("two"), 95]],
+    ["another run that is behind it", false, [run("one"), 90], [run("two"), 40]],
+    ["another run that skipped the gap", false, [run("one"), 90], [run("two"), "skipped"]],
+    ["another run that does not answer in time", false, [run("one"), 90], [run("two"), null]],
+    ["another run where nothing was read before", false, [run("one"), 0], [run("two"), 90]],
+    ["another run that cannot look the cursor up", false, [run("one"), 90], [unchecked, 95]],
+    ["one without a name for its run", true, [nameless, 90], [nameless, 95]],
+    ["the same that is behind the cursor", false, [nameless, 90], [nameless, 40]],
+    ["the same that does not say where it is", false, [nameless, 90], [nameless, null]],
+    ["an older one that names no journal either", false, [NEWEST, 90], [NEWEST, 90]],
+  ])("of a message: the second copy may go to %s: %s", async (_, mayGo, one, two) => {
+    const first = new Socket(one[0], false, one[1]);
+    const second = new Socket(two[0], true, two[1]);
+    const client = through(first, second);
     await pass();
-    const cut = caught(client.request(message));
+    const before = client.history;
+    const cut = client.request(message).then(
+      () => "answered",
+      (error: unknown) => (outcomeUnknown(error) ? "unknown" : error),
+    );
     const read = client.request(search);
+    await pass();
+    first.drop();
+    // A subscribe that is not answered is waited for so long.
+    await pass(6_100);
+    expect(await cut).toBe(mayGo ? "answered" : "unknown");
+    // Who asks anew goes by the same.
+    expect(client.goesOnFrom(before)).toBe(mayGo);
+    // A read is not harmed by a second time.
+    await expect(read).resolves.toEqual({ type: "ack" });
+    expect(second.asked.filter((body) => body.type === "send_message")).toHaveLength(mayGo ? 1 : 0);
+    client.stop();
+  });
+
+  it("is sent again past several restarts, each of which goes on", async () => {
+    const [one, two] = [new Socket(run("one"), false, 90), new Socket(run("two"), false, 95)];
+    const three = new Socket(run("three"), true, 99);
+    const client = through(one, two, three);
+    await pass();
+    const cut = client.request(message);
+    await pass();
+    one.drop();
+    await pass(20);
+    expect(two.asked).toHaveLength(1);
+    two.drop();
+    // Up for a moment only, so the next try waits longer.
+    await pass(60);
+    await expect(cut).resolves.toEqual({ type: "ack" });
+    client.stop();
+  });
+
+  it("is not trusted to a restart that only says late that it goes on", async () => {
+    const first = new Socket(run("one"), true, 90);
+    const second = new Socket(run("two"), true, null);
+    const client = through(first, second);
+    await pass();
+    const before = client.history;
+    first.drop();
+    await pass(6_100);
+    expect(client.goesOnFrom(before)).toBe(false);
+    second.answerLate(95);
+    expect(client.goesOnFrom(before)).toBe(false);
+    client.stop();
+  });
+
+  it("goes by the run of the cursor that was saved, after a reload", async () => {
+    for (const isSaved of [true, false]) {
+      const client = new ReinClient({
+        transportFactory: () => new Socket(run("two"), true, 95),
+        transportLabel: "mock",
+      });
+      if (isSaved) {
+        client.seedCursor(Promise.resolve({ journalId: "jrn_a", seq: 90, bootId: "one" }));
+      }
+      await pass(0);
+      client.start();
+      await pass();
+      expect(client.goesOnFrom("one:")).toBe(isSaved);
+      client.stop();
+    }
+  });
+
+  it("an action that is only remembered in memory goes to the very run alone", async () => {
+    const offers = { idempotent_actions: true };
+    const first = new Socket(run("one", offers), false, 90);
+    const second = new Socket(run("two", offers), true, 95);
+    const client = through(first, second);
+    await pass();
+    const cut = caught(client.request(ask({ type: "pin_thread", thread_id: "t" })));
     await pass();
     first.drop();
     await pass(20);
     expect(outcomeUnknown(await cut)).toBe(true);
-    // A read is not harmed by a second time.
-    await expect(read).resolves.toEqual({ type: "ack" });
-    expect(copy.asked.map((body) => body.type)).toEqual(["search_threads"]);
+    expect(second.asked).toEqual([]);
     client.stop();
   });
 });

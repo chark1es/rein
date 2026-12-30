@@ -289,8 +289,7 @@ impl ProjectService {
         source: ProjectSource,
         name: Option<String>,
     ) -> Result<Project, ProtoError> {
-        let mut cloned = None;
-        let folder = match source {
+        let (path, expected) = match source {
             ProjectSource::Existing { path } => {
                 let path = self.expand(&path)?;
                 if !path.is_dir() {
@@ -299,7 +298,10 @@ impl ProjectService {
                         "Pick an existing folder, or choose New folder to create one.",
                     ));
                 }
-                path
+                let path = canonical(&path).map_err(|error| {
+                    internal(format!("could not open {}: {error}", path.display()))
+                })?;
+                (path, None)
             }
             ProjectSource::NewFolder {
                 parent,
@@ -328,10 +330,11 @@ impl ProjectService {
                         )));
                     }
                 }
-                if canonical(&path).ok().as_ref() != Some(&path) {
-                    return Err(internal(
-                        "The project folder changed before it could be opened.",
-                    ));
+                let opened =
+                    same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?;
+                check_destination(&path, &opened)?;
+                if !is_empty_dir(&path) {
+                    return Err(changed_folder());
                 }
                 // This destination was just created or verified empty. A
                 // record from before the folder disappeared no longer applies.
@@ -339,7 +342,7 @@ impl ProjectService {
                 if git_init {
                     git(&path, &["init", "--quiet"], Duration::from_secs(30)).await?;
                 }
-                path
+                (path, Some(opened))
             }
             ProjectSource::Clone {
                 url,
@@ -427,16 +430,10 @@ impl ProjectService {
                     return Err(error);
                 }
                 self.note_checkout(record);
-                cloned = Some(opened);
-                path
+                (path, Some(opened))
             }
         };
-        if cloned.is_some() {
-            return self.register(folder, name, cloned).await;
-        }
-        let path = canonical(&folder)
-            .map_err(|error| internal(format!("could not open {}: {error}", folder.display())))?;
-        self.register(path, name, None).await
+        self.register(path, name, expected).await
     }
 
     async fn register(
@@ -449,7 +446,7 @@ impl ProjectService {
             check_destination(&path, opened)?;
         }
         let retry = self.unfinished_at(&path).filter(|r| r.checked_out);
-        let cloned = expected.is_some() || retry.is_some();
+        let recheck = expected.is_some() || retry.is_some();
         let opened = match expected {
             Some(handle) => handle,
             None => same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?,
@@ -469,7 +466,7 @@ impl ProjectService {
         // A wait for a competing edit can outlive the selected folder.
         let mut projects = match self.projects.try_lock() {
             Ok(projects) => {
-                if cloned {
+                if recheck {
                     check_destination(&path, &opened)?;
                 }
                 projects
@@ -1447,7 +1444,11 @@ fn refuse_incomplete(path: &Path, record: Option<&Unfinished>) -> Result<(), Pro
         )
     })?;
     if marker(&contents).is_some() {
-        return Err(incomplete_checkout(path));
+        let mut error = incomplete_checkout(path);
+        error.hint = Some(
+            "The local Git config still marks this clone as unfinished. Remove rein.incomplete only after verifying the checkout is complete, or clone into another folder.".into(),
+        );
+        return Err(error);
     }
     Ok(())
 }
@@ -1708,7 +1709,30 @@ fn same_repository(left: &str, right: &str) -> bool {
     let left = left.trim().trim_end_matches('/');
     let right = right.trim().trim_end_matches('/');
     if left.starts_with("file://") || right.starts_with("file://") {
-        return left == right;
+        if left == right {
+            return true;
+        }
+        if left.strip_suffix(".git") != Some(right) && right.strip_suffix(".git") != Some(left) {
+            return false;
+        }
+        // Accept the optional suffix unless it names a different local
+        // directory. An inaccessible path is not proof of a missing one.
+        let local = |value: &str| {
+            let url = url::Url::parse(value).ok()?;
+            if url.host().is_some() || url.query().is_some() || url.fragment().is_some() {
+                return None;
+            }
+            url.to_file_path().ok()
+        };
+        let (Some(a), Some(b)) = (local(left), local(right)) else {
+            return false;
+        };
+        use std::io::ErrorKind::NotFound;
+        return match (canonical(&a), canonical(&b)) {
+            (Ok(a), Ok(b)) => a == b,
+            (Err(e), Ok(_)) | (Ok(_), Err(e)) => e.kind() == NotFound,
+            (Err(a), Err(b)) => a.kind() == NotFound && b.kind() == NotFound,
+        };
     }
     repo::remote_key(left).is_some_and(|key| repo::remote_key(right).as_ref() == Some(&key))
 }
@@ -2146,6 +2170,37 @@ mod tests {
         assert!(!data.path().join(FILE).exists());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_project_cannot_register_a_replacement_during_git_init() {
+        use crate::server::{Permission, checked_task};
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let projects = service(data.path(), home.path());
+        let created = home.path().join("fresh");
+        let moved = home.path().join("moved");
+        // Git checks the request's permission just before it starts.
+        // Replace the directory there, without racing the child process.
+        let swap = Permission::new(move || {
+            if created.exists() && !moved.exists() {
+                std::fs::rename(&created, &moved).unwrap();
+                std::fs::create_dir(&created).unwrap();
+            }
+            Ok(())
+        });
+        let source = ProjectSource::NewFolder {
+            parent: "~".into(),
+            name: "fresh".into(),
+            git_init: true,
+        };
+        let error = checked_task(Some(swap), projects.add(source, None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert!(home.path().join("moved").is_dir());
+        assert!(projects.list().await.is_empty());
+    }
+
     #[tokio::test]
     async fn creates_a_new_folder_with_git_init() {
         let data = tempfile::tempdir().unwrap();
@@ -2549,6 +2604,26 @@ mod tests {
             std::fs::read_to_string(path.join("README.md")).unwrap(),
             "hello"
         );
+    }
+
+    #[tokio::test]
+    async fn opening_a_marked_folder_explains_what_blocks_it() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let projects = service(data.path(), home.path());
+        let git = home.path().join("api/.git");
+        std::fs::create_dir_all(&git).unwrap();
+        let config = git.join("config");
+        let contents = "[rein]\n incomplete = cln_fixture\n";
+        std::fs::write(&config, contents).unwrap();
+        let source = ProjectSource::Existing {
+            path: "~/api".into(),
+        };
+        let error = projects.add(source, None).await.unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert!(error.hint.unwrap().contains("rein.incomplete"));
+        assert_eq!(std::fs::read_to_string(config).unwrap(), contents);
+        assert!(projects.list().await.is_empty());
     }
 
     #[tokio::test]
@@ -3449,7 +3524,6 @@ mod tests {
             "https://git.example:8443/team/api"
         ));
         assert!(!same_repository("file:///src/API", "file:///src/api"));
-        assert!(!same_repository("file:///src/api", "file:///src/api.git"));
         assert!(!same_repository("not a URL", "another non-URL"));
         let with_token = format!("https://{}:{}@github.com/acme/api.git", "user", "fake");
         assert_eq!(display_url(&with_token), "https://github.com/acme/api.git");
@@ -3462,6 +3536,20 @@ mod tests {
             repo_owner("git@github.com:acme/api.git").as_deref(),
             Some("acme")
         );
+    }
+
+    #[test]
+    fn a_local_git_suffix_is_optional_unless_it_names_another_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("my api");
+        let bare = dir.path().join("my api.git");
+        let url = url::Url::from_file_path(&plain).unwrap();
+        let suffixed = url::Url::from_file_path(&bare).unwrap();
+        std::fs::create_dir(&plain).unwrap();
+        assert!(same_repository(url.as_str(), suffixed.as_str()));
+        assert!(same_repository(suffixed.as_str(), url.as_str()));
+        std::fs::create_dir(&bare).unwrap();
+        assert!(!same_repository(url.as_str(), suffixed.as_str()));
     }
 
     #[cfg(unix)]

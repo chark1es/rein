@@ -2880,7 +2880,7 @@ describe("ReinClient", () => {
       });
       /** A daemon that starts each id once (`thread_lifecycle` 5). */
       const startable = (transport: FakeTransport) => {
-        transport.hello = { thread_lifecycle: 5 };
+        transport.hello = { thread_lifecycle: 5, daemon_boot_id: "boot_1" };
         return transport;
       };
       const { client, transports } = harness((context) =>
@@ -2982,6 +2982,7 @@ describe("ReinClient", () => {
           hosts: [],
           daemon_timezone: "Europe/Berlin",
           client_message_ids: true,
+          daemon_boot_id: "boot_1",
         });
         return true;
       };
@@ -3167,7 +3168,7 @@ describe("ReinClient", () => {
   const carried = (frame: ClientFrame): ClientRequest =>
     frame.body.type === "once" ? frame.body.request : frame.body;
   const once = (transport: FakeTransport) => {
-    transport.hello = { idempotent_actions: true };
+    transport.hello = { idempotent_actions: true, daemon_boot_id: "boot_1" };
     return transport;
   };
 
@@ -3333,7 +3334,8 @@ describe("ReinClient", () => {
             if (!first) reply({ type: "ack" });
             return true;
           });
-          if (idempotentActions) transport.hello = { idempotent_actions: true };
+          if (idempotentActions)
+            transport.hello = { idempotent_actions: true, daemon_boot_id: "boot_1" };
           return transport;
         });
         client.start();

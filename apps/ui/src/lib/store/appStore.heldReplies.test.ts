@@ -51,6 +51,7 @@ const fake = vi.hoisted(() => {
       seedCursor: () => undefined,
       followThreads: () => undefined,
       cursor: () => ({ journalId: null, seq: 0 }),
+      goesOnFrom: () => true,
       get clientMessageIds() {
         return daemon.deduplicates;
       },
@@ -182,6 +183,8 @@ describe("the computer a waiting reply is for", () => {
     page.connect(null);
     await settled();
     expect(page.sent()).toEqual([]);
+    // Nor is it on the new one's thread of the same id, where Retry would take it over.
+    expect(page.rows()).toEqual([]);
     // It is offered as the first one's, and not as the new one's.
     expect(page.app.undeliveredReplies("local")).toEqual([]);
     expect(page.app.undeliveredReplies("paired:key_a", "paired:key_a")).toMatchObject([
@@ -193,6 +196,7 @@ describe("the computer a waiting reply is for", () => {
     later.connect(null);
     await settled();
     expect(later.sent()).toEqual([]);
+    expect(later.rows()).toEqual([]);
     const [kept] = Object.keys(localStorage).filter((key) => key.startsWith(HELD));
     expect(localStorage.getItem(kept ?? "")).toContain("for the first computer");
   });
@@ -420,6 +424,23 @@ describe("a daemon that takes a repeat as a second message", () => {
     await vi.waitFor(() => expect(second.rows()).toEqual([]), { timeout: 4_000 });
     expect(second.sent()).toEqual([]);
     expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toBeNull();
+  });
+
+  it("gets nothing by a Retry in a window that did not hear that another one's went", async () => {
+    keep({ status: "gaveUp" });
+    const first = await openWindow();
+    const second = await openWindow();
+    for (const page of [first, second]) page.connect("jrn_a");
+    first.app.retryUnsentMessage("t_1", first.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(first.sent()).toHaveLength(1));
+    await settled();
+    // Its answer is there, and the copy is gone. The second window still shows the row.
+    expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toBeNull();
+    expect(second.rows()).toMatchObject([{ unsent: true }]);
+    second.app.retryUnsentMessage("t_1", second.rows()[0]?.id ?? "");
+    await settled();
+    expect(second.sent()).toEqual([]);
+    expect(second.rows()).toEqual([]);
   });
 
   it("gets a reply that only this window has, though no storage takes anything", async () => {
