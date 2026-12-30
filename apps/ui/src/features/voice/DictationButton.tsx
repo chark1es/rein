@@ -19,6 +19,7 @@ import { cn } from "@/lib/utils";
 
 import {
   dropFailedRecording,
+  failedRecordingDraft,
   failedRecordingScope,
   getHostDictationState,
   hostDictationReady,
@@ -299,14 +300,14 @@ export function DictationButton({
         const failedDraft = sessionDraft.current;
         end();
         const recording = "recording" in failure ? failure.recording : null;
-        const id = recording ? keepFailedRecording(recording, startedScope) : null;
+        const id = recording ? keepFailedRecording(recording, startedScope, failedDraft) : null;
         if (id === null) {
           reportFailure(failure);
           return;
         }
         // The action is bound to this recording: a later one never goes
         // out in its place.
-        const toast = reportFailure(failure, () => retryRef.current(startedScope, id, failedDraft));
+        const toast = reportFailure(failure, () => retryRef.current(startedScope, id));
         if (toast !== null) setFailedRecordingToast(id, toast);
       },
     }),
@@ -315,14 +316,15 @@ export function DictationButton({
 
   /**
    * Sends the kept recording for `retryScope` (recording `id`, when the
-   * press came from its toast) again, if this scope still shows. The toast
-   * names the text it was spoken for; the mic means the one in the box.
+   * press came from its toast) again, if this scope still shows. Its words are for
+   * the text it was spoken for, whatever has the box by now.
    */
   const retry = useCallback(
-    (retryScope: string, id?: number, spokenFor: string | null = draftRef.current) => {
+    (retryScope: string, id?: number) => {
       // Gone (the composer closed), busy, or showing another draft: nothing
       // to put the text in.
       if (!mounted.current || session.current || retryScope !== scopeRef.current) return;
+      const spokenFor = failedRecordingDraft();
       const recording = takeFailedRecording(retryScope, id);
       if (!recording) return;
       sessionScope.current = retryScope;
