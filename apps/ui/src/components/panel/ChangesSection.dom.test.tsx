@@ -101,7 +101,9 @@ describe("Changes Revert buttons", () => {
   it("holds Revert for a file whose diff is of an earlier version, and says why", async () => {
     const planRevert = vi.fn(() => null);
     const other = { ...modified, path: "src/other.ts" };
-    await render(panel([modified, other], planRevert, [modified.path]));
+    const earlier = { path: modified.path, before: "one\n", after: "two\n" } as FsDiff;
+    const changes = panel([modified, other], planRevert, [modified.path]);
+    await render({ ...changes, diffs: { [modified.path]: earlier } });
     const held = revertButton("edited.ts");
     expect(held?.getAttribute("aria-disabled")).toBe("true");
     expect(held?.getAttribute("aria-description")).toContain(

@@ -89,6 +89,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   cleanup();
+  setKeptHosts(null);
   await act(() => setLocalePreference("system"));
 });
 
@@ -134,6 +135,7 @@ describe("home draft target", () => {
     setKeptHosts({
       ofComputer: () => "machine:m_home",
       front: () => "machine:m_home",
+      remember: () => undefined,
     } as unknown as KeptHosts);
     const workspace = "/home/me/code/api";
     const old = { workspace, host: "host_local" };
@@ -148,7 +150,6 @@ describe("home draft target", () => {
     const own = { workspace, host: newThreadHost("host_local") };
     expect(own.host).not.toBe("host_local");
     expect(homeDraftTarget(own, "host_local", [], "failed")).toEqual(here);
-    setKeptHosts(null);
   });
 
   it("never matches a project saved on another host, even at the same path", () => {
