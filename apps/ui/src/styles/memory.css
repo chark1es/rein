@@ -234,14 +234,6 @@
 .q-mem-empty p {
   max-width: 46ch;
 }
-.q-mem-gate {
-  width: 380px;
-  max-width: calc(100% - 32px);
-  padding: 0;
-}
-.q-mem-gate p {
-  max-width: none;
-}
 
 /* The detail: a reading column with the prose at 14/22. */
 .q-mem-detail {

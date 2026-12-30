@@ -129,6 +129,6 @@
 }
 
 .q-mcp-app-ask .q-btn:disabled {
-  opacity: 0.55;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }

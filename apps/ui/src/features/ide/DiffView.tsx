@@ -21,6 +21,7 @@ import {
 import { Trans, useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { EmptyState } from "@/components/common/EmptyState";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { HeldButton, Tip } from "@/components/ui/tooltip";
@@ -839,24 +840,23 @@ export function DiffView({
       );
     }
     return (
-      <div className="q-center-empty" style={{ flex: 1 }}>
-        <div className="q-empty" style={{ padding: 0 }}>
-          <FileTextIcon className="q-icon s18 q-faint" aria-hidden />
-          <h3 style={{ fontSize: 14 }}>
-            {emptyBranch
-              ? files?.base
-                ? t("diff.noBranchChanges", { base: files.base })
-                : t("diff.noBranchChangesDefault")
-              : emptyCommit
-                ? t("diff.emptyCommit")
-                : emptyRange
-                  ? commits?.base
-                    ? t("diff.noCommits", { base: commits.base })
-                    : t("diff.noCommitsDefault")
-                  : t("diff.openFile")}
-          </h3>
-        </div>
-      </div>
+      <EmptyState
+        fill
+        icon={FileTextIcon}
+        title={
+          emptyBranch
+            ? files?.base
+              ? t("diff.noBranchChanges", { base: files.base })
+              : t("diff.noBranchChangesDefault")
+            : emptyCommit
+              ? t("diff.emptyCommit")
+              : emptyRange
+                ? commits?.base
+                  ? t("diff.noCommits", { base: commits.base })
+                  : t("diff.noCommitsDefault")
+                : t("diff.openFile")
+        }
+      />
     );
   }
   // A binary or oversized file says so in the diff body. The file list, the

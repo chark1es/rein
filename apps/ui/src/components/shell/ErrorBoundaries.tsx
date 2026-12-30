@@ -127,15 +127,13 @@ export class AppErrorBoundary extends Component<{ children: ReactNode }, AppStat
     return (
       <div className="q-app q-app-failed" style={{ height: "100%" }}>
         <div className="q-center-empty">
-          <div className="q-empty w-fit max-w-115" style={{ padding: 0 }} role="alert">
+          <div className="q-empty q-state" role="alert">
             <span className="q-danger">
               <CircleAlertIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
             </span>
-            <h3 style={{ fontSize: 16, lineHeight: "24px", marginTop: 10 }}>
-              {i18n.t("common:crash.appTitle")}
-            </h3>
-            <p className="m-0">{i18n.t("common:crash.appBody")}</p>
-            <div className="flex flex-wrap justify-center gap-2">
+            <h3>{i18n.t("common:crash.appTitle")}</h3>
+            <p>{i18n.t("common:crash.appBody")}</p>
+            <div className="q-state-actions">
               <button type="button" className="q-btn primary" onClick={this.retry}>
                 <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 {i18n.t("common:crash.tryAgain")}
@@ -238,15 +236,13 @@ export class RegionBoundary extends Component<RegionProps, RegionState> {
         data-region-failed={this.props.region}
       >
         <div className="q-center-empty">
-          <div className="q-empty w-fit max-w-115" style={{ padding: 0 }} role="alert">
-            <span className="q-faint">
-              <CircleAlertIcon className="q-icon s18" strokeWidth={1.5} aria-hidden />
+          <div className="q-empty q-state" role="alert">
+            <span className="q-danger">
+              <CircleAlertIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
             </span>
-            <h3 style={{ fontSize: 14, lineHeight: "20px", marginTop: 6 }}>
-              {i18n.t("common:crash.regionTitle")}
-            </h3>
-            <p className="m-0">{i18n.t("common:crash.regionBody")}</p>
-            <div className="flex flex-wrap justify-center gap-2">
+            <h3>{i18n.t("common:crash.regionTitle")}</h3>
+            <p>{i18n.t("common:crash.regionBody")}</p>
+            <div className="q-state-actions">
               {this.props.onBack ? (
                 <button type="button" className="q-btn secondary" onClick={this.props.onBack}>
                   {i18n.t("common:back")}

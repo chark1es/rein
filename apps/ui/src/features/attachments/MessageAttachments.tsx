@@ -80,7 +80,7 @@ function DownloadButton({ attachment, className }: { attachment: Attachment; cla
         onClick={() => void download()}
         aria-label={t("attachments.download", { name: attachment.name })}
         className={cn(
-          "flex size-11 shrink-0 items-center justify-center rounded-md text-fg-3 transition-colors duration-micro hover:bg-bg hover:text-fg focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-60 sm:size-7",
+          "flex size-11 shrink-0 items-center justify-center rounded-md text-fg-3 transition-colors duration-micro hover:bg-bg hover:text-fg focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-(--disabled-opacity) sm:size-7",
           className,
         )}
         disabled={busy}
