@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ForgeFileDiff } from "@/gen";
@@ -35,21 +35,27 @@ function LineEditor({
   /** The lines are being replaced, so nothing can be written on one now. */
   held?: boolean;
   onFocus?: () => void;
-  onSave: (body: string) => void;
+  /** False when this device could not store it, and `forNow` did not say to go on. */
+  onSave: (body: string, forNow: boolean) => boolean;
   onClose: () => void;
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
   const kept = useFormDraft(parts);
+  const [refused, setRefused] = useState(false);
+  const refusedId = useId();
   const draft = kept.typed.text ?? body;
   const setDraft = (next: string) => {
     if (next === body) kept.clear();
     else kept.type({ ...about, text: next });
   };
-  const save = () => {
+  const save = (forNow = false) => {
     if (held || draft.trim() === "") return;
     // In the review first: the words are never in neither place.
     const sent = kept.read();
-    onSave(draft);
+    if (!onSave(draft, forNow)) {
+      setRefused(true);
+      return;
+    }
     kept.clear(sent);
     onClose();
   };
@@ -61,6 +67,7 @@ function LineEditor({
         ref={focus ? focusOnMount : undefined}
         onFocus={onFocus}
         aria-label={label}
+        aria-describedby={refused ? refusedId : undefined}
         placeholder={label}
         value={draft}
         onChange={(event) => setDraft(event.target.value)}
@@ -75,15 +82,30 @@ function LineEditor({
           }
         }}
       />
+      {refused ? (
+        <p id={refusedId} className="q-field-error q-dsc-note" role="alert">
+          {t("discussion.notStored")}
+        </p>
+      ) : null}
       <div className="q-cmt-a">
         <button
           type="button"
           className="q-btn primary"
           disabled={held || draft.trim() === ""}
-          onClick={save}
+          onClick={() => save()}
         >
           {t(body === "" ? "discussion.addToReview" : "common:save")}
         </button>
+        {refused ? (
+          <button
+            type="button"
+            className="q-btn secondary"
+            disabled={held || draft.trim() === ""}
+            onClick={() => save(true)}
+          >
+            {t("discussion.keepForNow")}
+          </button>
+        ) : null}
         <button
           type="button"
           className="q-btn ghost"
@@ -128,7 +150,7 @@ function DraftedComment({
         focus={pressed}
         label={t("discussion.commentText")}
         body={comment.body}
-        onSave={(body) => draft.edit(comment.id, body)}
+        onSave={(body, forNow) => draft.edit(comment.id, body, forNow)}
         onClose={() => setEditing(false)}
       />
     );
@@ -308,18 +330,21 @@ export function DiffLines({
                 label={t("discussion.commentOnLine", { line: row.newLine ?? row.oldLine })}
                 body=""
                 held={held || !writable || head === null}
-                onSave={(body) => {
-                  if (!head) return;
-                  draft.add({
-                    path: file.path,
-                    previousPath: file.previous_path,
-                    oldLine: row.oldLine,
-                    newLine: row.newLine,
-                    line: row.text,
-                    head,
-                    body,
-                  });
-                }}
+                onSave={(body, forNow) =>
+                  head !== null &&
+                  draft.add(
+                    {
+                      path: file.path,
+                      previousPath: file.previous_path,
+                      oldLine: row.oldLine,
+                      newLine: row.newLine,
+                      line: row.text,
+                      head,
+                      body,
+                    },
+                    forNow,
+                  )
+                }
                 onClose={() => closeEditor(key)}
               />
             ) : null}

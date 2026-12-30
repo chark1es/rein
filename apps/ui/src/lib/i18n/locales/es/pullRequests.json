@@ -629,6 +629,8 @@
     "toolsFailed": "No se cargó lo que puedes cambiar aquí.",
     "draft": "Borrador, aún sin enviar",
     "addToReview": "Añadir a la revisión",
+    "notStored": "El almacenamiento de este dispositivo está lleno o bloqueado, así que el comentario no se añadió. Inténtalo de nuevo o consérvalo hasta que cierres o recargues rein.",
+    "keepForNow": "Conservar hasta recargar",
     "commentOnLine": "Comentar en la línea {{line}}",
     "review": "Revisar",
     "reviewCount_one": "Revisar con {{count, number}} comentario",
