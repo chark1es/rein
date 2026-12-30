@@ -480,6 +480,23 @@ describe("git badges that come after the listing (ADR-301)", () => {
     expect(screen.getByTitle("main.ts").textContent).toBe("main.ts");
   });
 
+  it("counts from the first reading nobody confirmed, not from the last", async () => {
+    await show();
+    await send(daemon.ids.at(-1)?.id, M);
+    vi.useFakeTimers();
+    // A clean folder, read again before the time is up, over and over.
+    for (let read = 0; read < 4; read += 1) {
+      await readAgain();
+      await act(async () => vi.advanceTimersByTimeAsync(BADGES_LATE_MS / 3));
+    }
+    expect(screen.getByTitle("main.ts").textContent).toBe("main.ts");
+    // Confirmed badges start it anew.
+    await send(daemon.ids.at(-1)?.id, M);
+    await readAgain();
+    await act(async () => vi.advanceTimersByTimeAsync(BADGES_LATE_MS / 3));
+    expect(screen.getByTitle("main.ts").textContent).toBe("main.tsM");
+  });
+
   it("asks an older daemon for nothing more, and takes the badges it sends along", async () => {
     daemon.late = false;
     await show();

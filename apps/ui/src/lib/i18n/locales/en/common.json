@@ -94,5 +94,6 @@
     "hidden": "Part of rein failed to draw and was closed.",
     "partLoadFailed": "This part didn’t load.",
     "copyManual": "Copying isn’t available here. Select the text below to copy it."
-  }
+  },
+  "pressChanged": "It changed while you pressed, so nothing was done."
 }

@@ -21,6 +21,7 @@ import type {
   ForgeStackLayer,
   ForgeStackOutcome,
 } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { pushToast } from "@/lib/store/appStore";
 import type { Press } from "../reads";
@@ -131,6 +132,7 @@ export function StackDialog({
             : null;
   const ready = !merging || (rules !== null && method !== null && blocked === null);
 
+  const hold = usePress();
   const run = async () => {
     const go = press();
     if (!go) {
@@ -270,7 +272,9 @@ export function StackDialog({
               className={buttonVariants()}
               busy={busy}
               disabled={held || !ready || error !== null}
-              onClick={() => void run()}
+              {...hold.button(JSON.stringify([action, base, method, pinsOf(taken)]), {
+                onClick: () => void run(),
+              })}
             >
               <SwapLabel
                 // As wide as for the whole stack, so picking a layer never moves Cancel.

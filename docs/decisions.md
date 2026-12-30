@@ -22521,10 +22521,20 @@ workspaces to keep this feature running.
    read at once and drops the one before it. Badges are matched by client,
    workspace, folder and listing id, and wait for a listing they overtook. A
    clean folder sends none. So a folder that is read again keeps its earlier
-   badges for at most 3 s.
+   badges for at most 3 s, counted from the first reading nothing confirmed:
+   counted from the last, a folder read every few seconds would keep them.
 5. **Reviews that were not all read hold what merges, and nothing else.**
    `mayAct` got two acts of its own for that, since closing or approving does
    not rest on somebody else's approval.
+6. **Where it goes is on screen, too.** The commit and the whole push address
+   stand beside every button that pushes. A branch the daemon knows no
+   destination for is not pushed, and no detected remote stands in for it. A
+   branch made for the push must go to the place that was confirmed, since
+   `branch.<name>.pushRemote` does not come along.
+7. **A press is decided when it begins.** A browser clicks at the release, and
+   a hint can change the page in between. `usePress` (`hooks/use-press.ts`)
+   keeps what the press was about and drops it when that is another by then.
+   It is for every button that sends, approves, merges or deletes.
 
 Rejected: taking a newer status into an open question and saying so
 afterwards, because a press can already be on its way; and holding every

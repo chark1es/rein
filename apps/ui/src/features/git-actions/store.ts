@@ -463,7 +463,7 @@ export function readAgain(read: () => Promise<boolean>): () => void {
 /** What a chain needs from the person to go on, with what it was decided from. */
 export type GitQuestion =
   /** The daemon refused: the workspace is not as the person saw it. */
-  | { kind: "look" }
+  | { kind: "look"; from?: GitThreadStatus }
   | {
       kind: "message";
       action: GitChainAction;

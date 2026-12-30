@@ -14,6 +14,7 @@ import {
 import { buttonVariants } from "@/components/ui/button";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import type { ForgePrSummary } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import { hasNoActions } from "../actions/plan";
 import { ActButton } from "../SwapLabel";
 import { canClose, ROW_ACTIONS, type RowAction } from "./listActions";
@@ -178,6 +179,7 @@ function RowMenuItems({ pr, actions }: { pr: ForgePrSummary; actions: RowActions
     };
   }, [repo, number, accountId, openApi]);
 
+  const press = usePress();
   if (error !== null) return <MenuItem disabled>{error}</MenuItem>;
   if (offered === null) return <MenuItem disabled>{t("rows.reading")}</MenuItem>;
   if (offered.length === 0) return <MenuItem disabled>{t("rows.none")}</MenuItem>;
@@ -186,7 +188,9 @@ function RowMenuItems({ pr, actions }: { pr: ForgePrSummary; actions: RowActions
       key={action}
       // The button keeps the focus while an action runs; what it offers waits.
       disabled={actions.busy}
-      onSelect={() => (action === "close" ? actions.ask([pr]) : actions.act(pr, action))}
+      {...press.item(JSON.stringify([action, pr.number, pr.head_sha, pr.state]), () =>
+        action === "close" ? actions.ask([pr]) : actions.act(pr, action),
+      )}
     >
       {t(`lifecycle.${action}`)}
     </MenuItem>

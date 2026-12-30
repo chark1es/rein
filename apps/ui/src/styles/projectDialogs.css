@@ -385,7 +385,7 @@
   flex: none;
   flex-direction: column;
   gap: 10px;
-  height: 208px;
+  height: 236px;
   padding: 10px 12px;
   border-radius: 8px;
   background: var(--bg-sunk);
@@ -456,9 +456,16 @@
   font-size: 12px;
   color: var(--fg-3);
 }
+/* Which commit, and where it goes: addresses have no spaces to break at. */
+.q-git-place {
+  display: grid;
+  gap: 2px;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
 @media (pointer: coarse) {
   .q-git-status {
-    height: 264px;
+    height: 292px;
   }
   .q-git-path {
     min-height: 44px;

@@ -226,6 +226,13 @@
       "branch": "Este espacio de trabajo está ahora en otra rama, no en la que se muestra aquí. Vuelve a mirar antes de seguir.",
       "commit": "El último commit de esta rama ya no es el que se muestra aquí. Vuelve a mirar antes de seguir.",
       "remote": "Un push iría ahora a otro sitio, no al que se muestra aquí. Vuelve a mirar antes de seguir."
+    },
+    "noCommitYet": "sin commits todavía",
+    "before": "Antes: {{place}}",
+    "now": "Ahora: {{place}}",
+    "noDestination": {
+      "several": "Este espacio de trabajo tiene varios remotos y ninguno es origin, así que rein no adivina adónde va un push. Elige uno en una terminal y actualiza:",
+      "none": "Este espacio de trabajo no tiene ningún remoto, así que no hay adónde hacer push."
     }
   },
   "pullRequest": {
@@ -365,6 +372,11 @@
       "detached": "Este espacio de trabajo ya no tiene ninguna rama activa, y antes estaba en {{before}}, así que rein se detuvo.",
       "commit": "El último commit de {{branch}} ya no es el que viste, así que rein se detuvo.",
       "remote": "Un push desde {{branch}} iría ahora a otro sitio que cuando miraste, así que rein se detuvo."
+    },
+    "elsewhere": {
+      "title": "La rama nueva hace push a otro sitio",
+      "body": "Se creó {{branch}}, pero haría push a {{now}}, no a {{before}}. No se hizo ningún commit ni push.",
+      "nowhere": "ningún sitio"
     }
   },
   "guest": {

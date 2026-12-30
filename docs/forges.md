@@ -836,6 +836,12 @@ ready, the merge queue and a stack's merge are off with the reason, and
 **Retry** reads the pull request again. Everything else, such as closing,
 approving or restacking, goes on (`merge` and `mergeFromHeader` in `mayAct`).
 
+**Open PR** on the page reads what the chosen thread has checked out, shows the
+branch, the commit and the address it is pushed to, and sends them along. It
+opens only on the repository the branch is pushed to, or on the one the forge
+says that was forked from. An older daemon names no address, and then it works
+as before.
+
 `ForgeGetPrLifecycle` answers what the account can do to one pull request now,
 and `ForgeApplyPrLifecycle` does it. Neither says anything about a forge in general: the
 answer depends on the account, the repository's settings and the pull request's

@@ -88,7 +88,10 @@
     "opened": "Se abrió {{repo}}#{{number}}.",
     "failed": "No se abrió el pull request.",
     "moved": "Este hilo ya no está en {{branch}}. Elige el hilo desde el que abrir; tu texto se conserva.",
-    "movedNoThread": "Este hilo ya no está en {{branch}} y ningún otro hilo puede abrir un pull request aquí. Tu texto se conserva."
+    "movedNoThread": "Este hilo ya no está en {{branch}} y ningún otro hilo puede abrir un pull request aquí. Tu texto se conserva.",
+    "reading": "Leyendo qué se enviaría…",
+    "elsewhere": "Esta rama hace push a {{where}}, no a este repositorio, así que no se puede abrir aquí.",
+    "notRead": "No se pudo leer qué se enviaría: {{error}}"
   },
   "detail": {
     "label": "Pull request",
