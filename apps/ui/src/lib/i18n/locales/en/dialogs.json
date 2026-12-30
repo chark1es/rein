@@ -523,6 +523,8 @@
       },
       "failed": "Could not clone {{name}}",
       "failedBody": "git stopped before the clone finished.",
+      "cancelKept": "Clone cancelled",
+      "cancelKeptBody": "Files were kept in {{path}}. Save any work you need and clone into another folder.",
       "cancelFailed": "Could not cancel the clone",
       "unconfirmed": "Couldn't confirm that the clone started.",
       "reusedBody": "{{path}} already held this repository, so it was added as it is.",

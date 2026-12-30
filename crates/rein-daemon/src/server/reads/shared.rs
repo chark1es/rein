@@ -99,7 +99,7 @@ impl<T: Send + Sync + 'static> Pool<T> {
         key: Key,
         work: impl FnOnce() -> Result<T, ProtoError> + Send + 'static,
     ) -> Result<Arc<T>, ProtoError> {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        let deadline = tokio::time::Instant::now() + super::READ_WAIT;
         let (mut receive, start) = loop {
             check_effect()?;
             let available = self.available.notified();
@@ -152,7 +152,23 @@ impl<T> Drop for Registration<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn a_fifth_read_under_one_home_can_wait_for_its_turn() {
+        static READS: Pool<u32> = Pool::new(8);
+        let key = |i| Key::folder(1, PathBuf::from(format!("/home/me/repo{i}")));
+        let mut held = Vec::new();
+        for i in 0..4 {
+            assert!(READS.try_join(&key(i)).is_some());
+            held.push(Registration(&READS, key(i)));
+        }
+        let fifth = READS.read(key(4), || Ok(5));
+        tokio::pin!(fifth);
+        tokio::select! {biased; _=&mut fifth=>panic!("passed the group limit"), _=tokio::time::sleep(std::time::Duration::from_secs(1))=>{}}
+        drop(held);
+        assert_eq!(*fifth.await.unwrap(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn duplicate_reads_share_a_worker_and_a_blocked_drive_cannot_fill_the_pool() {
         static POOL: Pool<u32> = Pool::new(2);
         let key = |path: &str| Key::folder(1, PathBuf::from(path));

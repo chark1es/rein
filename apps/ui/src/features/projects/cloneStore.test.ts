@@ -701,6 +701,22 @@ describe("background clones", () => {
     expect(toasts.pushToast).not.toHaveBeenCalled();
   });
 
+  it("names the unfinished checkout once when cancelling leaves files", async () => {
+    request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
+    await startClone({ url: "acme/api", parent: null, folder: null });
+    const stopped = clone({
+      state: "cancelled",
+      path: "/work/api",
+      error: { code: "conflict", message: "unfinished", hint: null },
+    });
+    applyClone(stopped, "local");
+    applyClone(stopped, "local");
+    expect(toasts.pushToast).toHaveBeenCalledTimes(1);
+    expect(toasts.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ description: expect.stringContaining("/work/api") }),
+    );
+  });
+
   it("never steps back from an ending to a late progress frame", () => {
     applyClone(clone({ state: "cancelled" }), "local");
     applyClone(clone({ stage: "receiving", stage_percent: 50 }), "local");

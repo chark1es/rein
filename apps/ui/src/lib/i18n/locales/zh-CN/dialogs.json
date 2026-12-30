@@ -517,6 +517,8 @@
       },
       "failed": "无法克隆 {{name}}",
       "failedBody": "git 在克隆完成前停止了。",
+      "cancelKept": "已取消克隆",
+      "cancelKeptBody": "文件已保留在 {{path}}。请保存需要的内容，然后克隆到其他文件夹。",
       "cancelFailed": "无法取消克隆",
       "unconfirmed": "无法确认克隆是否已开始。",
       "reusedBody": "{{path}} 中已有这个仓库，因此直接添加了它。",
