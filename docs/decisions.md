@@ -23204,12 +23204,23 @@ hold, buttons that did nothing.
 - **What is asked has to be readable.** The browser is asked what lies at nine points of the command's visible
   part. It does not matter what covers it. A browser that cannot say gets no chord and no palette command. A
   plan is shown as it was written until the code that draws it is there.
+- **A command longer than its box is approved by key only once all of it was scrolled into view.** Its box
+  shades its lower edge for as long as there is more below; the shade is a background, so nothing moves and no
+  script decides when. What was in view is kept as ranges, so a jump to the end does not count what it passed.
+  The chord and the palette's Approve wait for the last line. Deny never waits, and the card's own Approve
+  button works as before: whoever aims at it has the shaded edge right above it.
 - **An answer is decided when its press begins** (`usePress`, ADR-301), also when its card has given way to
   another by the release. The approval's card, a question's choices, a guest's message, a shared tool's card and
   the phone's sheet use it, and so do the other answers: a waiting device, an outside agent's sign-in, an app's
-  or a secret's request, a queued message and Resume now. The answer's own words, and whether it could be given,
+  or a secret's request, a queued message, Resume now, a workflow's question and the review of `rein.json`, whose
+  command can change under its name. The answer's own words, and whether it could be given,
   are part of what a press is about. A saved copy's buttons are replaced once the thread was read, and neither the focus
   nor a held key goes over to the new ones.
+- **Send, Save and Stop share a spot, not a press.** A press there is for what the button did, for the draft, its
+  files and chips, and for the turn. Saving a queued message is a button of its own, so a held Space ends with it.
+  Send and Stop stay one element, which keeps the focus as turns come and go. Typing goes on the same draft: a
+  phone's keyboard may correct a word as Send is touched. With Enter for new lines, Cmd/Ctrl+Shift+Enter is the
+  draft's for as long as there is anything to send, files and chips included.
 - **Two guards for a held key, each for what the other leaves.** `keepFocus` drops the repeats of a key that was
   pressed on something else, on every control and field. `usePress` makes one press of a key held on the same
   button, which `keepFocus` lets repeat, as a browser does.
@@ -23220,8 +23231,9 @@ hold, buttons that did nothing.
   OpenCode and ACP agents nobody can say. There, and while a session may still be starting, the looser mode is
   named until the turn is over. That can be too careful, never too reassuring.
 - **Every summary counts, not only the last.** They are noted as they are folded in, before a flush keeps only the
-  newest one: while a window sleeps, a thread can go to Full access and back. A page of a slow read never puts an
-  older summary in place of one that came meanwhile. When a snapshot stands in for what was missed, a turn that
+  newest one: while a window sleeps, a thread can go to Full access and back. The summary a slow read
+  carries is used only if none came by itself meanwhile: the daemon takes it before it reads the journal, so the
+  read's cursor says nothing about its age. When a snapshot stands in for what was missed, a turn that
   ran through the gap may have any mode: the control says "Maybe Full access", which claims neither.
 - **A re-run names its commit.** `ForgeRerunChecks.expected_head` is optional, and `ForgeChecks.rerun.at_head`
   says that the daemon reads it. An older daemon is asked as before, and the page says that the newest commit
@@ -23237,6 +23249,8 @@ hold, buttons that did nothing.
   shown. That needs the daemon: an optional `turn_runtime_mode` in `ThreadSummary`, the mode the session of the
   running turn really has (`session_settings.runtime_mode`, clamped by the turn's ceiling), absent while no turn
   runs. With it the guesses for OpenCode and ACP agents would go as well.
+- A queued message that another device changed can still be sent from here before this device has read the
+  change. `QueueAction` names the message, not its version; the daemon has to compare one.
 - A project's issue tracker can still change between the last check and the creation of an issue. The daemon has
   to compare: `LinearCreateIssue` would carry an optional `expected` with `account_id` and `team_id`,
   `JiraCreateIssue` one with `account_id` and the project's id, each checked against the mapping that is used,
