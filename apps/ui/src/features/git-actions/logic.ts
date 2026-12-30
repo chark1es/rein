@@ -669,8 +669,8 @@ export function placeKey(status: GitThreadStatus | null): string {
 }
 
 /**
- * The changes a commit of everything would take, as one string. A file more
- * while a button is held down is one nobody pressed for.
+ * Compare the whole lists, including each digest for paths past the cap.
+ * A file added while a button is held down is one nobody pressed for.
  */
 export function changesKey(status: GitThreadStatus | null): string {
   return JSON.stringify(

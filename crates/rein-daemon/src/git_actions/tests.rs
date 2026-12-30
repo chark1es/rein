@@ -226,6 +226,22 @@ fn branch_preflight_never_walks_files_and_empty_remotes_skip_push_config() {
 }
 
 #[test]
+fn a_cut_status_compares_names_and_kinds_beyond_the_visible_paths() {
+    let status = |last: &[u8]| {
+        let mut names = b"M\0file\0".repeat(MAX_GIT_PATHS);
+        names.extend_from_slice(last);
+        name_status_changes(names, true)
+    };
+    let first = status(b"M\0last\0");
+    for other in [status(b"M\0next\0"), status(b"D\0last\0")] {
+        assert_eq!(first.paths, other.paths);
+        assert_eq!(first.count, other.count);
+        assert_ne!(first.digest, other.digest);
+    }
+    assert_ne!(status(b"R100\0old\0last\0"), status(b"R100\0other\0last\0"));
+}
+
+#[test]
 fn status_counts_staged_unstaged_and_untracked_paths() {
     let repo = Repo::new();
     repo.write("a.txt", "staged\n");
@@ -4337,7 +4353,7 @@ fn working_tree_reads_match_porcelain_diff() {
                 .output()
                 .expect("git");
             assert!(output.status.success());
-            name_status_paths(output.stdout)
+            name_status_changes(output.stdout, false).paths
         };
         let mut want_changes = porcelain(&[
             "diff",
@@ -4415,7 +4431,7 @@ fn working_tree_reads_follow_renames_and_always_show_moved_gitlinks() {
     std::fs::rename(repo.path().join("long.txt"), repo.path().join("moved.txt")).expect("move");
     repo.git(&["add", "-N", "moved.txt"]);
     git::hold_swaps(repo.path());
-    let porcelain = |args: &[&str]| name_status_paths(repo.try_git(args).stdout);
+    let porcelain = |args: &[&str]| name_status_changes(repo.try_git(args).stdout, false).paths;
     let unstaged = || status_blocking(repo.path()).expect("status").unstaged.paths;
 
     let default = unstaged();

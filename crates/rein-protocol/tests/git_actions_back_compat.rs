@@ -194,6 +194,26 @@ fn an_older_git_request_has_no_pinned_target_or_fallback() {
 }
 
 #[test]
+fn only_a_cut_list_has_a_digest_and_older_lists_still_parse() {
+    use rein_protocol::{GitChangeSet, MAX_GIT_PATHS};
+
+    let older = serde_json::json!({ "count": 101, "paths": ["a"], "truncated": true });
+    let list: GitChangeSet = serde_json::from_value(older).expect("an older list parses");
+    assert!(list.digest.is_none());
+
+    let paths = (0..MAX_GIT_PATHS).map(|i| format!("file-{i}"));
+    let full = serde_json::to_value(GitChangeSet::new(paths.clone())).expect("a full list");
+    assert!(full.get("digest").is_none());
+    let cut = GitChangeSet::new(paths.chain(["last".to_owned()]));
+    let reply = serde_json::to_value(&cut).expect("a cut list");
+    assert!(reply["digest"].is_string());
+    assert_eq!(
+        serde_json::from_value::<GitChangeSet>(reply).expect("round trip"),
+        cut
+    );
+}
+
+#[test]
 fn a_split_remote_can_be_reported_separately_from_unknown_counts() {
     let older = serde_json::json!({
         "remote": "origin",

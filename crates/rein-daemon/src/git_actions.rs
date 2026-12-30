@@ -1539,7 +1539,7 @@ fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitAc
                     STATUS_TIMEOUT,
                 )?;
                 let staged_renames = name_status_renames(&staged);
-                let staged = name_status_paths(staged);
+                let staged = name_status_changes(staged, true);
                 // Plumbing through a refreshed private index: porcelain `git diff` saves
                 // its stat refresh under `index.lock` even with optional locks off, and
                 // an agent's `git add` or `commit` then fails on that lock (ADR-207).
@@ -1562,24 +1562,30 @@ fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitAc
                             index.remaining(),
                         )
                         .map_err(GitActionError::Git)?;
-                        git::content_changes(workspace, index, &raw)
-                            .into_iter()
-                            .filter_map(|record| utf8_path(&record.path))
-                            .collect()
+                        GitChangeSet::from_changes(
+                            git::content_changes(workspace, index, &raw)
+                                .into_iter()
+                                .filter_map(|record| {
+                                    Some((record.status, utf8_path(&record.path)?, None))
+                                }),
+                        )
                     }
-                    None => name_status_paths(git_bytes(
-                        workspace,
-                        &[
-                            "-c",
-                            "diff.autoRefreshIndex=false",
-                            "diff",
-                            "--ignore-submodules=dirty",
-                            "--relative",
-                            "--name-status",
-                            "-z",
-                        ],
-                        STATUS_TIMEOUT,
-                    )?),
+                    None => name_status_changes(
+                        git_bytes(
+                            workspace,
+                            &[
+                                "-c",
+                                "diff.autoRefreshIndex=false",
+                                "diff",
+                                "--ignore-submodules=dirty",
+                                "--relative",
+                                "--name-status",
+                                "-z",
+                            ],
+                            STATUS_TIMEOUT,
+                        )?,
+                        false,
+                    ),
                 };
                 drop(read_index);
 
@@ -1634,8 +1640,8 @@ fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitAc
             upstream,
             ahead,
             behind,
-            staged: GitChangeSet::new(staged),
-            unstaged: GitChangeSet::new(unstaged),
+            staged,
+            unstaged,
             untracked: GitChangeSet::new(untracked),
             operation,
             push_target,
@@ -2075,23 +2081,23 @@ fn parse_ahead_behind(value: &str) -> Option<(u32, u32)> {
 
 /// Paths from `git diff --name-status -z`, taking the current path of a
 /// rename or copy.
-fn name_status_paths(output: Vec<u8>) -> Vec<String> {
+fn name_status_changes(output: Vec<u8>, staged: bool) -> GitChangeSet {
     let mut records = output
         .split(|byte| *byte == 0)
         .filter(|record| !record.is_empty());
-    let mut paths = Vec::new();
-    while let Some(status) = records.next() {
-        let renamed = matches!(status.first(), Some(b'R' | b'C'));
-        if renamed {
-            let _previous = records.next();
+    GitChangeSet::from_changes(std::iter::from_fn(|| {
+        while let Some(status) = records.next() {
+            let kind = status[0];
+            let previous = match kind {
+                b'R' | b'C' => records.next().filter(|_| staged && kind == b'R'),
+                _ => None,
+            };
             if let Some(path) = records.next().and_then(utf8_path) {
-                paths.push(path);
+                return Some((kind, path, previous));
             }
-        } else if let Some(path) = records.next().and_then(utf8_path) {
-            paths.push(path);
         }
-    }
-    paths
+        None
+    }))
 }
 
 /// The renames in `git diff --name-status -z`, as many as a status lists
