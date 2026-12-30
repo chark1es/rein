@@ -1160,6 +1160,11 @@ impl ProjectService {
     }
 }
 
+// JavaScript trim includes BOM, and Rust additionally recognizes NEL.
+fn workspace_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
 /// Older clients trim workspace keys. Refuse ambiguous roots before
 /// browsing or registering them, including aliases and trailing separators.
 fn picker_path(path: &Path) -> Result<(), ProtoError> {
@@ -1172,13 +1177,13 @@ fn picker_path(path: &Path) -> Result<(), ProtoError> {
     let trimmed = path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.trim_end() != name);
+        .is_some_and(|name| name.trim_end_matches(workspace_space) != name);
     // Windows may normalize intermediate segments as well. A space inside
     // a POSIX path does not change the key of a nested project.
     let windows_alias = cfg!(windows) && path.components().any(|c| {
         matches!(c,Component::Normal(name) if name.to_str().is_some_and(|name|name.ends_with([' ','.'])))
     });
-    if raw.trim_start() != raw || trimmed || windows_alias {
+    if raw.trim_start_matches(workspace_space) != raw || trimmed || windows_alias {
         return Err(invalid(
             "This path contains a folder name that could open a different folder.",
             "Choose a folder without trailing spaces or a Windows trailing dot.",
@@ -1620,7 +1625,7 @@ fn segment(name: &str) -> Result<&str, ProtoError> {
         (components.next(), components.next()),
         (Some(Component::Normal(_)), None)
     );
-    if name.trim() != name
+    if name.trim_matches(workspace_space) != name
         || name.is_empty()
         || !single
         || name.starts_with('-')
@@ -3034,7 +3039,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let projects = service(data.path(), home.path());
-        for name in ["app", "app "] {
+        for name in ["app", "app ", "app\u{feff}", "app\u{85}"] {
             std::fs::create_dir(home.path().join(name)).unwrap();
         }
         std::os::unix::fs::symlink(home.path().join("app "), home.path().join("alias")).unwrap();
@@ -3049,6 +3054,8 @@ mod tests {
         for path in [
             spaced.path.as_str(),
             "~/app ",
+            "~/app\u{feff}",
+            "~/app\u{85}",
             "~/app /",
             "~/app /.",
             "~/alias",
