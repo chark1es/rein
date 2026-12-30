@@ -505,7 +505,9 @@ pub enum WakeError {
 #[async_trait]
 pub trait PrWakeSink: Send + Sync {
     /// A row for the person. This must never start an agent turn.
-    async fn watch_notice(&self, _thread: &ThreadId, _message: String) {}
+    async fn watch_notice(&self, _thread: &ThreadId, _message: String) -> bool {
+        false
+    }
 
     /// The thread's title, or `None` when it does not exist.
     async fn thread_title(&self, thread_id: &ThreadId) -> Option<String>;
@@ -629,7 +631,7 @@ impl ThreadWakeSink {
 
 #[async_trait]
 impl PrWakeSink for ThreadWakeSink {
-    async fn watch_notice(&self, thread: &ThreadId, message: String) {
+    async fn watch_notice(&self, thread: &ThreadId, message: String) -> bool {
         let notice = Event::Error {
             thread_id: Some(thread.clone()),
             message,
@@ -638,7 +640,9 @@ impl PrWakeSink for ThreadWakeSink {
         };
         if let Err(error) = self.manager.append_wire_only(thread, vec![notice]).await {
             tracing::warn!(%error, "could not append PR watch notice");
+            return false;
         }
+        true
     }
 
     fn records_receipts(&self) -> bool {
@@ -2632,25 +2636,34 @@ impl PrLinkService {
             Err(error @ PrSourceError::IncompleteReviews) => {
                 self.record_outage(key, &error.message());
                 for thread in self.drop_inactive(key, generations).await {
+                    let current = |watch: &ThreadWatch| {
+                        generations.get(thread.as_str()) == Some(&watch.generation)
+                    };
                     let notify = self
                         .lock_watches()
                         .prs
-                        .get_mut(key)
-                        .and_then(|pr| pr.watchers.get_mut(thread.as_str()))
-                        .is_some_and(|watch| {
-                            if generations.get(thread.as_str()) != Some(&watch.generation)
-                                || watch.seen.review_gap
-                            {
-                                return false;
-                            }
-                            watch.seen.review_gap = true;
-                            true
-                        });
-                    if notify {
-                        self.sink.watch_notice(&thread, format!(
-                            "The watch on {}#{} cannot read all reviews. It will miss changes, including failed checks, until it can read them again.",
-                            key.repo.full_name(), key.number
-                        )).await;
+                        .get(key)
+                        .and_then(|pr| pr.watchers.get(thread.as_str()))
+                        .is_some_and(|watch| current(watch) && !watch.seen.review_gap);
+                    if !notify {
+                        continue;
+                    }
+                    let message = format!(
+                        "The watch on {}#{} cannot read all reviews. Changes, including failed checks, may go unreported while it retries.",
+                        key.repo.full_name(),
+                        key.number
+                    );
+                    // The poll lease serializes notices for this PR. Record
+                    // delivery only if the same watch survived the append.
+                    if self.sink.watch_notice(&thread, message).await
+                        && let Some(watch) = self
+                            .lock_watches()
+                            .prs
+                            .get_mut(key)
+                            .and_then(|pr| pr.watchers.get_mut(thread.as_str()))
+                        && current(watch)
+                    {
+                        watch.seen.review_gap = true;
                     }
                 }
                 return Vec::new();
@@ -5009,6 +5022,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct MockSink {
         notices: Mutex<Vec<String>>,
+        fail_notice: Mutex<bool>,
         damaged: Mutex<HashSet<ThreadId>>,
         active: Mutex<HashSet<String>>,
         titles: Mutex<HashMap<String, String>>,
@@ -5128,8 +5142,12 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl PrWakeSink for MockSink {
-        async fn watch_notice(&self, _thread: &ThreadId, message: String) {
+        async fn watch_notice(&self, _thread: &ThreadId, message: String) -> bool {
+            if std::mem::take(&mut *self.fail_notice.lock().unwrap()) {
+                return false;
+            }
             self.notices.lock().unwrap().push(message);
+            true
         }
 
         fn quarantined(&self, id: &ThreadId) -> bool {
@@ -6507,7 +6525,11 @@ pub(crate) mod tests {
                 }],
             );
         });
+        *sink.fail_notice.lock().unwrap() = true;
         service.poll_once().await;
+        assert!(sink.notices.lock().unwrap().is_empty());
+        service.poll_once().await;
+        service.clear_pause(&repo(), 7);
         service.poll_once().await;
         {
             let notices = sink.notices.lock().unwrap();
