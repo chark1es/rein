@@ -686,6 +686,9 @@ function NotificationsForm() {
     linkedMachineCount,
   });
   const relayPresence = hostOffline.kind === "available";
+  // Signed in, and the account has not said which computers it links: the row
+  // stands, off, since most accounts have one. It never pushes the rest down.
+  const presencePending = signedIn && linkedSupported === null;
   const pageUnavailable = useBrowserNotificationsUnavailable();
   const [permission, setPermission] = useState<NotificationPermissionState | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -813,9 +816,10 @@ function NotificationsForm() {
     }
   };
 
-  const rows = relayPresence
-    ? NOTIFICATION_ROWS
-    : NOTIFICATION_ROWS.filter((row) => row !== "hostOffline");
+  const rows =
+    relayPresence || presencePending
+      ? NOTIFICATION_ROWS
+      : NOTIFICATION_ROWS.filter((row) => row !== "hostOffline");
   const availabilityNote = deviceAvailabilityNote(device);
   const deviceOn = device?.enabled === true && device.permission === "granted";
   // A Connect server that cannot mute them sends every finished turn.
@@ -844,6 +848,7 @@ function NotificationsForm() {
                   <Toggle
                     checked={displayedNotificationSetting(permission, settings[row])}
                     label={t(`notifications.rows.${row}.label`)}
+                    disabled={row === "hostOffline" && !relayPresence}
                     onChange={(next) => void change(row, next)}
                   />
                 )}
@@ -900,12 +905,14 @@ function NotificationsForm() {
             />
           </div>
         </div>
-        <p className="q-field-note q-muted">{agentAlertsAvailabilityText(daemonPaired)}</p>
+        {/* What failed takes the note's place: it is about the same switch. */}
         {agentAlerts.error ? (
           <p className="q-field-note" role="alert" style={{ color: "var(--danger)" }}>
             {agentAlerts.error}
           </p>
-        ) : null}
+        ) : (
+          <p className="q-field-note q-muted">{agentAlertsAvailabilityText(daemonPaired)}</p>
+        )}
         {alertsShell ? (
           <>
             <div className="q-field">
@@ -1220,13 +1227,14 @@ const FORMS: Record<string, () => React.ReactNode> = {
       <AutoSettleSettings />
       <RestartSettings />
       <KeepAwakeSettings />
-      <HistorySpaceSettings />
       <SubagentLimitSettings />
       <SuggestionSettings />
       <SnoozeOptionsSettings />
       <SidebarThreadSettings />
       <ThreadRowSettings />
       <ArchivedThreads />
+      {/* Last: it shows only once a computer says it has room to give back. */}
+      <HistorySpaceSettings />
     </ThreadSettings>
   ),
   // One page title (the proxy form owns it) and one column: text generators
@@ -1305,7 +1313,8 @@ export function SettingsPage({ section }: { section?: string | undefined }) {
           <span />
         </div>
       ) : null}
-      <div className="q-page">
+      {/* Keyed: another section starts at its own top, not where the last was left. */}
+      <div key={key} className="q-page">
         <ChipSelectAlign value="end">
           {scoped ? (
             <>
