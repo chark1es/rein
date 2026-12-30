@@ -1822,8 +1822,20 @@ async fn a_pending_device_is_admitted_only_after_the_host_confirms() {
     // An explicit stale id still wins over the newly read card.
     let refused = admin.request(decide(true, Some(shown))).await.unwrap_err();
     assert_eq!(refused.code, rein_protocol::ProtoErrorCode::Conflict);
+    // The replacement poll may still be on its way to an older app.
+    // Further polls of the same replacement must not clear that ambiguity.
+    admin
+        .request(ClientRequest::PairingConfirmations)
+        .await
+        .unwrap();
+    for confirm in [true, false] {
+        let refused = admin.request(decide(confirm, None)).await.unwrap_err();
+        assert_eq!(refused.code, rein_protocol::ProtoErrorCode::Conflict);
+        assert!(devices.is_pending(&phone_key));
+        assert!(!service.is_allowed(&phone_key));
+    }
     match admin
-        .request(decide(true, None))
+        .request(decide(true, confirmations[0].confirmation_id.clone()))
         .await
         .expect("confirm the pairing")
     {

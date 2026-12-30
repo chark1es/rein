@@ -22811,8 +22811,10 @@ expire and a restarted daemon still has to verify the keys it read from disk.
   On failure keep only access both states permit. Record removals in the sidecar,
   preserving independent direct pairings. A confirmation belongs to one device
   and key together. The registry checks the returned confirmation ID under
-  its write lock. For an older app, approval requires the key last shown on
-  that connection. Rejection remains available without a prior read.
+  its write lock. An older app can approve only a key shown on that
+  connection. Once two keys have appeared for the same device, a decision
+  requires an explicit ID for the rest of the connection. Empty polls do
+  not erase that history. Rejection remains available without a prior read.
 - Group overlapping hello reports by account. One worker takes the account lock
   once per transaction, checks the daemon binding and repairs missing and expired
   links. Reports arriving during that transaction get a fresh pass. Publish changes

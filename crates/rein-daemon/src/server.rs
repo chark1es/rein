@@ -1798,8 +1798,9 @@ impl TunnelAck {
 struct Connection {
     state: AppState,
     hello_done: bool,
-    // Last cards returned on this connection, for apps predating confirmation_id.
-    pairing_cards: HashMap<String, String>,
+    // A legacy answer can identify only a device. None means that this
+    // connection has seen more than one key for it, even across empty polls.
+    pairing_cards: HashMap<String, Option<String>>,
     topics: Arc<RwLock<Vec<Topic>>>,
     ready: Arc<AtomicBool>,
     last_seq: Arc<AtomicU64>,
@@ -3339,12 +3340,18 @@ impl Connection {
                 }
                 ClientRequest::PairingConfirmations => {
                     let confirmations = self.state.devices.pending_confirmations();
-                    self.pairing_cards = confirmations
-                        .iter()
-                        .filter_map(|card| {
-                            Some((card.device_id.clone(), card.confirmation_id.clone()?))
-                        })
-                        .collect();
+                    for card in &confirmations {
+                        if let Some(first) = self.pairing_cards.get_mut(&card.device_id) {
+                            if *first != card.confirmation_id {
+                                *first = None;
+                            }
+                        } else if self.pairing_cards.len() < 256 {
+                            // Bound the legacy cache without ever forgetting ambiguity.
+                            // Explicit IDs need no cache entry.
+                            self.pairing_cards
+                                .insert(card.device_id.clone(), card.confirmation_id.clone());
+                        }
+                    }
                     Ok(ResponseBody::PairingConfirmations { confirmations })
                 }
                 ClientRequest::ConfirmPairing {
@@ -3356,12 +3363,23 @@ impl Connection {
                         .state
                         .devices
                         .grants_before(self.state.devices.key_for_device(device_id.as_str()));
-                    let expected = match (confirmation_id.as_deref(), confirm) {
-                        (None, true) => self
-                            .pairing_cards
-                            .get(device_id.as_str())
-                            .map(String::as_str),
-                        (id, _) => id,
+                    let expected = match confirmation_id.as_deref() {
+                        Some(id) => Some(id),
+                        None => match self.pairing_cards.get(device_id.as_str()) {
+                            Some(Some(first)) => Some(first.as_str()),
+                            Some(None) => {
+                                return Some(refused(
+                                    timer,
+                                    id,
+                                    ProtoError::new(
+                                        ProtoErrorCode::Conflict,
+                                        "The pairing key for this device has changed",
+                                        "Reconnect or update the app and compare the digits again",
+                                    ),
+                                ));
+                            }
+                            None => None,
+                        },
                     };
                     let (decided, persisted) = match self.state.devices.decide_pending(
                         device_id.as_str(),
