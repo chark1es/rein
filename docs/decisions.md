@@ -22507,6 +22507,45 @@ them. Overload can return a retryable refusal. Workspace hints are best effort,
 so focus and manual refresh remain available. The daemon need not poll idle
 workspaces to keep this feature running.
 
+## ADR-303: Share reconnect work without carrying access across sessions
+
+**Status:** accepted. Extends ADR-097 and ADR-290.
+
+### Context
+
+After a relay restart several computers on one account can reconnect together. Each
+hello checked every account link, and each device in a snapshot caused a separate
+rewrite of the daemon's encrypted registry. Even when the lists agree, links can
+expire and a restarted daemon still has to verify the keys it read from disk.
+
+### Decision
+
+- Reconcile a snapshot under the current session's ownership, in one candidate
+  registry. Compare durable fields after normalizing scopes. Reapply verification
+  on every snapshot and replace the file once if it changed or needs a retry.
+  On failure keep only access both states permit. Record removals in the sidecar,
+  preserving independent direct pairings. A confirmation belongs to one device
+  and key together.
+- Group overlapping hello reports by account. One worker takes the account lock
+  once per transaction, checks the daemon binding and repairs missing and expired
+  links. Reports arriving during that transaction get a fresh pass. Publish changes
+  after commit. Queue the connected audit before reading frames and drain the same
+  queue before recording the disconnect.
+- Authenticate the socket and recheck its credential after registration. Each open
+  still checks its own authority. An approved daemon can fetch the peer list and
+  keys together. The ordinary list response from an older relay tells it to fetch
+  the keys separately.
+- Reserve a file-backed journal reader before taking the append lock. Read the
+  head under the lock so the boundary with live events still follows commit order.
+
+### Consequences
+
+An isolated hello still repairs the account. A database outage can delay that work
+and audit delivery. Presence updates use bounded batches and discard failed batches
+so newer heartbeats can take their place. Replay still reads SQLite, which already
+accounts for pruning, journal replacement and filtered gaps. No new persistent
+index, schema migration or coordinated relay and daemon release is required.
+
 ## ADR-304: The shells bound the wait for a usable first screen
 
 **Status** Accepted. Extends ADR-120, ADR-221 and ADR-261.
@@ -22537,6 +22576,38 @@ content, and a broken interface update may never draw at all.
   interactive dismissal and floating keyboards. The existing inset and viewport rules remain
   the fallback and own the settled layout.
 
+## ADR-305: A launch owns its permit while the system starts the process
+
+**Status:** accepted. Extends ADR-140 and ADR-227.
+
+### Context
+
+Checking a working directory and starting a child can wait on a disconnected
+mount. Cancelling the async task cannot interrupt a system call already in
+progress. Releasing its launch permit at that point would let a CLI update
+replace the executable during the launch.
+
+### Decision
+
+Run these operations on Tokio's blocking pool. Allow eight concurrent
+starts. A call still blocked after one second gives up its normal slot so
+a healthy folder can proceed. Cap all outstanding calls at sixteen, including
+stalled ones. Wait at most three seconds for a slot and fifteen seconds for
+each operation. Keep handshakes and retry waits outside these limits.
+
+Pass the thread family to the worker. A worker takes a reference to the
+update permit just before it can launch a child, including for native forks.
+A folder check has no way to launch a child and needs no such reference.
+
+### Consequences
+
+Sixteen stuck system calls still prevent new launches. The caller gets an
+error explaining the wait and can try again. Cancelling or timing out the
+caller closes the result channel. A late child loses its owner and is
+terminated under the usual process supervision. For ACP, a guard explicitly
+kills the client until a session takes over because the reader and supervisor
+also hold the transport.
+
 ## ADR-306: Rewritten files keep the lines that survived
 
 **Status:** accepted.
@@ -22565,6 +22636,42 @@ An ambiguous diff within the original budget can need a second search. If the ca
 alone exceed the budget, both sides still count the whole middle as replaced. The shared
 fixture covers both limits. The wire format stays the same. With different versions, a
 file list can report a different total from the IDE bar, which counts the displayed diff.
+
+## ADR-308: Bound conversation import by decoded work and visible history
+
+**Status:** accepted.
+
+### Context
+
+A short exchange can contain thousands of progress and accounting records.
+A Codex rewind can refer to a compressed rollout by an offset in its original
+JSON Lines data. Neither the number of metadata records nor the size of the
+compressed file measures the history a person asked to keep.
+
+### Decision
+
+Stream metadata and turn boundaries in order. Count message records against
+the 100,000 record allowance and cap all input at one million lines per
+conversation. Keep the existing line, retained text and message limits.
+Charge decoded bytes, including rewind history, to the 4 GiB project budget.
+
+Use the host's optional `zstd` through the daemon's supervised process tree.
+Pass the open file on stdin and limit the decoder window and lifetime.
+Check the final exit status even when a rewind uses only a prefix. A failed
+read cannot claim the source. The next batch gives untried files priority
+over unchanged files that failed, while still allowing those files to retry.
+
+### Consequences
+
+Plain transcripts work without a decoder. A compressed ancestor may need
+decoding past the requested prefix to validate the frame. The daemon keeps
+only bounded retry hints in memory. These hints never decide identity.
+
+Named imports remain snapshots. A session ID alone cannot establish that a
+later transcript extends the saved one. Repeated text, redaction, the moving
+200-message window and local turns make matching by message text ambiguous.
+Appending safely would require a durable source position and revision, a
+check under the thread lock and an atomic update of both history and position.
 
 ## ADR-309: Unsaved IDE work is kept on the device, as the person's words
 

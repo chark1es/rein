@@ -5,6 +5,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
+  keepsSpeechLocal: true,
   toSpeechWav: vi.fn<(recording: Blob) => Promise<Blob>>(),
   uploads: [] as Array<{
     file: File;
@@ -14,7 +15,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: mocks.request }),
+  getClient: () => ({ request: mocks.request, keepsSpeechLocal: mocks.keepsSpeechLocal }),
 }));
 
 vi.mock("../localSpeech/wav", () => ({ toSpeechWav: mocks.toSpeechWav }));
@@ -120,6 +121,7 @@ beforeEach(() => {
   (globalThis as { MediaRecorder?: unknown }).MediaRecorder = FakeRecorder;
   FakeRecorder.last = null;
   mocks.request.mockReset();
+  mocks.keepsSpeechLocal = true;
   mocks.request.mockResolvedValue({ type: "ack" });
   mocks.toSpeechWav.mockReset();
   mocks.uploads.length = 0;
@@ -453,6 +455,40 @@ describe("a recording the host transcribes", () => {
           failure: null,
         },
       });
+    });
+
+    it("requires local transcription through a settings change and retry", async () => {
+      mocks.toSpeechWav.mockResolvedValue(new Blob(["wav"], { type: "audio/wav" }));
+      mocks.request.mockRejectedValueOnce(new Error("lost connection"));
+      const out = callbacks();
+      const session = startDictation("host", "en", out);
+      await settle();
+      resetLocalSpeechForTests();
+      session.finish();
+      await settle();
+      mocks.uploads[0]?.resolve({ id: "first" });
+      await settle();
+      const recording = out.onFailure.mock.calls[0]?.[0].recording;
+      expect(recording).toBeInstanceOf(Blob);
+      retryTranscription(recording, callbacks());
+      await settle();
+      mocks.uploads[1]?.resolve({ id: "second" });
+      await settle();
+      for (const blob of ["first", "second"]) {
+        expect(mocks.request).toHaveBeenCalledWith(
+          { type: "transcribe_audio", blob, local_only: true },
+          expect.anything(),
+        );
+      }
+    });
+
+    it("does not upload local audio to an older host", async () => {
+      mocks.keepsSpeechLocal = false;
+      const out = callbacks();
+      retryTranscription(new Blob(["audio"]), out);
+      await settle();
+      expect(mocks.uploads).toHaveLength(0);
+      expect(out.onFailure).toHaveBeenCalledOnce();
     });
 
     it("uploads the WAV made from the recording", async () => {

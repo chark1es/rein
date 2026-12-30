@@ -883,8 +883,42 @@ const REVOKED_SWEEP_BATCH: i64 = 500;
 pub struct Store {
     pub(crate) pool: PgPool,
     relinked: std::sync::Arc<Relinked>,
+    hellos: std::sync::Arc<HelloBatches>,
     new_sign_ins: std::sync::Arc<NewSignIns>,
     revoked_families: std::sync::Arc<RevokedFamilies>,
+}
+
+/// One current socket per daemon may be waiting here. Its log writer
+/// waits for completion before submitting another change of capability.
+#[derive(Debug)]
+struct HelloReport {
+    machine: Uuid,
+    daemon: Uuid,
+    enabled: bool,
+    done: tokio::sync::oneshot::Sender<bool>,
+}
+
+#[derive(Debug, Default)]
+struct HelloBatches(std::sync::Mutex<std::collections::HashMap<Uuid, Vec<HelloReport>>>);
+
+impl HelloBatches {
+    // An entry, even empty, means a worker is running for this account.
+    fn enqueue(&self, user: Uuid, report: HelloReport) -> bool {
+        let mut pending = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let start = !pending.contains_key(&user);
+        pending.entry(user).or_default().push(report);
+        start
+    }
+
+    fn next(&self, user: Uuid) -> Option<Vec<HelloReport>> {
+        let mut pending = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let batch = pending.get_mut(&user)?;
+        if batch.is_empty() {
+            pending.remove(&user);
+            return None;
+        }
+        Some(std::mem::take(batch))
+    }
 }
 
 /// Session families revoked in a committed transaction, waiting for the
@@ -1009,6 +1043,7 @@ impl Store {
         Self {
             pool,
             relinked: std::sync::Arc::default(),
+            hellos: Default::default(),
             new_sign_ins: std::sync::Arc::default(),
             revoked_families: std::sync::Arc::default(),
         }
@@ -1645,7 +1680,7 @@ impl Store {
                 "that device is not waiting for approval",
             ));
         }
-        let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
+        let relinked = reconcile_account_links_locked(&mut tx, user_id).await?;
         tx.commit().await?;
         self.relinked.mark(relinked);
         Ok(())
@@ -2134,7 +2169,7 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
+        let relinked = reconcile_account_links_locked(&mut tx, user_id).await?;
         tx.commit().await?;
         self.relinked.mark(relinked);
         Ok(AccountRemoval {
@@ -3124,33 +3159,92 @@ impl Store {
     /// hello, and links or unlinks the account's devices to match, under the
     /// account's link lock. Returns whether the answer changed.
     pub async fn set_machine_account_links(&self, machine_id: Uuid, on: bool) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
-        let Some(user_id) =
-            sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM machines WHERE id = $1")
-                .bind(machine_id)
-                .fetch_optional(&mut *tx)
-                .await?
+        let Some((user, Some(daemon))) = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
+            "SELECT user_id, daemon_device_id FROM machines WHERE id = $1",
+        )
+        .bind(machine_id)
+        .fetch_optional(&self.pool)
+        .await?
         else {
             return Ok(false);
         };
-        lock_account_links(&mut tx, user_id).await?;
-        let changed = sqlx::query(
-            "UPDATE machines SET account_links = $2 WHERE id = $1 AND account_links <> $2",
-        )
-        .bind(machine_id)
-        .bind(on)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            > 0;
-        let mut relinked = reconcile_account_links_in(&mut tx, user_id).await?;
-        tx.commit().await?;
-        if changed {
-            // Its pairing links change trust too, linked devices or not.
-            relinked.push(machine_id);
+        self.record_hello(user, daemon, machine_id, on).await
+    }
+
+    /// One account checks out at most one connection for its hellos, even
+    /// if many computers reconnect while another transaction holds its lock.
+    pub(crate) async fn record_hello(
+        &self,
+        user: Uuid,
+        daemon: Uuid,
+        machine: Uuid,
+        enabled: bool,
+    ) -> Result<bool> {
+        let (done, result) = tokio::sync::oneshot::channel();
+        if self.hellos.enqueue(
+            user,
+            HelloReport {
+                machine,
+                daemon,
+                enabled,
+                done,
+            },
+        ) {
+            let store = self.clone();
+            tokio::spawn(async move {
+                // Let a burst join this batch. Reports arriving during SQL
+                // stay in the map for a fresh pass, even on failure.
+                tokio::task::yield_now().await;
+                while let Some(batch) = store.hellos.next(user) {
+                    match store.commit_hellos(user, &batch).await {
+                        Ok(changed) => {
+                            for report in batch {
+                                let _ = report.done.send(changed.contains(&report.machine));
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%user, %error, "could not commit daemon hellos")
+                        }
+                    }
+                }
+            });
         }
-        self.relinked.mark(relinked);
-        Ok(changed)
+        result.await.map_err(|_| {
+            AppError::unavailable("hello_failed", "could not save account-link support")
+        })
+    }
+
+    async fn commit_hellos(
+        &self,
+        user: Uuid,
+        batch: &[HelloReport],
+    ) -> Result<std::collections::HashSet<Uuid>> {
+        let mut tx = self.pool.begin().await?;
+        lock_account_links(&mut tx, user).await?;
+        // Only the machine's current daemon may change its answer. Apply
+        // the last report for each pair if repeated in the same batch.
+        let changed: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE machines m SET account_links = r.enabled
+             FROM (SELECT DISTINCT ON (machine, daemon) machine, daemon, enabled
+                   FROM unnest($2::uuid[], $3::uuid[], $4::boolean[]) WITH ORDINALITY
+                     AS reports(machine, daemon, enabled, ordinal)
+                   ORDER BY machine, daemon, ordinal DESC) r
+             WHERE m.user_id = $1 AND m.id = r.machine AND m.daemon_device_id = r.daemon
+               AND m.account_links <> r.enabled
+             RETURNING m.id",
+        )
+        .bind(user)
+        .bind(batch.iter().map(|r| r.machine).collect::<Vec<_>>())
+        .bind(batch.iter().map(|r| r.daemon).collect::<Vec<_>>())
+        .bind(batch.iter().map(|r| r.enabled).collect::<Vec<_>>())
+        .fetch_all(&mut *tx)
+        .await?;
+        // An unchanged capability still repairs missing or expired links.
+        let relinked = reconcile_account_links_locked(&mut tx, user).await?;
+        tx.commit().await?;
+        self.relinked
+            .mark(relinked.into_iter().chain(changed.iter().copied()));
+        Ok(changed.into_iter().collect())
     }
 
     /// Brings an account's links in line with who is signed in, in a
@@ -3518,6 +3612,64 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// One statement keeps a daemon's identity, key, switches and addresses
+    /// together even during a replacement. Aggregate each child list separately
+    /// so addresses never multiply host rows.
+    pub(crate) async fn peer_machines(
+        &self,
+        user_id: Uuid,
+        online: &std::collections::HashMap<Uuid, DateTime<Utc>>,
+    ) -> Result<(Vec<MachineSummary>, std::collections::HashMap<Uuid, String>)> {
+        #[derive(FromRow)]
+        struct PeerRow {
+            id: Uuid,
+            name: String,
+            device_id: Uuid,
+            noise_static_public_key: Option<Vec<u8>>,
+            hosts: sqlx::types::Json<Vec<MachineHost>>,
+            addresses: Vec<String>,
+        }
+        let rows = sqlx::query_as::<_, PeerRow>(
+            "SELECT m.id, m.name, d.id AS device_id, d.noise_static_public_key,
+                COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                    'id', h.id, 'name', h.name, 'kind', h.kind, 'distro', h.distro,
+                    'enabled', COALESCE(s.enabled, TRUE)) ORDER BY h.ordinal, h.created_at, h.id)
+                    FROM machine_hosts h LEFT JOIN machine_host_settings s
+                      ON s.machine_id = h.machine_id AND s.name = h.name
+                    WHERE h.machine_id = m.id), '[]'::jsonb) AS hosts,
+                ARRAY(SELECT address FROM machine_addresses WHERE machine_id = m.id
+                      ORDER BY ordinal, address) AS addresses
+             FROM machines m JOIN devices d ON d.id = m.daemon_device_id
+             WHERE m.user_id = $1 AND d.user_id = $1 AND d.machine_id = m.id
+               AND d.kind = 'daemon' AND d.revoked_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM device_approvals a WHERE a.device_id = d.id)
+             ORDER BY m.created_at",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut machines = Vec::with_capacity(rows.len());
+        let mut keys = std::collections::HashMap::new();
+        for row in rows {
+            if let Some(key) = row.noise_static_public_key {
+                keys.insert(row.device_id, b64(&key));
+            }
+            machines.push(MachineSummary {
+                id: row.id.to_string(),
+                name: row.name,
+                online: online.contains_key(&row.id),
+                last_seen: None,
+                last_seen_at: None,
+                online_since: None,
+                daemon_device_id: Some(row.device_id.to_string()),
+                hosts: row.hosts.0,
+                addresses: row.addresses,
+                account_trusted: false,
+            });
+        }
+        Ok((machines, keys))
     }
 
     /// Advertised connection candidates for a machine, preferred first.
@@ -4130,7 +4282,7 @@ impl Store {
         lock_account_links(&mut tx, user_id).await?;
         let (row, refresh) =
             insert_session(&mut *tx, config, user_id, device_id, user_agent, ip).await?;
-        let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
+        let relinked = reconcile_account_links_locked(&mut tx, user_id).await?;
         tx.commit().await?;
         self.relinked.mark(relinked);
         // A new session can move the expiry the daemons were told.
@@ -4608,15 +4760,29 @@ impl Store {
     /// a relay that crashes without writing "offline" still leaves a
     /// last-seen time no older than that.
     pub async fn touch_presence(&self, device_id: Uuid, last_seen_at: DateTime<Utc>) -> Result<()> {
-        sqlx::query(
-            "UPDATE presence SET last_seen_at = GREATEST(last_seen_at, $2), updated_at = now()
-             WHERE device_id = $1 AND status = 'online'",
-        )
-        .bind(device_id)
-        .bind(last_seen_at)
-        .execute(&self.pool)
-        .await?;
+        self.touch_presence_batch(&[(device_id, last_seen_at)])
+            .await?;
         Ok(())
+    }
+
+    /// Each device occurs at most once, coalesced by the relay. An offline
+    /// write or a newer connection can overtake a batch in flight.
+    pub(crate) async fn touch_presence_batch(
+        &self,
+        batch: &[(Uuid, DateTime<Utc>)],
+    ) -> Result<u64> {
+        let (devices, times): (Vec<_>, Vec<_>) = batch.iter().copied().unzip();
+        Ok(sqlx::query(
+            "UPDATE presence p SET last_seen_at = beat.seen, updated_at = now()
+             FROM unnest($1::uuid[], $2::timestamptz[]) AS beat(device, seen)
+             WHERE p.device_id = beat.device AND p.status = 'online'
+               AND p.last_seen_at < beat.seen",
+        )
+        .bind(devices)
+        .bind(times)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
     }
 
     /// When the relay last heard from a device, if it ever connected.
@@ -5638,7 +5804,7 @@ async fn register_device_in(
     let mut relinked = Vec::new();
     if new_device.kind == ConnectDeviceKind::Daemon {
         attach_daemon_machine(tx, user_id, &device, new_device).await?;
-        relinked = reconcile_account_links_in(tx, user_id).await?;
+        relinked = reconcile_account_links_locked(tx, user_id).await?;
     }
     let device = sqlx::query_as::<_, DeviceRow>(
         "SELECT id, user_id, machine_id, kind, name, proof_public_key,
@@ -6044,6 +6210,14 @@ async fn reconcile_account_links_in(
     user_id: Uuid,
 ) -> Result<Vec<Uuid>> {
     lock_account_links(tx, user_id).await?;
+    reconcile_account_links_locked(tx, user_id).await
+}
+
+/// The caller already holds this account's advisory lock for this transaction.
+async fn reconcile_account_links_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+) -> Result<Vec<Uuid>> {
     let mut changed: Vec<Uuid> = sqlx::query_scalar(&format!(
         "DELETE FROM machine_devices md USING machines m, devices d
          WHERE md.machine_id = m.id AND md.device_id = d.id AND m.user_id = $1
@@ -6104,6 +6278,27 @@ pub fn user_to_wire(user: &UserRow) -> ConnectUser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_hellos_share_a_worker_and_arrivals_during_commit_get_a_fresh_pass() {
+        let batches = HelloBatches::default();
+        let user = Uuid::now_v7();
+        let report = || HelloReport {
+            machine: Uuid::now_v7(),
+            daemon: Uuid::now_v7(),
+            enabled: true,
+            done: tokio::sync::oneshot::channel().0,
+        };
+        for i in 0..20 {
+            assert_eq!(batches.enqueue(user, report()), i == 0);
+        }
+        assert_eq!(batches.next(user).unwrap().len(), 20);
+        assert!(!batches.enqueue(user, report()));
+        assert!(batches.enqueue(Uuid::now_v7(), report()));
+        assert_eq!(batches.next(user).unwrap().len(), 1);
+        assert!(batches.next(user).is_none());
+        assert!(batches.enqueue(user, report()));
+    }
 
     #[test]
     fn user_codes_match_ignoring_case_dashes_and_spaces_only() {

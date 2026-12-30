@@ -1465,6 +1465,76 @@ fn limits_snapshot(identity: &str, used: f64) -> serde_json::Value {
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn peer_discovery_is_daemon_only_and_omits_unapproved_or_revoked_keys() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let one = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("one"), &subject).await;
+    let two = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("two"), &subject).await;
+    let app = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let machine = two.device.machine_id.unwrap();
+    report_hosts(
+        &state,
+        &two,
+        serde_json::json!([{"name":"two","kind":"host"}]),
+    )
+    .await;
+    state
+        .store
+        .replace_addresses(machine, &["relay:example".into(), "10.0.0.1".into()])
+        .await
+        .unwrap();
+    let discover =
+        |actor: &Actor| request(Method::GET, "/v1/machines?peers=true", Some(actor), None);
+    assert_eq!(send(&state, discover(&app)).await.0, StatusCode::FORBIDDEN);
+    let (status, answer) = send(&state, discover(&one)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["keys"].as_object().unwrap().len(), 2);
+    assert_eq!(
+        answer["keys"][two.device.id.to_string()],
+        b64(two.device.noise_static_public_key.as_ref().unwrap())
+    );
+    let peer = answer["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == machine.to_string())
+        .unwrap();
+    assert_eq!(peer["hosts"][0]["enabled"], true);
+    assert_eq!(
+        peer["addresses"],
+        serde_json::json!(["relay:example", "10.0.0.1"])
+    );
+    assert!(answer.get("devices").is_none());
+    sqlx::query(
+        "INSERT INTO device_approvals (device_id, user_id, code, expires_at)
+                 VALUES ($1, $2, '123456', now() + interval '10 minutes')",
+    )
+    .bind(two.device.id)
+    .bind(one.user.id)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(send(&state, discover(&two)).await.0, StatusCode::FORBIDDEN);
+    let (_, pending) = send(&state, discover(&one)).await;
+    assert_eq!(pending["machines"].as_array().unwrap().len(), 1);
+    assert!(pending["keys"].get(two.device.id.to_string()).is_none());
+    state
+        .store
+        .approve_waiting_device(one.user.id, two.device.id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1")
+        .bind(two.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let (_, revoked) = send(&state, discover(&one)).await;
+    assert_eq!(revoked["machines"].as_array().unwrap().len(), 1);
+    assert!(revoked["keys"].get(two.device.id.to_string()).is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn account_limit_snapshots_are_per_machine_replaced_and_aged_out() {
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
@@ -6365,6 +6435,42 @@ async fn a_heartbeat_only_moves_an_online_daemons_last_seen_forward() {
         .unwrap();
     state.store.touch_presence(device, at(120)).await.unwrap();
     assert_eq!(seen().await, Some(at(90)));
+
+    let other = actor(&state, ConnectDeviceKind::Daemon, Some("online")).await;
+    state
+        .store
+        .set_presence(
+            other.device.id,
+            other.user.id,
+            other.device.machine_id,
+            true,
+            at(0),
+        )
+        .await
+        .unwrap();
+    for (id, seconds) in [(device, 180), (other.device.id, 60), (other.device.id, 30)] {
+        state
+            .relay
+            .queue_heartbeat(&state.store, id, Uuid::now_v7(), at(seconds));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.relay.heartbeats_written() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("presence batch");
+    assert_eq!(seen().await, Some(at(90)));
+    assert_eq!(
+        state
+            .store
+            .presence_last_seen(other.device.id)
+            .await
+            .unwrap(),
+        Some(at(60))
+    );
+    assert_eq!(state.relay.heartbeats_written(), 1);
+    assert_eq!(state.relay.heartbeats_failed(), 0);
 }
 
 #[tokio::test]
@@ -8236,6 +8342,39 @@ async fn waiting_on_account_lock(state: &AppState, user_id: Uuid, count: i64) {
             "only {waiting} of {count} waited on the account's link lock"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn unchanged_hellos_repair_missing_links_and_retire_expired_ones() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let a = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("a"), &subject).await;
+    let b = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("b"), &subject).await;
+    let (a, b) = (vouch(&state, &a).await, vouch(&state, &b).await);
+    sqlx::query("DELETE FROM machine_devices WHERE device_id = $1")
+        .bind(phone.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 minute' WHERE device_id = $1",
+    )
+    .bind(desktop.device.id)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let (first, second) = tokio::join!(
+        state.store.set_machine_account_links(a, true),
+        state.store.set_machine_account_links(b, true),
+    );
+    assert!(!first.unwrap() && !second.unwrap());
+    for id in [a, b] {
+        assert_eq!(link_row(&state, id, phone.device.id).await, account_link());
+        assert_eq!(link_row(&state, id, desktop.device.id).await, None);
     }
 }
 
