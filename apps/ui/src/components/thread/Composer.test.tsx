@@ -5824,16 +5824,18 @@ describe("Stop in Send's place on a desktop, as in T3 Code", () => {
     await held(() => again({ agent_state: "idle" }));
     expect(mock.sendMessage).not.toHaveBeenCalled();
 
-    // Another window's draft in place of this one.
-    await held(() =>
+    // Another window's draft in place of this one, once this one's words are saved:
+    // before that they are the newer ones, and stay.
+    await held(() => {
       act(() => {
+        flushDrafts();
         const key = draftStorageKey("thread", HOST, THREAD);
         const newValue = JSON.stringify({ text: "two", updatedAt: Date.now() + 1000 });
         window.localStorage.setItem(key, newValue);
         window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
-      }),
-    );
-    expect(textarea().value).toBe("two");
+      });
+      expect(textarea().value).toBe("two");
+    });
     expect(mock.sendMessage).not.toHaveBeenCalled();
 
     // Typing goes on the same draft: a phone's keyboard corrects a word this late.

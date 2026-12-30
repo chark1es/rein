@@ -30,6 +30,7 @@ export function coverApproval(cover: Element | null): void {
  */
 export function makeApprovalLong(height: number): (to: number) => void {
   const asks = document.querySelector<HTMLElement>("[data-approval-asks]");
+  // i18n-ignore-next-line: a test failure, not copy
   if (!asks) throw new Error("no approval on the page");
   Object.defineProperty(asks, "scrollHeight", { configurable: true, value: height });
   return (to) => {
