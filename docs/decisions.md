@@ -22717,6 +22717,7 @@ turn, because every place rein keeps is a row, and a turn is one row.
 - **A refusal asks the box, not the caller.** That somebody waits for the answer says nothing about what the
   box holds. If the draft, its files and its chips are all still there, the box keeps them. If not, the
   message stays in the thread as Not sent. There is always one copy, and nothing is sent again by itself.
+  A picture drawn on again meanwhile keeps its chip and is another file, so the files are compared themselves.
 - **The reason stays with the words,** by the draft or on the row, in memory only. A send without a box (a
   side chat, an app in the thread) neither sets nor clears the reason by the draft.
 - **A message in the transcript is sent.** Its item carries the id it was sent with, on its own computer and
@@ -22763,6 +22764,7 @@ page one.
   that mean something only together count as one (`DRAFT_PARTS` in `scheduleForm.ts`). What nobody
   touched here follows the saved task while the form is open. When both sides changed the same thing,
   nothing is sent until the person has been told and saves again, and a further change asks again.
+  A value that arrives, also as the answer to another field's save, never replaces words being typed.
 - **An answer belongs to the opening it was sent from.** Each opening of an editor is a session. A late
   save closes only its own, and only if nothing was written since; otherwise the words stay as a
   change to what was saved.
@@ -22773,9 +22775,15 @@ page one.
 - **A refresh is as deep as what it replaces.** Lists and comments are read again to the page they had,
   a page on its way included. A page asked for before the refresh is not added to it. The last file
   matches stay, out of reach, until the new search has its first.
+- **All pages of a read come from the client the first came from.** An account, a repository and a cursor
+  mean nothing to another computer, and one can be in front before the page has drawn it. The reading
+  also stops when its page goes.
 - **Saved settings this version cannot read are kept.** They do nothing here and go back unchanged.
-- **Only a person's request reloads the page for missing code.** What is fetched ahead may fail
-  quietly. A start that fails has its own guard in `theme-boot.js`, a plain script, since nothing of
+- **Only a person's request reloads the page for missing code,** and only while nothing is lost by it. What
+  is fetched ahead may fail quietly, its code and each of its texts by itself. A field somebody typed in
+  counts as unsaved until it is empty or gone, unless it says that its words are kept (`typedWords.ts`):
+  asking each form would miss one. The screen then offers Retry, and the browser asks before that reloads.
+  A phone's downloaded interface waits for the same. A start that fails has its own guard in `theme-boot.js`, a plain script, since nothing of
   the app is there to help. The bundle stays the page's own module script: a loader before it would
   cost every start a request.
 
@@ -22784,7 +22792,8 @@ page one.
 - A schedule, or an override, changed in the moment between the last read and the daemon's write is
   still replaced. Closing that needs the daemon to compare what the change was made to.
 - A refresh after an edit costs one request per loaded page. Linking an issue costs none any more.
-- The desktop app cannot take back an alert it has shown; a browser can.
+- The desktop app cannot take back an alert it has shown; a browser can. One that is raised before the
+  first summary of its thread goes only with a visit after that summary.
 
 ## ADR-318: The last places where something moves by itself, or looks unlike its neighbours
 
@@ -22815,7 +22824,8 @@ them also found the same faults in forms the source checks could not see.
 - **A part read late gets one height, and scrolls inside it.** The Commit dialog's files share one box in every state,
   a failed read included, instead of three lists that each grew.
 - **An embedded app is not seen before its height is known,** for at most 1.5 s, since an app need not say one. It
-  is transparent rather than hidden: it has to be laid out to measure itself. Its height is kept per
+  is transparent rather than hidden: it has to be laid out to measure itself. It is inert until then, so the
+  keyboard does not reach what nobody can see. Its height is kept per
   width, up to four. At a width it was never shown at, its place starts from the last height.
 - **A tip can live only while it shows** (`Tip lazy`), so a row of a long list costs one more component and no more
   elements. A screen reader hears it as `aria-description`, unless it repeats the name.
