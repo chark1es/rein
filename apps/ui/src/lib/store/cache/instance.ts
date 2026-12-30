@@ -282,9 +282,15 @@ export function joinStoredAccount(): void {
 /**
  * Forgets what one target (`machine:<id>`, `paired:<daemon key>`) last
  * reached, and that daemon's saved threads, when the person removes or
- * replaces it.
+ * replaces it. In a window left over from before a sign-out in another one, only what it
+ * holds itself: what is stored is the next session's by then.
  */
 export async function forgetSavedTarget(target: string): Promise<void> {
+  if (signedOutElsewhere()) {
+    void forgetWorkOf(target, null, true);
+    tellThreadsForgotten((forgotten) => forgotten === target);
+    return;
+  }
   forgetRefusal(target);
   const at = Date.now();
   const work = forgetWorkOf(target, null);

@@ -119,7 +119,6 @@ import { harnessLabel } from "@/lib/entities";
 import { formatList, useActiveLocale } from "@/lib/i18n";
 import { fixedThreadPlace, mayThreadGoTo } from "@/lib/keptHost";
 import { chordFromEvent, matchCommand } from "@/lib/keybindings";
-import { trimMessage } from "@/lib/messageText";
 import { openPhonePanel } from "@/lib/phonePanels";
 import {
   isOccupied,
@@ -131,7 +130,7 @@ import {
   useStashes,
 } from "@/lib/promptStash";
 import { showComposer } from "@/lib/shownComposers";
-import { queuedEdits } from "@/lib/sideDrafts";
+import { type QueuedEdit, queuedEdits } from "@/lib/sideDrafts";
 import {
   consumeComposerRestore,
   editQueuedMessage,
@@ -226,19 +225,17 @@ function keepEdit(
   messageId: string,
   { originalText, revision }: EditBase,
   text: string,
-): void {
+): QueuedEdit {
   const base = { messageId, originalText, ...(revision === undefined ? {} : { revision }) };
-  queuedEdits.write(place, { ...base, text });
+  const edit = { ...base, text };
+  queuedEdits.write(place, edit);
+  return edit;
 }
 
-/** Forgets the kept edit of one message; another window's edit of another one stays. */
-function dropEdit(place: readonly string[], messageId: string): void {
-  if (queuedEdits.read(place)?.messageId === messageId) queuedEdits.write(place, null);
+/** Forgets the kept edit that a box has. What another window wrote there since stays. */
+function dropEdit(place: readonly string[], own: QueuedEdit | null): void {
+  if (own !== null && queuedEdits.read(place) === own) queuedEdits.write(place, null);
 }
-
-/** Whether two texts are one message: a first line that is indented otherwise is another one. */
-const isSameMessage = (a: string | undefined, b: string) =>
-  a !== undefined && trimMessage(a) === trimMessage(b);
 
 /** The tallest the box grows: 132 px on a desktop, four lines on a phone. */
 function boxCap(element: HTMLTextAreaElement, phone: boolean): number {
@@ -317,6 +314,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     | null
   >(null);
   const editing = openEdit?.threadId === summary.thread_id ? openEdit : null;
+  /** What is kept of the open edit, as this box wrote or read it. */
+  const ownEdit = useRef<QueuedEdit | null>(null);
   /** The edit on screen now, for what started before it. */
   const editingRef = useLatest(editing);
   const editSaving = useSavingEdit(trayKey);
@@ -996,8 +995,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         const isChange = value !== editing.originalText || isSaving;
         if (isChange) {
           makeRoomFor(place, editing.messageId);
-          keepEdit(place, editing.messageId, editing, value);
-        } else dropEdit(place, editing.messageId);
+          ownEdit.current = keepEdit(place, editing.messageId, editing, value);
+        } else dropEdit(place, ownEdit.current);
       }
     },
     [summary.host, summary.thread_id, trayKey, editing, showText, makeRoomFor],
@@ -1382,12 +1381,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       const isSaving = saving?.messageId === left.messageId;
       if (isSaving && saving.text === left.text) {
         saving.displaced = true;
-        // The words from before are a change as well while a Save replaces them.
-      } else if (isSaving || left.text !== left.originalText) {
-        keepEditAside(left.text);
-      }
+        // Also the words from before: they are kept only where a Save was to replace them,
+        // and it may have, though its answer was lost.
+      } else keepEditAside(left.text);
       queuedEdits.write(key, null);
     }
+    ownEdit.current = own;
     const shown = own?.text ?? message.text;
     // A second Edit while one is open only points the edit at the other
     // message: the thread's draft is in storage, so nothing is displaced.
@@ -1444,7 +1443,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (!current) return;
       setEditing(null);
       setUi({ queuedEdit: null });
-      dropEdit([summary.host, summary.thread_id], current.messageId);
+      dropEdit([summary.host, summary.thread_id], ownEdit.current);
       showDraftAfterEdit(restoreDraft || text === current.originalText ? null : text);
     },
     [editing, text, summary.host, summary.thread_id, showDraftAfterEdit],
@@ -1465,13 +1464,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const place = [...fixedThreadPlace(summary.host, summary.thread_id)];
     const base = editBase(editing, message);
     // A row with these very words is this save too: an earlier answer of it was lost.
-    if (base.isChanged && !editing.isChanged && !isSameMessage(message.text, text)) {
+    if (base.isChanged && !editing.isChanged && message.text !== text) {
       // Begun while the computer named no versions. It does now, and somebody changed
       // the message: only another press replaces what is there.
       const theirs: EditBase = { originalText: message.text, ...base };
       setEditing({ ...editing, ...theirs });
       makeRoomFor(place, messageId);
-      keepEdit(place, messageId, theirs, text);
+      ownEdit.current = keepEdit(place, messageId, theirs, text);
       return;
     }
     // One Save at a time, whichever button or key asks: words typed since the
@@ -1479,7 +1478,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const save = beginEditSave(trayKey, messageId, text);
     if (!save) return;
     makeRoomFor(place, messageId);
-    keepEdit(place, messageId, editing, text);
+    ownEdit.current = keepEdit(place, messageId, editing, text);
     // `.finally`, not try/finally, which the React Compiler cannot compile.
     const answer = await editQueuedMessage(
       summary.thread_id,
@@ -1501,7 +1500,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             (item) => item.message_id === messageId,
           )
         : answer;
-    const isOwn = isSameMessage(row?.text, text);
+    const isOwn = row?.text === text;
     if (answer !== true && !isOwn) {
       // Changed by somebody else meanwhile. Its new words are in the thread; the edit
       // stays as it is, and only another press replaces what is there now.
@@ -1533,6 +1532,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (editing?.messageId !== messageId) return;
     if (base) {
       setEditing({ threadId: editing.threadId, messageId, ...base });
+      const kept = queuedEdits.read([summary.host, summary.thread_id]);
+      if (kept?.text === text) ownEdit.current = kept;
       return;
     }
     endEdit(true);
@@ -1585,6 +1586,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (!row) showDraftAfterEdit(left.text);
       return;
     }
+    ownEdit.current = left;
     setEditing({
       threadId: summary.thread_id,
       messageId: left.messageId,

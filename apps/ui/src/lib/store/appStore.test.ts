@@ -2389,9 +2389,19 @@ describe("queued messages", () => {
         .mockRejectedValueOnce(new ReinRequestError(protoError("conflict", "changed"), null))
         .mockResolvedValueOnce(queueNow(versioned("mine", 1)));
       const before = shownToasts().length;
-      const answer = await editQueuedMessage("queue_thread", "qm_one", "mine ", [], 0);
+      const answer = await editQueuedMessage("queue_thread", "qm_one", "mine", [], 0);
       expect(answer).toMatchObject({ text: "mine", revision: 1 });
       expect(shownToasts()).toHaveLength(before);
+    });
+
+    it("says so where another device's words differ in their indentation alone", async () => {
+      fake.request
+        .mockRejectedValueOnce(new ReinRequestError(protoError("conflict", "changed"), null))
+        .mockResolvedValueOnce(queueNow(versioned("go()", 1)));
+      const before = shownToasts().length;
+      await editQueuedMessage("queue_thread", "qm_one", "  go()", [], 0);
+      expect(shownToasts()).toHaveLength(before + 1);
+      expect(lastToast()?.title).toBe("This message was changed somewhere else.");
     });
 
     it("is read first for a row from before the computer named versions", async () => {
@@ -3481,6 +3491,42 @@ describe("the send outbox (ADR-093)", () => {
     expect(sends()).toEqual([]);
     expect(pending()).toMatchObject([{ text: "during the wait", unsent: true }]);
     expect(lastToast()?.description).toContain("Retry sends it");
+  });
+
+  it("leaves a message to its own answer that was on its way when it gave up", async () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage();
+    storage.setItem("rein.heldReplies.v1.host.other_thread.c_other", "{}");
+    let isLost = false;
+    setHeldReplyStorageForTests({
+      ...storage,
+      getItem: (key) => {
+        if (key.includes("other_thread")) throw new Error("the disk is busy");
+        return storage.getItem(key);
+      },
+      get length(): number {
+        if (isLost) throw new Error("the disk is gone");
+        return storage.length;
+      },
+    });
+    let answer: (value: unknown) => void = () => undefined;
+    fake.request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    restoreHeldReplies();
+    const sending = sendMessage(threadId, "on its way");
+    await settle();
+    expect(sends()).toHaveLength(1);
+    isLost = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(lastToast()?.title).toBe("Messages kept on this device can’t be read.");
+    expect(pending()).toMatchObject([{ text: "on its way", sending: true }]);
+    expect(pending()[0]?.unsent).not.toBe(true);
+    answer(accepted);
+    expect(await sending).toBe("sent");
   });
 
   it("knows its own waiting message by its id, never by its words (ADR-325)", async () => {

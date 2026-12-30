@@ -21,13 +21,13 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { resetKeptHostsForTests, setKeptHosts } from "@/lib/keptHost";
 import { forgetLongRefused, forgetSavedThreads } from "@/lib/store/cache/instance";
 import { resetKeptWorkForTests, useUnsentWork } from "@/lib/store/cache/keptWork";
-import { frontPane } from "@/lib/store/pageOwner";
 import { endRefusals, noteAccepted, noteRefusal, REFUSED_KEEP_MS } from "@/lib/store/refusals";
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import { reachDaemon } from "@/test/workOwner";
 import { otherBranchOf } from "./keptEdits";
 import {
   DIFF_REFRESH_MS,
+  folderOwner,
   type IdeSession,
   ideCacheForTests,
   isDirtyTab,
@@ -2416,7 +2416,7 @@ describe("watcher batches and searches (ADR-209)", () => {
         mayTake: () => true,
         remember: () => undefined,
       });
-      workspace.owner = frontPane();
+      workspace.owner = folderOwner();
       try {
         await openA("one\n");
         const release = holdNext("fs_read");
@@ -3043,11 +3043,11 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
       remember: () => undefined,
     });
     try {
-      workspace.owner = frontPane();
+      workspace.owner = folderOwner();
       // It cannot be stored, so it is only in the page.
       await edit(".env", "KEY=a\n", "KEY=of the first\n");
       paired = "paired:b";
-      workspace.owner = frontPane();
+      workspace.owner = folderOwner();
       for (const root of roots) act(() => root.unmount());
       roots = [];
       latest = null;
@@ -3151,6 +3151,47 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     await settled();
     expect(rows()).toEqual([]);
     expect(tab("a.ts")).toBeUndefined();
+  });
+
+  it("keeps an edit of this device's own computer open at sign-out, and stores it again", async () => {
+    setKeptHosts({
+      ofThread: () => "paired:a",
+      ofComputer: () => "paired:a",
+      ofClient: () => null,
+      front: () => "local",
+      countOf: () => 1,
+      hasThread: () => true,
+      mayTake: () => true,
+      remember: () => undefined,
+    });
+    try {
+      workspace.owner = folderOwner();
+      await edit("a.ts", "one\n", "mine\n");
+      window.dispatchEvent(new Event("pagehide"));
+      await settled();
+      expect(rows()).toHaveLength(1);
+      await act(async () => forgetSavedThreads());
+      await settled();
+      expect(rows()).toEqual([]);
+      // The view asks anew whose the folder is.
+      workspace.owner = folderOwner();
+      for (const root of roots) act(() => root.unmount());
+      roots = [];
+      latest = null;
+      await mount();
+      await settled();
+      expect(tab("a.ts")?.content).toBe("mine\n");
+      expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
+      // The connection's next hello.
+      act(() => hello());
+      await settled();
+      window.dispatchEvent(new Event("pagehide"));
+      await settled();
+      expect(rows()).toHaveLength(1);
+    } finally {
+      delete workspace.owner;
+      resetKeptHostsForTests();
+    }
   });
 
   it("asks before the page is left only when an edit cannot be kept", async () => {

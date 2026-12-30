@@ -950,6 +950,19 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(await second).toEqual({ keys: [], attachments: [] });
   });
 
+  it("does not upload a file again that was removed while it was looked for", async () => {
+    seed(TRAY, [{ ...storedRef(), key: "gone", data: bytesToBase64(new Uint8Array(4)) }]);
+    const hook = await load();
+    expect(hook.readTray(TRAY).keys).toEqual(["gone"]);
+    daemon.swept.add(ID);
+    const signal = new AbortController().signal;
+    const pending = hook.prepareSubmission(TRAY, signal, clientNumbered(102) as never);
+    expect(requested("get_blob")).toBe(1);
+    hook.discardAttachmentDrafts(TRAY, ["gone"]);
+    expect(await pending).toEqual({ keys: [], attachments: [] });
+    expect(requested("begin_upload")).toBe(0);
+  });
+
   it("sends nothing when it is cancelled during the last check of its files", async () => {
     seed(TRAY, [{ ...storedRef(), key: "due" }]);
     const hook = await load();

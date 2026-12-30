@@ -97,12 +97,9 @@ export function unsureHosts(): UnsureHost[] {
       continue;
     }
     // Somebody signed out on this device since: what was written before that can be
-    // another person's, also where the account of now has a computer of that name.
-    // Only one that is this device's own is there for whoever uses it, and only where
-    // no computer of an account has the name as well.
-    const named = known.filter((each) => each.hosts.has(host));
-    const isDevices = named.length > 0 && named.every((each) => isOfDevice(each.proofs));
-    const since = isDevices ? 0 : (hereSince() ?? 0);
+    // another person's, also where the account of now, or this device itself, has a
+    // computer of that name. A box of this device's own still takes over what is its own.
+    const since = hereSince() ?? 0;
     const isAnyLater = oldEntries().some(
       (entry) => entry.host === host && hasAnyAfter(entry, since),
     );

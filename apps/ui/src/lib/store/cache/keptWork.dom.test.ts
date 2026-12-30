@@ -139,6 +139,23 @@ describe("work kept on this device", () => {
     await vi.waitFor(() => expect(two.kept.holds(gone, ["a"])).toBe(false));
   });
 
+  it("stays when a window from before a sign-out elsewhere removes that computer", async () => {
+    const old = await openPage();
+    const before = await old.reach("journal:a", "machine:m_1");
+    old.kept.write(before, ["a"], "of the last session");
+    await old.kept.flush();
+    const now = await openPage();
+    await now.forgetSavedThreads();
+    const owner = await now.reach("journal:a", "machine:m_1");
+    now.kept.write(owner, ["a"], "of this session");
+    await now.kept.flush();
+    await old.forgetSavedTarget("machine:m_1");
+    expect(stored()).toEqual(["of this session"]);
+    expect(now.kept.holds(owner, ["a"])).toBe(true);
+    // What that window holds itself goes.
+    expect(old.kept.holds(before, ["a"])).toBe(false);
+  });
+
   it("takes the threads and images with it, which another window does not save again", async () => {
     const list = {
       hostKey: "journal:a",
@@ -587,6 +604,18 @@ describe("work kept on this device", () => {
     act(() => result.current.discard(offered));
     await waitFor(() => expect(result.current.unsent).toMatchObject([{ text: "typed since" }]));
     expect(stored()).toEqual(["typed since"]);
+  });
+
+  it("lets no window send a reply again that a daemon has, whichever one discards it", async () => {
+    const [one, two, three] = [await openPage(), await openPage(), await openPage()];
+    await one.endReply("c_has", "accepted");
+    await two.endReply("c_has", "discarded");
+    await three.reviveReply("c_has");
+    expect(await three.mayReplyGo("c_has", true)).toBe("over");
+    // One that was only discarded can be asked for again.
+    await one.endReply("c_not", "discarded");
+    await three.reviveReply("c_not");
+    expect(await three.mayReplyGo("c_not", true)).toBe("mine");
   });
 
   it("keeps a reply's claim for as long as the reply", async () => {

@@ -458,13 +458,19 @@ export async function forgetAllWork(): Promise<void> {
  * Forgets the work of one target and of one daemon: the person removed that
  * computer here. Deletes it, and refuses what other tabs still write for it. The
  * daemon of a target goes with it, whichever way it was reached, all in one
- * transaction: a computer added again after that is a new one.
+ * transaction: a computer added again after that is a new one. `isHereOnly` leaves what
+ * is stored alone.
  */
-export async function forgetWorkOf(target: string | null, hostKey: string | null): Promise<void> {
+export async function forgetWorkOf(
+  target: string | null,
+  hostKey: string | null,
+  isHereOnly = false,
+): Promise<void> {
   const hostKeys = new Set(hostKey === null ? [] : [hostKey]);
   for (const owner of owners.values()) if (owner.target === target) hostKeys.add(owner.hostKey);
   const gone = (owner: Whose) => owner.target === target || hostKeys.has(owner.hostKey);
   tellForgotten(gone, gone);
+  if (isHereOnly) return;
   const at = Date.now();
   let deleted: string[] = [];
   await inTurn(({ fence }) =>
@@ -677,7 +683,14 @@ export async function endReply(id: string, how: "discarded" | "accepted"): Promi
     over: true,
     ...(how === "accepted" ? { accepted: true } : {}),
   };
-  await inTurn(({ backend }) => backend.put("workIndex", row)).catch(() => undefined);
+  await inTurn(({ backend }) =>
+    backend.change("workIndex", (rows) => {
+      // A window that did not hear of the answer discards its row: a daemon has it still.
+      const there = claims(rows).find(({ key }) => key === row.key);
+      if (there?.accepted && !row.accepted) return null;
+      return { put: [{ store: "workIndex", row }] };
+    }),
+  ).catch(() => undefined);
 }
 
 /** Whether {@link endReply} was called for it. False where storage does not say. */

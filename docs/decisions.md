@@ -23166,11 +23166,11 @@ covered only a browser tab, and not a process that is killed.
 | What happens in A | What is stored | What B does |
 | --- | --- | --- |
 | Typed (new) | after a pause, a row for its place | nothing. A window that opens the thread later shows it in its box, too |
-| Added | a row for the comment; the one for its place goes | shows it, and empties a box that only held A's words |
+| Added | a row for the comment; the one for its place goes | shows it, and empties a box that only held stored words, whichever window they were typed in |
 | Stored by both with the same words, as when its lines moved | the first one's row | takes that row for its own |
 | Its edit is opened, and nothing typed | nothing | nothing. If B changes the comment, the open edit in A shows the new words |
 | Its edit is typed | a row for the edit, and the comment's month starts anew | nothing. Its own edit of the same comment is not stored beside A's: B asks before it is left |
-| Its edit is saved | the comment's row, by its revision | shows the new words, or keeps its open edit. If nothing told it, its next claim says that the comment changed, and it reads it then |
+| Its edit is saved | the comment's row, by its revision | shows the new words. An open edit stays only with words typed in B that are not stored. If nothing told it, its next claim says that the comment changed, and it reads it then |
 | Claimed (Send to agent) | a mark: A has it, renewed every few seconds | hides the comment, unless its edit is open here. Can neither claim nor change it |
 | Claimed by both at once | the mark of the first one | is told that it is taken |
 | A's claim gets no answer | nothing, or a mark that A can use | nothing changes |
@@ -23188,6 +23188,7 @@ covered only a browser tab, and not a process that is killed.
 A file's edit has no claim. Where one window closes or saves the same edit, another that still has it open and
 unsaved stores it again. What is done with a file, one step after another, is for the computer it was begun on: with
 another one in front, or another pairing in its place, the next step is refused, and that computer's tabs are its own.
+A computer goes by its lasting name there: a sign-out leaves the tabs of this device's own computer open.
 Words that were undone while a save of others was out come back as unsaved, whatever the file holds: nobody heard
 whether the save landed, so a save then asks.
 
@@ -23226,7 +23227,8 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   Code's owner per target needs a place to show words for a text that is closed.
 - **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
   leaving and coming back cannot save twice. Newer words stay in the box. Two windows share one place for an unsaved
-  edit: one of another message that is there is stashed, never written over or deleted. What became of the edit is read from
+  edit: one of another message that is there is stashed, never written over or deleted. Of the same message the
+  later words count, and Cancel deletes only what its own box wrote or read there. What became of the edit is read from
   what is kept of it, under the place named at the press, never from the box: that can be closed by the time of the
   answer, and whichever box shows the thread then is told.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
@@ -23297,7 +23299,8 @@ turn, because every place rein keeps is a row, and a turn is one row.
   replies, the hold ends the same way, with a notice of its own. A stored copy that cannot be read at the moment of a send is not
   taken for one that never left, by a press on Retry neither: another window may have noted there that it went. One that is gone once
   it can be read was settled by another window, and is not written back. What ended a reply is noted beside it: one that
-  a daemon has never goes again by a Retry in a window that did not hear of it, and one that was discarded does. The copy is
+  a daemon has never goes again by a Retry in a window that did not hear of it, also when another one discards its row, and
+  one that was only discarded does. The copy is
   not written over, and a daemon that takes repeats twice gets nothing until it can be read. After two minutes the
   reply is May have been delivered, and only Send again sends it. Where the
   browser cannot even list what is stored, every thread is held for the same time, and what is written after it goes. A browser that
@@ -23914,8 +23917,8 @@ gives itself. That is made from the host's name. Two computers named alike had o
   computer of an account, also not for one of the same name in the next account, nor for a thread that a restored
   computer there has too. What is offered is chosen entry by entry, and each stashed prompt on its own. The notice of a
   computer that refuses this device leaves them out as well. A pairing, and a computer that this
-  one added or is, belong to the device, whoever is signed in, but only where no computer of an account has the name
-  as well. Words written after the sign-out are as before, and the computers of the account that left do not count for
+  one added or is, belong to the device, whoever is signed in: a box there takes over what is its own. But they are not
+  listed either, as a computer of the account that left can have had the same name. Words written after the sign-out are as before, and the computers of the account that left do not count for
   them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
   the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
   checked a computer for an account. A sign-in that is on its way or failed is no evidence either.
