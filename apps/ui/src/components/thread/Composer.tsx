@@ -116,9 +116,9 @@ import {
 } from "@/lib/drafts";
 import { harnessLabel } from "@/lib/entities";
 import { formatList, useActiveLocale } from "@/lib/i18n";
+import { fixedThreadPlace } from "@/lib/keptHost";
 import { chordFromEvent, matchCommand } from "@/lib/keybindings";
 import { openPhonePanel } from "@/lib/phonePanels";
-import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import {
   isOccupied,
   keepStash,
@@ -486,9 +486,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     [draftRefsKey],
   );
 
-  // A recalled prompt is only in the box: it is not the stored draft.
-  const { history: recall } = box;
-  useEffect(() => addBusyCheck(() => recall.current.index >= 0), [recall]);
   const editor = useComposerEditor({
     box,
     onTextChange: (value) => {
@@ -1056,6 +1053,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const submitted = revision.current;
     const submittedHost = summary.host;
     const submittedThread = summary.thread_id;
+    // Where its draft is, named before anything waits: another computer can have
+    // a thread of this id, and be in front by then.
+    const draftPlace = fixedThreadPlace(submittedHost, submittedThread);
     // Named at the press: another computer may be in front once a wait ends,
     // and the thread's own id names one of the computer in front.
     const { key: machine } = threadTarget(submittedThread);
@@ -1079,9 +1079,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
      * second copy that could be sent again.
      */
     const leaveBox = () => {
-      const cleared = recalled
-        ? false
-        : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+      const cleared = recalled ? false : clearThreadDraftIfRevision(...draftPlace, submitted);
       // The pane may show another thread by now, whose box is its own, or a
       // queued message opened while the send waited (its unsaved edit came
       // back with the queue): the draft is read again at its end.
@@ -1170,7 +1168,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // text, read again once the file check is done (below).
     const refsKey = referencesKey("thread", submittedHost, submittedThread);
     const pressedReferences = goalCommand === null ? readReferences(refsKey) : [];
-    const pressedMark = threadDraftMark(submittedHost, submittedThread);
+    const pressedMark = threadDraftMark(...draftPlace);
     // This thread's tray: `prepareSubmit` and `discard` are bound to it, so
     // the files sent are the ones captured here, and they leave this tray even
     // if the pane shows another thread by the time the daemon answers.
@@ -1222,7 +1220,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const sentReferences = chipsToSend(
       pressedReferences,
       readReferences(refsKey),
-      goalCommand !== null || threadDraftMark(submittedHost, submittedThread) !== pressedMark,
+      goalCommand !== null || threadDraftMark(...draftPlace) !== pressedMark,
     );
     const value = composerMessage(typed, sentReferences, sliceFor(machine) ?? undefined);
     if (!value.trim() && submission.attachments.length === 0) return;
@@ -1253,7 +1251,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           ref.current?.value === typed
         );
       }
-      const draft = readThreadDraftEntry(submittedHost, submittedThread);
+      const draft = readThreadDraftEntry(...draftPlace);
       return draft.revision === submitted || draft.text === typed;
     };
     const outcome = await sendMessage(ownThread, value, submission.attachments, {

@@ -9,6 +9,7 @@ import {
   splitHost,
   threadPlace,
 } from "./keptHost";
+import { addBusyCheck } from "./platform/otaSafeApply";
 import { type PullRequestStart, parsePullStart, samePullStart } from "./pullStart";
 import { isRuntimeMode } from "./runtimeMode";
 import { setFreeingSpares } from "./spareBytes";
@@ -325,7 +326,10 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
   const failedWrites = new Set<string>();
   /** Keys this tab removed, with the revision it meant to remove. */
   const pendingRemoves = new Map<string, DraftRevision>();
-  /** How often this tab wrote each draft, so words typed and erased leave a trace. */
+  /**
+   * How often each draft was written, here or as another tab told of it, so words
+   * typed and erased leave a trace.
+   */
   const writes = new Map<string, number>();
   /** Callers of {@link kept} still waiting. */
   let waits: { key: string; revision: DraftRevision; resolve: () => void }[] = [];
@@ -595,6 +599,22 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     return JSON.stringify([written, revision?.updatedAt, revision?.nonce]);
   }
 
+  const countWrite = (key: string) =>
+    setBounded(writes, key, (writes.get(key) ?? 0) + 1, maxDrafts);
+
+  /**
+   * Whether words are in this page's memory alone, once all that can be stored is:
+   * storage refuses them, or their thread is still starting.
+   */
+  function holdsWords(): boolean {
+    flush();
+    if (!storage) return memory.size > 0;
+    return (
+      pendingWrites.size > 0 ||
+      [...memory.keys()].some((key) => isLocalThreadId(parseDraftStorageKey(key)?.target ?? ""))
+    );
+  }
+
   /** The revision storage holds now, or null when it holds nothing usable. */
   function storedRevision(key: string): DraftRevision | null {
     if (!storage) return null;
@@ -613,7 +633,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
   ): DraftRevision | null {
     load();
     const key = draftStorageKey(scope, host, target);
-    setBounded(writes, key, (writes.get(key) ?? 0) + 1, maxDrafts);
+    countWrite(key);
     if (text.length === 0 && !pull && !pickedMode) {
       // Emptied: remove the slot. This persists any pending text first, so
       // the removal is guarded against the revision storage really holds.
@@ -935,6 +955,8 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     if (key === null) return null;
     const target = parseDraftStorageKey(key);
     if (!target) return null;
+    // Also a removal, and one this tab does not take over: words came or went.
+    countWrite(key);
     if (pendingWrites.has(key) || pendingRemoves.has(key)) return null;
     if (newValue === null) {
       memory.delete(key);
@@ -1002,6 +1024,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     writeLastWorkspace,
     applyStorageEvent,
     flush,
+    holdsWords,
   };
 }
 
@@ -1036,6 +1059,7 @@ export const readNewThreadDraft = drafts.readNewThreadDraft;
 export const readNewThreadDraftEntry = drafts.readNewThreadDraftEntry;
 export const writeNewThreadDraft = drafts.writeNewThreadDraft;
 export const flushDrafts = drafts.flush;
+addBusyCheck(drafts.holdsWords);
 
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (event) => {

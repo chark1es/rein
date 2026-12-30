@@ -72,6 +72,7 @@ import { useActiveLocale } from "@/lib/i18n";
 import { chordFromEvent, isAltGraph, isApplePlatform, matchCommand } from "@/lib/keybindings";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { KEYBOARD_CHANGE_EVENT } from "@/lib/platform/keyboardInset";
+import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import { threadIdFromLink } from "@/lib/referenceText";
 import { isImeKey, isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { getState, useApp } from "@/lib/store/appStore";
@@ -198,6 +199,9 @@ export function useComposerBox(initial: string | (() => string)) {
     [],
   );
   const history = useRef<HistoryState>(RECALL_CLOSED);
+  // A recalled prompt is only in the box, a thread's or a new one's: it is not
+  // the stored draft.
+  useEffect(() => addBusyCheck(() => history.current.index >= 0), []);
   const closeRecall = useCallback(() => {
     history.current = RECALL_CLOSED;
   }, []);

@@ -22969,7 +22969,7 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   same for somebody who was writing.
 - **What a press starts belongs to the text it was pressed on,** and to its computer, which is named
   before anything waits. A send carries the chips there when its file check ends, as before, until
-  the draft is written again, even with the same words, or with some that are erased again. From then a chip added belongs to the next
+  the draft is written again, here or in another window, even with the same words, or with some that are erased again. From then a chip added belongs to the next
   message. A `/goal` that has to go as a message goes with nothing beside it. A recording is for the draft or the queued message that had the box. If another text
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
@@ -23095,7 +23095,10 @@ page one.
 - **Only a person's request reloads the page for missing code,** and only while nothing is lost by it. What
   is fetched ahead may fail quietly, its code and each of its texts by itself. A field somebody typed in
   counts as unsaved until it is empty or gone, unless it says that its words are kept (`typedWords.ts`):
-  asking each form would miss one. The screen then offers Retry, and the browser asks before that reloads.
+  asking each form would miss one. What says so answers for it: the stores of drafts, chips, stashed prompts, answers,
+  forms and waiting replies store what waits, and count as unsaved while storage refuses any of it, or while a thread
+  that is still starting has a draft. So does a recalled prompt, in every message box.
+  The screen then offers Retry, and the browser asks before that reloads.
   A phone's downloaded interface waits for the same. A start that fails has its own guard in `theme-boot.js`, a plain script, since nothing of
   the app is there to help. The bundle stays the page's own module script: a loader before it would
   cost every start a request.
