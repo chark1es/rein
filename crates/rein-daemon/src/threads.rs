@@ -39065,7 +39065,7 @@ mod tests {
         let thread = &created.thread_id;
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
         let b = manager
-            .send_message(thread, "removed".into(), vec![])
+            .send_message(thread, "withdrawn".into(), vec![])
             .await
             .unwrap();
         assert_eq!(
@@ -39121,7 +39121,7 @@ mod tests {
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
         let prompt = &prompts.get()[0];
         assert!(
-            prompt.contains("kept") && !prompt.contains("removed"),
+            prompt.contains("kept") && !prompt.contains("withdrawn"),
             "{prompt}"
         );
         let row = thread_row(&restarted, thread).await;
