@@ -764,7 +764,8 @@ impl Inner {
         let commit = choice.commit.clone();
         let as_it_is = choice.as_it_is.is_some();
         let known = self.known(target.clone()).await;
-        let begun = match creator.look(known, choice).await? {
+        let (look, folder) = creator.look(known, choice, folder).await?;
+        let begun = match look {
             Look::There => return Ok(()),
             Look::Found(found) => {
                 // Otherwise the files there are not the ones the thread left.

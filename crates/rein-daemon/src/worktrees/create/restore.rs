@@ -744,6 +744,24 @@ impl Folders {
     }
 }
 
+/// A disconnected mount can block a filesystem call indefinitely. The
+/// start may give up, but the worker must keep the folder exclusively
+/// until it has stopped inspecting it, including on cancellation.
+async fn inspect_folder(
+    folder: FolderHold,
+    inspect: impl FnOnce() -> Result<Look, RestoreError> + Send + 'static,
+) -> Result<(Look, FolderHold), RestoreError> {
+    let worker = tokio::task::spawn_blocking(move || inspect().map(|look| (look, folder)));
+    tokio::time::timeout(Duration::from_secs(15), worker)
+        .await
+        .map_err(|_| {
+            RestoreError::early(
+                "checking the worktree timed out. Check that the folder is connected.".into(),
+            )
+        })?
+        .map_err(|error| RestoreError::early(format!("the worktree check failed: {error}")))?
+}
+
 impl WorktreeCreator {
     /// Waits until nobody is checking `path` out again, and is the one who may
     /// until the answer is dropped. The automatic cleanup holds it too: a
@@ -822,9 +840,10 @@ impl WorktreeCreator {
         &self,
         target: Target,
         choice: RestoreChoice,
-    ) -> Result<Look, RestoreError> {
+        folder: FolderHold,
+    ) -> Result<(Look, FolderHold), RestoreError> {
         let data_dir = self.data_dir.clone();
-        tokio::task::spawn_blocking(move || {
+        inspect_folder(folder, move || {
             let commit = choice.commit.as_deref();
             if let Some(shown) = &choice.as_it_is {
                 return target.use_as_it_is(shown).map_err(RestoreError::early);
@@ -851,7 +870,6 @@ impl WorktreeCreator {
             }))
         })
         .await
-        .map_err(|error| RestoreError::early(format!("the worktree check failed: {error}")))?
     }
 
     /// Does what [`Self::look`] said has to begin, for a `target` that is
