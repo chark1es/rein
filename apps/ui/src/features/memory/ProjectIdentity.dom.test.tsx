@@ -50,7 +50,7 @@ import {
   setMemoryRequesterForTests,
 } from "./store";
 
-await ensureNamespaces(["memory", "instructions"]);
+await ensureNamespaces(["memory", "instructions", "thread"]);
 
 const REIN = "git:3f9a1c0e7d2b4a6f8e1c3b5d7f9a1c0e7d2b4a6f";
 const CONNECT = "git:8b2e4d6f0a1c3e5f7b9d2a4c6e8f0b1d3f5a7c9e";

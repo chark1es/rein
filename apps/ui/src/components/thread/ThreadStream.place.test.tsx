@@ -57,7 +57,7 @@ vi.mock("@tanstack/react-virtual", () => ({
 import { forgetStreamPlaces } from "@/lib/store/streamPlaces";
 import { ThreadStream } from "./ThreadStream";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 function turns(threadId: string, count: number, from = 0): StreamTurn[] {
   return Array.from({ length: count }, (_, index) => ({

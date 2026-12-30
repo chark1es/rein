@@ -284,7 +284,8 @@ function ErrorItemView({
   retryable: boolean;
 }) {
   const { t } = useTranslation("thread");
-  const localized = localizeThreadError(message, hint, t);
+  const { t: known } = useTranslation("threadShell");
+  const localized = localizeThreadError(message, hint, known);
   // A turn waiting for its CLI's update (ADR-227) is not failing: a quiet
   // line, like the other notices in the stream.
   if (harnessUpdateWait(message) !== null) {

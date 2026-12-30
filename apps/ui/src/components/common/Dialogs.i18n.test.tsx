@@ -33,7 +33,7 @@ import { sourceLabel } from "@/features/skills/SkillDialogs";
 import type { McpServerView } from "@/gen";
 import { stubPhoneLayout, stubPopupApis } from "@/test/popups";
 
-await ensureNamespaces(["dialogs", "library"]);
+await ensureNamespaces(["dialogs", "library", "thread"]);
 
 beforeEach(() => {
   stubPopupApis();

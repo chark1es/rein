@@ -6,6 +6,7 @@ import { subagentStore } from "@/features/subagents/subagentStore";
 import type { HostSummary, SubagentView, ThreadSummary } from "@/gen";
 import { wordsLeftOut } from "@/lib/answerApproval";
 import { setMultilineEnter } from "@/lib/chatSettings";
+import { ensureNamespaces } from "@/lib/i18n";
 import { approvalDrafts } from "@/lib/sideDrafts";
 import { getState, store } from "@/lib/store/appStore";
 import { type ApprovalItem, createThreadLog } from "@/lib/store/projection";
@@ -13,6 +14,8 @@ import { installPopupStubs } from "@/test/popups";
 
 import { ApprovalCard } from "./ApprovalCard";
 import { PhoneApprovalSheet } from "./PhoneApproval";
+
+await ensureNamespaces(["thread"]);
 
 const respondApproval = vi.hoisted(() => vi.fn(async () => true));
 vi.mock("@/lib/store/appStore", async (original) => ({

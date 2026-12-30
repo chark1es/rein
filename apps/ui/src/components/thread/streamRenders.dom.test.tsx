@@ -17,7 +17,7 @@ import { installPopupStubs } from "@/test/popups";
 import { ThreadStream } from "./ThreadStream";
 import { resetOpenRows } from "./ToolCard";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 /** Calls that each mark one render of a tool row and of a turn. */
 const counts = vi.hoisted(() => ({ toolLabels: 0, turnRenders: 0 }));

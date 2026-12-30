@@ -9,7 +9,7 @@ import { closePreview, getState, navigate } from "@/lib/store/appStore";
 import { ForgeMarkdown } from "./ForgeMarkdown";
 import { Markdown } from "./Markdown";
 
-await ensureNamespaces(["ide"]);
+await ensureNamespaces(["ide", "thread"]);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

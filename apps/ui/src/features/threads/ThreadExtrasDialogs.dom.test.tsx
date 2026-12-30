@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 
 const mock = vi.hoisted(() => ({
@@ -26,6 +27,8 @@ vi.mock("./extras", async (importOriginal) => ({
 
 import { openMoveThread } from "./extras";
 import { ThreadExtrasDialogs } from "./ThreadExtrasDialogs";
+
+await ensureNamespaces(["thread"]);
 
 beforeAll(() => {
   // Radix's select expects pointer-capture APIs jsdom lacks.

@@ -5,14 +5,14 @@ import { initReactI18next } from "react-i18next";
 import enCommon from "./locales/en/common.json";
 import enShell from "./locales/en/shell.json";
 import enSidebar from "./locales/en/sidebar.json";
-import enThread from "./locales/en/thread.json";
+import enThreadShell from "./locales/en/threadShell.json";
 
 /**
  * UI translations.
  *
  * English is the source language, so a missing key in any other language falls
  * back to the English text, never to the raw key. Only the four startup
- * namespaces (`common`, `shell`, `sidebar`, `thread`) ship in the startup
+ * namespaces (`common`, `shell`, `sidebar`, `threadShell`) ship in the startup
  * bundle; every other English namespace and every non-English catalogue loads
  * on demand when its screen opens or when the person picks that language.
  *
@@ -48,14 +48,19 @@ export const NAMESPACES = [
   "ssh",
   "sync",
   "thread",
+  "threadShell",
   "usage",
   "welcome",
   "workflows",
 ] as const;
 export type Namespace = (typeof NAMESPACES)[number];
 
-/** Namespaces bundled at startup for first paint (shell, sidebar, thread frame). */
-export const STARTUP_NAMESPACES = ["common", "shell", "sidebar", "thread"] as const;
+/**
+ * Namespaces bundled at startup for first paint. `threadShell` is what is said
+ * about a thread without its view: states, refusals, approvals, the frame of a
+ * thread on its way. The rest of the view's texts are in `thread` and load with it.
+ */
+export const STARTUP_NAMESPACES = ["common", "shell", "sidebar", "threadShell"] as const;
 export type StartupNamespace = (typeof STARTUP_NAMESPACES)[number];
 
 export const DEFAULT_LOCALE: Locale = "en";
@@ -76,7 +81,7 @@ export const englishResources = {
   common: enCommon,
   shell: enShell,
   sidebar: enSidebar,
-  thread: enThread,
+  threadShell: enThreadShell,
 } as const;
 
 const STORAGE_KEY = "rein.locale";
@@ -91,7 +96,7 @@ const catalogueLoaders = import.meta.glob<{ default: ResourceLanguage[string] }>
   "!./locales/en/common.json",
   "!./locales/en/shell.json",
   "!./locales/en/sidebar.json",
-  "!./locales/en/thread.json",
+  "!./locales/en/threadShell.json",
 ]);
 
 /**

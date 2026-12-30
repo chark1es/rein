@@ -39,7 +39,7 @@ export function harnessUpdateWait(message: string): string | null {
 export function localizeThreadError(
   message: string,
   hint: string | null,
-  t: TFunction<"thread">,
+  t: TFunction<"threadShell">,
 ): { message: string; hint: string | null } {
   // crates/rein-daemon/src/threads/context.rs
   if (

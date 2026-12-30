@@ -50,7 +50,7 @@ export function PhoneApprovalSheet({
   approval: ApprovalItem;
   onClose: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   // The asker's harness, computer and folder, not the parent's.
   const place = useApprovalPlaceText(thread, approval, thread.thread_id);
   const harness = place.harness;

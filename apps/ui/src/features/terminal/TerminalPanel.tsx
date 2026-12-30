@@ -112,7 +112,7 @@ export function TerminalPanel({
   hidden?: boolean;
   onClose: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const client = getClient();
   const isPhone = useIsPhone();
   const online = useApp((state) => state.connection.status === "online");
@@ -441,7 +441,7 @@ export function TerminalPanel({
   return (
     <section
       ref={sectionRef}
-      aria-label={t("terminal.panel")}
+      aria-label={t("threadShell:terminal.panel")}
       className={cn("q-term", hidden && "hidden")}
     >
       <div className={cn("q-term-main", !isPhone && "with-side")}>
@@ -451,11 +451,11 @@ export function TerminalPanel({
               <button
                 type="button"
                 className="navbtn"
-                aria-label={t("terminal.back")}
+                aria-label={t("threadShell:terminal.back")}
                 onClick={onClose}
               >
                 <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
-                {t("terminal.thread")}
+                {t("threadShell:terminal.thread")}
               </button>
               <span className="ttl">{t("terminal.title")}</span>
               {/* With other shells, "+" lists them; with only the default it

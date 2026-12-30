@@ -91,7 +91,7 @@ export function ThreadHeaderSkeleton({ delayMs }: { delayMs?: number | undefined
  * column width and spacing. Shared between chunk loading and data loading.
  */
 export function ThreadStreamSkeleton({ delayMs }: { delayMs?: number | undefined } = {}) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   return (
     <LoadingState label={t("pane.loading")} className="q-stream" delayMs={delayMs}>
       <div className="q-col">

@@ -298,7 +298,7 @@ console.log(typeof load);\n`,
       startupWith([
         "src/main.tsx",
         "src/lib/i18n/locales/en/common.json",
-        "src/lib/i18n/locales/en/thread.json",
+        "src/lib/i18n/locales/en/threadShell.json",
       ]),
     );
     expect(english.status).toBe(0);
@@ -356,6 +356,27 @@ const threadPane = lazyPane(
       expect(res.err).toContain(
         'threadPane (PANE_NAMESPACES): src/features/issues/store.ts reads "issues:state.open"',
       );
+    });
+
+    it("tells a thread's id from a text of the thread's own namespace", () => {
+      const badge = (source: string) => ({
+        ...files('"composer", "issues"'),
+        "src/components/thread/Badge.tsx": source,
+      });
+      const id = report(
+        dist(),
+        "--src-root",
+        sourceTree(badge("const key = `thread:$" + "{id}`;\n")),
+      );
+      expect(id.err).toBe("");
+      expect(id.status).toBe(0);
+      const text = report(
+        dist(),
+        "--src-root",
+        sourceTree(badge('export const Badge = () => i18n.t("thread:find.label");\n')),
+      );
+      expect(text.status).toBe(1);
+      expect(text.err).toContain('reads "thread:find.label"');
     });
 
     it("passes once the loader declares it", () => {

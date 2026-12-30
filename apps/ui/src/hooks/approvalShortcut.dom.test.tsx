@@ -21,11 +21,14 @@ import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import { focusOnOpen } from "@/features/composer/autofocus";
 import { closeThreadFind, openThreadFind } from "@/features/threadFind/store";
 import type { HostSummary, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { approvalDrafts } from "@/lib/sideDrafts";
 import { getState, store } from "@/lib/store/appStore";
 import { type ApprovalItem, createThreadLog, type ThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 import { useKeyboardShortcuts } from "./use-keyboard-shortcuts";
+
+await ensureNamespaces(["thread"]);
 
 const initial = getState();
 const approve = { key: "Enter", code: "Enter", ctrlKey: true };

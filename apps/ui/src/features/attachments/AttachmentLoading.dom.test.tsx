@@ -23,7 +23,7 @@ import { MessageAttachments } from "./MessageAttachments";
 import { createUploadSnapshot } from "./upload";
 import type { AttachmentDraft } from "./use-attachments";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "thread"]);
 
 beforeAll(installPopupStubs);
 afterEach(cleanup);

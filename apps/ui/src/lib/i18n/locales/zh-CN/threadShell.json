@@ -1,0 +1,196 @@
+{
+  "glyph": {
+    "queued": "排队中",
+    "scheduled": "已安排自动恢复",
+    "unreachable": "主机无法连接",
+    "thinking": "思考中",
+    "searching": "搜索中",
+    "reading": "读取中",
+    "editing": "编辑中",
+    "runningTool": "正在运行工具",
+    "runningNamed": "正在运行 {{tool}}",
+    "needsApproval": "需要审批",
+    "limited": "受限",
+    "limitedNeedsYou": "受限 · 需要你处理",
+    "failed": "失败",
+    "done": "已完成",
+    "doneUnread": "已完成 · 未读",
+    "idle": "空闲",
+    "idlePinned": "空闲 · 已固定",
+    "settled": "已了结",
+    "lastSeenRunning": "最后一次看到时在运行",
+    "waiting": "等待中"
+  },
+  "header": {
+    "thread": "对话",
+    "back": "返回收件箱",
+    "inbox": "收件箱"
+  },
+  "pane": {
+    "loading": "正在加载对话",
+    "drawFailed": "无法显示此线程",
+    "drawFailedBody": "在此设备上绘制时出错。线程本身在其主机上完好无损。",
+    "details": "详情",
+    "thread": "线程",
+    "error": "错误",
+    "copyDiagnostics": "复制诊断信息"
+  },
+  "turn": {
+    "errors": {
+      "contextTooLarge": "消息和附件过大。请缩短消息、移除附件，或选择上下文窗口更大的模型。",
+      "contextApproval": "上下文已满。请先答复或关闭待处理的请求，然后再试。",
+      "contextBusy": "上下文已满。请等后台任务完成或停止任务后再试。",
+      "routedWithoutModel": "此 harness 现在通过 {{profile}} 路由；请选择它的一个模型。",
+      "routedWithoutModelHint": "在对话的模型选择器中选择一个模型，然后重新发送。",
+      "cronsEnded_other": "智能体的会话已结束，它保留的 {{count, number}} 个定时任务（CronCreate 或 /loop）也随之停止。",
+      "cronsEndedCeiling_other": "智能体的空闲会话在 {{hours, number}} 小时后被结束，它保留的 {{count, number}} 个定时任务（CronCreate 或 /loop）也随之停止。",
+      "cronsEndedHint": "这些任务只存在于那个会话中。如果仍然需要，请让智能体重新安排。",
+      "harnessUpdating": "此电脑上的 {{harness}} 正在更新。更新完成后此轮对话就会开始。",
+      "harnessUpdateTooLong": "此电脑上的 {{harness}} 更新仍在进行，因此此轮对话没有开始。",
+      "harnessUpdateTooLongHint": "更新完成后，请重新发送消息。"
+    }
+  },
+  "rewind": {
+    "notLoaded": "对话尚未加载。",
+    "unsupported": "{{harness}} 无法从自己的历史中删除回合。",
+    "unsupportedUnnamed": "该智能体无法从自己的历史中删除回合。",
+    "approval": "请先处理待审批的请求。",
+    "delivery": "有一条消息可能已送达智能体。请先重新发送或丢弃它。",
+    "queued": "有一条消息正在等待运行。请先等它完成。",
+    "running": "请等待当前回合完成，或先停止它。",
+    "resume": "请先取消自动恢复。"
+  },
+  "tool": {
+    "passed": "{{passed, number}} 个通过",
+    "passedFailed": "{{passed, number}} 个通过 · {{failed, number}} 个失败",
+    "files_other": "{{count, number}} 个文件",
+    "matches_other": "{{count, number}} 处匹配"
+  },
+  "approval": {
+    "label": "审批请求",
+    "answered": "已回答",
+    "noAnswer": "没有回答",
+    "theHost": "主机",
+    "agent": "智能体",
+    "fromSubagent": "由子智能体“{{name}}”请求",
+    "fromSubagentUnnamed": "由子智能体请求",
+    "fromSubagentOn": "由 {{computer}} 上的子智能体“{{name}}”请求",
+    "fromSubagentUnnamedOn": "由 {{computer}} 上的子智能体请求",
+    "wants": {
+      "command": "{{host}} 上的 {{harness}} 想要运行命令",
+      "file_change": "{{host}} 上的 {{harness}} 想要修改文件",
+      "permission": "{{host}} 上的 {{harness}} 想要使用一项权限",
+      "plan": "{{host}} 上的 {{harness}} 已完成计划,请审阅",
+      "question": "{{host}} 上的 {{harness}} 有一个问题要问你",
+      "commandShort": "{{host}} 上的 {{harness}} 想要运行"
+    },
+    "more_other": "另有 {{count, number}} 个",
+    "now": "刚刚",
+    "reconnect": "重新连接后才能批准或拒绝。在此之前不会运行任何内容。",
+    "mayNotHaveSent": "你的回答可能没有发出。如果已送达，这张卡片会消失；如果它还在，请再回答一次。",
+    "deny": "拒绝",
+    "approve": "批准",
+    "approving": "正在批准…",
+    "ownAnswer": "或用你自己的话回答",
+    "typeAnswer": "输入你的回答",
+    "answerTo": "回答:{{question}}",
+    "planFeedback": "需要修改什么?(可选)",
+    "skip": "跳过",
+    "keepPlanning": "继续规划",
+    "sendAnswer": "发送回答",
+    "approvePlan": "批准计划",
+    "phone": {
+      "details": "详情",
+      "review": "查看",
+      "runCommandOn": "在 {{host}} 上运行命令",
+      "reviewRequestOn": "查看 {{host}} 上的请求",
+      "folder": "文件夹",
+      "asked": "请求时间"
+    },
+    "plainForm": "完整表单未能加载。你仍可以在这里回答。"
+  },
+  "attachments": {
+    "cancelled": "下载已取消。",
+    "stalled": "守护进程已停止发送该文件。"
+  },
+  "panel": {
+    "label": "对话面板",
+    "preview": "预览",
+    "browser": "浏览器",
+    "resize": "调整面板大小"
+  },
+  "subagents": {
+    "state": {
+      "starting": "正在启动",
+      "running": "运行中",
+      "awaiting_approval": "需要审批",
+      "scheduled": "已安排",
+      "completed": "已完成",
+      "failed": "失败",
+      "cancelled": "已取消",
+      "budget_exceeded": "超出预算"
+    },
+    "native": {
+      "status": {
+        "label": "状态",
+        "starting": "正在启动",
+        "running": "运行中",
+        "waiting": "需要批准",
+        "scheduled": "已计划",
+        "completed": "已完成",
+        "failed": "失败",
+        "stopped": "已停止"
+      }
+    },
+    "remote": {
+      "unreachable": "无法连接 {{name}}"
+    }
+  },
+  "terminal": {
+    "panel": "终端面板",
+    "back": "返回对话",
+    "thread": "对话",
+    "reachControlsText": "按 {{shortcut}} 前往终端控件",
+    "setControls": "按 Shift+Tab 前往终端控件 · 可在设置 → 快捷键中设置快捷键"
+  },
+  "wait": {
+    "pullRequest": "#{{number}}",
+    "subagents_other": "{{count, number}} 个子代理",
+    "task": {
+      "command": "后台命令",
+      "monitor": "监视器",
+      "agent": "后台代理",
+      "other": "后台工作"
+    },
+    "wakeup": "{{time}} 唤醒",
+    "more": "{{what}} +{{count, number}}",
+    "title": "正在等待：{{what}}"
+  },
+  "sideChat": {
+    "askTitle": "提一个旁支问题"
+  },
+  "worktreeSetup": {
+    "menu": "运行设置…",
+    "held": "未运行：此代码来自复刻",
+    "running": "正在运行设置…",
+    "title": "运行此复刻的设置？",
+    "done": "已运行复刻的设置",
+    "failed": "无法运行设置"
+  },
+  "projectActions": {
+    "reviewDialog": {
+      "title": "检查 rein.json"
+    }
+  },
+  "attachmentsBlocked": {
+    "uploading": "请等待附件上传完成。",
+    "failed": "请重试或移除失败的附件。",
+    "tooMany_other": "一条消息最多可带 {{max}} 个附件。发送前请移除 {{count, number}} 个。",
+    "removeFailed": "请移除无法附加的附件。",
+    "checking": "正在确认附件仍在这台电脑上…"
+  },
+  "attachmentsLeftOut": {
+    "title_other": "有 {{count, number}} 个文件未附加",
+    "description": "一条消息最多可附带 {{max}} 个附件。移除一个后才能再添加。"
+  }
+}

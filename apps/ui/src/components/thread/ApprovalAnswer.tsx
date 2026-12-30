@@ -24,7 +24,7 @@ export function QuestionFields({
   disabled: boolean;
   onSend: (optionId: string) => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const baseId = useId();
   return (
     <div className="q-ask-qs">

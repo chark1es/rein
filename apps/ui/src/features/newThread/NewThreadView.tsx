@@ -367,7 +367,7 @@ type EnvMode = "local" | "worktree";
  * offers to start from the local branch instead.
  */
 export function NewThreadView() {
-  const { t } = useTranslation(["dialogs", "common", "composer", "thread", "sidebar"]);
+  const { t } = useTranslation(["dialogs", "common", "composer", "threadShell", "sidebar"]);
   const open = useApp((state) => state.ui.newThreadOpen);
   const onStartScreen = useApp((state) => state.ui.route.kind === "inbox");
   const hosts = useApp((state) => state.hosts);
@@ -2425,11 +2425,11 @@ export function NewThreadView() {
           <button
             type="button"
             className="navbtn"
-            aria-label={onStartScreen ? t("thread:header.back") : undefined}
+            aria-label={onStartScreen ? t("threadShell:header.back") : undefined}
             onClick={closeNewThread}
           >
             <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
-            {onStartScreen ? t("thread:header.inbox") : t("newThread.back")}
+            {onStartScreen ? t("threadShell:header.inbox") : t("newThread.back")}
           </button>
           <span className="ttl">{title}</span>
           <span className="q-ph-nav-actions" />

@@ -271,12 +271,12 @@ describe("the thread view in another language", () => {
       "自動再開はオフです。5分後に手動で再開してください。",
     );
     expect(i18n.t("thread:harnessSwitch.noOther")).toContain("設定 → Harness で");
-    expect(i18n.t("thread:subagents.state.scheduled")).toBe("スケジュール済み");
+    expect(i18n.t("threadShell:subagents.state.scheduled")).toBe("スケジュール済み");
     expect(i18n.t("thread:subagents.count", { count: 3 })).toBe("サブエージェント 3 件");
-    expect(i18n.t("thread:tool.files", { count: 2 })).toBe("2 件のファイル");
+    expect(i18n.t("threadShell:tool.files", { count: 2 })).toBe("2 件のファイル");
 
     await setLocalePreference("es");
-    expect(i18n.t("thread:approval.more", { count: 2 })).toBe("+2 más");
+    expect(i18n.t("threadShell:approval.more", { count: 2 })).toBe("+2 más");
   });
 
   it("says why rewinding is unavailable in the active language", async () => {

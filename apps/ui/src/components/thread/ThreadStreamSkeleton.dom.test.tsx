@@ -7,7 +7,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { expectSkeletonLoad } from "@/test/loading";
 import { ThreadStreamSkeleton } from "./ThreadStream";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 afterEach(cleanup);
 

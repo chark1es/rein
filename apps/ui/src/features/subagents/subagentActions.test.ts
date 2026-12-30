@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SpawnSubagentRequest } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
+
+await ensureNamespaces(["thread"]);
 
 const mock = vi.hoisted(() => ({
   client: { subagentLaunch: true, request: vi.fn() },

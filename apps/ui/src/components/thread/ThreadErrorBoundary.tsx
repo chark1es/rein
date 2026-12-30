@@ -22,7 +22,7 @@ export function ThreadDrawFailed({
   error: Error;
   onRetry: () => void;
 }) {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["threadShell", "common"]);
   const isPhone = useIsPhone();
   const title = useApp((state) => state.threads[threadId]?.title) ?? t("header.thread");
   const back = () => goUp({ kind: "inbox" });

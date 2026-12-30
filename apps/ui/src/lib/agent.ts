@@ -1,13 +1,13 @@
 import type { OrbState, ThinkingOrbProps } from "thinking-orbs";
 import type { AgentState, ThreadSummary } from "@/gen";
 import { i18n } from "@/lib/i18n";
-import type glyphCatalogue from "@/lib/i18n/locales/en/thread.json";
+import type glyphCatalogue from "@/lib/i18n/locales/en/threadShell.json";
 import { isSettled, isUnread, isWorking } from "@/lib/inbox";
 import { canStopWaiting, isWaiting } from "@/lib/waits";
 
 /** A glyph label in the active language; it is also the glyph's hover title. */
 function label(key: keyof (typeof glyphCatalogue)["glyph"], values?: { tool: string }): string {
-  return values ? i18n.t(`thread:glyph.${key}`, values) : i18n.t(`thread:glyph.${key}`);
+  return values ? i18n.t(`threadShell:glyph.${key}`, values) : i18n.t(`threadShell:glyph.${key}`);
 }
 
 export type AgentGlyphSpec =

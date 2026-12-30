@@ -101,7 +101,7 @@ export function ViewCluster({
   onToggleTerminal?: (() => void) | undefined;
 }) {
   "use memo";
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const view = useApp((state) => state.ui.layout.view);
   const layout = useApp((state) => state.ui.layout);
   const viewportWidth = useViewportWidth();
@@ -121,7 +121,7 @@ export function ViewCluster({
         >
           <Tip label={t("header.switchView")} command="view.toggle" type="description">
             <TabsList variant="segmented" aria-label={t("header.view")}>
-              <TabsTab value="thread">{t("header.thread")}</TabsTab>
+              <TabsTab value="thread">{t("threadShell:header.thread")}</TabsTab>
               <TabsTab value="ide" {...ideCode}>
                 IDE
               </TabsTab>
@@ -177,7 +177,7 @@ export function ThreadHeader({
   stale?: boolean;
 }) {
   "use memo";
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const [renaming, setRenaming] = useState(false);
   const [gitOpen, setGitOpen] = useState(false);
   useConversationWindowTitle(summary.title);
@@ -197,7 +197,7 @@ export function ThreadHeader({
   // the daemon can no longer confirm.
   const glyph =
     stale && working && !unreachable
-      ? { kind: "offline" as const, label: t("glyph.lastSeenRunning") }
+      ? { kind: "offline" as const, label: t("threadShell:glyph.lastSeenRunning") }
       : glyphForThread(summary, hostOnline);
   const isPhone = useIsPhone();
   const hostName = host?.name ?? summary.host;
@@ -231,7 +231,7 @@ export function ThreadHeader({
       </Tip>
       <MenuContent align="end" className="min-w-56">
         {isPhone ? <ProjectActionsSection summary={summary} /> : null}
-        <ThreadMenuItems thread={summary} shortcuts label={t("header.thread")} />
+        <ThreadMenuItems thread={summary} shortcuts label={t("threadShell:header.thread")} />
         <MenuSeparator />
         <MenuGroup>
           <MenuItem icon={<PencilIcon />} onSelect={() => setRenaming(true)}>
@@ -302,9 +302,14 @@ export function ThreadHeader({
         {renameDialog}
         {gitActions(false)}
         <div className={cn("q-ph-nav", tint && "q-tinted")} style={tint}>
-          <button type="button" className="navbtn" aria-label={t("header.back")} onClick={onBack}>
+          <button
+            type="button"
+            className="navbtn"
+            aria-label={t("threadShell:header.back")}
+            onClick={onBack}
+          >
             <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
-            {t("header.inbox")}
+            {t("threadShell:header.inbox")}
           </button>
           <span className="ttl" />
           <div className="q-ph-nav-actions">
@@ -399,7 +404,7 @@ export function ThreadHeader({
           <AgentGlyph glyph={glyph} size={14} />
           <SwapLabel
             className="q-clabel"
-            labels={[stateLabel, ...STATE_WORDS.map((word) => t(`glyph.${word}`))]}
+            labels={[stateLabel, ...STATE_WORDS.map((word) => t(`threadShell:glyph.${word}`))]}
           />
         </div>
       </CollapsedLabelTip>

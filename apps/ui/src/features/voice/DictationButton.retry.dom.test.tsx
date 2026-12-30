@@ -49,7 +49,7 @@ import {
 } from "./dictationStore";
 import { resetDictationPreferenceForTests } from "./engine";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "thread"]);
 
 /** One box whose draft follows the open thread, like the real composer. */
 function ThreadComposer({ thread, disabled = false }: { thread: "a" | "b"; disabled?: boolean }) {

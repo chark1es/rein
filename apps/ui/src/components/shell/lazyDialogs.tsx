@@ -72,12 +72,12 @@ export const DIALOG_NAMESPACES = {
   threadArrangementSheet: ["dialogs"],
   unpinConfirmDialog: [],
   linkPullRequestDialog: ["pullRequests", "dialogs"],
-  guestShareDialog: ["dialogs"],
+  guestShareDialog: ["thread", "dialogs"],
   addProjectDialog: ["dialogs"],
   appUpdateRestartDialog: [],
-  harnessSwitchSheet: ["dialogs", "composer"],
+  harnessSwitchSheet: ["thread", "dialogs", "composer"],
   mcpApprovalCard: ["library"],
-  phonePanelSheet: ["ide", "preview", "dialogs", "memory"],
+  phonePanelSheet: ["thread", "ide", "preview", "dialogs", "memory"],
   phoneApprovalSheet: [],
   rewindDialog: ["dialogs"],
   renameThreadDialog: ["dialogs"],
@@ -566,7 +566,7 @@ export function PhoneApprovalSheet({
 }: ComponentProps<typeof phoneApprovalSheet.current> & {
   fallbackBody?: (retry: () => void, retrying: boolean) => ReactNode;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   return (
     <LazyTransientOverlay
       pane={phoneApprovalSheet}

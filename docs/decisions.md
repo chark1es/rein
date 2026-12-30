@@ -22854,3 +22854,32 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
 - A comment kept until reload is also lost when another tab stores a change to a review, as any setting
   storage refused is.
 - The forges' own trimming of a review's text, and a guest's, are the daemon's and stay as they are.
+
+## ADR-320: Styles and texts only a later screen uses are not in the first load
+
+**Status:** accepted. Extends ADR-114.
+
+### Context
+
+The startup bundle had been cut once more, and the work on top of it added most of that back in small steps.
+Two shared places took everything without anybody deciding it: `quiet.css`, which held every rule of the
+composer, the terminal, the pages and pairing, and the `thread` catalogue, a startup namespace of which the
+startup code names a fifth of the texts.
+
+### Decision
+
+- **A shared style loads with the screens that use it.** Five sheets (`viewParts`, `conversation`, `panels`,
+  `pages`, `connect`) hold what no module of the static startup graph can match. Each lazy screen, dialog or
+  panel imports the ones it needs itself, so its `import()` waits for them.
+- **A tie keeps its winner.** A sheet that loads later beats an equally specific rule in `quiet.css`, and two
+  such sheets load in no fixed order. A rule that has to lose stays in `quiet.css`, and rules that tie on one
+  element share a sheet. Raising specificity to move more was turned down, since it changes who wins elsewhere.
+- **`threadShell` is what is said about a thread without its view**, and a startup namespace. `thread` is the
+  view's and loads with it. Refusals, everything on an approval card and what is wrong with an attachment are
+  in `threadShell`, although the view shows them too: they must not depend on another file arriving.
+
+### Consequences
+
+- Some rules of the composer and the pages remain in `quiet.css` away from the rest of their block.
+- A screen that uses a shared class has to import its sheet. `styles/screenSheets.test.ts` says which.
+- A text that startup code needs goes in `threadShell`; `bundle:check` fails when it reads `thread`.

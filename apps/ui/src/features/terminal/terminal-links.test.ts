@@ -3,6 +3,7 @@ import type { ILink, Terminal } from "@xterm/xterm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FsListing } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const opened = vi.hoisted(() => ({
   local: vi.fn((_uri: string, _thread?: string) => true),
@@ -24,6 +25,8 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 
 import { fileMentions, openTerminalLink, terminalFileLinks } from "./terminal-links";
 import { terminalBlock } from "./terminal-quote";
+
+await ensureNamespaces(["thread"]);
 
 beforeEach(() => {
   opened.local.mockClear();

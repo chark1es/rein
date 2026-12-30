@@ -76,7 +76,7 @@ function WaitingForTurn({
   harness: string;
 }) {
   "use memo";
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["thread", "threadShell", "common"]);
   const glyph = glyphForAgentState("thinking");
   return (
     <div className="q-stream">
@@ -124,7 +124,7 @@ function pendingApprovalsOf(log: ThreadLog | undefined): ApprovalItem[] {
  */
 function UnreachableBanner({ host, seenAt }: { host: string; seenAt: string }) {
   "use memo";
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const connection = useApp((state) => state.connection.status);
   const { problem } = useConnectionProblem({ effects: false });
   // Online, it is the computer that is offline.
@@ -148,7 +148,7 @@ function UnreachableBanner({ host, seenAt }: { host: string; seenAt: string }) {
 export function ThreadPane({ threadId }: { threadId: string }) {
   "use memo";
   const format = useFormat();
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["thread", "threadShell", "common"]);
   const summary = useApp((state) => shownThread(state, threadId));
   const host = useApp((state) => state.hosts[summary?.host ?? ""]);
   const log = useApp((state) => state.logs[threadId]);
@@ -290,7 +290,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     return (
       <>
         {/* Not `aria-busy` itself: the stream's hidden status sits inside it. */}
-        <main className="q-main" aria-label={t("pane.loading")}>
+        <main className="q-main" aria-label={t("threadShell:pane.loading")}>
           <PhoneThreadBar />
           <ThreadLoadingSkeleton key={threadId} threadId={threadId} />
         </main>
@@ -302,7 +302,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   if (!summary) {
     return (
       <>
-        <main className="q-main" aria-label={t("header.thread")}>
+        <main className="q-main" aria-label={t("threadShell:header.thread")}>
           <PhoneThreadBar />
           <EmptyState
             fill
@@ -474,7 +474,9 @@ export function ThreadPane({ threadId }: { threadId: string }) {
           }
         >
           <Collapsible className="self-stretch text-xs text-muted-foreground">
-            <CollapsibleTrigger className="text-xs">{t("pane.details")}</CollapsibleTrigger>
+            <CollapsibleTrigger className="text-xs">
+              {t("threadShell:pane.details")}
+            </CollapsibleTrigger>
             <CollapsiblePanel>
               <dl className="q-kv" style={{ marginTop: 10, textAlign: "left" }}>
                 <dt>{t("pane.host")}</dt>
@@ -518,7 +520,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                   <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 )}
                 <SwapLabel
-                  labels={[t("pane.copyDiagnostics"), t("common:copied")]}
+                  labels={[t("threadShell:pane.copyDiagnostics"), t("common:copied")]}
                   on={diagnosticsCopied}
                 />
               </button>

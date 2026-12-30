@@ -1,0 +1,204 @@
+{
+  "glyph": {
+    "queued": "Queued",
+    "scheduled": "Auto-resume scheduled",
+    "unreachable": "Host unreachable",
+    "thinking": "Thinking",
+    "searching": "Searching",
+    "reading": "Reading",
+    "editing": "Editing",
+    "runningTool": "Running tool",
+    "runningNamed": "Running {{tool}}",
+    "needsApproval": "Needs approval",
+    "limited": "Limited",
+    "limitedNeedsYou": "Limited · needs you",
+    "failed": "Failed",
+    "done": "Done",
+    "doneUnread": "Done · unread",
+    "idle": "Idle",
+    "idlePinned": "Idle · pinned",
+    "settled": "Settled",
+    "lastSeenRunning": "Last seen running",
+    "waiting": "Waiting"
+  },
+  "header": {
+    "thread": "Thread",
+    "back": "Back to inbox",
+    "inbox": "Inbox"
+  },
+  "pane": {
+    "loading": "Loading thread",
+    "drawFailed": "This thread couldn’t be shown",
+    "drawFailedBody": "Something went wrong drawing it on this device. The thread itself is fine on its host.",
+    "details": "Details",
+    "thread": "Thread",
+    "error": "Error",
+    "copyDiagnostics": "Copy diagnostics"
+  },
+  "turn": {
+    "errors": {
+      "contextTooLarge": "Your message and attachments are too large. Shorten the message, remove attachments, or choose a model with a larger context window.",
+      "contextApproval": "The context is full. Answer or dismiss the pending request before trying again.",
+      "contextBusy": "The context is full. Let background work finish or stop it before trying again.",
+      "routedWithoutModel": "This harness now routes through {{profile}}; choose one of its models.",
+      "routedWithoutModelHint": "Pick a model from the thread's model picker, then send again.",
+      "cronsEnded_one": "The agent's session ended, and the scheduled job (CronCreate or /loop) it kept stopped with it.",
+      "cronsEnded_other": "The agent's session ended, and the {{count, number}} scheduled jobs (CronCreate or /loop) it kept stopped with it.",
+      "cronsEndedCeiling_one": "The agent's idle session was ended after {{hours, number}} hours, and the scheduled job (CronCreate or /loop) it kept stopped with it.",
+      "cronsEndedCeiling_other": "The agent's idle session was ended after {{hours, number}} hours, and the {{count, number}} scheduled jobs (CronCreate or /loop) it kept stopped with it.",
+      "cronsEndedHint": "They lived only in that session. Ask the agent to schedule them again if you still need them.",
+      "harnessUpdating": "{{harness}} is being updated on this computer. This turn starts once the update finishes.",
+      "harnessUpdateTooLong": "The {{harness}} update on this computer is still running, so this turn did not start.",
+      "harnessUpdateTooLongHint": "Send the message again once the update finishes."
+    }
+  },
+  "rewind": {
+    "notLoaded": "The thread is not loaded yet.",
+    "unsupported": "{{harness}} cannot drop turns from its own history.",
+    "unsupportedUnnamed": "This agent cannot drop turns from its own history.",
+    "approval": "Answer the pending approval first.",
+    "delivery": "A message may have reached the agent. Resend or discard it first.",
+    "queued": "A message is waiting to run. Let it finish first.",
+    "running": "Wait for the current turn to finish, or stop it first.",
+    "resume": "Cancel the automatic resume first."
+  },
+  "tool": {
+    "passed": "{{passed, number}} passed",
+    "passedFailed": "{{passed, number}} passed · {{failed, number}} failed",
+    "files_one": "{{count, number}} file",
+    "files_other": "{{count, number}} files",
+    "matches_one": "{{count, number}} match",
+    "matches_other": "{{count, number}} matches"
+  },
+  "approval": {
+    "label": "Approval request",
+    "answered": "Answered",
+    "noAnswer": "No answer",
+    "theHost": "the host",
+    "agent": "Agent",
+    "fromSubagent": "Asked by subagent “{{name}}”",
+    "fromSubagentUnnamed": "Asked by a subagent",
+    "fromSubagentOn": "Asked by subagent “{{name}}” on {{computer}}",
+    "fromSubagentUnnamedOn": "Asked by a subagent on {{computer}}",
+    "wants": {
+      "command": "{{harness}} on {{host}} wants to run a command",
+      "file_change": "{{harness}} on {{host}} wants to change a file",
+      "permission": "{{harness}} on {{host}} wants to use a permission",
+      "plan": "{{harness}} on {{host}} finished a plan for you to review",
+      "question": "{{harness}} on {{host}} has a question for you",
+      "commandShort": "{{harness}} on {{host}} wants to run"
+    },
+    "more_one": "+{{count, number}} more",
+    "more_other": "+{{count, number}} more",
+    "now": "now",
+    "reconnect": "Reconnect to approve or deny. Nothing runs until you do.",
+    "mayNotHaveSent": "Your answer may not have been sent. This card clears if it arrived; answer again if it stays.",
+    "deny": "Deny",
+    "approve": "Approve",
+    "approving": "Approving…",
+    "ownAnswer": "Or answer in your own words",
+    "typeAnswer": "Type your answer",
+    "answerTo": "Answer to: {{question}}",
+    "planFeedback": "What should change? (optional)",
+    "skip": "Skip",
+    "keepPlanning": "Keep planning",
+    "sendAnswer": "Send answer",
+    "approvePlan": "Approve plan",
+    "phone": {
+      "details": "Details",
+      "review": "Review",
+      "runCommandOn": "Run a command on {{host}}",
+      "reviewRequestOn": "Review a request on {{host}}",
+      "folder": "Folder",
+      "asked": "Asked"
+    },
+    "plainForm": "The full form didn’t load. You can still answer here."
+  },
+  "attachments": {
+    "cancelled": "The download was cancelled.",
+    "stalled": "The daemon stopped sending the file."
+  },
+  "panel": {
+    "label": "Thread panel",
+    "preview": "Preview",
+    "browser": "Browser",
+    "resize": "Resize panel"
+  },
+  "subagents": {
+    "state": {
+      "starting": "Starting",
+      "running": "Running",
+      "awaiting_approval": "Needs approval",
+      "scheduled": "Scheduled",
+      "completed": "Done",
+      "failed": "Failed",
+      "cancelled": "Cancelled",
+      "budget_exceeded": "Budget exceeded"
+    },
+    "native": {
+      "status": {
+        "label": "Status",
+        "starting": "Starting",
+        "running": "Running",
+        "waiting": "Needs approval",
+        "scheduled": "Scheduled",
+        "completed": "Done",
+        "failed": "Failed",
+        "stopped": "Stopped"
+      }
+    },
+    "remote": {
+      "unreachable": "Can't reach {{name}}"
+    }
+  },
+  "terminal": {
+    "panel": "Terminal panel",
+    "back": "Back to thread",
+    "thread": "Thread",
+    "reachControlsText": "{{shortcut}} to reach terminal controls",
+    "setControls": "Shift+Tab to reach terminal controls · set a shortcut in Settings → Shortcuts"
+  },
+  "wait": {
+    "pullRequest": "#{{number}}",
+    "subagents_one": "{{count, number}} subagent",
+    "subagents_other": "{{count, number}} subagents",
+    "task": {
+      "command": "background command",
+      "monitor": "monitor",
+      "agent": "background agent",
+      "other": "background work"
+    },
+    "wakeup": "wakes {{time}}",
+    "more": "{{what}} +{{count, number}}",
+    "title": "Waiting on {{what}}"
+  },
+  "sideChat": {
+    "askTitle": "Ask a side question"
+  },
+  "worktreeSetup": {
+    "menu": "Run setup…",
+    "held": "Not run: this code is from a fork",
+    "running": "Running setup…",
+    "title": "Run this fork’s setup?",
+    "done": "The fork’s setup ran",
+    "failed": "Couldn’t run the setup"
+  },
+  "projectActions": {
+    "reviewDialog": {
+      "title": "Review rein.json"
+    }
+  },
+  "attachmentsBlocked": {
+    "uploading": "Wait for the attachments to finish uploading.",
+    "failed": "Retry or remove the failed attachment.",
+    "tooMany_one": "A message can carry {{max}} attachments. Remove {{count, number}} before sending.",
+    "tooMany_other": "A message can carry {{max}} attachments. Remove {{count, number}} before sending.",
+    "removeFailed": "Remove the attachment that could not be attached.",
+    "checking": "Checking the attachments are still on the computer…"
+  },
+  "attachmentsLeftOut": {
+    "title_one": "{{count, number}} file was not attached",
+    "title_other": "{{count, number}} files were not attached",
+    "description": "A message can carry {{max}} attachments. Remove one to add more."
+  }
+}

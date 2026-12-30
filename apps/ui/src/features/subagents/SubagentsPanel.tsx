@@ -74,7 +74,7 @@ import {
 } from "./subagentStore";
 
 function stateLabel(view: SubagentView): string {
-  return i18n.t(`thread:subagents.state.${view.state}`);
+  return i18n.t(`threadShell:subagents.state.${view.state}`);
 }
 
 function isTerminal(state: SubagentState): boolean {
@@ -172,7 +172,7 @@ function SubagentNode({
   selected: boolean;
   onSelect: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const view = row.source.kind === "rein" ? row.source.view : null;
   const native = row.source.kind === "native" ? row.source.subagent : null;
   const host = view?.host ?? row.via?.host ?? thread.host;
@@ -308,7 +308,7 @@ function NativeDetails({
   now: number;
   onOpenTranscript: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const [confirming, setConfirming] = useState<string | null>(null);
   const cancelling = useSubagentStore((state) => state.cancelling);
   const stopping = cancelling === (row.via ? row.key : `native:${subagent.task_id}`);
@@ -317,7 +317,7 @@ function NativeDetails({
     <div className="q-insp-sec">
       <h3>{subagent.title}</h3>
       <dl className="q-kv">
-        <dt>{t("subagents.native.status.label")}</dt>
+        <dt>{t("threadShell:subagents.native.status.label")}</dt>
         <dd>
           {rowStatusLabel(row)} · {elapsedLabel(row, now)}
         </dd>
@@ -406,7 +406,7 @@ function NativeDetails({
 }
 
 function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const hosts = useApp((state) => state.hosts);
   const machine = subagentMachine(view, via);
   const launch = view.launch;
@@ -555,7 +555,7 @@ function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
  * new turn.
  */
 export function FollowUp({ view }: { view: SubagentView }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const send = async () => {
@@ -604,7 +604,7 @@ export function FollowUp({ view }: { view: SubagentView }) {
 }
 
 function SubagentSkeleton() {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   return (
     <LoadingState label={t("subagents.loading")} bodyClassName="q-tree">
       {[0, 1, 2].map((row) => (
@@ -645,7 +645,7 @@ function pickSelected(
  * (ADR-155). Live ones on top, finished ones folded under a count.
  */
 export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["thread", "threadShell", "common"]);
   const threadHostName = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
   const { rows, active, finished, waiting, total } = useSubagentRows(thread.thread_id);
   const loading = useSubagentLoading(thread.thread_id);

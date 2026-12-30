@@ -70,7 +70,7 @@ function ApprovalCardBody({
   more: number;
   shortcuts: boolean;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const log = useApp((state) => state.logs[threadId]);
   const summary = useApp((state) => state.threads[threadId]);
   const hosts = useApp((state) => state.hosts);

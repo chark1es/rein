@@ -20,8 +20,11 @@ vi.mock("@/lib/store/appStore", () => ({
   },
 }));
 
+import { ensureNamespaces } from "@/lib/i18n";
 import { ReadAloudButton } from "./ReadAloudButton";
 import { chooseVoice, resetReadAloudForTests, setReadAloudPrefs } from "./readAloud";
+
+await ensureNamespaces(["thread"]);
 
 class FakeUtterance {
   lang = "";

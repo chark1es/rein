@@ -171,7 +171,7 @@ function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
 
 /** **Ask a side question**: starts a side chat on the thread's latest finished turn. */
 function AskSideForm({ id, thread }: { id: string; thread: ThreadSummary }) {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["thread", "threadShell", "common"]);
   const turns = useApp((state) => {
     const { key, threadId } = threadTarget(id, state);
     return sliceFor(key, state)?.logs[threadId]?.turns;
@@ -223,7 +223,7 @@ function AskSideForm({ id, thread }: { id: string; thread: ThreadSummary }) {
           }}
         >
           <DialogHeader>
-            <DialogTitle>{t("sideChat.askTitle")}</DialogTitle>
+            <DialogTitle>{t("threadShell:sideChat.askTitle")}</DialogTitle>
             <DialogDescription>{t("sideChat.lead")}</DialogDescription>
           </DialogHeader>
           <DialogBody className="gap-3">

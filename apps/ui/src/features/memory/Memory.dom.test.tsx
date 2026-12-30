@@ -54,7 +54,7 @@ import {
 } from "./store";
 import { ThreadMemoryPanel } from "./ThreadMemory";
 
-await ensureNamespaces(["memory", "sidebar"]);
+await ensureNamespaces(["memory", "sidebar", "thread"]);
 
 let backend: MockMemory;
 let requests: MemoryRequest[];

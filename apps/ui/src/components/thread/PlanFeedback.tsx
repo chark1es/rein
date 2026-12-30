@@ -15,7 +15,7 @@ export function PlanFeedback({
   disabled: boolean;
   onKeepPlanning: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   return (
     <input
       className="q-input q-ask-q-in"

@@ -18,7 +18,7 @@ import { getState, store } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 import { Sidebar } from "./Sidebar";
 
-await ensureNamespaces(["memory"]);
+await ensureNamespaces(["memory", "thread"]);
 
 beforeAll(installPopupStubs);
 

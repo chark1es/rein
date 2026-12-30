@@ -303,7 +303,7 @@ const ShellDialogs = memo(function ShellDialogs({
 });
 
 function ShellLayout() {
-  const { t } = useTranslation(["sidebar", "thread"]);
+  const { t } = useTranslation(["sidebar", "threadShell"]);
   const route = useApp((state) => state.ui.route);
   const layout = useApp((state) => state.ui.layout);
   const thread = useApp(followedThread);
@@ -584,7 +584,7 @@ function ShellLayout() {
           width={layout.panelWidth}
           min={320}
           max={640}
-          label={t("thread:panel.resize")}
+          label={t("threadShell:panel.resize")}
           onWidth={setPanelWidth}
         >
           <div className="flex min-h-0 min-w-0 flex-1">
