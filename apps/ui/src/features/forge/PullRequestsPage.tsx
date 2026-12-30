@@ -3049,6 +3049,15 @@ function PrDetail({
     }
   };
 
+  const hold = usePress();
+  /**
+   * A press on either button is also about who gets it: the thread linked to the
+   * pull request can take the place of the one on its branch at any moment.
+   */
+  const handing = (thread: ForgeReviewThread | null) =>
+    hold.button(JSON.stringify([agentThread?.host, agentThread?.thread_id, thread?.thread_id]), {
+      onClick: () => void handToAgent(thread),
+    });
   const handToAgent = async (thread: ForgeReviewThread | null) => {
     if (!agentThread) {
       pushToast({
@@ -3619,7 +3628,7 @@ function PrDetail({
                                   ? t("side.chooseThread")
                                   : t("conversation.needsThread"))
                             }
-                            onClick={() => void handToAgent(thread)}
+                            {...handing(thread)}
                           >
                             <HandIcon className="q-icon s14" aria-hidden />
                             <SwapLabel
@@ -4193,7 +4202,7 @@ function PrDetail({
                   className="q-btn ghost"
                   busy={handoff === "general"}
                   disabled={!can("hand") || handBusy || handoffNeeds !== null}
-                  onClick={() => void handToAgent(null)}
+                  {...handing(null)}
                 >
                   <HandIcon className="q-icon s14" aria-hidden />
                   <SwapLabel

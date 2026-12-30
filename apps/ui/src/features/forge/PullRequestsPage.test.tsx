@@ -1105,6 +1105,68 @@ describe("the thread a pull request goes to", () => {
     expect(screen.queryByRole("option", { name: /Gadget work/ })).toBeNull();
   });
 
+  it.each(["Hand PR to agent", "Hand to agent"])(
+    "%s: goes to nobody when the thread changed while the button was down",
+    async (name) => {
+      const talk: ForgeReviewThread = {
+        thread_id: "PRRT_1",
+        path: "a.ts",
+        line: 2,
+        side: "right",
+        resolved: false,
+        outdated: false,
+        comments: [],
+      };
+      let answer: () => void = () => undefined;
+      const lookup = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      withThreads(
+        [thread("On its branch", { branch: "alice/fix" }), thread("Linked", { branch: "docs" })],
+        (request) => {
+          switch (request.type) {
+            case "list_pr_threads":
+              return lookup.then(() => ({
+                type: "pr_threads",
+                repo,
+                number: 7,
+                threads: [{ thread_id: "Linked", title: "Linked", watching: false }],
+              }));
+            case "forge_list_pr_comments":
+              return {
+                type: "forge_comments",
+                page: {
+                  repo,
+                  number: 7,
+                  comments: [],
+                  threads: [talk],
+                  reviews: [],
+                  has_more: false,
+                },
+              };
+            case "forge_hand_pr_to_agent":
+              return handoff(request.thread_id ?? "");
+            default:
+              return null;
+          }
+        },
+      );
+      await openPr();
+      const hand = await screen.findByRole<HTMLButtonElement>("button", { name });
+      await waitFor(() => expect(hand.disabled).toBe(false));
+      fireEvent.pointerDown(hand);
+      // The linked thread is found, and takes the place of the one on the branch.
+      await act(async () => answer());
+      await screen.findByRole("combobox", { name: "Agent thread: Linked" });
+      fireEvent.click(hand, { detail: 1 });
+      expect(requestsOfType("forge_hand_pr_to_agent")).toBe(0);
+      // Pressed again, it goes to the one that is named now.
+      await waitFor(() => expect(hand.disabled).toBe(false));
+      fireEvent.click(hand);
+      await waitFor(() => expect(sent("forge_hand_pr_to_agent")[0]?.thread_id).toBe("Linked"));
+    },
+  );
+
   it("hands it to the thread on its branch in this repository", async () => {
     withThreads(
       [
