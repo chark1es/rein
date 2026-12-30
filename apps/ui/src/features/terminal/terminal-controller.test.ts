@@ -784,6 +784,49 @@ describe("terminal controller query replies", () => {
     },
   );
 
+  it.each(["refused after", "still read", "succeeds"])(
+    "keeps the keys of a paste from one in a menu that was opened while it was read (%s)",
+    async (outcome) => {
+      vi.useFakeTimers();
+      toasts.pushed.length = 0;
+      const read = Promise.withResolvers<string>();
+      vi.stubGlobal("navigator", {
+        platform: "Win32",
+        clipboard: { readText: () => read.promise },
+      });
+      try {
+        const sent: BinaryFrame[] = [];
+        const input = surface();
+        const { controller, term } = await startController(sent, 0, { view: { element: input } });
+        Object.assign(term, { textarea: input });
+        const fromMenu = () =>
+          input.dispatchEvent(
+            Object.assign(new Event("paste", { cancelable: true }), {
+              clipboardData: { getData: () => "rm -r build" },
+            }),
+          );
+        term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+        term.input("\r");
+        await vi.advanceTimersByTimeAsync(500);
+        window.dispatchEvent(new Event("contextmenu"));
+        if (outcome === "refused after") read.reject(new Error("denied"));
+        if (outcome === "succeeds") read.resolve("ls");
+        await vi.advanceTimersByTimeAsync(0);
+        if (outcome !== "succeeds") fromMenu();
+        read.resolve("late");
+        await vi.advanceTimersByTimeAsync(2_000);
+        // A gesture alone takes nothing from a paste that could be read.
+        const isRead = outcome === "succeeds";
+        expect(sent.map(payload)).toEqual(isRead ? ["ls", "\r"] : ["rm -r build"]);
+        expect(toasts.pushed.map(({ title }) => title)).toEqual(isRead ? [] : ["Paste cancelled"]);
+        controller.dispose();
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("offers a paste that came right after a cancelled one, and pastes it when asked", async () => {
     vi.useFakeTimers();
     toasts.pushed.length = 0;

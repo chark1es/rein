@@ -23077,8 +23077,9 @@ cannot show a completed question the program is still waiting on.
   returns `PtyPasteResult` (kind 12) on that stream and sequence, with one byte, 1 for accepted
   into the queue or 0 for refused. Only this viewer's following typing waits, from the gesture
   through the clipboard read and confirmation. An empty clipboard releases it. Where the browser refuses
-  the read, wait 1.5 seconds more for its own paste event, which some webviews deliver late. A pointer or menu
-  gesture ends that wait, as what is pasted then is another paste. Drop the typing on
+  the read, wait 1.5 seconds more for its own paste event, which some webviews deliver late. A paste event
+  after a pointer or menu gesture is another paste, from the press on: the typing is not for that one, and a
+  refused read waits no longer. A read that succeeds all the same is still the first paste. Drop the typing on
   cancellation, ten seconds without a clipboard result, refusal, loss of the viewer or 20 seconds
   without confirmation. A paste event within 1.5 seconds of a cancelled paste does not say whether it is that
   one or a new one from a menu: offer it in a notice and paste nothing unasked. The offer
