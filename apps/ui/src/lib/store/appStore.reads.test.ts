@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { coverApproval, installApprovalInSight } from "@/test/inSight";
+
 /** A client whose events and answers the test hands over one at a time. */
 const fake = vi.hoisted(() => {
   const events: Array<(envelope: unknown) => void> = [];
@@ -128,6 +130,40 @@ describe("a read that overtakes live events", () => {
   });
 });
 
+describe("a summary that came while the thread was being read", () => {
+  /** Reads t1 slowly; what it answers and what arrives meanwhile are the test's. */
+  async function overtaken(seq: number | null, answer: { seq: number }[]) {
+    let land: (value: unknown) => void = () => undefined;
+    fake.holder.answer = (body) =>
+      body.type === "get_thread"
+        ? new Promise((resolve) => {
+            land = resolve;
+          })
+        : Promise.resolve({ type: "ok" });
+    const reading = app.loadThread("t1");
+    const news = { ...summary, type: "thread_upserted", title: "newer" };
+    if (seq !== null) for (const listener of fake.events) listener({ seq, event: news });
+    land(page(answer));
+    await reading;
+    return app.getState().threads.t1?.title;
+  }
+
+  it("is not replaced by the page's older one", async () => {
+    expect(await overtaken(9, [started, delta(2, "one ")])).toBe("newer");
+    // A later list from before it does not bring the old one back either.
+    expect(app.getState().threadSeqs.t1).toBe(9);
+  });
+
+  it("stays when the page's events reach past it: the page's summary was taken before them", async () => {
+    expect(await overtaken(2, [started, delta(3, "one ")])).toBe("newer");
+    expect(app.getState().threadSeqs.t1).toBe(2);
+  });
+
+  it("is the page's when none came", async () => {
+    expect(await overtaken(null, [started, delta(3, "one ")])).toBe("x");
+  });
+});
+
 describe("a message sent while the thread is being read", () => {
   it("is still there when the read lands", async () => {
     let land: (value: unknown) => void = () => undefined;
@@ -174,9 +210,16 @@ describe("the approve and deny shortcuts", () => {
     // Both cards, ready to answer: the rule itself is what keeps B out.
     for (const id of ["A", "B"])
       offerAnswer(id, (decision) => void answerApproval("t1", id, decision));
-    document.body.innerHTML =
-      '<section data-approval-answerable="A"></section><section data-approval-answerable="B"></section>';
+    installApprovalInSight();
+    document.body.innerHTML = ["A", "B"]
+      .map(
+        (id) =>
+          `<section data-approval-answerable="${id}"><div data-approval-asks></div></section>`,
+      )
+      .join("");
     expect(runCommand("approval.approve")).toBe(true);
+    // B's text could be read from here on.
+    coverApproval(document.querySelector('[data-approval-answerable="B"] [data-approval-asks]'));
     // A's card stays until its answer lands: a second press is not for B.
     expect(runCommand("approval.approve")).toBe(false);
     expect(runCommand("approval.deny")).toBe(false);

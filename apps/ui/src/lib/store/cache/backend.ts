@@ -29,8 +29,11 @@ const WORK_STORES: readonly CacheStoreName[] = ["work", "workIndex"];
 /** A row in any cache store. */
 export type CacheRow = { key: string };
 
-/** A row that names one filling of a database: another id means it was emptied since. */
-export type GenerationRow = CacheRow & { id: string };
+/**
+ * A row that names one filling of a database: another id means it was emptied
+ * since. `at` is when that was asked for; an older build's row does not say.
+ */
+export type GenerationRow = CacheRow & { id: string; at?: number };
 /** A row and the store it goes to. */
 export type StoredRow = { store: CacheStoreName; row: CacheRow };
 /** What a transaction writes and deletes. */
@@ -38,6 +41,8 @@ export type CacheChange = {
   put?: readonly StoredRow[];
   drop?: readonly { store: CacheStoreName; key: string }[];
 };
+/** The rows of another store, as the same transaction finds them. */
+export type ReadRows = <T extends CacheRow>(store: CacheStoreName) => readonly T[];
 
 export interface CacheBackend {
   get<T extends CacheRow>(store: CacheStoreName, key: string): Promise<T | undefined>;
@@ -45,16 +50,25 @@ export interface CacheBackend {
   put<T extends CacheRow>(store: CacheStoreName, row: T): Promise<void>;
   delete(store: CacheStoreName, key: string): Promise<void>;
   /**
-   * Reads every row of `index` and carries out what `decide` makes of them, in
-   * one transaction: what it looked at is still so when its writes land,
-   * whatever other tabs do. False, with nothing changed, when it answers null.
+   * Reads every row of `index`, and of the stores in `also`, and carries out what
+   * `decide` makes of them, in one transaction: what it looked at is still so when
+   * its writes land, whatever other tabs do. False, with nothing changed, when it
+   * answers null.
    */
   change(
     index: CacheStoreName,
-    decide: (rows: readonly CacheRow[]) => CacheChange | null,
+    decide: (rows: readonly CacheRow[], read: ReadRows) => CacheChange | null,
+    also?: readonly CacheStoreName[],
   ): Promise<boolean>;
-  /** Empties every store and leaves only `row` in `store`, in one transaction. */
-  reset(store: CacheStoreName, row: GenerationRow): Promise<void>;
+  /**
+   * Empties every store and leaves `row` in `store`, with those rows of it that
+   * `stays` says yes to, in one transaction.
+   */
+  reset(
+    store: CacheStoreName,
+    row: GenerationRow,
+    stays?: (row: CacheRow) => boolean,
+  ): Promise<void>;
 }
 
 /** A backend kept in memory: tests, and browsers without IndexedDB. */
@@ -80,14 +94,19 @@ export function memoryBackend(): CacheBackend {
       rows(store).delete(key);
     },
     change: async (index, decide) => {
-      const change = decide([...rows(index).values()].map(copy));
+      const all = (store: CacheStoreName) => [...rows(store).values()].map(copy);
+      const change = decide(
+        all(index),
+        <T extends CacheRow>(store: CacheStoreName) => all(store) as T[],
+      );
       for (const { store, row } of change?.put ?? []) rows(store).set(row.key, copy(row));
       for (const { store, key } of change?.drop ?? []) rows(store).delete(key);
       return change !== null;
     },
-    reset: async (store, row) => {
+    reset: async (store, row, stays = () => false) => {
+      const kept = [...rows(store).values()].filter(stays);
       for (const each of stores.values()) each.clear();
-      rows(store).set(row.key, copy(row));
+      for (const each of [...kept, row]) rows(store).set(each.key, copy(each));
     },
   };
 }
@@ -292,32 +311,43 @@ export function indexedDbBackend(
         (memory) => memory.delete(store, key),
       );
     },
-    change: (index, decide) =>
+    change: (index, decide, also = []) =>
       run(
         async (db) => {
           let changed = false;
           await transactAll(db, (objects) => {
-            const all = objects(index).getAll();
-            all.onsuccess = () => {
-              const change = decide(all.result as CacheRow[]);
-              if (!change) return;
-              for (const { store, row } of change.put ?? []) objects(store).put(row);
-              for (const { store, key } of change.drop ?? []) objects(store).delete(key);
-              changed = true;
-            };
+            const asked = [...new Set([index, ...also])];
+            const found = new Map<CacheStoreName, CacheRow[]>();
+            const read = (store: CacheStoreName) => found.get(store) ?? [];
+            for (const each of asked) {
+              const all = objects(each).getAll();
+              all.onsuccess = () => {
+                found.set(each, all.result as CacheRow[]);
+                if (found.size < asked.length) return;
+                const change = decide(read(index), read as ReadRows);
+                if (!change) return;
+                for (const { store, row } of change.put ?? []) objects(store).put(row);
+                for (const { store, key } of change.drop ?? []) objects(store).delete(key);
+                changed = true;
+              };
+            }
           });
           return changed;
         },
-        (memory) => memory.change(index, decide),
+        (memory) => memory.change(index, decide, also),
       ),
-    reset: (store, row) =>
+    reset: (store, row, stays = () => false) =>
       run(
         (db) =>
           transactAll(db, (objects) => {
-            for (const each of stores) objects(each).clear();
-            objects(store).put(row);
+            const all = objects(store).getAll();
+            all.onsuccess = () => {
+              const kept = (all.result as CacheRow[]).filter(stays);
+              for (const each of stores) objects(each).clear();
+              for (const each of [...kept, row]) objects(store).put(each);
+            };
           }),
-        (memory) => memory.reset(store, row),
+        (memory) => memory.reset(store, row, stays),
       ),
   };
 }

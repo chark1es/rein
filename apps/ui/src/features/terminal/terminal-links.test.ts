@@ -23,7 +23,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   openInIde: opened.ide,
 }));
 
-import { fileMentions, openTerminalLink, terminalFileLinks } from "./terminal-links";
+import { fileMentions, fileTokens, openTerminalLink, terminalFileLinks } from "./terminal-links";
 import { terminalBlock } from "./terminal-quote";
 
 await ensureNamespaces(["thread"]);
@@ -64,8 +64,12 @@ describe("file positions in output", () => {
     ['  File "src/a.py", line 4, in main', "src/a.py", 4, 'File "src/a.py", line 4'],
     ["C:\\repo\\src\\a.rs:9:1: warning", "C:\\repo\\src\\a.rs", 9, null],
     ["main.go:3: undefined: x", "main.go", 3, "main.go:3"],
+    ['"src/試 験.ts":4:2', "src/試 験.ts", 4, '"src/試 験.ts":4:2'],
+    ["'my file.ts'(2,5)", "my file.ts", 2, "'my file.ts'(2,5)"],
+    ['"src/my file.ts(2,5)"', "src/my file.ts", 2, '"src/my file.ts(2,5)"'],
     ["at Page (app/[id]/(shop)/page.tsx:9:1)", "app/[id]/(shop)/page.tsx", 9, null],
     ["app/(shop)/a(1).tsx(12,5): error", "app/(shop)/a(1).tsx", 12, "app/(shop)/a(1).tsx(12,5)"],
+    ['"src/my #1.ts":7', "src/my #1.ts", 7, '"src/my #1.ts":7'],
     ["src/100%25/what?#1.ts:7", "src/100%25/what?#1.ts", 7, "src/100%25/what?#1.ts:7"],
   ])("finds the one in %s", (text, path, line, linked) => {
     const [found, ...rest] = fileMentions(text);
@@ -74,6 +78,14 @@ describe("file positions in output", () => {
     if (linked && found) {
       expect(text.slice(found.start, found.start + found.length)).toBe(linked);
     }
+  });
+
+  it.each([2048, 4096, 8192])("consumes an unbroken %i-character run once", (length) => {
+    const run = "a".repeat(length);
+    expect([...fileTokens(run)].map((token) => token[0])).toEqual([run]);
+    expect(fileMentions(`${run} src/a.ts:1`)).toEqual([
+      { path: "src/a.ts", line: 1, start: length + 1, length: 10 },
+    ]);
   });
 
   it.each([
@@ -121,6 +133,9 @@ describe("file positions in output", () => {
 
   it.each([
     "Local: http://localhost:5173/",
+    '"https://example.com/src/dir/a.ts:12"',
+    "https://example.com/path?next=src/a.ts:12",
+    '"\\\\server\\my dir\\file.ts:2"',
     "12:34:56 started",
     "listening on 127.0.0.1:8080",
     "example.com:443",
@@ -189,6 +204,28 @@ describe("terminal file links", () => {
     expect(links?.[0]?.range).toEqual({ start: { x: 5, y: 1 }, end: { x: 7, y: 2 } });
     links?.[0]?.activate({} as MouseEvent, "");
     expect(opened.ide).toHaveBeenCalledWith("src/a.ts", 12);
+  });
+
+  it.each([true, false])("never links the suffix of a quoted Windows path (%s)", async (exists) => {
+    const text = '"C:\\repo\\my dir\\index.ts:12"';
+    const files = ["dir/index.ts"];
+    if (exists) files.push("my dir/index.ts");
+    const { client, asked } = filesClient(files);
+    const provider = terminalFileLinks(screen(text, 10), {
+      client,
+      host: "host_1",
+      workspace: "C:\\repo",
+    });
+    const links = await new Promise<ILink[] | undefined>((done) => provider.provideLinks(2, done));
+    expect(asked).toEqual(["my dir"]);
+    expect(links).toHaveLength(exists ? 1 : 0);
+    if (!exists) return;
+    expect(links?.[0]?.range).toEqual({
+      start: { x: 1, y: 1 },
+      end: { x: text.length - 20, y: 3 },
+    });
+    links?.[0]?.activate({} as MouseEvent, "");
+    expect(opened.ide).toHaveBeenCalledWith("my dir/index.ts", 12);
   });
 
   it("links nothing that is missing or outside the workspace", async () => {

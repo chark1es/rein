@@ -509,7 +509,8 @@ pub struct TextGenerationService {
     generators_path: PathBuf,
     settings_path: PathBuf,
     dictation_path: PathBuf,
-    store: tokio::sync::Mutex<Store>,
+    store: std::sync::Arc<tokio::sync::Mutex<Store>>,
+    destination_key: [u8; 32],
     keys: KeyStore,
     agents: AgentLocator,
     http: reqwest::Client,
@@ -593,12 +594,13 @@ impl TextGenerationService {
             generators_path,
             settings_path,
             dictation_path,
-            store: tokio::sync::Mutex::new(Store {
+            destination_key: rand::random(),
+            store: std::sync::Arc::new(tokio::sync::Mutex::new(Store {
                 generators,
                 settings,
                 dictation,
                 voice_words,
-            }),
+            })),
             keys,
             agents: AgentLocator {
                 overrides: HashMap::new(),
@@ -1046,6 +1048,7 @@ impl TextGenerationService {
                 ));
             }
         };
+        crate::server::check_effect().map_err(|e| TextGenerationError::Local(e.message))?;
         let mut child = rein_harness::agent_process::spawn_auxiliary(command).map_err(|error| {
             TextGenerationError::Local(format!("start the coding agent: {error}"))
         })?;
@@ -1133,6 +1136,7 @@ impl TextGenerationService {
         } else if generator.kind == TextGeneratorKind::Anthropic {
             request = request.header("anthropic-version", "2023-06-01");
         }
+        crate::server::check_effect().map_err(|e| TextGenerationError::Local(e.message))?;
         let mut response = tokio::time::timeout(timeout, request.send())
             .await
             .map_err(|_| TextGenerationError::Timeout)?

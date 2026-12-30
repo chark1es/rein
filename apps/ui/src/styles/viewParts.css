@@ -457,13 +457,24 @@
   margin-top: 12px;
   padding: 10px 14px;
   border-radius: 8px;
-  background: var(--fill);
   min-height: 40px;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+/* A long command or plan goes on below its box's edge, and a Mac shows no
+   scrollbar: the edge is shaded for as long as it does (ADR-322). The shade stays
+   with the box and its cover with the last line, so no script says when. */
+.q-ask > .q-cmd,
+.q-ask-plan {
+  --box: var(--fill);
+  background:
+    linear-gradient(to top, var(--box) 50%, transparent) bottom / 100% 56px no-repeat local,
+    linear-gradient(to top, var(--line-2), transparent) bottom / 100% 28px no-repeat scroll,
+    var(--box);
+}
+.dark .q-ask > .q-cmd,
 .dark .q-ask-plan {
-  background: var(--bg-sunk);
+  --box: var(--bg-sunk);
 }
 .q-ask-plan + .q-ask-q-in {
   margin-top: 10px;
@@ -505,7 +516,7 @@
 }
 /* A mode asked for and not in force yet. It takes no room, and says so without
    the busy mark's motion too. */
-.q-model[data-pending]:not(:focus-visible) {
+.q-model:is([data-pending], [data-next], [data-maybe]):not(:focus-visible) {
   outline: 1px dashed var(--fg-3);
   outline-offset: -1px;
 }

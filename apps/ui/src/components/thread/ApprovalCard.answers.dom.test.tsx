@@ -17,7 +17,7 @@ import { PhoneApprovalSheet } from "./PhoneApproval";
 
 await ensureNamespaces(["thread"]);
 
-const respondApproval = vi.hoisted(() => vi.fn(async () => true));
+const respondApproval = vi.hoisted(() => vi.fn(async (..._answer: unknown[]) => true));
 vi.mock("@/lib/store/appStore", async (original) => ({
   ...(await original<typeof import("@/lib/store/appStore")>()),
   respondApproval,
@@ -76,6 +76,168 @@ const colorQuestion = {
   ],
   multi_select: false,
 };
+
+describe("a card from this device's saved copy (ADR-322)", () => {
+  const approval = {
+    kind: "approval",
+    itemId: "approval:s1",
+    approvalId: "s1",
+    approvalKind: "command",
+    prompt: "cargo test",
+    options: [{ id: "once", label: "Allow once", decision: "approve" }],
+  } as ApprovalItem;
+  const cached = (is: boolean) =>
+    act(() => {
+      const log = getState().logs[thread.thread_id] ?? createThreadLog();
+      store.setState({
+        ...getState(),
+        logs: { [thread.thread_id]: { ...log, cached: is } as typeof log },
+      });
+    });
+  const names = ["Allow once", /^Deny/, /^Approve/] as const;
+
+  it.each([
+    ["the card", () => <ApprovalCard threadId={thread.thread_id} />],
+    [
+      "the phone's sheet",
+      () => (
+        <PhoneApprovalSheet
+          thread={thread}
+          hostName="atlas"
+          approval={approval}
+          onClose={() => undefined}
+        />
+      ),
+    ],
+  ])("holds its answers back and says why, on %s", async (_, view) => {
+    seed(approval);
+    cached(true);
+    render(view());
+    const button = (name: string | RegExp) => screen.findByRole("button", { name });
+    for (const name of names) {
+      const answer = await button(name);
+      expect(answer.getAttribute("aria-disabled")).toBe("true");
+      fireEvent.click(answer);
+    }
+    expect(respondApproval).not.toHaveBeenCalled();
+    expect(screen.getByText(/copy saved on this device/)).toBeTruthy();
+    // The thread was read: the same request can be answered.
+    cached(false);
+    expect(screen.queryByText(/copy saved on this device/)).toBeNull();
+    const approve = await button(/^Approve/);
+    expect(approve.getAttribute("aria-disabled")).toBeNull();
+    fireEvent.click(approve);
+    await waitFor(() => expect(respondApproval).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe("a press on an answer (ADR-322)", () => {
+  const command = (id: string) =>
+    ({
+      kind: "approval",
+      itemId: `approval:${id}`,
+      approvalId: id,
+      approvalKind: "command",
+      prompt: `run ${id}`,
+      options: [{ id: "once", label: "Allow once", decision: "approve" }],
+    }) as ApprovalItem;
+  const question = (id: string) =>
+    ({
+      ...command(id),
+      approvalKind: "question",
+      options: [],
+      questions: [colorQuestion],
+    }) as ApprovalItem;
+  const button = (name: string | RegExp) => screen.getByRole("button", { name });
+
+  it.each<[string, (id: string) => ApprovalItem, string | RegExp]>([
+    ["Approve", command, /^Approve/],
+    ["Deny", command, /^Deny/],
+    ["an option", command, "Allow once"],
+    ["a question's one-tap answer", question, /^Red/],
+  ])("on %s never answers the request that took its card's place under it", (_, make, name) => {
+    seed(make("a"));
+    render(<ApprovalCard threadId={thread.thread_id} />);
+    fireEvent.pointerDown(button(name));
+    act(() => seed(make("b")));
+    // A finger let go of clicks what is under it by then.
+    fireEvent.pointerUp(button(name));
+    fireEvent.click(button(name), { detail: 1 });
+    expect(respondApproval).not.toHaveBeenCalled();
+    // A screen reader's click has no pointer, and is for what is there.
+    fireEvent.click(button(name));
+    expect(respondApproval).toHaveBeenCalledTimes(1);
+    respondApproval.mockClear();
+    act(() => seed(make("b")));
+    // Pressed from the start on what is there now, it answers that.
+    fireEvent.pointerDown(button(name));
+    fireEvent.click(button(name), { detail: 1 });
+    expect(respondApproval).toHaveBeenCalledTimes(1);
+    expect(respondApproval.mock.calls[0]?.slice(0, 2)).toEqual([thread.thread_id, "b"]);
+  });
+
+  it("does not send an answer that changed while the button was down", () => {
+    const words = (text: string) =>
+      act(() =>
+        approvalDrafts.write(["host_atlas", thread.thread_id, "a"], {
+          answers: [{ picked: [], text }],
+          feedback: "",
+        }),
+      );
+    seed(question("a"));
+    words("Green");
+    render(<ApprovalCard threadId={thread.thread_id} />);
+    fireEvent.pointerDown(button("Send answer"));
+    words("Purple");
+    fireEvent.click(button("Send answer"), { detail: 1 });
+    expect(respondApproval).not.toHaveBeenCalled();
+    act(() => approvalDrafts.write(["host_atlas", thread.thread_id, "a"], null));
+  });
+
+  it("begun while an answer was on its way is not for the card that comes back", () => {
+    const status = (now: "sending" | "error") =>
+      act(() => {
+        const log = getState().logs[thread.thread_id] ?? createThreadLog();
+        store.setState({
+          ...getState(),
+          logs: { [thread.thread_id]: { ...log, approvals: { a: { status: now } } } },
+        });
+      });
+    seed(command("a"));
+    status("sending");
+    render(<ApprovalCard threadId={thread.thread_id} />);
+    fireEvent.pointerDown(button(/^Deny/));
+    status("error");
+    fireEvent.click(button(/^Deny/), { detail: 1 });
+    expect(respondApproval).not.toHaveBeenCalled();
+  });
+
+  it("held on a saved copy answers nothing once the thread was read", () => {
+    const cached = (is: boolean) =>
+      act(() => {
+        const log = getState().logs[thread.thread_id] ?? createThreadLog();
+        store.setState({
+          ...getState(),
+          logs: { [thread.thread_id]: { ...log, cached: is } as typeof log },
+        });
+      });
+    seed(command("a"));
+    cached(true);
+    render(<ApprovalCard threadId={thread.thread_id} />);
+    const before = button(/^Approve/);
+    before.focus();
+    fireEvent.keyDown(before, { key: "Enter", code: "Enter" });
+    cached(false);
+    const now = button(/^Approve/);
+    // Another button, which nobody put the focus on.
+    expect(now).not.toBe(before);
+    expect(document.activeElement).not.toBe(now);
+    // Not even when the focus is there: the browser presses for no repeat.
+    now.focus();
+    expect(fireEvent.keyDown(now, { key: "Enter", code: "Enter", repeat: true })).toBe(false);
+    expect(respondApproval).not.toHaveBeenCalled();
+  });
+});
 
 describe("an approval's own options (ADR-253)", () => {
   const approval: ApprovalItem = {

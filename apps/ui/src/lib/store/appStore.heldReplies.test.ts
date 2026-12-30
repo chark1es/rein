@@ -307,6 +307,72 @@ describe("a daemon that takes a repeat as a second message", () => {
     expect(after.rows()).toMatchObject([{ unsent: true, uncertain: true }]);
   });
 
+  it("counts as having it also after a sign-out in another window", async () => {
+    keep();
+    fake.daemon.answer = () => new Promise(() => undefined);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    const before = await openWindow();
+    before.connect("jrn_a");
+    await vi.waitFor(() => expect(before.sent()).toHaveLength(1));
+    vi.restoreAllMocks();
+    await openWindow();
+    const { forgetSavedThreads } = await import("./cache/instance");
+    await forgetSavedThreads();
+    // The reply stays on the device, and says that it never left.
+    expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toContain('"maybeSent":false');
+    fake.daemon.deduplicates = true;
+    const after = await openWindow();
+    after.connect("jrn_a");
+    await settled();
+    expect(after.sent()).toEqual([]);
+    expect(after.rows()).toMatchObject([{ unsent: true, uncertain: true }]);
+  });
+
+  it("gets a reply once that one window sends again by hand while another still waits", async () => {
+    fake.daemon.answer = () => new Promise(() => undefined);
+    // The first window gave up on it; the second one brought it back to send it.
+    keep({ status: "gaveUp" });
+    const first = await openWindow();
+    keep();
+    const second = await openWindow();
+    first.connect("jrn_a");
+    first.app.retryUnsentMessage("t_1", first.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(first.sent()).toEqual(["still to send"]));
+    second.connect("jrn_a");
+    await settled();
+    expect(second.sent()).toEqual([]);
+    expect(second.rows()).toMatchObject([{ unsent: true, uncertain: true }]);
+  });
+
+  it("gets it once also where only the stored copy can say so", async () => {
+    vi.stubGlobal("indexedDB", undefined);
+    fake.daemon.answer = () => new Promise(() => undefined);
+    keep({ status: "gaveUp" });
+    const first = await openWindow();
+    const second = await openWindow();
+    for (const page of [first, second]) page.connect("jrn_a");
+    first.app.retryUnsentMessage("t_1", first.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(first.sent()).toHaveLength(1));
+    second.app.retryUnsentMessage("t_1", second.rows()[0]?.id ?? "");
+    await settled();
+    expect(second.sent()).toEqual([]);
+  });
+
+  it("gets a reply that only this window has, though no storage takes anything", async () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    const page = await openWindow();
+    // The database is there, and refuses as well.
+    await vi.waitFor(() => expect(idb.rows("rein-kept-work", "workIndex")).toBeDefined());
+    idb.failWrites("rein-kept-work", "workIndex");
+    expect(await page.app.sendMessage("t_1", "only here")).toBe("queued");
+    page.connect("jrn_a");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["only here"]));
+  });
+
   it("gets nothing by itself where no claim can be stored, and the person's Retry is sent", async () => {
     keep();
     vi.stubGlobal("indexedDB", undefined);
@@ -335,6 +401,48 @@ describe("a waiting reply that was discarded in another window", () => {
     await settled();
     expect(second.sent()).toEqual([]);
     expect(second.rows()).toEqual([]);
+    expect(Object.keys(localStorage).filter((key) => key.startsWith(HELD))).toEqual([]);
+  });
+
+  it.each([
+    ["a newer daemon", true],
+    ["an older daemon", false],
+  ])(
+    "is not sent to %s either where that window stored it again at that moment",
+    async (_which, deduplicates) => {
+      fake.daemon.deduplicates = deduplicates;
+      keep();
+      const first = await openWindow();
+      const second = await openWindow();
+      const [reply] = first.app.undeliveredReplies("local");
+      first.app.discardUndeliveredReply("local", reply?.id ?? "");
+      // The second one had looked just before, and writes its own copy just after.
+      keep();
+      second.connect("jrn_a");
+      await settled();
+      expect(second.sent()).toEqual([]);
+      expect(second.rows()).toEqual([]);
+      expect(Object.keys(localStorage).filter((key) => key.startsWith(HELD))).toEqual([]);
+    },
+  );
+
+  it("does not come back when the computer refuses it after all", async () => {
+    keep();
+    let refuse: (error: unknown) => void = () => undefined;
+    fake.daemon.answer = () =>
+      new Promise((_resolve, reject) => {
+        refuse = reject;
+      });
+    const page = await openWindow();
+    page.connect("jrn_a");
+    await vi.waitFor(() => expect(page.sent()).toHaveLength(1));
+    page.app.discardUndeliveredReply("local", page.rows()[0]?.id ?? "");
+    const { ReinRequestError } = await import("@/lib/client/errors");
+    refuse(
+      new ReinRequestError({ code: "invalid_request", message: "no", retryable: false } as never),
+    );
+    await settled();
+    expect(page.rows()).toEqual([]);
     expect(Object.keys(localStorage).filter((key) => key.startsWith(HELD))).toEqual([]);
   });
 

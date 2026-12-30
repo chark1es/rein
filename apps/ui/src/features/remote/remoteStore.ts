@@ -95,6 +95,7 @@ import {
   forgetSavedThreads,
 } from "@/lib/store/cache/instance";
 import { onComputerNamed } from "@/lib/store/computerNamed";
+import { setAccountKeys } from "@/lib/store/keptComputers";
 import { LOCAL_MACHINE, machineIdOf as machineIdOfKey, machineKeyFor } from "@/lib/store/machines";
 import { runAccountTeardowns } from "./accountTeardown";
 import {
@@ -1472,7 +1473,7 @@ export function applyComputerName(machineId: string, name: string): void {
     machines.some((machine, index) => machine !== state.machines[index]) ||
     linkedMachines.some((machine, index) => machine !== state.linkedMachines[index]) ||
     devices.some((device, index) => device !== state.devices[index]);
-  const saved = readActiveRemote();
+  const saved = ownActiveRemote();
   if (saved?.machineId === machineId && saved.machineName !== name) {
     writeActiveRemote({ ...saved, machineName: name });
   }
@@ -1730,12 +1731,12 @@ function readMachinesAgain(): void {
 
 /**
  * The record of the machine in use, while it names this tab's. All tabs share it,
- * and writing it makes its machine this tab's: another tab's is that tab's to keep.
+ * and writing it makes its machine this tab's: another tab's is that tab's to keep,
+ * also when this one uses none, as on this device's own computer.
  */
 function ownActiveRemote(): ActiveRemote | null {
   const active = readActiveRemote();
-  const own = getRemoteState().activeMachineId;
-  return active !== null && own !== null && own !== active.machineId ? null : active;
+  return active?.machineId === getRemoteState().activeMachineId ? active : null;
 }
 
 /**
@@ -2469,6 +2470,21 @@ function publishedKey(devices: ConnectDevice[], machine: MachineSummary): string
     return null;
   }
 }
+
+// Whose daemon has which key, for telling one computer from two (ADR-323). An entry
+// that never had a daemon is no computer yet.
+setAccountKeys(() => {
+  const { phase, lastSyncAt, machines, linkedMachines, devices } = remoteStore.getState();
+  if (phase !== "signed_in" || lastSyncAt === null) return null;
+  return new Map(
+    [...machines, ...linkedMachines]
+      .filter((machine) => machine.daemon_device_id !== null)
+      .map((machine) => {
+        const key = publishedKey(devices, machine) ?? remoteDescriptor(machine.id)?.daemonNoiseKey;
+        return [`machine:${machine.id}`, key?.toLowerCase() ?? null];
+      }),
+  );
+});
 
 /** The one read that begins the allowlist, shared by everyone waiting on it. */
 let beginning: Promise<void> | null = null;

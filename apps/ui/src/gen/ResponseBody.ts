@@ -461,6 +461,14 @@ local_speech_partials?: boolean,
  */
 local_speech_guard?: boolean, 
 /**
+ * Whether the daemon checks the speech epoch at audio upload.
+ */
+speech_epochs?: boolean, 
+/**
+ * Whether recording epochs also bind the chosen generator and endpoint.
+ */
+speech_destinations?: boolean, 
+/**
  * Whether the daemon answers `ProjectFolders` and reads the object
  * form of `CreateThread.worktree` (ADR-278). An older daemon omits
  * it (`false`); a client then offers the project's own folder only.
@@ -607,6 +615,14 @@ mcp_edits?: boolean,
  * client reads a thread from its start.
  */
 thread_tail?: boolean, 
+/**
+ * The daemon keeps multi-frame PTY input together (ADR-307).
+ */
+terminal_paste?: boolean, 
+/**
+ * The daemon confirms complete PTY pastes on request (ADR-307).
+ */
+terminal_paste_ack?: boolean, 
 /**
  * The client can request folder badges and Git invalidations separately.
  */

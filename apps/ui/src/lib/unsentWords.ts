@@ -4,6 +4,7 @@
  * reach (`HiddenComputers.tsx`, ADR-321). Every kind of kept words that belongs
  * to a computer is listed here or there.
  */
+import { formHostAt, type KeptSlot, parseKeptKey, storedHost } from "./keptHost";
 import { dropStash, onStashes, stashesOf } from "./promptStash";
 import { approvalDrafts, type FormDraft, formDrafts, queuedEdits } from "./sideDrafts";
 
@@ -14,15 +15,8 @@ export type UnsentWords = {
   discard: () => void;
 };
 
-/** The forms about a thread, and where in their key its host stands (`formDrafts`). */
-const FORMS: readonly [form: string, kind: "side" | "form", hostAt: number][] = [
-  ["side-question", "side", 0],
-  ["side-reply", "side", 0],
-  ["pull-request", "form", 0],
-  ["open-pr", "form", 1],
-  ["link-pr", "form", 0],
-  ["new-branch", "form", 0],
-];
+/** The forms a side chat's words are in (`formDrafts`); the others are about its git work. */
+const SIDE_FORMS = new Set(["side-question", "side-reply"]);
 
 const joined = (texts: readonly string[]): string =>
   texts.filter((text) => text.trim() !== "").join("\n\n");
@@ -31,40 +25,58 @@ const joined = (texts: readonly string[]): string =>
 const wordsIn = (form: FormDraft): string =>
   joined(Object.entries(form).flatMap(([field, text]) => (field === "base" ? [] : [text])));
 
-/** Everything of it kept for the computer whose daemon goes by `host`. */
-export function unsentWordsOf(host: string): UnsentWords[] {
-  const answers = approvalDrafts.list([host]).map(({ rest, value }): UnsentWords => {
-    const { answers, feedback, left } = value;
-    return {
-      id: `answer ${rest.join(" ")}`,
-      kind: "answer",
-      // An approved plan took its words along.
-      text: left ? "" : joined([...answers.map(({ text }) => text), feedback]),
-      discard: () => approvalDrafts.write([host, ...rest], null),
-    };
-  });
-  const edits = queuedEdits.list([host]).map(
-    ({ rest, value }): UnsentWords => ({
-      id: `queued ${rest.join(" ")}`,
-      kind: "queued",
-      text: value.text === value.originalText ? "" : value.text,
-      discard: () => queuedEdits.write([host, ...rest], null),
-    }),
-  );
-  const forms = FORMS.flatMap(([form, kind, hostAt]) =>
-    formDrafts
-      .list([form])
-      .filter(({ rest }) => rest[hostAt] === host)
-      .map(
-        ({ rest, value }): UnsentWords => ({
-          id: `${form} ${rest.join(" ")}`,
-          kind,
-          text: wordsIn(value),
-          discard: () => formDrafts.write([form, ...rest], null),
-        }),
-      ),
-  );
-  const stashed = stashesOf(host).map(
+/** The key of an entry as it is stored, with its host at `at`. */
+const stored = (parts: readonly string[], at: number): string[] =>
+  parts.map((part, index) => (index === at ? storedHost(part) : part));
+
+/** What an entry is about, with its host at `at` and its thread next. */
+const about = (parts: readonly string[], at: number): KeptSlot => ({
+  scope: "thread",
+  host: parts[at] ?? "",
+  target: parts[at + 1] ?? "",
+});
+
+/** Everything of it that `isAsked` says yes to. */
+export function unsentWordsOf(isAsked: (slot: KeptSlot) => boolean): UnsentWords[] {
+  const answers = approvalDrafts
+    .all()
+    .filter(({ parts }) => isAsked(about(parts, 0)))
+    .map(({ parts, value }): UnsentWords => {
+      const { answers, feedback, left } = value;
+      return {
+        id: `answer ${parts.join(" ")}`,
+        kind: "answer",
+        // An approved plan took its words along.
+        text: left ? "" : joined([...answers.map(({ text }) => text), feedback]),
+        discard: () => approvalDrafts.write(stored(parts, 0), null),
+      };
+    });
+  const edits = queuedEdits
+    .all()
+    .filter(({ parts }) => isAsked(about(parts, 0)))
+    .map(
+      ({ parts, value }): UnsentWords => ({
+        id: `queued ${parts.join(" ")}`,
+        kind: "queued",
+        text: value.text === value.originalText ? "" : value.text,
+        discard: () => queuedEdits.write(stored(parts, 0), null),
+      }),
+    );
+  const forms = formDrafts
+    .all()
+    .filter(({ parts }) => {
+      const at = formHostAt(parts);
+      return at !== null && isAsked(about(parts, at));
+    })
+    .map(
+      ({ parts, value }): UnsentWords => ({
+        id: `form ${parts.join(" ")}`,
+        kind: SIDE_FORMS.has(parts[0] ?? "") ? "side" : "form",
+        text: wordsIn(value),
+        discard: () => formDrafts.write(stored(parts, formHostAt(parts) ?? -1), null),
+      }),
+    );
+  const stashed = stashesOf(isAsked).map(
     ({ key, stash }, index): UnsentWords => ({
       id: `stash ${key} ${stash.at} ${index}`,
       kind: "stash",
@@ -75,13 +87,17 @@ export function unsentWordsOf(host: string): UnsentWords[] {
   return [...answers, ...edits, ...forms, ...stashed].filter(({ text }) => text.trim() !== "");
 }
 
-/** Told when any of it changes, in this window or another. */
-export function onUnsentWords(listener: () => void): () => void {
+/** Told the host of what changed, in this window or another. A form about no thread has none. */
+export function onUnsentWords(listener: (host: string) => void): () => void {
+  const first = ([host = ""]: readonly string[]) => listener(host);
   const stops = [
-    approvalDrafts.subscribe(listener),
-    queuedEdits.subscribe(listener),
-    formDrafts.subscribe(listener),
-    onStashes(listener),
+    approvalDrafts.subscribe(first),
+    queuedEdits.subscribe(first),
+    formDrafts.subscribe((parts) => {
+      const at = formHostAt(parts);
+      if (at !== null) listener(parts[at] ?? "");
+    }),
+    onStashes((key) => listener(parseKeptKey(key)?.host ?? "")),
   ];
   return () => {
     for (const stop of stops) stop();

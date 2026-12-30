@@ -405,9 +405,13 @@
       "message": "This computer can't share its agents with this browser yet.",
       "hint": "Update rein on that computer to let its agents use the browser."
     },
+    "dictationDestinationChanged": {
+      "message": "The dictation service or its address changed. The recording was not sent.",
+      "hint": "Restore the original service and address in Settings, then try again."
+    },
     "localSpeechGuardUnsupported": {
       "message": "This host cannot guarantee that recordings stay local.",
-      "hint": "Update rein on the host before using local dictation or removing a model."
+      "hint": "Update rein on the host before using host dictation or removing a model."
     },
     "localSpeechUnsupported": {
       "message": "This computer can't run speech models itself yet.",
@@ -869,6 +873,9 @@
     "leftBody": "{{name}} never got this. Copy what you still need. It stays here for up to 30 days, until you discard it or {{name}} is back in your account.",
     "replaced": "{{name}} was replaced by another pairing",
     "replacedBody": "{{name}} never got this. Copy what you still need. It stays here for up to 30 days, until you discard it or pair with {{name}} again.",
+    "unsure": "Written for a computer named {{name}}",
+    "unsureKept": "It was kept by an older version.",
+    "unsureBody": "An older version kept this under the name {{name}} alone. If only one computer has that name, it comes back when you open its thread, or a new thread in its folder, and nothing else is there. Copy what you still need. It stays here for up to 30 days, until you discard it.",
     "unsent_one": "{{count, number}} unsent",
     "unsent_other": "{{count, number}} unsent",
     "title": "Not sent to {{name}}",

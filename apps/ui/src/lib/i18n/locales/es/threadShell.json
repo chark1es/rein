@@ -78,6 +78,7 @@
     "more_other": "+{{count, number}} más",
     "now": "ahora",
     "reconnect": "Reconecta para aprobar o denegar. No se ejecuta nada hasta entonces.",
+    "savedCopy": "Esta es una copia guardada en este dispositivo. Podrás responder cuando se haya leído el hilo.",
     "mayNotHaveSent": "Puede que tu respuesta no se haya enviado. Esta tarjeta desaparece si llegó; responde de nuevo si sigue aquí.",
     "deny": "Denegar",
     "approve": "Aprobar",

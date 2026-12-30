@@ -620,6 +620,14 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_speech_guard: bool,
+        /// Whether the daemon checks the speech epoch at audio upload.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        speech_epochs: bool,
+        /// Whether recording epochs also bind the chosen generator and endpoint.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        speech_destinations: bool,
         /// Whether the daemon answers `ProjectFolders` and reads the object
         /// form of `CreateThread.worktree` (ADR-278). An older daemon omits
         /// it (`false`); a client then offers the project's own folder only.
@@ -767,6 +775,14 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         thread_tail: bool,
+        /// The daemon keeps multi-frame PTY input together (ADR-307).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        terminal_paste: bool,
+        /// The daemon confirms complete PTY pastes on request (ADR-307).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        terminal_paste_ack: bool,
         /// The client can request folder badges and Git invalidations separately.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]

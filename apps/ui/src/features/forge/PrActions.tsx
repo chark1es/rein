@@ -14,6 +14,7 @@ import type {
   ForgePrActions,
   ForgePrSummary,
 } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 
 /** The action a page is sending: its type, with a review thread's own id. */
 export type ActingOn = string | null;
@@ -124,13 +125,19 @@ export function PrActionsPanel({
   // Declining on Bitbucket is final, and the forge says so beforehand.
   const closeIsFinal = actions?.reopen.block === "unsupported";
   // A second press confirms what the first one showed, never something that
-  // changed in between.
+  // changed in between. A hold takes the first press back as well: what is there
+  // once it ends was read again, and may have changed twice (ADR-322).
   const step = useTwoStep<"merge" | "close">(
     JSON.stringify([
       [pr.head_sha, pr.state, pr.base_branch, moved, doubt],
       [actions !== null, method, block, closeIsFinal, reviews !== null],
+      [settling, acting, error !== null],
     ]),
   );
+
+  const press = usePress();
+  const about = (what: string) =>
+    JSON.stringify([what, pr.number, pr.head_sha, pr.state, pr.base_branch]);
 
   // Nothing is offered for a state nobody has read; the page says when that failed.
   if (doubt) {
@@ -186,7 +193,7 @@ export function PrActionsPanel({
         busy={acting === actingName(action)}
         disabled={busy || !support.available}
         aria-describedby={support.available ? undefined : why}
-        onClick={() => onAct(action)}
+        {...press.button(about(action.type), { onClick: () => onAct(action) })}
       >
         <SwapLabel on={acting === actingName(action) ? 1 : 0} labels={words} />
       </ActButton>
@@ -214,7 +221,12 @@ export function PrActionsPanel({
               className="q-btn primary"
               busy={acting === "merge"}
               disabled={busy || block !== null || reviews !== null || !method}
-              {...step.button("merge", () => method && onAct({ type: "merge", method }))}
+              {...press.button(
+                // Not whether it asks: `useTwoStep` ignores a press from before
+                // that by itself, and nothing changed that has to be said.
+                about(`merge ${method}`),
+                step.button("merge", () => method && onAct({ type: "merge", method })),
+              )}
               {...(reviews ? { "aria-describedby": whyReviews } : {})}
               {...(block === null ? {} : { "aria-describedby": why })}
             >
@@ -253,9 +265,12 @@ export function PrActionsPanel({
             className={step.armed === "close" ? "q-btn danger" : "q-btn ghost"}
             busy={acting === "close"}
             disabled={busy || !actions.close.available}
-            {...(closeIsFinal
-              ? step.button("close", () => onAct({ type: "close" }))
-              : { onClick: () => onAct({ type: "close" }) })}
+            {...press.button(
+              about("close"),
+              closeIsFinal
+                ? step.button("close", () => onAct({ type: "close" }))
+                : { onClick: () => onAct({ type: "close" }) },
+            )}
             {...(actions.close.available ? {} : { "aria-describedby": why })}
           >
             <SwapLabel
@@ -294,6 +309,7 @@ export function ReviewButtons({
   actions,
   acting,
   disabled,
+  head,
   body,
   why,
   onAct,
@@ -301,6 +317,8 @@ export function ReviewButtons({
   actions: ForgePrActions;
   acting: ActingOn;
   disabled: boolean;
+  /** The commit on screen, which the review is of. */
+  head: string | null;
   /** The comment box's text, sent as the review's. */
   body: string;
   /** The id of the line that says why one is unavailable. */
@@ -308,6 +326,8 @@ export function ReviewButtons({
   onAct: (action: ForgePrAction) => void;
 }) {
   const { t } = useTranslation("pullRequests");
+  const press = usePress();
+  const about = JSON.stringify([head, body]);
   const { approve, request_changes: request } = actions;
   if (approve.block === "not_applicable") return null;
   const needsBody = request.available && body === "";
@@ -318,7 +338,9 @@ export function ReviewButtons({
         busy={acting === "request_changes"}
         disabled={disabled || acting !== null || !request.available || needsBody}
         aria-describedby={request.available && !needsBody ? undefined : why}
-        onClick={() => onAct({ type: "review", verdict: "request_changes", body })}
+        {...press.button(about, {
+          onClick: () => onAct({ type: "review", verdict: "request_changes", body }),
+        })}
       >
         <SwapLabel
           on={acting === "request_changes" ? 1 : 0}
@@ -330,7 +352,9 @@ export function ReviewButtons({
         busy={acting === "approve"}
         disabled={disabled || acting !== null || !approve.available}
         aria-describedby={approve.available ? undefined : why}
-        onClick={() => onAct({ type: "review", verdict: "approve", body })}
+        {...press.button(about, {
+          onClick: () => onAct({ type: "review", verdict: "approve", body }),
+        })}
       >
         <SwapLabel
           on={acting === "approve" ? 1 : 0}

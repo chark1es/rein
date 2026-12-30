@@ -283,9 +283,19 @@ export type CommitDraft = {
   includeUnstaged: boolean | null;
   /** Paths taken out of the commit; a file that appears later is in it. */
   excluded: readonly string[];
+  /**
+   * Where they were taken out. The same path on another branch is another
+   * change, which nobody unchecked.
+   */
+  excludedOn: { workspace: string; branch: string } | null;
 };
 
-const NO_DRAFT: CommitDraft = { message: "", includeUnstaged: null, excluded: [] };
+const NO_DRAFT: CommitDraft = {
+  message: "",
+  includeUnstaged: null,
+  excluded: [],
+  excludedOn: null,
+};
 const drafts = new Map<string, CommitDraft>();
 /** The message being written for each thread, while nothing newer took its place. */
 const writing = new Map<string, symbol>();
@@ -307,10 +317,65 @@ export function editCommitDraft(threadId: string, patch: Partial<CommitDraft>): 
   draftsChanged();
 }
 
-/** Forgets a thread's draft once a commit took it. */
-export function clearCommitDraft(threadId: string): void {
-  writing.delete(threadId);
-  if (drafts.delete(threadId)) draftsChanged();
+/** The paths left out of a commit in `workspace` on `branch`; none that were for another one. */
+export function excludedFor(
+  { excluded, excludedOn: on }: CommitDraft,
+  workspace: string,
+  branch: string | null,
+): readonly string[] {
+  // No branch checked out is no other branch: a rebase comes back to its own.
+  const here = on === null || (on.workspace === workspace && [null, on.branch].includes(branch));
+  return here ? excluded : NO_DRAFT.excluded;
+}
+
+/**
+ * Forgets the exclusions once a status read just now names another branch than
+ * theirs. Never call it with a status that may be old.
+ */
+export function dropStrayExclusions(
+  threadId: string,
+  workspace: string,
+  branch: string | null,
+): void {
+  const draft = drafts.get(threadId);
+  if (!draft || excludedFor(draft, workspace, branch) === draft.excluded) return;
+  editCommitDraft(threadId, { excluded: [], excludedOn: null });
+}
+
+/** rein made `to` from `from` for the same changes, so what was left out of them stays out. */
+export function carryExclusions(threadId: string, from: string, to: string): void {
+  const on = drafts.get(threadId)?.excludedOn;
+  if (on?.branch === from) editCommitDraft(threadId, { excludedOn: { ...on, branch: to } });
+}
+
+/** A thread's draft as it is when a commit is sent. */
+export type SentCommitDraft = { draft: CommitDraft | undefined; writing: symbol | undefined };
+
+export function sentCommitDraft(threadId: string): SentCommitDraft {
+  return { draft: drafts.get(threadId), writing: writing.get(threadId) };
+}
+
+/**
+ * Forgets what a commit took. Without `sent`, all of it; with it, only what was
+ * not changed since the press: a message typed while git worked is the next
+ * one's, though the files left out were still this one's.
+ */
+export function clearCommitDraft(threadId: string, sent?: SentCommitDraft): void {
+  if (!sent || writing.get(threadId) === sent.writing) writing.delete(threadId);
+  const now = drafts.get(threadId);
+  if (!now) return;
+  const was = sent ? (sent.draft ?? NO_DRAFT) : now;
+  const next: CommitDraft = {
+    message: now.message === was.message ? NO_DRAFT.message : now.message,
+    includeUnstaged: now.includeUnstaged === was.includeUnstaged ? null : now.includeUnstaged,
+    ...(now.excluded === was.excluded
+      ? { excluded: NO_DRAFT.excluded, excludedOn: null }
+      : { excluded: now.excluded, excludedOn: now.excludedOn }),
+  };
+  if (next.message === "" && next.includeUnstaged === null && next.excluded.length === 0) {
+    drafts.delete(threadId);
+  } else drafts.set(threadId, next);
+  draftsChanged();
 }
 
 /**
@@ -463,7 +528,7 @@ export function readAgain(read: () => Promise<boolean>): () => void {
 /** What a chain needs from the person to go on, with what it was decided from. */
 export type GitQuestion =
   /** The daemon refused: the workspace is not as the person saw it. */
-  | { kind: "look" }
+  | { kind: "look"; from?: GitThreadStatus }
   | {
       kind: "message";
       action: GitChainAction;

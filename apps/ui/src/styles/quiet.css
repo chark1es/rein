@@ -1731,9 +1731,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   line-height: 20px;
   overflow-wrap: anywhere;
 }
-.dark .q-ask .q-cmd {
-  background: var(--bg-sunk);
-}
 .q-ask-f > .q-btn {
   min-height: 32px;
   height: auto;

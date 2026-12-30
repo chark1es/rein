@@ -166,6 +166,14 @@ describe("recent searches", () => {
     expect((await openWindow()).readSearchHistory()).toEqual([]);
   });
 
+  it("are not taken over from an older build, whose list does not say whose it is", () => {
+    // Somebody may have signed out there, and somebody else in, without a trace.
+    window.localStorage.setItem("rein.threadSearchHistory", JSON.stringify(["the merger"]));
+    resetSearchHistoryCache();
+    expect(readSearchHistory()).toEqual([]);
+    expect(window.localStorage.getItem("rein.threadSearchHistory")).toBeNull();
+  });
+
   it("persists per device and survives broken storage", () => {
     rememberSearch("deploy");
     resetSearchHistoryCache();

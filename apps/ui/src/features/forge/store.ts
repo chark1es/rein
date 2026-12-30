@@ -251,14 +251,25 @@ export class ForgeApi {
     return { pr: response.pr, notice: response.notice ?? null };
   }
 
-  /** Re-runs the failed checks; the answer is the refreshed checks snapshot. */
+  /**
+   * Re-runs the failed checks of `head`, the commit they were shown for; the
+   * answer is the refreshed checks snapshot. Null for a daemon that cannot be
+   * told one (`rerunAction`): it re-runs the newest commit's.
+   */
   async rerunChecks(
     repo: ForgeRepoRef,
     number: number,
     accountId: string | null = null,
+    head: string | null = null,
   ): Promise<ForgeChecks> {
     const response = await this.call(
-      { type: "forge_rerun_checks", account_id: accountId, repo, number },
+      {
+        type: "forge_rerun_checks",
+        account_id: accountId,
+        repo,
+        number,
+        ...(head === null ? {} : { expected_head: head }),
+      },
       "forge_checks",
     );
     return response.checks;
@@ -905,7 +916,7 @@ export function threadForLine(
 
 /** What the "Re-run failed" action should do for one checks snapshot. */
 export type RerunAction =
-  | { kind: "ready" }
+  | { kind: "ready"; head: string | null }
   | { kind: "nothing"; reason: string }
   | { kind: "unsupported"; reason: string };
 
@@ -924,7 +935,8 @@ export function rerunAction(checks: ForgeChecks): RerunAction {
   if (checks.failed === 0) {
     return { kind: "nothing", reason: i18n.t("pullRequests:rerun.nothing") };
   }
-  return { kind: "ready" };
+  // Without `at_head` the forge picks the commit itself, and the page says so.
+  return { kind: "ready", head: checks.rerun.at_head ? checks.head_sha : null };
 }
 
 /** Separate same-named runs and commit statuses, even when neither has a log URL. */

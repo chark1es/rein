@@ -1,8 +1,9 @@
-import type { Attachment, BlobInfo } from "@/gen";
+import type { Attachment, BlobInfo, ClientRequest } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { clientProto, clientSource, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { relayLink } from "@/lib/client/linkPace";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { clientOwner } from "@/lib/keptHost";
 import { holdBusy } from "@/lib/platform/otaSafeApply";
 
 import { chunkBytes, MAX_ATTACHMENT_BYTES } from "./chunker";
@@ -299,11 +300,25 @@ function uploadWindow(client: ReinClient): UploadWindow {
   return window;
 }
 
+/** Another computer answers where the one an upload is for did. */
+class OtherComputer extends Error {}
+
+/** Whether a connection is still with the computer it was with when this was first asked. */
+function sameComputer(): (client: ReinClient) => boolean {
+  let owner: string | null = null;
+  return (client) => {
+    const now = clientOwner(client);
+    owner ??= now;
+    return owner === now;
+  };
+}
+
 /**
  * Drives one chunked upload: hash, stream chunks with per-frame acks, commit,
  * and resume from the daemon's byte count after a failure. An upload cut by a
  * dropped connection waits as `queued` and goes on by itself once the
- * connection is back.
+ * connection is back. When another computer answers there, nothing goes to it: the
+ * upload stays `queued`, `start` resolves with null, and it can be started again.
  */
 export class AttachmentUploader {
   private snapshot: UploadSnapshot;
@@ -315,6 +330,8 @@ export class AttachmentUploader {
   private stopWaiting: (() => void) | null = null;
   /** Dropped connections since the daemon last accepted a chunk. */
   private drops = 0;
+  /** It ended because another computer answered, and may be started again. */
+  private isHeld = false;
 
   constructor(
     private client: ReinClient,
@@ -322,10 +339,20 @@ export class AttachmentUploader {
     public file: File,
     /** Readies the file once, right before it is first read (`imageFit.ts`). */
     private prepare: (() => Promise<File>) | null = null,
+    /**
+     * Whether the file may go to the computer `client` is with. Asked right before
+     * each request, as a connection can come back with another one (ADR-323).
+     */
+    private readonly mayGoTo: (client: ReinClient) => boolean = sameComputer(),
   ) {
     this.snapshot = createUploadSnapshot(file.size);
     // Listen from the start: an ack can overtake the reply naming its stream.
     binaryRouterFor(client);
+  }
+
+  /** Whether it stopped for another computer's sake. */
+  get held(): boolean {
+    return this.isHeld;
   }
 
   get name(): string {
@@ -347,8 +374,20 @@ export class AttachmentUploader {
 
   /** Resolves with the committed blob, or null when cancelled/failed. */
   start(): Promise<BlobInfo | null> {
-    if (!this.promise) this.promise = this.run();
-    return this.promise;
+    if (this.promise) return this.promise;
+    this.isHeld = false;
+    const run = this.run();
+    this.promise = run;
+    void run.then(() => {
+      if (this.isHeld && this.promise === run) this.promise = null;
+    });
+    return run;
+  }
+
+  /** Asks the file's own computer, and no other. */
+  private ask<T extends ClientRequest>(body: T) {
+    if (!this.mayGoTo(this.client)) throw new OtherComputer();
+    return this.client.request(body);
   }
 
   /** Sends `AbortUpload` and stops reporting progress. */
@@ -356,7 +395,7 @@ export class AttachmentUploader {
     if (this.snapshot.phase === "done" || this.snapshot.phase === "cancelled") return;
     this.cancelled = true;
     this.stopWaiting?.();
-    if (this.snapshot.uploadId) {
+    if (this.snapshot.uploadId && this.mayGoTo(this.client)) {
       void this.client
         .request({ type: "abort_upload", upload_id: this.snapshot.uploadId })
         .catch(() => undefined);
@@ -396,6 +435,11 @@ export class AttachmentUploader {
         } catch (error) {
           if (this.cancelled || this.snapshot.phase === "cancelled") {
             this.transition({ type: "cancelled" });
+            return null;
+          }
+          if (error instanceof OtherComputer) {
+            this.isHeld = true;
+            this.transition({ type: "retrying" });
             return null;
           }
           if (this.lostConnection(error) && this.drops < MAX_DROPS) {
@@ -496,7 +540,7 @@ export class AttachmentUploader {
     // the session and a fresh `BeginUpload` is the honest recovery.
     if (this.snapshot.uploadId && this.snapshot.chunkSize > 0) {
       try {
-        const status = await this.client.request({
+        const status = await this.ask({
           type: "query_upload",
           upload_id: this.snapshot.uploadId,
         });
@@ -517,7 +561,7 @@ export class AttachmentUploader {
       } catch (error) {
         // Only an explicit refusal for a forgotten upload permits starting
         // over. A timeout leaves the same id available for another retry.
-        if (toProtoError(error).code !== "not_found") throw error;
+        if (error instanceof OtherComputer || toProtoError(error).code !== "not_found") throw error;
         this.snapshot = {
           ...createUploadSnapshot(this.file.size),
           digest: this.snapshot.digest,
@@ -530,7 +574,7 @@ export class AttachmentUploader {
         this.transition({ type: "cancelled" });
         return null;
       }
-      const started = await this.client.request({
+      const started = await this.ask({
         type: "begin_upload",
         name: this.file.name || "attachment",
         size: this.file.size,
@@ -562,6 +606,7 @@ export class AttachmentUploader {
     }
 
     if (this.cancelled) return null;
+    if (!this.mayGoTo(this.client)) throw new OtherComputer();
     await this.transfer(
       streamId,
       chunkBytes(this.bytes, chunkSize),
@@ -571,7 +616,7 @@ export class AttachmentUploader {
     if (this.cancelled) return null;
 
     this.transition({ type: "commit_started" });
-    const committed = await this.client.request({
+    const committed = await this.ask({
       type: "commit_upload",
       upload_id: uploadId,
       blake3: digest,

@@ -121,11 +121,15 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "list_project_action_runs",
 ]);
 
-function needsLocalSpeechGuard(body: ClientRequest): boolean {
+function ignoresRecordingGuard(body: ClientRequest, localOnly: boolean, destination: boolean) {
   return (
-    (body.type === "transcribe_audio" && body.local_only === true) ||
-    (body.type === "local_speech" && body.request.type === "remove")
+    body.type === "transcribe_audio" &&
+    ((body.local_only && !localOnly) || (body.speech_epoch != null && !destination))
   );
+}
+
+function removesSpeechModel(body: ClientRequest): boolean {
+  return body.type === "local_speech" && body.request.type === "remove";
 }
 
 function removesPartialDownload(body: ClientRequest): boolean {
@@ -1520,10 +1524,20 @@ export class ReinClient {
   private localSpeechSupported = false;
   private localSpeechPartials = false;
   private localSpeechGuard = false;
+  private speechEpochs = false;
+
+  /** Older hosts may report a local choice without enforcing local_only. */
+  get hasSpeechStatus(): boolean {
+    return this.localSpeechSupported;
+  }
+
+  get honorsLocalOnly(): boolean {
+    return this.localSpeechGuard;
+  }
 
   /** Check before uploading, and again at request time after a reconnect. */
   get keepsSpeechLocal(): boolean {
-    return this.localSpeechGuard;
+    return this.localSpeechGuard && this.speechEpochs;
   }
 
   private readonly homeWidgetsListeners = new Set<(view: HomeWidgetsView) => void>();
@@ -1570,6 +1584,8 @@ export class ReinClient {
   private mcpEditsSupported = false;
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
   private threadTailSupported = false;
+  terminalPaste = false;
+  terminalPasteAck = false;
   workspaceUpdatesSupported = false;
   /**
    * Whether a Stop naming its turn and an approval answer may be resent after
@@ -2336,7 +2352,10 @@ export class ReinClient {
     ) {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechUnsupported"));
     }
-    if (needsLocalSpeechGuard(body) && !this.localSpeechGuard) {
+    if (
+      (removesSpeechModel(body) && !this.localSpeechGuard) ||
+      ignoresRecordingGuard(body, this.localSpeechGuard, this.keepsSpeechLocal)
+    ) {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechGuardUnsupported"));
     }
     if (body.type === "server_browser" && !this.serverBrowserSupported) {
@@ -2853,6 +2872,7 @@ export class ReinClient {
       this.localSpeechSupported = hello.local_speech ?? false;
       this.localSpeechPartials = hello.local_speech_partials ?? false;
       this.localSpeechGuard = hello.local_speech_guard ?? false;
+      this.speechEpochs = hello.speech_epochs === true && hello.speech_destinations === true;
       this.browserAgentSupported = hello.browser_agent ?? false;
       this.serverBrowserSupported = hello.server_browser ?? false;
       this.appAppearanceSupported = hello.app_appearance ?? false;
@@ -2877,6 +2897,8 @@ export class ReinClient {
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;
+      this.terminalPaste = hello.terminal_paste ?? false;
+      this.terminalPasteAck = hello.terminal_paste_ack ?? false;
       this.workspaceUpdatesSupported = hello.workspace_updates ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;

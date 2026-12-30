@@ -403,16 +403,19 @@ impl Inner {
                     Some(active) if active.turn_id == turn_id => active.stalled.clone(),
                     _ => None,
                 };
-                let mut retired = None;
-                if refused
+                let retired = if refused
                     && message.is_some()
                     && let Some(generation) = record.live_generation()
                 {
-                    if record.owe_history_after_retiring() {
-                        manager.inner.save_history_handoff(&record).await;
-                    }
-                    retired = record.retire_idle_session(generation);
-                }
+                    // The refused force stop took its handoff back. Save it
+                    // again before detaching, while this record is still ours.
+                    manager.inner.save_history_handoff(&mut record).await;
+                    #[cfg(test)]
+                    manager.inner.pause_handoff_save().await;
+                    record.retire_idle_session(generation)
+                } else {
+                    None
+                };
                 (message, retired)
             };
             if let Some((session, done)) = retired {

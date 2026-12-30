@@ -13,6 +13,7 @@ import {
   type ConfirmedBase,
   commitSelection,
   confirmBase,
+  destinationGap,
   type ForgeContext,
   forkBaseName,
   isNotARepository,
@@ -785,6 +786,20 @@ describe("what is not as the person saw it", () => {
     // A commit alone goes nowhere, so where a push would go is no matter.
     const pin = { branch: "feature/widget", push_remote: null, push_url: null };
     expect(movedFrom(pin, { ...seen, push_target: target({ remote: "fork" }) })).toBeNull();
+  });
+
+  it("tells no remote, several, and one that cannot be confirmed apart", () => {
+    const { push_target: _target, ...nowhere } = seen;
+    const gap = (remote_count?: number | null) =>
+      destinationGap(remote_count === undefined ? nowhere : { ...nowhere, remote_count });
+    expect(gap(0)).toBe("none");
+    // It is there, with several push addresses for one.
+    expect(gap(1)).toBe("unconfirmed");
+    expect(gap(2)).toBe("several");
+    expect(gap(null)).toBe("unconfirmed");
+    expect(
+      resolveQuickAction({ ...nowhere, unstaged: EMPTY, remote_count: 1 }, { kind: "none" }),
+    ).toMatchObject({ hint: "unconfirmedRemote" });
   });
 
   it("offers nothing from a status that is from before the push, and keeps its words", () => {

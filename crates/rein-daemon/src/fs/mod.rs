@@ -802,12 +802,14 @@ impl FsService {
         if target.exists() {
             return Err(FsError::Conflict(format!("{rel:?} already exists")));
         }
+        check_write()?;
         match kind {
             FsCreateKind::File => {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
                 }
-                fs::write(&target, b"").map_err(|error| FsError::Io(error.to_string()))?;
+                check_write()?;
+                fs::File::create_new(&target).map_err(|error| FsError::Io(error.to_string()))?;
             }
             FsCreateKind::Directory => {
                 fs::create_dir_all(&target).map_err(|error| FsError::Io(error.to_string()))?;
@@ -832,9 +834,11 @@ impl FsService {
         if target.exists() {
             return Err(FsError::Conflict(format!("{to:?} already exists")));
         }
+        check_write()?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
         }
+        check_write()?;
         fs::rename(&source, &target).map_err(|error| FsError::Io(error.to_string()))?;
         let rel_path = relative_of(&root, &target);
         let _ = self.audit(device, "rename", &root, &rel_path, "ok");
@@ -1614,6 +1618,10 @@ fn kibibytes(bytes: u64) -> String {
     format!("{} KiB", bytes.div_ceil(1024))
 }
 
+fn check_write() -> Result<(), FsError> {
+    crate::server::check_effect().map_err(|e| FsError::Forbidden(e.message))
+}
+
 fn atomic_write(
     target: &Path,
     bytes: &[u8],
@@ -1624,6 +1632,7 @@ fn atomic_write(
         .parent()
         .ok_or_else(|| FsError::Invalid("file has no parent directory".into()))?;
     let io = |error: std::io::Error| FsError::Io(error.to_string());
+    check_write()?;
     fs::create_dir_all(parent).map_err(io)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
     temp.write_all(bytes).map_err(io)?;
@@ -1633,6 +1642,7 @@ fn atomic_write(
         temp.as_file().set_permissions(permissions).map_err(io)?;
     }
     check()?;
+    check_write()?;
     if create_only {
         // Something appeared at the path since it was shown as missing: the
         // same conflict as an etag mismatch, never a raw OS error.

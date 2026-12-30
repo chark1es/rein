@@ -70,7 +70,7 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
     let mut first_prompt: Option<String> = None;
-    while budget.need_head(has_visible) {
+    while budget.need_head(has_visible) || session_id.is_none() {
         let Some(record) = budget.next::<TranscriptRecord>(&mut records)? else {
             break;
         };
@@ -500,7 +500,7 @@ impl RolloutParser {
             self.last_seen = Some(self.last_seen.map_or(at, |seen| seen.max(at)));
         }
         if let Some(value) = record.cwd() {
-            self.cwd = Some(PathBuf::from(value));
+            super::observe_cwd(&mut self.cwd, value)?;
         }
         // A fork rollout repeats `session_meta`; the first id names the
         // conversation, exactly as `peek` and the discovery scan read it. An

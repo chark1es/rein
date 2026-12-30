@@ -3,10 +3,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { drafts } from "@/lib/drafts";
 import { ensureNamespaces } from "@/lib/i18n";
+import { ownedHost } from "@/lib/keptHost";
 import { pushStash, readStashes, stashKey } from "@/lib/promptStash";
 import { approvalDrafts, formDrafts, queuedEdits } from "@/lib/sideDrafts";
 import { getState, store } from "@/lib/store/appStore";
 import { createKeptWork, resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
+import { noteKeptComputer } from "@/lib/store/keptComputers";
 import {
   endRefusals,
   noteAccepted,
@@ -149,6 +151,37 @@ describe("a computer that refuses this device (ADR-297)", () => {
     expect(formDrafts.read(["side-reply", "host_nova", "t_9"])).toEqual({ text: "for nova" });
     formDrafts.write(["side-reply", "host_nova", "t_9"], null);
     approvalDrafts.write(["host_orion", "t_3", "approval_2"], null);
+  });
+
+  it("does not read everything again for each letter typed for another computer", async () => {
+    const mine = ["side-reply", "host_orion", "t_2"];
+    const other = ["side-reply", "host_nova", "t_9"];
+    formDrafts.write(mine, { text: "And the tests?" });
+    noteRefusal(ORION, about);
+    render(<HiddenComputers />);
+    await screen.findByRole("button", { name: "1 unsent" });
+    const read = vi.spyOn(drafts.slots, "all");
+    for (const text of ["f", "fo", "for", "for nova"]) act(() => formDrafts.write(other, { text }));
+    expect(read).not.toHaveBeenCalled();
+    act(() => formDrafts.write(mine, null));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "1 unsent" })).toBeNull());
+    expect(read).toHaveBeenCalled();
+    read.mockRestore();
+    formDrafts.write(other, null);
+  });
+
+  it("offers what is kept for that computer, and not for another of the same name", async () => {
+    noteKeptComputer([ORION], { way: ORION, name: "orion", hosts: ["host_orion"] });
+    const mine = ownedHost("host_orion", ORION);
+    drafts.writeNewThreadDraft(mine, "~/code", "for orion");
+    drafts.writeNewThreadDraft(ownedHost("host_orion", "machine:m_nova"), "~/code", "for nova");
+    drafts.flush();
+    noteRefusal(ORION, about);
+    render(<HiddenComputers />);
+    fireEvent.click(screen.getByRole("button", { name: "1 unsent" }));
+    expect(await screen.findByText("for orion")).toBeTruthy();
+    expect(screen.queryByText("for nova")).toBeNull();
+    window.localStorage.clear();
   });
 
   it("offers a draft whose pairing was replaced, until that computer is paired again", async () => {

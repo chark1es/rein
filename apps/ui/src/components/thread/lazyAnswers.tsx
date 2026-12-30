@@ -3,6 +3,7 @@ import { type ComponentProps, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 
 import { approvalPromptText } from "@/features/subagents/subagentStore";
+import { usePress } from "@/hooks/use-press";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { ApprovalItem } from "@/lib/store/projection";
 
@@ -38,6 +39,8 @@ const planBody = lazyChunk(() => answers().then((module) => module?.PlanBody));
 type QuestionProps = {
   draft: QuestionDraft;
   disabled: boolean;
+  /** The request, for what a press is about: one tap can be the answer. */
+  about: string;
   onSend: (optionId: string) => void;
 };
 
@@ -47,7 +50,7 @@ export function QuestionFields(props: QuestionProps) {
       reset={questionFields.reset}
       fallback={(retry) => <PlainQuestionFields {...props} retry={retry} />}
     >
-      <Suspense fallback={null}>
+      <Suspense fallback={<QuestionText draft={props.draft} />}>
         <questionFields.Component {...props} />
       </Suspense>
     </ChunkBoundary>
@@ -60,7 +63,7 @@ export function PlanBody(props: ComponentProps<typeof planBody.Component>) {
       reset={planBody.reset}
       fallback={(retry) => <PlainPlanBody approval={props.approval} retry={retry} />}
     >
-      <Suspense fallback={null}>
+      <Suspense fallback={<PlanText approval={props.approval} />}>
         <planBody.Component {...props} />
       </Suspense>
     </ChunkBoundary>
@@ -90,12 +93,14 @@ export function RetryRow({ retry }: { retry: () => void }) {
 export function PlainQuestionFields({
   draft,
   disabled,
+  about,
   onSend,
   retry,
 }: QuestionProps & { retry: () => void }) {
   const { t } = useTranslation("threadShell");
+  const press = usePress();
   return (
-    <div className="q-ask-qs">
+    <div className="q-ask-qs" data-approval-asks="">
       <RetryRow retry={retry} />
       {draft.questions.map((question, index) => {
         const answer = draft.answers[index] ?? { picked: [], text: "" };
@@ -116,14 +121,16 @@ export function PlainQuestionFields({
                       className="q-btn secondary q-ask-opt"
                       aria-pressed={answer.picked.includes(key)}
                       disabled={disabled}
-                      onClick={() => {
-                        if (draft.oneTap) {
-                          const optionId = draft.optionId({ index, key });
-                          if (optionId !== null) onSend(optionId);
-                          return;
-                        }
-                        draft.pick(index, key);
-                      }}
+                      {...press.button(`${about} ${index} ${key}`, {
+                        onClick: () => {
+                          if (draft.oneTap) {
+                            const optionId = draft.optionId({ index, key });
+                            if (optionId !== null) onSend(optionId);
+                            return;
+                          }
+                          draft.pick(index, key);
+                        },
+                      })}
                     >
                       <span className="l">{option.label}</span>
                     </button>
@@ -151,14 +158,46 @@ export function PlainQuestionFields({
   );
 }
 
-/** The plan as the text it was written in. */
+/**
+ * The plan as the text it was written in, in the drawn one's own box. It is there
+ * from the first moment: Approve works while the code that draws it still loads,
+ * and nobody approves a plan they cannot read (ADR-322).
+ */
+function PlanText({ approval }: { approval: ApprovalItem }) {
+  return (
+    <div
+      className="q-ask-plan"
+      data-approval-plan
+      data-approval-asks=""
+      style={{ whiteSpace: "pre-wrap" }}
+    >
+      {approvalPromptText(approval)}
+    </div>
+  );
+}
+
+/** What is asked, while the code that answers it still loads: Skip works by then. */
+function QuestionText({ draft }: { draft: QuestionDraft }) {
+  return (
+    <div className="q-ask-qs" data-approval-asks="">
+      {draft.questions.map((question, index) => (
+        <div key={question.id || index} className="q-ask-q">
+          <div className="q-ask-q-t">
+            {question.header ? <span className="q-ask-q-h">{question.header}</span> : null}
+            <span>{question.question}</span>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The same with a way to get the drawn one, when its code did not come. */
 function PlainPlanBody({ approval, retry }: { approval: ApprovalItem; retry: () => void }) {
   return (
     <>
       <RetryRow retry={retry} />
-      <div className="q-ask-plan" data-approval-plan style={{ whiteSpace: "pre-wrap" }}>
-        {approvalPromptText(approval)}
-      </div>
+      <PlanText approval={approval} />
     </>
   );
 }

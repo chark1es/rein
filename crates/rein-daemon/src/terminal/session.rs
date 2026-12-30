@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -21,7 +21,7 @@ use rein_protocol::{
     SNAPSHOT_PART_HEADER_LEN, TerminalExit, TerminalExitNotice, TerminalId, TerminalInfo, ThreadId,
 };
 use rein_vt::{AlacrittyVt, TerminalModel};
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 
 use crate::server::Outbound;
 
@@ -261,6 +261,15 @@ impl Snapshot {
     }
 }
 
+/// The snapshot position, then each answer's original position and ordinal.
+type ReplayedQueries = (u64, Vec<AnswerRange>);
+
+struct AnswerRange {
+    position: u64,
+    ordinal: u64,
+    count: u64,
+}
+
 /// How output is framed for one attached viewer.
 pub struct Viewer {
     /// Connection outbound queue.
@@ -268,6 +277,8 @@ pub struct Viewer {
     /// Maximum binary payload, excluding the frame header.
     payload_limit: usize,
     snapshot_parts: bool,
+    pub(crate) paste_budget: Arc<Semaphore>,
+    pub(crate) input_allowed: Box<dyn Fn() -> bool + Send + Sync>,
     /// Outstanding credit.
     pub credit: Mutex<Credit>,
     /// Wakes the viewer when an ack frees credit or the viewer is detached.
@@ -280,6 +291,8 @@ pub struct Viewer {
     /// Bytes sent in front of the next output chunk: the start of a character
     /// an inline (text) attach snapshot could not carry (ADR-197).
     lead: Mutex<Vec<u8>>,
+    replayed: Mutex<VecDeque<ReplayedQueries>>,
+    legacy_seen: Mutex<AnsweredQueries>,
 }
 
 impl Viewer {
@@ -299,11 +312,15 @@ impl Viewer {
             }),
             snapshot_parts,
             tx,
+            paste_budget: Arc::new(Semaphore::new(INPUT_QUEUE_BYTES)),
+            input_allowed: Box::new(|| true),
             credit: Mutex::new(Credit::default()),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
             exit: Mutex::new(None),
             lead: Mutex::new(Vec::new()),
+            replayed: Mutex::default(),
+            legacy_seen: Mutex::default(),
         }
     }
 
@@ -374,8 +391,8 @@ impl Viewer {
             if self.closed.load(Ordering::SeqCst) {
                 return false;
             }
-            // The viewer can only answer queries from raw output it receives
-            // after this snapshot.
+            // The viewer can now answer the queries replayed in this
+            // snapshot, as well as any raw output that follows.
             self.record_snapshot_sent(snapshot.seq);
             permit.send(Outbound::Binary(snapshot_frame(stream_id, snapshot)));
             return true;
@@ -888,12 +905,8 @@ pub struct Session {
     /// The thread settled, so once nobody views the terminal it closes after
     /// the short grace, unless somebody comes back to it first (ADR-258).
     winding_down: AtomicBool,
-    /// Finds the queries a program sends before any viewer attached (see
-    /// [`Session::startup_replies`]).
-    startup_queries: Mutex<StartupQueries>,
     /// Whether a viewer has taken an attach snapshot. Set under the screen
-    /// lock, so every chunk is either in that snapshot (and answered by the
-    /// daemon if it held a query) or sent to the viewer raw.
+    /// lock, so startup answers stop at exactly the first snapshot cut.
     viewed: AtomicBool,
     /// When the session started, the base of [`Session::last_read_ms`].
     started: Instant,
@@ -905,6 +918,9 @@ pub struct Session {
 struct Screen {
     vt: AlacrittyVt,
     seq: u64,
+    /// Completed queries by ending chunk, including ones split across chunks.
+    queries: VecDeque<(u64, rein_vt::Query)>,
+    query_bytes: usize,
 }
 
 pub(super) struct CapturedSnapshot {
@@ -975,6 +991,8 @@ impl Session {
             shell,
             screen: Mutex::new(Screen {
                 vt: AlacrittyVt::new(cols, rows),
+                queries: VecDeque::new(),
+                query_bytes: 0,
                 seq: 0,
             }),
             batch: OutputBatch::default(),
@@ -1001,7 +1019,6 @@ impl Session {
             keep_exited: AtomicBool::new(false),
             command: false,
             winding_down: AtomicBool::new(false),
-            startup_queries: Mutex::new(StartupQueries::default()),
             viewed: AtomicBool::new(false),
             started: Instant::now(),
             last_read_ms: AtomicU64::new(0),
@@ -1061,13 +1078,86 @@ impl Session {
         captured.render(max_bytes)
     }
 
+    /// Capture the skipped questions at the same cut as the screen. A
+    /// cursor report belongs to the cursor *at the query*. Colours and
+    /// modes belong to the viewer, so ask xterm after restoring the grid.
+    fn resync(&self, viewer: &Viewer, after: u64) -> Snapshot {
+        let (mut captured, skipped) = {
+            let mut screen = lock(&self.screen);
+            let skipped = screen
+                .queries
+                .iter()
+                .filter(|(end, _)| *end > after)
+                .map(|(_, query)| query.clone())
+                .collect::<Vec<_>>();
+            (screen.capture(), skipped)
+        };
+        let positioned = lock(&self.viewers)
+            .values()
+            .all(|entry| entry.reply_positions);
+        let mut replay = Vec::new();
+        let mut aliases = Vec::new();
+        for query in skipped {
+            if query.bytes.is_empty() {
+                continue;
+            }
+            let answered = {
+                let answers = lock(&self.answers);
+                (0..query.count)
+                    .all(|index| answers.is_answered(query.position, query.ordinal + index))
+            };
+            if answered {
+                continue;
+            }
+            if positioned
+                && let Some(data) = query_answer(&query).or_else(|| {
+                    // DEC's private cursor report includes a question mark.
+                    query
+                        .cursor
+                        .map(|(col, row)| format!("\x1b[?{};{}R", row + 1, col + 1).into_bytes())
+                })
+            {
+                // A raw answer may already be in flight. The writer, not
+                // this check, makes the final decision about which wins.
+                if self
+                    .input
+                    .push(InputItem {
+                        source: InputSource::Recovered(query.position, query.ordinal),
+                        data,
+                    })
+                    .is_ok()
+                {
+                    continue;
+                }
+            }
+            aliases.push(AnswerRange {
+                position: query.position,
+                ordinal: query.ordinal,
+                count: query.count,
+            });
+            replay.extend_from_slice(&query.bytes);
+        }
+        if !replay.is_empty() {
+            // Snapshot answers start at ordinal zero. Translate them back
+            // before arbitration with viewers that received raw output.
+            let mut batches = lock(&viewer.replayed);
+            batches.push_back((captured.seq, aliases));
+            while batches.len() > ANSWERED_CHUNKS {
+                batches.pop_front();
+            }
+            captured.grid.replay_queries(replay);
+        }
+        captured.render(viewer.snapshot_limit())
+    }
+
     /// The viewer is registered before capture, so later exits will arrive
     /// through its ordered notice. Only include an exit whose output has
     /// already been flushed, even if a close has reaped the process earlier.
     pub(super) fn capture_for_attach(&self) -> (TerminalInfo, CapturedSnapshot) {
         let exit = self.exited.borrow().clone();
         let mut screen = lock(&self.screen);
-        // From here on a viewer answers: every later chunk reaches it raw.
+        // From here on viewers answer raw output. On a gap, resync
+        // recovers the queries the viewer would otherwise miss.
         self.viewed.store(true, Ordering::SeqCst);
         (self.info_at(&screen, exit), screen.capture())
     }
@@ -1108,15 +1198,25 @@ impl Session {
     fn push_output(&self, data: &[u8]) {
         let (chunk, replies) = {
             let mut screen = lock(&self.screen);
-            // Decided under the screen lock, like an attach snapshot: a chunk
-            // that no viewer will be sent raw is answered here.
-            let replies = if self.viewed.load(Ordering::SeqCst) {
-                screen.vt.feed(data);
-                Vec::new()
-            } else {
-                self.feed_answering_startup_queries(&mut screen, data)
-            };
             screen.seq += 1;
+            let seq = screen.seq;
+            let queries = screen.vt.feed_queries(seq, data);
+            let mut replies = Vec::new();
+            if self.viewed.load(Ordering::SeqCst) {
+                for query in queries {
+                    screen.query_bytes += query.bytes.len();
+                    screen.queries.push_back((seq, query));
+                    while screen.queries.len() > 256 || screen.query_bytes > OUTPUT_CHUNK_BYTES {
+                        if let Some((_, oldest)) = screen.queries.pop_front() {
+                            screen.query_bytes -= oldest.bytes.len();
+                        }
+                    }
+                }
+            } else {
+                // No viewer will see these raw. A shell may block on a
+                // startup query (fish DA1, or ConPTY inheriting the cursor).
+                replies.extend(queries.iter().filter_map(query_answer));
+            }
             let chunk = Arc::new(OutputChunk {
                 seq: screen.seq,
                 data: data.to_vec(),
@@ -1138,44 +1238,6 @@ impl Session {
         // `Err` only means no viewer is attached right now; the grid already
         // has the bytes, so the next attach gets them in a snapshot.
         let _ = self.output.send(chunk);
-    }
-
-    /// Feeds `data` to the grid and returns the answers to the terminal
-    /// queries in it, for a terminal no viewer has attached to yet.
-    ///
-    /// A shell is spawned before its viewer attaches, and a query it sends
-    /// meanwhile reaches the viewer only inside the attach snapshot, as
-    /// rendered state, so no viewer ever answers it. fish 4.1+ waits about
-    /// 10 s for its primary device attributes query (t3code #19685), and a
-    /// Windows console asks for the cursor before it shows anything:
-    /// portable-pty opens every ConPTY with `PSEUDOCONSOLE_INHERIT_CURSOR`,
-    /// and a terminal nobody views (a project action started by setup or
-    /// settle, ADR-147) would wait forever. Primary device attributes and the
-    /// cursor position are answered here as xterm.js answers them; the
-    /// caller decides under the screen lock, so a chunk a viewer will be sent
-    /// raw is never answered twice. The grid is fed up to each query's end
-    /// before it is answered, so a cursor report gives the cursor where the
-    /// query was, not after text that followed it in the same chunk.
-    fn feed_answering_startup_queries(&self, screen: &mut Screen, data: &[u8]) -> Vec<Vec<u8>> {
-        let mut queries = Vec::new();
-        lock(&self.startup_queries).feed(data, &mut queries);
-        let mut fed = 0;
-        let replies = queries
-            .into_iter()
-            .map(|(query, end)| {
-                screen.vt.feed(&data[fed..end]);
-                fed = end;
-                match query {
-                    StartupQuery::DeviceAttributes => DEVICE_ATTRIBUTES_REPLY.to_vec(),
-                    StartupQuery::CursorPosition => {
-                        let (col, row) = screen.vt.cursor();
-                        cursor_report(col, row).into_bytes()
-                    }
-                }
-            })
-            .collect();
-        screen.vt.feed(&data[fed..]);
-        replies
     }
 
     /// Spawns the blocking reader thread for this session, and the writer
@@ -1248,7 +1310,7 @@ impl Session {
     ///
     /// The thread is the only writer, so input reaches the shell in the order
     /// it was queued, and each marked reply is accepted, written and recorded
-    /// in one step here ([`write_input_locked`]). It holds the session only
+    /// in one step here ([`write_from_viewer`]). It holds the session only
     /// weakly while it waits and ends when the input closes.
     fn start_writer(self: &Arc<Self>) {
         let Some(writer) = lock(&self.pending_writer).take() else {
@@ -1280,17 +1342,57 @@ impl Session {
         }
     }
 
+    // A legacy reply names no ordinal. Match the first compatible slot
+    // delivered to this viewer. Count its own replies separately so a
+    // late duplicate cannot claim the next same-shaped query.
+    fn legacy_answer(&self, owner: &Viewer, data: &[u8]) -> Option<QueryReply> {
+        let screen = lock(&self.screen);
+        let credit = lock(&owner.credit);
+        let replayed = lock(&owner.replayed);
+        let mut seen = lock(&owner.legacy_seen);
+        for (end, query) in &screen.queries {
+            let delivered = credit.raw_contains(*end)
+                || replayed.iter().any(|(seq, ranges)| {
+                    *seq <= credit.snapshot_through
+                        && ranges.iter().any(|range| {
+                            range.position == query.position && range.ordinal == query.ordinal
+                        })
+                });
+            if delivered && let Some(index) = legacy_slot(query, data, &seen) {
+                let ordinal = query.ordinal + index;
+                seen.accept(query.position, ordinal);
+                return Some(QueryReply::At {
+                    position: query.position,
+                    ordinal,
+                });
+            }
+        }
+        None
+    }
+
     /// Writes one queued input on the writer thread.
     ///
-    /// A viewer that detached while its input waited has it dropped, as if
-    /// it had never been sent. Only a failed write is an error, and it closes
-    /// the input: the PTY no longer takes any.
+    /// Detach drops waiting viewer frames. Only a failed write is an
+    /// error, and it closes the input: the PTY no longer takes any.
     fn write_queued(
         &self,
         writer: &Mutex<Option<Box<dyn Write + Send>>>,
         item: InputItem,
     ) -> std::io::Result<()> {
         match item.source {
+            InputSource::Recovered(position, ordinal) => {
+                if lock(&self.answers).is_answered(position, ordinal) {
+                    return Ok(());
+                }
+                let mut writer = lock(writer);
+                let Some(writer) = writer.as_mut() else {
+                    return Ok(());
+                };
+                writer.write_all(&item.data)?;
+                writer.flush()?;
+                lock(&self.answers).accept(position, ordinal);
+                Ok(())
+            }
             InputSource::Daemon => {
                 let mut writer = lock(writer);
                 let Some(writer) = writer.as_mut() else {
@@ -1299,19 +1401,47 @@ impl Session {
                 writer.write_all(&item.data)?;
                 writer.flush()
             }
-            InputSource::Viewer { id, reply } => match write_input_locked(
-                writer,
-                &self.viewers,
-                &self.answers,
-                id,
-                &item.data,
-                reply,
-            ) {
-                Ok(()) | Err(ViewerInputError::NotAttached | ViewerInputError::Backpressure) => {
-                    Ok(())
+            InputSource::Viewer { id, owner, reply } => {
+                // Filter after assembly (a control can straddle frames) and
+                // off the connection task. Keys, mouse and replies are raw.
+                let cleaned;
+                let (data, reply) = if matches!(reply, QueryReply::Paste { .. })
+                    || (reply == QueryReply::No && item.data.starts_with(PASTE_START))
+                {
+                    cleaned = clean_paste(&item.data);
+                    (cleaned.as_slice(), QueryReply::No)
+                } else {
+                    (item.data.as_slice(), reply)
+                };
+                let Some(viewer) = owner.upgrade() else {
+                    return Ok(());
+                };
+                let reply = if reply == QueryReply::Unpositioned {
+                    let Some(matched) = self.legacy_answer(&viewer, data) else {
+                        return Ok(());
+                    };
+                    matched
+                } else {
+                    reply
+                };
+                match write_from_viewer(
+                    writer,
+                    &self.viewers,
+                    &self.answers,
+                    id,
+                    &viewer,
+                    data,
+                    reply,
+                ) {
+                    Ok(_)
+                    | Err(
+                        ViewerInputError::NotAttached
+                        | ViewerInputError::Backpressure
+                        | ViewerInputError::PasteTooLarge,
+                    ) => Ok(()),
+                    Err(ViewerInputError::Io(error)) => Err(error),
                 }
-                Err(ViewerInputError::Io(error)) => Err(error),
-            },
+            }
         }
     }
 
@@ -1641,6 +1771,11 @@ impl Session {
                     legacy_owner: false,
                 },
             );
+            // The old task's remove_viewer_if must leave its replacement
+            // alone. Close its paste here, before the new viewer can type.
+            if previous.is_some() {
+                self.input.abort_paste(id);
+            }
             // Attaching a legacy client must not take the reply role away from
             // an owner that is still attached: a viewer may attach while an
             // answer is in flight. The role moves only when its owner is gone
@@ -1690,6 +1825,7 @@ impl Session {
             // when the last legacy client does; a legacy viewer attaching or
             // detaching elsewhere must not move it while a query is in flight.
             let removed = viewers.remove(&id);
+            self.input.abort_paste(id);
             if viewers.is_empty() {
                 *lock(&self.unviewed_since) = Some(Instant::now());
             }
@@ -1738,6 +1874,10 @@ impl Session {
 
     /// Applies the smallest attached viewport to the PTY and the grid.
     fn apply_smallest_size(&self) {
+        // Serialize the choice with both writes. A concurrent change may
+        // update the viewer list now, but it will recompute the minimum
+        // after this resize. Never hold viewers while taking the screen.
+        let pty = lock(&self.pty);
         let target = {
             let viewers = lock(&self.viewers);
             let cols = viewers.values().map(|entry| entry.cols).min();
@@ -1747,18 +1887,21 @@ impl Session {
         let Some((cols, rows)) = target else {
             return;
         };
-        self.resize(cols, rows);
+        self.resize_locked(pty.as_deref(), cols, rows);
     }
 
     /// Resizes the PTY and the screen model.
     pub fn resize(&self, cols: u16, rows: u16) {
+        self.resize_locked(lock(&self.pty).as_deref(), cols, rows);
+    }
+
+    fn resize_locked(&self, pty: Option<&(dyn MasterPty + Send)>, cols: u16, rows: u16) {
         let (cols, rows) = {
             let mut screen = lock(&self.screen);
             screen.vt.resize(cols, rows);
             (screen.vt.cols(), screen.vt.rows())
         };
-        let pty = lock(&self.pty);
-        let Some(pty) = pty.as_ref() else {
+        let Some(pty) = pty else {
             // The close path already dropped the master.
             return;
         };
@@ -1802,20 +1945,94 @@ impl Session {
         data: &[u8],
         reply: QueryReply,
     ) -> Result<(), ViewerInputError> {
-        if !lock(&self.viewers).contains_key(&viewer_id) {
+        // Take the screen before the viewers lock, as capture_for_attach
+        // does. A carried query starts at or before the snapshot cut and
+        // finishes after it. No more than one can cross that cut.
+        let carried = match reply {
+            QueryReply::At { position, ordinal } if ordinal >= SNAPSHOT_ORDINAL_BASE => {
+                let offset = ordinal - SNAPSHOT_ORDINAL_BASE;
+                lock(&self.screen)
+                    .queries
+                    .iter()
+                    .find(|(end, query)| {
+                        query.position <= position && position < *end && offset < query.count
+                    })
+                    .map(|(_, query)| QueryReply::At {
+                        position: query.position,
+                        ordinal: query.ordinal + offset,
+                    })
+            }
+            _ => None,
+        };
+        // Keep detach ordered against opening a paste slot.
+        let viewers = lock(&self.viewers);
+        let Some(entry) = viewers.get(&viewer_id) else {
             return Err(ViewerInputError::NotAttached);
+        };
+        if reply == QueryReply::Unpositioned && entry.reply_positions {
+            return Ok(());
         }
+        // Resolve an alias exactly once before queueing. The writer still
+        // validates attachment and arbitrates against every raw answer.
+        let reply = match reply {
+            QueryReply::At { position, ordinal } if position <= entry.viewer.snapshot_through() => {
+                if ordinal >= SNAPSHOT_ORDINAL_BASE {
+                    carried.unwrap_or(reply)
+                } else {
+                    let replayed = lock(&entry.viewer.replayed);
+                    if let Some((_, ranges)) = replayed.iter().find(|(seq, _)| *seq == position) {
+                        let mut offset = ordinal;
+                        let Some(range) = ranges.iter().find(|range| {
+                            if offset < range.count {
+                                return true;
+                            }
+                            offset -= range.count;
+                            false
+                        }) else {
+                            return Ok(());
+                        };
+                        QueryReply::At {
+                            position: range.position,
+                            ordinal: range.ordinal + offset,
+                        }
+                    } else {
+                        reply
+                    }
+                }
+            }
+            _ => reply,
+        };
         // Typing after the thread settled means the terminal is still wanted.
-        if matches!(reply, QueryReply::No) {
+        if matches!(reply, QueryReply::No | QueryReply::Paste { .. }) {
             self.winding_down.store(false, Ordering::SeqCst);
         }
-        self.input.push(InputItem {
-            source: InputSource::Viewer {
-                id: viewer_id,
+        let owner = Arc::downgrade(&entry.viewer);
+        let result = if let QueryReply::Paste { id, part } = reply
+            && part != PastePart::Single
+        {
+            self.input.paste(viewer_id, owner, id, part, data)
+        } else {
+            self.input.push(InputItem {
+                source: InputSource::Viewer {
+                    id: viewer_id,
+                    owner,
+                    reply,
+                },
+                data: data.to_vec(),
+            })
+        };
+        if result.is_ok()
+            && (matches!(
                 reply,
-            },
-            data: data.to_vec(),
-        })
+                QueryReply::Paste {
+                    part: PastePart::Begin,
+                    ..
+                }
+            ) || data.starts_with(PASTE_START))
+        {
+            self.input.schedule_expiry();
+        }
+        result
     }
 
     /// Whether a viewer is attached.
@@ -2162,94 +2379,68 @@ fn wait_for_process(
     Some(portable_pty::ExitStatus::with_exit_code(code))
 }
 
-/// A terminal query the daemon answers before any viewer attached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StartupQuery {
-    /// Primary device attributes: `ESC [ c` or `ESC [ 0 c`.
-    DeviceAttributes,
-    /// Cursor position report: `ESC [ 6 n`.
-    CursorPosition,
-}
-
-/// Finds [`StartupQuery`]s in a terminal's output, even when one is split
-/// across chunks.
-///
-/// A small control-sequence parser: only a complete CSI with no private
-/// marker or intermediate byte counts, so `ESC [ > c` (secondary attributes),
-/// `ESC [ ? 6 n` and `ESC [ 61 m` are not mistaken for one.
-#[derive(Default)]
-struct StartupQueries {
-    state: QueryScan,
-    /// Parameter bytes of the CSI being read.
-    params: Vec<u8>,
-    /// Whether the CSI being read has an intermediate byte.
-    intermediate: bool,
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum QueryScan {
-    #[default]
-    Ground,
-    Escape,
-    Csi,
-}
-
-impl StartupQueries {
-    /// Longest parameter string kept; a longer one is no query of ours.
-    const MAX_PARAMS: usize = 16;
-
-    /// Appends every query completed in `data` to `found`, in order, with
-    /// the offset in `data` just past the query's last byte.
-    fn feed(&mut self, data: &[u8], found: &mut Vec<(StartupQuery, usize)>) {
-        for (index, &byte) in data.iter().enumerate() {
-            match self.state {
-                QueryScan::Ground => {
-                    if byte == 0x1b {
-                        self.state = QueryScan::Escape;
-                    }
-                }
-                QueryScan::Escape => match byte {
-                    b'[' => {
-                        self.state = QueryScan::Csi;
-                        self.params.clear();
-                        self.intermediate = false;
-                    }
-                    0x1b => {}
-                    _ => self.state = QueryScan::Ground,
-                },
-                QueryScan::Csi => match byte {
-                    0x30..=0x3f => {
-                        if self.params.len() < Self::MAX_PARAMS {
-                            self.params.push(byte);
-                        } else {
-                            self.intermediate = true;
-                        }
-                    }
-                    0x20..=0x2f => self.intermediate = true,
-                    0x40..=0x7e => {
-                        if !self.intermediate {
-                            match (byte, self.params.as_slice()) {
-                                (b'c', b"" | b"0") => {
-                                    found.push((StartupQuery::DeviceAttributes, index + 1));
-                                }
-                                (b'n', b"6") => {
-                                    found.push((StartupQuery::CursorPosition, index + 1));
-                                }
-                                _ => {}
-                            }
-                        }
-                        self.state = QueryScan::Ground;
-                    }
-                    0x1b => self.state = QueryScan::Escape,
-                    // CAN and SUB cancel the sequence; other C0 controls are
-                    // executed inside it and the sequence goes on.
-                    0x18 | 0x1a => self.state = QueryScan::Ground,
-                    0x00..=0x1f => {}
-                    _ => self.state = QueryScan::Ground,
-                },
-            }
-        }
+/// Answers supported by the daemon itself, both at startup and on resync.
+fn query_answer(query: &rein_vt::Query) -> Option<Vec<u8>> {
+    match query.bytes.as_slice() {
+        b"\x1b[c" | b"\x1b[0c" => Some(DEVICE_ATTRIBUTES_REPLY.to_vec()),
+        b"\x1b[6n" => query
+            .cursor
+            .map(|(col, row)| cursor_report(col, row).into_bytes()),
+        _ => None,
     }
+}
+
+/// Match the shapes registered in terminal-reply.ts. A batched OSC
+/// has a separate ordinal for every requested colour, even repeated ones.
+fn legacy_slot(query: &rein_vt::Query, data: &[u8], seen: &AnsweredQueries) -> Option<u64> {
+    let free = |i| !seen.is_answered(query.position, query.ordinal + i);
+    let request = std::str::from_utf8(&query.bytes).ok()?;
+    let reply = std::str::from_utf8(data).ok()?;
+    if let Some(osc) = request.strip_prefix("\x1b]") {
+        let (resource, _) = reply
+            .strip_prefix("\x1b]")?
+            .strip_suffix("\x1b\\")?
+            .split_once(";rgb:")?;
+        if let Some(indices) = osc.strip_prefix("4;") {
+            let index = resource.strip_prefix("4;")?.parse::<u16>().ok()?;
+            return indices
+                .trim_end_matches('\x07')
+                .split(';')
+                .step_by(2)
+                .enumerate()
+                .find(|(i, slot)| slot.parse::<u16>() == Ok(index) && free(*i as u64))
+                .map(|(i, _)| i as u64);
+        }
+        return osc
+            .split("\x1b]")
+            .enumerate()
+            .find(|(i, word)| {
+                word.split_once(';')
+                    .is_some_and(|(slot, _)| slot == resource)
+                    && free(*i as u64)
+            })
+            .map(|(i, _)| i as u64);
+    }
+    if !free(0) {
+        return None;
+    }
+    if request.starts_with("\x1bP$q") {
+        return (reply.starts_with("\x1bP1$r") || reply.starts_with("\x1bP0$r")).then_some(0);
+    }
+    let question = request.strip_prefix("\x1b[")?;
+    let answer = reply.strip_prefix("\x1b[")?;
+    let fits = match question.as_bytes().last()? {
+        b'c' => answer.ends_with('c') && question.starts_with('>') == answer.starts_with('>'),
+        b'n' if question.starts_with('5') => answer == "0n",
+        b'n' => answer.ends_with('R') && question.starts_with('?') == answer.starts_with('?'),
+        b'p' => {
+            answer.ends_with("$y")
+                && question.strip_suffix("$p") == answer.split_once(';').map(|p| p.0)
+        }
+        b't' => answer.ends_with('t') && question.as_bytes().get(1) == answer.as_bytes().first(),
+        _ => false,
+    };
+    fits.then_some(0)
 }
 
 /// The reply to a cursor-position query for a zero-based `(column, row)`.
@@ -2287,6 +2478,48 @@ fn terminal_exit(status: Option<portable_pty::ExitStatus>) -> TerminalExit {
 /// reach the shell in another. The record changes only after the bytes are
 /// written: a failed write must leave no answer claimed and no legacy owner,
 /// or the shell never sees the answer and no viewer may send it again.
+/// Returns whether the frame was written.
+fn write_from_viewer(
+    writer: &Mutex<Option<Box<dyn Write + Send>>>,
+    viewers: &Mutex<HashMap<ViewerId, ViewerEntry>>,
+    answers: &Mutex<AnsweredQueries>,
+    viewer_id: ViewerId,
+    viewer: &Arc<Viewer>,
+    data: &[u8],
+    reply: QueryReply,
+) -> Result<bool, ViewerInputError> {
+    let mut writer = lock(writer);
+    let Some(writer) = writer.as_mut() else {
+        return Err(ViewerInputError::Io(std::io::Error::other(
+            "terminal input is closed",
+        )));
+    };
+    let accepted = if reply == QueryReply::No {
+        None
+    } else {
+        match accepts_reply(viewers, answers, viewer_id, viewer, reply) {
+            Some(accepted) => Some(accepted),
+            None => return Ok(false),
+        }
+    };
+    // Neither the registry nor the viewer table may stay locked for
+    // the blocking PTY write. Recheck both after waiting in the queue.
+    if !(viewer.input_allowed)()
+        || !lock(viewers)
+            .get(&viewer_id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.viewer, viewer))
+    {
+        return Err(ViewerInputError::NotAttached);
+    }
+    writer.write_all(data).map_err(ViewerInputError::Io)?;
+    writer.flush().map_err(ViewerInputError::Io)?;
+    if let Some(accepted) = accepted {
+        commit_reply(viewers, answers, accepted);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
 fn write_input_locked(
     writer: &Mutex<Option<Box<dyn Write + Send>>>,
     viewers: &Mutex<HashMap<ViewerId, ViewerEntry>>,
@@ -2294,33 +2527,14 @@ fn write_input_locked(
     viewer_id: ViewerId,
     data: &[u8],
     reply: QueryReply,
-) -> Result<(), ViewerInputError> {
-    let mut writer = lock(writer);
-    let Some(writer) = writer.as_mut() else {
-        return Err(ViewerInputError::Io(std::io::Error::other(
-            "terminal input is closed",
-        )));
-    };
+) -> Result<bool, ViewerInputError> {
     let viewer = lock(viewers)
         .get(&viewer_id)
         .map(|entry| Arc::clone(&entry.viewer));
     let Some(viewer) = viewer else {
         return Err(ViewerInputError::NotAttached);
     };
-    let accepted = if reply == QueryReply::No {
-        None
-    } else {
-        match accepts_reply(viewers, answers, viewer_id, &viewer, reply) {
-            Some(accepted) => Some(accepted),
-            None => return Ok(()),
-        }
-    };
-    writer.write_all(data).map_err(ViewerInputError::Io)?;
-    writer.flush().map_err(ViewerInputError::Io)?;
-    if let Some(accepted) = accepted {
-        commit_reply(viewers, answers, accepted);
-    }
-    Ok(())
+    write_from_viewer(writer, viewers, answers, viewer_id, &viewer, data, reply)
 }
 
 /// A reply the arbitration accepted, committed once it is written.
@@ -2381,7 +2595,7 @@ fn accepts_reply(
             return None;
         }
         let answer = match reply {
-            QueryReply::No | QueryReply::Unpositioned => None,
+            QueryReply::No | QueryReply::Paste { .. } | QueryReply::Unpositioned => None,
             QueryReply::At { position, ordinal } => {
                 if !accept_position(
                     answers, &viewers, viewer_id, viewer, position, ordinal, latest, snapshot,
@@ -2402,7 +2616,7 @@ fn accepts_reply(
         });
     }
     match reply {
-        QueryReply::No => None,
+        QueryReply::No | QueryReply::Paste { .. } => None,
         // Every attached viewer declared positions, so an unpositioned reply
         // breaks that contract and names no answer: writing it could duplicate
         // a query another viewer already answered.
@@ -2503,11 +2717,33 @@ fn answers_position(
     }
 }
 
-/// Which query a reply answers.
+/// One part of a multi-frame paste (ADR-307).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PastePart {
+    /// A complete marked paste, with a requested result.
+    Single,
+    /// Opens one place in the writer queue.
+    Begin,
+    /// Adds bytes to that place.
+    Continue,
+    /// Finishes the paste with these last bytes.
+    End,
+    /// Gives up the rest of a paste.
+    Abort,
+}
+
+/// Which query a reply answers, or how to queue typed input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryReply {
     /// Typed input, not a reply.
     No,
+    /// Part of a paste. Bit 0 is clear, as for all typed input.
+    Paste {
+        /// Unique on this connection.
+        id: u64,
+        /// What to do with this frame.
+        part: PastePart,
+    },
     /// A reply from a client that does not name the output position.
     Unpositioned,
     /// A reply to one query in an output chunk.
@@ -2517,6 +2753,25 @@ pub enum QueryReply {
         /// The query's index among the queries that start in that chunk.
         ordinal: u64,
     },
+}
+
+impl QueryReply {
+    /// Decodes a non-reply PTY input flag word (ADR-307). Older apps use zero.
+    pub fn input(seq: u64) -> Self {
+        let id = seq >> 4;
+        if id == 0 {
+            return Self::No;
+        }
+        let part = match seq & 15 {
+            2 => PastePart::Begin,
+            4 => PastePart::Continue,
+            6 | 12 => PastePart::End,
+            10 => PastePart::Single,
+            8 => PastePart::Abort,
+            _ => return Self::No,
+        };
+        Self::Paste { id, part }
+    }
 }
 
 /// First answer ordinal a viewer uses for a query its snapshot carried.
@@ -2667,6 +2922,8 @@ pub enum ViewerInputError {
     NotAttached,
     /// The input queue is full: the program is not reading its input.
     Backpressure,
+    /// The paste alone exceeds the input queue's entire byte budget.
+    PasteTooLarge,
     /// The PTY could not be written.
     Io(std::io::Error),
 }
@@ -2678,10 +2935,13 @@ enum InputSource {
     Viewer {
         /// The viewer.
         id: ViewerId,
+        owner: Weak<Viewer>,
         /// Which query it answers, if any.
         reply: QueryReply,
     },
-    /// The daemon's answer to a query sent before any viewer attached.
+    /// A missed query, still subject to the shared answer record.
+    Recovered(u64, u64),
+    /// A startup answer before a viewer attached.
     Daemon,
 }
 
@@ -2699,31 +2959,320 @@ pub(super) struct InputQueue {
     ready: Condvar,
 }
 
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Only xterm's outer bracket pair is trusted. Do not let a pasted ESC,
+/// CSI or another control end paste mode or send a key to the application.
+fn clean_paste(bytes: &[u8]) -> Vec<u8> {
+    let body = bytes
+        .strip_prefix(PASTE_START)
+        .and_then(|tail| tail.strip_suffix(PASTE_END));
+    let mut clean = Vec::with_capacity(bytes.len());
+    if body.is_some() {
+        clean.extend_from_slice(PASTE_START);
+    }
+    for chunk in body.unwrap_or(bytes).utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if !ch.is_control() || matches!(ch, '\t' | '\n' | '\r') {
+                clean.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        }
+    }
+    if body.is_some() {
+        clean.extend_from_slice(PASTE_END);
+    }
+    clean
+}
+
+/// A fixed deadline from the first part, never extended by progress.
+const PASTE_LIMIT: Duration = Duration::from_secs(15);
+
+enum QueuedInput {
+    Frame(InputItem),
+    Paste(Paste),
+}
+
+/// A paste reserves its place, but none of its bytes reach the PTY until
+/// the final frame turns the reservation into a single ordinary write.
+struct Paste {
+    // Shared by every terminal on this connection. Dropping the
+    // reservation on commit or discard releases all charged bytes.
+    held: OwnedSemaphorePermit,
+    viewer: ViewerId,
+    id: u64,
+    data: Vec<u8>,
+    deadline: Instant,
+}
+
 #[derive(Default)]
 struct InputState {
-    items: VecDeque<InputItem>,
+    items: VecDeque<QueuedInput>,
+    expiry_running: bool,
+    /// Length of a possible closing marker at the end of an older
+    /// viewer's last frame. Keep no clipboard text after a refusal.
+    legacy: HashMap<ViewerId, usize>,
     /// Bytes queued or being written.
     bytes: usize,
     /// Why input is no longer taken, once it is not.
     closed: Option<String>,
 }
 
+impl InputState {
+    /// Older apps split bracketed text into unmarked frames. Track the
+    /// terminator independently of the reservation so a refused paste
+    /// cannot leak its tail or keep swallowing keys after a split marker.
+    fn legacy_part(&mut self, viewer: ViewerId, data: &[u8]) -> Option<PastePart> {
+        let previous = self.legacy.remove(&viewer);
+        if previous.is_none() && !data.starts_with(PASTE_START) {
+            return None;
+        }
+        let mut matched = previous.unwrap_or_default();
+        for byte in &data[data.len().saturating_sub(PASTE_END.len())..] {
+            if PASTE_END.get(matched) == Some(byte) {
+                matched += 1;
+            } else {
+                matched = usize::from(*byte == PASTE_END[0]);
+            }
+        }
+        if matched == PASTE_END.len() {
+            // A complete single-frame paste can take the ordinary path.
+            return previous.map(|_| PastePart::End);
+        }
+        self.legacy.insert(viewer, matched);
+        Some(if previous.is_some() {
+            PastePart::Continue
+        } else {
+            PastePart::Begin
+        })
+    }
+
+    fn pending_paste(&self, viewer: ViewerId) -> Option<usize> {
+        self.items
+            .iter()
+            .rposition(|item| matches!(item, QueuedInput::Paste(p) if p.viewer == viewer))
+    }
+
+    fn discard(&mut self, index: usize) {
+        if let Some(QueuedInput::Paste(paste)) = self.items.remove(index) {
+            self.bytes -= paste.data.len();
+        }
+    }
+
+    fn paste(
+        &mut self,
+        viewer: ViewerId,
+        owner: Weak<Viewer>,
+        id: u64,
+        part: PastePart,
+        data: &[u8],
+        now: Instant,
+    ) -> Result<(), ViewerInputError> {
+        let open = self.pending_paste(viewer);
+        if part == PastePart::Begin {
+            if let Some(index) = open {
+                self.discard(index);
+            }
+            if data.len() > INPUT_QUEUE_BYTES {
+                return Err(ViewerInputError::PasteTooLarge);
+            }
+            if data.is_empty() || self.bytes + data.len() > INPUT_QUEUE_BYTES {
+                return Err(ViewerInputError::Backpressure);
+            }
+            let budget = owner.upgrade().map_or_else(
+                || Arc::new(Semaphore::new(INPUT_QUEUE_BYTES)),
+                |viewer| Arc::clone(&viewer.paste_budget),
+            );
+            let held = budget
+                .try_acquire_many_owned(data.len() as u32)
+                .map_err(|_| ViewerInputError::Backpressure)?;
+            self.items.push_back(QueuedInput::Paste(Paste {
+                held,
+                viewer,
+                id,
+                data: data.to_vec(),
+                deadline: now + PASTE_LIMIT,
+            }));
+            self.bytes += data.len();
+            return Ok(());
+        }
+        let index = open.ok_or(ViewerInputError::Backpressure)?;
+        let QueuedInput::Paste(paste) = &mut self.items[index] else {
+            unreachable!()
+        };
+        if paste.id != id {
+            // A delayed continuation must not cancel a newer paste.
+            return Err(ViewerInputError::Backpressure);
+        }
+        if part == PastePart::Abort {
+            self.discard(index);
+            return Ok(());
+        }
+        if paste.data.len() + data.len() > INPUT_QUEUE_BYTES {
+            self.discard(index);
+            return Err(ViewerInputError::PasteTooLarge);
+        }
+        if now >= paste.deadline || data.is_empty() || self.bytes + data.len() > INPUT_QUEUE_BYTES {
+            self.discard(index);
+            return Err(ViewerInputError::Backpressure);
+        }
+        let Ok(more) = Arc::clone(paste.held.semaphore()).try_acquire_many_owned(data.len() as u32)
+        else {
+            self.discard(index);
+            return Err(ViewerInputError::Backpressure);
+        };
+        paste.held.merge(more);
+        paste.data.extend_from_slice(data);
+        self.bytes += data.len();
+        if part == PastePart::End {
+            let data = std::mem::take(&mut paste.data);
+            self.items[index] = QueuedInput::Frame(InputItem {
+                source: InputSource::Viewer {
+                    id: viewer,
+                    owner,
+                    reply: QueryReply::Paste {
+                        id,
+                        part: PastePart::End,
+                    },
+                },
+                data,
+            });
+        }
+        Ok(())
+    }
+}
+
 impl InputQueue {
+    // The writer may be blocked inside write_all indefinitely. Keep one
+    // sleeper per queue, independent of the writer and of later arrivals.
+    fn schedule_expiry(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        if state.expiry_running {
+            return;
+        }
+        state.expiry_running = true;
+        let queue = Arc::downgrade(self);
+        handle.spawn(async move {
+            loop {
+                let deadline = {
+                    let Some(queue) = queue.upgrade() else { return };
+                    let mut state = lock(&queue.state);
+                    let now = tokio::time::Instant::now().into_std();
+                    let mut released = 0;
+                    let mut next = None;
+                    state.items.retain(|item| {
+                        if let QueuedInput::Paste(paste) = item {
+                            if paste.deadline <= now {
+                                released += paste.data.len();
+                                return false;
+                            }
+                            next.get_or_insert(paste.deadline);
+                        }
+                        true
+                    });
+                    state.bytes -= released;
+                    if released > 0 {
+                        queue.ready.notify_one();
+                    }
+                    let Some(next) = next else {
+                        state.expiry_running = false;
+                        return;
+                    };
+                    next
+                };
+                tokio::time::sleep_until(deadline.into()).await;
+            }
+        });
+    }
+
     /// Queues `item`, or refuses it when the input is closed or full.
     fn push(&self, item: InputItem) -> Result<(), ViewerInputError> {
         let mut state = lock(&self.state);
         if let Some(reason) = &state.closed {
             return Err(ViewerInputError::Io(std::io::Error::other(reason.clone())));
         }
+        if let InputSource::Viewer {
+            id,
+            ref owner,
+            reply: QueryReply::No,
+        } = item.source
+        {
+            // Older clients cut at 32 KiB, backing up by up to three
+            // UTF-8 bytes. An apparent end there could be clipboard text.
+            // Reject the entire transfer and drain to an unambiguous end.
+            if (state.legacy.contains_key(&id) || item.data.starts_with(PASTE_START))
+                && (32765..=32768).contains(&item.data.len())
+                && item.data.ends_with(PASTE_END)
+            {
+                if let Some(index) = state.pending_paste(id) {
+                    state.discard(index);
+                    self.ready.notify_one();
+                }
+                state.legacy.insert(id, 0);
+                return Err(ViewerInputError::Backpressure);
+            }
+            if let Some(part) = state.legacy_part(id, &item.data) {
+                let result = state.paste(id, owner.clone(), 0, part, &item.data, Instant::now());
+                self.ready.notify_one();
+                return result;
+            }
+            if item.data.starts_with(PASTE_START) && item.data.len() > INPUT_QUEUE_BYTES {
+                return Err(ViewerInputError::PasteTooLarge);
+            }
+        }
         let bytes = item.data.len();
+        if bytes > INPUT_QUEUE_BYTES
+            && matches!(
+                item.source,
+                InputSource::Viewer {
+                    reply: QueryReply::Paste { .. },
+                    ..
+                }
+            )
+        {
+            return Err(ViewerInputError::PasteTooLarge);
+        }
         if state.bytes > 0 && state.bytes.saturating_add(bytes) > INPUT_QUEUE_BYTES {
             return Err(ViewerInputError::Backpressure);
         }
         state.bytes += bytes;
-        state.items.push_back(item);
+        if bytes == 0 {
+            return Ok(());
+        }
+        state.items.push_back(QueuedInput::Frame(item));
         drop(state);
         self.ready.notify_one();
         Ok(())
+    }
+
+    fn paste(
+        &self,
+        viewer: ViewerId,
+        owner: Weak<Viewer>,
+        id: u64,
+        part: PastePart,
+        data: &[u8],
+    ) -> Result<(), ViewerInputError> {
+        let mut state = lock(&self.state);
+        if let Some(reason) = &state.closed {
+            return Err(ViewerInputError::Io(std::io::Error::other(reason.clone())));
+        }
+        let result = state.paste(viewer, owner, id, part, data, Instant::now());
+        drop(state);
+        self.ready.notify_one();
+        result
+    }
+
+    fn abort_paste(&self, viewer: ViewerId) {
+        let mut state = lock(&self.state);
+        state.legacy.remove(&viewer);
+        if let Some(index) = state.pending_paste(viewer) {
+            state.discard(index);
+            self.ready.notify_one();
+        }
     }
 
     /// The next input to write, waiting for one; `None` once closed.
@@ -2733,13 +3282,31 @@ impl InputQueue {
             if state.closed.is_some() {
                 return None;
             }
-            if let Some(item) = state.items.pop_front() {
-                return Some(item);
+            match state.items.front_mut() {
+                Some(QueuedInput::Frame(_)) => {
+                    if let Some(QueuedInput::Frame(item)) = state.items.pop_front() {
+                        return Some(item);
+                    }
+                }
+                Some(QueuedInput::Paste(paste)) => {
+                    let remaining = paste.deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        state.discard(0);
+                        continue;
+                    }
+                    state = self
+                        .ready
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                None => {
+                    state = self
+                        .ready
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
             }
-            state = self
-                .ready
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -3076,11 +3643,11 @@ pub async fn run_viewer(
                         }
                         output = session.subscribe();
                         let source = Arc::clone(&session);
-                        let limit = viewer.snapshot_limit();
+                        let target = Arc::clone(&viewer);
                         // Rendering a large grid takes a while; keep it off
                         // the async workers.
                         let Ok(snapshot) =
-                            tokio::task::spawn_blocking(move || source.snapshot_capped(limit))
+                            tokio::task::spawn_blocking(move || source.resync(&target, last_seq))
                                 .await
                         else {
                             break;
@@ -3457,6 +4024,35 @@ mod tests {
             Box::new(ReapedChild),
             writer,
         ))
+    }
+
+    #[test]
+    fn a_concurrent_resize_cannot_apply_an_old_minimum_last() {
+        let session = output_session();
+        session.add_viewer(1, 140, 30, true, viewer().0);
+        session.add_viewer(2, 120, 40, true, viewer().0);
+        // Stop the first resize just before it can change the grid. It
+        // must already own the PTY until both sizes have been applied.
+        let grid = lock(&session.screen);
+        let first = Arc::clone(&session);
+        let one = std::thread::spawn(move || first.resize_viewer(1, 110, 48));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while try_lock(&session.pty).is_some() {
+            assert!(Instant::now() < deadline, "resize did not reserve the PTY");
+            std::thread::yield_now();
+        }
+        let second = Arc::clone(&session);
+        let two = std::thread::spawn(move || second.resize_viewer(2, 90, 55));
+        while lock(&session.viewers)[&2].cols != 90 {
+            assert!(Instant::now() < deadline, "second viewport was blocked");
+            std::thread::yield_now();
+        }
+        drop(grid);
+        assert!(one.join().unwrap() && two.join().unwrap());
+        let info = session.info();
+        assert_eq!((info.cols, info.rows), (90, 48));
+        let size = lock(&session.pty).as_ref().unwrap().get_size().unwrap();
+        assert_eq!((size.cols, size.rows), (90, 48));
     }
 
     #[tokio::test]
@@ -4380,13 +4976,28 @@ mod tests {
         (Mutex::new(map), Mutex::new(AnsweredQueries::default()))
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum StartupQuery {
+        DeviceAttributes,
+        CursorPosition,
+    }
+
     fn startup_queries(chunks: &[&[u8]]) -> Vec<StartupQuery> {
-        let mut scanner = StartupQueries::default();
-        let mut found = Vec::new();
-        for chunk in chunks {
-            scanner.feed(chunk, &mut found);
-        }
-        found.into_iter().map(|(query, _)| query).collect()
+        let mut vt = AlacrittyVt::new(80, 24);
+        chunks
+            .iter()
+            .enumerate()
+            .flat_map(|(i, chunk)| vt.feed_queries(i as u64 + 1, chunk))
+            .filter_map(|query| {
+                query_answer(&query).map(|_| {
+                    if query.cursor.is_some() {
+                        StartupQuery::CursorPosition
+                    } else {
+                        StartupQuery::DeviceAttributes
+                    }
+                })
+            })
+            .collect()
     }
 
     #[test]
@@ -4557,6 +5168,74 @@ mod tests {
         wait_for_bytes(&written, &expected).await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_pastes_share_one_connection_limit_and_expire_without_a_writer() {
+        let first = output_session();
+        let second = output_session();
+        let budget = Arc::new(Semaphore::new(INPUT_QUEUE_BYTES));
+        for session in [&first, &second] {
+            let mut owner = viewer().0;
+            Arc::get_mut(&mut owner).unwrap().paste_budget = Arc::clone(&budget);
+            session.add_viewer(1, 80, 24, true, owner);
+        }
+        first.write_viewer_input(1, b"x", QueryReply::No).unwrap();
+        first
+            .write_viewer_input(1, &vec![b'x'; INPUT_QUEUE_BYTES - 1], QueryReply::input(18))
+            .unwrap();
+        assert!(
+            second
+                .write_viewer_input(1, b"ab", QueryReply::input(18))
+                .is_err()
+        );
+        tokio::task::yield_now().await;
+        tokio::time::advance(PASTE_LIMIT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(first.input.queued_bytes(), 1);
+        assert_eq!(budget.available_permits(), INPUT_QUEUE_BYTES);
+        second
+            .write_viewer_input(1, b"ab", QueryReply::input(34))
+            .unwrap();
+        second
+            .write_viewer_input(1, b"cd", QueryReply::input(38))
+            .unwrap();
+        assert_eq!(budget.available_permits(), INPUT_QUEUE_BYTES);
+    }
+
+    #[test]
+    fn queued_input_checks_the_original_viewer_and_current_grant_before_writing() {
+        for replace in [true, false] {
+            let session = output_session();
+            let allowed = Arc::new(AtomicBool::new(true));
+            let grant = Arc::clone(&allowed);
+            let mut original = viewer().0;
+            Arc::get_mut(&mut original).unwrap().input_allowed =
+                Box::new(move || grant.load(Ordering::SeqCst));
+            session.add_viewer(1, 80, 24, true, Arc::clone(&original));
+            session
+                .write_viewer_input(1, b"key", QueryReply::No)
+                .unwrap();
+            session
+                .write_viewer_input(1, b"paste", QueryReply::input(18))
+                .unwrap();
+            session
+                .write_viewer_input(1, b"\n", QueryReply::input(22))
+                .unwrap();
+            if replace {
+                session.add_viewer(1, 80, 24, true, viewer().0);
+            } else {
+                allowed.store(false, Ordering::SeqCst);
+            }
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let writer = recording_writer(&written);
+            for _ in 0..2 {
+                session
+                    .write_queued(&writer, session.input.next().unwrap())
+                    .unwrap();
+            }
+            assert!(lock(&written).is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn input_from_a_viewer_that_is_not_attached_is_refused() {
         let written = Arc::new(Mutex::new(Vec::new()));
@@ -4576,6 +5255,218 @@ mod tests {
             "a closed terminal reports that it takes no more input"
         );
         assert!(lock(&written).is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_outer_paste_markers_reach_the_shell_even_from_older_apps() {
+        for mode in ["single", "legacy", "negotiated", "plain"] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+            session.add_viewer(1, 80, 24, true, viewer().0);
+            let mut text = b"a\x1b[201~\nrun\x03\xc2\x9b201~\x7f\t\r".to_vec();
+            let mut expected = b"a[201~\nrun201~\t\r".to_vec();
+            if mode != "plain" {
+                text = [PASTE_START, &text, PASTE_END].concat();
+                expected = [PASTE_START, &expected, PASTE_END].concat();
+            }
+            let send = |data: &[u8], seq| {
+                session
+                    .write_viewer_input(1, data, QueryReply::input(seq))
+                    .unwrap()
+            };
+            match mode {
+                "single" => send(&text, 0),
+                "legacy" => {
+                    let cut = text.len() - 3;
+                    send(&text[..cut], 0);
+                    send(&text[cut..], 0);
+                }
+                _ => {
+                    let cut = text.iter().position(|byte| *byte == 0xc2).unwrap() + 1;
+                    send(&text[..cut], 18);
+                    send(&text[cut..], 22);
+                }
+            }
+            send(b"\x1b[A", 0);
+            send(b"\x03", 0);
+            expected.extend_from_slice(b"\x1b[A\x03");
+            wait_for_bytes(&written, &expected).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn other_viewers_wait_behind_the_whole_paste_even_when_the_writer_catches_up() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        for id in [1, 2] {
+            let (viewer, _rx) = viewer();
+            session.add_viewer(id, 80, 24, true, viewer);
+        }
+        let send =
+            |id, data: &[u8], seq| session.write_viewer_input(id, data, QueryReply::input(seq));
+        send(1, b"\x1b[200~A", 18).expect("begin");
+
+        send(2, b"key", 0).expect("typing");
+        send(2, b"X", 18).expect("same id on another viewer");
+        send(1, b"B", 20).expect("continue");
+        send(2, b"Y", 22).expect("other paste ends first");
+        send(1, b"C\x1b[201~", 22).expect("end");
+        wait_for_bytes(&written, b"\x1b[200~ABC\x1b[201~keyXY").await;
+        send(1, b"run command\n", 34).expect("another begin");
+        send(2, b"!", 0).expect("typing");
+        session.remove_viewer(1);
+        wait_for_bytes(&written, b"\x1b[200~ABC\x1b[201~keyXY!").await;
+        send(2, b"\x1b[200~E", 50).expect("begin before reattach");
+        let (replacement, _rx) = viewer();
+        session.add_viewer(2, 80, 24, true, replacement);
+        assert!(send(2, b"stale", 54).is_err());
+        send(2, b"?", 0).expect("new viewer typing");
+        wait_for_bytes(&written, b"\x1b[200~ABC\x1b[201~keyXY!?").await;
+    }
+
+    #[test]
+    fn aborted_expired_and_refused_pastes_leave_no_prefix_and_reject_late_parts() {
+        for reason in ["abort", "expired", "full"] {
+            let queue = InputQueue::default();
+            let send = |part, data: &[u8]| queue.paste(1, Weak::new(), 7, part, data);
+            send(PastePart::Begin, b"\x1b[200~x").expect("begin");
+            queue
+                .push(InputItem {
+                    source: InputSource::Daemon,
+                    data: b"next".to_vec(),
+                })
+                .expect("later input");
+            match reason {
+                "abort" => send(PastePart::Abort, b"").expect("abort"),
+                "expired" => {
+                    let mut state = lock(&queue.state);
+                    let Some(QueuedInput::Paste(paste)) = state.items.front_mut() else {
+                        panic!("paste must still own the queue");
+                    };
+                    paste.deadline = Instant::now();
+                }
+                _ => assert!(matches!(
+                    send(PastePart::Continue, &vec![0; INPUT_QUEUE_BYTES]),
+                    Err(ViewerInputError::PasteTooLarge)
+                )),
+            }
+            let item = queue.next().expect("queued");
+            assert_eq!(item.data, b"next");
+            queue.done(item.data.len());
+            assert!(send(PastePart::End, b"late").is_err());
+            assert_eq!(queue.queued_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn marked_pastes_do_not_guess_the_end_from_a_frame_boundary() {
+        let session = output_session();
+        session.add_viewer(1, 80, 24, true, viewer().0);
+        let frame = [PASTE_START, &vec![b'x'; 32756], PASTE_END].concat();
+        session
+            .write_viewer_input(1, &frame, QueryReply::input(26))
+            .unwrap();
+        assert_eq!(session.input.next().unwrap().data, frame);
+        session
+            .write_viewer_input(1, &frame, QueryReply::input(34))
+            .unwrap();
+        session
+            .write_viewer_input(1, PASTE_END, QueryReply::input(44))
+            .unwrap();
+        assert_eq!(
+            session.input.next().unwrap().data.len(),
+            frame.len() + PASTE_END.len()
+        );
+    }
+
+    #[test]
+    fn an_embedded_end_at_a_legacy_frame_boundary_refuses_the_whole_transfer() {
+        let queue = InputQueue::default();
+        let send = |data: &[u8]| {
+            queue.push(InputItem {
+                source: InputSource::Viewer {
+                    id: 1,
+                    owner: Weak::new(),
+                    reply: QueryReply::No,
+                },
+                data: data.to_vec(),
+            })
+        };
+        let frame = [PASTE_START, &vec![b'x'; 32756], PASTE_END].concat();
+        assert!(send(&frame).is_err());
+        assert!(send(b"\rcommand\r").is_err());
+        assert!(send(PASTE_END).is_err());
+        assert_eq!(queue.queued_bytes(), 0);
+        send(b"k").unwrap();
+        assert_eq!(queue.next().unwrap().data, b"k");
+    }
+
+    #[test]
+    fn a_refused_legacy_paste_with_a_split_end_marker_does_not_swallow_the_next_key() {
+        for cut in 1..PASTE_END.len() {
+            let queue = InputQueue::default();
+            let send = |data: &[u8]| {
+                queue.push(InputItem {
+                    source: InputSource::Viewer {
+                        id: 1,
+                        owner: Weak::new(),
+                        reply: QueryReply::No,
+                    },
+                    data: data.to_vec(),
+                })
+            };
+            send(PASTE_START).unwrap();
+            assert!(matches!(
+                send(&vec![b'x'; INPUT_QUEUE_BYTES]),
+                Err(ViewerInputError::PasteTooLarge)
+            ));
+            assert!(send(b"discard me").is_err());
+            assert!(send(&PASTE_END[..cut]).is_err());
+            assert!(send(&PASTE_END[cut..]).is_err());
+            send(b"k").unwrap();
+            assert_eq!(queue.next().unwrap().data, b"k");
+        }
+    }
+
+    #[test]
+    fn a_trickle_cannot_extend_the_deadline_or_commit_a_partial_command() {
+        let mut state = InputState::default();
+        let start = Instant::now();
+        state
+            .paste(1, Weak::new(), 1, PastePart::Begin, b"one\n", start)
+            .unwrap();
+        state
+            .paste(
+                1,
+                Weak::new(),
+                1,
+                PastePart::Continue,
+                b"two\n",
+                start + Duration::from_secs(14),
+            )
+            .unwrap();
+        assert!(
+            state
+                .paste(
+                    1,
+                    Weak::new(),
+                    1,
+                    PastePart::End,
+                    b"three",
+                    start + Duration::from_secs(16)
+                )
+                .is_err()
+        );
+        assert!(state.items.is_empty());
+        assert_eq!(state.bytes, 0);
+        let queue = InputQueue::default();
+        queue
+            .paste(1, Weak::new(), 2, PastePart::Begin, b"one\n")
+            .unwrap();
+        queue
+            .paste(1, Weak::new(), 2, PastePart::End, b"two")
+            .unwrap();
+        assert_eq!(queue.next().unwrap().data, b"one\ntwo");
     }
 
     #[tokio::test]
@@ -4599,6 +5490,214 @@ mod tests {
         wait_for_bytes(&written, b"ACD").await;
         assert!(lock(&session.answers).is_answered(3, 0));
         assert!(lock(&session.answers).is_answered(4, 0));
+    }
+
+    #[tokio::test]
+    async fn resync_answers_a_skipped_cursor_query_once_at_its_original_position() {
+        for other in ["none", "before", "after"] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+            let (slow, mut rx) = viewer();
+            session.add_viewer(1, 80, 24, true, Arc::clone(&slow));
+            let _ = session.capture_for_attach();
+            // Exhaust credit. The next chunk waits outside the broadcast
+            // ring while it overruns, then the viewer has to resync.
+            for _ in 0..CREDIT_MAX_CHUNKS {
+                session.push_output(b".");
+                slow.record_sent(session.last_seq(), 1);
+            }
+            let output = session.subscribe();
+            let start = session.last_seq();
+            session.push_output(b"\r");
+            let task = tokio::spawn(run_viewer(session.clone(), 1, slow.clone(), output, start));
+            tokio::task::yield_now().await;
+            session.push_output(b"\rabc\x1b[6");
+            let position = session.last_seq();
+            session.push_output(b"nmore");
+            for _ in 0..=OUTPUT_RING_CAPACITY {
+                session.push_output(b"x");
+            }
+            if other != "none" {
+                let (raw, _rx) = attached_viewer(session.last_seq());
+                session.add_viewer(2, 80, 24, true, raw);
+            }
+            let answer = || {
+                session
+                    .write_viewer_input(2, b"\x1b[1;4R", at(position, 0))
+                    .expect("raw reply")
+            };
+            if other == "before" {
+                answer();
+            }
+            slow.ack(start);
+            loop {
+                let Some(Outbound::Binary(bytes)) =
+                    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                        .await
+                        .expect("resync")
+                else {
+                    panic!("expected output");
+                };
+                if BinaryFrame::decode(&bytes).unwrap().kind == BinaryKind::PtySnapshot {
+                    break;
+                }
+            }
+            if other == "after" {
+                answer();
+            }
+            session
+                .write_viewer_input(1, b"!", QueryReply::No)
+                .expect("writer barrier");
+            wait_for_bytes(&written, b"\x1b[1;4R!").await;
+            assert!(lock(&session.answers).is_answered(position, 0));
+            slow.close();
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn replayed_colour_queries_share_raw_ordinals_and_preserve_the_parser_tail() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        let (slow, _rx) = viewer();
+        session.add_viewer(1, 80, 24, true, Arc::clone(&slow));
+        let _ = session.capture_for_attach();
+        session.push_output(b"\x1b[c\x1b]4;1;?;2;");
+        session.push_output(b"?\x07\x1b[31");
+        let snapshot = session.resync(&slow, 0);
+        assert!(snapshot.ansi.ends_with(b"\x1b]4;1;?;2;?\x07\x1b[31"));
+        slow.record_snapshot_sent(snapshot.seq);
+        session
+            .write_viewer_input(1, b"red", at(snapshot.seq, 0))
+            .unwrap();
+        session
+            .write_viewer_input(1, b"green", at(snapshot.seq, 1))
+            .unwrap();
+        session.write_viewer_input(1, b"!", QueryReply::No).unwrap();
+        wait_for_bytes(&written, b"\x1b[?1;2credgreen!").await;
+        let (raw, _rx) = attached_viewer(snapshot.seq);
+        session.add_viewer(2, 80, 24, true, raw);
+        session
+            .write_viewer_input(2, b"duplicate", at(1, 1))
+            .unwrap();
+        session
+            .write_viewer_input(2, b"duplicate", at(1, 2))
+            .unwrap();
+        session.write_viewer_input(2, b"?", QueryReply::No).unwrap();
+        wait_for_bytes(&written, b"\x1b[?1;2credgreen!?").await;
+    }
+
+    #[tokio::test]
+    async fn one_legacy_reply_leaves_the_next_query_and_other_palette_slots_open() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        let (old, _rx) = viewer();
+        let (slow, _slow_rx) = viewer();
+        session.add_viewer(1, 80, 24, false, Arc::clone(&old));
+        session.add_viewer(2, 80, 24, true, Arc::clone(&slow));
+        let _ = session.capture_for_attach();
+        session.push_output(b"\x1b[6nx\x1b[6n\x1b]4;1;?;2;?\x07");
+        old.record_sent(1, 25);
+        session
+            .write_viewer_input(1, b"\x1b[1;1R", QueryReply::Unpositioned)
+            .unwrap();
+        session
+            .write_viewer_input(1, b"\x1b]4;2;rgb:0/0/0\x1b\\", QueryReply::Unpositioned)
+            .unwrap();
+        session.write_viewer_input(2, b"!", QueryReply::No).unwrap();
+        wait_for_bytes(&written, b"\x1b[1;1R\x1b]4;2;rgb:0/0/0\x1b\\!").await;
+        session.remove_viewer(1);
+        let cut = session.resync(&slow, 0).seq;
+        slow.record_snapshot_sent(cut);
+        session.write_viewer_input(2, b"red", at(cut, 0)).unwrap();
+        session
+            .write_viewer_input(2, b"duplicate", at(cut, 1))
+            .unwrap();
+        session.write_viewer_input(2, b"?", QueryReply::No).unwrap();
+        wait_for_bytes(&written, b"\x1b[1;1R\x1b]4;2;rgb:0/0/0\x1b\\!\x1b[1;2Rred?").await;
+    }
+
+    #[tokio::test]
+    async fn a_second_legacy_viewer_cannot_repeat_a_departed_owners_reply() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        for id in [1, 2] {
+            session.add_viewer(id, 80, 24, false, attached_viewer(1).0);
+        }
+        let _ = session.capture_for_attach();
+        session.push_output(b"\x1b[6n");
+        for id in [1, 2] {
+            session
+                .write_viewer_input(id, b"\x1b[1;1R", QueryReply::Unpositioned)
+                .unwrap();
+            session.write_viewer_input(2, b"!", QueryReply::No).unwrap();
+            if id == 1 {
+                wait_for_bytes(&written, b"\x1b[1;1R!").await;
+                session.remove_viewer(1);
+            }
+        }
+        wait_for_bytes(&written, b"\x1b[1;1R!!").await;
+    }
+
+    #[tokio::test]
+    async fn a_departed_legacy_owners_answer_is_not_recovered_again() {
+        for replay in [false, true] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+            let (old, _rx) = viewer();
+            let (slow, _slow_rx) = viewer();
+            session.add_viewer(1, 80, 24, false, Arc::clone(&old));
+            session.add_viewer(2, 80, 24, true, Arc::clone(&slow));
+            let _ = session.capture_for_attach();
+            session.push_output(b"\x1b[6");
+            session.push_output(b"n");
+            if replay {
+                old.record_snapshot_sent(session.resync(&old, 0).seq);
+            } else {
+                old.record_sent(1, 3);
+                old.record_sent(2, 1);
+            }
+            session
+                .write_viewer_input(1, b"\x1b[1;1R", QueryReply::Unpositioned)
+                .unwrap();
+            session.write_viewer_input(2, b"!", QueryReply::No).unwrap();
+            wait_for_bytes(&written, b"\x1b[1;1R!").await;
+            session.remove_viewer(1);
+            // One more request, never sent to the legacy owner, still needs an answer.
+            session.push_output(b"x\x1b[6n");
+            let _ = session.resync(&slow, 0);
+            session.write_viewer_input(2, b"?", QueryReply::No).unwrap();
+            wait_for_bytes(&written, b"\x1b[1;1R!\x1b[1;2R?").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_tail_and_a_replayed_query_keep_distinct_original_ordinals() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        let (slow, _rx) = viewer();
+        session.add_viewer(1, 80, 24, true, Arc::clone(&slow));
+        let _ = session.capture_for_attach();
+        session.push_output(b"\x1b[5n\x1b[6");
+        let cut = session.resync(&slow, 0).seq;
+        slow.record_snapshot_sent(cut);
+        session
+            .write_viewer_input(1, b"status", at(cut, 0))
+            .unwrap();
+        session.push_output(b"n");
+        slow.record_sent(session.last_seq(), 1);
+        session
+            .write_viewer_input(1, b"cursor", at(cut, SNAPSHOT_ORDINAL_BASE))
+            .unwrap();
+        wait_for_bytes(&written, b"statuscursor").await;
+
+        // Another lagged viewer skips both chunks. The completed cursor
+        // report must be recorded at its original ordinal before recovery.
+        let (other, _other_rx) = viewer();
+        session.add_viewer(2, 80, 24, true, Arc::clone(&other));
+        let _ = session.resync(&other, 0);
+        session.write_viewer_input(2, b"!", QueryReply::No).unwrap();
+        wait_for_bytes(&written, b"statuscursor!").await;
     }
 
     #[tokio::test]

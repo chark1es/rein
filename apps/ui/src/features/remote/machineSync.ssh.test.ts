@@ -22,6 +22,7 @@ vi.mock("@/lib/store/appStore", () => ({
   focusMachine: app.focus,
   getState: () => ({ focus: app.front, elsewhere: app.elsewhere, daemonMachineId: "desk" }),
   keepMachine: app.keep,
+  noteSshDaemonKey: () => undefined,
   onMachineReady: (listener: (key: string) => void) => {
     app.readyListeners.add(listener);
     return () => app.readyListeners.delete(listener);

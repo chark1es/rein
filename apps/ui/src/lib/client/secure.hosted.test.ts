@@ -34,7 +34,7 @@ vi.mock("@/lib/platform/secrets", () => ({
 }));
 
 vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
-vi.mock("@/lib/store/cache/instance", () => ({ forgetSavedTarget: async () => undefined }));
+vi.mock("@/lib/store/cache/instance", () => ({ leaveReplacedPairing: async () => undefined }));
 
 const cores = vi.hoisted(() => [] as Array<{ paths: Array<{ endpoint: string }> }>);
 

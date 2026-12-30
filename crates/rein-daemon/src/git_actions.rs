@@ -684,6 +684,7 @@ pub(crate) fn check_target(
         )));
     }
     if let Some(remote) = &expect.push_remote {
+        validate_remote(remote)?;
         let now = push_remote(workspace, &expect.branch).ok();
         if now.as_deref() != Some(remote.as_str()) {
             return Err(GitActionError::Conflict(format!(
@@ -693,10 +694,12 @@ pub(crate) fn check_target(
             )));
         }
         if let Some(url) = &expect.push_url {
-            let now = effective_push_url(workspace, remote).map(|url| redact_url_credentials(&url));
+            // A client has only the public form. Never echo its input: even
+            // a malformed request may have supplied a credential.
+            let now = effective_push_url(workspace, remote).map(|url| display_remote(&url));
             if now.as_deref() != Some(url.as_str()) {
                 return Err(GitActionError::Conflict(format!(
-                    "{remote} now pushes to {}, not {url}, so nothing was {done}; run the action again to use the new address",
+                    "{remote} now pushes to {}, so nothing was {done}. Run the action again to use the new address.",
                     now.as_deref().unwrap_or("nowhere"),
                 )));
             }
@@ -909,7 +912,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, GitActionError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(work)
+    tokio::task::spawn_blocking(crate::server::checked_worker(work))
         .await
         .map_err(|error| GitActionError::Local(format!("git action task failed: {error}")))?
 }
@@ -1120,6 +1123,7 @@ fn git_write_output(
         let limit = budget.left()?.min(retry.remaining());
         let mut command = git::command_in(workspace);
         command.args(args);
+        crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
         let output = git::run_long_write_with_input(
             &mut command,
             input,
@@ -1508,7 +1512,7 @@ fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitP
         });
     Some(GitPushTarget {
         remote,
-        url: redact_url_credentials(&url),
+        url: display_remote(&url),
         repo: None,
         branch: branch.to_owned(),
         remote_branch_exists,
@@ -1762,10 +1766,23 @@ pub(crate) struct RemotePin {
 
 impl RemotePin {
     pub(crate) fn read(workspace: &Path, remote: &str) -> Result<Self, GitActionError> {
-        let push=effective_push_url(workspace,remote).ok_or_else(||GitActionError::Conflict(
-            "Git could not confirm a single push destination. Check the remote addresses before trying again.".into()))?;
         let fetch = fetch_url(workspace, remote).ok_or_else(target_changed)?;
+        // Keep this the last Git lookup before publication.
+        let push = effective_push_url(workspace, remote).ok_or_else(|| {
+            GitActionError::Conflict("Git could not confirm a single push destination. Check the remote addresses before trying again.".into())
+        })?;
         Ok(Self { fetch, push })
+    }
+
+    pub(crate) fn verify_push(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
+        refuse_mirror(workspace, remote)?;
+        self.verify(workspace, remote)
+    }
+
+    pub(crate) fn after_push(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
+        self.verify(workspace, remote).map_err(|_| GitActionError::Conflict(
+            "The remote address changed or could not be verified during the push. The push may have landed. Check both destinations before retrying.".into()
+        ))
     }
 
     pub(crate) fn verify(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
@@ -2870,10 +2887,11 @@ fn choose_remote(
     ] {
         if let Some(remote) = value {
             if remotes.contains(&remote) {
+                validate_remote(&remote)?;
                 return Ok(remote);
             }
             return Err(GitActionError::InvalidRequest(format!(
-                "{key} is {remote}, which is not a remote of this workspace; rein pushes only to a named remote"
+                "{key} must name a remote of this workspace"
             )));
         }
     }
@@ -2895,11 +2913,30 @@ fn choose_remote(
         0 => Err(GitActionError::InvalidRequest(
             "the workspace has no git remote to push to".into(),
         )),
-        _ => Err(GitActionError::InvalidRequest(format!(
-            "the workspace has several remotes and none is origin; rein will not guess which to push to ({})",
-            remotes.join(", ")
-        ))),
+        _ => Err(GitActionError::InvalidRequest(
+            "the workspace has several remotes and none is origin. Choose a push remote in Git configuration.".into()
+        )),
     }
+}
+
+fn config_bool(workspace: &Path, key: &str) -> Result<bool, GitActionError> {
+    optional_answer(
+        workspace,
+        &["config", "--bool", "--get", key],
+        STATUS_TIMEOUT,
+    )
+    .map(|answer| answer.as_deref() == Some("true"))
+    .map_err(|_| GitActionError::Git("Git could not read the push settings.".into()))
+}
+
+fn refuse_mirror(workspace: &Path, remote: &str) -> Result<(), GitActionError> {
+    if config_bool(workspace, &format!("remote.{remote}.mirror"))? {
+        return Err(GitActionError::Conflict(
+            "This remote is configured as a mirror. Choose a remote that accepts a single branch."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// A config value as set. Only Git's missing-key exit means unset. Unlike
@@ -2907,7 +2944,7 @@ fn choose_remote(
 /// instead of being read as unset.
 fn raw_config(workspace: &Path, key: &str) -> Result<Option<String>, GitActionError> {
     optional_answer(workspace, &["config", "--get", key], STATUS_TIMEOUT)
-        .map_err(GitActionError::Git)
+        .map_err(|_| GitActionError::Git("Git could not read the push settings.".into()))
 }
 
 /// Whether a push to `remote` should set the branch's upstream.
@@ -2963,6 +3000,7 @@ fn remote_is_up_to_date(
     branch: &str,
     limit: Duration,
 ) -> Result<bool, GitActionError> {
+    refuse_mirror(workspace, remote)?;
     let args = dry_run_push_args(branch, remote);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
@@ -2995,17 +3033,11 @@ fn push_record_flags<'a>(stdout: &'a str, refspec: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The exact push rein runs: one branch, named remote, never forced.
-///
-/// The refspec has no `+`, and it is on the command line, so neither
-/// `push.default` nor `remote.<name>.push` can widen or force it. Porcelain
-/// output is requested so a rejection's record is read from the run itself,
-/// even when git's advice is turned off.
-fn push_args(branch: &str, remote: &str, set_upstream: bool) -> Vec<String> {
+/// Push one checked object, regardless of what the branch names by spawn.
+fn push_args(branch: &str, remote: &str, head: &str) -> Vec<String> {
     let mut args = push_command_args(branch, remote);
-    if set_upstream {
-        args.insert(3, "-u".to_owned());
-    }
+    args.pop();
+    args.push(format!("{head}:refs/heads/{branch}"));
     args
 }
 
@@ -3016,8 +3048,8 @@ fn push_args(branch: &str, remote: &str, set_upstream: bool) -> Vec<String> {
 /// push still runs it. `--recurse-submodules=no` is here for the same reason:
 /// with `push.recurseSubmodules=on-demand` a dry run otherwise pushes
 /// unpublished submodule commits for real, and the submodule's own pre-push
-/// hook runs even though this command asks not to verify. The real push keeps
-/// whatever recursion the repository configured.
+/// hook runs even though this command asks not to verify. The real push
+/// checks unpublished submodules when recursion is configured.
 fn dry_run_push_args(branch: &str, remote: &str) -> Vec<String> {
     let mut args = push_command_args(branch, remote);
     args.insert(3, "--dry-run".to_owned());
@@ -3034,6 +3066,7 @@ fn push_command_args(branch: &str, remote: &str) -> Vec<String> {
         "push.default=nothing".to_owned(),
         "push".to_owned(),
         "--porcelain".to_owned(),
+        "--no-follow-tags".to_owned(),
         "--".to_owned(),
         remote.to_owned(),
         format!("refs/heads/{branch}:refs/heads/{branch}"),
@@ -3154,13 +3187,16 @@ fn push_pinned(
     {
         return Err(target_changed());
     }
+    let head = target.head.as_deref().ok_or_else(target_changed)?;
+    let publish = Publish::prepare(workspace, &remote, &destination, &branch, head)?;
     ensure_commit_target(workspace, &target, &budget, "push")?;
-    destination.verify(workspace, &remote)?;
-    run_push(workspace, &push_args(&branch, &remote, set_upstream))?;
+    publish.run(PUSH_TIMEOUT)?;
+    let tracking_failed =
+        set_upstream && !track_after_push(workspace, &branch, &remote, &destination);
     let remote_branch = format!("{remote}/{branch}");
     // The push landed; a status that cannot be read does not undo it.
     let refreshed = status_blocking(workspace);
-    let status_unavailable = refreshed.is_err();
+    let status_unavailable = tracking_failed || refreshed.is_err();
     let status = refreshed.unwrap_or_else(|error| {
         tracing::warn!(%error, "a push landed, but the status after it could not be read");
         let fallback = GitThreadStatus {
@@ -3178,7 +3214,7 @@ fn push_pinned(
             push_target: push_target_blocking(workspace, &branch),
             ..GitThreadStatus::default()
         };
-        status_after_push(fallback, &remote_branch, set_upstream)
+        status_after_push(fallback, &remote_branch, set_upstream && !tracking_failed)
     });
     Ok(GitPushResult {
         status_unavailable,
@@ -3208,18 +3244,30 @@ fn status_after_push(
     status
 }
 
-/// Runs one push and turns an auth or rejected answer into an honest error.
-fn run_push(workspace: &Path, args: &[String]) -> Result<(), GitActionError> {
-    run_push_with(workspace, args, PUSH_TIMEOUT)
+// A raw oid cannot carry -u. Git already updated the tracking ref from the
+// remote's fetch rules. Point the branch at that ref only if the original
+// remote still means the same thing. A failed follow-up never retries a push.
+fn track_after_push(workspace: &Path, branch: &str, remote: &str, pin: &RemotePin) -> bool {
+    let upstream = format!("--set-upstream-to=refs/remotes/{remote}/{branch}");
+    let result = pin.verify(workspace, remote).and_then(|()| {
+        if should_set_upstream(workspace, branch, remote, true)? {
+            crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
+            git_text(
+                workspace,
+                &["branch", &upstream, "--", branch],
+                STATUS_TIMEOUT,
+            )?;
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        tracing::warn!("the push landed but the branch upstream could not be set");
+    }
+    result.is_ok()
 }
 
-/// [`run_push`] with the time that step is allowed inside a shared budget.
-fn run_push_with(workspace: &Path, args: &[String], limit: Duration) -> Result<(), GitActionError> {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // Never repeated (ADR-194): a rerun would resolve the branch again, maybe
-    // after an agent moved it, and run the pre-push hook again.
-    let output = git::run_network_once(workspace, &args, limit)
-        .map_err(|error| classify_push_error(&error))?;
+fn push_result(output: Result<git::RawOutput, String>) -> Result<(), GitActionError> {
+    let output = output.map_err(|error| classify_push_error(&error))?;
     if let Some(lock) = git::died_on_lock(&output) {
         return Err(locked_error(lock));
     }
@@ -3768,13 +3816,25 @@ fn validate_new_branch(workspace: &Path, name: &str) -> Result<(), GitActionErro
     )))
 }
 
+/// A remote is one field. In particular, never leave the second half of
+/// a password behind by splitting at a space. Git's scp shorthand already
+/// carries the SSH login and has no password field.
+fn display_remote(value: &str) -> String {
+    if value.contains("://") {
+        redact_one_url(value)
+    } else {
+        value.to_owned()
+    }
+}
+
 /// Removes the credential-carrying parts of every URL in `text`.
 ///
 /// Git echoes a failing URL whole, and a push URL can carry a credential in
 /// its userinfo (`user:token@host`) or in its query (`?access_token=…`). The
 /// token shapes [`rein_forge::redact`] knows are covered there; this covers
-/// credentials with no recognisable shape by dropping the userinfo, the query
-/// and the fragment, which never carry anything the message needs.
+/// credentials with no recognisable shape by dropping passwords, queries
+/// and fragments. HTTP user names can be tokens. SSH logins identify the
+/// destination, particularly for home-relative paths.
 ///
 /// The host is kept, because it is what tells the person which remote failed,
 /// and it may be an IPv4 address, an IPv6 literal in brackets, a hostname, or
@@ -3928,7 +3988,7 @@ fn trim_prose_end(text: &str) -> usize {
     trimmed
 }
 
-/// One URL without its userinfo, query and fragment.
+/// One URL without credentials, query or fragment.
 ///
 /// A URL the parser cannot read is replaced whole rather than trimmed by
 /// guesswork: guessing its end is exactly how a token used to survive.
@@ -3940,12 +4000,15 @@ fn redact_one_url(url: &str) -> String {
 }
 
 /// A parsed URL rebuilt from the parts that can be shown: scheme, host, port
-/// and path; the userinfo, query and fragment become markers.
+/// and path, plus the SSH login when present.
 fn redact_parsed_url(parsed: &url::Url) -> String {
     let mut output = String::with_capacity(parsed.as_str().len());
     output.push_str(parsed.scheme());
     output.push_str("://");
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.scheme() == "ssh" && !parsed.username().is_empty() {
+        output.push_str(parsed.username());
+        output.push('@');
+    } else if !parsed.username().is_empty() || parsed.password().is_some() {
         output.push_str("[redacted]@");
     }
     match parsed.host() {
@@ -3984,7 +4047,7 @@ fn push_for_pull_request_blocking(
     branch: &str,
     deadline: Deadline,
 ) -> Result<bool, GitActionError> {
-    push_pr_checked(workspace, remote, branch, deadline, None).map(|(changed, _, _)| changed)
+    push_pr_checked(workspace, remote, branch, deadline, None, None).map(|(changed, _, _)| changed)
 }
 
 pub(crate) async fn push_pr(
@@ -3992,14 +4055,14 @@ pub(crate) async fn push_pr(
     remote: &str,
     branch: &str,
     deadline: Deadline,
-    expect: Option<&GitTarget>,
+    expect: Option<(&GitTarget, RemotePin)>,
 ) -> Result<(String, Writer), GitActionError> {
     let workspace = workspace.to_owned();
     let remote = remote.to_owned();
     let branch = branch.to_owned();
-    let expect = expect.cloned();
+    let (expect, pin) = expect.map(|(target, pin)| (target.clone(), pin)).unzip();
     blocking(move || {
-        push_pr_checked(&workspace, &remote, &branch, deadline, expect.as_ref())
+        push_pr_checked(&workspace, &remote, &branch, deadline, expect.as_ref(), pin)
             .map(|(_, head, writer)| (head, writer))
     })
     .await
@@ -4011,11 +4074,17 @@ fn push_pr_checked(
     branch: &str,
     deadline: Deadline,
     expect: Option<&GitTarget>,
+    pin: Option<RemotePin>,
 ) -> Result<(bool, String, Writer), GitActionError> {
     validate_branch(branch)?;
     validate_remote(remote)?;
     let writer = Writer::claim(workspace)?;
-    let destination = RemotePin::read(workspace, remote)?;
+    // A forge lookup may have waited minutes. Never reconstruct the
+    // private address from the display string after that wait.
+    let destination = match pin {
+        Some(pin) => pin,
+        None => RemotePin::read(workspace, remote)?,
+    };
     let budget = CommitBudget::start();
     let initial = commit_target(workspace, &budget)?;
     let head = initial.head.clone().ok_or_else(target_changed)?;
@@ -4056,12 +4125,12 @@ fn push_pr_checked(
     // As for every push: never re-point an upstream on another remote, and
     // nothing to do when it already names the pushed branch.
     let set_upstream = should_set_upstream(workspace, branch, remote, true)?;
+    let publish = Publish::prepare(workspace, remote, &destination, branch, &head)?;
     unchanged()?;
-    run_push_with(
-        workspace,
-        &push_args(branch, remote, set_upstream),
-        pr_push_budget(&deadline),
-    )?;
+    publish.run(pr_push_budget(&deadline))?;
+    if set_upstream {
+        track_after_push(workspace, branch, remote, &destination);
+    }
     unchanged()?;
     Ok((true, head, writer))
 }
@@ -4104,10 +4173,14 @@ fn validate_branch(branch: &str) -> Result<(), GitActionError> {
 
 /// Validates one remote name before it is passed to git as an argument.
 fn validate_remote(remote: &str) -> Result<(), GitActionError> {
-    if remote.is_empty() || remote.starts_with('-') || remote.chars().any(char::is_control) {
-        return Err(GitActionError::InvalidRequest(format!(
-            "{remote:?} is not a git remote rein will push to"
-        )));
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.contains(':')
+        || remote.chars().any(char::is_control)
+    {
+        return Err(GitActionError::InvalidRequest(
+            "Choose a named Git remote.".into(),
+        ));
     }
     Ok(())
 }
@@ -4980,6 +5053,8 @@ fn tail(value: &str) -> String {
 }
 
 mod fallback;
+mod publish;
+use publish::Publish;
 
 #[cfg(test)]
 mod tests;

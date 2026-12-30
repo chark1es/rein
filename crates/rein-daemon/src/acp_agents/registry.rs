@@ -443,7 +443,10 @@ impl AcpAgentService {
         agent.args = args;
         let defaults = plan.defaults.clone();
         // Checked under the lock that saves, so no edit falls in between.
-        let check = |agents: &[StoredAgent]| plan.still_applies(agents);
+        let check = |agents: &[StoredAgent]| {
+            crate::server::check_effect()?;
+            plan.still_applies(agents)
+        };
         if plan.updates.is_some() {
             self.replace(&plan.agent.id, agent, Some(defaults), check)
         } else {
@@ -924,6 +927,7 @@ async fn carry_out(plan: &Plan, http: &reqwest::Client) -> Result<Launch, ProtoE
             }
             tail.push_back(line.text);
         };
+        crate::server::check_effect()?;
         let code = run_install(command, &keep).await.map_err(failed)?;
         if code != 0 {
             let said: Vec<String> = lock(&tail).iter().cloned().collect();

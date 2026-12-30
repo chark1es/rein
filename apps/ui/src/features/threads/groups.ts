@@ -18,6 +18,7 @@ import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors
 import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isSettled } from "@/lib/inbox";
+import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import {
   type Answer,
   type AppState,
@@ -45,11 +46,9 @@ import {
 import {
   LOCAL_MACHINE,
   type MachineKey,
-  machineIdOf,
   machineOfRow,
   mergedRows,
   scopedThreadId,
-  sshIdOf,
 } from "@/lib/store/machines";
 import { shownThread } from "@/lib/store/pendingPatches";
 import { keptDataTarget } from "@/lib/store/refusals";
@@ -561,7 +560,7 @@ function restoreUndo(id: string, entry: Stored): UndoEntry {
 function intendedPin(row: ThreadSummary, state: AppState): boolean {
   const { key, threadId } = threadTarget(row.thread_id, state);
   if (key === null) return row.pinned;
-  const entry = pending.get(`pin:${key}:${threadId}`);
+  const entry = pending.get(slotOf("pin", key, threadId));
   return entry?.kind === "pin" ? entry.pin : row.pinned;
 }
 
@@ -572,7 +571,7 @@ function intendedPin(row: ThreadSummary, state: AppState): boolean {
 function opposingPinWrite(row: ThreadSummary, pin: boolean, state: AppState): boolean {
   const { key, threadId } = threadTarget(row.thread_id, state);
   if (key === null) return false;
-  const place = `pin:${key}:${threadId}`;
+  const place = slotOf("pin", key, threadId);
   return [pending.get(place), busy.get(place)].some(
     (entry) => entry?.kind === "pin" && entry.pin !== pin,
   );
@@ -839,20 +838,28 @@ export function reloadClosedGroups(): void {
  * place never replaces what waits for that other.
  */
 function slot(write: PendingWrite): string {
-  const computer = keptDataTarget(write.machine);
-  if (write.kind === "pin") return `pin:${computer}:${write.threadId}`;
-  if (write.kind === "rename") return `rename:${computer}:${write.group.id}`;
-  return `ungroup:${computer}:${write.groupId}`;
+  if (write.kind === "pin") return slotOf(write.kind, write.machine, write.threadId);
+  return slotOf(
+    write.kind,
+    write.machine,
+    write.kind === "rename" ? write.group.id : write.groupId,
+  );
+}
+
+/** The slot by its parts, for whoever looks for a write without having one. */
+function slotOf(kind: PendingWrite["kind"], machine: MachineKey, about: string): string {
+  return `${kind}:${keptDataTarget(machine)}:${about}`;
 }
 
 /**
  * Whether the computer now behind an entry's key is the one it was made for. An
- * entry that does not say, and whose key any pairing can have, is held back: it
- * is not sent, and goes when it is too old like any other.
+ * older build's entry does not say. Its key does, for every computer but the
+ * `local` one: that is this device's own daemon, or whichever is paired. For a
+ * pairing it is held back: it is not sent, and goes when it is too old like any other.
  */
 function isForItsComputer({ machine, target }: Stored): boolean {
   if (target !== undefined) return target === keptDataTarget(machine);
-  return machineIdOf(machine) !== null || sshIdOf(machine) !== null;
+  return machine !== LOCAL_MACHINE || (hasLocalDaemon() && keptDataTarget(machine) === machine);
 }
 
 function fresh(entry: Stored, now = Date.now()): boolean {

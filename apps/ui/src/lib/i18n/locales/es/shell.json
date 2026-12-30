@@ -413,9 +413,13 @@
       "message": "Este ordenador todavía no puede dejar que sus agentes usen este navegador.",
       "hint": "Actualiza rein en ese ordenador para que sus agentes puedan usar el navegador."
     },
+    "dictationDestinationChanged": {
+      "message": "Cambió el servicio de dictado o su dirección. No se envió la grabación.",
+      "hint": "Restaura el servicio y la dirección originales en Ajustes y vuelve a intentarlo."
+    },
     "localSpeechGuardUnsupported": {
       "message": "Este equipo no puede garantizar que las grabaciones se queden en él.",
-      "hint": "Actualiza rein en el equipo antes de usar el dictado local o eliminar un modelo."
+      "hint": "Actualiza rein en el equipo antes de usar el dictado del equipo o eliminar un modelo."
     },
     "localSpeechUnsupported": {
       "message": "Este ordenador todavía no puede ejecutar modelos de voz.",
@@ -899,6 +903,9 @@
     "leftBody": "{{name}} no llegó a recibir esto. Copia lo que aún necesites. Se queda aquí hasta 30 días, hasta que lo descartes o {{name}} vuelva a tu cuenta.",
     "replaced": "Otro emparejamiento reemplazó a {{name}}",
     "replacedBody": "{{name}} no llegó a recibir esto. Copia lo que aún necesites. Se queda aquí hasta 30 días, hasta que lo descartes o vuelvas a emparejar {{name}}.",
+    "unsure": "Escrito para un equipo llamado {{name}}",
+    "unsureKept": "Lo guardó una versión anterior.",
+    "unsureBody": "Una versión anterior guardó esto solo con el nombre {{name}}. Si un único equipo tiene ese nombre, vuelve cuando abres su hilo, o un hilo nuevo en su carpeta, y no hay nada más allí. Copia lo que aún necesites. Se queda aquí hasta 30 días, hasta que lo descartes.",
     "unsent_one": "{{count, number}} sin enviar",
     "unsent_many": "{{count, number}} sin enviar",
     "unsent_other": "{{count, number}} sin enviar",

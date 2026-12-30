@@ -67,7 +67,7 @@ pub use github::{GitHubClient, pr_snapshot};
 pub use gitlab::GitLabClient;
 pub use http::{
     DEFAULT_REQUESTS_PER_MINUTE, ForgeHttp, HttpResponse, MAX_BODY_BYTES, Priority, background,
-    current_priority, next_link, page_of, redact, token_prefixes,
+    current_priority, next_link, page_of, redact, token_prefixes, with_request_check,
 };
 pub use remote::{
     ForgeHost, ForgeHosts, api_base_url, base_urls_match, detect_remote, parse_pr_url,
@@ -858,6 +858,7 @@ pub fn rerun_support(kind: ForgeKind) -> rein_protocol::ForgeRerunSupport {
     let supported = capabilities(kind).rerun_checks;
     rein_protocol::ForgeRerunSupport {
         supported,
+        at_head: supported,
         reason: (!supported).then(|| match kind {
             ForgeKind::Gitea | ForgeKind::Forgejo => format!(
                 "{} posts CI results as commit statuses and has no re-run API; re-run it in {}'s Actions tab",

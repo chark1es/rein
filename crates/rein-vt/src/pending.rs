@@ -58,11 +58,153 @@ enum State {
 /// the line past the last one.
 pub(crate) type Region = (usize, usize);
 
+/// A complete query xterm can answer, named by the output where it started.
+/// The ordinal counts *answers*, including each slot in a palette query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query {
+    /// First chunk of the control sequence.
+    pub position: u64,
+    /// First answer within that chunk.
+    pub ordinal: u64,
+    /// How many answers xterm expects for this query.
+    pub count: u64,
+    /// A read-only control sequence, safe to ask again on a restored screen.
+    pub bytes: Vec<u8>,
+    /// Cursor (column, row) at a cursor-position query, zero-based.
+    pub cursor: Option<(u16, u16)>,
+    pub(crate) end: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Queries {
+    seq: u64,
+    offset: usize,
+    utf8_start: u64,
+    start: u64,
+    previous: u64,
+    ordinal: u64,
+    found: Vec<Query>,
+}
+
+impl Queries {
+    fn note(&mut self, bytes: Vec<u8>, count: u64) {
+        if self.previous != self.start {
+            self.previous = self.start;
+            self.ordinal = 0;
+        }
+        self.found.push(Query {
+            position: self.start,
+            ordinal: self.ordinal,
+            count,
+            bytes,
+            cursor: None,
+            end: self.offset,
+        });
+        self.ordinal += count;
+    }
+
+    // Keep in step with registerTerminalQueryHooks in terminal-reply.ts.
+    fn csi(&mut self, body: &[u8], last: u8) {
+        let first = body
+            .split(|b| *b == b';' || *b == b':')
+            .next()
+            .unwrap_or_default();
+        let parameter = std::str::from_utf8(first.strip_prefix(b"?").unwrap_or(first))
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok());
+        let query = match last {
+            b'c' => body
+                .strip_prefix(b">")
+                .unwrap_or(body)
+                .iter()
+                .all(parameter_byte),
+            b'n' => {
+                (parameter == Some(6) || (parameter == Some(5) && !body.starts_with(b"?")))
+                    && body
+                        .strip_prefix(b"?")
+                        .unwrap_or(body)
+                        .iter()
+                        .all(parameter_byte)
+            }
+            b'p' => body
+                .strip_prefix(b"?")
+                .unwrap_or(body)
+                .strip_suffix(b"$")
+                .is_some_and(|p| p.iter().all(parameter_byte)),
+            b't' => matches!(parameter, Some(14 | 16 | 18)) && body.iter().all(parameter_byte),
+            _ => false,
+        };
+        if query {
+            self.note([b"\x1b[".as_slice(), body, &[last]].concat(), 1);
+        }
+    }
+
+    fn string(&mut self, state: State, body: &[u8]) {
+        match state {
+            State::Osc => {
+                let Some(split) = body.iter().position(|b| *b == b';') else {
+                    return;
+                };
+                let (ident, data) = body.split_at(split);
+                if !matches!(ident, b"4" | b"10" | b"11" | b"12") {
+                    return;
+                }
+                let count = data
+                    .split(|b| *b == b';')
+                    .filter(|part| *part == b"?")
+                    .count();
+                if count == 0 {
+                    return;
+                }
+                // A mixed OSC can set some colours and ask for others.
+                // Rebuild only the reads, never replay an assignment.
+                let mut words = data[1..].split(|b| *b == b';');
+                let mut bytes = Vec::new();
+                if ident == b"4" {
+                    bytes.extend_from_slice(b"\x1b]4");
+                    while let (Some(index), Some(value)) = (words.next(), words.next()) {
+                        if value == b"?"
+                            && !index.is_empty()
+                            && index.iter().all(u8::is_ascii_digit)
+                        {
+                            bytes.push(b';');
+                            bytes.extend_from_slice(index);
+                            bytes.extend_from_slice(b";?");
+                        }
+                    }
+                    bytes.push(7);
+                } else {
+                    let base = usize::from(ident[1] - b'0') + 10;
+                    for (resource, word) in (base..=12).zip(words) {
+                        if word == b"?" {
+                            bytes.extend_from_slice(format!("\x1b]{resource};?\x07").as_bytes());
+                        }
+                    }
+                }
+                // Malformed queries still count toward subsequent ordinals.
+                if bytes.iter().filter(|b| **b == b'?').count() != count {
+                    bytes.clear();
+                }
+                self.note(bytes, count as u64);
+            }
+            State::DcsPassthrough if body.starts_with(b"$q") => {
+                self.note([b"\x1bP".as_slice(), body, b"\x1b\\"].concat(), 1);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parameter_byte(byte: &u8) -> bool {
+    byte.is_ascii_digit() || matches!(byte, b';' | b':')
+}
+
 /// Tracks the unfinished tail of the output and the state a snapshot restores
 /// that the model keeps private.
 #[derive(Clone, Debug)]
 pub(crate) struct Pending {
     state: State,
+    queries: Queries,
     /// Bytes since the parser last left ground state, without the controls
     /// it executed in place.
     bytes: Vec<u8>,
@@ -85,6 +227,7 @@ impl Pending {
     pub(crate) fn new(rows: usize) -> Self {
         Self {
             state: State::Ground,
+            queries: Queries::default(),
             bytes: Vec::new(),
             overflowed: false,
             utf8: Vec::new(),
@@ -122,6 +265,13 @@ impl Pending {
         self.region = None;
     }
 
+    pub(crate) fn queries(&mut self, seq: u64, bytes: &[u8]) -> Vec<Query> {
+        self.queries.seq = seq;
+        self.advance(bytes);
+        self.queries.seq = 0;
+        std::mem::take(&mut self.queries.found)
+    }
+
     /// Scans bytes in the order a viewer's terminal parses them.
     pub(crate) fn advance(&mut self, bytes: &[u8]) {
         let mut index = 0;
@@ -137,6 +287,7 @@ impl Pending {
                     None => return,
                 }
             }
+            self.queries.offset = index + 1;
             self.byte(bytes[index]);
             index += 1;
         }
@@ -163,13 +314,25 @@ impl Pending {
         }
         match byte {
             0x00..=0x7F => self.code_point(u32::from(byte), &[byte]),
-            0xC0..=0xF7 => self.utf8.push(byte),
+            0xC0..=0xF7 => {
+                self.queries.utf8_start = self.queries.seq;
+                self.utf8.push(byte);
+            }
             _ => {}
         }
     }
 
     /// Follows xterm.js's transition table for one decoded code point.
     fn code_point(&mut self, code: u32, raw: &[u8]) {
+        if self.queries.seq != 0
+            && !self.overflowed
+            && ((matches!(self.state, State::Osc | State::DcsPassthrough)
+                && matches!(code, 0x1B | 0x9C))
+                || (self.state == State::Osc && code == 0x07))
+        {
+            self.queries
+                .string(self.state, self.bytes.get(2..).unwrap_or_default());
+        }
         // The transitions xterm.js takes from every state.
         match code {
             0x18 | 0x1A | 0x80..=0x8F | 0x91..=0x97 | 0x99 | 0x9A | 0x9C => {
@@ -327,6 +490,11 @@ impl Pending {
     /// ESC or a C1 introducer starts a new sequence from any state,
     /// abandoning (or ending) the old one.
     fn start(&mut self, raw: &[u8], state: State) {
+        self.queries.start = if raw.len() == 1 {
+            self.queries.seq
+        } else {
+            self.queries.utf8_start
+        };
         self.bytes.clear();
         self.bytes.extend_from_slice(raw);
         self.overflowed = false;
@@ -381,6 +549,9 @@ impl Pending {
             return;
         }
         let body = self.bytes.get(2..).unwrap_or_default();
+        if self.queries.seq != 0 && matches!(final_byte, b'c' | b'n' | b'p' | b't') {
+            self.queries.csi(body, final_byte);
+        }
         match final_byte {
             // DECSTBM: no private marker or intermediates.
             b'r' => {

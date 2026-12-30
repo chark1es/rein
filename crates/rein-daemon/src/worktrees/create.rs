@@ -1661,7 +1661,7 @@ impl WorktreeCreator {
         let running = self.pending.running();
         let cancel = running.cancel.clone();
         // Every probe and `git worktree add` shells out and blocks.
-        let mut create = tokio::task::spawn_blocking(move || {
+        let mut create = tokio::task::spawn_blocking(crate::server::checked_worker(move || {
             let mut options = match project_config {
                 // A move and a stranger's checkout never run the command, so
                 // an unapproved one does not stop them.
@@ -1698,7 +1698,7 @@ impl WorktreeCreator {
                 )));
             }
             Ok(created)
-        });
+        }));
         let mut created = tokio::select! {
             result = &mut create => result,
             name = suggestion => {
@@ -2326,6 +2326,10 @@ fn add_claimed(
     // written while the registration exists, and only then does the checkout
     // (and its post-checkout hook) run. A kill in that hook leaves both the
     // marker and the record.
+    if let Err(error) = crate::server::check_effect() {
+        give_up(claim, false);
+        return Err(error.message);
+    }
     if let Some(command) = create_command {
         // The project's own way of making a worktree (ADR-280). It gets the
         // empty folder claimed above and must leave this repository's

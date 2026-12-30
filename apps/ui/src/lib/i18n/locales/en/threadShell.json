@@ -75,6 +75,7 @@
     "more_other": "+{{count, number}} more",
     "now": "now",
     "reconnect": "Reconnect to approve or deny. Nothing runs until you do.",
+    "savedCopy": "This is a copy saved on this device. You can answer once the thread has been read.",
     "mayNotHaveSent": "Your answer may not have been sent. This card clears if it arrived; answer again if it stays.",
     "deny": "Deny",
     "approve": "Approve",

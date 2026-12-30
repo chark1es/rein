@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { formatBytes } from "@/features/attachments/upload";
 import { dismissGuestRequest, sendGuestRequest, useGuest } from "@/features/guest/guestStore";
 import type { GuestRequest, ThreadId } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import { absoluteTime } from "@/lib/format";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -43,6 +44,11 @@ function GuestRequestRow({
 }) {
   const { t } = useTranslation("thread");
   const attachments = request.attachments ?? [];
+  const press = usePress();
+  // Sending it is a yes to the thread's permission mode as well.
+  const mode = useApp((state) => state.threads[threadId]?.runtime_mode);
+  const about = (what: string) =>
+    JSON.stringify([threadId, request.request_id, what, request.text, attachments, mode]);
   return (
     <section className="q-guest-req" aria-label={t("guest.waiting")}>
       <div className="q-guest-req-head">
@@ -74,7 +80,9 @@ function GuestRequestRow({
           type="button"
           className={cn("q-btn ghost")}
           disabled={busy}
-          onClick={() => void dismissGuestRequest(threadId, request.request_id)}
+          {...press.button(about("dismiss"), {
+            onClick: () => void dismissGuestRequest(threadId, request.request_id),
+          })}
         >
           <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           {t("guest.dismiss")}
@@ -83,7 +91,9 @@ function GuestRequestRow({
           type="button"
           className="q-btn primary"
           disabled={busy}
-          onClick={() => void sendGuestRequest(threadId, request.request_id)}
+          {...press.button(about("send"), {
+            onClick: () => void sendGuestRequest(threadId, request.request_id),
+          })}
         >
           <SendIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           {t("guest.send")}

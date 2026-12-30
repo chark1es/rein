@@ -42,9 +42,12 @@ export function readSearchHistory(): string[] {
   return historyCache;
 }
 
-/** What is stored, if it is this account's. A bare list is an older build's, from before any sign-out. */
+/**
+ * What is stored, if it is this account's. An older build's bare list does not say
+ * whose it is, and an account may have signed out there without a trace: it goes.
+ */
 function ownSearches(stored: unknown): unknown[] {
-  if (Array.isArray(stored)) return accountMark() === null ? stored : [];
+  if (Array.isArray(stored)) window.localStorage.removeItem(HISTORY_KEY);
   const { after, searches } = (stored ?? {}) as { after?: unknown; searches?: unknown };
   return Array.isArray(searches) && after === accountMark() ? searches : [];
 }

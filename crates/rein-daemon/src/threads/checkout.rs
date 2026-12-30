@@ -22,6 +22,40 @@ pub(super) const HELD_CODE_HINT: &str = "Pick another agent for this thread, or,
 #[derive(Debug)]
 pub(super) struct FolderBusy;
 
+/// A timed-out inspection can still hold this lock on a stalled mount.
+/// Bound the wait to enter, without cancelling checkout hooks once inside.
+async fn hold_for_start(creator: &WorktreeCreator, path: &Path) -> Result<FolderHold, String> {
+    tokio::time::timeout(Duration::from_secs(15), creator.hold_folder(path))
+        .await
+        .map_err(|_| {
+            format!(
+                "An earlier checkout, setup or folder check is still using {}.",
+                path.display()
+            )
+        })
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_retry_stops_waiting_for_a_stalled_folder_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let creator = WorktreeCreator::new(
+        dir.path().to_owned(),
+        Arc::new(crate::worktrees::settings::WorktreeSettingsStore::in_memory()),
+    );
+    let held = creator.hold_folder(dir.path()).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(16),
+        hold_for_start(&creator, dir.path()),
+    )
+    .await
+    .expect("the start wait is bounded");
+    assert!(result.unwrap_err().contains("folder check"));
+    assert!(creator.try_hold_folder(dir.path()).is_none());
+    drop(held);
+    assert!(hold_for_start(&creator, dir.path()).await.is_ok());
+}
+
 /// Told that a thread's worktree is being checked out at its path again, and that
 /// it is back, so what forgot the folder (the IDE roots, Settings → Worktrees)
 /// learns it again. Must not wait.
@@ -181,8 +215,18 @@ impl ThreadManager {
                 "rein made no worktree for this thread".into(),
             ));
         };
+        let folder = hold_for_start(creator, &target.path)
+            .await
+            .map_err(ManagerError::Conflict)?;
         self.inner
-            .bring_worktree_back(creator, &handle, &target.path, choice, person_started)
+            .bring_worktree_back(
+                creator,
+                folder,
+                &handle,
+                &target.path,
+                choice,
+                person_started,
+            )
             .await
             .map_err(|error| {
                 let (message, hint) = error.explain();
@@ -238,10 +282,13 @@ impl ThreadManager {
         let (inner, creator) = (Arc::clone(&self.inner), Arc::clone(creator));
         // In a task of its own: what ran is recorded, also when nobody waits
         // for the answer any more.
-        tokio::spawn(async move {
-            let _asked = asked;
-            inner.run_held_setup(&creator, &handle, &target.path).await
-        })
+        tokio::spawn(crate::server::checked_task(
+            crate::server::current_permission(),
+            async move {
+                let _asked = asked;
+                inner.run_held_setup(&creator, &handle, &target.path).await
+            },
+        ))
         .await
         .map_err(|error| ManagerError::Internal(format!("the setup task failed: {error}")))?
     }
@@ -504,8 +551,8 @@ impl Inner {
     }
 
     /// Makes sure a session starts in the thread's worktree, not in a folder
-    /// that is gone or was cut short. `false` when it cannot: the turn has
-    /// then failed with the reason.
+    /// that is gone or was cut short. `false` if this startup no longer
+    /// carries a turn or the turn failed with the reason.
     ///
     /// Called with the startup slot claimed and nothing locked: a checkout may
     /// run the project's hooks for minutes.
@@ -514,35 +561,54 @@ impl Inner {
         handle: &ThreadHandle,
         generation: u64,
     ) -> bool {
-        let Some(creator) = self.worktrees.get() else {
-            return true;
-        };
-        let (path, target, turn, person_started) = {
-            let record = handle.lock().await;
-            // Whatever ended the turn or its grant meanwhile is handled where
-            // the session is built; nothing is checked out for it.
-            let Some(turn) = record
-                .active
-                .as_ref()
-                .map(|active| Arc::clone(&active.dispatch))
-                .filter(|turn| {
-                    !record.closed
-                        && record.session.is_starting(generation)
-                        && self.grant_allows(turn.grant())
-                })
-            else {
+        let (creator, path, target, turn, person_started) = {
+            let mut record = handle.lock().await;
+            // A busy folder sends us back here. Never retry an abandoned
+            // start, even when there is no checkout to wait for.
+            if record.closed
+                || self.closed.load(Ordering::Relaxed)
+                || !record.session.is_starting(generation)
+            {
+                return false;
+            }
+            let Some(active) = &record.active else {
+                record.session = SessionSlot::None;
+                return false;
+            };
+            let Some(creator) = self.worktrees.get() else {
                 return true;
             };
+            let turn = &active.dispatch;
+            // A revoked grant is refused where the session is built.
+            if !self.grant_allows(turn.grant()) {
+                return true;
+            }
             (
+                creator,
                 std::path::PathBuf::from(&record.meta.workspace_path),
                 Target::of(&record.meta),
-                Arc::clone(&turn),
+                Arc::clone(turn),
                 record.meta.parent_thread_id.is_none() && turn.grant().is_none(),
             )
         };
+        let folder = match hold_for_start(creator, &path).await {
+            Ok(folder) => folder,
+            Err(message) => {
+                self.fail_session(
+                    handle.clone(),
+                    Some(generation),
+                    turn,
+                    message,
+                    Some(
+                        "Check that the folder is connected and retry when setup finishes.".into(),
+                    ),
+                )
+                .await;
+                return false;
+            }
+        };
         if target.is_none() {
-            // Another thread may be bringing this folder back.
-            drop(creator.hold_folder(&path).await);
+            drop(folder);
             let (thread_id, forked) = {
                 let record = handle.lock().await;
                 let meta = &record.meta;
@@ -585,6 +651,7 @@ impl Inner {
         let Err(error) = self
             .bring_worktree_back(
                 creator,
+                folder,
                 handle,
                 &path,
                 RestoreChoice::default(),
@@ -644,14 +711,6 @@ impl Inner {
             .map_err(|error| format!("could not read this checkout's git config: {error}")))
     }
 
-    /// Waits until nobody holds the thread's folder.
-    pub(super) async fn folder_is_free(&self, handle: &ThreadHandle) {
-        if let Some(creator) = self.worktrees.get() {
-            let folder = std::path::PathBuf::from(&handle.read().await.meta.workspace_path);
-            drop(creator.hold_folder(&folder).await);
-        }
-    }
-
     /// Tells the person, once for each change, which of their own git settings
     /// a fork's checkout goes without.
     pub(super) async fn tell_left_out(&self, record: &mut ThreadRecord, left_out: &[String]) {
@@ -694,12 +753,12 @@ impl Inner {
     async fn bring_worktree_back(
         self: &Arc<Self>,
         creator: &WorktreeCreator,
+        folder: FolderHold,
         handle: &ThreadHandle,
         path: &Path,
         choice: RestoreChoice,
         person_started: bool,
     ) -> Result<(), RestoreError> {
-        let folder = creator.hold_folder(path).await;
         // Read under the hold: a thread that shares the folder may just have
         // brought it back, and recorded that for this one.
         let (thread_id, target) = {
@@ -712,7 +771,9 @@ impl Inner {
         let commit = choice.commit.clone();
         let as_it_is = choice.as_it_is.is_some();
         let known = self.known(target.clone()).await;
-        let begun = match creator.look(known, choice).await? {
+        let (look, folder) = creator.look(known, choice, folder).await?;
+        crate::server::check_effect().map_err(|e| RestoreError::early(e.message))?;
+        let begun = match look {
             Look::There => return Ok(()),
             Look::Found(found) => {
                 // Otherwise the files there are not the ones the thread left.
@@ -827,12 +888,17 @@ impl Inner {
         let person_started = handle.read().await.meta.parent_thread_id.is_none();
         // A folder that is gone comes back first, still without its setup.
         let choice = RestoreChoice::default();
-        self.bring_worktree_back(creator, handle, path, choice, person_started)
+        let folder = hold_for_start(creator, path)
+            .await
+            .map_err(ManagerError::Conflict)?;
+        self.bring_worktree_back(creator, folder, handle, path, choice, person_started)
             .await
             .map_err(|error| refused(error.explain()))?;
         // From the look at the record to the change of it: whoever comes next
         // finds the setup done and recorded, or not done.
-        let folder = creator.hold_folder(path).await;
+        let folder = hold_for_start(creator, path)
+            .await
+            .map_err(ManagerError::Conflict)?;
         let (thread_id, target) = {
             let record = handle.read().await;
             (record.meta.thread_id.clone(), Target::of(&record.meta))

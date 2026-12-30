@@ -40,7 +40,7 @@ function HeldButton({
         type="button"
         {...props}
         disabled={!held && disabled}
-        aria-disabled={held || undefined}
+        aria-disabled={held || props["aria-disabled"]}
         onClick={(event) => {
           if (held) event.preventDefault();
           else onClick?.(event);
