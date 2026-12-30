@@ -4243,9 +4243,15 @@ describe("follow-up behaviour and queued messages", () => {
 
   describe("a Save without an answer, whose message then starts", () => {
     /** Saves "saved words" with no answer, types `then`, and lets the message start with `said`. */
-    const start = async (then: string | null, said: string | null, isNamed = true) => {
+    const start = async (
+      then: string | null,
+      said: string | null,
+      isNamed = true,
+      before = ["said before"],
+    ) => {
       vi.useFakeTimers();
       mock.editQueuedMessage.mockResolvedValueOnce(false);
+      mock.state.logs[THREAD] = log(before);
       const row = {
         ...queuedMessage("qm_one", "queued words"),
         ...(isNamed ? { client_message_id: "cm_1" } : {}),
@@ -4256,10 +4262,9 @@ describe("follow-up behaviour and queued messages", () => {
       if (then !== null) fireEvent.change(input, { target: { value: then } });
       await act(async () => undefined);
       if (said !== null) {
-        const started = log([said]);
-        for (const turn of started.turns) {
-          for (const item of turn.items)
-            if (item.kind === "message") item.itemId = "item_client_cm_1";
+        const started = log([...before, said]);
+        for (const item of started.turns.at(-1)?.items ?? []) {
+          if (item.kind === "message") item.itemId = "item_client_cm_1";
         }
         mock.state.logs[THREAD] = started;
       }
@@ -4290,8 +4295,13 @@ describe("follow-up behaviour and queued messages", () => {
       expect(queuedEdits.list([HOST, THREAD])).toEqual([]);
     });
 
-    it("knows the saved words in the newest turn of an older computer, which names no id", async () => {
+    it("knows the saved words in a later turn of an older computer, which names no id", async () => {
       expect((await start(null, "saved words", false)).value).toBe("");
+      expect(queuedEdits.list([HOST, THREAD])).toEqual([]);
+    });
+
+    it("does not take the same words from before the Save for it there", async () => {
+      expect((await start(null, null, false, ["saved words"])).value).toBe("saved words");
       expect(queuedEdits.list([HOST, THREAD])).toEqual([]);
     });
   });

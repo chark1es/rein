@@ -344,14 +344,16 @@ export type QueuedEdit = {
   /**
    * The words of a Save whose answer is not there, or said that it failed: the message
    * can say them by now. `item` is the message's id in the transcript once it started.
+   * Without one, from an older computer, `after` is the last message there at the Save.
    */
-  sent?: { text: string; item?: string };
+  sent?: { text: string; item?: string; after?: string };
 };
 
 function isSent(value: unknown): value is NonNullable<QueuedEdit["sent"]> {
   const sent = value as Partial<NonNullable<QueuedEdit["sent"]>> | null | undefined;
   return (
-    typeof sent?.text === "string" && (sent.item === undefined || typeof sent.item === "string")
+    typeof sent?.text === "string" &&
+    [sent.item, sent.after].every((id) => id === undefined || typeof id === "string")
   );
 }
 

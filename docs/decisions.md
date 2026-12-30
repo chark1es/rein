@@ -23308,7 +23308,8 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   shows it then and goes on from it, and closes the edit when it was saved or given up there. Of words that two windows
   store before either heard of the other's, the later ones stay.
 - **An edit is over only when its message says those words.** The queue says that while the message waits, and
-  the transcript once it started. So a Save whose answer was lost is noted with the edit. Words the message does not
+  the transcript once it started. So a Save whose answer was lost is noted with the edit. An older computer names no
+  id for the message; there the saved words count only where somebody said them after the Save. Words the message does not
   say, also the ones from before typed again, are handed back: as the draft, which is stored at once, or in the stash
   beside one. Where nothing tells what the message said, as when it was removed, they are handed back too.
 - **The window that has the edit open hands it back.** One that only shows the thread waits a second longer and takes

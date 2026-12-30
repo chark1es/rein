@@ -221,6 +221,12 @@ function editBase(
   return { revision, ...(isChanged ? { isChanged } : {}) };
 }
 
+/** What people wrote in a thread, as far as it is loaded, oldest first. */
+const saidIn = (threadId: string) =>
+  (getState().logs[threadId]?.turns ?? [])
+    .flatMap(({ items }) => items)
+    .flatMap((item) => (item.kind === "message" && item.role === "user" ? [item] : []));
+
 /** How long a message that started may take to show in the transcript, in ms. */
 const STARTED_WAIT_MS = 5_000;
 
@@ -241,17 +247,12 @@ function whenSaid(
   tell: (text: string | undefined) => void,
 ): () => void {
   const look = () => {
-    const turns = getState().logs[threadId]?.turns ?? [];
-    // An older computer names no id for it. There the saved words in the newest turn are it.
-    for (const { items } of sent?.item === undefined ? turns.slice(-1) : turns) {
-      for (const each of items) {
-        if (each.kind !== "message" || each.role !== "user") continue;
-        if (sent?.item === undefined ? each.text === sent?.text : each.itemId === sent.item) {
-          return each;
-        }
-      }
-    }
-    return undefined;
+    const all = saidIn(threadId);
+    if (sent?.item !== undefined) return all.find(({ itemId }) => itemId === sent.item);
+    // An older computer names no id for it. There the saved words are it, but only where
+    // they came after the Save: the same ones can have been said before.
+    const before = all.findIndex(({ itemId }) => itemId === sent?.after);
+    return before < 0 ? undefined : all.slice(before + 1).find(({ text }) => text === sent?.text);
   };
   const found = sent && look();
   if (!sent || found) {
@@ -1546,7 +1547,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // Without an answer the message may say these words by the time it starts.
     const started = message.client_message_id;
     const item = started === undefined ? {} : { item: clientItemId(started) };
-    ownEdit.current = keepEdit(place, messageId, editing, text, { text, ...item });
+    // Not from a thread still being read: what it has yet to show came before as well.
+    const isRead = getState().logs[summary.thread_id]?.loaded !== false;
+    const last = started === undefined && isRead ? saidIn(summary.thread_id).at(-1) : undefined;
+    const after = last ? { after: last.itemId } : {};
+    ownEdit.current = keepEdit(place, messageId, editing, text, { text, ...item, ...after });
     // `.finally`, not try/finally, which the React Compiler cannot compile.
     const answer = await editQueuedMessage(
       summary.thread_id,
