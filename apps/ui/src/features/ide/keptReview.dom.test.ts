@@ -544,6 +544,24 @@ describe("review comments kept on this device", () => {
       expect(text).toContain("Comment: All of the new words\n\nSaved there");
     });
 
+    it.each([
+      ["given up", null],
+      ["typed on", "Half of the new words, and more"],
+    ])(
+      "go at the first press as they were saved there, with the edit %s here",
+      async (_how, typed) => {
+        const { id, other } = await deafWindow();
+        editReviewComment(id, typed);
+        const left = typed === null ? [input.text] : [input.text, typed];
+        await vi.waitFor(() => expect(stored().sort()).toEqual(left.sort()), { timeout: 2_000 });
+        other.updateReviewComment(id, "Saved there");
+        other.editReviewComment(id, null);
+        const { changed, text } = await press(other);
+        expect(changed).toBe(0);
+        expect(text).toContain("Comment: Saved there");
+      },
+    );
+
     /** Saves the comment where it was begun, unheard by the other window. */
     async function finish(id: string) {
       updateReviewComment(id, "All of the new words");

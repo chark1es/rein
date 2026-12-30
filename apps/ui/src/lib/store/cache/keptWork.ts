@@ -1118,7 +1118,11 @@ export function createKeptWork<T>(
       } else if (sameAs !== null) {
         shared.add(key);
         seen.set(key, { revision: sameAs, owner });
-      } else if (settled && value !== null) seen.delete(key);
+      } else if (settled && words === undefined) {
+        // Removed here, it is not shown here any more, also where there was no row left, or
+        // another window's: it says nothing then of whether its whole is as this page has it.
+        seen.delete(key);
+      }
       if (value !== null && (sameAs !== null || (wrote && !out.mark))) {
         onStored?.(owner.hostKey, parts, value);
       }
