@@ -4,6 +4,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ForgeFileDiff } from "@/gen";
+import { noteAccountRemoved, noteAccountsAdded } from "../removedAccounts";
 import { prKey } from "../review/key";
 import {
   asLineComment,
@@ -258,6 +259,18 @@ describe("a started review", () => {
     expect(result.current.review.summary).toBe("");
   });
 
+  it("takes no words of another window for its own because they say the same", () => {
+    const pull = prKey(github, 45);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    act(() => result.current.setSummary("Looks good"));
+    lateBeside(
+      pull,
+      (now) => ({ ...now, summary: "Two questions.\n\nLooks good" }),
+      () => act(() => result.current.setSummary("Not yet")),
+    );
+    expect(result.current.review.summary).toBe("Two questions.\n\nLooks good\n\nNot yet");
+  });
+
   it("undoes no words another window gave a comment by a late edit, or its discard", () => {
     const pull = prKey(github, 42);
     const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
@@ -298,6 +311,17 @@ describe("a started review", () => {
     act(() => reloadReviews());
     expect(result.current.review.comments).toEqual([]);
     expect(kept.current.review.summary).toBe("Of another account");
+  });
+
+  it("is kept again for an account that was removed and comes back with its id", () => {
+    const pull = prKey(github, 46);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    act(() => noteAccountRemoved("acct_1"));
+    act(() => void result.current.add(comment));
+    expect(result.current.review.comments).toEqual([]);
+    noteAccountsAdded([{ account_id: "acct_1" }]);
+    act(() => expect(result.current.add(comment)).toBe(true));
+    expect(result.current.review.comments).toMatchObject([comment]);
   });
 
   it("of an account that left goes also when storage answers only at the second look", () => {

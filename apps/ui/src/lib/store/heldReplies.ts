@@ -283,6 +283,8 @@ export function removeHeldReply(host: string, threadId: ThreadId, clientMessageI
     if (left.length !== all.length) writeList(store, list, left);
     if (!isHeldReplyAccepted(host, threadId, clientMessageId)) store.removeItem(record);
   } catch {
+    // That a daemon has it says more, and keeps it out of the old list as well.
+    if (isHeldReplyAccepted(host, threadId, clientMessageId)) return;
     try {
       store.setItem(record, JSON.stringify(GONE));
     } catch {

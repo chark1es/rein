@@ -544,6 +544,24 @@ describe("review comments kept on this device", () => {
       expect(text).toContain("Comment: All of the new words\n\nSaved there");
     });
 
+    it.each([
+      ["given up", null],
+      ["typed on", "Half of the new words, and more"],
+    ])(
+      "go at the first press as they were saved there, with the edit %s here",
+      async (_how, typed) => {
+        const { id, other } = await deafWindow();
+        editReviewComment(id, typed);
+        const left = typed === null ? [input.text] : [input.text, typed];
+        await vi.waitFor(() => expect(stored().sort()).toEqual(left.sort()), { timeout: 2_000 });
+        other.updateReviewComment(id, "Saved there");
+        other.editReviewComment(id, null);
+        const { changed, text } = await press(other);
+        expect(changed).toBe(0);
+        expect(text).toContain("Comment: Saved there");
+      },
+    );
+
     /** Saves the comment where it was begun, unheard by the other window. */
     async function finish(id: string) {
       updateReviewComment(id, "All of the new words");
@@ -657,6 +675,22 @@ describe("review comments kept on this device", () => {
     other.updateReviewComment(id, "Rename it");
     other.editReviewComment(id, null);
     expect(shown()).toEqual(["Make it const\n\nRename it"]);
+  });
+
+  it("keep both texts where one has the other in it, and one where nothing was typed", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    await settled();
+    const other = await otherWindow();
+    const shown = () => other.listReviewComments(thread, HOST).map(({ text }) => text);
+    other.editReviewComment(id, "merge it");
+    updateReviewComment(id, "never merge it");
+    await vi.waitFor(() => expect(shown()).toEqual(["never merge it"]), { timeout: 2_000 });
+    // Saved as it was when it was opened, it leaves the other window's words alone.
+    other.updateReviewComment(id, input.text);
+    expect(shown()).toEqual(["never merge it"]);
+    other.updateReviewComment(id, "merge it");
+    expect(shown()).toEqual(["never merge it\n\nmerge it"]);
   });
 
   it("show how their edit goes on where another window had read it, untouched", async () => {

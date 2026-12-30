@@ -48,16 +48,26 @@ const both = (a: string, b: string): string =>
   [a, b].filter((text) => text.trim() !== "").join("\n\n");
 
 /**
- * What a text becomes that was `was` on screen when it was changed to `now`. The change
- * can run late, on what storage turns out to hold: words another window wrote by then
- * stay, with these below them, where the next change finds them.
+ * The summary of each review that {@link reworded} made last from another window's words,
+ * `above`, and its `own`. Only by this are words known as its own: the other window can have
+ * ended with the very same ones.
  */
-function reworded(text: string, was: string, now: string): string {
+const late = new Map<string, { text: string; above: string; own: string }>();
+
+/**
+ * What the summary of the review `key` becomes that was `was` on screen when it was changed
+ * to `now`. The change can run late, on what storage turns out to hold: words another window
+ * wrote by then stay, with these below them, where the next change finds them.
+ */
+function reworded(key: string, text: string, was: string, now: string): string {
   if (was === now) return text;
   if (text === was) return now;
-  const below = `\n\n${was}`;
-  if (was !== "" && text.endsWith(below)) return both(text.slice(0, -below.length), now);
-  return now === "" ? text : both(text, now);
+  const made = late.get(key);
+  const above = made?.text === text && made.own === was ? made.above : text;
+  if (now === "") return above;
+  const next = both(above, now);
+  late.set(key, { text: next, above, own: now });
+  return next;
 }
 
 /** Both reviews' words: nothing is chosen between them. */
@@ -249,7 +259,7 @@ export function reviewsIn(account: string | null, repo: ForgeRepoRef, number: nu
       clearSummary: () =>
         change(key, (before) => ({
           ...before,
-          summary: reworded(before.summary, review.summary, ""),
+          summary: reworded(key, before.summary, review.summary, ""),
         })),
     }));
 }
@@ -337,12 +347,15 @@ export function useDraftReview(pull: string, account?: string | null): ReviewDra
       lines,
       setSummary: (summary) => {
         const was = setting.get()[key]?.summary ?? "";
-        change(key, (before) => ({ ...before, summary: reworded(before.summary, was, summary) }));
+        change(key, (before) => ({
+          ...before,
+          summary: reworded(key, before.summary, was, summary),
+        }));
       },
       submitted: (sent) =>
         change(key, (before) => ({
           ...before,
-          summary: reworded(before.summary, sent.summary, ""),
+          summary: reworded(key, before.summary, sent.summary, ""),
           comments: before.comments.filter(
             (item) => !sent.comments.some((each) => isShown(item, each.id, each)),
           ),

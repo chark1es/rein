@@ -3,7 +3,12 @@ import type { ForgeRepoRef } from "@/gen";
 import { createSideDrafts } from "@/lib/sideDrafts";
 import { forgetReviews } from "./discussion/draftReview";
 import { forgetKeptText } from "./discussion/keptText";
-import { onAccountRemovedElsewhere } from "./removedAccounts";
+import { onAccountRemovedElsewhere, removedAccounts } from "./removedAccounts";
+
+/** Asked when words are stored: the event of the removal may still be on its way here. */
+function isOfRemoved([accountId = ""]: readonly string[]): boolean {
+  return removedAccounts().includes(accountId);
+}
 
 /**
  * Comments and replies on pull requests and issues that were not posted yet.
@@ -11,8 +16,12 @@ import { onAccountRemovedElsewhere } from "./removedAccounts";
  * They outlive the page, so looking at something else loses nothing. Each is
  * keyed by the account it would be posted with and what it would be posted on.
  */
-const drafts = createSideDrafts<string>("rein.forge-comment.v1.", (value) =>
-  typeof value === "string" && value !== "" ? value : null,
+const drafts = createSideDrafts<string>(
+  "rein.forge-comment.v1.",
+  (value) => (typeof value === "string" && value !== "" ? value : null),
+  Date.now,
+  () => null,
+  isOfRemoved,
 );
 
 /**
@@ -21,12 +30,18 @@ const drafts = createSideDrafts<string>("rein.forge-comment.v1.", (value) =>
  * here until the answer.
  */
 type Sent = { text: string; at: number };
-const sent = createSideDrafts<Sent>("rein.forge-sent.v1.", (value) => {
-  const entry = value as Partial<Sent> | null;
-  return typeof entry?.text === "string" && typeof entry.at === "number"
-    ? { text: entry.text, at: entry.at }
-    : null;
-});
+const sent = createSideDrafts<Sent>(
+  "rein.forge-sent.v1.",
+  (value) => {
+    const entry = value as Partial<Sent> | null;
+    return typeof entry?.text === "string" && typeof entry.at === "number"
+      ? { text: entry.text, at: entry.at }
+      : null;
+  },
+  Date.now,
+  () => null,
+  isOfRemoved,
+);
 /** The ones this window waits for itself, by their key. */
 const waiting = new Set<string>();
 /** Longer than any request here may take: what is older has no window waiting for it. */

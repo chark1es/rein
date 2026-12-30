@@ -37,8 +37,12 @@ export class JiraApi extends IssueApi {
     };
   }
 
-  async connect(site: string, email: string, apiToken: string): Promise<void> {
-    await this.call({ type: "jira_connect", site, email, api_token: apiToken }, "jira_accounts");
+  async connect(site: string, email: string, apiToken: string): Promise<JiraAccount[]> {
+    const response = await this.call(
+      { type: "jira_connect", site, email, api_token: apiToken },
+      "jira_accounts",
+    );
+    return response.accounts;
   }
 
   async remove(accountId: string): Promise<void> {

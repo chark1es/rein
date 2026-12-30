@@ -3904,6 +3904,10 @@ describe("follow-up behaviour and queued messages", () => {
 
     expect(input.value).toBe("changed while it started");
     expect(readThreadDraft(HOST, THREAD)).toBe("changed while it started");
+    // Stored already: the draft another window goes on typing would else be the later one.
+    expect(window.localStorage.getItem(draftStorageKey("thread", HOST, THREAD))).toContain(
+      "changed while it started",
+    );
   });
 
   /** Opens the newest queued message and changes its text. */
@@ -3980,10 +3984,35 @@ describe("follow-up behaviour and queued messages", () => {
     const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
     editNewest("changed elsewhere");
     view.unmount();
+    vi.useFakeTimers();
     render(showQueued({}, []));
+    act(() => void vi.advanceTimersByTime(1_100));
+    vi.useRealTimers();
     expect(textarea().value).toBe("changed elsewhere");
     expect(readThreadDraft(HOST, THREAD)).toBe("changed elsewhere");
     expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toBeNull();
+  });
+
+  it.each([
+    ["leaves an edit to the window it is open in", true, ""],
+    ["hands back what no window has open", false, "typed there"],
+  ])("%s when its message starts", (_what, isOpenThere, left) => {
+    const place = [HOST, THREAD, "qm_one"];
+    writeThreadDraft(HOST, THREAD, "");
+    vi.useFakeTimers();
+    const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const theirs = { messageId: "qm_one", originalText: "queued words" };
+    queuedEdits.write(place, { ...theirs, text: "typed" });
+    view.rerender(showQueued({}, []));
+    expect(textarea().value).toBe("");
+    // The window it is typed in goes on for a moment, and then hands it back itself.
+    queuedEdits.write(place, { ...theirs, text: "typed there" });
+    if (isOpenThere) expect(queuedEdits.take(place)?.text).toBe("typed there");
+    act(() => void vi.advanceTimersByTime(1_100));
+    vi.useRealTimers();
+    expect(textarea().value).toBe(left);
+    expect(queuedEdits.read(place)).toBeNull();
+    writeThreadDraft(HOST, THREAD, "");
   });
 
   /** Hands the thread words, as Add to chat, Quote and a rewind do. */
@@ -4171,6 +4200,35 @@ describe("follow-up behaviour and queued messages", () => {
       expect(stashed()).toEqual([]);
     });
 
+    it("is not closed there by an undo here, which leaves nothing to open again", () => {
+      const view = render(showQueued({}, two()));
+      editNewest("typed here");
+      fireEvent.change(textarea(), { target: { value: "second queued" } });
+      expect(queuedEdits.read(place)?.text).toBe("second queued");
+      view.unmount();
+      render(showQueued({}, two()));
+      expect(textarea().value).toBe("");
+      edit("qm_two", "second, changed since");
+      expect(textarea().value).toBe("second, changed since");
+      edit("qm_one", "first queued");
+      expect(stashed()).toEqual([]);
+    });
+
+    it("leaves a prompt recalled here in the box when it is closed there", () => {
+      writeThreadDraft(HOST, THREAD, "");
+      mock.state.logs[THREAD] = log(["earlier prompt"]);
+      render(showQueued({}, two()));
+      const input = editNewest("typed here");
+      window.dispatchEvent(new Event("blur"));
+      input.setSelectionRange(0, 0);
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      runAnimationFrames();
+      there(null);
+      expect(input.value).toBe("earlier prompt");
+      expect(readThreadDraft(HOST, THREAD)).toBe("earlier prompt");
+      writeThreadDraft(HOST, THREAD, "");
+    });
+
     it("is closed here once it was saved or given up there", () => {
       writeThreadDraft(HOST, THREAD, "the draft");
       render(showQueued({}, two()));
@@ -4185,9 +4243,15 @@ describe("follow-up behaviour and queued messages", () => {
 
   describe("a Save without an answer, whose message then starts", () => {
     /** Saves "saved words" with no answer, types `then`, and lets the message start with `said`. */
-    const start = async (then: string | null, said: string | null, isNamed = true) => {
+    const start = async (
+      then: string | null,
+      said: string | null,
+      isNamed = true,
+      before = ["said before"],
+    ) => {
       vi.useFakeTimers();
       mock.editQueuedMessage.mockResolvedValueOnce(false);
+      mock.state.logs[THREAD] = log(before);
       const row = {
         ...queuedMessage("qm_one", "queued words"),
         ...(isNamed ? { client_message_id: "cm_1" } : {}),
@@ -4198,10 +4262,9 @@ describe("follow-up behaviour and queued messages", () => {
       if (then !== null) fireEvent.change(input, { target: { value: then } });
       await act(async () => undefined);
       if (said !== null) {
-        const started = log([said]);
-        for (const turn of started.turns) {
-          for (const item of turn.items)
-            if (item.kind === "message") item.itemId = "item_client_cm_1";
+        const started = log([...before, said]);
+        for (const item of started.turns.at(-1)?.items ?? []) {
+          if (item.kind === "message") item.itemId = "item_client_cm_1";
         }
         mock.state.logs[THREAD] = started;
       }
@@ -4232,8 +4295,13 @@ describe("follow-up behaviour and queued messages", () => {
       expect(queuedEdits.list([HOST, THREAD])).toEqual([]);
     });
 
-    it("knows the saved words in the newest turn of an older computer, which names no id", async () => {
+    it("knows the saved words in a later turn of an older computer, which names no id", async () => {
       expect((await start(null, "saved words", false)).value).toBe("");
+      expect(queuedEdits.list([HOST, THREAD])).toEqual([]);
+    });
+
+    it("does not take the same words from before the Save for it there", async () => {
+      expect((await start(null, null, false, ["saved words"])).value).toBe("saved words");
       expect(queuedEdits.list([HOST, THREAD])).toEqual([]);
     });
   });
@@ -4303,6 +4371,35 @@ describe("follow-up behaviour and queued messages", () => {
     flushDrafts();
     expect(readThreadDraft(HOST, THREAD)).toBe("");
   });
+
+  it.each([
+    ["starts", () => undefined, "earlier prompt", ["changed"]],
+    [
+      "is saved",
+      () => fireEvent.click(screen.getByRole("button", { name: "Save" })),
+      "earlier prompt",
+      [],
+    ],
+  ])(
+    "keeps a prompt recalled over a changed edit when the message %s",
+    async (_what, first, shown, stashes) => {
+      writeThreadDraft(HOST, THREAD, "");
+      mock.state.logs[THREAD] = log(["earlier prompt"]);
+      const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+      const input = editNewest("changed");
+      first();
+      input.setSelectionRange(0, 0);
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      runAnimationFrames();
+      expect(input.value).toBe("earlier prompt");
+      await settleSends();
+      view.rerender(showQueued({}, []));
+      expect(input.value).toBe(shown);
+      expect(readThreadDraft(HOST, THREAD)).toBe(shown);
+      expect(stashed()).toEqual(stashes);
+      writeThreadDraft(HOST, THREAD, "");
+    },
+  );
 
   it("restores the draft when the message is removed mid-edit", () => {
     const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));

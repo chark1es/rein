@@ -9,6 +9,7 @@
  * memory when storage refuses them. Each entry is its own key, so two windows on
  * different threads never erase each other's.
  */
+import { removedAccounts } from "@/features/forge/removedAccounts";
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "./drafts";
 import { formHostAt, keyPart, onKeptTaken, threadPlace } from "./keptHost";
 import { addBusyCheck } from "./platform/otaSafeApply";
@@ -33,7 +34,10 @@ export type SideDrafts<T> = {
   subscribe: (listener: (parts: string[]) => void) => () => void;
   /** Told as {@link subscribe} is, but only of what another window wrote or removed. */
   onElsewhere: (listener: (parts: string[]) => void) => () => void;
-  /** Reads and removes the entry; null also when another window took it first. */
+  /**
+   * Removes the entry and answers it as it is stored now, whatever this window had read;
+   * null also when another window took it first.
+   */
   take: (parts: readonly string[]) => T | null;
   /** Writes what is waiting. */
   flush: () => void;
@@ -50,13 +54,15 @@ function browserStorage(): Storage | null {
 /**
  * A store under `prefix`; `parse` refuses a stored value it cannot use, and
  * `hostAt` says which part of a key is the host an entry is about, its thread
- * coming next; null when it is about no thread.
+ * coming next; null when it is about no thread. An entry that `isOver` says yes to is
+ * not stored any more: it stays on this page, for whoever has it on screen.
  */
 export function createSideDrafts<T>(
   prefix: string,
   parse: (value: unknown) => T | null,
   now: () => number = Date.now,
   hostAt: (parts: readonly string[]) => number | null = () => null,
+  isOver: (parts: readonly string[]) => boolean = () => false,
 ): SideDrafts<T> {
   const entries = new Map<string, Entry<T>>();
   const pending = new Set<string>();
@@ -153,6 +159,11 @@ export function createSideDrafts<T>(
     for (const key of [...pending]) {
       const entry = entries.get(key);
       if (!entry) continue;
+      if (isOver(partsOf(key))) {
+        pending.delete(key);
+        removeStored(key);
+        continue;
+      }
       const raw = JSON.stringify(entry);
       try {
         // Refused for a while, it may not be the latest any more: another window's
@@ -262,17 +273,21 @@ export function createSideDrafts<T>(
     take(parts) {
       load();
       const key = keyOf(parts);
-      const entry = entries.get(key);
-      if (!entry) return null;
-      let isHere = true;
+      const own = entries.get(key) ?? null;
+      let taken = own;
       try {
-        // Its event may still be on the way here.
-        isHere = pending.has(key) || typeof browserStorage()?.getItem(key) === "string";
+        // Another window's later words, or that it took the entry: the event of either may
+        // still be on its way here. What waits here to be stored only gives way to later ones.
+        const raw = browserStorage()?.getItem(key) ?? null;
+        const there = parseEntry(raw);
+        if (!pending.has(key)) taken = raw === null ? null : (there ?? own);
+        else if (there && own && there.updatedAt > own.updatedAt) taken = there;
       } catch {
         // Storage does not say, so the words are not given up.
       }
+      if (taken) entries.set(key, taken);
       remove(key);
-      return isHere ? entry.value : null;
+      return taken?.value ?? null;
     },
     flush,
   };
@@ -337,14 +352,16 @@ export type QueuedEdit = {
   /**
    * The words of a Save whose answer is not there, or said that it failed: the message
    * can say them by now. `item` is the message's id in the transcript once it started.
+   * Without one, from an older computer, `after` is the last message there at the Save.
    */
-  sent?: { text: string; item?: string };
+  sent?: { text: string; item?: string; after?: string };
 };
 
 function isSent(value: unknown): value is NonNullable<QueuedEdit["sent"]> {
   const sent = value as Partial<NonNullable<QueuedEdit["sent"]>> | null | undefined;
   return (
-    typeof sent?.text === "string" && (sent.item === undefined || typeof sent.item === "string")
+    typeof sent?.text === "string" &&
+    [sent.item, sent.after].every((id) => id === undefined || typeof id === "string")
   );
 }
 
@@ -428,4 +445,6 @@ export const formDrafts = createSideDrafts<FormDraft>(
       : null,
   Date.now,
   formHostAt,
+  // What is typed on an issue names its account next (`issueEdits.tsx`).
+  ([form, account = ""]) => form === "issue" && removedAccounts().includes(account),
 );

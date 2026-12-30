@@ -23315,13 +23315,20 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   what is kept of it, under the place named at the press, never from the box: that can be closed by the time of the
   answer, and whichever box shows the thread then is told.
 - **An unsaved edit belongs to its queued message, not to a window,** as a draft belongs to its thread. Each message
-  has a place of its own for it, so edits of two messages never meet, whichever window they are typed in. Every window
-  with the same message open shows the same words, goes on from them, and closes the edit when it was saved or given up
-  in another one. What is typed is stored as soon as a window loses the focus, so the next one finds it.
+  has a place of its own for it, so edits of two messages never meet, whichever window they are typed in. What is typed
+  is stored after a short pause, and as soon as the window loses the focus. Another window with the same message open
+  shows it then and goes on from it, and closes the edit when it was saved or given up there. Of words that two windows
+  store before either heard of the other's, the later ones stay.
 - **An edit is over only when its message says those words.** The queue says that while the message waits, and
-  the transcript once it started. So a Save whose answer was lost is noted with the edit. Words the message does not
-  say, also the ones from before typed again, are handed back, by one window: as the draft, or in the stash beside
-  one. Where nothing tells what the message said, as when it was removed, they are handed back too.
+  the transcript once it started. So a Save whose answer was lost is noted with the edit. An older computer names no
+  id for the message; there the saved words count only where somebody said them after the Save. Words the message does not
+  say, also the ones from before typed again, are handed back: as the draft, which is stored at once, or in the stash
+  beside one. Where nothing tells what the message said, as when it was removed, they are handed back too.
+- **The window that has the edit open hands it back.** One that only shows the thread waits a second longer and takes
+  what is left then, for the typing goes on in the other. Whichever does it takes the edit as it is stored at that
+  moment, never as it had read it. So one window hands it back, unless another had words that were not stored yet: it
+  hands those back as well, and both texts are there. A prompt recalled over the edit is on screen alone, so it is
+  handed back too, and stays in the box.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
   `answerApproval`, which notes the words the answer carried. Once the approval is resolved the
   others are handed back. A lost reply decides nothing, so until then they stay on the card. A plan's
@@ -23597,8 +23604,9 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   other words. A change made late undoes nothing that another window chose or wrote since the press: a discard takes only
   the words that were on screen, a summary goes below the other window's, and a shortcut, or **Reset all**, leaves later
   choices as they are.
-- **A removed account is noted,** by its id, which is never given again. Whatever a window could not store yet for it is
-  dropped then, and not brought back by a late write.
+- **A removed account is noted,** by its id. Whatever a window could not store yet for it is dropped once it hears of
+  that. A window asks whenever it stores such words, too, as it may not have heard yet. Added again, also under the
+  id it had, as on a computer restored from a copy, it is taken off that list.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.

@@ -6,7 +6,7 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
-import { noteAccountRemoved } from "@/features/forge/removedAccounts";
+import { noteAccountRemoved, noteAccountsAdded } from "@/features/forge/removedAccounts";
 import { useProjects } from "@/features/projects/store";
 import type { LinearAccount, LinearProjectTeam, LinearTeam, Project } from "@/gen";
 import { formatRelativeTime } from "@/lib/i18n/durations";
@@ -113,7 +113,7 @@ export function LinearSettings({
     if (!key.trim()) return;
     setBusy(true);
     try {
-      await api(request).connectLinear(key.trim());
+      noteAccountsAdded(await api(request).connectLinear(key.trim()));
       setKey("");
       pushToast({ title: t("linear.toast.connected"), variant: "success" });
       load();

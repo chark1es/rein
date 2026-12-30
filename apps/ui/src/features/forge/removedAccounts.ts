@@ -5,8 +5,9 @@ const KEY = "rein.forge.removed-accounts.v1";
 const MAX_REMOVED = 200;
 
 /**
- * Accounts removed on this device. An account's id is never given again, so whatever
- * some window still wants to store for one of them is refused from then on.
+ * Accounts removed on this device. Whatever some window still wants to store for one of
+ * them is refused, until it is added again: a computer restored from a copy knows it by
+ * the id it had.
  */
 const removed = sharedKey<string[]>({ key: KEY, parse: textsIn });
 
@@ -14,6 +15,11 @@ export function noteAccountRemoved(accountId: string): void {
   removed.change((ids) =>
     ids.includes(accountId) ? ids : [...ids, accountId].slice(-MAX_REMOVED),
   );
+}
+
+export function noteAccountsAdded(accounts: readonly { account_id: string }[]): void {
+  const isAdded = (id: string) => accounts.some(({ account_id }) => account_id === id);
+  removed.change((ids) => (ids.some(isAdded) ? ids.filter((id) => !isAdded(id)) : ids));
 }
 
 export const removedAccounts = (): readonly string[] => removed.read();

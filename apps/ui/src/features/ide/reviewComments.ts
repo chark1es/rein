@@ -281,11 +281,12 @@ function keep(thread: string | null, parts: readonly string[], value: KeptReview
   else kept.remove(owner, [threadId, ...parts]);
 }
 
-/** Two versions of one comment: the one that has the other in it, or one below the other. */
-function bothWords(theirs: string, mine: string): string {
-  if (mine.includes(theirs)) return mine;
-  return theirs.includes(mine) ? theirs : `${theirs}\n\n${mine}`;
-}
+/**
+ * Two versions of one comment, one below the other. Only the very same text is one: "merge
+ * it" is in "never merge it" as well.
+ */
+const bothWords = (theirs: string, mine: string): string =>
+  theirs === mine ? mine : `${theirs}\n\n${mine}`;
 
 /** The words and the lines they quote: both can show a secret. */
 const says = (text: string, quote: ReviewQuote) =>
@@ -660,6 +661,8 @@ export function updateReviewComment(id: string, text: string): void {
     if (!current) return;
     // Another window saved it while it was open here: neither text goes over the other.
     const from = editedFrom.get(id) ?? current.text;
+    // Saved as it was opened, it changes nothing, and says nothing beside their words.
+    if (text.trim() === from) return;
     const words = current.text === from ? text.trim() : bothWords(current.text, text.trim());
     const changed = { ...current, text: words };
     next[index] = changed;
