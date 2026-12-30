@@ -801,6 +801,11 @@ type Options<T> = {
    * anew; the part is out of reach while the whole is claimed, and ends with it.
    */
   partOf?: (parts: readonly string[]) => readonly string[] | null;
+  /**
+   * Whether an entry that waits to be stored has words of this window, which a claim then
+   * hands on beside another window's. Else it gives way to those. It has, unless given.
+   */
+  hasOwnWords?: (parts: readonly string[]) => boolean;
   /** A value of this window is stored, or another one had stored the same. */
   onStored?: (hostKey: string, parts: string[], value: T) => void;
   /** The claim of another window on an entry ran out, and it is still there. */
@@ -826,6 +831,7 @@ export function createKeptWork<T>(
     join,
     onElsewhere,
     partOf,
+    hasOwnWords = () => true,
     onStored,
     onReleased,
     onDiscard,
@@ -911,6 +917,9 @@ export function createKeptWork<T>(
 
   /** The parts of an entry that this page read or wrote ({@link Options.partOf}). */
   const partsHere = (key: string) => [...seen.keys()].filter((part) => wholeOf(part) === key);
+
+  const waitsWithOwnWords = (key: string) =>
+    pending.has(key) && hasOwnWords(partsOf(key)?.parts ?? []);
 
   /** The entry came to its end elsewhere; what this page has of it is told so. */
   function ended(key: string, mark: Mark): void {
@@ -1258,7 +1267,7 @@ export function createKeptWork<T>(
               const row = all.find((each) => each.key === key);
               // Words of its own that could not be stored beside the other window's: those
               // stay that window's to claim.
-              if (row && !isSeen(row)) return pending.has(key) ? "mine" : "changed";
+              if (row && !isSeen(row)) return waitsWithOwnWords(key) ? "mine" : "changed";
               // Nor is it as this window shows it where a part of it is another one by now.
               const isStale = (part: string) => {
                 const there = all.find((each) => each.key === part);
@@ -1298,6 +1307,8 @@ export function createKeptWork<T>(
         for (const part of partsHere(key)) {
           void changedElsewhere(part, true).catch(() => undefined);
         }
+        // What waits here was made on the older words.
+        if (!waitsWithOwnWords(key)) pending.delete(key);
         void changedElsewhere(key).catch(() => undefined);
       }
       return answers;
