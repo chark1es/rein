@@ -128,7 +128,8 @@ impl Forge {
                 "id": format!("PR_{number}"),
                 "state": if self.pull(number).merged { "MERGED" } else { "OPEN" },
                 "headRefOid": sha(number),
-                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": if self.reviews_missing == Some(number) { "BEHIND" } else { "CLEAN" },
             },
         })
     }
@@ -282,13 +283,19 @@ async fn closing_the_app_after_the_first_merge_still_retargets_and_merges_the_ne
 async fn a_known_review_gap_in_the_second_layer_stops_the_first_merge() {
     let fixture = fixture().await;
     fixture.forge.lock().unwrap().reviews_missing = Some(2);
-    fixture
+    let error = fixture
         .merge(
             &[pin(1, "main"), pin(2, "a")],
             ForgeLifecycleMergeMethod::Squash,
         )
         .await
         .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("#2 has reviews that could not all be read"),
+        "{error}"
+    );
     assert!(fixture.writes().is_empty());
 }
 
