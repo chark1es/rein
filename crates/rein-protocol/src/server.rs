@@ -512,6 +512,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         client_message_ids: bool,
+        /// Whether StartSideChat joins retries by start_id.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        side_chat_start_ids: bool,
         /// Whether Linear and Jira can check the destination of a new issue.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]

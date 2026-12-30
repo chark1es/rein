@@ -377,6 +377,17 @@ impl ThreadManager {
         turn_id: Option<&TurnId>,
         question: &str,
     ) -> Result<ForkedThread, ManagerError> {
+        self.start_side_chat_once(thread_id, turn_id, question, None)
+            .await
+    }
+
+    pub(crate) async fn start_side_chat_once(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: Option<&TurnId>,
+        question: &str,
+        side_start_id: Option<String>,
+    ) -> Result<ForkedThread, ManagerError> {
         let question = question.trim();
         if question.is_empty() {
             return Err(ManagerError::InvalidRequest(
@@ -458,7 +469,16 @@ impl ThreadManager {
             None
         };
         let sent = self
-            .send_message(&side_id, question.to_owned(), Vec::new())
+            .send_message_with_work(
+                &side_id,
+                question.to_owned(),
+                Vec::new(),
+                SendWork {
+                    mode: SendMode::Queue,
+                    side_start_id,
+                    ..SendWork::default()
+                },
+            )
             .await;
         drop(retry_guard);
         // Sent, the side chat holds its question; failed, a retry may reuse it.
@@ -561,6 +581,7 @@ impl Inner {
                 let record = handle.lock().await;
                 let meta = &record.meta;
                 let unasked = !record.closed
+                    && meta.start_id.is_none()
                     && !self.side_chat_asking(&meta.thread_id)
                     && meta.side_chat_of.as_ref() == Some(parent_id)
                     && meta.title == title

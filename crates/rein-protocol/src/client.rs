@@ -3290,6 +3290,10 @@ pub enum ClientRequest {
     /// sends `question` there. The parent is never changed and may keep
     /// working meanwhile.
     StartSideChat {
+        /// One id per side question, reused when its answer is lost.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        start_id: Option<String>,
         /// The parent thread.
         thread_id: ThreadId,
         /// The turn the side chat sees through. Omitted, the daemon picks the

@@ -2954,6 +2954,10 @@ project_path: string, } | { "type": "turn_chat_into_project",
  */
 thread_id: ThreadId, } | { "type": "start_side_chat", 
 /**
+ * One id per side question, reused when its answer is lost.
+ */
+start_id?: string, 
+/**
  * The parent thread.
  */
 thread_id: ThreadId, 

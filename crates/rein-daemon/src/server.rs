@@ -3186,6 +3186,7 @@ impl Connection {
                                 ),
                             ),
                             client_message_ids: true,
+                            side_chat_start_ids: true,
                             issue_create_expectations: true,
                             queue_message_revisions: true,
                             turn_runtime_modes: true,

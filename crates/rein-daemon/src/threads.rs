@@ -906,6 +906,8 @@ pub enum SendMode {
 /// How one send delivers, and the identity of the work it does.
 #[derive(Clone, Debug, Default)]
 struct SendWork {
+    /// The idempotency key of a side chat's first question.
+    side_start_id: Option<String>,
     /// Wait behind the running turn, or steer into it.
     mode: SendMode,
     /// The turn the client observed, for a steer.
@@ -13473,6 +13475,7 @@ impl ThreadManager {
         files_in_use: &mut bool,
     ) -> Result<AcceptedMessage, ManagerError> {
         let SendWork {
+            side_start_id,
             mode,
             turn_id,
             ceiling,
@@ -14089,6 +14092,11 @@ impl ThreadManager {
                 "the turn is no longer accepting a steer".into(),
             ));
         }
+        if side_start_id.is_some() && record.active.is_some() {
+            return Err(ManagerError::Conflict(
+                "This side chat is already in use.".into(),
+            ));
+        }
         if restart_of.is_some() && record.active.is_some() {
             return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
         }
@@ -14230,6 +14238,15 @@ impl ThreadManager {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
             )));
+        }
+        if side_start_id.is_some()
+            && (record.active.is_some()
+                || !record.meta.queued.is_empty()
+                || record.meta.start_id.is_some())
+        {
+            return Err(ManagerError::Conflict(
+                "This side chat is already in use.".into(),
+            ));
         }
         if record.active.is_some() && restart_of.is_some() {
             return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
@@ -14673,6 +14690,11 @@ impl ThreadManager {
         // The message and its "no provider has it yet" marker are one commit,
         // so neither can outlive the other. A refused commit puts the turn and
         // everything it staged back, so no phantom active turn outlives it.
+        // A fork alone is not a successful side chat. Store its start id
+        // with the question, so a failed send leaves a reusable empty copy.
+        if side_start_id.is_some() {
+            record.meta.start_id.clone_from(&side_start_id);
+        }
         record.next_receipt = receipt(&turn_id, None);
         let (_, seq) = match self
             .inner
@@ -14681,11 +14703,22 @@ impl ThreadManager {
         {
             Ok(emitted) => emitted,
             Err(error) => {
+                if side_start_id.is_some() {
+                    record.meta.start_id = None;
+                }
                 record.restore_start(snapshot);
                 record.meta.handoff_pending = previous_handoff;
                 return Err(error);
             }
         };
+
+        if let Some(id) = side_start_id {
+            self.inner
+                .start_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id, thread_id.clone());
+        }
 
         // A setting this session could not switch in place (an effort or model
         // it only applies when starting) makes this the turn that must start a

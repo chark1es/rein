@@ -354,6 +354,10 @@ journal_id?: string,
  */
 client_message_ids?: boolean, 
 /**
+ * Whether StartSideChat joins retries by start_id.
+ */
+side_chat_start_ids?: boolean, 
+/**
  * Whether Linear and Jira can check the destination of a new issue.
  */
 issue_create_expectations?: boolean, 
