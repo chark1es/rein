@@ -72,9 +72,10 @@ Each run starts a thread or posts into one:
 Changing a one-thread task's workspace or harness starts a new thread on its
 next run, because the old conversation belongs to a different checkout or
 agent. Switching to **New thread each run** drops the task's link to its old
-thread; the thread itself is not deleted. Before each run into an existing
-thread, the daemon switches the thread to the task's model, and to its
-reasoning effort and fast tier when the task names them. A run that waits
+thread; the thread itself is not deleted. An existing thread takes the task's
+model and any specified reasoning effort and fast tier when it accepts the
+prompt for an immediate start. A pause or edit that cancels the prompt leaves
+your session and its settings alone. A run that waits
 behind other work switches it only when its own turn starts, so your turn and
 the messages ahead of it run as you sent them. The permission mode
 is never raised: the thread keeps the mode the person last gave it, and the run
@@ -144,8 +145,11 @@ before the message arrives cancels the old request. A manual run explicitly
 requested on a paused task still runs and leaves the task paused.
 
 If rein cannot read the receipt or find the previous thread, it holds the
-task for repair. Trimming the list of recent runs keeps the previous thread's
-identity. An older daemon may have left a spent **Once** slot with no proof
+task for repair. The task list shows the reason in place of the last run.
+Rein checks again every 30 seconds. A damaged conversation that opened
+read-only needs a restart after repair. If a launch is interrupted, rein uses
+the same receipt check to resume it or finish its history.
+Trimming the list of recent runs keeps the previous thread's identity. An older daemon may have left a spent **Once** slot with no proof
 about the message. Rein logs the uncertainty and leaves that slot spent.
 Check the thread before using **Run now**.
 
@@ -190,9 +194,13 @@ paused: the person asked for that run, and it leaves the schedule and the
 enabled state alone. Enabling a paused task computes its next run from now; it
 does not catch up on slots from while it was paused.
 
-If a run's journal write fails, only that write is retried, on its own
-backoff deadline (30 seconds, doubling up to an hour). The task's real next
-slot is kept, the failed slot is never admitted again, and a webhook or manual
+If the journal confirms that a **Once** prompt failed before acceptance,
+the task gets its original due time back. That includes a wake-up you tried
+to run early. Another attempt waits at least 30 seconds, doubling up to an
+hour after repeated failures. Saving a change clears that wait.
+
+If saving the history fails, rein retries only that write, with the same
+backoff. An accepted prompt never runs a second time, and a webhook or manual
 run does not acquire a clock time. A slot whose write is still retrying is not
 treated as due: the runner wakes on the retry deadline instead of checking the
 past slot over and over. If the stored schedule cannot produce the slot after
