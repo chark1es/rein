@@ -101,8 +101,8 @@ merely begins with `<task-notification` is still a prompt. Slash commands and
 task notices and interruption markers are not. A conversation that only ran
 commands is skipped; one whose person asked something is kept even when no reply
 arrived yet. A request queued while Claude was answering stays where it was
-written. Errors marked by Claude as synthetic appear as system notices and
-stay out of the handoff. For a title, rein prefers a saved custom or AI title,
+written. Errors marked by Claude as synthetic stay out of the transcript
+and the handoff. A reply without model information is still kept. For a title, rein prefers a saved custom or AI title,
 then the first real request. It skips complete leading system reminders and
 IDE context when naming the thread and keeps them in the message.
 

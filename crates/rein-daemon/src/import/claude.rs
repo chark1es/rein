@@ -61,7 +61,6 @@ pub(crate) fn peek(path: &Path) -> Result<Peek, SkipReason> {
             titles.observe_request(&turn);
             match turn {
                 Turn::User(user) if !user.is_prompt => commands = true,
-                Turn::Local(_) => {}
                 _ => has_visible = true,
             }
         }
@@ -149,19 +148,18 @@ impl TranscriptRecord {
             }
             "assistant" => {
                 let message = self.message.as_ref()?;
-                let text = message.content.as_ref()?.visible_text();
-                if text.is_empty() {
-                    return None;
-                }
                 let model = message
                     .model
                     .as_deref()
                     .map(str::trim)
                     .filter(|m| !m.is_empty());
-                return Some(match model {
-                    Some(SYNTHETIC_MODEL) => Turn::Local(text),
-                    _ => Turn::Reply { text, model },
-                });
+                // Only an explicit marker identifies a CLI diagnostic.
+                // Older transcripts omit the model even on real replies.
+                if model == Some(SYNTHETIC_MODEL) {
+                    return None;
+                }
+                let text = message.content.as_ref()?.visible_text();
+                return (!text.is_empty()).then_some(Turn::Reply { text, model });
             }
             _ => return None,
         };
@@ -177,7 +175,6 @@ enum Turn<'a> {
         text: String,
         model: Option<&'a str>,
     },
-    Local(String),
 }
 
 #[derive(Default)]
@@ -303,9 +300,6 @@ pub(super) fn parse_with_budget(
                 has_model_reply = true;
                 (MessageRole::Assistant, text)
             }
-            // Preserve local errors without attributing them to a model or
-            // including them in a later handoff.
-            Turn::Local(text) => (MessageRole::System, text),
         };
         history.push(KeptMessage { role, text, at });
     }
@@ -621,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn a_local_error_is_a_notice_even_when_a_retry_succeeds() {
+    fn a_local_error_is_left_out_but_the_prompt_and_retry_survive() {
         let mut lines = vec![
             record("user", "Help", None),
             record("assistant", "Invalid API key", Some("<synthetic>")),
@@ -629,14 +623,17 @@ mod tests {
         let (_dir, path) = write_transcript(&lines);
         let parsed = parse(&path).unwrap();
         assert_eq!(parsed.messages[0].text, "Help");
-        assert_eq!(parsed.messages[1].role, MessageRole::System);
+        assert_eq!(parsed.messages.len(), 1);
         assert_eq!(parsed.model, None);
         lines.push(record("assistant", "No model field", None));
         lines.push(record("assistant", "done", Some("sonnet")));
         let (_dir, path) = write_transcript(&lines);
         let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.messages.len(), 3);
+        assert_eq!(parsed.messages[1].text, "No model field");
+        assert_eq!(parsed.messages[1].role, MessageRole::Assistant);
+        assert_eq!(parsed.messages[2].text, "done");
         assert_eq!(parsed.messages[2].role, MessageRole::Assistant);
-        assert_eq!(parsed.messages[3].role, MessageRole::Assistant);
         assert_eq!(parsed.model.as_deref(), Some("sonnet"));
     }
 
