@@ -42,9 +42,9 @@ type OverridesPatch = {
 };
 
 /**
- * Changes the project's overrides on its computer. The daemon takes them only
- * whole, so they are read once more first: what another device set since, and
- * settings this version does not know, go back as they are.
+ * Read the project's overrides again for conflict handling. On a daemon that
+ * supports field edits, compare and change only those fields under the store
+ * lock. Older daemons still receive the merged settings.
  *
  * `from` is what the edit began with. When another device changed the same
  * field since, nothing is saved: it resolves to the overrides there are now,
@@ -77,6 +77,9 @@ export async function saveProjectOverrides(
       host: view.host,
       path: view.path,
       overrides,
+      ...(client.projectOverrideFields
+        ? { fields: Object.keys(patch), expected_overrides: theirs }
+        : {}),
     });
     putView(reply.view, client);
     return { saved: true };

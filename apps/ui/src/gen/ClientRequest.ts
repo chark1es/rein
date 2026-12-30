@@ -1581,7 +1581,11 @@ task_id: ScheduleTaskId,
 /**
  * New fields.
  */
-task: ScheduleDraft, } | { "type": "delete_schedule", 
+task: ScheduleDraft, 
+/**
+ * With hello.schedule_revision, the updated_at used to prepare this edit.
+ */
+expected_updated_at?: string, } | { "type": "delete_schedule", 
 /**
  * Task to delete.
  */
@@ -3150,7 +3154,15 @@ path: string,
 /**
  * The new overrides; `None` fields inherit.
  */
-overrides: ProjectConfigOverrides, } | { "type": "get_project_config_defaults", 
+overrides: ProjectConfigOverrides, 
+/**
+ * With hello.project_override_fields, only change these keys. Omitted values inherit.
+ */
+fields?: Array<string>, 
+/**
+ * Compare just the selected fields with what the editor read.
+ */
+expected_overrides?: ProjectConfigOverrides, } | { "type": "get_project_config_defaults", 
 /**
  * Host to ask.
  */

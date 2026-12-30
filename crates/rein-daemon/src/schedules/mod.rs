@@ -546,6 +546,15 @@ impl ScheduleService {
         task_id: &ScheduleTaskId,
         draft: ScheduleDraft,
     ) -> Result<ScheduleTask, ScheduleServiceError> {
+        self.update_seen(task_id, draft, None).await
+    }
+
+    pub(crate) async fn update_seen(
+        &self,
+        task_id: &ScheduleTaskId,
+        draft: ScheduleDraft,
+        expected: Option<DateTime<Utc>>,
+    ) -> Result<ScheduleTask, ScheduleServiceError> {
         let _write = self.write_lock(task_id).await;
         let now = self.inner.clock.now();
         let existing = self
@@ -556,7 +565,12 @@ impl ScheduleService {
             .get(task_id)
             .cloned()
             .ok_or_else(|| ScheduleServiceError::NotFound(task_id.clone()))?;
-        let task = self.prepare(task_id.clone(), draft, now, Some(&existing))?;
+        if expected.is_some_and(|seen| seen != existing.updated_at) {
+            return Err(ScheduleServiceError::Conflict("This task changed while you were editing it. Review the latest settings and save again.".into()));
+        }
+        let mut task = self.prepare(task_id.clone(), draft, now, Some(&existing))?;
+        task.updated_at = revision(existing.updated_at, now);
+
         self.inner.journal.upsert_schedule(&task).await?;
         self.inner
             .tasks
@@ -620,7 +634,7 @@ impl ScheduleService {
             .cloned()
             .ok_or_else(|| ScheduleServiceError::NotFound(task_id.clone()))?;
         task.enabled = enabled;
-        task.updated_at = now;
+        task.updated_at = revision(task.updated_at, now);
         if enabled && !task.schedule.is_webhook() {
             if task.once_consumed && matches!(task.schedule, ScheduleSpec::Once { .. }) {
                 return Err(ScheduleServiceError::Invalid(
@@ -673,7 +687,7 @@ impl ScheduleService {
         }
         task.webhook_path = Some(new_webhook_path());
         task.webhook_path_set = true;
-        task.updated_at = self.inner.clock.now();
+        task.updated_at = revision(task.updated_at, self.inner.clock.now());
         self.inner.journal.upsert_schedule(&task).await?;
         self.inner
             .tasks
@@ -2003,7 +2017,7 @@ impl ScheduleService {
         {
             task.next_run_at = None;
             task.enabled = false;
-            task.updated_at = now;
+            task.updated_at = revision(task.updated_at, now);
             pausing = Some(pause);
         } else if after != AfterRun::Pause(Pause::NoNextSlot)
             // A corrected schedule keeps its slot armed, to run once.
@@ -2148,7 +2162,7 @@ impl ScheduleService {
             if pause.is_some_and(|pause| self.pause_still_applies(pause, &task, &run, now)) {
                 task.next_run_at = None;
                 task.enabled = false;
-                task.updated_at = now;
+                task.updated_at = revision(task.updated_at, now);
             }
             match self.commit(&mut run, &task, launch.as_deref()).await {
                 Ok(()) => {
@@ -2620,6 +2634,16 @@ struct StartedRun {
     thread_id: rein_protocol::ThreadId,
     /// Its prompt waits in the thread's queue (ADR-268).
     waits: bool,
+}
+
+// Only edits advance the revision. A frozen or backwards clock must
+// not let a second writer through with the first writer's snapshot.
+fn revision(previous: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    now.max(
+        previous
+            .checked_add_signed(chrono::TimeDelta::nanoseconds(1))
+            .unwrap_or(previous),
+    )
 }
 
 /// What caused a run.

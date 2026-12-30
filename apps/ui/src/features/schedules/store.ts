@@ -177,10 +177,17 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
   async function updateSchedule(
     taskId: ScheduleTaskId,
     draft: ScheduleDraft,
+    expected?: string,
   ): Promise<ScheduleTask | null> {
     set({ saving: true, saveError: null });
     try {
-      const response = await send({ type: "update_schedule", task_id: taskId, task: draft });
+      const client = clientOf();
+      const response = await sendTo(client, {
+        type: "update_schedule",
+        task_id: taskId,
+        task: draft,
+        ...(client.scheduleRevision && expected ? { expected_updated_at: expected } : {}),
+      });
       if (response.type !== "schedule_task") {
         set({ saving: false });
         return null;
@@ -206,11 +213,13 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
   ): Promise<ScheduleTask | null> {
     set({ saving: true, saveError: null });
     let draft: ScheduleDraft | null;
+    let seen: ScheduleTask | undefined;
     try {
       const response = await send({ type: "list_schedules" });
       const tasks = response.type === "schedules" ? response.tasks : state.tasks;
       set({ tasks, loaded: true });
-      draft = merge(tasks.find((task) => task.task_id === taskId) ?? null);
+      seen = tasks.find((task) => task.task_id === taskId);
+      draft = merge(seen ?? null);
     } catch (error) {
       set({ saving: false, saveError: describe(error) });
       return null;
@@ -219,7 +228,7 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
       set({ saving: false });
       return null;
     }
-    return updateSchedule(taskId, draft);
+    return updateSchedule(taskId, draft, seen?.updated_at);
   }
 
   /** Deletes a task and its history. */

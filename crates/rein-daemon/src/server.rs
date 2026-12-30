@@ -3250,6 +3250,8 @@ impl Connection {
                             fs_download: true,
                             journal_space: true,
                             schedule_filters: true,
+                            schedule_revision: true,
+                            project_override_fields: true,
                             ping: true,
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,

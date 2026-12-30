@@ -1806,6 +1806,10 @@ pub enum ClientRequest {
         task_id: crate::ScheduleTaskId,
         /// New fields.
         task: crate::ScheduleDraft,
+        /// With hello.schedule_revision, the updated_at used to prepare this edit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_updated_at: Option<DateTime<Utc>>,
     },
     /// Delete a scheduled task and its run history.
     DeleteSchedule {
@@ -3527,6 +3531,14 @@ pub enum ClientRequest {
         path: String,
         /// The new overrides; `None` fields inherit.
         overrides: crate::ProjectConfigOverrides,
+        /// With hello.project_override_fields, only change these keys. Omitted values inherit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        fields: Option<Vec<String>>,
+        /// Compare just the selected fields with what the editor read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_overrides: Option<crate::ProjectConfigOverrides>,
     },
     /// This computer's settings for every project's `rein.json` settings.
     ///

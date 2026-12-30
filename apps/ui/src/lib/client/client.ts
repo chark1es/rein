@@ -1580,6 +1580,8 @@ export class ReinClient {
   private journalSpaceSupported = false;
   /** Whether a webhook task keeps its filters (`hello.schedule_filters`, ADR-268). */
   private scheduleFiltersSupported = false;
+  private scheduleRevisionSupported = false;
+  private projectOverrideFieldsSupported = false;
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
   private mcpEditsSupported = false;
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
@@ -2099,6 +2101,14 @@ export class ReinClient {
    */
   get scheduleFilters(): boolean {
     return this.scheduleFiltersSupported;
+  }
+
+  get scheduleRevision(): boolean {
+    return this.scheduleRevisionSupported;
+  }
+
+  get projectOverrideFields(): boolean {
+    return this.projectOverrideFieldsSupported;
   }
 
   /**
@@ -2894,6 +2904,8 @@ export class ReinClient {
       this.prActionsSupported = hello.pr_actions ?? false;
       this.journalSpaceSupported = hello.journal_space ?? false;
       this.scheduleFiltersSupported = hello.schedule_filters ?? false;
+      this.scheduleRevisionSupported = hello.schedule_revision ?? false;
+      this.projectOverrideFieldsSupported = hello.project_override_fields ?? false;
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;

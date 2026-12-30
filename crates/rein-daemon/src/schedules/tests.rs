@@ -5045,3 +5045,33 @@ async fn a_pause_after_admission_rejects_the_old_append_inside_the_transaction()
     assert!(f.manager.list_threads(&Default::default()).await.is_empty());
     assert!(!restarted.task(&task.task_id).await.unwrap().enabled);
 }
+
+#[tokio::test]
+async fn an_edit_compares_what_was_seen_even_if_the_clock_stepped_back() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            every_minute(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(chrono::Duration::seconds(-60));
+    let paused = f.service.set_enabled(&task.task_id, false).await.unwrap();
+    assert!(paused.updated_at > task.updated_at);
+    assert!(matches!(
+        f.service
+            .update_seen(&task.task_id, task.draft(), Some(task.updated_at))
+            .await,
+        Err(ScheduleServiceError::Conflict(_))
+    ));
+    assert!(!f.service.task(&task.task_id).await.unwrap().enabled);
+    let edited = f
+        .service
+        .update_seen(&task.task_id, paused.draft(), Some(paused.updated_at))
+        .await
+        .unwrap();
+    assert!(edited.updated_at > paused.updated_at);
+}
