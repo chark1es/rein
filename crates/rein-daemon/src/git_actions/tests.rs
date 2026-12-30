@@ -1899,6 +1899,45 @@ fn changing_only_the_ssh_login_refuses_publication() {
     );
 }
 
+#[test]
+fn a_private_destination_change_while_the_forge_answers_stops_the_push() {
+    let (repo, _bare) = repo_with_remote();
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://first@host/owner/repo",
+    ]);
+    let destination = RemotePin::read(repo.path(), "origin").unwrap();
+    let target = GitTarget {
+        head_commit: Some(repo.head()),
+        branch: "main".into(),
+        push_remote: Some("origin".into()),
+        push_url: Some(display_remote(&destination.push)),
+        base_repo: None,
+    };
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://second@host/owner/repo",
+    ]);
+    check_target(repo.path(), &target, "opened").unwrap();
+    let Err(error) = push_pr_checked(
+        repo.path(),
+        "origin",
+        "main",
+        Deadline::after(OPEN_PR_BUDGET),
+        Some(&target),
+        Some(destination),
+    ) else {
+        panic!("the full address changed")
+    };
+    assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+    assert!(!error.to_string().contains("first"));
+    assert!(!error.to_string().contains("second"));
+}
+
 /// A credential with no recognisable token shape is still removed from an
 /// echoed URL: both the userinfo and the query can carry one.
 #[test]

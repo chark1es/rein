@@ -4021,7 +4021,7 @@ fn push_for_pull_request_blocking(
     branch: &str,
     deadline: Deadline,
 ) -> Result<bool, GitActionError> {
-    push_pr_checked(workspace, remote, branch, deadline, None).map(|(changed, _, _)| changed)
+    push_pr_checked(workspace, remote, branch, deadline, None, None).map(|(changed, _, _)| changed)
 }
 
 pub(crate) async fn push_pr(
@@ -4029,14 +4029,14 @@ pub(crate) async fn push_pr(
     remote: &str,
     branch: &str,
     deadline: Deadline,
-    expect: Option<&GitTarget>,
+    expect: Option<(&GitTarget, RemotePin)>,
 ) -> Result<(String, Writer), GitActionError> {
     let workspace = workspace.to_owned();
     let remote = remote.to_owned();
     let branch = branch.to_owned();
-    let expect = expect.cloned();
+    let (expect, pin) = expect.map(|(target, pin)| (target.clone(), pin)).unzip();
     blocking(move || {
-        push_pr_checked(&workspace, &remote, &branch, deadline, expect.as_ref())
+        push_pr_checked(&workspace, &remote, &branch, deadline, expect.as_ref(), pin)
             .map(|(_, head, writer)| (head, writer))
     })
     .await
@@ -4048,11 +4048,17 @@ fn push_pr_checked(
     branch: &str,
     deadline: Deadline,
     expect: Option<&GitTarget>,
+    pin: Option<RemotePin>,
 ) -> Result<(bool, String, Writer), GitActionError> {
     validate_branch(branch)?;
     validate_remote(remote)?;
     let writer = Writer::claim(workspace)?;
-    let destination = RemotePin::read(workspace, remote)?;
+    // A forge lookup may have waited minutes. Never reconstruct the
+    // private address from the display string after that wait.
+    let destination = match pin {
+        Some(pin) => pin,
+        None => RemotePin::read(workspace, remote)?,
+    };
     let budget = CommitBudget::start();
     let initial = commit_target(workspace, &budget)?;
     let head = initial.head.clone().ok_or_else(target_changed)?;

@@ -1964,12 +1964,41 @@ impl ForgeService {
         expect: Option<&rein_protocol::GitTarget>,
         fork_prs: bool,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
+        self.open_pr_checked(
+            manager, thread_id, repo, title, body, base, draft, expect, fork_prs, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_pr_checked(
+        &self,
+        manager: &Arc<ThreadManager>,
+        thread_id: &ThreadId,
+        repo: Option<ForgeRepoRef>,
+        title: &str,
+        body: &str,
+        base: &str,
+        draft: bool,
+        expect: Option<&rein_protocol::GitTarget>,
+        fork_prs: bool,
+        destination: Option<crate::git_actions::RemotePin>,
+    ) -> Result<ForgePullRequest, ForgeServiceError> {
         let meta = crate::git_actions::thread_info(manager, thread_id).await?;
         let workspace = PathBuf::from(meta.workspace_path);
         if let Some(expect) = expect {
             return self
                 .open_pinned_pr(
-                    &workspace, thread_id, repo, title, body, base, draft, expect, fork_prs,
+                    &workspace,
+                    thread_id,
+                    repo,
+                    title,
+                    body,
+                    base,
+                    draft,
+                    expect,
+                    fork_prs,
+                    destination,
                 )
                 .await;
         }
@@ -2027,6 +2056,7 @@ impl ForgeService {
         draft: bool,
         expect: &rein_protocol::GitTarget,
         fork_prs: bool,
+        destination: Option<crate::git_actions::RemotePin>,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let mut expect = expect.clone();
         if expect.head_commit.is_none() {
@@ -2039,12 +2069,20 @@ impl ForgeService {
             );
         }
         let expect = &expect;
-        let pinned = {
+        let (pinned, destination) = {
             let workspace = workspace.to_path_buf();
             let expect = expect.clone();
             let hosts = self.hosts();
-            tokio::task::spawn_blocking(move || {
-                pinned_workspace(&workspace, &expect, &hosts, fork_prs)
+            tokio::task::spawn_blocking(move || -> Result<_, ForgeServiceError> {
+                let pinned = pinned_workspace(&workspace, &expect, &hosts, fork_prs)?;
+                let destination = match destination {
+                    Some(previous) => {
+                        previous.verify(&workspace, &pinned.push_remote)?;
+                        previous
+                    }
+                    None => crate::git_actions::RemotePin::read(&workspace, &pinned.push_remote)?,
+                };
+                Ok((pinned, destination))
             })
             .await
             .map_err(|error| ForgeServiceError::Local(format!("git check failed: {error}")))??
@@ -2072,7 +2110,7 @@ impl ForgeService {
                 plan.repo.clone(),
                 &plan.push_remote,
                 plan.head_repo.as_ref(),
-                Some(expect),
+                Some((expect, destination)),
                 title,
                 body,
                 base,
@@ -2157,7 +2195,7 @@ impl ForgeService {
         repo: ForgeRepoRef,
         remote: &str,
         head_repo: Option<&ForgeRepoRef>,
-        expect: Option<&rein_protocol::GitTarget>,
+        expect: Option<(&rein_protocol::GitTarget, crate::git_actions::RemotePin)>,
         title: &str,
         body: &str,
         base: &str,
@@ -2166,8 +2204,8 @@ impl ForgeService {
         generation: Option<&ForgeAccount>,
         deadline: crate::git_actions::Deadline,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
-        let branch = match expect {
-            Some(pin) => pin.branch.clone(),
+        let branch = match &expect {
+            Some((pin, _)) => pin.branch.clone(),
             None => {
                 let path = workspace.to_owned();
                 tokio::task::spawn_blocking(move || crate::fs::git::branch(&path))
