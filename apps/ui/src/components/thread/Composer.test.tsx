@@ -920,8 +920,7 @@ describe("words typed for a question that ended", () => {
     approvalDrafts.write(key, {
       answers: [{ picked: [], text: "dark green" }],
       feedback: "",
-      left: true,
-      back: "dark green",
+      carried: { answers: [""], feedback: "" },
     });
     resolved(false);
     renderComposer();

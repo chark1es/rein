@@ -9,9 +9,10 @@ import {
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
 import type { ApprovalDecision } from "@/gen";
+import { answerApproval } from "@/lib/answerApproval";
 import { optionDecision } from "@/lib/approvalOptions";
 import { tildePath } from "@/lib/format";
-import { respondApproval, useApp } from "@/lib/store/appStore";
+import { useApp } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { PlanBody, PlanFeedback, QuestionFields } from "./lazyAnswers";
@@ -92,8 +93,7 @@ function ApprovalCardBody({
 
   const respond = (kind: ApprovalDecision, optionId?: string) => {
     if (waiting) return;
-    const answer = respondApproval(threadId, first.approvalId, kind, optionId);
-    draft.leave(answer, optionId);
+    void answerApproval(threadId, first.approvalId, kind, optionId);
   };
   const isQuestion = first.approvalKind === "question";
   const isPlan = first.approvalKind === "plan";

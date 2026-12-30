@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { subagentStore } from "@/features/subagents/subagentStore";
 import type { HostSummary, SubagentView, ThreadSummary } from "@/gen";
+import { wordsLeftOut } from "@/lib/answerApproval";
 import { setMultilineEnter } from "@/lib/chatSettings";
 import { approvalDrafts } from "@/lib/sideDrafts";
 import { getState, store } from "@/lib/store/appStore";
@@ -132,6 +133,12 @@ describe("an approval's own options (ADR-253)", () => {
   });
 });
 
+/** What the message box gets once the approval is resolved. */
+const leftOut = (approvalId: string) => {
+  const draft = approvalDrafts.read([thread.host, thread.thread_id, approvalId]);
+  return draft && wordsLeftOut(draft, false);
+};
+
 describe("an answer not sent yet (ADR-260)", () => {
   const question: ApprovalItem = {
     kind: "approval",
@@ -223,10 +230,7 @@ describe("an answer not sent yet (ADR-260)", () => {
     render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
     fireEvent.change(field(), { target: { value: "dark green" } });
     fireEvent.click(screen.getByRole("button", { name: "Skip" }));
-    expect(approvalDrafts.read([thread.host, thread.thread_id, "d1"])).toMatchObject({
-      left: true,
-      back: "dark green",
-    });
+    expect(leftOut("d1")).toBe("dark green");
   });
 
   it("keeps only the words its answer left out", () => {
@@ -243,7 +247,7 @@ describe("an answer not sent yet (ADR-260)", () => {
       "approve",
       JSON.stringify({ "Which color do you prefer?": "Blue", second: "none" }),
     );
-    expect(approvalDrafts.read([thread.host, thread.thread_id, "d1"])?.back).toBe("dark green");
+    expect(leftOut("d1")).toBe("dark green");
   });
 
   it("is handed back after a Skip that did not go, also with the card gone", async () => {
@@ -344,7 +348,7 @@ describe.each(["card", "phone sheet"])("typed words for a one-tap question, on t
     fireEvent.click(screen.getByRole("button", { name: /^Blue/ }));
     answered("Blue");
     // They were not sent: the message box gets them once this is answered.
-    expect(approvalDrafts.read([thread.host, thread.thread_id, "w1"])?.back).toBe("dark green");
+    expect(leftOut("w1")).toBe("dark green");
   });
 
   it("hands back nothing that was sent", () => {
@@ -352,7 +356,7 @@ describe.each(["card", "phone sheet"])("typed words for a one-tap question, on t
     write("dark green");
     fireEvent.click(send() as HTMLElement);
     answered("dark green");
-    expect(approvalDrafts.read([thread.host, thread.thread_id, "w1"])?.left).toBeUndefined();
+    expect(leftOut("w1")).toBe("");
   });
 
   it("sends on a hardware Enter; Shift+Enter adds a line", () => {

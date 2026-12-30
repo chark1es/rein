@@ -8,6 +8,7 @@ import {
   currentSnoozePresets,
   useLifecycleSettingsLoader,
 } from "@/features/threads/lifecycleSettings";
+import { answerApproval } from "@/lib/answerApproval";
 import { COMPOSER_PICKERS, requestComposerPicker } from "@/lib/composerPickers";
 import { cycleFocus } from "@/lib/focusAreas";
 import { i18n } from "@/lib/i18n";
@@ -37,7 +38,6 @@ import {
   pushToast,
   requestComposerFocus,
   requestFilesFocus,
-  respondApproval,
   setPanelTab,
   setUi,
   snoozeThread,
@@ -188,7 +188,7 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
         pendingApprovalKind(state.logs[openId], approvalId) === "question"
       )
         return false;
-      void respondApproval(openId, approvalId, id === "approval.approve" ? "approve" : "deny");
+      void answerApproval(openId, approvalId, id === "approval.approve" ? "approve" : "deny");
       return true;
     }
     case "turn.interrupt":
