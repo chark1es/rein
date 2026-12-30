@@ -11,7 +11,6 @@ import type {
   ProtoError,
   ResponseBody,
 } from "@/gen";
-import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -23,6 +22,7 @@ import {
   onClientChange,
   pushToast,
 } from "@/lib/store/appStore";
+import { assertStillOn, openedOn } from "@/lib/store/openedOn";
 
 export type McpState = {
   servers: McpServerView[];
@@ -108,12 +108,8 @@ let hubGeneration = 0;
  */
 export function thisHub() {
   const generation = hubGeneration;
-  let app: ReinClient | null = null;
-  try {
-    app = requester ? null : getClient();
-  } catch {
-    // No client yet: `send` says so, where its caller hears it.
-  }
+  // None before there is a client: `send` says so, where its caller hears it.
+  const on = requester ? null : openedOn();
   const inFront = () => generation === hubGeneration;
   return {
     inFront,
@@ -122,7 +118,10 @@ export function thisHub() {
       options: { timeoutMs?: number } = {},
     ): Promise<ResponseBody> => {
       if (requester) return requester(request);
-      return (app ?? getClient()).request({ type: "mcp", request }, options);
+      if (!on) return getClient().request({ type: "mcp", request }, options);
+      // Each step is for the computer the first one was for.
+      assertStillOn(on);
+      return on.client.request({ type: "mcp", request }, { ...options, computer: on.computer });
     },
     set: (patch: Partial<McpState>) => {
       if (inFront()) set(patch);
@@ -350,6 +349,12 @@ let unsubscribe: (() => void) | null = null;
 let unsubscribeReady: (() => void) | null = null;
 let unsubscribeClient: (() => void) | null = null;
 
+/** Another computer's hub from here on: nothing of the one before it stays. */
+function startOver(): void {
+  hubGeneration += 1;
+  set({ ...initialState, loading: listWanted });
+}
+
 /** Subscribes to hub events once; call from the surface's first mount. */
 export function ensureMcpEvents(): void {
   if (unsubscribe) return;
@@ -360,7 +365,11 @@ export function ensureMcpEvents(): void {
     // Approvals are transient. Re-read them after every handshake so a
     // reconnect never loses a call that is still waiting; before the first
     // handshake the ready callback does the read.
+    let answered = client.computer;
     unsubscribeReady = client.onReady(() => {
+      // Another computer took its place at the same address: as with one in front.
+      if (answered && client.computer !== answered) startOver();
+      answered = client.computer;
       void loadMcpApprovals();
       void loadMcpSync();
       if (listWanted) void loadMcpServers({ force: true });
@@ -373,8 +382,7 @@ export function ensureMcpEvents(): void {
   // so nothing pressed there can reach the wrong daemon; a computer that has
   // not answered yet shows none until its handshake reads them.
   unsubscribeClient = onClientChange((client) => {
-    hubGeneration += 1;
-    set({ ...initialState, loading: listWanted });
+    startOver();
     attach(client);
   });
   if (getState().connection.status === "online") {

@@ -28,6 +28,7 @@ import type {
   McpTransportInput,
   McpTransportView,
 } from "@/gen";
+import { useOpenedOn } from "@/hooks/use-opened-on";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { hostEnabled } from "@/lib/host-switch";
 import { formatList, formatNumber } from "@/lib/i18n";
@@ -113,6 +114,8 @@ export function McpServerDialog({
   /** Offered when adding: switches to importing what the harnesses already have. */
   onImport?: () => void;
 }) {
+  // What is typed stays to be copied, though it is sent to no other computer.
+  const isReplaced = useOpenedOn(open);
   const detected = useDetectedMcpImports(open && !server && onImport ? "add" : null);
   const found = detected && detected.count > 0 ? detected : null;
   const [name, setName] = useState("");
@@ -121,7 +124,7 @@ export function McpServerDialog({
   const [args, setArgs] = useState("");
   const [cwd, setCwd] = useState("");
   const [url, setUrl] = useState("");
-  const { t } = useTranslation(["dialogs", "common"]);
+  const { t } = useTranslation(["dialogs", "common", "shell"]);
   const [secrets, setSecrets] = useState<SecretRow[]>([newSecretRow()]);
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<
@@ -239,7 +242,7 @@ export function McpServerDialog({
     else if (result.reason === "changed") setChangedOnSave(true);
     else setProblem(result.reason === "nameTaken" ? "nameTaken" : "refused");
   };
-  const blocked = Boolean(server) && (gone || changed);
+  const blocked = isReplaced || (Boolean(server) && (gone || changed));
 
   return (
     <Dialog open={open} onOpenChange={(value) => (value ? undefined : onClose())}>
@@ -424,10 +427,14 @@ export function McpServerDialog({
               </div>
             </div>
 
-            {problem ? (
+            {problem && !isReplaced ? (
               <div className="q-banner err">{t(`mcp.server.problems.${problem}`)}</div>
             ) : null}
-            {server && gone ? (
+            {isReplaced ? (
+              <div className="q-banner err" role="alert">
+                {t("shell:computerReplaced.stays")}
+              </div>
+            ) : server && gone ? (
               <div className="q-banner err" role="alert">
                 {t("mcp.server.problems.gone")}
               </div>
@@ -596,6 +603,7 @@ export function McpImportDialog({
   onClose: () => void;
   onImported?: (name: string) => void;
 }) {
+  useOpenedOn(open, onClose);
   const hosts = useApp((state) => state.hosts);
   const localHostId = useApp((state) => state.localHostId);
   const known = useMcp((state) => state.servers);
@@ -1021,6 +1029,7 @@ export function McpShareDialog({
   server: McpServerView | null;
   onClose: () => void;
 }) {
+  useOpenedOn(open, onClose);
   const hosts = useApp((state) => state.hosts);
   const localHost = useApp((state) => state.localHostId);
   const [machine, setMachine] = useState<HostId>("");
@@ -1300,6 +1309,7 @@ export function McpRemoveDialog({
   onClose: () => void;
   onRemoved: () => void;
 }) {
+  useOpenedOn(open, onClose);
   const { t } = useTranslation(["dialogs", "common"]);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState(false);

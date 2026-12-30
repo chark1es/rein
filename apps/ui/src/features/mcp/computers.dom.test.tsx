@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientRequest, McpRequest, McpServerView, ResponseBody } from "@/gen";
 
@@ -9,6 +9,8 @@ import type { ClientRequest, McpRequest, McpServerView, ResponseBody } from "@/g
  * The computer in front changes while a request to the other one runs.
  */
 type Computer = {
+  /** The number of the one that answers there. */
+  computer: number;
   prActions: boolean;
   mcpEdits: boolean;
   asked: McpRequest[];
@@ -50,7 +52,9 @@ vi.mock("@/lib/store/appStore", async () => {
 });
 
 import { ensureNamespaces } from "@/lib/i18n";
+import { pushToast } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
+import { McpServerDialog } from "./McpDialogs";
 import { McpPage } from "./McpPage";
 import {
   createMcpServer,
@@ -63,6 +67,7 @@ import {
   setMcpEnabled,
   signOutMcpServer,
   stopMcpEvents,
+  updateMcpServer,
 } from "./store";
 
 await ensureNamespaces(["dialogs", "library", "settings"]);
@@ -89,6 +94,7 @@ function linear(patch: Partial<McpServerView> = {}): McpServerView {
 
 function computer(server: McpServerView): Computer {
   const self: Computer = {
+    computer: 1,
     prActions: true,
     mcpEdits: true,
     asked: [],
@@ -134,6 +140,14 @@ const bringForward = (key: "a" | "b") =>
     for (const listener of [...(world.computers[key] as Computer).ready]) listener();
   });
 
+/** Another computer answers at the address of the one in front. */
+const takePlace = () =>
+  act(async () => {
+    a.computer = 2;
+    for (const listener of [...world.storeListeners]) listener();
+    for (const listener of [...a.ready]) listener();
+  });
+
 /** An answer that comes when it is let go. */
 function late(body: ResponseBody) {
   let release: () => void = () => undefined;
@@ -145,6 +159,7 @@ function late(body: ResponseBody) {
 
 beforeAll(installPopupStubs);
 beforeEach(async () => {
+  vi.mocked(pushToast).mockClear();
   a = computer(linear());
   b = computer(linear());
   Object.assign(world, { front: "a", state: stateFor("a"), computers: { a, b } });
@@ -263,4 +278,52 @@ describe("another computer comes to the front (ADR-265)", () => {
     expect(getMcpState().servers.map((server) => server.name)).toEqual(["other"]);
     expect(getMcpState().loading).toBe(false);
   });
+});
+
+describe("another computer answers at the same address", () => {
+  it("closes a question about a server of the one before it, and says so", async () => {
+    render(<McpPage />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Remove" })));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    // It has a server of the same id.
+    await takePlace();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(vi.mocked(pushToast).mock.calls.map(([toast]) => toast.title)).toEqual([
+      "This is another computer now",
+    ]);
+    expect(a.asked.some((request) => request.type === "remove")).toBe(false);
+  });
+
+  it("keeps what was typed for a new server, and sends it nowhere", async () => {
+    render(<McpServerDialog open server={null} onClose={() => undefined} />);
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "sentry" } });
+    await takePlace();
+    expect(screen.getByRole("alert").textContent).toContain("This is another computer now.");
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("sentry");
+    const add = screen.getByRole("button", { name: "Add server" }) as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+  });
+
+  it("sends the second step of a save to neither", async () => {
+    a.mcpEdits = false;
+    const { answer, release } = late({ type: "mcp_servers", servers: [] });
+    a.answer = (request) => (request.type === "list_servers" ? answer : undefined);
+    const saved = createMcpServer({ name: "sentry" } as never);
+    a.computer = 2;
+    await release();
+    expect(await saved).toMatchObject({ ok: false });
+    expect(a.asked.some((request) => request.type === "upsert")).toBe(false);
+  });
+});
+
+it("saves nothing to an older daemon over a list that could not be read", async () => {
+  // It replaces by name, and somebody may have added one of that name since.
+  a.mcpEdits = false;
+  a.answer = (request) => {
+    if (request.type === "list_servers") throw new Error("busy");
+    return undefined;
+  };
+  expect(await createMcpServer({ name: "sentry" } as never)).toMatchObject({ ok: false });
+  expect(await updateMcpServer(linear(), {})).toMatchObject({ ok: false });
+  expect(a.asked.some((request) => request.type === "upsert")).toBe(false);
 });
