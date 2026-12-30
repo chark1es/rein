@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Tip } from "@/components/ui/tooltip";
 import { citeIntoComposer } from "@/features/composer/cite";
+import { copyText } from "@/lib/clipboard";
 import { deviceAlertsPlatform } from "@/lib/platform/push";
 import { shareRoute, shareText } from "@/lib/platform/share";
 import { pushToast } from "@/lib/toast";
@@ -25,15 +26,12 @@ export function MessageCopyButton({ text }: { text: string }) {
     [],
   );
   const copy = () => {
-    const write = navigator.clipboard?.writeText(text);
-    if (!write) return;
-    void write
-      .then(() => {
-        setCopied(true);
-        if (timer.current) clearTimeout(timer.current);
-        timer.current = setTimeout(() => setCopied(false), COPIED_MS);
-      })
-      .catch(() => undefined);
+    void copyText(text).then((done) => {
+      if (!done) return;
+      setCopied(true);
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = setTimeout(() => setCopied(false), COPIED_MS);
+    });
   };
   const label = copied ? t("message.copied") : t("message.copy");
   return (

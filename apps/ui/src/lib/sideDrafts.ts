@@ -202,9 +202,19 @@ export type ApprovalDraft = {
   answers: QuestionAnswer[];
   /** What to change in a plan. */
   feedback: string;
-  /** Skipped or approved here without these words: they are not handed back. */
+  /** A plan approved here: its feedback goes with it, and is not handed back. */
   left?: boolean;
+  /** The words the last answer sent from here carried, trimmed (`answerApproval`). */
+  carried?: { answers: string[]; feedback: string };
 };
+
+function isCarried(value: ApprovalDraft["carried"]): value is NonNullable<typeof value> {
+  return (
+    typeof value?.feedback === "string" &&
+    Array.isArray(value.answers) &&
+    value.answers.every((text) => typeof text === "string")
+  );
+}
 
 /** By host, thread and approval. */
 export const approvalDrafts = createSideDrafts<ApprovalDraft>(
@@ -223,6 +233,7 @@ export const approvalDrafts = createSideDrafts<ApprovalDraft>(
           answers: draft.answers,
           feedback: draft.feedback,
           ...(draft.left === true ? { left: true } : {}),
+          ...(isCarried(draft.carried) ? { carried: draft.carried } : {}),
         }
       : null;
   },

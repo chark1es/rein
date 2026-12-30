@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 
 import type { MessageRole, ThreadSummary } from "@/gen";
 import type { StreamTurn, ThreadLog, TurnItem } from "@/lib/store/projection";
-import { caretOnFirstLine, draftPrompts, sentPrompts, stepPromptHistory } from "./composerHistory";
+import {
+  caretOnFirstLine,
+  draftPrompts,
+  movedPromptIndex,
+  sentPrompts,
+  stepPromptHistory,
+} from "./composerHistory";
 
 function message(role: MessageRole, text: string): TurnItem {
   return {
@@ -219,5 +225,22 @@ describe("goal prompts (ADR-144)", () => {
       log([turn("t1", [message("user", "fix the parser")]), turn("t2", [goalPrompt])]),
     );
     expect(prompts).toEqual(["fix the parser"]);
+  });
+});
+
+describe("movedPromptIndex", () => {
+  it("follows a prompt when older ones load before it and new ones after", () => {
+    expect(movedPromptIndex(["c", "d"], ["a", "b", "c", "d"], 0)).toBe(2);
+    expect(movedPromptIndex(["c", "d"], ["a", "b", "c", "d", "e"], 1)).toBe(3);
+    expect(movedPromptIndex(["c", "d"], ["c", "d", "e"], 0)).toBe(0);
+  });
+
+  it("is not fooled by a prompt sent before with the same words", () => {
+    expect(movedPromptIndex(["yes", "go"], ["yes", "no", "yes", "go"], 0)).toBe(2);
+  });
+
+  it("stays inside a history that was replaced", () => {
+    expect(movedPromptIndex(["a", "b", "c"], ["x"], 2)).toBe(0);
+    expect(movedPromptIndex(["a"], [], -1)).toBe(-1);
   });
 });

@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
 import type { ForgeDraftReviewVerdict, ForgeFileDiff } from "@/gen";
+import { trimMessage } from "@/lib/messageText";
 import { pushToast } from "@/lib/store/appStore";
 import { ActButton, SwapLabel } from "../SwapLabel";
 import { forgeLabel, shortSha } from "../store";
@@ -97,7 +98,7 @@ function ReviewForm({
       const { problem } = await discussion.write({
         type: "submit_review",
         verdict,
-        body: review.summary.trim(),
+        body: trimMessage(review.summary),
         comments: review.comments.map(asLineComment),
         expected_head: reviewed,
       });

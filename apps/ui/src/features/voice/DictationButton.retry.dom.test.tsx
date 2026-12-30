@@ -343,3 +343,36 @@ describe("a dictation the host failed to transcribe", () => {
     expect(input.action).toBeUndefined();
   });
 });
+
+describe("a kept recording and the text it was spoken for", () => {
+  it.each(["its Try again", "the mic"])("never goes into another one, sent again by %s", (by) => {
+    const elsewhere = vi.fn();
+    const changed = vi.fn();
+    const box = { current: document.createElement("textarea") };
+    const button = (draft: string | null) => (
+      <DictationButton
+        scope="host/a"
+        draft={draft}
+        onElsewhere={elsewhere}
+        target={box}
+        onChange={changed}
+        disabled={false}
+        active
+      />
+    );
+    const view = render(button(null));
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    act(() => mocks.started[0]?.onFailure(hostFailure(new Blob(["audio"]))));
+
+    // A queued message has the box by now.
+    view.rerender(button("qm_one"));
+    if (by === "the mic") {
+      fireEvent.click(screen.getByRole("button", { name: "Send the recording again" }));
+    } else {
+      act(() => lastToastAction().onClick());
+    }
+    act(() => mocks.retried[0]?.callbacks.onText("for the draft"));
+    expect(changed).not.toHaveBeenCalled();
+    expect(elsewhere).toHaveBeenCalledExactlyOnceWith("for the draft");
+  });
+});

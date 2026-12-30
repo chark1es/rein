@@ -199,6 +199,7 @@ import { userSeed } from "@/lib/entities";
 import { formatAge, formatList, formatNumber, formatRelativeTime } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { formDrafts } from "@/lib/sideDrafts";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import {
   clientFor,
   getClient,
@@ -2819,8 +2820,8 @@ function PrDetail({
 
   const submitReply = async (thread: ForgeReviewThread) => {
     const id = thread.thread_id;
-    const body = drafts.read(id).trim();
-    const go = body ? press("reply") : null;
+    const body = drafts.read(id);
+    const go = body.trim() ? press("reply") : null;
     if (!go || !beginPrWrite(place, `reply:${id}`)) return;
     const temporaryId = `tmp_${Date.now()}`;
     const inThread =
@@ -2881,8 +2882,8 @@ function PrDetail({
   };
 
   const submitComment = async () => {
-    const body = commentDraft.trim();
-    const go = body && acting === null ? press("comment") : null;
+    const body = commentDraft;
+    const go = body.trim() && acting === null ? press("comment") : null;
     if (!go || !beginPrWrite(place, "comment")) return;
     const temporaryId = `tmp_${Date.now()}`;
     const optimistic: ForgeComment = {
@@ -3514,7 +3515,9 @@ function PrDetail({
                               if (
                                 event.key === "Enter" &&
                                 (event.metaKey || event.ctrlKey) &&
-                                !event.nativeEvent.isComposing
+                                !event.shiftKey &&
+                                !event.altKey &&
+                                !isImeKey(event)
                               ) {
                                 event.preventDefault();
                                 void submitComment();

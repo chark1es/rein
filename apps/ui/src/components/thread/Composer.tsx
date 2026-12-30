@@ -102,6 +102,7 @@ import {
   readThreadDraft,
   readThreadDraftEntry,
   subscribeDraftChanges,
+  threadDraftMark,
   writeThreadDraft,
 } from "@/lib/drafts";
 import { harnessLabel } from "@/lib/entities";
@@ -125,6 +126,7 @@ import {
   forceStopTurn,
   getState,
   interruptThread,
+  loadEarlierUntil,
   pushToast,
   sendMessage,
   setUi,
@@ -134,10 +136,10 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { useLinkDown } from "@/lib/store/linkDown";
-import { scopedThreadId } from "@/lib/store/machines";
+import { LOCAL_MACHINE, scopedThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { sizesItself } from "./AnswerField";
-import { composerMessage } from "./composerMessage";
+import { chipsToSend, composerMessage } from "./composerMessage";
 import {
   boxMetrics,
   type PhoneBoxWidth,
@@ -149,6 +151,7 @@ import {
   wrapsByHeight,
 } from "./phoneComposer";
 import { useTypedAnswersBack } from "./questionDraft";
+import { beginEditSave, useSavingEdit } from "./queuedEditSave";
 import { ThreadControls } from "./ThreadControls";
 import { useComposerBox, useComposerEditor } from "./useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "./useFileDrop";
@@ -270,6 +273,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * text instead of discarding it.
    */
   const editRevision = useRef(0);
+  const editSaving = useSavingEdit(trayKey);
   /** The Save on its way, and whether another message has taken the box since. */
   const savingEdit = useRef<{ messageId: string; text: string; displaced: boolean } | null>(null);
   /** The thread whose unsaved edit was looked for, once each time it is shown. */
@@ -459,6 +463,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     },
     inputRef: ref,
     prompts: () => sentPrompts(getState().logs[summary.thread_id]),
+    loadEarlierPrompts: (wanted) => {
+      const threadId = summary.thread_id;
+      if (getState().logs[threadId]?.earlier === undefined) return null;
+      const count = () => sentPrompts(getState().logs[threadId]).length;
+      const had = count();
+      const found = () => count() > had;
+      return loadEarlierUntil(threadId, found, wanted).then(found);
+    },
+    undo: {
+      key: editing ? JSON.stringify([trayKey, editing.messageId]) : trayKey,
+      host: summary.host,
+      computer: threadTarget(summary.thread_id).key ?? LOCAL_MACHINE,
+    },
     menusEnabled: reachable,
     isPhone,
     listId: menuListId,
@@ -474,7 +491,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     onReferencesChange: setReferences,
     attachments,
     enterAlwaysSends: editing !== null,
-    nothingToSend: () => editing === null && !blocked && !sendable,
     // While a turn runs the other chord is the opposite of queue or steer;
     // with nothing running there is no opposite, so it sends and goes to the
     // next thread (T3's "Send and go to next", ADR-110).
@@ -928,8 +944,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     });
   }, [composerRestores, summary.thread_id, attachments.restore]);
 
+  /**
+   * Words dictated for a message that left the box before they were written
+   * down (a queued message opened or closed meanwhile): they join the thread's
+   * draft, and never land in the message that has the box now.
+   */
+  const dictatedElsewhere = (words: string) => {
+    if (addToDraft(words, "\n")) requestAnimationFrame(() => autosizeRef.current());
+    else toastAddedToDraft();
+  };
+
   // A question or plan that ended before it was answered hands back what was
-  // typed for it (ADR-260). It joins the draft, never a queued message's edit.
+  // typed for it (ADR-260), and so does one answered without it (Skip, or a
+  // suggestion picked instead). It joins the draft, never a queued message's edit.
   useTypedAnswersBack(summary.host, summary.thread_id, (typed) => {
     const current = readThreadDraft(summary.host, summary.thread_id);
     // Another window showing this thread may have put it there already.
@@ -980,6 +1007,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const submitted = revision.current;
     const submittedHost = summary.host;
     const submittedThread = summary.thread_id;
+    // Named at the press: another computer may be in front once a wait ends,
+    // and the thread's own id names one of the computer in front.
+    const { key: machine } = threadTarget(submittedThread);
+    const ownThread = machine === null ? submittedThread : scopedThreadId(machine, submittedThread);
+    // Planned now, while this thread still sits where the person saw it.
+    // Phones never advance (ADR-110): the thread stays open after the send.
+    const advance = next ? planSendAndNext(submittedThread) : null;
     // A recalled prompt is not the stored draft: recall left the user's
     // in-progress text in storage on purpose, so a successful send of the
     // recalled text must not clear it. Remember whether this send came from
@@ -988,6 +1022,33 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const preservedDraft = box.history.current.draft;
     /** Where in history this send started; a newer recall replaces the restore. */
     const submittedHistoryIndex = box.history.current.index;
+    /**
+     * Empties the box of what was sent, once it has gone. If this tab typed
+     * again, or another tab saved newer text, that text stays in the box and in
+     * storage. A held reply (`queued`) goes like a sent one: the outbox keeps
+     * its words, on this device across a reload too, so the draft is not a
+     * second copy that could be sent again.
+     */
+    const leaveBox = () => {
+      const cleared = recalled
+        ? false
+        : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+      // The pane may show another thread by now, whose box is its own, or a
+      // queued message opened while the send waited (its unsaved edit came
+      // back with the queue): the draft is read again at its end.
+      if (!showsDraftOf(submittedHost, submittedThread)) return;
+      const { index } = box.history.current;
+      if (recalled && index >= 0 && index === submittedHistoryIndex) {
+        // The recalled prompt was sent; the text from before recall is still
+        // unsent. A newer recall stays on screen instead.
+        box.show(preservedDraft);
+      } else if (cleared) {
+        revision.current = null;
+        if (index >= 0) box.keepDraft("");
+        else box.show("");
+      }
+      requestAnimationFrame(autosize);
+    };
     // `/goal …` sets or changes the thread's goal where goals work (ADR-144).
     // Only the draft that was sent is cleared, so words typed while the
     // computer answers stay.
@@ -1009,17 +1070,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       editor.closeMenu(false);
       flushDrafts();
       const goal = await sendAsGoal(
-        summary,
+        { ...summary, thread_id: ownThread },
         typed,
         async () => (await loadHarnessCommandList(commandTarget)).goals,
       );
       if (goal === "done") {
-        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
-          revision.current = null;
-          box.show("");
-          requestAnimationFrame(autosize);
-        }
+        leaveBox();
       }
       if (goal !== "none") return;
     }
@@ -1032,12 +1088,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       flushDrafts();
       const owner = await compactThread(summary.thread_id, compactFocus || null);
       if (owner !== null) {
-        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
-          revision.current = null;
-          box.show("");
-          requestAnimationFrame(autosize);
-        }
+        leaveBox();
       }
       return;
     }
@@ -1059,27 +1110,22 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         },
       );
       if (side === "asked") {
-        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
-          revision.current = null;
-          box.show("");
-          requestAnimationFrame(autosize);
-        }
+        leaveBox();
       }
       if (side !== "none") return;
     }
-    editor.closeMenu(false);
+    // After a `/goal` lookup the menu may be another thread's.
+    if (goalCommand === null) editor.closeMenu(false);
     // A newer draft written elsewhere while this send waits must not be
     // cleared (`submitted`, above). Chips go along as plain lines after the
-    // text, read once the file check is done (below).
+    // text, read again once the file check is done (below).
     const refsKey = referencesKey("thread", submittedHost, submittedThread);
+    const pressedReferences = goalCommand === null ? readReferences(refsKey) : [];
+    const pressedMark = threadDraftMark(submittedHost, submittedThread);
     // This thread's tray: `prepareSubmit` and `discard` are bound to it, so
     // the files sent are the ones captured here, and they leave this tray even
     // if the pane shows another thread by the time the daemon answers.
     const { prepareSubmit, discard: discardSent } = attachments;
-    // Planned now, while this thread still sits where the person saw it.
-    // Phones never advance (ADR-110): the thread stays open after the send.
-    const advance = next ? planSendAndNext(submittedThread) : null;
     // The button and the send shortcut agree: a running turn on a harness with
     // mid-turn input now gets Steer when the client's default says so; the
     // opposite shortcut always means the other action.
@@ -1095,8 +1141,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // Store the draft before the send waits so a second tab's edit during the
     // request is not hidden behind this tab's pending write.
     flushDrafts();
-    // Named at the press: another computer may be in front once uploads end.
-    const { key: machine } = threadTarget(submittedThread);
     // The press's snapshot of the tray, confirmed with the daemon (a composer
     // idle past the recheck window has not rendered since) and narrowed to
     // the chips still there: one removed during the check is not sent. Files
@@ -1109,7 +1153,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       title: summary.title,
     };
     const signal = attachments.uploading ? waitForUploads(trayKey, target) : undefined;
-    const submission = await prepareSubmit(signal ? { signal } : {});
+    // A `/goal` that goes as a message was sent with nothing beside it: files
+    // and chips that came while the computer was asked are the next message's.
+    const submission =
+      goalCommand === null
+        ? await prepareSubmit(signal ? { signal } : {})
+        : { keys: [], attachments: [] };
     // Cancelled, out of reach, a failed upload or a file that is gone: the
     // draft stays, and a wait nobody may be watching says so.
     if (submission === null) {
@@ -1119,9 +1168,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (signal) beginSend(trayKey);
     // The chips as they are now, not as the press rendered them: one added
     // during the check goes with this send (and leaves the box with it), one
-    // removed during it stays out. No chip looks sent without being sent.
-    const sentReferences = readReferences(refsKey);
-    const value = composerMessage(typed, sentReferences);
+    // removed during it stays out. Words typed since the press begin the next
+    // message, and a chip added since is that one's.
+    const sentReferences = chipsToSend(
+      pressedReferences,
+      readReferences(refsKey),
+      goalCommand !== null || threadDraftMark(submittedHost, submittedThread) !== pressedMark,
+    );
+    const value = composerMessage(typed, sentReferences, sliceFor(machine) ?? undefined);
     if (!value.trim() && submission.attachments.length === 0) return;
     /**
      * The rows there before this send, on its own computer. Any of them can
@@ -1130,12 +1184,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const earlierRows = (sliceFor(machine)?.queues[submittedThread]?.queued ?? []).map(
       (message) => message.message_id,
     );
-    const outcome = await sendMessage(
-      machine === null ? submittedThread : scopedThreadId(machine, submittedThread),
-      value,
-      submission.attachments,
-      { steer, ...(steer ? { observedTurnId } : {}) },
-    );
+    const outcome = await sendMessage(ownThread, value, submission.attachments, {
+      steer,
+      ...(steer ? { observedTurnId } : {}),
+    });
     // A send the daemon could not confirm may already be in the turn. Keep the
     // draft until the recovered "May have been delivered" row appears, so the
     // person's text is never lost while they decide.
@@ -1160,46 +1212,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       });
       return;
     }
-    // Clear only the draft that was sent. If this tab typed again, or another
-    // tab saved newer text, that text stays in the box and in storage.
-    // A held reply (`queued`) clears like a sent one: the outbox keeps its
-    // words, on this device across a reload too, so the draft is not a
-    // second copy that could be sent again.
-    const cleared = recalled
-      ? false
-      : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
     // The sent files leave their tray (and storage) whichever thread is on
     // screen now, so a reload cannot offer them as an unsent draft. Files
     // added while the send waited stay.
     discardSent(submission.keys, submission.attachments);
     // The chips that went with it leave too; one added meanwhile stays.
     removeSentReferences(refsKey, sentReferences);
-    // The pane may have switched threads while the send waited. The new
-    // thread's box belongs to that thread, so leave its text and files alone.
-    const stillShowing =
-      shownThread.current.host === submittedHost &&
-      shownThread.current.threadId === submittedThread;
-    if (!stillShowing) return;
-    // A recall the person made while the send waited is their newer intent:
-    // its text (and its recall) stays on screen instead of the draft recall
-    // had preserved.
-    const stillRecalled =
-      recalled &&
-      box.history.current.index >= 0 &&
-      box.history.current.index === submittedHistoryIndex;
-    // A queued message opened while the send waited (its unsaved edit came
-    // back with the queue) keeps the box: the draft is read again at its end.
-    const showsDraft = showsDraftOf(submittedHost, submittedThread);
-    if (showsDraft && stillRecalled) {
-      // Put the preserved draft back: the recalled prompt was sent, but the
-      // unsent text from before recall is still unsent.
-      box.show(preservedDraft);
-    } else if (showsDraft && cleared) {
-      revision.current = null;
-      if (box.history.current.index >= 0) box.keepDraft("");
-      else box.show("");
-    }
-    requestAnimationFrame(autosize);
+    leaveBox();
     if (advance && isOpenThread(submittedThread)) advance();
   };
 
@@ -1306,14 +1325,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       endEdit(false);
       return;
     }
+    // One Save at a time, whichever button or key asks: words typed since the
+    // press stay in the box, to be saved once this one is answered.
+    const saved = beginEditSave(trayKey);
+    if (!saved) return;
     const saving = { messageId: submitted.messageId, text, displaced: false };
     savingEdit.current = saving;
+    // `.finally`, not try/finally, which the React Compiler cannot compile.
     const ok = await editQueuedMessage(
       summary.thread_id,
       submitted.messageId,
       text,
       message.attachments,
-    );
+    ).finally(saved);
     if (savingEdit.current === saving) savingEdit.current = null;
     if (!ok) {
       if (saving.displaced) keepEditAside(text);
@@ -1399,7 +1423,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     showText,
   ]);
 
-  const canSend = editing ? sendable : typable && !blocked && sendable;
+  const canSend = editing ? sendable && !editSaving : typable && !blocked && sendable;
 
   const replyTo = isPhone
     ? t("replyTo", { harness: harnessLabel(summary.harness) })
@@ -1701,7 +1725,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       <button
         type="button"
         className="q-btn ghost"
-        disabled={!sendable}
+        disabled={!sendable || editSaving}
         title={heldReason ?? undefined}
         onClick={() => void saveEdit()}
       >
@@ -1897,6 +1921,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               <span ref={micRef} className="q-ph-mic">
                 <DictationButton
                   scope={`${summary.host}/${summary.thread_id}`}
+                  draft={editing?.messageId ?? null}
+                  onElsewhere={dictatedElsewhere}
                   project={dictationProject}
                   target={ref}
                   onChange={(value) => {
@@ -1985,6 +2011,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           </button>
           <DictationButton
             scope={`${summary.host}/${summary.thread_id}`}
+            draft={editing?.messageId ?? null}
+            onElsewhere={dictatedElsewhere}
             project={dictationProject}
             target={ref}
             onChange={(value) => {

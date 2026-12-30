@@ -1,7 +1,9 @@
 import { BotIcon, ShieldCheckIcon } from "lucide-react";
+import { useEffect, useLayoutEffect } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ShortcutCaps } from "@/components/ui/kbd";
+import { giveFocusBack } from "@/features/composer/autofocus";
 import {
   approvalPromptText,
   useApprovalAskerLine,
@@ -9,9 +11,11 @@ import {
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
 import type { ApprovalDecision } from "@/gen";
+import { offerAnswer } from "@/hooks/approvalShortcut";
+import { answerApproval } from "@/lib/answerApproval";
 import { optionDecision } from "@/lib/approvalOptions";
 import { tildePath } from "@/lib/format";
-import { respondApproval, useApp } from "@/lib/store/appStore";
+import { useApp } from "@/lib/store/appStore";
 import { useLinkDown } from "@/lib/store/linkDown";
 import type { ApprovalItem } from "@/lib/store/projection";
 
@@ -98,15 +102,30 @@ function ApprovalCardBody({
 
   const respond = (kind: ApprovalDecision, optionId?: string) => {
     if (waiting) return;
-    const answer = respondApproval(threadId, first.approvalId, kind, optionId);
-    if (optionId === undefined) draft.leave(answer);
+    void answerApproval(threadId, first.approvalId, kind, optionId);
   };
+  useLayoutEffect(() => {
+    if (!shortcuts || waiting) return;
+    return offerAnswer(first.approvalId, (decision) => {
+      void answerApproval(threadId, first.approvalId, decision);
+    });
+  }, [shortcuts, waiting, threadId, first.approvalId]);
+  // It came while the caret was in the message box only because rein had put it
+  // there: the shortcuts are for whoever reads this now.
+  useEffect(() => {
+    if (shortcuts) giveFocusBack();
+  }, [shortcuts]);
   const isQuestion = first.approvalKind === "question";
   const isPlan = first.approvalKind === "plan";
   const keepPlanning = () => respond("deny", feedback.trim() || undefined);
 
   return (
-    <section className="q-ask" aria-label={t("approval.label")}>
+    <section
+      className="q-ask"
+      aria-label={t("approval.label")}
+      // What the approve and deny shortcuts may answer (`approvalShortcut.ts`).
+      data-approval-answerable={shortcuts && !waiting ? first.approvalId : undefined}
+    >
       <div className="q-ask-h">
         <ShieldCheckIcon className="q-icon" strokeWidth={1.5} aria-hidden />
         <span className="t">
@@ -148,7 +167,6 @@ function ApprovalCardBody({
             onChange={setFeedback}
             disabled={blocked}
             onKeepPlanning={keepPlanning}
-            shortcuts={shortcuts}
           />
         </>
       ) : (

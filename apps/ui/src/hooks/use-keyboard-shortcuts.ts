@@ -27,7 +27,6 @@ import { isSettingsRoute } from "@/lib/router";
 import { askRowReveal } from "@/lib/rowReveal";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
-  answerableApprovalIn,
   getState,
   interruptThread,
   navigate,
@@ -38,7 +37,6 @@ import {
   pushToast,
   requestComposerFocus,
   requestFilesFocus,
-  respondApproval,
   setPanelTab,
   setUi,
   snoozeThread,
@@ -58,6 +56,7 @@ import { mergedRows } from "@/lib/store/machines";
 import { resetAppearance } from "@/lib/theme/appearance";
 import { moveClosed } from "@/lib/threadMenu";
 import { releaseUndoShortcut, undoClaimsShortcut, undoLatestThreadAction } from "@/lib/threadUndo";
+import { approvalForShortcut, leaveFieldForApproval } from "./approvalShortcut";
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -182,16 +181,16 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
     case "approval.approve":
     case "approval.deny": {
       if (!openId) return false;
-      const approvalId = answerableApprovalIn(state.logs[openId]);
-      if (!approvalId) return false;
+      const waiting = approvalForShortcut(openId);
+      if (!waiting) return false;
       // A question is answered in its own fields (ADR-156); the approve
       // chord has nothing to send for it.
       if (
         id === "approval.approve" &&
-        pendingApprovalKind(state.logs[openId], approvalId) === "question"
+        pendingApprovalKind(state.logs[openId], waiting.approvalId) === "question"
       )
         return false;
-      void respondApproval(openId, approvalId, id === "approval.approve" ? "approve" : "deny");
+      waiting.answer(id === "approval.approve" ? "approve" : "deny");
       return true;
     }
     case "turn.interrupt":
@@ -373,6 +372,10 @@ export function useKeyboardShortcuts(): void {
           return;
         }
         const route = state.ui.route;
+        if (route.kind === "thread" && leaveFieldForApproval(route.threadId)) {
+          event.preventDefault();
+          return;
+        }
         if (!isTypingTarget(event.target) && isSettingsRoute(route)) {
           event.preventDefault();
           goUp({ kind: "inbox" });

@@ -300,6 +300,171 @@ describe("the guest page", () => {
     dom.window.close();
   });
 
+  describe("writing a message", () => {
+    /** An open page whose message posts wait for `answer`. */
+    async function openComposer() {
+      const page = openPage([snapshot([], 1)]);
+      await page.domFlush();
+      const { window, document } = page;
+      const posts: Array<{ text: string; attachments: Array<{ name: string }> }> = [];
+      let answer: (ok: boolean) => void = () => undefined;
+      window.fetch = (_url: string, init: { body: string }) => {
+        posts.push(JSON.parse(init.body));
+        return new Promise((resolve) => {
+          answer = (ok) => resolve({ ok, status: ok ? 200 : 500, text: async () => "No room." });
+        });
+      };
+      const box = document.getElementById("message") as HTMLTextAreaElement;
+      const settle = async () => {
+        for (let turn = 0; turn < 5; turn += 1) await page.domFlush();
+      };
+      return {
+        box,
+        posts,
+        settle,
+        window,
+        note: () => document.getElementById("composer-note")?.textContent,
+        type(value: string) {
+          box.value = value;
+          box.dispatchEvent(new window.Event("input", { bubbles: true }));
+        },
+        async paste(name: string) {
+          const event = new window.Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(event, "clipboardData", {
+            value: { files: [new window.File(["x"], name, { type: "text/plain" })] },
+          });
+          box.dispatchEvent(event);
+          await settle();
+        },
+        press(init: Record<string, unknown>) {
+          const key = new window.KeyboardEvent("keydown", {
+            key: "Enter",
+            bubbles: true,
+            cancelable: true,
+            ...init,
+          });
+          box.dispatchEvent(key);
+        },
+        files: () =>
+          [...document.querySelectorAll(".file")].map(
+            (chip) => chip.firstElementChild?.textContent,
+          ),
+        async answer(ok: boolean) {
+          answer(ok);
+          await settle();
+        },
+      };
+    }
+
+    it("keeps what was written and attached while the last message was on its way", async () => {
+      const guest = await openComposer();
+      guest.type("first");
+      await guest.paste("one.txt");
+      guest.press({ ctrlKey: true });
+      expect(guest.posts).toHaveLength(1);
+      expect(guest.posts[0]?.attachments.map((file) => file.name)).toEqual(["one.txt"]);
+
+      guest.type("second");
+      await guest.paste("two.txt");
+      await guest.answer(true);
+      expect(guest.box.value).toBe("second");
+      expect(guest.files()).toEqual(["two.txt"]);
+    });
+
+    it("keeps the same words typed again, and empties a box nobody touched", async () => {
+      const guest = await openComposer();
+      guest.type("again");
+      guest.press({ metaKey: true });
+      guest.type("");
+      guest.type("again");
+      await guest.answer(true);
+      expect(guest.box.value).toBe("again");
+      guest.press({ metaKey: true });
+      await guest.answer(true);
+      expect(guest.box.value).toBe("");
+      expect(guest.posts).toHaveLength(2);
+    });
+
+    /** Files are read only when the test says. */
+    function holdReads(window: Record<string, unknown>) {
+      const waiting: Array<(ok: boolean) => void> = [];
+      window.FileReader = class {
+        result = "";
+        error = null;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        readAsDataURL() {
+          waiting.push((ok) => {
+            this.result = "data:text/plain;base64,eA==";
+            if (ok) this.onload?.();
+            else this.onerror?.();
+          });
+        }
+      };
+      return waiting;
+    }
+
+    it("sends a file that was still being read with its own message", async () => {
+      const guest = await openComposer();
+      const reads = holdReads(guest.window);
+      guest.type("see the file");
+      await guest.paste("large.txt");
+      expect(guest.files()).toEqual(["large.txt"]);
+      guest.press({ ctrlKey: true });
+      guest.type("next");
+      await guest.paste("later.txt");
+      expect(guest.posts).toHaveLength(0);
+
+      reads[0]?.(true);
+      await guest.settle();
+      expect(guest.posts).toHaveLength(1);
+      expect(guest.posts[0]).toMatchObject({
+        text: "see the file",
+        attachments: [{ name: "large.txt", data: "eA==" }],
+      });
+      await guest.answer(true);
+      expect(guest.box.value).toBe("next");
+      expect(guest.files()).toEqual(["later.txt"]);
+    });
+
+    it("sends nothing when a file of the message cannot be read, and says which", async () => {
+      const guest = await openComposer();
+      const reads = holdReads(guest.window);
+      guest.type("see the file");
+      await guest.paste("broken.txt");
+      guest.press({ ctrlKey: true });
+      reads[0]?.(false);
+      await guest.settle();
+      expect(guest.posts).toHaveLength(0);
+      expect(guest.box.value).toBe("see the file");
+      expect(guest.files()).toEqual([]);
+      expect(guest.note()).toBe("broken.txt could not be read.");
+    });
+
+    it("keeps everything when the message is refused", async () => {
+      const guest = await openComposer();
+      guest.type("first");
+      await guest.paste("one.txt");
+      guest.press({ ctrlKey: true });
+      await guest.answer(false);
+      expect(guest.box.value).toBe("first");
+      expect(guest.files()).toEqual(["one.txt"]);
+    });
+
+    it("sends on Cmd/Ctrl+Enter alone, never with another modifier or an input method", async () => {
+      const guest = await openComposer();
+      guest.type("words");
+      guest.press({ ctrlKey: true, shiftKey: true });
+      guest.press({ ctrlKey: true, altKey: true });
+      guest.press({ ctrlKey: true, isComposing: true });
+      guest.press({ ctrlKey: true, keyCode: 229 });
+      guest.press({ ctrlKey: true, repeat: true });
+      expect(guest.posts).toHaveLength(0);
+      guest.press({ ctrlKey: true });
+      expect(guest.posts).toHaveLength(1);
+    });
+  });
+
   const servedStates = [
     ["expired", "This link expired"],
     ["revoked", "Sharing stopped"],

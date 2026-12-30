@@ -380,13 +380,14 @@ describe("a review", () => {
     fireEvent.click(dialog.getByRole("radio", { name: "Request changes" }));
     const submit = dialog.getByRole<HTMLButtonElement>("button", { name: "Submit review" });
     expect(submit.disabled).toBe(true);
-    type("Summary", "Rename it");
+    type("Summary", "\n    const a = 1;\n    use(a);\n");
     fireEvent.click(submit);
     await waitFor(() => expect(onWritten).toHaveBeenCalledWith("submit_review"));
     expect(sent()[0]?.write).toEqual({
       type: "submit_review",
       verdict: "request_changes",
-      body: "Rename it",
+      // Indented lines are code: the first one keeps its spaces.
+      body: "    const a = 1;\n    use(a);",
       comments: [{ path: "a.ts", previous_path: null, old_line: null, new_line: 2, body: "Why?" }],
       expected_head: HEAD,
     });

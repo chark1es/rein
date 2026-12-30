@@ -10,6 +10,7 @@
 
 import { endRefusals, expiredTargets, targetExpired } from "../refusals";
 import { IMAGES, indexedDbBackend } from "./backend";
+import { tellThreadsForgotten } from "./forgotten";
 import {
   DESKTOP_IMAGE_LIMITS,
   ImageCache,
@@ -201,6 +202,7 @@ export function savedThreadsEpoch({ target, hostKey }: SaveScope = {}): number {
  */
 export async function forgetSavedThreads(): Promise<void> {
   epoch += 1;
+  tellThreadsForgotten(() => true);
   markForgotten();
   endRefusals((target) => target.startsWith("machine:"));
   // Both start now, whoever waits for this; the images not only through hosts
@@ -228,6 +230,7 @@ export async function forgetSavedTarget(target: string): Promise<void> {
   if (connected !== undefined) forget(hostEpochs, connected);
   reached.delete(target);
   endRefusals((refused) => refused === target);
+  tellThreadsForgotten((forgotten) => forgotten === target);
   const cache = savedThreads();
   if (!cache) return;
   try {
@@ -272,22 +275,23 @@ export async function forgetSavedHost(hostKey: string): Promise<void> {
  */
 export function forgetRemovedMachines(machineIds: Iterable<string>): void {
   const keep = new Set(machineIds);
-  endRefusals(
-    (target) => target.startsWith("machine:") && !keep.has(target.slice("machine:".length)),
-  );
+  const gone = (target: string) =>
+    target.startsWith("machine:") && !keep.has(target.slice("machine:".length));
+  endRefusals(gone);
+  tellThreadsForgotten(gone);
   const cache = savedThreads();
   if (!cache) return;
   // A connected computer left the account: nothing it shows may be written
   // back, now or by a save already queued (rule A).
   for (const [target, hostKey] of reached) {
-    if (!target.startsWith("machine:") || keep.has(target.slice("machine:".length))) continue;
+    if (!gone(target)) continue;
     forget(targetEpochs, target);
     forget(hostEpochs, hostKey);
     reached.delete(target);
   }
   void cache
-    .keepMachines(keep, (gone) => {
-      for (const hostKey of gone) forget(hostEpochs, hostKey);
+    .keepMachines(keep, (hosts) => {
+      for (const hostKey of hosts) forget(hostEpochs, hostKey);
     })
     .catch(() => undefined);
 }

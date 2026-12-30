@@ -22126,9 +22126,9 @@ header, which the code never did.
 - **Focus follows a person's own action.** The composer takes it when a press or a key in the last
   1.5 seconds opened the thread, or when a character is typed with focus nowhere, on devices whose
   main pointer is fine. Everything that uses the keyboard keeps it. The approve and deny shortcuts
-  work from a composer nothing was written in, since the person may not have put focus there. Once it
-  has held words or a queued message they stop at the composer until another thread is opened, also
-  when it is empty again: approving a command by mistake costs more than a second key press.
+  never act from the composer or any other text field: approving a command by mistake costs more than
+  a second key press. An approval that arrives takes back a focus only rein had set (ADR-310, which
+  replaced the first rule here: that an unused composer let them through).
 - **A terminal panel is mounted only for the thread it was opened on.** A hidden panel asks the
   daemon for nothing, so it can never start a shell. Terminals already outlive their panel (ADR-258).
 
@@ -22524,3 +22524,67 @@ An ambiguous diff within the original budget can need a second search. If the ca
 alone exceed the budget, both sides still count the whole middle as replaced. The shared
 fixture covers both limits. The wire format stays the same. With different versions, a
 file list can report a different total from the IDE bar, which counts the displayed diff.
+
+## ADR-310: Writing a message never loses, changes or sends something by accident
+
+**Status:** accepted. Extends ADR-119, ADR-180, ADR-260 and ADR-282.
+
+### Context
+
+A review of T3 Code's fixes against rein found small ways to lose words, or to send them early. Most
+had one cause: something that ended later acted on what the box held by then, not on what it was
+started for. A chip added for the second question left with the first. Words dictated for a new prompt
+landed in a queued message opened meanwhile. A guest's next message went with the answer to the last.
+Others came from keys read too loosely: any Enter with Alt, any arrow while a menu was open.
+
+### Decision
+
+- **The approve and deny shortcuts never act while the focus is in a text field, empty or not.** They
+  act only on the approval whose card is on screen and takes an answer now, and never with a draft, a
+  dialog, a sheet, a menu or the find bar over the thread. `hooks/approvalShortcut.ts` decides that
+  for the whole app, so no field guards itself, and the card itself says how it is answered. What
+  that takes loads with the card: without one there is nothing to press for. ADR-295 let an unused
+  message box pass them on, which needed a perfect account of everything the box had ever held,
+  across remounts, drafts and find bars. Two reviews each found new ways past it.
+- **An approval gets rein's own focus back.** If it arrives while the caret is in the message box only
+  because rein put it there, and nothing was pressed or written since, the box lets go. `Esc` does the
+  same for somebody who was writing.
+- **What a press starts belongs to the text it was pressed on,** and to its computer, which is named
+  before anything waits. A send carries the chips there when its file check ends, as before, until
+  the draft is written again, even with the same words, or with some that are erased again. From then a chip added belongs to the next
+  message. A `/goal` that has to go as a message goes with nothing beside it. A recording is for the draft or the queued message that had the box. If another text
+  has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
+  Code's owner per target needs a place to show words for a text that is closed.
+- **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
+  leaving and coming back cannot save twice. Newer words stay in the box.
+- **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
+  `answerApproval`, which notes the words the answer carried. Once the approval is resolved the
+  others are handed back. A lost reply decides nothing, so until then they stay on the card. A plan's
+  feedback is not handed back after **Approve plan**: it was about a plan that is settled. Denied
+  from the keyboard, a plan takes its feedback along as **Keep planning** does.
+- **A menu owns plain keys only.** With a modifier, arrows select text, Tab moves on and Enter is a
+  send chord. `Alt+Enter` sends nothing anywhere.
+- **Text that only looks like a trigger opens nothing:** Markdown code, a finished `file:line`, a
+  first word with a second slash. A stray backtick does not count as code. An open mention goes on
+  past a space only while a known name has those words, so prose closes it.
+- **Undo is the browser's first.** rein remembers each draft's edits in memory and steps in only when
+  the key changed nothing. Replacing the native undo would have meant owning every platform's
+  grouping, menus and input methods. A history whose last text is not the box's is not used, which is
+  also what keeps a sent message from coming back. It holds words that were deleted, so leaving the
+  account forgets it, and removing a computer forgets the edits of that computer's drafts. While a
+  computer refuses this device they are kept and out of reach (ADR-297). Drafts themselves stay, as
+  before.
+- **AltGr is never part of a shortcut.** Windows reports it as Ctrl+Alt, so AltGr+Enter was Start in
+  background. Firefox there says AltGr for the two keys themselves as well, so an Alt key seen going
+  down decides. A Mac is left out, because Firefox answers the same question for its Option key.
+- **A copy that failed says so.** Without the clipboard API, or refused by it, the browser's copy
+  command is tried first.
+
+### Consequences
+
+`Ctrl+Enter` with a mention menu open now sends the half-typed mention as text. Curly and straight
+apostrophes are one character wherever rein searches, since they share one folding.
+
+A message, a new thread, recall and a review's summary go through `trimMessage`
+(`lib/messageText.ts`), which keeps the first line's indentation. A guest's message and the forges'
+own trimming of a review are the daemon's, and still trim whole.
