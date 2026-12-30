@@ -8831,6 +8831,33 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
   return true;
 }
 
+/** A reply that did not reach its computer, for offering its words elsewhere. */
+export type UndeliveredReply = { id: string; text: string; at: string };
+
+/** What the person sent to `computer` and it has not taken, oldest first. */
+export function undeliveredReplies(computer: MachineKey): UndeliveredReply[] {
+  return heldFor(computer)
+    .sort((a, b) => a.since - b.since)
+    .map(({ localId, text, at }) => ({ id: localId, text, at }));
+}
+
+/** Throws away one of {@link undeliveredReplies}: the person asked. */
+export function discardUndeliveredReply(computer: MachineKey, id: string): void {
+  const entry = heldFor(computer).find((each) => each.localId === id);
+  if (!entry) return;
+  dequeue(entry);
+  unsent.delete(id);
+  release(entry);
+  patchPending(entry.machine, entry.threadId, id, null);
+}
+
+function heldFor(computer: MachineKey): OutboxEntry[] {
+  const key = computer === getState().focus ? null : computer;
+  return [...outbox, ...unsent.values()].filter(
+    ({ held, machine }) => held && (machine === computer || (key === null && machine === null)),
+  );
+}
+
 /** Removes a Not sent message the person no longer wants (ADR-093). */
 export function discardUnsentMessage(threadId: ThreadId, localId: string): void {
   const kept = unsent.get(localId);

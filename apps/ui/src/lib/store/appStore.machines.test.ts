@@ -3272,6 +3272,25 @@ describe("replies held across a restart (ADR-093, ADR-115)", () => {
     });
   });
 
+  it("offers a reply its computer never took, and forgets it only when asked (ADR-297)", async () => {
+    holdReply("host_laptop", "t_1", {
+      clientMessageId: "c_laptop",
+      text: "kept for the laptop",
+      machine: LAPTOP,
+      status: "gaveUp",
+    });
+    await boot();
+    // The laptop is not even connected.
+    expect(store.undeliveredReplies("local")).toEqual([]);
+    const [reply] = store.undeliveredReplies(LAPTOP);
+    expect(reply).toMatchObject({ text: "kept for the laptop" });
+    const stored = () => window.localStorage.getItem("rein.heldReplies.v1.host_laptop.t_1");
+    expect(stored()).toContain("kept for the laptop");
+    store.discardUndeliveredReply(LAPTOP, reply?.id ?? "");
+    expect(store.undeliveredReplies(LAPTOP)).toEqual([]);
+    expect(stored()).toBeNull();
+  });
+
   it("reads a reply kept before computers were told apart as the one in front's", async () => {
     holdReply("host_desk", "t_1", {
       clientMessageId: "c_old",
