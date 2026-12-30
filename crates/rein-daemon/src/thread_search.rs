@@ -274,7 +274,7 @@ pub(crate) async fn search_matching<F: Future<Output = bool>>(
         }
         let mut links: Vec<PrLinkRecord> = by_thread.into_values().collect();
         links.sort_by_key(|link| std::cmp::Reverse(link.linked_at));
-        for link in links.into_iter().take(limit) {
+        for link in links {
             seen.insert(link.thread_id.clone());
             page.hits.push(ThreadSearchHit {
                 thread_id: link.thread_id.clone(),
@@ -837,6 +837,36 @@ mod tests {
                 .unwrap();
             assert_eq!(next.hits.len(), 1);
             assert_eq!(next.hits[0].thread_id, ThreadId::new("th_old"));
+        }
+
+        #[tokio::test]
+        async fn linked_threads_past_the_message_limit_are_still_visible() {
+            let journal = SqliteJournal::in_memory().await.unwrap();
+            let mut ids = HashSet::new();
+            for n in 0..51 {
+                let id = ThreadId::new(format!("th_pr_{n}"));
+                ids.insert(id.clone());
+                journal
+                    .upsert_pr_link(&PrLinkRecord {
+                        thread_id: id,
+                        account_id: "acct".into(),
+                        repo: ForgeRepoRef {
+                            forge: ForgeKind::GitHub,
+                            base_url: "https://github.com".into(),
+                            owner: "acme".into(),
+                            repo: "widgets".into(),
+                        },
+                        number: 412,
+                        linked_at: Utc::now(),
+                        outcome: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let page = search(&journal, &ids, "#412", None, Some(50))
+                .await
+                .unwrap();
+            assert_eq!(page.hits.len(), 51);
         }
 
         #[tokio::test]
