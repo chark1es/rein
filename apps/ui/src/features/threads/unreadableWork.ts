@@ -61,7 +61,7 @@ function unlessStopped<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 function fileName(thread: DamagedThread): string {
   const title = (thread.title ?? "")
     // biome-ignore lint/suspicious/noControlCharactersInRegex: no file name may hold them
-    .replace(/[\u0000-\u001f\\/:*?"<>|]+/g, " ")
+    .replace(/[\s\u0000-\u001f\\/:*?"<>|]+/g, " ")
     .trim()
     .slice(0, 80)
     .trim();
@@ -100,6 +100,7 @@ export async function readExport(
       }),
       signal,
     );
+    // i18n-ignore-next-line: the rows of a JSON file, not a list a person reads
     const rows = page.events.map((event: SeqEvent) => JSON.stringify(event)).join(",\n");
     if (rows) {
       add(first ? "\n" : ",\n");

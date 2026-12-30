@@ -420,20 +420,42 @@ sweepOrSkip("layout shifts", { concurrent: true, timeout: LONGEST_MS }, () => {
     }));
 
   // The number comes with a computer's answer, long after the list is drawn (ADR-302).
-  for (const { name, viewport, held } of [
-    { name: "a sidebar with free room", viewport: DESKTOP, held: ".q-side .q-row, .q-shelf" },
+  for (const { name, viewport, held, stands } of [
+    {
+      name: "a sidebar with free room",
+      viewport: { width: 1280, height: 1000 },
+      held: ".q-inbox [data-thread-id], .q-shelf",
+      stands: ".q-unreadable-room",
+    },
     {
       name: "a full sidebar",
       viewport: { width: 1280, height: 360 },
-      held: ".q-side .q-row, .q-shelf",
+      held: ".q-inbox [data-thread-id], .q-shelf",
+      stands: ".q-unreadable-end",
     },
-    { name: "the phone's inbox", viewport: PHONE, held: ".q-row, .q-ph-shelf, .q-ph-fab" },
+    {
+      name: "the phone's inbox",
+      viewport: PHONE,
+      held: ".q-inbox [data-thread-id], .q-ph-shelf, .q-ph-fab",
+      stands: ".q-ph-fab-gap",
+    },
   ]) {
     it(`moves nothing in ${name} when some conversations could not be read`, () =>
       onPage(
         "/",
         async (page) => {
-          await page.locator(held).first().waitFor({ timeout: 15_000 });
+          // The threads themselves: a skeleton has rows too, and no line. Their list
+          // names no number, so one that came later would take the line away again.
+          await settle(page, ".q-inbox [data-thread-id]");
+          await inApp(
+            page,
+            `for (let tries = 0; tries < 200; tries++) {
+              const now = store.getState();
+              if (now.connection.status === "online" && now.lastSyncAt !== null && !now.loadingThreads) return;
+              await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+            throw new Error("the list was never read");`,
+          );
           await settle(page, held);
           const before = await places(page, held);
           expect(before.length).toBeGreaterThan(1);
@@ -445,6 +467,7 @@ sweepOrSkip("layout shifts", { concurrent: true, timeout: LONGEST_MS }, () => {
             );
           await count(1);
           expect(await page.locator(".q-unreadable").count()).toBe(1);
+          expect(await page.locator(`${stands} > .q-unreadable`).count()).toBe(1);
           expect(await places(page, held)).toEqual(before);
           const [line] = await places(page, ".q-unreadable");
           await count(1200);

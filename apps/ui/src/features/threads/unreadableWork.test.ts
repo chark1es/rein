@@ -47,8 +47,14 @@ const text = (file: File) =>
   });
 
 beforeAll(() => ensureNamespaces(["dialogs"]));
-beforeEach(() => fake.request.mockReset());
-afterEach(() => fake.retryThreadList.mockClear());
+// In braces: a function that `beforeEach` returns is called after the test, and
+// `mockReset` returns the mock.
+beforeEach(() => {
+  fake.request.mockReset();
+});
+afterEach(() => {
+  fake.retryThreadList.mockClear();
+});
 
 describe("exporting a conversation that could not be read (ADR-302)", () => {
   it("puts every page into one file, and counts the rows that are not in it", async () => {
