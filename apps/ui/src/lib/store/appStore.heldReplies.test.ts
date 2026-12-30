@@ -132,7 +132,7 @@ async function openWindow() {
 }
 
 /** Long enough for whatever is going to be sent to be sent. */
-const settled = () => new Promise((resolve) => setTimeout(resolve, 50));
+const settled = () => new Promise((resolve) => setTimeout(resolve, 100));
 
 /** A reply an earlier run of the app left waiting. */
 function keep(reply: Record<string, unknown> = {}): void {
