@@ -20406,19 +20406,43 @@ impl Inner {
         }
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            // A title job takes a place before it starts its model call, so a
-            // burst runs a few at a time next to the agents themselves, and
-            // the call's own timeout starts only once it really runs.
-            let result = if service.titles_enabled().await {
-                let _place = inner.title_places.acquire().await.ok();
-                rein_harness::agent_process::in_family(
-                    thread_id.to_string(),
-                    service.thread_title(&prompt, &workspace, harness),
-                )
-                .await
-            } else {
-                Err(TextGenerationError::Disabled)
-            };
+            // Automatic titles alone share a deadline for waiting, calls
+            // and backoff. Only the typed timeout is unambiguously transient.
+            // A provider refusal may be quota, authentication or policy.
+            let result = tokio::time::timeout(Duration::from_secs(45), async {
+                for delay in [0, 250, 1000] {
+                    if delay != 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    let Ok(_place) = inner.title_places.acquire().await else {
+                        return Err(TextGenerationError::Disabled);
+                    };
+                    if inner.closed.load(Ordering::Relaxed) || !service.titles_enabled().await {
+                        return Err(TextGenerationError::Disabled);
+                    }
+                    let Ok(handle) = inner.handle(&thread_id).await else {
+                        return Err(TextGenerationError::Disabled);
+                    };
+                    {
+                        let record = handle.read().await;
+                        if record.closed || record.meta.title_source != TitleSource::Prompt {
+                            return Err(TextGenerationError::Disabled);
+                        }
+                    }
+                    let result = rein_harness::agent_process::in_family(
+                        thread_id.to_string(),
+                        service.thread_title(&prompt, &workspace, harness),
+                    )
+                    .await;
+                    if !matches!(result, Err(TextGenerationError::Timeout)) {
+                        return result;
+                    }
+                    // The place drops before the next delay.
+                }
+                Err(TextGenerationError::Timeout)
+            })
+            .await
+            .unwrap_or(Err(TextGenerationError::Timeout));
             match result {
                 Ok(title) => {
                     inner.apply_generated_title(&thread_id, title).await;
@@ -42472,6 +42496,48 @@ mod tests {
             }
         }
         assert!(saw_generated, "the generated title is a normal upsert");
+    }
+
+    #[tokio::test]
+    async fn only_an_automatic_timeout_gets_another_attempt() {
+        struct Once(std::sync::atomic::AtomicUsize, TextGenerationError);
+        #[async_trait::async_trait]
+        impl TextGeneration for Once {
+            async fn thread_title(
+                &self,
+                _: &str,
+                _: &str,
+                _: HarnessKind,
+            ) -> Result<String, TextGenerationError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(self.1.clone())
+                } else {
+                    Ok("Recovered".into())
+                }
+            }
+        }
+        for (error, calls) in [
+            (TextGenerationError::Timeout, 2),
+            (TextGenerationError::Unauthorized, 1),
+            (TextGenerationError::Provider("quota".into()), 1),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let host = HostId::new("titles");
+            let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+            let backend = Arc::new(Once(Default::default(), error));
+            manager.set_text_generation(backend.clone());
+            let thread = manager
+                .create_thread(new_thread(host, workspace.path(), "Original"))
+                .await
+                .unwrap();
+            manager.inner.wait_for_titles().await;
+            assert_eq!(backend.0.load(Ordering::SeqCst), calls);
+            assert_eq!(
+                manager.thread_meta(&thread.thread_id).await.unwrap().title,
+                if calls == 2 { "Recovered" } else { "Original" }
+            );
+            manager.shutdown().await;
+        }
     }
 
     #[tokio::test]
