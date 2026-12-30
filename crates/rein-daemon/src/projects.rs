@@ -1367,8 +1367,7 @@ enum Occupant {
         existed: bool,
     },
     Same(same_file::Handle),
-    /// This repository's `.git` with no commit: what a clone killed
-    /// part-way leaves.
+    /// A checkout still marked incomplete, or without a commit.
     Partial,
     Other,
 }
@@ -2291,7 +2290,10 @@ mod tests {
         std::fs::create_dir_all(&origin).unwrap();
         std::fs::write(origin.join(".gitattributes"), "zz.txt filter=hold\n").unwrap();
         std::fs::write(origin.join("zz.txt"), "last").unwrap();
-        assert!(origin_repo(&origin));
+        if !origin_repo(&origin) {
+            eprintln!("git is not available; skipping the clone test");
+            return;
+        }
         // The filter stops the real checkout after README.md, before the
         // index is published. Only the child sees this Git configuration.
         let config = data.path().join("config");
@@ -2303,6 +2305,7 @@ mod tests {
         let mut projects = service(data.path(), home.path());
         projects.clone_config = Some(config);
         let projects = Arc::new(projects);
+        let mut events = projects.subscribe_clones();
         let url = format!("file://{}", origin.display());
         let started = projects
             .start_clone(&url, None, Some("api"), None, None)
@@ -2316,7 +2319,8 @@ mod tests {
         })
         .await
         .expect("checkout reached the holding filter");
-        let stopped = projects.cancel_clone(&started.clone_id).await.unwrap();
+        projects.cancel_clone(&started.clone_id).await.unwrap();
+        let stopped = until_ended(&mut events, &started.clone_id).await;
         assert_eq!(stopped.state, CloneState::Cancelled);
         assert!(stopped.error.unwrap().message.contains(&started.path));
         assert!(path.join("README.md").is_file());

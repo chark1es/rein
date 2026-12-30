@@ -166,8 +166,8 @@ pub fn overall_percent(stage: CloneStage, percent: Option<u8>) -> Option<u8> {
 /// Runs `git clone --progress -- <url> <target>` in `parent`.
 ///
 /// `on_tick` sees each progress line and stall change. Setting `cancel` to
-/// true stops git and every process it started. The caller removes a partial
-/// folder; git cannot tidy up after it is killed.
+/// true stops git and every process it started. The caller decides which
+/// marked metadata can be removed once Git stops.
 #[cfg_attr(test, allow(clippy::too_many_arguments))]
 pub async fn run(
     parent: &Path,
