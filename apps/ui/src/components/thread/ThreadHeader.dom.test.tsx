@@ -369,7 +369,8 @@ describe("ThreadHeader while an approval waits (ADR-299)", () => {
     return [...header.querySelectorAll<HTMLElement>("button, .q-th-state")].map((node) =>
       node.classList.contains("q-th-state")
         ? "state"
-        : (node.getAttribute("aria-label") ??
+        : // The sidebar's button also says how many threads wait; that is not its place.
+          (node.getAttribute("aria-label")?.replace(/^(Show sidebar)\b.*/, "$1") ??
             (node.classList.contains("main") ? "git" : node.textContent)) ||
           "button",
     );

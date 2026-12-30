@@ -690,6 +690,9 @@ function ComputerForges({ computer }: { computer: string }) {
     linear: null,
   });
   const [loading, setLoading] = useState(true);
+  // Whether the first read ended, either way: until then nobody knows how long
+  // the table is, so what stands under it waits (ADR-299).
+  const [answered, setAnswered] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [removing, setRemoving] = useState<ForgeAccount | null>(null);
@@ -758,11 +761,13 @@ function ComputerForges({ computer }: { computer: string }) {
         setData(result);
         setError(null);
         setLoading(false);
+        setAnswered(true);
       })
       .catch((cause: unknown) => {
         if (cancelled) return;
         setError(cause instanceof Error ? cause.message : String(cause));
         setLoading(false);
+        setAnswered(true);
       });
     return () => {
       cancelled = true;
@@ -830,12 +835,6 @@ function ComputerForges({ computer }: { computer: string }) {
 
   return (
     <>
-      {error ? (
-        <div className="q-group">
-          <p className="q-warn">{error}</p>
-        </div>
-      ) : null}
-
       <div className="q-group">
         <div className="q-group-head">
           <h2>{t("forges.accounts")}</h2>
@@ -846,66 +845,72 @@ function ComputerForges({ computer }: { computer: string }) {
             failed={error !== null}
           />
         </div>
-        {loading ? (
+        {error ? <p className="q-warn">{error}</p> : null}
+        {/* A refresh keeps the table it had until the new one is there. */}
+        {!answered ? (
           <AccountsTableSkeleton label={t("common:loading")} />
-        ) : (
+        ) : error && data.accounts.length === 0 ? null : (
           <AccountsTable accounts={data.accounts} onRemove={setRemoving} />
         )}
       </div>
 
-      <AddAccountForm
-        forge={tokenForge}
-        setForge={setTokenForge}
-        cafeBase={cafeBase}
-        setCafeBase={setCafeBase}
-        onAdded={load}
-        repositories={repositories}
-        forges={tokenForges}
-      />
+      {answered ? (
+        <>
+          <AddAccountForm
+            forge={tokenForge}
+            setForge={setTokenForge}
+            cafeBase={cafeBase}
+            setCafeBase={setCafeBase}
+            onAdded={load}
+            repositories={repositories}
+            forges={tokenForges}
+          />
 
-      <div className="q-group">
-        <h2>{t("forges.import.title")}</h2>
-        <div className="q-field q-field-auto">
-          <div className="lab">
-            <div className="s">{t("forges.import.hint")}</div>
-            {importClis.some(({ forge }) => forge === "cursor_origin") ? (
-              <div className="s">{t("forges.import.originHint")}</div>
-            ) : null}
-          </div>
-          <div className="ctl flex-wrap">
-            {importClis.map(({ forge, cli }) => (
-              <span key={forge} className="inline-flex items-center gap-2">
-                {forge === "gitcafe" && tokenForge !== "gitcafe" ? (
-                  <ChipSelect
-                    label={t("forges.import.cafeHost")}
-                    value={cafeBase}
-                    options={CAFE_HOSTS}
-                    onChange={setCafeBase}
-                    disabled={importing}
-                  />
+          <div className="q-group">
+            <h2>{t("forges.import.title")}</h2>
+            <div className="q-field q-field-auto">
+              <div className="lab">
+                <div className="s">{t("forges.import.hint")}</div>
+                {importClis.some(({ forge }) => forge === "cursor_origin") ? (
+                  <div className="s">{t("forges.import.originHint")}</div>
                 ) : null}
-                <button
-                  type="button"
-                  className="q-btn secondary"
-                  disabled={importing}
-                  onClick={() => setImportForge(forge)}
-                >
-                  {forge === "cursor_origin"
-                    ? t("forges.import.connectOrigin")
-                    : t("forges.import.from", { cli })}
-                </button>
-              </span>
-            ))}
+              </div>
+              <div className="ctl flex-wrap">
+                {importClis.map(({ forge, cli }) => (
+                  <span key={forge} className="inline-flex items-center gap-2">
+                    {forge === "gitcafe" && tokenForge !== "gitcafe" ? (
+                      <ChipSelect
+                        label={t("forges.import.cafeHost")}
+                        value={cafeBase}
+                        options={CAFE_HOSTS}
+                        onChange={setCafeBase}
+                        disabled={importing}
+                      />
+                    ) : null}
+                    <button
+                      type="button"
+                      className="q-btn secondary"
+                      disabled={importing}
+                      onClick={() => setImportForge(forge)}
+                    >
+                      {forge === "cursor_origin"
+                        ? t("forges.import.connectOrigin")
+                        : t("forges.import.from", { cli })}
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
           </div>
-        </div>
-      </div>
 
-      {deviceFlow ? <DeviceFlow baseUrl={DEFAULT_BASE.github} onComplete={load} /> : null}
+          {deviceFlow ? <DeviceFlow baseUrl={DEFAULT_BASE.github} onComplete={load} /> : null}
 
-      <div className="q-group">
-        <h2>{t("forges.leastPrivilege")}</h2>
-        <p className="desc">{t("forges.leastPrivilegeHint")}</p>
-      </div>
+          <div className="q-group">
+            <h2>{t("forges.leastPrivilege")}</h2>
+            <p className="desc">{t("forges.leastPrivilegeHint")}</p>
+          </div>
+        </>
+      ) : null}
 
       <ConfirmDialog
         open={removing !== null}

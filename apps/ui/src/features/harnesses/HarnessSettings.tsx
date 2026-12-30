@@ -43,7 +43,13 @@ import {
   PopoverTitle,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
+import {
+  heldProps,
+  LoadingAnnouncement,
+  LoadingState,
+  Skeleton,
+  SkeletonFields,
+} from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { frontSkip, useReachInputs } from "@/features/remote/machineReach";
 import { useRemote } from "@/features/remote/remoteStore";
@@ -1004,6 +1010,41 @@ function MachineHarnessRow({
   );
 }
 
+/** The agents every computer lists, each up to date, as most answers say. */
+const HELD_HARNESSES = (["claude_code", "codex", "opencode", "antigravity"] as const).map(
+  (harness): HarnessVersionInfo => ({
+    harness,
+    installed: "0.0.0",
+    latest: "0.0.0",
+    update_available: false,
+    method: { kind: "unavailable" },
+    path: null,
+  }),
+);
+const HELD_SOURCE: RowSource = {
+  updating: false,
+  output: undefined,
+  result: undefined,
+  allowed: false,
+  online: false,
+  update: () => undefined,
+};
+
+/** The rows themselves, their versions as bars, while a computer is asked. */
+function HeldHarnesses() {
+  const { t } = useTranslation("common");
+  return (
+    <>
+      <LoadingAnnouncement label={t("loading")} />
+      <div {...heldProps(true)}>
+        {HELD_HARNESSES.map((row) => (
+          <HarnessRow key={row.harness} row={row} source={HELD_SOURCE} />
+        ))}
+      </div>
+    </>
+  );
+}
+
 /**
  * Another machine on the account: its providers through a session of its
  * own, or why it is not asked. Only versions, updates and their log: setup
@@ -1027,11 +1068,7 @@ function OtherMachineGroup({
   if (skip !== null) {
     body = <p className="q-muted">{t(`harnesses.machines.skip.${skip}`)}</p>;
   } else if (!entry || (entry.phase === "connecting" && entry.rows.length === 0)) {
-    body = (
-      <LoadingState label={t("common:loading")}>
-        <SkeletonFields rows={3} />
-      </LoadingState>
-    );
+    body = <HeldHarnesses />;
   } else if (entry.phase === "connecting") {
     // Asked again: the rows it last read stay until it answers.
     body = (
@@ -1092,16 +1129,16 @@ function OtherMachineGroup({
         <h2>{titled ? machine.name : t("harnesses.cliVersions")}</h2>
         {reachable ? (
           <div className="q-harness-head">
-            <RefreshButton
-              label={t("harnesses.checkAgain")}
-              disabled={entry.loading}
-              onRefresh={() => loadMachine(machine.id)}
-            />
             <UpdateAllButton
               updatable={updatable}
               running={entry.updatingAll}
               disabled={!entry.online}
               onClick={() => void updateAllOnMachine(machine.id)}
+            />
+            <RefreshButton
+              label={t("harnesses.checkAgain")}
+              disabled={entry.loading}
+              onRefresh={() => loadMachine(machine.id)}
             />
           </div>
         ) : null}
@@ -1151,19 +1188,18 @@ function EveryMachineField({ frontName }: { frontName: string | null }) {
         </div>
       </div>
       <div className="ctl">
-        {plan.count > 0 || everywhere || plan.checking ? (
-          <button
-            type="button"
-            className="q-btn secondary"
-            disabled={everywhere || plan.checking || plan.count === 0}
-            onClick={() => void updateEverywhere()}
-          >
-            <SwapLabel
-              labels={[t("harnesses.machines.updateEverywhere"), t("harnesses.updating")]}
-              on={everywhere}
-            />
-          </button>
-        ) : null}
+        {/* Always there, and off with nothing to update: it is known late. */}
+        <button
+          type="button"
+          className="q-btn secondary"
+          disabled={everywhere || plan.checking || plan.count === 0}
+          onClick={() => void updateEverywhere()}
+        >
+          <SwapLabel
+            labels={[t("harnesses.machines.updateEverywhere"), t("harnesses.updating")]}
+            on={everywhere}
+          />
+        </button>
       </div>
     </div>
   );
@@ -1330,9 +1366,7 @@ function ClientVersions({ computer }: { computer: string }) {
         </div>
       </div>
       {!loaded ? (
-        <LoadingState label={t("common:loading")}>
-          <SkeletonFields rows={4} />
-        </LoadingState>
+        <HeldHarnesses />
       ) : error ? (
         <p className="q-muted">{error.message}</p>
       ) : (
@@ -1370,16 +1404,16 @@ function FrontVersions({
         <h2>{t("harnesses.cliVersions")}</h2>
         <div className="q-harness-head">
           {/* Always offered: a front that could not be read is asked afresh. */}
-          <RefreshButton
-            label={t("harnesses.checkAgain")}
-            disabled={front?.loading === true}
-            onRefresh={() => loadMachine(key)}
-          />
           <UpdateAllButton
             updatable={updatable}
             running={front?.updatingAll === true}
             disabled={!frontOnline || skip !== null}
             onClick={() => void updateAllOnMachine(key)}
+          />
+          <RefreshButton
+            label={t("harnesses.checkAgain")}
+            disabled={front?.loading === true}
+            onRefresh={() => loadMachine(key)}
           />
         </div>
       </div>
@@ -1393,9 +1427,7 @@ function FrontVersions({
         </p>
       ) : null}
       {!front || (front.phase === "connecting" && rows.length === 0) ? (
-        <LoadingState label={t("common:loading")}>
-          <SkeletonFields rows={4} />
-        </LoadingState>
+        <HeldHarnesses />
       ) : front.phase === "connecting" ? (
         rows.map(frontRow)
       ) : front.phase === "failed" || front.phase === "unreachable" ? (

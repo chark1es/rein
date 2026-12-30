@@ -1694,6 +1694,8 @@ describe("settings an administrator locks", () => {
     const orion = daemon("orion", lifecycle({ auto_settle_after_days: 7 }));
     renderOpen(<AutoSettleSettings />);
     const days = (await screen.findByLabelText("Days before settling")) as HTMLInputElement;
+    // Past the stand-in values drawn while the computers are asked.
+    await waitFor(() => expect(days.closest("[data-held]")).toBeNull());
     await waitFor(() => expect(days.value).toBe("7"));
     expect(days.disabled).toBe(false);
     await screen.findByText(/^atlas doesn’t let this device change this/);

@@ -18,6 +18,7 @@ import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common/EmptyState";
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
 import { PhoneBackBar, PhoneThreadBar } from "@/components/shell/PhoneBack";
+import { PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import {
   ThreadLoadClockProvider,
   ThreadLoadingSkeleton,
@@ -679,8 +680,18 @@ export function TerminalPanel(props: ComponentProps<typeof terminal.current>) {
 /** Settings, any section; its code loads when Settings first opens. */
 export function SettingsPage(props: { section?: string | undefined }) {
   const { t } = useTranslation("sidebar");
+  // The page's own way back on a phone (SettingsPage.tsx), so its title does not
+  // drop by a nav bar when the code arrives.
+  const bar = useIsPhone() && props.section !== undefined && props.section !== "hosts";
   const frame = (body: ReactNode) => (
     <main className="q-main" aria-label={t("footer.settings")}>
+      {bar ? (
+        <div className="q-ph-nav">
+          <PhoneSettingsBack />
+          <span className="ttl" />
+          <span />
+        </div>
+      ) : null}
       {body}
     </main>
   );
