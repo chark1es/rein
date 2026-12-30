@@ -3459,6 +3459,42 @@ describe("the send outbox (ADR-093)", () => {
     expect(lastToast()?.description).toContain("Retry sends it");
   });
 
+  it("leaves a message to its own answer that was on its way when it gave up", async () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage();
+    storage.setItem("rein.heldReplies.v1.host.other_thread.c_other", "{}");
+    let isLost = false;
+    setHeldReplyStorageForTests({
+      ...storage,
+      getItem: (key) => {
+        if (key.includes("other_thread")) throw new Error("the disk is busy");
+        return storage.getItem(key);
+      },
+      get length(): number {
+        if (isLost) throw new Error("the disk is gone");
+        return storage.length;
+      },
+    });
+    let answer: (value: unknown) => void = () => undefined;
+    fake.request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    restoreHeldReplies();
+    const sending = sendMessage(threadId, "on its way");
+    await settle();
+    expect(sends()).toHaveLength(1);
+    isLost = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(lastToast()?.title).toBe("Messages kept on this device can’t be read.");
+    expect(pending()).toMatchObject([{ text: "on its way", sending: true }]);
+    expect(pending()[0]?.unsent).not.toBe(true);
+    answer(accepted);
+    expect(await sending).toBe("sent");
+  });
+
   it("knows its own waiting message by its id, never by its words (ADR-325)", async () => {
     fake.request.mockImplementationOnce(async () => {
       setConnection("offline");

@@ -8765,6 +8765,8 @@ type OutboxEntry = {
    * while the daemon does not know yet whether the agent read it.
    */
   arrived?: (() => void) | undefined;
+  /** An attempt is out, and its answer decides. */
+  inFlight?: boolean;
 };
 
 /** What one attempt learned. */
@@ -9157,7 +9159,9 @@ async function answerOrArrival(
   const arrival = new Promise<null>((resolve) => {
     if (!entry.steer) entry.arrived = () => resolve(null);
   });
+  entry.inFlight = true;
   const attempt = await Promise.race([attemptSend(entry, deduplicates), arrival]);
+  entry.inFlight = false;
   entry.arrived = undefined;
   return attempt;
 }
@@ -9931,7 +9935,10 @@ function wakeRecovery(): void {
  * kept as Not sent, for the person to decide. What they write from now on goes.
  */
 function stopAfterUnread(threadId: ThreadId | null): void {
-  const behind = outbox.filter((entry) => threadId === null || entry.threadId === threadId);
+  // One on its way already waits for its own answer.
+  const behind = outbox.filter(
+    (entry) => !entry.inFlight && (threadId === null || entry.threadId === threadId),
+  );
   for (const entry of behind) {
     report(entry, "queued");
     const deduplicates = outboxClient(entry.machine)?.clientMessageIds ?? false;

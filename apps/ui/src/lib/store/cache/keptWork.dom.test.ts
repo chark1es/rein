@@ -589,6 +589,18 @@ describe("work kept on this device", () => {
     expect(stored()).toEqual(["typed since"]);
   });
 
+  it("lets no window send a reply again that a daemon has, whichever one discards it", async () => {
+    const [one, two, three] = [await openPage(), await openPage(), await openPage()];
+    await one.endReply("c_has", "accepted");
+    await two.endReply("c_has", "discarded");
+    await three.reviveReply("c_has");
+    expect(await three.mayReplyGo("c_has", true)).toBe("over");
+    // One that was only discarded can be asked for again.
+    await one.endReply("c_not", "discarded");
+    await three.reviveReply("c_not");
+    expect(await three.mayReplyGo("c_not", true)).toBe("mine");
+  });
+
   it("keeps a reply's claim for as long as the reply", async () => {
     const page = await openPage();
     expect(await page.mayReplyGo("c_1", true)).toBe("mine");

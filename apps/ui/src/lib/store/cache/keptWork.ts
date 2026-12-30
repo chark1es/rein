@@ -677,7 +677,14 @@ export async function endReply(id: string, how: "discarded" | "accepted"): Promi
     over: true,
     ...(how === "accepted" ? { accepted: true } : {}),
   };
-  await inTurn(({ backend }) => backend.put("workIndex", row)).catch(() => undefined);
+  await inTurn(({ backend }) =>
+    backend.change("workIndex", (rows) => {
+      // A window that did not hear of the answer discards its row: a daemon has it still.
+      const there = claims(rows).find(({ key }) => key === row.key);
+      if (there?.accepted && !row.accepted) return null;
+      return { put: [{ store: "workIndex", row }] };
+    }),
+  ).catch(() => undefined);
 }
 
 /** Whether {@link endReply} was called for it. False where storage does not say. */
