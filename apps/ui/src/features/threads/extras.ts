@@ -12,6 +12,7 @@ import { useSyncExternalStore } from "react";
 
 import { loadProjects } from "@/features/projects/store";
 import type { ThreadId, ThreadSummary } from "@/gen";
+import { outcomeUnknown } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -19,6 +20,7 @@ import {
   getClient,
   getState,
   inThreadTurn,
+  newStartId,
   sliceFor,
   threadTarget,
   upsertThreadOn,
@@ -177,10 +179,25 @@ export async function turnChatIntoProject(threadId: ThreadId): Promise<boolean> 
   }
 }
 
+/** A side question whose answer was lost: what was asked, to ask exactly that again. */
+type AskedQuestion = { readonly startId: string; readonly turnId: string | null };
+/** By computer, thread and question; what the daemon says takes it out (ADR-325). */
+const unanswered = new Map<string, AskedQuestion>();
+const UNANSWERED_MAX = 50;
+
+/** Whether the daemon said no, and not only that it does not know: then nothing was started. */
+function isRefusal(error: unknown): boolean {
+  return !outcomeUnknown(error) && toProtoError(error).code !== "internal";
+}
+
 /**
  * Starts a side chat on `threadId` at `turnId` and returns the new side
  * chat's id, or `null` when the daemon refused. With no `turnId` (the
  * transcript is not loaded here) the daemon picks the latest finished turn.
+ *
+ * Each question has an id of its own where the daemon joins repeats. When the
+ * answer is lost, the same question asked again is that one, with the turn it was
+ * first asked at, and gets the side chat it may have started already.
  */
 export async function startSideChat(
   threadId: ThreadId,
@@ -189,18 +206,32 @@ export async function startSideChat(
 ): Promise<ThreadId | null> {
   const trimmed = question.trim();
   if (!trimmed) return null;
+  let place: string | null = null;
   try {
     const { key, threadId: own, client } = target(threadId);
+    let asked: AskedQuestion | undefined;
+    if (client.sideChatStartIds) {
+      place = JSON.stringify([key, own, trimmed]);
+      asked = unanswered.get(place) ?? { startId: newStartId(), turnId };
+      unanswered.set(place, asked);
+      const oldest = unanswered.keys().next().value;
+      if (unanswered.size > UNANSWERED_MAX && oldest !== undefined) unanswered.delete(oldest);
+    }
+    const from = asked ? asked.turnId : turnId;
     const response = await client.request({
       type: "start_side_chat",
+      ...(asked ? { start_id: asked.startId } : {}),
       thread_id: own,
-      ...(turnId ? { turn_id: turnId } : {}),
+      ...(from ? { turn_id: from } : {}),
       question: trimmed,
     });
+    if (place !== null) unanswered.delete(place);
     if (response.type !== "thread_forked") return null;
-    upsert(key, response.summary);
+    // One that is in the list by now came by itself, and is newer than this answer.
+    if (!sliceFor(key)?.threads[response.thread_id]) upsert(key, response.summary);
     return sameForm(threadId, key, response.thread_id);
   } catch (error) {
+    if (place !== null && isRefusal(error)) unanswered.delete(place);
     failed(i18n.t("sidebar:extras.sideChatFailed"), error);
     return null;
   }

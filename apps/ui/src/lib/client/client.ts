@@ -984,7 +984,8 @@ export function sentOnce(body: ClientRequest): boolean {
  * Requests that are safe to send a second time: the reads `repeatable.ts`
  * names, a thread start that carries a start id (the daemon runs one start id
  * once, ADR-062), a message that carries a client message id when the daemon
- * deduplicates them (`hello.client_message_ids`, ADR-093), and, only to a
+ * deduplicates them (`hello.client_message_ids`, ADR-093), a side question under its
+ * start id when the daemon joins repeats (`hello.side_chat_start_ids`), and, only to a
  * daemon that reports `hello.idempotent_actions`, the thread actions, a Stop
  * that names the turn it meant and an approval answer, each sent wrapped in
  * `once` (ADR-210). An older daemon would apply a second copy on top of a
@@ -995,9 +996,11 @@ export function isIdempotent(
   body: ClientRequest,
   clientMessageIds: boolean,
   idempotentActions = false,
+  sideChatStartIds = false,
 ): boolean {
   if (body.type === "create_thread") return body.start_id !== undefined;
   if (body.type === "send_message") return clientMessageIds && body.client_message_id !== undefined;
+  if (body.type === "start_side_chat") return sideChatStartIds && body.start_id !== undefined;
   // A Stop that names no turn could stop the next one, or end a wait.
   if (body.type === "interrupt") return idempotentActions && body.turn_id !== undefined;
   if (ONCE_ACTIONS.has(body.type)) return idempotentActions;
@@ -1599,6 +1602,8 @@ export class ReinClient {
   private scheduleFiltersSupported = false;
   private restartQuestionsSupported = false;
   private queueRevisionsSupported = false;
+  private sideChatStartIdsSupported = false;
+  private damagedCountsSupported = false;
   private scheduleRevisionSupported = false;
   private projectOverrideFieldsSupported = false;
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
@@ -2152,6 +2157,11 @@ export class ReinClient {
     return this.queueRevisionsSupported;
   }
 
+  /** Whether a side question asked again under its id is asked once (ADR-325). */
+  get sideChatStartIds(): boolean {
+    return this.sideChatStartIdsSupported;
+  }
+
   get scheduleRevision(): boolean {
     return this.scheduleRevisionSupported;
   }
@@ -2461,7 +2471,12 @@ export class ReinClient {
     // bare to an older daemon could land twice.
     const actionId = sentOnce(body) && this.idempotentActionsSupported ? newActionId() : undefined;
     const resendable = () =>
-      isIdempotent(body, this.clientMessageIdsSupported, this.idempotentActionsSupported) &&
+      isIdempotent(
+        body,
+        this.clientMessageIdsSupported,
+        this.idempotentActionsSupported,
+        this.sideChatStartIdsSupported,
+      ) &&
       (!sentOnce(body) || actionId !== undefined);
     // The drop that cut off a copy already written. Whatever goes wrong after
     // it (a reconnect that never finishes, a socket that closes again before
@@ -2996,6 +3011,9 @@ export class ReinClient {
       this.scheduleFiltersSupported = hello.schedule_filters ?? false;
       this.restartQuestionsSupported = hello.restart_questions ?? false;
       this.queueRevisionsSupported = hello.queue_message_revisions ?? false;
+      this.sideChatStartIdsSupported = hello.side_chat_start_ids ?? false;
+      this.damagedCountsSupported =
+        (hello.thread_recovery ?? false) && (hello.thread_recovery_counts ?? false);
       this.scheduleRevisionSupported = hello.schedule_revision ?? false;
       this.projectOverrideFieldsSupported = hello.project_override_fields ?? false;
       this.pingSupported = hello.ping ?? false;
