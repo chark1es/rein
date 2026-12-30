@@ -469,6 +469,81 @@ describe("review comments kept on this device", () => {
     await vi.waitFor(() => expect(texts()).toEqual(["All of the new words"]), { timeout: 2_000 });
   });
 
+  describe("read by another window while their edit was half done, which then hears nothing", () => {
+    const half = "Half of the new words";
+    /** The other window has the half-done edit, and is not told of anything after it. */
+    async function deafWindow() {
+      await open();
+      const { id } = addReviewComment(input);
+      editReviewComment(id, half);
+      await settled();
+      vi.stubGlobal("BroadcastChannel", undefined);
+      const other = await otherWindow();
+      const edit = () => renderHook(() => other.useReviewEdit(id)).result.current;
+      expect(edit()).toBe(half);
+      return { id, other, edit };
+    }
+    const stored = () =>
+      [...(idb.rows("rein-kept-work", "work")?.values() ?? [])].map((row) => row.text);
+    const shown = (other: Awaited<ReturnType<typeof otherWindow>>) =>
+      other.listReviewComments(thread, HOST).map((comment) => comment.text);
+    /** Presses Send to agent in that window: what is told, and what would go. */
+    async function press(other: Awaited<ReturnType<typeof otherWindow>>) {
+      const claimed = await other.claimReviewComments(other.listReviewComments(thread, HOST));
+      const text = other.sendCommentsToDraft({
+        host: "host",
+        threadId: thread,
+        comments: claimed.mine,
+        read: () => "",
+        write: () => undefined,
+        remove: () => undefined,
+      });
+      return { changed: claimed.changed, text };
+    }
+
+    it.each([
+      ["saved", "All of the new words"],
+      ["given up", input.text],
+    ])("go as they are once it was %s", async (_how, text) => {
+      const { id, other, edit } = await deafWindow();
+      if (text !== input.text) updateReviewComment(id, text);
+      editReviewComment(id, null);
+      await vi.waitFor(() => expect(stored()).toEqual([text]), { timeout: 2_000 });
+      expect(await press(other)).toEqual({ changed: 1, text: "" });
+      await vi.waitFor(() => expect(edit()).toBeUndefined());
+      await vi.waitFor(() => expect(shown(other)).toEqual([text]));
+      const again = await press(other);
+      expect(again.text).toContain(`Comment: ${text}`);
+      expect(again.text).not.toContain(half);
+    });
+
+    it("keep what was typed there since", async () => {
+      const { id, other, edit } = await deafWindow();
+      updateReviewComment(id, "All of the new words");
+      editReviewComment(id, null);
+      await vi.waitFor(() => expect(stored()).toEqual(["All of the new words"]), {
+        timeout: 2_000,
+      });
+      other.editReviewComment(id, "Typed there");
+      expect(await press(other)).toEqual({ changed: 1, text: "" });
+      await vi.waitFor(() => expect(shown(other)).toEqual(["All of the new words"]));
+      expect((await press(other)).text).toContain("Comment: Typed there");
+      expect(edit()).toBe("Typed there");
+    });
+  });
+
+  it("show how their edit goes on where another window had read it, untouched", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    editReviewComment(id, "Half of it");
+    await settled();
+    const other = await otherWindow();
+    const edit = () => renderHook(() => other.useReviewEdit(id)).result.current;
+    expect(edit()).toBe("Half of it");
+    editReviewComment(id, "Half of it, and more");
+    await vi.waitFor(() => expect(edit()).toBe("Half of it, and more"), { timeout: 2_000 });
+  });
+
   it("being written go from the window they were begun in when another gives them up", async () => {
     await open();
     type("Begun here, and stored");

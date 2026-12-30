@@ -737,8 +737,8 @@ export type KeptEntry<T> = {
  * - `taken`: another window is handing it on right now.
  * - `gone`: it came to its end in another window ({@link KeptWork.end}), which was told
  *   to `onElsewhere`.
- * - `changed`: another window changed it, and nothing was changed here. This one
- *   shows those words in a moment.
+ * - `changed`: another window changed it or a part of it, and nothing was changed here.
+ *   This one shows those words in a moment.
  * - `unsure`: storage did not answer, or refused the claim, and another window can
  *   have the entry. It must not be handed on without asking the person.
  */
@@ -908,6 +908,9 @@ export function createKeptWork<T>(
     const whole = at && partOf?.(at.parts);
     return whole ? JSON.stringify([at.hostKey, kind, ...whole]) : null;
   };
+
+  /** The parts of an entry that this page read or wrote ({@link Options.partOf}). */
+  const partsHere = (key: string) => [...seen.keys()].filter((part) => wholeOf(part) === key);
 
   /** The entry came to its end elsewhere; what this page has of it is told so. */
   function ended(key: string, mark: Mark): void {
@@ -1256,6 +1259,12 @@ export function createKeptWork<T>(
               // Words of its own that could not be stored beside the other window's: those
               // stay that window's to claim.
               if (row && !isSeen(row)) return pending.has(key) ? "mine" : "changed";
+              // Nor is it as this window shows it where a part of it is another one by now.
+              const isStale = (part: string) => {
+                const there = all.find((each) => each.key === part);
+                return !pending.has(part) && !(there && isSeen(there));
+              };
+              if (row && partsHere(key).some(isStale)) return "changed";
               if (row) seen.set(key, { revision: row.revision, owner });
               // Without a row it ran out, or was never stored. Then nobody knows of it.
               if (row || shared.has(key)) given.put.push(key);
@@ -1284,7 +1293,12 @@ export function createKeptWork<T>(
       for (const [key, mark] of ends) ended(key, mark);
       // This window may not have been told: it shows what is there now, for the next press.
       for (const [place, key] of keys.entries()) {
-        if (answers[place] === "changed") void changedElsewhere(key).catch(() => undefined);
+        if (answers[place] !== "changed") continue;
+        // The parts first: one that is gone would else go in place of the new words.
+        for (const part of partsHere(key)) {
+          void changedElsewhere(part, true).catch(() => undefined);
+        }
+        void changedElsewhere(key).catch(() => undefined);
       }
       return answers;
     },

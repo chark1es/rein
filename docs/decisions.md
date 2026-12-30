@@ -23180,8 +23180,8 @@ covered only a browser tab, and not a process that is killed.
 | Added | a row for the comment; the one for its place goes | shows it, and empties a box that only held stored words, whichever window they were typed in |
 | Stored by both with the same words, as when its lines moved | the first one's row | takes that row for its own |
 | Its edit is opened, and nothing typed | nothing | nothing. If B changes the comment, the open edit in A shows the new words |
-| Its edit is typed | a row for the edit, and the comment's month starts anew | nothing. Its own edit of the same comment is not stored beside A's: B asks before it is left |
-| Its edit is saved | the comment's row, by its revision | shows the new words. An open edit stays only with words typed in B that are not stored. If nothing told it, its next claim says that the comment changed, and it reads it then |
+| Its edit is typed | a row for the edit, and the comment's month starts anew | nothing. A copy of A's edit that B had read, and nobody typed in there, goes on with it. An edit of B's own is not stored beside A's: B asks before it is left |
+| Its edit is saved | the comment's row, by its revision | shows the new words. An open edit stays only with words typed in B that are not stored. If nothing told it, its next claim says that the comment changed, and it reads the comment and its edit then. So it does where A only gave the edit up |
 | Claimed (Send to agent) | a mark: A has it, renewed every few seconds | hides the comment, unless its edit is open here. Can neither claim nor change it |
 | Claimed by both at once | the mark of the first one | is told that it is taken |
 | A's claim gets no answer | nothing, or a mark that A can use | nothing changes |
