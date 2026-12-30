@@ -4524,7 +4524,11 @@ describe("Suggested next prompt (ADR-143)", () => {
     expect(use.querySelector("kbd, svg")).toBeNull();
     expect(use.closest(".q-ph-pill")).toBeNull();
     // A screen reader hears about the button, not keys a phone lacks.
-    const live = view.container.querySelector("[aria-live='polite']")?.textContent ?? "";
+    // The permission mode has a region of its own in the phone's row, silent here.
+    const regions = [...view.container.querySelectorAll("[aria-live='polite']")];
+    const said = regions.map((region) => region.textContent ?? "").filter(Boolean);
+    expect(said).toHaveLength(1);
+    const live = said[0] ?? "";
     expect(live).toContain("Suggested next prompt: Run the full test suite");
     expect(live).toContain("Tap Use suggestion");
     expect(live).not.toContain("Tab");

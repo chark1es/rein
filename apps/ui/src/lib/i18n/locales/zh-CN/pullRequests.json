@@ -595,6 +595,8 @@
     "toolsFailed": "未能加载你可以在此更改的内容。",
     "draft": "草稿，尚未提交",
     "addToReview": "加入评审",
+    "notStored": "此设备的存储已满或不可用，因此评论未加入。请重试，或将其保留到关闭或重新加载 rein 为止。",
+    "keepForNow": "保留到重新加载",
     "commentOnLine": "评论第 {{line}} 行",
     "review": "评审",
     "reviewCount_other": "评审（{{count, number}} 条评论）",

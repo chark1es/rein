@@ -22800,3 +22800,57 @@ them also found the same faults in forms the source checks could not see.
 - The Commit dialog is as tall for one changed file as for many.
 - A sign-in button still gets wider once, when the relay says which provider it is for. Nobody knows the name before.
 - An app that never says its height appears 1.5 s after it has loaded.
+
+## ADR-319: What is on its way, refused or late never passes for done
+
+**Status:** accepted. Extends ADR-128, ADR-210, ADR-295, ADR-296, ADR-298, ADR-309 and ADR-310.
+
+### Context
+
+The work after the review of T3 Code was checked against the finished code, and a few findings turned out
+half done. A permission mode picked in a thread showed only after the round trip. A line comment closed its
+editor though the browser had refused to store it. A slow image opened over what had been opened since. A
+sidebar button kept the focus after Alt+Tab, and the header's button after it closed the right panel.
+
+### Decision
+
+- **A permission mode is shown as asked for, not as taken.** ADR-296 shows an action at the press as if it had
+  landed. For this one that could make somebody believe an agent asks before it runs commands when it does
+  not. So the control goes on naming the mode in force until the thread's summary has the other. It keeps its
+  width, as nothing in the footer moves by itself: the busy mark takes the icon's place and a dashed line goes
+  round it, for when nothing moves. The picked mode is named in the tip, for a screen reader, and in the menu
+  after an arrow. The answer alone is not enough, since another device may have changed the mode
+  since; four seconds after it the mark goes anyway. No store patch is made, so nothing else that reads the
+  mode sees a guess.
+- **A message is not held for that answer.** Both leave at the press on one connection, and the computer runs
+  a connection's requests one at a time, so the mode is applied or refused before the message is read. A mode
+  change is still never sent again (ADR-210). Holding the message would make each first message after a pick
+  wait a round trip. The cost is that a message sent before a refusal came back runs in the old mode, which may
+  be the looser one. That was so before; now the control at least never said otherwise.
+- **A line comment is saved or it is not.** `storedSetting` has `save` beside `update`: a change storage
+  refuses is not made in memory either. The editor stays open and says why. Where storage is blocked for good,
+  nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
+  it is left. That question now covers everything of a started review that is not stored.
+- **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
+  panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
+  viewer stays closed. What was closed meanwhile does not count.
+- **The thread's box takes the focus from a button that was only clicked** in two more moments: when the window
+  gets the focus back, and when the press closed the right panel. The rules are those of opening a thread, in
+  one function (`focusThreadBox`), which also stays off a selection of text or rows. A thread row, a tab and
+  whatever was reached with the keys keep the focus, because the next key may be for them. The browser focuses
+  the same element again when its window comes back, after a last key that was Alt or Cmd, so that focus does
+  not count as one made with the keys. The panel's older fallback to the box now follows the same rules, so
+  it no longer goes over an approval.
+- **Comments, commits and files of a pull request get no `content-visibility`.** It needs a height for what is
+  not drawn. Comments are Markdown with images, a file's lines wrap on a phone and hold drafted comments, and a
+  commit's second line can wrap. A jump to a file would land by guessed heights, and the page would move under
+  a reader who scrolls back up wherever the webview has no scroll anchoring. Files already mount 2,000 lines at
+  a time and parse only while unfolded.
+
+### Consequences
+
+- Where the control shows only a glyph, the mode in force is named by its tip and menu alone while a change is
+  on its way. The phone's one-row composer has no control, so there only the menu says it.
+- A comment kept until reload is also lost when another tab stores a change to a review, as any setting
+  storage refused is.
+- The forges' own trimming of a review's text, and a guest's, are the daemon's and stay as they are.

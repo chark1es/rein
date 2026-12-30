@@ -100,7 +100,7 @@ import type enCommands from "@/lib/i18n/locales/en/commands.json";
 import { isWorking } from "@/lib/inbox";
 import { commandName } from "@/lib/keybindingLabels";
 import type { CommandId } from "@/lib/keybindings";
-import { paletteScore } from "@/lib/palette";
+import { paletteScorer } from "@/lib/palette";
 import { recentThreads } from "@/lib/recentThreads";
 import { threadUrl } from "@/lib/router";
 import { askRowReveal } from "@/lib/rowReveal";
@@ -258,12 +258,13 @@ function paletteRow({
  */
 export function rankGroups(groups: PaletteGroup[], query: string): PaletteGroup[] {
   if (!query.trim()) return groups;
+  const scoreOf = paletteScorer(query);
   return groups
     .map((group) => {
       const kept = group.rows.filter((row) => row.preRanked);
       const shown = group.rows
         .filter((row) => !row.preRanked)
-        .map((row) => ({ row, score: paletteScore(row.value, query, row.keywords) }))
+        .map((row) => ({ row, score: scoreOf(row.value, row.keywords) }))
         .filter((entry) => entry.score > 0);
       const rows = [
         ...kept,

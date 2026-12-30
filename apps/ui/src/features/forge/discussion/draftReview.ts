@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
+import { leaveGuard } from "@/features/ide/leaveGuard";
 import type { ForgeDraftReviewVerdict, ForgeFileDiff, ForgeLineComment, ForgeRepoRef } from "@/gen";
 import { storedSetting } from "@/lib/storedSetting";
 import { sameCommit } from "../reads";
@@ -108,21 +109,35 @@ const setting = storedSetting<DraftReviews>({
   write: (value) => window.localStorage.setItem(REVIEWS_KEY, JSON.stringify(value)),
   onChange: () => {
     for (const listener of listeners) listener();
+    askBeforeLeaving(!setting.isStored());
   },
 });
+/** What storage refused is only here: the browser asks before the page goes. */
+const askBeforeLeaving = leaveGuard(() => !setting.save((reviews) => reviews));
 
 /** Test hook: reads storage again, as a new page would. */
 export const reloadReviews = () => setting.reload();
 
-function change(key: string, next: (review: DraftReview) => DraftReview): void {
-  setting.update(({ [key]: before, ...rest }) => {
+const changed =
+  (key: string, next: (review: DraftReview) => DraftReview) =>
+  ({ [key]: before, ...rest }: DraftReviews): DraftReviews => {
     const review = next(before ?? EMPTY);
     if (review.comments.length === 0 && review.summary === "") return rest;
     const kept = Object.entries(rest)
       .sort(([, a], [, b]) => b.at - a.at)
       .slice(0, MAX_REVIEWS - 1);
     return { ...Object.fromEntries(kept), [key]: { ...review, at: Date.now() } };
-  });
+  };
+
+function change(key: string, next: (review: DraftReview) => DraftReview): void {
+  setting.update(changed(key, next));
+}
+
+/** Writes a comment into the review. False, with nothing changed, when storage refuses it. */
+function write(key: string, forNow: boolean, next: (review: DraftReview) => DraftReview): boolean {
+  if (!forNow) return setting.save(changed(key, next));
+  change(key, next);
+  return true;
 }
 
 /**
@@ -199,10 +214,14 @@ function subscribe(listener: () => void) {
   };
 }
 
-/** What a line of the diff does with the comments on it. */
+/**
+ * What a line of the diff does with the comments on it. `add` and `edit`
+ * answer false when this device could not store the words: nothing is changed
+ * then. With `forNow` they are taken all the same, until the page goes.
+ */
 export type DraftLines = {
-  add: (comment: Omit<DraftComment, "id">) => void;
-  edit: (id: string, body: string) => void;
+  add: (comment: Omit<DraftComment, "id">, forNow?: boolean) => boolean;
+  edit: (id: string, body: string, forNow?: boolean) => boolean;
   remove: (id: string) => void;
 };
 
@@ -224,13 +243,13 @@ export function useDraftReview(pull: string, account?: string | null): ReviewDra
   );
   const lines = useMemo<DraftLines>(
     () => ({
-      add: (comment) =>
-        change(key, (before) => ({
+      add: (comment, forNow = false) =>
+        write(key, forNow, (before) => ({
           ...before,
           comments: [...before.comments, { ...comment, id: draftId() }],
         })),
-      edit: (id, body) =>
-        change(key, (before) => ({
+      edit: (id, body, forNow = false) =>
+        write(key, forNow, (before) => ({
           ...before,
           comments: before.comments.map((item) => (item.id === id ? { ...item, body } : item)),
         })),

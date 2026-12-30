@@ -16,6 +16,7 @@ import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { useTitlebarTint } from "@/components/common/MachineMark";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
+import { pressPanelToggle } from "@/components/panel/panelFocus";
 import { RenameThreadDialog } from "@/components/shell/lazyDialogs";
 import { preloadPanes, warmOn } from "@/components/shell/lazyPanes";
 import { SidebarReveal } from "@/components/shell/Sidebar";
@@ -55,14 +56,7 @@ import { absoluteDateTime } from "@/lib/format";
 import { formatRelativeTime } from "@/lib/i18n";
 import { isSettled, isWorking } from "@/lib/inbox";
 import { threadUrl } from "@/lib/router";
-import {
-  forkThread,
-  panelFits,
-  pushToast,
-  setView,
-  togglePanel,
-  useApp,
-} from "@/lib/store/appStore";
+import { forkThread, panelFits, pushToast, setView, useApp } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
 import { isWaiting, threadWaits, waitsPhrase } from "@/lib/waits";
@@ -156,7 +150,7 @@ export function ViewCluster({
           aria-label={t("header.rightPanel")}
           aria-pressed={panelOpen}
           {...panelCode}
-          onClick={togglePanel}
+          onClick={pressPanelToggle}
         >
           <PanelRightIcon className="q-icon" strokeWidth={1.5} aria-hidden />
         </button>

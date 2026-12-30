@@ -1305,6 +1305,10 @@ nothing else of the repository. A review started before rein kept its account is
 this account**. Removing the account in Settings removes them. As with other unsent text, an entry is
 dropped after 30 days, and only the newest 100 of each kind of store are kept.
 
+When this device's storage is full or blocked, a line comment, or a change to a drafted one, is not added: its editor
+stays open with the words and says why. Try again, or press **Keep until reload** to use it in this review anyway. A
+browser tab then asks before it is closed or reloaded, as it does for a review's summary that could not be stored.
+
 Turning a phone, or resizing the window past the phone layout, keeps the open pull request and its tab. The
 Issues page keeps its rows, filter, search, place and open issue in the same way. **New issue** sends nothing until
 this visit has read where the project files issues. For Linear and Jira it reads that again when you press **Create

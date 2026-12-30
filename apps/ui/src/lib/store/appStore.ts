@@ -7611,6 +7611,14 @@ export async function setThreadRuntimeMode(
   threadId: ThreadId,
   mode: RuntimeMode,
 ): Promise<boolean> {
+  if (!threadTarget(threadId).client) {
+    pushToast({
+      variant: "error",
+      title: i18n.t("shell:threadActions.mode", { host: threadHost(threadId) }),
+      description: i18n.t("shell:errors.notConnected.hint"),
+    });
+    return false;
+  }
   return runThreadAction(threadId, "mode", {
     type: "set_thread_runtime_mode",
     thread_id: threadId,

@@ -140,6 +140,7 @@
     "model": "Model",
     "permissions": "Permissions",
     "permissionMode": "Permission mode",
+    "changingTo": "Changing to {{mode}}…",
     "agentManagesMode": "{{mode}} · the agent manages its own mode.",
     "effort": "Reasoning effort",
     "speed": "Speed",

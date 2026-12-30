@@ -51,6 +51,7 @@ import { useRootFlag } from "@/hooks/use-root-flag";
 import { onLocalLink, takeLocalLink } from "@/lib/browserLinks";
 import { harnessLabel } from "@/lib/entities";
 import { chordKeys } from "@/lib/keybindings";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { setPanelTab, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { hostLabel, loopbackPort } from "./address";
@@ -480,6 +481,11 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
   };
 
   const onAddressKey = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (isImeKey(event)) {
+      // The Enter that confirms a word would send the form in WebKit.
+      if (event.key === "Enter") event.preventDefault();
+      return;
+    }
     if (event.key === "Escape") {
       setEditing(false);
       setAddressError(null);

@@ -25,6 +25,7 @@ import type { ServerBrowserTab, ServerBrowserView, ThreadSummary } from "@/gen";
 import { onLocalLink, takeLocalLink } from "@/lib/browserLinks";
 import { errorWords } from "@/lib/client/errors";
 import { harnessLabel } from "@/lib/entities";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { cn } from "@/lib/utils";
 import { hostLabel, normaliseAddress } from "./address";
 import { ServerTabScreen } from "./ServerTabScreen";
@@ -317,6 +318,10 @@ export function ServerBrowserPane({
               event.currentTarget.select();
             }}
             onBlur={() => setEditing(false)}
+            onKeyDown={(event) => {
+              // The Enter that confirms a word would send the form in WebKit.
+              if (event.key === "Enter" && isImeKey(event)) event.preventDefault();
+            }}
             onChange={(event) => {
               setAddress(event.target.value);
               setRefused(null);

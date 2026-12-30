@@ -137,6 +137,7 @@
     "model": "モデル",
     "permissions": "権限",
     "permissionMode": "権限モード",
+    "changingTo": "{{mode}}に変更中…",
     "agentManagesMode": "{{mode}} · モードはエージェント自身が管理します。",
     "effort": "推論の強度",
     "speed": "速度",

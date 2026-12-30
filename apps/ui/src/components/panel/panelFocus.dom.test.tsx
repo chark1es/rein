@@ -1,23 +1,24 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const store = vi.hoisted(() => ({
   ui: {
-    route: { kind: "thread" },
     previewExpanded: false,
-    layout: { panelOpen: true, view: "thread" },
+    layout: { panelOpen: true },
   },
-  composer: vi.fn(),
 }));
 vi.mock("@/lib/store/appStore", () => ({
   getState: () => ({ ui: store.ui }),
-  requestComposerFocus: store.composer,
+  togglePanel: () => {
+    store.ui.layout.panelOpen = !store.ui.layout.panelOpen;
+  },
 }));
 
-import { usePanelFocusReturn } from "./panelFocus";
+import { typeInto } from "@/features/composer/autofocus";
+import { pressPanelToggle, usePanelFocusReturn } from "./panelFocus";
 
 function Panel() {
   const ref = useRef<HTMLElement>(null);
@@ -32,18 +33,34 @@ function Panel() {
 const page = (open: boolean, box = true) => (
   <>
     {box ? <textarea aria-label="Box" /> : null}
+    <textarea aria-label="Message" />
     <button type="button">Elsewhere</button>
+    <button type="button" onClick={pressPanelToggle}>
+      Toggle
+    </button>
     {open ? <Panel /> : null}
   </>
 );
 const focus = (name: string) => act(() => screen.getByRole("button", { name }).focus());
 const box = () => screen.getByLabelText("Box");
+const message = () => screen.getByLabelText("Message");
 
+let waiting = false;
+let stop = () => {};
 beforeEach(() => {
-  store.composer.mockReset();
+  waiting = false;
   store.ui.layout.panelOpen = true;
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(pointer: fine)" }));
+  stop = typeInto(
+    () => message() as HTMLTextAreaElement,
+    () => waiting,
+  );
 });
-afterEach(cleanup);
+afterEach(() => {
+  stop();
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 /** Closes the panel the way the store does: the layout first, then the screen. */
 async function close(rerender: (ui: React.ReactNode) => void, withBox = true) {
@@ -58,15 +75,40 @@ describe("closing the right panel", () => {
     focus("Inside");
     await close(rerender);
     expect(document.activeElement).toBe(box());
-    expect(store.composer).not.toHaveBeenCalled();
   });
 
-  it("asks for the message box when that place is gone", async () => {
-    const { rerender } = render(page(true));
+  it("goes to the message box when that place is gone, but not over an approval", async () => {
+    const first = render(page(true));
     act(() => box().focus());
     focus("Inside");
-    await close(rerender, false);
-    expect(store.composer).toHaveBeenCalledTimes(1);
+    await close(first.rerender, false);
+    expect(document.activeElement).toBe(message());
+    first.unmount();
+
+    store.ui.layout.panelOpen = true;
+    waiting = true;
+    const second = render(page(true));
+    act(() => box().focus());
+    focus("Inside");
+    await close(second.rerender, false);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("goes to the message box from the button that closed it, not from one that opened it", async () => {
+    render(page(false));
+    const toggle = screen.getByRole("button", { name: "Toggle" });
+    const press = async () => {
+      fireEvent.pointerDown(toggle);
+      act(() => toggle.focus());
+      fireEvent.click(toggle);
+      await act(() => new Promise((resolve) => requestAnimationFrame(() => resolve(undefined))));
+    };
+    await press();
+    expect(store.ui.layout.panelOpen).toBe(false);
+    expect(document.activeElement).toBe(message());
+    await press();
+    expect(store.ui.layout.panelOpen).toBe(true);
+    expect(document.activeElement).toBe(toggle);
   });
 
   it("leaves a focus that is not in the panel alone", async () => {
@@ -75,7 +117,6 @@ describe("closing the right panel", () => {
     focus("Elsewhere");
     await close(rerender);
     expect(document.activeElement?.textContent).toBe("Elsewhere");
-    expect(store.composer).not.toHaveBeenCalled();
   });
 
   it("does nothing when the panel only moved, as when it is maximized", async () => {
@@ -84,7 +125,6 @@ describe("closing the right panel", () => {
     focus("Inside");
     await act(async () => rerender(page(false)));
     expect(document.activeElement).toBe(document.body);
-    expect(store.composer).not.toHaveBeenCalled();
     // The maximized one still knows where to go back to.
     rerender(page(true));
     focus("Inside");

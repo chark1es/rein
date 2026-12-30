@@ -3,6 +3,7 @@ import {
   MenuRadioItem as MenuRadioItemPrimitive,
 } from "@ui-sdk/react/menu";
 import {
+  ArrowRightIcon,
   FilePenLineIcon,
   HandIcon,
   ListChecksIcon,
@@ -12,6 +13,7 @@ import {
 import { type KeyboardEvent, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { BusyIcon } from "@/components/common/BusyIcon";
 import { Menu, MenuContent, MenuNote, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import type { RuntimeMode } from "@/gen";
@@ -64,6 +66,7 @@ function hintModes(modes: readonly ModeChoice[], value: RuntimeMode): RuntimeMod
 export function PermissionPicker({
   modes,
   value,
+  pending,
   onChange,
   allowReselect = false,
   showLabel = true,
@@ -77,7 +80,14 @@ export function PermissionPicker({
 }: {
   /** The modes the harness offers; empty when the agent manages its own. */
   modes: readonly ModeChoice[];
+  /** The mode in force: always the one that is named and checked. */
   value: RuntimeMode;
+  /**
+   * The mode asked for that the computer has not confirmed. The control keeps
+   * its width and the name in force: the busy mark takes the icon's place, a
+   * dashed line goes round it, and the tip and the menu name the mode.
+   */
+  pending?: RuntimeMode | null;
   onChange: (mode: RuntimeMode) => void;
   /** Drafts can turn the checked fallback or default into an explicit choice. */
   allowReselect?: boolean;
@@ -103,7 +113,10 @@ export function PermissionPicker({
   const [preview, setPreview] = useState<RuntimeMode | null>(null);
   const shown = preview ?? value;
   const Icon = MODE_ICONS[value] ?? HandIcon;
-  const name = `${t("controls.permissions")}: ${modeLabel(value)}`;
+  const changing = pending ? t("controls.changingTo", { mode: modeLabel(pending) }) : null;
+  const name = [`${t("controls.permissions")}: ${modeLabel(value)}`, changing]
+    .filter(Boolean)
+    .join(" · ");
   /** What had focus when the menu opened, for a hidden trigger to give it back. */
   const focusedBefore = useRef<HTMLElement | null>(null);
 
@@ -132,20 +145,47 @@ export function PermissionPicker({
           tabIndex={hiddenTrigger ? -1 : undefined}
           aria-hidden={hiddenTrigger ? true : undefined}
           data-permission-trigger=""
+          data-pending={pending ?? undefined}
         >
-          <Icon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
+          {/* The same size as the icon it stands in for: nothing beside it moves. */}
+          {pending ? (
+            <BusyIcon className="s14 shrink-0" />
+          ) : (
+            <Icon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
+          )}
           {showLabel ? <span className="truncate">{modeLabel(value)}</span> : null}
         </MenuTrigger>
       </Tip>
+      {/* The closing menu puts the focus on its trigger, whose name says it. One
+          out of sight has no name to read, and the focus goes elsewhere. */}
+      {hiddenTrigger ? (
+        <span className="sr-only" aria-live="polite">
+          {changing}
+        </span>
+      ) : null}
       <MenuContent
         side={side}
         align={align}
-        className="w-64"
+        className="w-68"
         {...(hiddenTrigger ? { finalFocus: () => focusedBefore.current } : {})}
       >
         <div className="grid gap-1.5 px-2 pt-1 pb-1.5">
-          <div className="text-xs font-medium text-muted-foreground">
-            {t("controls.permissions")}
+          {/* One line either way, so the row under it stays put. */}
+          <div className="flex h-4 items-center gap-1 text-xs font-medium text-muted-foreground">
+            {pending ? (
+              <>
+                <ArrowRightIcon
+                  className="size-3 shrink-0 rtl:rotate-180"
+                  strokeWidth={1.5}
+                  aria-hidden
+                />
+                <span className="truncate font-normal" data-asked-mode="">
+                  {modeLabel(pending)}
+                </span>
+              </>
+            ) : (
+              t("controls.permissions")
+            )}
           </div>
           {modes.length > 0 ? (
             <>
@@ -167,7 +207,7 @@ export function PermissionPicker({
                       value={mode.value}
                       label={mode.label}
                       aria-label={mode.label}
-                      aria-describedby={`${descriptionId}-${mode.value}`}
+                      aria-describedby={`${mode.value === pending ? `${descriptionId}-changing ` : ""}${descriptionId}-${mode.value}`}
                       closeOnSelect
                       onPointerEnter={() => setPreview(mode.value)}
                       onPointerLeave={() => setPreview(null)}
@@ -176,6 +216,8 @@ export function PermissionPicker({
                       className={cn(
                         "flex h-7 flex-1 cursor-default items-center justify-center rounded-sm text-muted-foreground outline-none phone:h-10",
                         "data-checked:bg-card data-checked:text-foreground data-checked:shadow-[inset_0_0_0_1px_var(--input)]",
+                        mode.value === pending &&
+                          "text-foreground outline-1 -outline-offset-1 outline-input outline-dashed",
                         "data-highlighted:text-foreground not-data-checked:data-highlighted:bg-accent",
                         "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring focus-visible:outline-solid",
                       )}
@@ -206,6 +248,7 @@ export function PermissionPicker({
               </div>
               {/* Every segment's description, for its aria-describedby. */}
               <div className="sr-only">
+                {changing ? <span id={`${descriptionId}-changing`}>{changing}</span> : null}
                 {modes.map((mode) => (
                   <span key={mode.value} id={`${descriptionId}-${mode.value}`}>
                     {t(`controls.modeHints.${mode.value}`)}
