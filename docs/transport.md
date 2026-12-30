@@ -66,7 +66,7 @@ the answer to a resume ticket the daemon no longer honours; it is sent only
 after the handshake authenticated an allowed device, and an older client reads
 it as a generic rejection. Byte 6 signals a position mismatch and is sent
 only to engines that explicitly requested a continuing resume. Byte 7 means
-`busy` when this device already has the maximum number of pending opens.
+`busy` when this device has no pending open slot that can be freed.
 The client can retry. Older engines treat it as a generic path rejection
 and retry, starting a fresh session if the current ticket was refused.
 An older daemon may still answer `bad handshake` (byte 3) at that limit.
@@ -347,9 +347,17 @@ Open { token: Option<[u8; 32]>, recv_next: u64, send_next: u64, mode: Legacy | F
 ```
 
 A ticketless Open starts a session. Concurrent paths from one engine share a
-reserved ticket. Only the first proof creates the application handle. A fresh
-engine restoring a saved ticket gets a rotated ticket and both sequences start
-at 1. On proof the daemon detaches old paths and clears their windows. The app
+reserved ticket. Only the first proof creates the application handle.
+
+At the per-device limit, the daemon answers a new reservation request with
+the two-round-trip handshake. The encrypted `Open` proves the channel is live
+before it can displace the oldest unproved ticketless reservation. Repeating
+a first packet alone cannot displace a connecting device. A reservation with
+a ticket or a proven channel keeps its place. If every place is protected,
+the daemon answers `busy`.
+
+A fresh engine restoring a saved ticket gets a rotated ticket and both
+sequences start at 1. On proof the daemon detaches old paths and clears their windows. The app
 uses its journal cursor for history. A continuing engine keeps its ticket and
 windows. Its receive cursor must be within the retained range and its send
 cursor must reach the daemon's receive position. The daemon answers
