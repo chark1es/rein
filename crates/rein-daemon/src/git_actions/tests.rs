@@ -2249,10 +2249,10 @@ async fn a_slow_pre_push_hook_cannot_delay_an_up_to_date_pull_request() {
 /// The pre-PR probe runs no submodule's pre-push hook. With
 /// `push.recurseSubmodules=on-demand` a dry run would otherwise push
 /// unpublished submodule commits for real and run the nested hook, even
-/// though the outer push asked `--no-verify`. The real push keeps whatever
-/// recursion the repository configured.
+/// though the outer push asked to skip verification. The real push must
+/// leave unpublished commits to a separate decision too.
 #[tokio::test]
-async fn the_probe_runs_no_submodule_hook_but_the_push_still_recurses() {
+async fn neither_the_probe_nor_a_pr_push_publishes_submodules() {
     let repo = Repo::new();
     let super_remote = Bare::new();
     let sub_remote = Bare::new();
@@ -2290,7 +2290,6 @@ async fn the_probe_runs_no_submodule_hook_but_the_push_still_recurses() {
     // records, so `on-demand` has something to push recursively.
     std::fs::write(sub_path.join("a.txt"), "second\n").expect("write");
     repo.git(&["-C", sub, "commit", "-am", "Submodule change"]);
-    let sub_commit = repo.git(&["-C", sub, "rev-parse", "HEAD"]);
     repo.git(&["add", "sub"]);
     repo.git(&["commit", "-m", "Bump the submodule"]);
 
@@ -2306,35 +2305,44 @@ async fn the_probe_runs_no_submodule_hook_but_the_push_still_recurses() {
     let pin = RemotePin::read(repo.path(), "origin").unwrap();
     let head = repo.head();
     let before = bare_head(super_remote.path(), "main");
-    let error = Publish::prepare(repo.path(), "origin", &pin, "main", &head, true)
+    let error = Publish::prepare(repo.path(), "origin", &pin, "main", &head)
         .unwrap()
         .run(PUSH_TIMEOUT)
         .unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("confirmation covers only the parent"),
+        error.to_string().contains("push covers only the parent"),
         "{error}"
     );
     assert!(!marker.exists());
     assert_eq!(bare_head(super_remote.path(), "main"), before);
 
-    let pushed = push_for_pull_request(repo.path(), "origin", "main")
-        .await
-        .expect("push");
-    assert!(pushed, "the branch is ahead of the remote");
+    write_hook(repo.path(), "pre-push", "#!/bin/sh\nexit 1\n");
+    assert!(
+        push_for_pull_request(repo.path(), "origin", "main")
+            .await
+            .is_err()
+    );
+    assert!(!marker.exists());
+    assert!(!ref_exists(sub_remote.path(), "refs/heads/main"));
+    assert_eq!(bare_head(super_remote.path(), "main"), before);
+}
 
-    let runs = std::fs::read_to_string(&marker).unwrap_or_default();
-    assert_eq!(
-        runs.lines().count(),
-        1,
-        "only the real push runs the submodule hook: {runs:?}"
-    );
-    assert_eq!(
-        bare_head(sub_remote.path(), "main"),
-        sub_commit,
-        "the real push still recurses per config"
-    );
+#[test]
+fn a_single_branch_push_never_follows_tags_or_mirrors_other_refs() {
+    let (repo, bare) = repo_with_remote();
+    repo.git(&["config", "push.followTags", "true"]);
+    repo.git(&["tag", "-a", "private", "-m", "local only"]);
+    repo.git(&["branch", "unrelated"]);
+    repo.git(&["config", "remote.origin.mirror", "true"]);
+    let error = push_blocking(repo.path(), true).unwrap_err();
+    assert!(error.to_string().contains("mirror"), "{error}");
+    assert!(!ref_exists(bare.path(), "refs/heads/main"));
+    repo.git(&["config", "remote.origin.mirror", "false"]);
+    repo.git(&["config", "remote.origin.push", "+refs/heads/*:refs/heads/*"]);
+    push_blocking(repo.path(), true).unwrap();
+    assert_eq!(bare_head(bare.path(), "main"), repo.head());
+    assert!(!ref_exists(bare.path(), "refs/heads/unrelated"));
+    assert!(!ref_exists(bare.path(), "refs/tags/private"));
 }
 
 #[test]
@@ -2352,7 +2360,7 @@ fn a_prepared_push_rechecks_the_address_and_sends_the_confirmed_oid_to_git_and_t
     );
     let head = repo.head();
     let pin = RemotePin::read(repo.path(), "origin").unwrap();
-    let publish = Publish::prepare(repo.path(), "origin", &pin, "main", &head, true).unwrap();
+    let publish = Publish::prepare(repo.path(), "origin", &pin, "main", &head).unwrap();
     // The command has been prepared. Both names change before spawn.
     repo.git(&[
         "remote",
@@ -2366,7 +2374,7 @@ fn a_prepared_push_rechecks_the_address_and_sends_the_confirmed_oid_to_git_and_t
         Err(GitActionError::Conflict(_))
     ));
     repo.git(&["remote", "set-url", "origin", "alias:"]);
-    Publish::prepare(repo.path(), "origin", &pin, "main", &head, true)
+    Publish::prepare(repo.path(), "origin", &pin, "main", &head)
         .unwrap()
         .run(PUSH_TIMEOUT)
         .unwrap();

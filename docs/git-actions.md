@@ -459,9 +459,10 @@ the panel's button always asks for it; a branch that tracks another remote
 (`feature` tracking `upstream/main` in a fork) keeps its upstream, so a push
 never rewrites a tracking someone chose on another remote. Git pushes the checked
 commit through the named remote. Rein checks for one effective push address
-immediately before and after the push. A confirmation covers the parent branch
-alone. If Git's on-demand recursion would publish submodule commits too,
-publish those separately first. The dry run before opening a
+immediately before and after the push. Every push covers the named parent branch alone, including pushes before
+a pull request. Rein refuses mirror remotes and disables automatic tag publication.
+If Git's on-demand recursion would publish submodule commits too, publish
+those separately first. The dry run before opening a
 pull request asks the named remote, including its `pushurl`, `pushInsteadOf` and
 `insteadOf` rules. It never reads
 `<remote>/<branch>` or whatever upstream a branch happens to track (the panel's
