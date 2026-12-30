@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::config::create_private_dir;
-use crate::forge::{ForgeServiceError, SecretStore};
+use crate::forge::{ForgeServiceError, IssuePageCursor, SecretStore};
 
 /// File holding public Jira connection metadata (never a token).
 pub const ACCOUNTS_FILE: &str = "jira-accounts.json";
@@ -190,25 +190,34 @@ impl JiraService {
     }
 
     /// Types a new issue of a project can have.
-    pub async fn issue_types(&self, project_id: &str) -> Result<Vec<JiraIssueType>> {
-        let binding = self.binding(project_id)?;
+    pub(crate) async fn issue_types(
+        &self,
+        binding: &JiraProjectBinding,
+    ) -> Result<Vec<JiraIssueType>> {
         let client = self.client(&binding.account_id)?;
         Ok(client.issue_types(&binding.project.id).await?)
     }
 
     /// Lists the issues of a project's Jira project.
-    pub async fn list_issues(
+    pub(crate) async fn list_issues(
         &self,
-        project_id: &str,
+        binding: &JiraProjectBinding,
         filter: ForgeIssueFilter,
         cursor: Option<&str>,
         query: Option<&str>,
-    ) -> Result<JiraIssuePage> {
-        let binding = self.binding(project_id)?;
-        let client = self.client(&binding.account_id)?;
-        Ok(client
-            .list_issues(&binding.project.id, filter, cursor, query)
-            .await?)
+    ) -> Result<(JiraProjectChoice, JiraIssuePage)> {
+        let from = JiraProjectChoice {
+            account_id: binding.account_id.clone(),
+            jira_project_id: binding.project.id.clone(),
+        };
+        let list = IssuePageCursor::new(&binding.project_id, &from, filter, query)?;
+        let after = list.read(cursor)?;
+        let client = self.client(&from.account_id)?;
+        let mut page = client
+            .list_issues(&from.jira_project_id, filter, after, query)
+            .await?;
+        page.next_cursor = list.next(page.next_cursor);
+        Ok((from, page))
     }
 
     /// Reads one issue, a page of its comments and its workflow's moves.
@@ -527,6 +536,56 @@ mod tests {
         };
         service.set_binding("proj_1", Some(&choice)).await.unwrap();
         (service, account.account_id)
+    }
+
+    #[tokio::test]
+    async fn a_jira_page_keeps_the_mapping_it_read_and_refuses_another_projects_cursor() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [], "nextPageToken": "raw:after"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (service, account) = bound(&server, dir.path()).await;
+        let selected = service.binding("proj_1").unwrap();
+        // Settings change after the selection, before the page returns.
+        service
+            .change_bindings(|rows| rows[0].project.id = "20000".into())
+            .unwrap();
+        let filter = ForgeIssueFilter::Open;
+        let (from, page) = service
+            .list_issues(&selected, filter, None, None)
+            .await
+            .unwrap();
+        assert_eq!(from.account_id, account);
+        assert_eq!(from.jira_project_id, "10000");
+        let cursor = page.next_cursor.as_deref().unwrap();
+        service
+            .list_issues(&selected, filter, Some(cursor), None)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = requests.last().unwrap().body_json().unwrap();
+        assert!(
+            body["jql"]
+                .as_str()
+                .unwrap()
+                .contains(&from.jira_project_id)
+        );
+        assert_eq!(body["nextPageToken"], "raw:after");
+        let current = service.binding("proj_1").unwrap();
+        for stale in [cursor, "raw:after"] {
+            assert!(matches!(
+                service
+                    .list_issues(&current, filter, Some(stale), None)
+                    .await,
+                Err(ForgeServiceError::Forge(ForgeError::Conflict(_)))
+            ));
+        }
     }
 
     #[tokio::test]

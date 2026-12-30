@@ -68,6 +68,7 @@ fn detect_repos(workspace: &Path, hosts: &ForgeHosts) -> Result<Vec<ForgeRemote>
 
 pub use artifacts::ArtifactRef;
 pub use issues::IssueFilterStore;
+pub(crate) use issues::IssuePageCursor;
 
 /// File holding public account metadata (never a token).
 pub const ACCOUNTS_FILE: &str = "forge-accounts.json";
