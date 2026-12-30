@@ -132,6 +132,7 @@ import { cn } from "@/lib/utils";
 import { HiddenComputers } from "./HiddenComputers";
 import { hostStatus } from "./hostStatus";
 import { McpApprovalsAway } from "./McpApprovalNotice";
+import { UnreadableDialogHost, UnreadableEnd } from "./UnreadableThreads";
 import { useSidebarOfflineNotice } from "./useConnectionProblem";
 
 const SKELETON_WIDTHS: Array<[string, string]> = [
@@ -960,7 +961,10 @@ function ThreadsSidebar() {
             }
           />
         )}
+        <UnreadableEnd isListed={!anyLoading || mergedList.length > 0} />
       </div>
+
+      <UnreadableDialogHost />
 
       {/* With no computer left as well: what was written for the last one is here. */}
       <HiddenComputers />

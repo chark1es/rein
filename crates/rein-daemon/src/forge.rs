@@ -2002,9 +2002,20 @@ impl ForgeService {
         draft: bool,
         expect: Option<&rein_protocol::GitTarget>,
         fork_prs: bool,
+        long_push: bool,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         self.open_pr_checked(
-            manager, thread_id, repo, title, body, base, draft, expect, fork_prs, None,
+            manager,
+            thread_id,
+            repo,
+            title,
+            body,
+            base,
+            draft,
+            expect,
+            fork_prs,
+            None,
+            crate::git_actions::Deadline::for_client(long_push, true),
         )
         .await
     }
@@ -2022,6 +2033,7 @@ impl ForgeService {
         expect: Option<&rein_protocol::GitTarget>,
         fork_prs: bool,
         agent: Option<(crate::git_actions::RemotePin, ForgeAccount)>,
+        deadline: crate::git_actions::Deadline,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let meta = crate::git_actions::thread_info(manager, thread_id).await?;
         let workspace = PathBuf::from(meta.workspace_path);
@@ -2029,6 +2041,7 @@ impl ForgeService {
             return self
                 .open_pinned_pr(
                     &workspace, thread_id, repo, title, body, base, draft, expect, fork_prs, agent,
+                    deadline,
                 )
                 .await;
         }
@@ -2041,16 +2054,19 @@ impl ForgeService {
         let account = generation.account_id.clone();
         let client = self.client(&generation)?;
         let pr = self
-            .open_pr_in(
+            .open_pr_until(
                 &workspace,
                 repo.clone(),
                 &remote,
+                None,
+                None,
                 title,
                 body,
                 base,
                 draft,
                 client.as_ref(),
                 Some(&generation),
+                deadline,
             )
             .await?;
         let _current = self.current_account(&generation)?;
@@ -2087,6 +2103,7 @@ impl ForgeService {
         expect: &rein_protocol::GitTarget,
         fork_prs: bool,
         agent: Option<(crate::git_actions::RemotePin, ForgeAccount)>,
+        deadline: crate::git_actions::Deadline,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let mut expect = expect.clone();
         if expect.head_commit.is_none() {
@@ -2148,7 +2165,7 @@ impl ForgeService {
                 draft,
                 client.as_ref(),
                 Some(&generation),
-                crate::git_actions::Deadline::after(crate::git_actions::OPEN_PR_BUDGET),
+                deadline,
             )
             .await?;
         let _current = self.current_account(&generation)?;
@@ -2184,6 +2201,7 @@ impl ForgeService {
     /// Split from [`Self::open_pr`] so a test can hand in a client pointed at
     /// a local forge server while the push still runs against a real remote.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     async fn open_pr_in(
         &self,
         workspace: &Path,
@@ -2282,7 +2300,7 @@ impl ForgeService {
                     head_repo: head_repo.cloned(),
                 },
                 Some(&pushed),
-                deadline.remaining(),
+                deadline.step(crate::git_actions::PR_FORGE_RESERVE),
             )
             .await
             .map_err(Into::into)
@@ -3885,6 +3903,7 @@ pub(crate) mod tests {
                 false,
                 None,
                 false,
+                true,
             )
         };
         let pushed = || {

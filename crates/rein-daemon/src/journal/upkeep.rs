@@ -193,13 +193,50 @@ pub(super) fn rewound_turns<'a>(events: impl IntoIterator<Item = &'a Event>) -> 
     removed
 }
 
+/// A failed upgrade leaves the global marker open. Only the rows whose
+/// lifecycle writes succeeded under this same anchor can use ordinary restore.
+pub(crate) async fn migrated_threads(
+    pool: &sqlx::SqlitePool,
+    anchor: DateTime<Utc>,
+) -> Result<HashSet<ThreadId>, JournalError> {
+    let saved: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM daemon_journal_meta WHERE key='lifecycle_v2_progress'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(saved
+        .and_then(|json| serde_json::from_str::<(DateTime<Utc>, HashSet<ThreadId>)>(&json).ok())
+        .filter(|(at, _)| *at == anchor)
+        .map(|(_, ids)| ids)
+        .unwrap_or_default())
+}
+
+pub(crate) async fn save_migrated_threads(
+    pool: &sqlx::SqlitePool,
+    anchor: DateTime<Utc>,
+    completed: &HashSet<ThreadId>,
+) -> Result<(), JournalError> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO daemon_journal_meta(key,value) VALUES('lifecycle_v2_progress',?)",
+    )
+    .bind(serde_json::to_string(&(anchor, completed))?)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Read snapshots and ordered log tails in bounded groups on startup. A
 /// misfit or undecodable row goes through the ordinary single-thread path,
 /// including its replay, snapshot repair and quarantine decisions.
 pub(crate) async fn restore_states(
     reader: &sqlx::SqlitePool,
     threads: &[super::ThreadMeta],
+    only: Option<&HashSet<ThreadId>>,
 ) -> Result<HashMap<ThreadId, ThreadState>, JournalError> {
+    let threads: Vec<_> = threads
+        .iter()
+        .filter(|meta| only.is_none_or(|ids| ids.contains(&meta.thread_id)))
+        .collect();
     let mut states = HashMap::with_capacity(threads.len());
     for batch in threads.chunks(64) {
         let ids: Vec<_> = batch.iter().map(|meta| meta.thread_id.as_str()).collect();
@@ -1005,7 +1042,7 @@ mod tests {
             .await
             .unwrap();
         let metas = journal.list_threads().await.unwrap();
-        let states = restore_states(&journal.reader, &metas).await.unwrap();
+        let states = restore_states(&journal.reader, &metas, None).await.unwrap();
         assert_eq!(states.len(), 69);
         for meta in metas {
             if meta.thread_id.as_str() == "th_1" {

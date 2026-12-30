@@ -157,6 +157,62 @@ afterEach(() => {
 
 const titles = () => screen.queryAllByRole("option").map((row) => row.textContent ?? "");
 
+describe("the line for conversations that could not be read (ADR-302)", () => {
+  const line = () => screen.queryByRole("button", { name: "1 conversation could not be read" });
+  const count = (damagedThreads: number | null) =>
+    act(() => store.setState({ ...getState(), damagedThreads }));
+  afterEach(() => {
+    vi.restoreAllMocks();
+    count(null);
+  });
+
+  it("stands after the phone's list, in the room beside New thread", () => {
+    seed(EVERY_SECTION);
+    render(<PhoneInbox />);
+    count(1);
+    expect(line()?.parentElement?.className).toBe("q-ph-fab-gap");
+    count(0);
+    expect(line()).toBeNull();
+  });
+
+  it("stands at the end of the real sidebar's list when the threads fill it", () => {
+    seed(EVERY_SECTION);
+    render(<Sidebar />);
+    count(1);
+    expect(line()?.closest(".q-unreadable-end")?.parentElement?.className).toContain("q-side-list");
+    count(0);
+    expect(line()).toBeNull();
+  });
+
+  it("stands over the sidebar's folded sections while there is free room", () => {
+    seed(EVERY_SECTION);
+    render(<Sidebar />);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 200,
+      bottom: 34,
+      width: 200,
+      height: 34,
+    } as DOMRect);
+    count(1);
+    expect(line()?.parentElement?.className).toBe("q-unreadable-room");
+    expect(line()?.parentElement?.nextElementSibling?.className).toBe("q-shelves");
+  });
+
+  it("waits for the list, whose skeleton has rows of its own", () => {
+    seed([]);
+    store.setState({ ...getState(), loadingThreads: true, lastSyncAt: null });
+    render(<Sidebar />);
+    count(1);
+    expect(line()).toBeNull();
+    act(() => seed(EVERY_SECTION));
+    expect(line()).not.toBeNull();
+  });
+});
+
 describe("the phone inbox's sections", () => {
   it("lists Pinned and Active, and folds Working, Snoozed and Settled away", () => {
     seed(EVERY_SECTION);

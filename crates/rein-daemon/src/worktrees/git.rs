@@ -30,8 +30,8 @@ pub(crate) use held::{
 #[cfg(test)]
 pub(crate) use index_refresh::hold_swaps;
 pub(crate) use index_refresh::{
-    IndexBackup, NO_HOOKS, ReadIndex, Restore, content_changes, refresh_new_checkout,
-    refreshed_index,
+    IndexBackup, NO_HOOKS, ReadIndex, Restore, content_changes, index_path, private_index,
+    refresh_new_checkout, refreshed_index,
 };
 pub(crate) use repack::repack_fetched_objects_when_due;
 
@@ -1359,7 +1359,21 @@ pub(crate) fn transfer_dropped(stderr: &str) -> bool {
             let code = rest.split_whitespace().next().unwrap_or_default();
             return DROPPED_TRANSFER_CODES.contains(&code);
         }
-        line.starts_with("fatal: unable to access ") && line.contains(": Operation too slow")
+        if let Some(url) = line.strip_prefix("fatal: unable to access '")
+            && let Some((_, diagnostic)) = url.rsplit_once("': ")
+        {
+            return diagnostic.starts_with("Operation too slow")
+                || diagnostic == "Recv failure: Connection reset by peer";
+        }
+        // OpenSSH includes the peer and numeric port. Do not match a host,
+        // remote message or a URL that happens to contain the diagnostic.
+        line.strip_prefix("Connection reset by ")
+            .and_then(|rest| rest.rsplit_once(" port "))
+            .is_some_and(|(peer, port)| {
+                !peer.is_empty()
+                    && !peer.contains(char::is_whitespace)
+                    && port.parse::<u16>().is_ok()
+            })
     })
 }
 
@@ -5263,9 +5277,29 @@ pub(crate) mod network_unix_tests {
     }
 
     #[test]
+    fn a_connection_reset_during_a_fetch_gets_only_one_retry() {
+        for message in [
+            "fatal: unable to access 'https://example.invalid/r.git/': Recv failure: Connection reset by peer",
+            "Connection reset by 2001:db8::1 port 22",
+        ] {
+            for failures in [1, 2] {
+                let dir = tempfile::tempdir().unwrap();
+                let fake = fake_git(dir.path(), failures, 1, message);
+                let (status, _, _) = with_git(fake, || fetch(dir.path()));
+                assert_eq!(status.success(), failures == 1);
+                assert_eq!(calls(dir.path()).len(), 2);
+            }
+        }
+    }
+
+    #[test]
     fn a_fetch_that_failed_for_another_reason_is_not_retried() {
         for stderr in [
             "fatal: Authentication failed",
+            "fatal: unable to access 'https://example.invalid/: Operation too slow': SSL certificate problem",
+            "fatal: unable to access 'https://example.invalid/Recv failure: Connection reset by peer': Could not resolve host",
+            "Host key verification failed.",
+            "ssh: connect to host example.invalid port 22: Connection refused",
             "error: RPC failed; curl 22 The requested URL returned error: 500",
         ] {
             let dir = tempfile::tempdir().expect("dir");

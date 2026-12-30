@@ -891,5 +891,10 @@
     "side": "Side chat message",
     "form": "Typed in a form",
     "discard": "Discard"
+  },
+  "unreadable": {
+    "line_one": "{{count, number}} conversation could not be read",
+    "line_other": "{{count, number}} conversations could not be read",
+    "title": "Conversations that could not be read"
   }
 }

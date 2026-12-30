@@ -328,6 +328,19 @@ describe("GitActions button", () => {
     expect(writes()).toEqual(["generate_git_commit_message", "git_commit", "git_push"]);
   });
 
+  it("checks status after a lost push reply without claiming the push failed", async () => {
+    daemon({ fail: { git_push: "connection closed" } });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await waitFor(() => {
+      const toast = pushToast.mock.calls.at(-1)?.[0];
+      expect(toast?.description).toContain("The push may have landed");
+      expect(toast?.description).not.toContain("it was not pushed");
+      const sent = request.mock.calls.map(([body]) => body.type);
+      expect(sent.lastIndexOf("git_status")).toBeGreaterThan(sent.indexOf("git_push"));
+    });
+  });
+
   /** Dirty `main` of a daemon that can make a branch, two commits unpushed. */
   const ON_MAIN: GitThreadStatus = retarget(
     { ...DIRTY, branch: "main", suggested_branch: "rein/add-the-widget" },
