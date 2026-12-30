@@ -22824,7 +22824,8 @@ cannot show a completed question the program is still waiting on.
   check on the assembled bytes in the daemon, keeping only an outer bracket pair. Older apps
   mark no frames, so the daemon can recognize bracketed pastes but cannot distinguish plain
   text from keyboard input. A closing marker on a full unmarked frame is ambiguous. Refuse
-  that transfer, including any tail up to a closing marker in a short frame.
+  that transfer. A continuation must fill another frame or finish with a closing marker.
+  Let ordinary keys resume immediately, still refusing text with embedded line breaks.
 - The existing VT scan remembers up to 256 completed queries and at most 64 KiB of query bytes.
   It counts answers from the chunk that began the query and takes cursor positions when asked.
   On a gap the daemon can answer cursor and device requests through the same writer and answer

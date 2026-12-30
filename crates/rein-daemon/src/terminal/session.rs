@@ -3080,7 +3080,8 @@ struct InputState {
     fallback: Option<ReplyFallback>,
     expiry_running: bool,
     /// Length of a possible closing marker at the end of an older
-    /// viewer's last frame. Keep no clipboard text after a refusal.
+    /// viewer's last frame. A full match is an ambiguous end at a
+    /// frame boundary. Keep no clipboard text after a refusal.
     legacy: HashMap<ViewerId, usize>,
     /// Bytes queued or being written.
     bytes: usize,
@@ -3272,17 +3273,30 @@ impl InputQueue {
         {
             // Older clients cut at 32 KiB, backing up by up to three
             // UTF-8 bytes. An apparent end there could be clipboard text.
-            // Reject the entire transfer and drain to an unambiguous end.
+            // Refuse the transfer but remember that it may already be over.
+            const SHORTEST_FULL_FRAME: usize = 32768 - 3;
             if (state.legacy.contains_key(&id) || item.data.starts_with(PASTE_START))
-                && (32765..=32768).contains(&item.data.len())
+                && (SHORTEST_FULL_FRAME..=32768).contains(&item.data.len())
                 && item.data.ends_with(PASTE_END)
             {
                 if let Some(index) = state.pending_paste(id) {
                     state.discard(index);
                     self.ready.notify_one();
                 }
-                state.legacy.insert(id, 0);
+                state.legacy.insert(id, PASTE_END.len());
                 return Err(ViewerInputError::Backpressure);
+            }
+            // After a complete marker a real continuation must fill a
+            // frame or end in another marker. Let ordinary keys through,
+            // but still refuse a command with embedded line breaks.
+            if state.legacy.get(&id) == Some(&PASTE_END.len())
+                && item.data.len() < SHORTEST_FULL_FRAME
+                && !item.data.ends_with(PASTE_END)
+            {
+                if item.data.len() > 1 && item.data.iter().any(|&b| matches!(b, b'\r' | b'\n')) {
+                    return Err(ViewerInputError::Backpressure);
+                }
+                state.legacy.remove(&id);
             }
             if let Some(part) = state.legacy_part(id, &item.data) {
                 let result = state.paste(id, owner.clone(), 0, part, &item.data, Instant::now());
@@ -5474,6 +5488,32 @@ mod tests {
     }
 
     #[test]
+    fn a_full_legacy_end_does_not_consume_the_next_key() {
+        for bytes in 32765..=32768 {
+            for key in [b"k".as_slice(), b"\r", b"\x1b[A", "試".as_bytes()] {
+                let queue = InputQueue::default();
+                let send = |data: &[u8]| {
+                    queue.push(InputItem {
+                        source: InputSource::Viewer {
+                            id: 1,
+                            owner: Weak::new(),
+                            reply: QueryReply::No,
+                        },
+                        data: data.to_vec(),
+                    })
+                };
+                send(&[PASTE_START, &vec![b'x'; 32768 - PASTE_START.len()]].concat()).unwrap();
+                let last = [&vec![b'x'; bytes - PASTE_END.len()][..], PASTE_END].concat();
+                assert!(send(&last).is_err());
+                assert_eq!(queue.queued_bytes(), 0);
+                send(key).unwrap();
+                assert_eq!(queue.next().unwrap().data, key);
+                assert!(lock(&queue.state).legacy.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn an_embedded_end_at_a_legacy_frame_boundary_refuses_the_whole_transfer() {
         let queue = InputQueue::default();
         let send = |data: &[u8]| {
@@ -5487,6 +5527,8 @@ mod tests {
             })
         };
         let frame = [PASTE_START, &vec![b'x'; 32756], PASTE_END].concat();
+        assert!(send(&frame).is_err());
+        assert!(send(b"\rcommand\r\x1b[201~").is_err());
         assert!(send(&frame).is_err());
         assert!(send(b"\rcommand\r").is_err());
         assert!(send(PASTE_END).is_err());
