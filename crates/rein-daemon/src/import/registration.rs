@@ -147,7 +147,7 @@ impl Pending {
         if !ready.is_empty()
             && let Err(error) = projects.recover_imports(ready).await
         {
-            tracing::warn!(%error, "could not finish interrupted imports");
+            tracing::warn!(error = %error.message, "could not finish interrupted imports");
             return;
         }
         // One journal commit for the batch, just as for the project list.
