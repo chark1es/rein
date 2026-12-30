@@ -124,7 +124,11 @@ conversations and 4 GiB per project, newest first, and only counts conversations
 that are not already imported and show a visible request or reply. Discovery
 looks past the first 200 records when it has seen only setup or commands.
 Command-only files leave room for older requests and are checked again on
-the next scan. Once a
+the next scan. If the full read or import fails, the daemon gives untried
+files priority over that file on the next project import. It remembers up
+to 2,000 such files until restart. A change in size or modification time
+restores normal priority. These files remain eligible for import.
+Once a
 project's quota is full, the rest of that project's Claude Code transcripts are
 not read at all; one already imported is still recognised and keeps its place in
 the project's count, including one that names no session id. A path-keyed

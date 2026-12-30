@@ -190,9 +190,7 @@ impl Lookup {
                 },
                 project: project.clone(),
                 file: ConversationFile {
-                    source: candidate.source,
-                    path: candidate.path,
-                    size: candidate.size,
+                    candidate,
                     already_imported: located.claim.is_some(),
                     codex_names,
                     project_path: located.project_path,
@@ -313,13 +311,13 @@ impl FoundSession {
     /// stored claim spells it.
     fn is_called(&self, id: &str) -> bool {
         self.session.session_id.as_deref() == Some(id)
-            || self.head_key == session_key(self.file.source, id)
+            || self.head_key == session_key(self.file.candidate.source, id)
     }
 
     /// What copies of one conversation share.
     fn identity(&self) -> String {
         match &self.session.session_id {
-            Some(id) => session_key(self.file.source, id),
+            Some(id) => session_key(self.file.candidate.source, id),
             None => self.head_key.clone(),
         }
     }
@@ -425,7 +423,11 @@ impl ImportService {
         };
         let imported = self.claims().await?;
         if let Some(thread_id) = imported
-            .claim(&found.file.path, &found.head_key, found.named_session)
+            .claim(
+                &found.file.candidate.path,
+                &found.head_key,
+                found.named_session,
+            )
             .and_then(|claim| imported.threads.get(claim))
         {
             return Ok(existing(thread_id));

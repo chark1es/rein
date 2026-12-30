@@ -374,6 +374,38 @@ async fn command_only_files_leave_room_for_older_requests_and_are_rechecked() {
 }
 
 #[tokio::test]
+async fn a_retry_reaches_older_files_even_when_the_failure_is_past_the_head() {
+    let fixture = Fixture::new().await;
+    fixture.claude("older", Some("older"), "Bring me in", 300);
+    let folder = fixture.home.join(".claude/projects/api");
+    let forbidden = fixture.home.join("Downloads");
+    std::fs::create_dir_all(&forbidden).unwrap();
+    for n in 0..MAX_CONVERSATIONS_PER_PROJECT {
+        let id = format!("late-{n}");
+        let path = folder.join(format!("{id}.jsonl"));
+        let first = serde_json::json!({
+            "type": "user", "cwd": fixture.workspace, "sessionId": id,
+            "message": {"content": "Help"},
+        });
+        let last = serde_json::json!({"type":"progress", "cwd":forbidden});
+        std::fs::write(&path, format!("{first}\n{}{last}\n", "{}\n".repeat(200))).unwrap();
+        written(&path, 100);
+    }
+    fixture.import_project().await;
+    assert_eq!(fixture.threads().await, 0);
+    assert!(fixture.import.claims().await.unwrap().keys.is_empty());
+    fixture.claude("late-0", Some("late-0"), "Fixed", 10);
+    let scan = fixture.import.scan_outcome().await;
+    let files = &scan.groups[&fixture.key()].files;
+    assert_eq!(files.len(), MAX_CONVERSATIONS_PER_PROJECT as usize);
+    assert!(files[0].candidate.path.ends_with("late-0.jsonl"));
+    assert!(files[1].candidate.path.ends_with("older.jsonl"));
+    fixture.import_project().await;
+    assert_eq!(fixture.threads().await, 2);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_conversation_beyond_the_project_quota_can_be_named() {
     let fixture = Fixture::new().await;
     for index in 0..=u64::from(MAX_CONVERSATIONS_PER_PROJECT) {
@@ -676,7 +708,7 @@ async fn plain_and_compressed_copies_share_one_session_and_claim() {
         return;
     }
     let found = fixture.find(Some("older")).await.unwrap();
-    assert_eq!(found.file.path, compressed);
+    assert_eq!(found.file.candidate.path, compressed);
     assert_eq!(ids(&fixture.page(0, 10).await), ["older"]);
     fixture.import_project().await;
     assert_eq!(fixture.threads().await, 1);

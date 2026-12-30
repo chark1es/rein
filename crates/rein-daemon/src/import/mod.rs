@@ -57,8 +57,12 @@ const RECOMMENDED_AGE_DAYS: i64 = 30;
 /// How many conversations a recommended project needs.
 const RECOMMENDED_CONVERSATIONS: u32 = 3;
 
+/// Remember a bounded number of failed revisions, only to give other
+/// transcripts priority on the next attempt. Never treat a failure as a claim.
+const MAX_DEFERRED: usize = 2_000;
+
 /// A candidate transcript on disk.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Candidate {
     source: ImportSource,
     path: PathBuf,
@@ -569,9 +573,7 @@ fn imported_key(source: ImportSource, session_id: Option<&str>, path: &Path, siz
 /// One accepted transcript in a project group.
 #[derive(Clone, Debug)]
 struct ConversationFile {
-    source: ImportSource,
-    path: PathBuf,
-    size: u64,
+    candidate: Candidate,
     already_imported: bool,
     codex_names: Option<Arc<names::CodexNames>>,
     /// The checkout this conversation belongs to, when it differed from the
@@ -604,13 +606,13 @@ enum Admission {
 impl Group {
     /// Counts one not-yet-imported transcript against the per-project limits.
     fn admit(&mut self, size: u64) -> Admission {
-        self.attempts = self.attempts.saturating_add(1);
-        if self.attempts > MAX_CONVERSATIONS_PER_PROJECT {
+        if self.attempts >= MAX_CONVERSATIONS_PER_PROJECT {
             return Admission::TooMany;
         }
         if self.bytes.saturating_add(size) > MAX_PROJECT_BYTES {
             return Admission::TooLarge;
         }
+        self.attempts += 1;
         self.bytes = self.bytes.saturating_add(size);
         Admission::Accepted
     }
@@ -644,6 +646,7 @@ pub struct ImportService {
 }
 
 struct ImportState {
+    retry_last: Arc<HashSet<Candidate>>,
     progress: Option<ImportProgress>,
     running: bool,
 }
@@ -710,6 +713,7 @@ impl ImportService {
             state: Arc::new(Mutex::new(ImportState {
                 progress: None,
                 running: false,
+                retry_last: Arc::default(),
             })),
             single: Mutex::new(()),
         }
@@ -751,6 +755,7 @@ impl ImportService {
         };
         let imported = ImportedSources {
             owned: owned_keys(self.journal.as_ref()).await,
+            retry_last: Arc::clone(&self.state.lock().await.retry_last),
             ..imported
         };
         let registered: HashSet<PathBuf> = self
@@ -904,6 +909,7 @@ struct ImportRunner {
 impl ImportRunner {
     async fn run(self, groups: Vec<Group>, progress: ImportProgress) {
         let mut progress = progress;
+        let mut retry_last = Arc::clone(&self.state.lock().await.retry_last);
         progress.warnings.extend(self.warnings.iter().cloned());
         let registered = self
             .projects
@@ -933,7 +939,24 @@ impl ImportRunner {
                     self.publish(&progress).await;
                     continue;
                 }
-                let result = self.import_one(&file, &mut remaining).await;
+                let before = remaining;
+                let result = if before == 0 {
+                    Err(ImportFailure::Skipped(SkipReason::ByteLimit))
+                } else {
+                    self.import_one(&file, &mut remaining).await
+                };
+                // A usable head can hide a bad tail or a late owned id. A
+                // retry still reads at most one batch, but these revisions
+                // no longer fill it ahead of files we have never tried.
+                if !matches!(result, Ok(Imported::Created))
+                    && (remaining > 0 || before == MAX_PROJECT_BYTES)
+                {
+                    let deferred = Arc::make_mut(&mut retry_last);
+                    if deferred.len() >= MAX_DEFERRED {
+                        deferred.clear();
+                    }
+                    deferred.insert(file.candidate);
+                }
                 progress.conversations_done += 1;
                 match result {
                     Ok(Imported::Created) => progress.imported += 1,
@@ -957,6 +980,7 @@ impl ImportRunner {
             progress.projects_done += 1;
             self.publish(&progress).await;
         }
+        self.state.lock().await.retry_last = retry_last;
         progress.running = false;
         progress.current_project = None;
         progress.finished_at = Some(Utc::now());
@@ -1042,8 +1066,8 @@ async fn prepare(
     // Parsing streams a whole transcript from disk. It runs off the async
     // runtime, the same way a discovery scan does, so a long conversation
     // cannot hold a worker thread that other requests need.
-    let path = file.path.clone();
-    let source = file.source;
+    let path = file.candidate.path.clone();
+    let source = file.candidate.source;
     let parsed = match parse_off_runtime(source, path, remaining, file.codex_names.clone()).await {
         Ok(parsed) => parsed,
         Err(failure) => return Err(failure),
@@ -1086,12 +1110,12 @@ async fn prepare(
     let claim_key = imported_key(
         parsed.source,
         parsed.session_id.as_deref(),
-        &file.path,
-        file.size,
+        &file.candidate.path,
+        file.candidate.size,
     );
     Ok(Some(NewImportedThread {
         host: host.clone(),
-        harness: file.source.harness(),
+        harness: file.candidate.source.harness(),
         workspace_path: parsed.cwd.display().to_string(),
         project_path: file.project_path.clone(),
         model: parsed.model.unwrap_or_default(),
@@ -1175,6 +1199,8 @@ fn canonical(path: &str) -> PathBuf {
 /// The source conversations this daemon already imported.
 #[derive(Default)]
 pub(crate) struct ImportedSources {
+    /// Ordering hints only. A changed file regains its normal priority.
+    retry_last: Arc<HashSet<Candidate>>,
     /// Every claimed source key.
     keys: HashSet<String>,
     /// Every claim stored for each transcript path, oldest first.
@@ -1301,7 +1327,10 @@ fn scan_blocking(
     registered: &HashSet<PathBuf>,
 ) -> ScanOutcome {
     let mut warnings = Vec::new();
-    let candidates = discover_all(claude_home, codex_home, &mut warnings);
+    let mut candidates = discover_all(claude_home, codex_home, &mut warnings);
+    if !imported.retry_last.is_empty() {
+        candidates.sort_by_key(|candidate| imported.retry_last.contains(candidate));
+    }
     let codex_names = Arc::new(names::CodexNames::new(codex_home));
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut identities: HashMap<PathBuf, Option<GitGroup>> = HashMap::new();
@@ -1326,9 +1355,7 @@ fn scan_blocking(
                 && let Some(group) = groups.get_mut(key)
             {
                 group.files.push(ConversationFile {
-                    source: candidate.source,
-                    path: candidate.path,
-                    size: candidate.size,
+                    candidate,
                     already_imported: true,
                     codex_names: None,
                     project_path: None,
@@ -1385,7 +1412,7 @@ fn scan_blocking(
                     if !group.limited_count {
                         group.limited_count = true;
                         warnings.push(format!(
-                            "{} has more than {MAX_CONVERSATIONS_PER_PROJECT} conversations; only the newest are offered.",
+                            "{} has more than {MAX_CONVERSATIONS_PER_PROJECT} conversations; only one batch is offered.",
                             group.name
                         ));
                     }
@@ -1410,12 +1437,10 @@ fn scan_blocking(
             }
         }
         group.files.push(ConversationFile {
-            source: candidate.source,
-            path: candidate.path,
-            size: candidate.size,
             already_imported,
             codex_names: (candidate.source == ImportSource::Codex)
                 .then(|| Arc::clone(&codex_names)),
+            candidate,
             project_path,
         });
     }
