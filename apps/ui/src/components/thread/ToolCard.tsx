@@ -35,6 +35,7 @@ import { MemorySavedRow, memorySave } from "@/features/memory/MemorySavedRow";
 import type { ToolCall } from "@/gen";
 import { type AnsiRun, ansiOutput } from "@/lib/ansiOutput";
 import { setBounded } from "@/lib/boundedMap";
+import { copyText as putOnClipboard } from "@/lib/clipboard";
 import { toolStatsLabel } from "@/lib/format";
 import { formatDuration } from "@/lib/i18n";
 import { toolFindKey } from "@/lib/threadFind";
@@ -242,7 +243,8 @@ function ToolDetail({
       : "");
   const copy = () => {
     if (!copyText) return;
-    void navigator.clipboard?.writeText(copyText).then(() => {
+    void putOnClipboard(copyText).then((done) => {
+      if (!done) return;
       setCopied(true);
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => setCopied(false), 2000);

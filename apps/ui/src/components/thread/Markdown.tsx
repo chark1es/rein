@@ -17,6 +17,7 @@ import { previewLinkOpens, previewPathFromLink } from "@/features/preview/previe
 import { useThreadFind } from "@/features/threadFind/store";
 import { keptBlock } from "@/lib/blockCache";
 import { isLocalLink, openLocalLink } from "@/lib/browserLinks";
+import { copyText } from "@/lib/clipboard";
 import {
   CODE_REF_ATTRIBUTE,
   keepLocalUrls,
@@ -165,7 +166,8 @@ function CodeBlock({
   const [copied, setCopied] = useState(false);
 
   const copy = () => {
-    void navigator.clipboard?.writeText(code).then(() => {
+    void copyText(code).then((done) => {
+      if (!done) return;
       setCopied(true);
       setTimeout(() => setCopied(false), 1_400);
     });
