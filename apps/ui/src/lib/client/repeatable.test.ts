@@ -316,11 +316,11 @@ describe("which requests a dropped connection sends again", () => {
 
   it("repeats every listed read, whatever the daemon reports", () => {
     for (const type of REPEATABLE_REQUESTS) {
-      expect(isIdempotent({ type } as ClientRequest, false, false), type).toBe(true);
+      expect(isIdempotent({ type } as ClientRequest, {}), type).toBe(true);
     }
     for (const type of REPEATABLE_MCP_REQUESTS) {
       const body = { type: "mcp", request: { type } } as ClientRequest;
-      expect(isIdempotent(body, false, false), type).toBe(true);
+      expect(isIdempotent(body, {}), type).toBe(true);
     }
   });
 
@@ -328,11 +328,11 @@ describe("which requests a dropped connection sends again", () => {
     for (const type of NOT_REPEATABLE) {
       // An envelope never repeats on the strength of a name inside it.
       const body = { type, request: { type: "sync_status" } } as unknown as ClientRequest;
-      expect(isIdempotent(body, false, false), type).toBe(false);
+      expect(isIdempotent(body, {}), type).toBe(false);
     }
     for (const type of NOT_REPEATABLE_MCP) {
       const body = { type: "mcp", request: { type } } as ClientRequest;
-      expect(isIdempotent(body, false, false), type).toBe(false);
+      expect(isIdempotent(body, {}), type).toBe(false);
     }
   });
 });

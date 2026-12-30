@@ -3403,6 +3403,31 @@ describe("follow-up behaviour and queued messages", () => {
     );
   });
 
+  it("keeps the old words typed again over its own save, which replaced them", async () => {
+    const row = { ...queuedMessage("qm_one", "A"), revision: 0 };
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.editQueuedMessage.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    render(showQueued({}, [row]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    fireEvent.change(input, { target: { value: "B" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    // Back to A before the answer: that is a change of what is saved by then.
+    fireEvent.change(input, { target: { value: "A" } });
+    showQueued({}, [{ ...row, text: "B", revision: 1 }]);
+    await act(async () => answer(true));
+    const kept = { originalText: "B", revision: 1 };
+    expect(queuedEdits.read([HOST, THREAD])).toMatchObject({ ...kept, text: "A" });
+    fireEvent.change(input, { target: { value: "C" } });
+    fireEvent.change(input, { target: { value: "A" } });
+    expect(queuedEdits.read([HOST, THREAD])).toMatchObject({ ...kept, text: "A" });
+  });
+
   it("goes on from its own save when more was typed meanwhile", async () => {
     const row = { ...queuedMessage("qm_one", "queued words"), revision: 0 };
     let answer: (ok: boolean) => void = () => undefined;

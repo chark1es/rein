@@ -554,6 +554,7 @@
     "gone": "消息已不在",
     "saidGone": "这条消息已不在此线程中",
     "unread": "未加载",
+    "saidUnread": "无法加载较早的消息",
     "previous": "上一个匹配项",
     "next": "下一个匹配项",
     "close": "关闭查找"

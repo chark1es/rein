@@ -206,6 +206,25 @@ describe("the Files filter (ADR-256)", () => {
     expect(names()).toEqual([...before, "main.rs"]);
   });
 
+  it("keeps a row that came later in place as well, once the pointer is on it", async () => {
+    const names = () =>
+      Array.from(document.querySelectorAll('[role="treeitem"] [title$=".rs"]')).map((row) =>
+        row.getAttribute("title"),
+      );
+    daemon.details = true;
+    daemon.found = { paths: ["old/main.rs"], truncated: false, scanning: true };
+    await filter("main");
+    fireEvent.pointerMove(await screen.findByTitle("old/main.rs"));
+    daemon.found = { paths: ["old/main.rs", "lib/main.rs"], truncated: false, scanning: true };
+    fireEvent.pointerMove(await screen.findByTitle("lib/main.rs"));
+    daemon.found = {
+      paths: ["main.rs", "a/main.rs", "old/main.rs", "lib/main.rs"],
+      truncated: false,
+    };
+    await screen.findByTitle("main.rs");
+    expect(names().slice(0, 2)).toEqual(["old/main.rs", "lib/main.rs"]);
+  });
+
   it("filters the open folders with a daemon that cannot find files", async () => {
     daemon.finds = false;
     await filter("main");

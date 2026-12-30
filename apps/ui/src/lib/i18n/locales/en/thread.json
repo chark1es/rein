@@ -575,6 +575,7 @@
     "gone": "Message gone",
     "saidGone": "That message is no longer in this thread",
     "unread": "Not loaded",
+    "saidUnread": "Older messages could not be loaded",
     "previous": "Previous match",
     "next": "Next match",
     "close": "Close find"

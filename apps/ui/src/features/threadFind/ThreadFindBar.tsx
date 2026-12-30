@@ -86,6 +86,8 @@ function jumpText(jump: FindJump, failed: boolean) {
   return failed ? "find.unread" : "find.looking";
 }
 
+const NO_TURNS: readonly string[] = [];
+
 const SAID = {
   looking: "find.saidLooking",
   gone: "find.saidGone",
@@ -148,6 +150,8 @@ export function ThreadFindBar({
     return log?.loaded === true && !log.loading && !log.cached && !log.needsTail;
   });
   const atStart = useApp((state) => state.logs[threadId]?.earlier === undefined);
+  /** What a rewind took out of the loaded turns. */
+  const cutTurns = useApp((state) => state.logs[threadId]?.cutTurns) ?? NO_TURNS;
   const landing = useMemo(
     () => (looking && live ? findTarget(turns, looking.target) : null),
     [looking, live, turns],
@@ -220,6 +224,12 @@ export function ThreadFindBar({
     if (begun.current?.target !== target) begun.current = { target, end: turns.at(-1)?.id };
     const { end } = begun.current;
     if (end !== undefined && !turns.some((turn) => turn.id === end)) {
+      // Read again from its newest turns after a gap, the thread can have gone on past
+      // that end: it is in the pages before these, and so may the message be.
+      if (!atStart && !cutTurns.includes(end)) {
+        begun.current = { target, end: turns.at(-1)?.id };
+        return;
+      }
       settleJump(looking, "gone");
       return;
     }
@@ -242,7 +252,19 @@ export function ThreadFindBar({
     }
     // Only once the place is held: the search goes on from it, not from its first match.
     if (place !== null && place.query === find.query && place.id === currentId) endJump(looking);
-  }, [looking, live, atStart, landing, index, turns, threadId, find.query, place, currentId]);
+  }, [
+    looking,
+    live,
+    atStart,
+    cutTurns,
+    landing,
+    index,
+    turns,
+    threadId,
+    find.query,
+    place,
+    currentId,
+  ]);
   // Another thread was opened: this jump is not taken up on the way back.
   const elsewhere = find.jump !== null && find.threadId !== threadId ? find.jump : null;
   useEffect(() => {
@@ -280,15 +302,15 @@ export function ThreadFindBar({
       !open || !find.query.trim()
         ? ""
         : jumping
-          ? t(SAID[jumping])
+          ? t(jumping === "looking" && failed ? "find.saidUnread" : SAID[jumping])
           : matches.length === 0
-            ? t("find.none")
+            ? t(failed ? "find.saidUnread" : "find.none")
             : t("find.said", {
                 current: formatNumber(index + 1),
                 total: formatNumber(matches.length),
               }),
     );
-  }, [open, find.query, steps, searching, jumping]);
+  }, [open, find.query, steps, searching, jumping, failed]);
 
   const stream = useCallback(() => root?.querySelector<HTMLElement>(".q-stream") ?? null, [root]);
 
