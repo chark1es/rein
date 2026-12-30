@@ -178,10 +178,11 @@ describe("words an older build kept under a host's name (ADR-323)", () => {
       expect(await isTaken()).toBe(true);
     });
 
-    it("stay with a computer that is paired with this device", async () => {
+    it("are only for the box of a computer that is paired with this device", async () => {
       world.computers = [{ ...computer("a"), owner: "paired:k", proofs: ["paired:k"] }];
       world.mark = String(Date.now() + 1_000);
-      expect(await look()).toEqual(["studio"]);
+      // A computer of the account that left can have had the same name.
+      expect(await look()).toEqual([]);
       const { hasOldSlot } = await import("./keptHost");
       expect(hasOldSlot(`${HOST}@@paired:k`, "~/code")).toBe(true);
     });

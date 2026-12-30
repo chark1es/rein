@@ -458,13 +458,19 @@ export async function forgetAllWork(): Promise<void> {
  * Forgets the work of one target and of one daemon: the person removed that
  * computer here. Deletes it, and refuses what other tabs still write for it. The
  * daemon of a target goes with it, whichever way it was reached, all in one
- * transaction: a computer added again after that is a new one.
+ * transaction: a computer added again after that is a new one. `isHereOnly` leaves what
+ * is stored alone.
  */
-export async function forgetWorkOf(target: string | null, hostKey: string | null): Promise<void> {
+export async function forgetWorkOf(
+  target: string | null,
+  hostKey: string | null,
+  isHereOnly = false,
+): Promise<void> {
   const hostKeys = new Set(hostKey === null ? [] : [hostKey]);
   for (const owner of owners.values()) if (owner.target === target) hostKeys.add(owner.hostKey);
   const gone = (owner: Whose) => owner.target === target || hostKeys.has(owner.hostKey);
   tellForgotten(gone, gone);
+  if (isHereOnly) return;
   const at = Date.now();
   let deleted: string[] = [];
   await inTurn(({ fence }) =>

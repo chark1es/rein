@@ -139,6 +139,23 @@ describe("work kept on this device", () => {
     await vi.waitFor(() => expect(two.kept.holds(gone, ["a"])).toBe(false));
   });
 
+  it("stays when a window from before a sign-out elsewhere removes that computer", async () => {
+    const old = await openPage();
+    const before = await old.reach("journal:a", "machine:m_1");
+    old.kept.write(before, ["a"], "of the last session");
+    await old.kept.flush();
+    const now = await openPage();
+    await now.forgetSavedThreads();
+    const owner = await now.reach("journal:a", "machine:m_1");
+    now.kept.write(owner, ["a"], "of this session");
+    await now.kept.flush();
+    await old.forgetSavedTarget("machine:m_1");
+    expect(stored()).toEqual(["of this session"]);
+    expect(now.kept.holds(owner, ["a"])).toBe(true);
+    // What that window holds itself goes.
+    expect(old.kept.holds(before, ["a"])).toBe(false);
+  });
+
   it("takes the threads and images with it, which another window does not save again", async () => {
     const list = {
       hostKey: "journal:a",

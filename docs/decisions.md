@@ -23911,8 +23911,8 @@ gives itself. That is made from the host's name. Two computers named alike had o
   computer of an account, also not for one of the same name in the next account, nor for a thread that a restored
   computer there has too. What is offered is chosen entry by entry, and each stashed prompt on its own. The notice of a
   computer that refuses this device leaves them out as well. A pairing, and a computer that this
-  one added or is, belong to the device, whoever is signed in, but only where no computer of an account has the name
-  as well. Words written after the sign-out are as before, and the computers of the account that left do not count for
+  one added or is, belong to the device, whoever is signed in: a box there takes over what is its own. But they are not
+  listed either, as a computer of the account that left can have had the same name. Words written after the sign-out are as before, and the computers of the account that left do not count for
   them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
   the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
   checked a computer for an account. A sign-in that is on its way or failed is no evidence either.
