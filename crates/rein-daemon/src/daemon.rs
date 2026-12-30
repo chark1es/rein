@@ -843,7 +843,6 @@ impl DaemonBuilder {
         // the poll loop starts, so a restart neither drops them nor loses the
         // grants they were created under.
         pr_links.restore_watches().await;
-        pr_links.start();
         // Settling stops a thread's watches, and the auto-settle sweep reads
         // its links (a watch holds settlement; "keep threads with a pull
         // request" holds any linked thread).
@@ -851,6 +850,9 @@ impl DaemonBuilder {
         manager.set_link_facts_source(
             Arc::clone(&pr_links) as Arc<dyn crate::threads::LinkFactsSource>
         );
+        // The first tick can send queued news immediately. Install the
+        // watch and account checks before starting it.
+        pr_links.start();
         let app_appearance = crate::app_appearance::AppAppearanceService::new();
         let home_widgets = Arc::new(crate::home_widgets::HomeWidgetStore::open(
             &self.config.data_dir,

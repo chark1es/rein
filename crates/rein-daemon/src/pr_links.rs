@@ -949,9 +949,19 @@ impl PrLinkService {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // The first tick fires immediately; poll right away so a watch
             // registered just before startup is not idle for two minutes.
+            // A delivery may outlive its interval. Its lease excludes that
+            // PR from the next round. Bound outstanding rounds by the
+            // number of leased PRs plus one, even if the journal stalls.
+            let mut rounds = FuturesUnordered::new();
             loop {
-                interval.tick().await;
-                service.poll_once().await;
+                tokio::select! {
+                    _ = interval.tick() => {
+                        if rounds.len() <= service.lock_watches().polling.len() {
+                            rounds.push(service.poll_once());
+                        }
+                    }
+                    Some(()) = rounds.next(), if !rounds.is_empty() => {}
+                }
             }
         });
         let mut tasks = vec![poller];
@@ -1253,6 +1263,17 @@ impl PrLinkService {
                                 stored.account_created = watch.account_created;
                                 stored.latest_head.clone_from(&watch.latest_head);
                                 stored.latest_ci.clone_from(&watch.latest_ci);
+                                // A crash before acceptance can be followed by
+                                // terminal detail, which has no activity page.
+                                if watch.delivering.is_some()
+                                    && let Some(page) = watch
+                                        .seen
+                                        .baseline
+                                        .as_ref()
+                                        .and_then(|read| read.comments.as_ref())
+                                {
+                                    stored.held_activity = Some(page.clone());
+                                }
                                 serde_json::to_string(&stored).ok()
                             },
                         })
@@ -2371,7 +2392,8 @@ impl PrLinkService {
     }
 
     async fn poll(&self, now: DateTime<Utc>, wanted: impl Fn(&WatchedPr) -> bool) {
-        self.prune_finished().await;
+        // Cleanup can wait for another pass if a thread record is busy.
+        let _ = tokio::time::timeout(Duration::from_millis(200), self.prune_finished()).await;
         // Freeze membership before splitting the work. A new or replaced
         // watcher has its own baseline and cannot join an in-flight poll.
         let jobs: Vec<_> = {
@@ -2381,6 +2403,7 @@ impl PrLinkService {
                 .iter()
                 .filter(|(key, watched)| {
                     !watches.paused(key)
+                        && !watches.polling.contains(*key)
                         && !watched.watchers.is_empty()
                         && !watched.waiting()
                         && wanted(watched)
@@ -6123,6 +6146,34 @@ pub(crate) mod tests {
         assert!(news(&service, &sink).await.is_empty());
     }
 
+    #[tokio::test]
+    async fn a_merge_after_interrupted_delivery_keeps_the_staged_remark() {
+        let (service, source, sink) = service().await;
+        let id = thread("th_staged_remark");
+        watched(&service, &sink, &id).await;
+        alice_commented(&source);
+        let (started, _release) = sink.gate_next_wake();
+        let polling = Arc::clone(&service);
+        let poll = tokio::spawn(async move { polling.poll_once().await });
+        started.await.expect("delivery started");
+        service
+            .save_watches()
+            .await
+            .expect("stage before admission");
+        poll.abort();
+        let _ = poll.await;
+        let (restored, source, sink) = service_with_journal(Arc::clone(&service.journal));
+        sink.add(&id);
+        source.set(|state| state.pr.summary.state = ForgePrState::Merged);
+        restored.restore_watches().await;
+        restored.poll_once().await;
+        restored.poll_once().await;
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].1.contains("alice commented"), "{wakes:?}");
+        assert!(wakes[0].1.contains("was merged"), "{wakes:?}");
+    }
+
     /// Only news that waits is stored: a restart brings it, and says nothing
     /// of what a thread without any missed while rein was closed.
     #[tokio::test]
@@ -8291,6 +8342,7 @@ pub(crate) mod tests {
         );
         let sink = Arc::new(ThreadWakeSink::new(Arc::clone(&manager), grants));
         let service = PrLinkService::new(journal, source.clone(), sink);
+        manager.set_link_facts_source(service.clone());
         service
             .link_known(&created.thread_id, "acct_1", &repo(), 7)
             .await

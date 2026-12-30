@@ -22848,7 +22848,9 @@ impl Inner {
             return Ok(());
         }
         let Some(source) = self.link_facts.get() else {
-            return Ok(());
+            return Err(ManagerError::Conflict(
+                "Pull request watches are still loading.".into(),
+            ));
         };
         let joined = |rows: &[crate::pr_links::PrNews]| {
             rows.iter()
