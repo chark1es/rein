@@ -361,6 +361,12 @@ impl ThreadManager {
                 _ => missing.push(seq),
             }
         }
+        drop(rows);
+        for row in &mut events {
+            crate::journal::protect_answer(self.recovery_pool()?, row.seq, &mut row.event)
+                .await
+                .map_err(failure)?;
+        }
         let mut note = self.damage_reason(held).1.to_owned();
         if !missing.is_empty() {
             note.push_str(&format!(

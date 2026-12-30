@@ -1318,10 +1318,10 @@ function keepAnswers(draft: Draft, event: Extract<Event, { type: "approval_resol
     // Old Codex cards never had structured questions or a privacy bit. One of the
     // choices that were on the card is no secret.
     const publicAnswer =
-      event.public_answer === true ||
-      !!item.questions?.length ||
-      event.option_id == null ||
-      item.options.some(({ id }) => id === event.option_id);
+      event.public_answer ??
+      (!!item.questions?.length ||
+        event.option_id == null ||
+        item.options.some(({ id }) => id === event.option_id));
     const answers = publicAnswer ? questionAnswers(item, event.option_id) : [];
     ownTurnAt(draft, index).items[at] = { ...item, publicAnswer, answers };
     return;

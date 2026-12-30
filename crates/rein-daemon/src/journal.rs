@@ -1828,6 +1828,67 @@ pub(crate) fn owned_event(json: &str, id: &ThreadId) -> Result<Event, JournalErr
     Ok(event)
 }
 
+/// Old Codex questions had neither a privacy bit nor structured questions.
+/// Keep the resolution but omit typed answers, even for older clients.
+/// The matching card can be outside this page and ids can be reused.
+pub(crate) async fn protect_answer(
+    reader: &SqlitePool,
+    seq: u64,
+    event: &mut Event,
+) -> Result<(), JournalError> {
+    let Event::ApprovalResolved {
+        thread_id,
+        approval_id,
+        option_id,
+        public_answer,
+        ..
+    } = event
+    else {
+        return Ok(());
+    };
+    let Some(answer) = option_id.as_ref() else {
+        return Ok(());
+    };
+    if *public_answer == Some(true) {
+        return Ok(());
+    }
+    if public_answer.is_none() {
+        let card: Option<String> = sqlx::query_scalar(
+            "SELECT event_json FROM daemon_wire_events
+             WHERE thread_id = ? AND seq < ?
+               AND CASE WHEN json_valid(event_json) THEN
+                 json_extract(event_json, '$.type') IN ('approval_requested','approval_resolved')
+                 AND json_extract(event_json, '$.approval_id') = ?
+               ELSE 1 END
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(thread_id.as_str())
+        .bind(seq as i64)
+        .bind(approval_id.as_str())
+        .fetch_optional(reader)
+        .await?;
+        if let Some(Event::ApprovalRequested {
+            questions, options, ..
+        }) = card.and_then(|json| owned_event(&json, thread_id).ok())
+            && (!questions.is_empty() || options.iter().any(|option| &option.id == answer))
+        {
+            return Ok(());
+        }
+    }
+    *option_id = None;
+    *public_answer = Some(false);
+    Ok(())
+}
+
+impl SqliteJournal {
+    async fn protect_answers(&self, events: &mut [WireEvent]) -> Result<(), JournalError> {
+        for row in events {
+            protect_answer(&self.reader, row.seq, &mut row.event).await?;
+        }
+        Ok(())
+    }
+}
+
 // Unlike a local history fold, global replay may skip a bad row. Never
 // send its contents under either identity. Keep query failures visible.
 fn replay_events(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<WireEvent>, JournalError> {
@@ -5228,6 +5289,7 @@ impl Journal for SqliteJournal {
                 event: owned_event(&event_json, thread_id)?,
             });
         }
+        self.protect_answers(&mut events).await?;
         Ok(TranscriptPage {
             events,
             more,
@@ -5638,6 +5700,7 @@ impl Journal for SqliteJournal {
                 event: owned_event(&event_json, thread_id)?,
             });
         }
+        self.protect_answers(&mut events).await?;
         Ok(events)
     }
 
@@ -5757,6 +5820,7 @@ impl Journal for SqliteJournal {
                 .append_wire(&between.thread_id, &between.events)
                 .await?;
         }
+        self.protect_answers(&mut events).await?;
         Ok(WirePage { events, more })
     }
 
@@ -5791,6 +5855,7 @@ impl Journal for SqliteJournal {
                 event: owned_event(&event_json, thread_id)?,
             });
         }
+        self.protect_answers(&mut events).await?;
         Ok(TranscriptPage {
             events,
             more,
@@ -5807,7 +5872,9 @@ impl Journal for SqliteJournal {
         .fetch_all(&self.reader)
         .await?;
 
-        replay_events(rows)
+        let mut events = replay_events(rows)?;
+        self.protect_answers(&mut events).await?;
+        Ok(events)
     }
 
     async fn head(&self) -> Result<u64, JournalError> {
@@ -5934,7 +6001,8 @@ impl Journal for SqliteJournal {
             };
             let next = last.try_get::<i64, _>("seq")? as u64;
             let full = rows.len() == limit;
-            let events = replay_events(rows)?;
+            let mut events = replay_events(rows)?;
+            self.protect_answers(&mut events).await?;
             if !events.is_empty() || !full {
                 return Ok(events);
             }
@@ -6091,7 +6159,9 @@ impl Journal for SqliteJournal {
         thread_id: &ThreadId,
         types: &[&str],
     ) -> Result<Vec<WireEvent>, JournalError> {
-        self.wire_rows_of_types(thread_id, types).await
+        let mut events = self.wire_rows_of_types(thread_id, types).await?;
+        self.protect_answers(&mut events).await?;
+        Ok(events)
     }
 
     async fn newest_turn_started(
@@ -11747,6 +11817,71 @@ mod tests {
             "the refused native boundary was not replaced by the handoff"
         );
         assert!(row.handoff_pending);
+    }
+
+    #[tokio::test]
+    async fn replay_keeps_choices_but_omits_old_typed_answers_across_pages() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let id = ThreadId::new("old");
+        let ask = |choice: &str| Event::ApprovalRequested {
+            thread_id: id.clone(),
+            turn_id: TurnId::new("turn"),
+            approval_id: "same".into(),
+            subagent_id: None,
+            native_subagent: None,
+            kind: rein_protocol::ApprovalKind::Question,
+            prompt: "Which?".into(),
+            questions: vec![],
+            options: vec![rein_protocol::ApprovalOption {
+                id: choice.into(),
+                label: "First".into(),
+                decision: None,
+            }],
+        };
+        let answer = |public_answer| Event::ApprovalResolved {
+            thread_id: id.clone(),
+            approval_id: "same".into(),
+            option_id: Some("first".into()),
+            public_answer,
+            by_device: None,
+        };
+        let rows = journal
+            .append_wire(
+                &id,
+                &[
+                    ask("first"),
+                    answer(None),
+                    ask("second"),
+                    answer(None),
+                    ask("second"),
+                    answer(Some(true)),
+                ],
+            )
+            .await
+            .unwrap();
+        let page = journal
+            .read_wire_global_page(rows[2], rows[5], 1, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            &page[0].event,
+            Event::ApprovalResolved {
+                option_id: None,
+                public_answer: Some(false),
+                ..
+            }
+        ));
+        let all = journal.read_wire_since(&id, 0).await.unwrap();
+        assert_eq!(all[1].event, answer(None));
+        assert_eq!(all[3], page[0]);
+        assert_eq!(all[5].event, answer(Some(true)));
+        let stored: String =
+            sqlx::query_scalar("SELECT event_json FROM daemon_wire_events WHERE seq = ?")
+                .bind(rows[3] as i64)
+                .fetch_one(&journal.reader)
+                .await
+                .unwrap();
+        assert_eq!(owned_event(&stored, &id).unwrap(), answer(None));
     }
 
     #[tokio::test]
