@@ -48,6 +48,7 @@ use alacritty_terminal::vte::ansi::{
 };
 
 use pending::Pending;
+pub use pending::Query;
 
 /// Crate name, used by skeleton tests and startup diagnostics.
 pub const CRATE_NAME: &str = "rein-vt";
@@ -225,6 +226,33 @@ impl AlacrittyVt {
         }
     }
 
+    /// Feeds numbered output and returns completed terminal queries. Split
+    /// grid work only at cursor reports so later text cannot move the answer.
+    pub fn feed_queries(&mut self, seq: u64, bytes: &[u8]) -> Vec<Query> {
+        let mut queries = self.pending.queries(seq, bytes);
+        let mut fed = 0;
+        for query in &mut queries {
+            if matches!(query.bytes.as_slice(), b"\x1b[6n" | b"\x1b[?6n") {
+                self.feed_grid(&bytes[fed..query.end]);
+                query.cursor = Some(self.cursor());
+                fed = query.end;
+            }
+        }
+        self.feed_grid(&bytes[fed..]);
+        queries
+    }
+
+    fn feed_grid(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.term, bytes);
+        // A synchronized update (`ESC[?2026h`) makes the parser hold output
+        // back until the program ends the frame. Nothing draws this model, and
+        // a snapshot must contain every byte it was fed, or a viewer that
+        // starts from it never sees what was held. So apply it at once.
+        if self.parser.sync_timeout().pending_timeout() {
+            self.parser.stop_sync(&mut self.term);
+        }
+    }
+
     fn cursor_point(&self) -> Point {
         self.term.grid().cursor.point
     }
@@ -292,6 +320,13 @@ pub struct SnapshotGrid {
 }
 
 impl SnapshotGrid {
+    /// Ask for viewer-specific state after restoring modes, before the
+    /// unfinished tail. Use only the read-only queries from `feed_queries`.
+    pub fn replay_queries(&mut self, mut bytes: Vec<u8>) {
+        bytes.append(&mut self.pending);
+        self.pending = bytes;
+    }
+
     /// Renders at most the requested bytes, trimming the oldest lines first.
     ///
     /// Under a full-screen program whose screen alone does not fit, the
@@ -561,14 +596,7 @@ impl SnapshotGrid {
 
 impl TerminalModel for AlacrittyVt {
     fn feed(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.term, bytes);
-        // A synchronized update (`ESC[?2026h`) makes the parser hold output
-        // back until the program ends the frame. Nothing draws this model, and
-        // a snapshot must contain every byte it was fed, or a viewer that
-        // starts from it never sees what was held. So apply it at once.
-        if self.parser.sync_timeout().pending_timeout() {
-            self.parser.stop_sync(&mut self.term);
-        }
+        self.feed_grid(bytes);
         self.pending.advance(bytes);
     }
 
@@ -979,6 +1007,25 @@ mod tests {
             }
         }
         panic!("no {character:?} on the screen");
+    }
+
+    #[test]
+    fn query_positions_follow_the_parser_across_chunks_and_count_each_palette_slot() {
+        let mut model = AlacrittyVt::new(80, 24);
+        let first = model.feed_queries(7, b"ab\x1b]4;1;?;2;?\x07\x1b[6");
+        assert_eq!(first[0].count, 2);
+        let next = model.feed_queries(8, b"nmore\x1b[5n\x1b[6\x18n\x1b]2;title\x07\xc2");
+        assert_eq!(next.len(), 2);
+        assert_eq!((next[0].position, next[0].ordinal), (7, 2));
+        assert_eq!(next[0].cursor, Some((2, 0)));
+        assert_eq!((next[1].position, next[1].ordinal), (8, 0));
+        assert_eq!(model.cursor(), (6, 0));
+        let c1 = model.feed_queries(9, b"\x9bc");
+        assert_eq!((c1[0].position, c1[0].ordinal), (8, 1));
+        assert_eq!(c1[0].bytes, b"\x1b[c");
+        let mixed = model.feed_queries(10, b"\x1b]4;1;red;2;?\x07\x1b]10;blue;?\x07");
+        assert_eq!(mixed[0].bytes, b"\x1b]4;2;?\x07");
+        assert_eq!(mixed[1].bytes, b"\x1b]11;?\x07");
     }
 
     #[test]

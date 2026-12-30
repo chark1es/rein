@@ -261,6 +261,15 @@ impl Snapshot {
     }
 }
 
+/// The snapshot position, then each answer's original position and ordinal.
+type ReplayedQueries = (u64, Vec<AnswerRange>);
+
+struct AnswerRange {
+    position: u64,
+    ordinal: u64,
+    count: u64,
+}
+
 /// How output is framed for one attached viewer.
 pub struct Viewer {
     /// Connection outbound queue.
@@ -280,6 +289,7 @@ pub struct Viewer {
     /// Bytes sent in front of the next output chunk: the start of a character
     /// an inline (text) attach snapshot could not carry (ADR-197).
     lead: Mutex<Vec<u8>>,
+    replayed: Mutex<VecDeque<ReplayedQueries>>,
 }
 
 impl Viewer {
@@ -304,6 +314,7 @@ impl Viewer {
             closed: AtomicBool::new(false),
             exit: Mutex::new(None),
             lead: Mutex::new(Vec::new()),
+            replayed: Mutex::default(),
         }
     }
 
@@ -888,12 +899,8 @@ pub struct Session {
     /// The thread settled, so once nobody views the terminal it closes after
     /// the short grace, unless somebody comes back to it first (ADR-258).
     winding_down: AtomicBool,
-    /// Finds the queries a program sends before any viewer attached (see
-    /// [`Session::startup_replies`]).
-    startup_queries: Mutex<StartupQueries>,
     /// Whether a viewer has taken an attach snapshot. Set under the screen
-    /// lock, so every chunk is either in that snapshot (and answered by the
-    /// daemon if it held a query) or sent to the viewer raw.
+    /// lock, so startup answers stop at exactly the first snapshot cut.
     viewed: AtomicBool,
     /// When the session started, the base of [`Session::last_read_ms`].
     started: Instant,
@@ -905,6 +912,9 @@ pub struct Session {
 struct Screen {
     vt: AlacrittyVt,
     seq: u64,
+    /// Completed queries by ending chunk, including ones split across chunks.
+    queries: VecDeque<(u64, rein_vt::Query)>,
+    query_bytes: usize,
 }
 
 pub(super) struct CapturedSnapshot {
@@ -975,6 +985,8 @@ impl Session {
             shell,
             screen: Mutex::new(Screen {
                 vt: AlacrittyVt::new(cols, rows),
+                queries: VecDeque::new(),
+                query_bytes: 0,
                 seq: 0,
             }),
             batch: OutputBatch::default(),
@@ -1001,7 +1013,6 @@ impl Session {
             keep_exited: AtomicBool::new(false),
             command: false,
             winding_down: AtomicBool::new(false),
-            startup_queries: Mutex::new(StartupQueries::default()),
             viewed: AtomicBool::new(false),
             started: Instant::now(),
             last_read_ms: AtomicU64::new(0),
@@ -1061,13 +1072,85 @@ impl Session {
         captured.render(max_bytes)
     }
 
+    /// Capture the skipped questions at the same cut as the screen. A
+    /// cursor report belongs to the cursor *at the query*. Colours and
+    /// modes belong to the viewer, so ask xterm after restoring the grid.
+    fn resync(&self, viewer: &Viewer, after: u64) -> Snapshot {
+        let (mut captured, skipped) = {
+            let mut screen = lock(&self.screen);
+            let skipped = screen
+                .queries
+                .iter()
+                .filter(|(end, _)| *end > after)
+                .map(|(_, query)| query.clone())
+                .collect::<Vec<_>>();
+            (screen.capture(), skipped)
+        };
+        let positioned = lock(&self.viewers)
+            .values()
+            .all(|entry| entry.reply_positions);
+        let mut replay = Vec::new();
+        let mut aliases = Vec::new();
+        for query in skipped {
+            if query.bytes.is_empty() {
+                continue;
+            }
+            if positioned && {
+                let answers = lock(&self.answers);
+                (0..query.count)
+                    .all(|index| answers.is_answered(query.position, query.ordinal + index))
+            } {
+                continue;
+            }
+            if positioned
+                && let Some(data) = query_answer(&query).or_else(|| {
+                    // DEC's private cursor report includes a question mark.
+                    query
+                        .cursor
+                        .map(|(col, row)| format!("\x1b[?{};{}R", row + 1, col + 1).into_bytes())
+                })
+            {
+                // A raw answer may already be in flight. The writer, not
+                // this check, makes the final decision about which wins.
+                if self
+                    .input
+                    .push(InputItem {
+                        source: InputSource::Recovered(query.position, query.ordinal),
+                        data,
+                    })
+                    .is_ok()
+                {
+                    continue;
+                }
+            }
+            aliases.push(AnswerRange {
+                position: query.position,
+                ordinal: query.ordinal,
+                count: query.count,
+            });
+            replay.extend_from_slice(&query.bytes);
+        }
+        if !replay.is_empty() {
+            // Snapshot answers start at ordinal zero. Translate them back
+            // before arbitration with viewers that received raw output.
+            let mut batches = lock(&viewer.replayed);
+            batches.push_back((captured.seq, aliases));
+            while batches.len() > ANSWERED_CHUNKS {
+                batches.pop_front();
+            }
+            captured.grid.replay_queries(replay);
+        }
+        captured.render(viewer.snapshot_limit())
+    }
+
     /// The viewer is registered before capture, so later exits will arrive
     /// through its ordered notice. Only include an exit whose output has
     /// already been flushed, even if a close has reaped the process earlier.
     pub(super) fn capture_for_attach(&self) -> (TerminalInfo, CapturedSnapshot) {
         let exit = self.exited.borrow().clone();
         let mut screen = lock(&self.screen);
-        // From here on a viewer answers: every later chunk reaches it raw.
+        // From here on viewers answer raw output. On a gap, resync
+        // recovers the queries the viewer would otherwise miss.
         self.viewed.store(true, Ordering::SeqCst);
         (self.info_at(&screen, exit), screen.capture())
     }
@@ -1108,15 +1191,25 @@ impl Session {
     fn push_output(&self, data: &[u8]) {
         let (chunk, replies) = {
             let mut screen = lock(&self.screen);
-            // Decided under the screen lock, like an attach snapshot: a chunk
-            // that no viewer will be sent raw is answered here.
-            let replies = if self.viewed.load(Ordering::SeqCst) {
-                screen.vt.feed(data);
-                Vec::new()
-            } else {
-                self.feed_answering_startup_queries(&mut screen, data)
-            };
             screen.seq += 1;
+            let seq = screen.seq;
+            let queries = screen.vt.feed_queries(seq, data);
+            let mut replies = Vec::new();
+            if self.viewed.load(Ordering::SeqCst) {
+                for query in queries {
+                    screen.query_bytes += query.bytes.len();
+                    screen.queries.push_back((seq, query));
+                    while screen.queries.len() > 256 || screen.query_bytes > OUTPUT_CHUNK_BYTES {
+                        if let Some((_, oldest)) = screen.queries.pop_front() {
+                            screen.query_bytes -= oldest.bytes.len();
+                        }
+                    }
+                }
+            } else {
+                // No viewer will see these raw. A shell may block on a
+                // startup query (fish DA1, or ConPTY inheriting the cursor).
+                replies.extend(queries.iter().filter_map(query_answer));
+            }
             let chunk = Arc::new(OutputChunk {
                 seq: screen.seq,
                 data: data.to_vec(),
@@ -1138,44 +1231,6 @@ impl Session {
         // `Err` only means no viewer is attached right now; the grid already
         // has the bytes, so the next attach gets them in a snapshot.
         let _ = self.output.send(chunk);
-    }
-
-    /// Feeds `data` to the grid and returns the answers to the terminal
-    /// queries in it, for a terminal no viewer has attached to yet.
-    ///
-    /// A shell is spawned before its viewer attaches, and a query it sends
-    /// meanwhile reaches the viewer only inside the attach snapshot, as
-    /// rendered state, so no viewer ever answers it. fish 4.1+ waits about
-    /// 10 s for its primary device attributes query (t3code #19685), and a
-    /// Windows console asks for the cursor before it shows anything:
-    /// portable-pty opens every ConPTY with `PSEUDOCONSOLE_INHERIT_CURSOR`,
-    /// and a terminal nobody views (a project action started by setup or
-    /// settle, ADR-147) would wait forever. Primary device attributes and the
-    /// cursor position are answered here as xterm.js answers them; the
-    /// caller decides under the screen lock, so a chunk a viewer will be sent
-    /// raw is never answered twice. The grid is fed up to each query's end
-    /// before it is answered, so a cursor report gives the cursor where the
-    /// query was, not after text that followed it in the same chunk.
-    fn feed_answering_startup_queries(&self, screen: &mut Screen, data: &[u8]) -> Vec<Vec<u8>> {
-        let mut queries = Vec::new();
-        lock(&self.startup_queries).feed(data, &mut queries);
-        let mut fed = 0;
-        let replies = queries
-            .into_iter()
-            .map(|(query, end)| {
-                screen.vt.feed(&data[fed..end]);
-                fed = end;
-                match query {
-                    StartupQuery::DeviceAttributes => DEVICE_ATTRIBUTES_REPLY.to_vec(),
-                    StartupQuery::CursorPosition => {
-                        let (col, row) = screen.vt.cursor();
-                        cursor_report(col, row).into_bytes()
-                    }
-                }
-            })
-            .collect();
-        screen.vt.feed(&data[fed..]);
-        replies
     }
 
     /// Spawns the blocking reader thread for this session, and the writer
@@ -1291,6 +1346,19 @@ impl Session {
         item: InputItem,
     ) -> std::io::Result<()> {
         match item.source {
+            InputSource::Recovered(position, ordinal) => {
+                if lock(&self.answers).is_answered(position, ordinal) {
+                    return Ok(());
+                }
+                let mut writer = lock(writer);
+                let Some(writer) = writer.as_mut() else {
+                    return Ok(());
+                };
+                writer.write_all(&item.data)?;
+                writer.flush()?;
+                lock(&self.answers).accept(position, ordinal);
+                Ok(())
+            }
             InputSource::Daemon => {
                 let mut writer = lock(writer);
                 let Some(writer) = writer.as_mut() else {
@@ -1803,11 +1871,60 @@ impl Session {
         data: &[u8],
         reply: QueryReply,
     ) -> Result<(), ViewerInputError> {
+        // Take the screen before the viewers lock, as capture_for_attach
+        // does. A carried query starts at or before the snapshot cut and
+        // finishes after it. No more than one can cross that cut.
+        let carried = match reply {
+            QueryReply::At { position, ordinal } if ordinal >= SNAPSHOT_ORDINAL_BASE => {
+                let offset = ordinal - SNAPSHOT_ORDINAL_BASE;
+                lock(&self.screen)
+                    .queries
+                    .iter()
+                    .find(|(end, query)| {
+                        query.position <= position && position < *end && offset < query.count
+                    })
+                    .map(|(_, query)| QueryReply::At {
+                        position: query.position,
+                        ordinal: query.ordinal + offset,
+                    })
+            }
+            _ => None,
+        };
         // Keep detach ordered against opening a paste slot.
         let viewers = lock(&self.viewers);
-        if !viewers.contains_key(&viewer_id) {
+        let Some(entry) = viewers.get(&viewer_id) else {
             return Err(ViewerInputError::NotAttached);
-        }
+        };
+        // Resolve an alias exactly once before queueing. The writer still
+        // validates attachment and arbitrates against every raw answer.
+        let reply = match reply {
+            QueryReply::At { position, ordinal } if position <= entry.viewer.snapshot_through() => {
+                if ordinal >= SNAPSHOT_ORDINAL_BASE {
+                    carried.unwrap_or(reply)
+                } else {
+                    let replayed = lock(&entry.viewer.replayed);
+                    if let Some((_, ranges)) = replayed.iter().find(|(seq, _)| *seq == position) {
+                        let mut offset = ordinal;
+                        let Some(range) = ranges.iter().find(|range| {
+                            if offset < range.count {
+                                return true;
+                            }
+                            offset -= range.count;
+                            false
+                        }) else {
+                            return Ok(());
+                        };
+                        QueryReply::At {
+                            position: range.position,
+                            ordinal: range.ordinal + offset,
+                        }
+                    } else {
+                        reply
+                    }
+                }
+            }
+            _ => reply,
+        };
         // Typing after the thread settled means the terminal is still wanted.
         if matches!(reply, QueryReply::No | QueryReply::Paste { .. }) {
             self.winding_down.store(false, Ordering::SeqCst);
@@ -2168,93 +2285,14 @@ fn wait_for_process(
     Some(portable_pty::ExitStatus::with_exit_code(code))
 }
 
-/// A terminal query the daemon answers before any viewer attached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StartupQuery {
-    /// Primary device attributes: `ESC [ c` or `ESC [ 0 c`.
-    DeviceAttributes,
-    /// Cursor position report: `ESC [ 6 n`.
-    CursorPosition,
-}
-
-/// Finds [`StartupQuery`]s in a terminal's output, even when one is split
-/// across chunks.
-///
-/// A small control-sequence parser: only a complete CSI with no private
-/// marker or intermediate byte counts, so `ESC [ > c` (secondary attributes),
-/// `ESC [ ? 6 n` and `ESC [ 61 m` are not mistaken for one.
-#[derive(Default)]
-struct StartupQueries {
-    state: QueryScan,
-    /// Parameter bytes of the CSI being read.
-    params: Vec<u8>,
-    /// Whether the CSI being read has an intermediate byte.
-    intermediate: bool,
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum QueryScan {
-    #[default]
-    Ground,
-    Escape,
-    Csi,
-}
-
-impl StartupQueries {
-    /// Longest parameter string kept; a longer one is no query of ours.
-    const MAX_PARAMS: usize = 16;
-
-    /// Appends every query completed in `data` to `found`, in order, with
-    /// the offset in `data` just past the query's last byte.
-    fn feed(&mut self, data: &[u8], found: &mut Vec<(StartupQuery, usize)>) {
-        for (index, &byte) in data.iter().enumerate() {
-            match self.state {
-                QueryScan::Ground => {
-                    if byte == 0x1b {
-                        self.state = QueryScan::Escape;
-                    }
-                }
-                QueryScan::Escape => match byte {
-                    b'[' => {
-                        self.state = QueryScan::Csi;
-                        self.params.clear();
-                        self.intermediate = false;
-                    }
-                    0x1b => {}
-                    _ => self.state = QueryScan::Ground,
-                },
-                QueryScan::Csi => match byte {
-                    0x30..=0x3f => {
-                        if self.params.len() < Self::MAX_PARAMS {
-                            self.params.push(byte);
-                        } else {
-                            self.intermediate = true;
-                        }
-                    }
-                    0x20..=0x2f => self.intermediate = true,
-                    0x40..=0x7e => {
-                        if !self.intermediate {
-                            match (byte, self.params.as_slice()) {
-                                (b'c', b"" | b"0") => {
-                                    found.push((StartupQuery::DeviceAttributes, index + 1));
-                                }
-                                (b'n', b"6") => {
-                                    found.push((StartupQuery::CursorPosition, index + 1));
-                                }
-                                _ => {}
-                            }
-                        }
-                        self.state = QueryScan::Ground;
-                    }
-                    0x1b => self.state = QueryScan::Escape,
-                    // CAN and SUB cancel the sequence; other C0 controls are
-                    // executed inside it and the sequence goes on.
-                    0x18 | 0x1a => self.state = QueryScan::Ground,
-                    0x00..=0x1f => {}
-                    _ => self.state = QueryScan::Ground,
-                },
-            }
-        }
+/// Answers supported by the daemon itself, both at startup and on resync.
+fn query_answer(query: &rein_vt::Query) -> Option<Vec<u8>> {
+    match query.bytes.as_slice() {
+        b"\x1b[c" | b"\x1b[0c" => Some(DEVICE_ATTRIBUTES_REPLY.to_vec()),
+        b"\x1b[6n" => query
+            .cursor
+            .map(|(col, row)| cursor_report(col, row).into_bytes()),
+        _ => None,
     }
 }
 
@@ -2725,6 +2763,8 @@ enum InputSource {
         /// Which query it answers, if any.
         reply: QueryReply,
     },
+    /// A missed query, still subject to the shared answer record.
+    Recovered(u64, u64),
     /// Startup answers and paste bytes already accepted under the viewer lock.
     Daemon,
 }
@@ -2840,12 +2880,17 @@ impl InputQueue {
                 Ok(())
             }
         } else if let Some(paste) = open.filter(|p| p.id == id) {
+            let reserved = if paste.bracketed && part == PastePart::End {
+                PASTE_END.len()
+            } else {
+                0
+            };
             if part == PastePart::Abort {
                 paste.abort();
                 Ok(())
             } else if paste.deadline.is_some_and(|deadline| deadline <= now)
                 || data.is_empty()
-                || data.len() > room
+                || data.len() > room + reserved
             {
                 // Never accept the tail of a paste after a refused part.
                 paste.abort();
@@ -2854,10 +2899,7 @@ impl InputQueue {
                 paste.chunks.push_back(data.to_vec());
                 let finished = part == PastePart::End;
                 paste.deadline = (!finished).then_some(now + PASTE_IDLE);
-                if finished && paste.bracketed {
-                    state.bytes -= PASTE_END.len();
-                }
-                state.bytes += data.len();
+                state.bytes = state.bytes - reserved + data.len();
                 Ok(())
             }
         } else {
@@ -2872,11 +2914,12 @@ impl InputQueue {
 
     fn abort_paste(&self, viewer: ViewerId) {
         let mut state = lock(&self.state);
-        for item in &mut state.items {
+        for item in state.items.iter_mut().rev() {
             if let QueuedInput::Paste(paste) = item
                 && paste.viewer == viewer
             {
                 paste.abort();
+                break;
             }
         }
         drop(state);
@@ -3261,11 +3304,11 @@ pub async fn run_viewer(
                         }
                         output = session.subscribe();
                         let source = Arc::clone(&session);
-                        let limit = viewer.snapshot_limit();
+                        let target = Arc::clone(&viewer);
                         // Rendering a large grid takes a while; keep it off
                         // the async workers.
                         let Ok(snapshot) =
-                            tokio::task::spawn_blocking(move || source.snapshot_capped(limit))
+                            tokio::task::spawn_blocking(move || source.resync(&target, last_seq))
                                 .await
                         else {
                             break;
@@ -4565,13 +4608,28 @@ mod tests {
         (Mutex::new(map), Mutex::new(AnsweredQueries::default()))
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum StartupQuery {
+        DeviceAttributes,
+        CursorPosition,
+    }
+
     fn startup_queries(chunks: &[&[u8]]) -> Vec<StartupQuery> {
-        let mut scanner = StartupQueries::default();
-        let mut found = Vec::new();
-        for chunk in chunks {
-            scanner.feed(chunk, &mut found);
-        }
-        found.into_iter().map(|(query, _)| query).collect()
+        let mut vt = AlacrittyVt::new(80, 24);
+        chunks
+            .iter()
+            .enumerate()
+            .flat_map(|(i, chunk)| vt.feed_queries(i as u64 + 1, chunk))
+            .filter_map(|query| {
+                query_answer(&query).map(|_| {
+                    if query.cursor.is_some() {
+                        StartupQuery::CursorPosition
+                    } else {
+                        StartupQuery::DeviceAttributes
+                    }
+                })
+            })
+            .collect()
     }
 
     #[test]
@@ -4841,6 +4899,101 @@ mod tests {
         wait_for_bytes(&written, b"ACD").await;
         assert!(lock(&session.answers).is_answered(3, 0));
         assert!(lock(&session.answers).is_answered(4, 0));
+    }
+
+    #[tokio::test]
+    async fn resync_answers_a_skipped_cursor_query_once_at_its_original_position() {
+        for other in ["none", "before", "after"] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+            let (slow, mut rx) = viewer();
+            session.add_viewer(1, 80, 24, true, Arc::clone(&slow));
+            let _ = session.capture_for_attach();
+            // Exhaust credit. The next chunk waits outside the broadcast
+            // ring while it overruns, then the viewer has to resync.
+            for _ in 0..CREDIT_MAX_CHUNKS {
+                session.push_output(b".");
+                slow.record_sent(session.last_seq(), 1);
+            }
+            let output = session.subscribe();
+            let start = session.last_seq();
+            session.push_output(b"\r");
+            let task = tokio::spawn(run_viewer(session.clone(), 1, slow.clone(), output, start));
+            tokio::task::yield_now().await;
+            session.push_output(b"\rabc\x1b[6");
+            let position = session.last_seq();
+            session.push_output(b"nmore");
+            for _ in 0..=OUTPUT_RING_CAPACITY {
+                session.push_output(b"x");
+            }
+            if other != "none" {
+                let (raw, _rx) = attached_viewer(session.last_seq());
+                session.add_viewer(2, 80, 24, true, raw);
+            }
+            let answer = || {
+                session
+                    .write_viewer_input(2, b"\x1b[1;4R", at(position, 0))
+                    .expect("raw reply")
+            };
+            if other == "before" {
+                answer();
+            }
+            slow.ack(start);
+            loop {
+                let Some(Outbound::Binary(bytes)) =
+                    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                        .await
+                        .expect("resync")
+                else {
+                    panic!("expected output");
+                };
+                if BinaryFrame::decode(&bytes).unwrap().kind == BinaryKind::PtySnapshot {
+                    break;
+                }
+            }
+            if other == "after" {
+                answer();
+            }
+            session
+                .write_viewer_input(1, b"!", QueryReply::No)
+                .expect("writer barrier");
+            wait_for_bytes(&written, b"\x1b[1;4R!").await;
+            assert!(lock(&session.answers).is_answered(position, 0));
+            slow.close();
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn replayed_colour_queries_share_raw_ordinals_and_preserve_the_parser_tail() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        let (slow, _rx) = viewer();
+        session.add_viewer(1, 80, 24, true, Arc::clone(&slow));
+        let _ = session.capture_for_attach();
+        session.push_output(b"\x1b[c\x1b]4;1;?;2;");
+        session.push_output(b"?\x07\x1b[31");
+        let snapshot = session.resync(&slow, 0);
+        assert!(snapshot.ansi.ends_with(b"\x1b]4;1;?;2;?\x07\x1b[31"));
+        slow.record_snapshot_sent(snapshot.seq);
+        session
+            .write_viewer_input(1, b"red", at(snapshot.seq, 0))
+            .unwrap();
+        session
+            .write_viewer_input(1, b"green", at(snapshot.seq, 1))
+            .unwrap();
+        session.write_viewer_input(1, b"!", QueryReply::No).unwrap();
+        wait_for_bytes(&written, b"\x1b[?1;2credgreen!").await;
+        let (raw, _rx) = attached_viewer(snapshot.seq);
+        session.add_viewer(2, 80, 24, true, raw);
+        session
+            .write_viewer_input(2, b"duplicate", at(1, 1))
+            .unwrap();
+        session
+            .write_viewer_input(2, b"duplicate", at(1, 2))
+            .unwrap();
+        session.write_viewer_input(2, b"?", QueryReply::No).unwrap();
+        wait_for_bytes(&written, b"\x1b[?1;2credgreen!?").await;
     }
 
     #[tokio::test]
