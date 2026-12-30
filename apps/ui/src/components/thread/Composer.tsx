@@ -101,8 +101,8 @@ import {
   flushDrafts,
   readThreadDraft,
   readThreadDraftEntry,
-  sameRevision,
   subscribeDraftChanges,
+  threadDraftMark,
   writeThreadDraft,
 } from "@/lib/drafts";
 import { harnessLabel } from "@/lib/entities";
@@ -1108,7 +1108,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // text, read again once the file check is done (below).
     const refsKey = referencesKey("thread", submittedHost, submittedThread);
     const pressedReferences = goalCommand === null ? readReferences(refsKey) : [];
-    const pressedRevision = readThreadDraftEntry(submittedHost, submittedThread).revision;
+    const pressedMark = threadDraftMark(submittedHost, submittedThread);
     // This thread's tray: `prepareSubmit` and `discard` are bound to it, so
     // the files sent are the ones captured here, and they leave this tray even
     // if the pane shows another thread by the time the daemon answers.
@@ -1160,11 +1160,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const sentReferences = chipsToSend(
       pressedReferences,
       readReferences(refsKey),
-      goalCommand !== null ||
-        !sameRevision(
-          readThreadDraftEntry(submittedHost, submittedThread).revision,
-          pressedRevision,
-        ),
+      goalCommand !== null || threadDraftMark(submittedHost, submittedThread) !== pressedMark,
     );
     const value = composerMessage(typed, sentReferences, sliceFor(machine) ?? undefined);
     if (!value.trim() && submission.attachments.length === 0) return;

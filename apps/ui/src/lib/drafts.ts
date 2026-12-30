@@ -1,5 +1,6 @@
 import type { HostId, RuntimeMode, ThreadId } from "@/gen";
 import { createAsLoaded } from "./asLoaded";
+import { setBounded } from "./boundedMap";
 import { type PullRequestStart, parsePullStart, samePullStart } from "./pullStart";
 import { isRuntimeMode } from "./runtimeMode";
 import { setFreeingSpares } from "./spareBytes";
@@ -315,6 +316,8 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
   const failedWrites = new Set<string>();
   /** Keys this tab removed, with the revision it meant to remove. */
   const pendingRemoves = new Map<string, DraftRevision>();
+  /** How often this tab wrote each draft, so words typed and erased leave a trace. */
+  const writes = new Map<string, number>();
   /** Callers of {@link kept} still waiting. */
   let waits: { key: string; revision: DraftRevision; resolve: () => void }[] = [];
   let loaded = false;
@@ -572,6 +575,17 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     return draftEntry(read.value);
   }
 
+  /**
+   * Changes with everything written to a draft, here or in another tab. Its
+   * revision alone does not: a draft emptied again has none, like one nobody
+   * wrote in.
+   */
+  function mark(scope: DraftScope, host: string, target: string): string {
+    const { revision } = entry(scope, host, target);
+    const written = writes.get(draftStorageKey(scope, host, target)) ?? 0;
+    return JSON.stringify([written, revision?.updatedAt, revision?.nonce]);
+  }
+
   /** The revision storage holds now, or null when it holds nothing usable. */
   function storedRevision(key: string): DraftRevision | null {
     if (!storage) return null;
@@ -590,6 +604,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
   ): DraftRevision | null {
     load();
     const key = draftStorageKey(scope, host, target);
+    setBounded(writes, key, (writes.get(key) ?? 0) + 1, maxDrafts);
     if (text.length === 0 && !pull && !pickedMode) {
       // Emptied: remove the slot. This persists any pending text first, so
       // the removal is guarded against the revision storage really holds.
@@ -946,6 +961,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     slots: {
       newThreads: newThreadEntries,
       read: ({ scope, host, target }: DraftTarget) => entry(scope, host, target),
+      mark: ({ scope, host, target }: DraftTarget) => mark(scope, host, target),
       write: (
         { scope, host, target }: DraftTarget,
         { text, ...choices }: DraftChoices & { text: string },
@@ -990,6 +1006,9 @@ export const readThreadDraft = drafts.readThreadDraft;
 export const readThreadDraftEntry = drafts.readThreadDraftEntry;
 export const writeThreadDraft = drafts.writeThreadDraft;
 export const moveLocalThreadDraft = drafts.moveThreadDraft;
+/** Changes with every write to a thread's draft, one that is emptied again included. */
+export const threadDraftMark = (host: HostId, threadId: ThreadId) =>
+  drafts.slots.mark({ scope: "thread", host, target: threadId });
 export const clearThreadDraftIfRevision = drafts.clearThreadDraftIfRevision;
 export const readNewThreadDraft = drafts.readNewThreadDraft;
 export const readNewThreadDraftEntry = drafts.readNewThreadDraftEntry;

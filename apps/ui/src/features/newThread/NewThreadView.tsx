@@ -125,12 +125,7 @@ import {
   subscribeReferences,
   writeReferences,
 } from "@/lib/composerReferences";
-import {
-  DEFAULT_NEW_THREAD_WORKSPACE,
-  drafts,
-  normalizeWorkspace,
-  sameRevision,
-} from "@/lib/drafts";
+import { DEFAULT_NEW_THREAD_WORKSPACE, drafts, normalizeWorkspace } from "@/lib/drafts";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { hostEnabled } from "@/lib/host-switch";
@@ -1356,7 +1351,8 @@ export function NewThreadView() {
     if (preparing.current) return;
     preparing.current = true;
     const moves = slotMoves(slotOf(draft));
-    const pressedSlot = readSlot(slotOf(draft));
+    const pressedReferences = readSlot(slotOf(draft)).draft.references;
+    const pressedMark = drafts.slots.mark(slotOf(draft));
     let sent: Awaited<ReturnType<typeof attachments.prepareSubmit>>;
     let worktreeRequest: WorktreeRequest | null = null;
     try {
@@ -1385,11 +1381,10 @@ export function NewThreadView() {
     // added during the check goes with this start (and leaves the draft with
     // it), one removed during it stays out. No chip looks sent without being sent.
     // Words typed since the press begin another task, and so does a chip added.
-    const inSlot = readSlot(slotOf(draft));
     const sentReferences = chipsToSend(
-      pressedSlot.draft.references,
-      inSlot.draft.references,
-      !sameRevision(inSlot.revision ?? null, pressedSlot.revision ?? null),
+      pressedReferences,
+      readSlot(slotOf(draft)).draft.references,
+      drafts.slots.mark(slotOf(draft)) !== pressedMark,
     );
     if (!typed.trim() && sent.attachments.length === 0 && sentReferences.length === 0) return;
     const origin = options.fromOrigin ?? fromOrigin;

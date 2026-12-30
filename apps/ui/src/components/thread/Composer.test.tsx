@@ -4004,6 +4004,35 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
     expect(input.value).toBe("First question");
   });
 
+  it("counts words typed and erased during the check as the next message's", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const key = referencesKey("thread", HOST, THREAD);
+    const chip = (threadId: string, title: string) => ({
+      kind: "thread" as const,
+      threadId,
+      host: HOST,
+      title,
+    });
+    writeReferences(key, [chip("thr_first", "Of the first")]);
+    let release: () => void = () => undefined;
+    mock.prepare.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderComposer();
+    // Chips alone: the draft has no words, before and after.
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+    typeInto(textarea(), "And");
+    typeInto(textarea(), "");
+    const next = chip("thr_second", "Of the second");
+    act(() => writeReferences(key, [...readReferences(key), next]));
+    await act(async () => release());
+
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage.mock.calls[0]?.[1]).not.toContain("Of the second");
+    await waitFor(() => expect(readReferences(key)).toEqual([next]));
+  });
+
   it("leaves the start-in-background chord alone in a thread", async () => {
     mock.sendMessage.mockResolvedValue("sent");
     renderComposer();
