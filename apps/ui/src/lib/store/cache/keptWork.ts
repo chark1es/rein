@@ -624,11 +624,26 @@ export function createKeptWork<T>(
     },
   });
 
-  if (typeof window !== "undefined") {
+  if (typeof document !== "undefined") {
     installDraftFlushHandlers(
       window,
-      () => typeof document !== "undefined" && document.visibilityState === "hidden",
+      () => document.visibilityState === "hidden",
       () => void flush(),
+    );
+    // A page that is closed cannot finish a write. What comes before a reload or
+    // a close starts it: the pointer leaves for the browser's own buttons, a
+    // shortcut's first key goes down, the window loses the focus.
+    const soon = () => {
+      if (pending.size > 0) void flush();
+    };
+    window.addEventListener("blur", soon);
+    document.documentElement.addEventListener("mouseleave", soon);
+    window.addEventListener(
+      "keydown",
+      ({ ctrlKey, metaKey, key }) => {
+        if (ctrlKey || metaKey || key === "F5") soon();
+      },
+      true,
     );
   }
 

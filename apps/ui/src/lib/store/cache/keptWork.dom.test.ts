@@ -86,6 +86,20 @@ describe("work kept on this device", () => {
     expect(stored()).not.toEqual(["last words"]);
   });
 
+  it.each([
+    ["the pointer leaves for the browser's buttons", () => new MouseEvent("mouseleave")],
+    ["a shortcut begins", () => new KeyboardEvent("keydown", { key: "Control", ctrlKey: true })],
+    ["the window loses the focus", () => new Event("blur")],
+  ])("is written at once when %s", async (_when, event) => {
+    const page = await openPage();
+    const owner = await page.reach("journal:a");
+    page.kept.write(owner, ["a"], "typed");
+    const at = event();
+    (at.type === "blur" ? window : document.documentElement).dispatchEvent(at);
+    // Well before the write would have come by itself.
+    await waitFor(() => expect(page.kept.holds(owner, ["a"])).toBe(true), { timeout: 200 });
+  });
+
   it("goes at sign-out, and a write another window had waiting does not bring it back", async () => {
     const one = await openPage();
     const two = await openPage();
