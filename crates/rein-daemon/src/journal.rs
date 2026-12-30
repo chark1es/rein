@@ -2755,6 +2755,7 @@ pub trait Journal: Send + Sync {
         run: &mut ScheduleRun,
         task: &ScheduleTask,
         keep: usize,
+        launch: Option<&str>,
     ) -> Result<(), JournalError>;
 
     /// A task's runs, newest first, at most `limit`.
@@ -3456,9 +3457,16 @@ impl SqliteJournal {
                 ("once_slot", "TEXT"),
                 ("tuning_json", "TEXT"),
                 ("webhook_filters", "TEXT"),
+                ("launch","TEXT"),
+                ("launch_state","TEXT"),
+                ("launch_json","TEXT"),
+                ("launch_receipt","TEXT"),
+                ("previous_thread_id","TEXT"),
             ],
         )
         .await?;
+
+        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_daemon_schedule_launch ON daemon_schedules(launch) WHERE launch IS NOT NULL").execute(&self.pool).await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS daemon_schedule_runs (
@@ -3828,6 +3836,17 @@ async fn insert_send_receipt_on(
     thread_id: &ThreadId,
     receipt: &SendReceipt,
 ) -> Result<(), JournalError> {
+    if receipt.client_message_id.starts_with(crate::schedules::LAUNCH_PREFIX) {
+        // Compare and claim inside the append. A concurrent edit, delete or
+        // earlier acceptance rolls the entire prompt back.
+        let claimed = sqlx::query("UPDATE daemon_schedules SET launch_receipt=?, launch_state='accepted' WHERE launch=? AND launch_state='admitted' AND launch_receipt IS NULL")
+            .bind(serde_json::to_string(&(thread_id,&receipt.turn_id,&receipt.queued_message_id))?)
+            .bind(&receipt.client_message_id).execute(&mut *conn).await?;
+        if claimed.rows_affected()!=1 {
+            return Err(JournalError::Migration("This scheduled launch is no longer current.".into()));
+        }
+        return Ok(());
+    }
     let now = receipt.recorded_at;
     sqlx::query("DELETE FROM daemon_send_receipts WHERE recorded_at < ?")
         .bind(receipt_time(now - SEND_RECEIPT_TTL))
@@ -6587,6 +6606,7 @@ impl Journal for SqliteJournal {
 
     async fn upsert_schedule(&self, task: &ScheduleTask) -> Result<(), JournalError> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE daemon_schedules SET launch_state='cancelled' WHERE task_id=? AND launch_state='admitted' AND launch_receipt IS NULL").bind(task.task_id.as_str()).execute(&mut *tx).await?;
         upsert_schedule_row(&mut tx, task).await?;
         tx.commit().await?;
         Ok(())
@@ -6625,8 +6645,16 @@ impl Journal for SqliteJournal {
         run: &mut ScheduleRun,
         task: &ScheduleTask,
         keep: usize,
+        launch: Option<&str>,
     ) -> Result<(), JournalError> {
         let mut tx = self.pool.begin().await?;
+        if let Some(launch)=launch {
+            let retired=sqlx::query("UPDATE daemon_schedules SET launch=NULL,launch_json=NULL,launch_state=NULL,launch_receipt=NULL WHERE task_id=? AND launch=? AND (launch_receipt IS NOT NULL)=?")
+                .bind(task.task_id.as_str()).bind(launch).bind(run.outcome==ScheduleRunOutcome::Started).execute(&mut *tx).await?;
+            if retired.rows_affected()!=1 {
+                return Err(JournalError::Migration("The scheduled launch receipt changed.".into()));
+            }
+        }
         insert_schedule_run(&mut tx, run).await?;
         trim_schedule_runs(&mut tx, &run.task_id, keep).await?;
         upsert_schedule_row(&mut tx, task).await?;
@@ -7319,6 +7347,11 @@ async fn trim_schedule_runs(
     task_id: &ScheduleTaskId,
     keep: usize,
 ) -> Result<(), JournalError> {
+    // Seed from an older journal before its last Started row falls out of
+    // the bounded history. Later skips never clear the previous thread.
+    sqlx::query("UPDATE daemon_schedules SET previous_thread_id=COALESCE((
+        SELECT thread_id FROM daemon_schedule_runs WHERE task_id=daemon_schedules.task_id AND outcome='started' AND thread_id IS NOT NULL ORDER BY run_id DESC LIMIT 1),previous_thread_id) WHERE task_id=?")
+        .bind(task_id.as_str()).execute(&mut **tx).await?;
     let keep = i64::try_from(keep.max(1)).unwrap_or(i64::MAX);
     sqlx::query(
         "DELETE FROM daemon_schedule_runs
@@ -7376,7 +7409,7 @@ impl ScheduleTuning {
 }
 
 /// Inserts or replaces one task row inside a transaction.
-async fn upsert_schedule_row(
+pub(crate) async fn upsert_schedule_row(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     task: &ScheduleTask,
 ) -> Result<(), JournalError> {

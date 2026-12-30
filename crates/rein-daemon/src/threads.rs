@@ -11136,6 +11136,11 @@ impl ThreadManager {
                 }
                 threads.insert(thread_id.as_str().to_owned(), handle.clone());
             }
+            if let Some(key)=start_id.as_ref().filter(|id|id.starts_with(crate::schedules::LAUNCH_PREFIX)) {
+                record.next_receipt=Some(crate::journal::SendReceipt{
+                    client_message_id:key.clone(),turn_id:turn_id.clone(),seq:0,queued_message_id:None,unrecorded:false,recorded_at:now,
+                });
+            }
             // The new thread's first message and its undelivered marker are one
             // commit: a thread whose row exists without either would be a
             // conversation with a turn nothing can ever deliver.
@@ -13025,6 +13030,7 @@ impl ThreadManager {
         text: String,
         ceiling: Option<RuntimeMode>,
         run: ScheduledRun,
+        launch: Option<String>,
     ) -> Result<AcceptedMessage, ManagerError> {
         let (waits, harness, meta_settings) = {
             let handle = self.inner.handle(thread_id).await?;
@@ -13058,6 +13064,7 @@ impl ThreadManager {
                 ceiling,
                 automatic: true,
                 scheduled: Some(run),
+                client_message_id:launch,
                 ..SendWork::default()
             },
         )
@@ -13072,6 +13079,7 @@ impl ThreadManager {
         text: String,
         ceiling: Option<RuntimeMode>,
         run: &ScheduledRun,
+        launch:&str,
     ) -> Result<AcceptedMessage, ManagerError> {
         let current = {
             let handle = self.inner.handle(thread_id).await?;
@@ -13079,7 +13087,7 @@ impl ThreadManager {
             ThreadSettings::of(&record.meta)
         };
         self.apply_run_settings(thread_id, &current, run).await?;
-        self.send_message_fresh(thread_id, text, ceiling).await
+        self.send_fresh_with_receipt(thread_id, text, ceiling,Some(launch.to_owned())).await
     }
 
     /// Makes an idle thread's settings match a scheduled run's.
@@ -15664,6 +15672,10 @@ impl ThreadManager {
         text: String,
         ceiling: Option<RuntimeMode>,
     ) -> Result<AcceptedMessage, ManagerError> {
+        self.send_fresh_with_receipt(thread_id,text,ceiling,None).await
+    }
+
+    async fn send_fresh_with_receipt(&self,thread_id:&ThreadId,text:String,ceiling:Option<RuntimeMode>,launch:Option<String>)->Result<AcceptedMessage, ManagerError>{
         let handle = self.inner.handle(thread_id).await?;
         // An edit, move, switch or newer session can invalidate the old
         // conversation while we wait for the detached process to exit.
@@ -15728,7 +15740,9 @@ impl ThreadManager {
             tracing::warn!(%thread_id, %error, "harness shutdown before a fresh scheduled run failed");
         }
         let sent = self
-            .send_automatic_message(thread_id, text, Vec::new(), ceiling, None)
+            .send_message_with_work(thread_id,text,Vec::new(),SendWork{
+                mode:SendMode::Queue,ceiling,automatic:true,client_message_id:launch,..SendWork::default()
+            })
             .await;
         if sent.is_err() {
             // Nothing started: the next message resumes the conversation this
@@ -34847,8 +34861,9 @@ mod tests {
             run: &mut rein_protocol::ScheduleRun,
             task: &rein_protocol::ScheduleTask,
             keep: usize,
+            launch: Option<&str>,
         ) -> Result<(), crate::journal::JournalError> {
-            self.inner.commit_schedule_run(run, task, keep).await
+            self.inner.commit_schedule_run(run, task, keep, launch).await
         }
 
         async fn schedule_runs(

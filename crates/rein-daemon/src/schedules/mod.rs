@@ -31,7 +31,9 @@
 //! transaction fails, the task keeps its real next slot and only the run's
 //! write is retried on its own backoff; no slot is ever admitted again for it.
 
+mod dispatch;
 mod math;
+pub(crate) const LAUNCH_PREFIX:&str="agent-launch:schedule-v2:";
 mod webhook;
 
 pub use math::{
@@ -262,12 +264,14 @@ struct Inner {
     /// a started run commits still has to keep refusing the next delivery
     /// while that thread works.
     started_threads: AsyncMutex<HashMap<ScheduleTaskId, rein_protocol::ThreadId>>,
+    held_launches: HashSet<ScheduleTaskId>,
     /// Runs whose journal write failed, waiting for their own retry deadline.
     ///
     /// A retry writes only the pending run; it never re-admits the slot.
     pending: Mutex<HashMap<ScheduleTaskId, PendingWrite>>,
     /// Consecutive failed recordings per task, for the retry backoff.
     retries: Mutex<HashMap<ScheduleTaskId, u32>>,
+    admission_retry: Mutex<HashMap<ScheduleTaskId, DateTime<Utc>>>,
     events: broadcast::Sender<ScheduleEvent>,
     /// Every pending wake-up, by task: the thread it wakes and when (ADR-078).
     ///
@@ -318,6 +322,7 @@ impl ScheduleService {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ScheduleServiceError> {
         let mut stored = journal.list_schedules().await?;
+        let recovered=dispatch::recover(journal.as_ref(),&mut stored).await?;
         // The histories are read once: the upgrade check below needs the run a
         // task was disarmed by, and the overlap check needs the last thread that
         // actually ran, even when a later skip is the newest entry.
@@ -341,9 +346,15 @@ impl ScheduleService {
             {
                 task.once_consumed_slot = Some(identity);
             }
+            if recovered.held.contains(&task.task_id) || recovered.accepted.contains_key(&task.task_id) {
+                continue;
+            }
             if task.once_consumed_slot.is_some()
                 && task.once_consumed_slot == task.schedule.once_slot(&task.timezone)
             {
+                if task.next_run_at.is_some() {
+                    tracing::warn!(task=%task.task_id,"a legacy Once slot may already have run and has no dispatch receipt. Leaving it spent");
+                }
                 task.next_run_at = None;
             }
             // A task an older daemon disarmed kept `enabled`, so it opened with
@@ -391,6 +402,7 @@ impl ScheduleService {
                 started_threads.insert(task.task_id.clone(), thread_id);
             }
         }
+        started_threads.extend(recovered.previous);
         let mut wakeups = HashMap::new();
         for task in &stored {
             note_wakeup(&mut wakeups, task);
@@ -400,8 +412,9 @@ impl ScheduleService {
             .map(|task| (task.task_id.clone(), task))
             .collect();
         let (events, _) = broadcast::channel(64);
-        Ok(Self {
+        let service=Self {
             inner: Arc::new(Inner {
+                held_launches:recovered.held,
                 journal,
                 manager,
                 clock,
@@ -412,6 +425,7 @@ impl ScheduleService {
                 started_threads: AsyncMutex::new(started_threads),
                 pending: Mutex::new(HashMap::new()),
                 retries: Mutex::new(HashMap::new()),
+                admission_retry: Mutex::new(HashMap::new()),
                 events,
                 wakeups: Mutex::new(wakeups),
                 wake: Notify::new(),
@@ -424,7 +438,14 @@ impl ScheduleService {
                 #[cfg(test)]
                 test: TestControl::default(),
             }),
-        })
+        };
+        for (id,accepted) in recovered.accepted {
+            // The prompt and receipt have already committed. Only restore
+            // the binding, previous thread, history and clock.
+            let now=service.inner.clock.now().max(accepted.run.started_at);
+            service.record(&id,&accepted.intent.task,accepted.run,accepted.intent.trigger,now,AfterRun::Advance,Some(accepted.key)).await?;
+        }
+        Ok(service)
     }
 
     /// Subscribes to task changes.
@@ -920,7 +941,7 @@ impl ScheduleService {
         task: &ScheduleTask,
         previous: &HashMap<ScheduleTaskId, rein_protocol::ThreadId>,
     ) -> bool {
-        task.thread_id
+        self.inner.held_launches.contains(&task.task_id) || task.thread_id
             .iter()
             .chain(previous.get(&task.task_id))
             .any(|id| self.inner.manager.quarantined(id))
@@ -1325,6 +1346,8 @@ impl ScheduleService {
             lock(&self.inner.in_flight).remove(task_id);
             return Err(AdmissionError::Busy(blocked));
         }
+        let intent=dispatch::Intent{task:task.clone(),trigger,started_at:self.inner.clock.now()};
+        let launch=intent.key();
         let mut task = task;
         // A once slot is consumed when it is admitted, not when its run is
         // recorded: a journal failure, a pause or a restart between admission
@@ -1364,48 +1387,31 @@ impl ScheduleService {
             if manual_wakeup {
                 task.next_run_at = None;
             }
-            task.updated_at = self.inner.clock.now();
-            self.inner
-                .tasks
-                .lock()
-                .await
-                .insert(task_id.clone(), task.clone());
-            if let Err(error) = self.persist_task(&task).await {
-                // The spent marker is not durable, so the run cannot start:
-                // a crash before the run's own write would arm the slot again.
-                // Keep the slot blocked in memory and re-arm it only after
-                // this backoff; the run starts once the marker write succeeds.
-                let failures = {
-                    let mut retries = lock(&self.inner.retries);
-                    let failures = retries.entry(task_id.clone()).or_insert(0);
-                    *failures = failures.saturating_add(1);
-                    *failures
-                };
-                task.once_consumed_slot = previous_slot;
-                task.once_consumed = previous_consumed;
-                task.next_run_at = Some(self.inner.clock.now() + backoff_for(failures));
-                self.inner
-                    .tasks
-                    .lock()
-                    .await
-                    .insert(task_id.clone(), task.clone());
-                let _ = self.persist_task(&task).await;
-                self.inner.announce(ScheduleEvent::Upserted {
-                    task: Box::new(task),
-                });
-                lock(&self.inner.in_flight).remove(task_id);
-                tracing::warn!(
-                    task = %task_id,
-                    %error,
-                    "refusing a run until the once marker is durable; retrying on the backoff"
-                );
-                return Err(AdmissionError::Pending);
-            }
             once_spent = Some(OnceSpend {
                 slot: slot_id,
                 previous_slot,
                 previous_consumed,
             });
+        }
+        if let Err(error)=self.persist_intent(&task,&intent,&launch).await {
+            lock(&self.inner.in_flight).remove(task_id);
+            tracing::warn!(%task_id,%error,"could not persist the dispatch intent");
+            let failures={
+                let mut retries=lock(&self.inner.retries);
+                let count=retries.entry(task_id.clone()).or_insert(0);
+                *count=count.saturating_add(1);
+                *count
+            };
+            if matches!(trigger,Trigger::Scheduled) {
+                // Keep the actual due instant on disk. Only the runner's
+                // retry deadline moves when an admission write fails.
+                lock(&self.inner.admission_retry).insert(task_id.clone(),self.inner.clock.now()+backoff_for(failures));
+            }
+            return Err(AdmissionError::Pending);
+        }
+        lock(&self.inner.admission_retry).remove(task_id);
+        if once_spent.is_some() {
+            self.inner.tasks.lock().await.insert(task_id.clone(),task.clone());
         }
         Ok((
             task,
@@ -1413,6 +1419,7 @@ impl ScheduleService {
                 inner: Arc::clone(&self.inner),
                 task_id: task_id.clone(),
                 once_spent,
+                launch,
             },
         ))
     }
@@ -1433,7 +1440,7 @@ impl ScheduleService {
     /// [`MAX_STARTING_RUNS`] start places while it starts.
     async fn execute_in(
         &self,
-        _reservation: Reservation,
+        reservation: Reservation,
         task: ScheduleTask,
         trigger: Trigger,
         prompt: String,
@@ -1462,14 +1469,15 @@ impl ScheduleService {
                     trigger,
                     started_at,
                     AfterRun::Advance,
+                    Some(reservation.launch.clone()),
                 )
                 .await;
         }
         let departed = self.departed_thread(&task).await;
         let result = match (&departed, place) {
             (Some(_), _) => Err(THREAD_DEPARTED.to_owned()),
-            (None, Some(place)) => self.start_in_place(&task, prompt, place).await,
-            (None, None) => self.start_thread(&task, prompt).await,
+            (None, Some(place)) => self.start_in_place(&task, prompt, place,&reservation.launch).await,
+            (None, None) => self.start_thread(&task, prompt,&reservation.launch).await,
         };
         // A thread never comes back from another computer: a task that keeps
         // sending into it is paused with this failure, not failed at every
@@ -1505,7 +1513,7 @@ impl ScheduleService {
             detail,
         };
         let recorded = self
-            .record(&task.task_id, &task, run, trigger, started_at, after)
+            .record(&task.task_id, &task, run, trigger, started_at, after, Some(reservation.launch.clone()))
             .await?;
         if outcome == ScheduleRunOutcome::Failed {
             return Err(ScheduleServiceError::Internal(
@@ -1525,8 +1533,9 @@ impl ScheduleService {
         task: &ScheduleTask,
         prompt: String,
         place: OwnedSemaphorePermit,
+        launch:&str,
     ) -> Result<StartedRun, String> {
-        let start = self.start_thread(task, prompt);
+        let start = self.start_thread(task, prompt,launch);
         tokio::pin!(start);
         tokio::select! {
             result = &mut start => return result,
@@ -1561,6 +1570,7 @@ impl ScheduleService {
         &self,
         task: &ScheduleTask,
         prompt: String,
+        launch:&str,
     ) -> Result<StartedRun, String> {
         #[cfg(test)]
         {
@@ -1591,11 +1601,7 @@ impl ScheduleService {
             worktree: None,
             start_from_origin: false,
             chat: false,
-            start_id: Some(format!(
-                "{}schedule:{}",
-                crate::threads::AGENT_LAUNCH_PREFIX,
-                rein_protocol::ThreadId::new_uuid_v7()
-            )),
+            start_id: Some(launch.to_owned()),
         };
         let manager = &self.inner.manager;
         let run = ScheduledRun {
@@ -1609,7 +1615,7 @@ impl ScheduleService {
             && task.destination == ScheduleDestination::ContinueThread
         {
             return manager
-                .send_scheduled_message(thread_id, prompt, Some(task.runtime_mode), run)
+                .send_scheduled_message(thread_id, prompt, Some(task.runtime_mode), run,Some(launch.to_owned()))
                 .await
                 .map(|accepted| StartedRun {
                     thread_id: accepted.thread_id,
@@ -1619,7 +1625,7 @@ impl ScheduleService {
         }
         let (thread_id, turn_id) = if let Some(thread_id) = kept {
             let accepted = manager
-                .send_scheduled_fresh(thread_id, prompt, Some(task.runtime_mode), &run)
+                .send_scheduled_fresh(thread_id, prompt, Some(task.runtime_mode), &run,launch)
                 .await
                 .map_err(|error| error.to_string())?;
             (accepted.thread_id, accepted.turn_id)
@@ -1787,6 +1793,7 @@ impl ScheduleService {
                 Trigger::Scheduled,
                 now,
                 AfterRun::Pause(Pause::NoNextSlot),
+                None,
             )
             .await
         {
@@ -1824,6 +1831,7 @@ impl ScheduleService {
                 trigger,
                 self.inner.clock.now(),
                 AfterRun::Advance,
+                None,
             )
             .await
         {
@@ -1854,6 +1862,7 @@ impl ScheduleService {
         trigger: Trigger,
         now: DateTime<Utc>,
         after: AfterRun,
+        launch:Option<String>,
     ) -> Result<ScheduleRun, ScheduleServiceError> {
         let _write = self.write_lock(task_id).await;
         // A task deleted while its run was starting must not be resurrected by
@@ -1926,9 +1935,9 @@ impl ScheduleService {
                 .await
                 .insert(task.task_id.clone(), task.clone());
         }
-        if let Err(error) = self.commit(&mut run, &task).await {
+        if let Err(error) = self.commit(&mut run, &task,launch.as_deref()).await {
             let reason = format!("The run could not be saved: {error}");
-            self.enqueue_retry(task_id.clone(), run, now, &reason, pausing);
+            self.enqueue_retry(task_id.clone(), run, now, &reason, pausing,launch);
             if pausing.is_none() {
                 self.inner.announce(ScheduleEvent::Upserted {
                     task: Box::new(task),
@@ -1970,6 +1979,7 @@ impl ScheduleService {
         now: DateTime<Utc>,
         reason: &str,
         pause: Option<Pause>,
+        launch:Option<String>,
     ) {
         let failures = {
             let mut retries = lock(&self.inner.retries);
@@ -1986,6 +1996,7 @@ impl ScheduleService {
         lock(&self.inner.pending).insert(
             task_id,
             PendingWrite {
+                launch,
                 run,
                 pause,
                 due_at: now + backoff_for(failures),
@@ -2013,14 +2024,14 @@ impl ScheduleService {
         };
         for task_id in due {
             let _write = self.write_lock(&task_id).await;
-            let (mut run, pause) = {
+            let (mut run, pause,launch) = {
                 let mut pending = lock(&self.inner.pending);
                 match pending.get_mut(&task_id) {
                     Some(pending) if pending.due_at <= now => {
                         // Park the entry on the retry cap while this attempt
                         // runs, so a second wake cannot write it twice.
                         pending.due_at = now + chrono::Duration::seconds(RETRY_CAP_SECS);
-                        (pending.run.clone(), pending.pause)
+                        (pending.run.clone(), pending.pause,pending.launch.clone())
                     }
                     _ => continue,
                 }
@@ -2034,7 +2045,7 @@ impl ScheduleService {
                 task.enabled = false;
                 task.updated_at = now;
             }
-            match self.commit(&mut run, &task).await {
+            match self.commit(&mut run, &task,launch.as_deref()).await {
                 Ok(()) => {
                     lock(&self.inner.pending).remove(&task_id);
                     lock(&self.inner.retries).remove(&task_id);
@@ -2081,7 +2092,7 @@ impl ScheduleService {
     }
 
     /// Commits the run and the task together, with the test-only journal hook.
-    async fn commit(&self, run: &mut ScheduleRun, task: &ScheduleTask) -> Result<(), JournalError> {
+    async fn commit(&self, run: &mut ScheduleRun, task: &ScheduleTask,launch:Option<&str>) -> Result<(), JournalError> {
         #[cfg(test)]
         if self.inner.test.fail_commit.swap(false, Ordering::SeqCst) {
             return Err(JournalError::Database(sqlx::Error::Protocol(
@@ -2090,19 +2101,19 @@ impl ScheduleService {
         }
         self.inner
             .journal
-            .commit_schedule_run(run, task, HISTORY_LIMIT)
+            .commit_schedule_run(run, task, HISTORY_LIMIT,launch)
             .await
     }
 
     /// Writes one task row, with a test-only failure hook.
-    async fn persist_task(&self, task: &ScheduleTask) -> Result<(), JournalError> {
+    async fn persist_intent(&self, task: &ScheduleTask,intent:&dispatch::Intent,launch:&str) -> Result<(), JournalError> {
         #[cfg(test)]
         if self.inner.test.fail_upsert.swap(false, Ordering::SeqCst) {
             return Err(JournalError::Io(std::io::Error::other(
                 "test: the schedule upsert failed",
             )));
         }
-        self.inner.journal.upsert_schedule(task).await
+        dispatch::admit(self.inner.journal.as_ref(),task,intent,launch).await
     }
 
     /// Moves a task whose schedule cannot produce an instant to a backoff.
@@ -2446,6 +2457,7 @@ struct Reservation {
     /// The once slot this admission spent, so a run that never starts can
     /// give it back.
     once_spent: Option<OnceSpend>,
+    launch:String,
 }
 
 /// A once slot spent by admission, with the marker it replaced.
@@ -2496,6 +2508,7 @@ struct StartedRun {
 
 /// What caused a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize,serde::Deserialize)]
 enum Trigger {
     Scheduled,
     Manual,
@@ -2523,6 +2536,7 @@ enum Pause {
 
 /// A run whose journal write failed, waiting for its own retry deadline.
 struct PendingWrite {
+    launch:Option<String>,
     run: ScheduleRun,
     /// Why this run also pauses the task, as one write, when it does.
     pause: Option<Pause>,
