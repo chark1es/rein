@@ -15,7 +15,9 @@ that holds the conversation. Ask a full-access agent to find it with
 `conversation_import_scan`. The first call lists projects. A second call
 with the chosen `project_key` lists individual sessions. Pass that key and
 the exact `session_id` to `conversation_import`. Omitting the ID picks the
-most recent session in the project.
+most recent session in the project. Named imports use the newest matching
+Codex rewind. If the full transcript names another session or project,
+rein stops before creating a thread or sending the optional prompt.
 
 A new thread starts with approvals required. An optional `prompt` continues
 the conversation, so finish any work in the original app first. Repeating

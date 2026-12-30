@@ -314,6 +314,24 @@ async fn overlapping_imports_of_one_conversation_make_one_thread() {
 }
 
 #[tokio::test]
+async fn a_named_import_cannot_be_redirected_to_another_session_or_project() {
+    let fixture = Fixture::new().await;
+    let other = fixture.home.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    for (id, cwd) in [("B", &fixture.workspace), ("A", &other)] {
+        fixture.claude("saved", Some("A"), "Original", 300);
+        let found = fixture.find(Some("A")).await.unwrap();
+        fixture.claude_in(cwd, "saved", Some(id), "Replacement", 10);
+        let error = fixture.import.import_session(found).await.unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert_eq!(fixture.threads().await, 0);
+        assert!(fixture.projects.list().await.is_empty());
+        assert!(fixture.import.claims().await.unwrap().keys.is_empty());
+    }
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_id_past_the_head_and_a_copy_still_import_once() {
     let fixture = Fixture::new().await;
     // The head reads 200 records; the id comes after them.
@@ -331,17 +349,21 @@ async fn an_id_past_the_head_and_a_copy_still_import_once() {
     write(&folder.join("copy-a.jsonl"), &records, 300);
     write(&folder.join("copy-b.jsonl"), &records, 200);
 
-    let first = fixture.import(Some("copy-a")).await;
+    // A filename is not permission to follow another id found later.
+    let named = fixture.find(Some("copy-a")).await.unwrap();
+    let error = fixture.import.import_session(named).await.unwrap_err();
+    assert_eq!(error.code, ProtoErrorCode::Conflict);
+    assert_eq!(fixture.threads().await, 0);
+    // With no id requested the full transcript supplies the identity.
+    let first = fixture.import(None).await;
     assert!(first.created);
-    let copy = fixture.import(Some("copy-b")).await;
+    written(&folder.join("copy-a.jsonl"), 10);
+    let copy = fixture.import(None).await;
     assert_eq!(copy.thread_id, first.thread_id);
     assert!(!copy.created);
-    // From now on it goes by the id it was imported under, and by its file.
-    for name in ["late", "copy-a"] {
-        let again = fixture.import(Some(name)).await;
-        assert_eq!(again.thread_id, first.thread_id, "{name}");
-        assert!(!again.created);
-    }
+    let again = fixture.import(Some("late")).await;
+    assert_eq!(again.thread_id, first.thread_id);
+    assert!(!again.created);
     assert_eq!(fixture.threads().await, 1);
     fixture.manager.shutdown().await;
 }
@@ -532,8 +554,8 @@ async fn ownership_acquired_or_retired_after_discovery_uses_the_parsed_id() {
     fixture.claude("one", Some("one"), "Help", 100);
     let first = fixture.import(Some("one")).await;
     let mut meta = fixture.manager.thread_meta(&first.thread_id).await.unwrap();
-    fixture.claude("copy", Some("provisional"), "Continue", 20);
-    let found = fixture.find(Some("provisional")).await.unwrap();
+    fixture.claude("copy", None, "Continue", 20);
+    let found = fixture.find(None).await.unwrap();
     fixture.claude("copy", Some("late"), "Continue", 10);
     for resume in [Some("late".to_owned()), None] {
         meta.resume_id = resume;

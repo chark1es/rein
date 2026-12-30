@@ -79,7 +79,8 @@ pub(crate) struct FoundSession {
     file: ConversationFile,
     /// The identity the transcript's head gives it.
     head_key: String,
-    named_session: bool,
+    /// A file-name fallback is provisional unless explicitly selected.
+    check_id: bool,
 }
 
 /// The thread one conversation became.
@@ -161,11 +162,12 @@ impl Lookup {
             if located.key != project_key {
                 continue;
             }
-            let project = walk.project.get_or_insert_with(|| SessionProject {
+            let project = SessionProject {
                 key: located.key.clone(),
                 name: located.name.clone(),
                 path: located.path.display().to_string(),
-            });
+            };
+            walk.project.get_or_insert_with(|| project.clone());
             let owned = located.claim.is_none() && self.owned.contains(&located.head_key);
             let codex_names = (candidate.source == ImportSource::Codex).then(|| Arc::clone(&names));
             let session_id = located
@@ -195,7 +197,7 @@ impl Lookup {
                         .and_then(|claim| self.imported.threads.get(claim))
                         .cloned(),
                 },
-                project: project.clone(),
+                project,
                 file: ConversationFile {
                     candidate,
                     already_imported: located.claim.is_some(),
@@ -203,7 +205,7 @@ impl Lookup {
                     project_path: located.project_path,
                 },
                 head_key: located.head_key,
-                named_session: located.peek.named_session,
+                check_id: named.is_some() || located.peek.named_session,
             };
             if visit(found, owned).is_break() {
                 // What lies beyond was not needed.
@@ -264,7 +266,9 @@ impl Lookup {
         let mut result = None;
         let walk = self.walk(project_key, session_id, &mut Vec::new(), |found, owned| {
             match session_id {
-                Some(id) if !found.is_called(id) => return ControlFlow::Continue(()),
+                Some(id) if found.session.session_id.as_deref() != Some(id) => {
+                    return ControlFlow::Continue(());
+                }
                 Some(_) if owned => {
                     result = Some(Err(runs_in_rein()));
                     return ControlFlow::Break(());
@@ -314,13 +318,6 @@ impl Lookup {
 }
 
 impl FoundSession {
-    /// Whether `id` names this conversation, as its transcript's head or the
-    /// stored claim spells it.
-    fn is_called(&self, id: &str) -> bool {
-        self.session.session_id.as_deref() == Some(id)
-            || self.head_key == session_key(self.file.candidate.source, id)
-    }
-
     /// What copies of one conversation share.
     fn identity(&self) -> String {
         match &self.session.session_id {
@@ -370,6 +367,14 @@ fn runs_in_rein() -> ProtoError {
         ProtoErrorCode::Conflict,
         "That conversation is a rein thread's own, so there is nothing to import.",
         "Continue the thread instead.",
+    )
+}
+
+fn changed_session() -> ProtoError {
+    ProtoError::new(
+        ProtoErrorCode::Conflict,
+        "The saved conversation no longer matches the selected session or project.",
+        "Scan again before importing it.",
     )
 }
 
@@ -442,24 +447,43 @@ impl ImportService {
             warnings: Vec::new(),
         };
         let imported = self.claims().await?;
-        if let Some(thread_id) = imported
-            .claim(
-                &found.file.candidate.path,
-                &found.head_key,
-                found.named_session,
-            )
-            .and_then(|claim| imported.threads.get(claim))
-        {
+        // A new claim at the same path might belong to another session.
+        if let Some(thread_id) = imported.threads.get(&found.identity()) {
             return Ok(existing(thread_id));
         }
         let mut remaining = MAX_PROJECT_BYTES;
-        let request = prepare(&found.file, &self.host, &self.home, &mut remaining)
+        let mut request = prepare(&found.file, &self.host, &self.home, &mut remaining)
             .await
             .map_err(|failure| match failure {
                 ImportFailure::Skipped(reason) => nothing_to_import(reason.message()),
                 ImportFailure::Failed => nothing_to_import("its transcript could not be read"),
             })?
             .ok_or_else(|| nothing_to_import("there is nothing in it to import"))?;
+        if found.check_id && request.resume_id != found.session.session_id {
+            return Err(changed_session());
+        }
+        // A later record can name a different folder. Resolve linked
+        // worktrees just as discovery does before registering any project.
+        let cwd = PathBuf::from(&request.workspace_path);
+        let project = found.project.clone();
+        request.project_path = tokio::task::spawn_blocking(move || {
+            if !cwd.is_dir() {
+                return Err(changed_session());
+            }
+            let (key, root) = match git_group(&cwd) {
+                Some(git) => (git.key, git.path),
+                None => (format!("path:{}", cwd.display()), cwd.clone()),
+            };
+            if key != project.key || root != Path::new(&project.path) {
+                return Err(changed_session());
+            }
+            Ok(
+                (cwd != root && normalise_path(&cwd) != normalise_path(&root))
+                    .then(|| root.display().to_string()),
+            )
+        })
+        .await
+        .map_err(internal)??;
         // The full parse can find a session id the head did not show.
         let key = request.source_key.clone();
         let imported = self.claims().await?;
