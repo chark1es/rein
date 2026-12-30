@@ -10,6 +10,7 @@ describe("fold", () => {
     expect(fold("Plain TEXT, 1-2\n")).toBe("plain text, 1-2\n");
     expect(fold("Configuración É")).toBe("configuracion e");
     expect(fold("が")).toBe("が");
+    expect(fold("deploy ΩΣ")).toBe(fold("deploy ωσ"));
     // A phone's apostrophe is code's.
     expect(fold("Don’t")).toBe(fold("don't"));
   });

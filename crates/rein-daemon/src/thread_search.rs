@@ -139,52 +139,77 @@ fn fold_marks(text: &str) -> String {
             continue;
         }
         after_latin = is_latin(c);
-        out.push(c);
+        out.push(match c {
+            'ς' => 'σ',
+            '‘' | '’' => '\'',
+            _ => c,
+        });
     }
     out.nfc().collect()
 }
 
-/// One character folded for locating a match in a snippet: lowercase, and a
-/// Latin letter without its accent. Always one character, so positions in
-/// the folded text are positions in the original.
-fn fold_char(c: char) -> char {
-    let lower = c.to_lowercase().next().unwrap_or(c);
-    if lower.is_ascii() {
-        return lower;
+/// Only emitted snippets need source offsets. Keep marks, skin tones,
+/// joined emoji and flag pairs together at either cut. Group runs of jamo
+/// too, since normalization can compose them into a single syllable.
+fn boundaries(line: &str) -> Vec<usize> {
+    let flag = |c| matches!(c, '\u{1f1e6}'..='\u{1f1ff}');
+    let jamo = |c| matches!(c, '\u{1100}'..='\u{11ff}' | '\u{a960}'..='\u{a97f}' | '\u{d7b0}'..='\u{d7ff}');
+    let mut offsets = vec![0];
+    let mut previous = ' ';
+    let mut paired = false;
+    for (i, c) in line.char_indices() {
+        paired = flag(c) && flag(previous) && !paired;
+        if i != 0
+            && !paired
+            && !is_combining_mark(c)
+            && !matches!(c, '\u{200d}' | '\u{1f3fb}'..='\u{1f3ff}' | '\u{e0020}'..='\u{e007f}')
+            && previous != '\u{200d}'
+            && !(jamo(c) && (jamo(previous) || matches!(previous, '\u{ac00}'..='\u{d7a3}')))
+        {
+            offsets.push(i);
+        }
+        previous = c;
     }
-    let mut parts = std::iter::once(lower).nfd();
-    match parts.next() {
-        Some(base) if is_latin(base) && parts.all(is_combining_mark) => base,
-        _ => lower,
-    }
+    offsets.push(line.len());
+    offsets
 }
 
-/// A short excerpt of `text` around the query's first term, on one line,
-/// with "…" where it was cut.
+/// Clip around the same normalized lead used to match, preserving spelling.
 pub fn snippet(text: &str, query: &SearchQuery) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let chars: Vec<char> = line.chars().collect();
-    // Lowercasing and folding can change a character's length in other
-    // scripts, so the match is located on characters, not bytes.
-    let lower: Vec<char> = chars.iter().map(|c| fold_char(*c)).collect();
+    if line.len() <= SNIPPET_CONTEXT * 2 {
+        return line;
+    }
     let at = query
         .lead()
-        .and_then(|lead| {
-            let needle: Vec<char> = lead.chars().collect();
-            if needle.is_empty() || needle.len() > lower.len() {
-                return None;
-            }
-            (0..=lower.len() - needle.len()).find(|&i| lower[i..i + needle.len()] == needle[..])
+        .and_then(|lead| fold_marks(&line.to_lowercase()).find(lead))
+        .unwrap_or(0);
+    let cuts = boundaries(&line);
+    let mut consumed = 0;
+    let hit = cuts
+        .windows(2)
+        .position(|pair| {
+            let part = &line[pair[0]..pair[1]];
+            consumed += if part.is_ascii() {
+                part.len()
+            } else {
+                fold_marks(&part.to_lowercase()).len()
+            };
+            consumed > at
         })
         .unwrap_or(0);
-    let start = at.saturating_sub(SNIPPET_CONTEXT);
-    let end = (at + SNIPPET_CONTEXT * 2).min(chars.len());
+    let start = cuts[hit.saturating_sub(SNIPPET_CONTEXT)];
+    let end = cuts[(hit + 2 * SNIPPET_CONTEXT).min(cuts.len() - 1)];
+    // Bound adversarial sequences of combining marks as well as ordinary text.
+    if end - start > 8192 {
+        return "…".into();
+    }
     let mut out = String::new();
     if start > 0 {
         out.push('…');
     }
-    out.extend(&chars[start..end]);
-    if end < chars.len() {
+    out.push_str(&line[start..end]);
+    if end < line.len() {
         out.push('…');
     }
     out
@@ -384,6 +409,36 @@ mod tests {
         let text = format!("{} Configuración {}", "a ".repeat(100), "b ".repeat(100));
         let cut = snippet(&text, &SearchQuery::parse("configuracion"));
         assert!(cut.contains("Configuración"), "{cut}");
+    }
+
+    #[test]
+    fn snippets_follow_the_same_normalization_as_matching() {
+        for (needle, original) in [
+            ("resume", "re\u{301}sume\u{301}"),
+            ("résumé", "résumé"),
+            ("deploy ωσ", "deploy ως"),
+            ("ως", "ΟΣ"),
+            ("John’s", "John's"),
+            ("\"日 John's\"", "日 John‘s"),
+            ("が", "か\u{3099}"),
+        ] {
+            let text = format!("{} {original} {}", "x".repeat(201), "y".repeat(200));
+            let query = SearchQuery::parse(needle);
+            assert!(query.matches(&text));
+            assert!(snippet(&text, &query).contains(original));
+        }
+        for group in ["👩‍👩‍👧‍👦", "🇬🇷", "👍🏿", "e\u{301}"] {
+            let text = format!("{}x{}", group.repeat(100), group.repeat(200));
+            let cut = snippet(&text, &SearchQuery::parse("x"));
+            assert_eq!(
+                cut,
+                format!(
+                    "…{}x{}…",
+                    group.repeat(SNIPPET_CONTEXT),
+                    group.repeat(2 * SNIPPET_CONTEXT - 1)
+                )
+            );
+        }
     }
 
     #[test]
