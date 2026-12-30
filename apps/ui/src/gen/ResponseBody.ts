@@ -628,6 +628,10 @@ terminal_paste_ack?: boolean,
  */
 workspace_updates?: boolean, 
 /**
+ * Message identities, progressive file lists and branch pages (ADR-314).
+ */
+search_details?: boolean, 
+/**
  * A thread action, a Stop or an approval answer may be sent again
  * after a dropped connection (ADR-210): the daemon runs a request
  * wrapped in `once` at most once per action id and answers later

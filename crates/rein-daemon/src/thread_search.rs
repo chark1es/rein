@@ -307,6 +307,8 @@ pub(crate) async fn search_matching<F: Future<Output = bool>>(
                 role: None,
                 snippet: pr_label(&link),
                 seq: None,
+                turn_id: None,
+                item_id: None,
             });
         }
     }
@@ -358,6 +360,8 @@ pub(crate) async fn search_matching<F: Future<Output = bool>>(
                 role: Some(message.role),
                 snippet: snippet(&message.text, &query),
                 seq: Some(message.seq),
+                turn_id: (!message.turn_id.as_str().is_empty()).then_some(message.turn_id),
+                item_id: message.item_id.filter(|id| !id.is_empty()),
             });
             found += 1;
             if found >= limit {
@@ -558,6 +562,26 @@ mod tests {
 
         fn visible(ids: &[&str]) -> HashSet<ThreadId> {
             ids.iter().map(|id| ThreadId::new(*id)).collect()
+        }
+
+        #[tokio::test]
+        async fn a_duplicate_phrase_identifies_the_quoted_reply() {
+            let journal = SqliteJournal::in_memory().await.unwrap();
+            append(
+                &journal,
+                "th",
+                vec![
+                    asked("first", "question", "deploy here"),
+                    replied("latest", "deploy here too"),
+                ],
+            )
+            .await;
+            let page = search(&journal, &visible(&["th"]), "deploy here", None, None)
+                .await
+                .unwrap();
+            let hit = &page.hits[0];
+            assert_eq!(hit.turn_id, Some(TurnId::new("latest")));
+            assert_eq!(hit.item_id.as_deref(), Some("reply_latest"));
         }
 
         #[tokio::test]

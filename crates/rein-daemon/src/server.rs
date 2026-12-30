@@ -3257,6 +3257,7 @@ impl Connection {
                             terminal_paste: true,
                             terminal_paste_ack: true,
                             workspace_updates: true,
+                            search_details: true,
                             idempotent_actions: true,
                             subagent_launch: true,
                             pr_actions: true,
