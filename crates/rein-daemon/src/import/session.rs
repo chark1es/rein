@@ -98,7 +98,7 @@ struct Walk {
     project: Option<SessionProject>,
     /// Transcripts that cannot be imported, and why.
     unusable: Vec<(PathBuf, String)>,
-    /// It ended at [`MAX_HEADS`].
+    /// The picker window ended before all transcripts were seen.
     capped: bool,
 }
 
@@ -112,14 +112,16 @@ struct Lookup {
     imported: ImportedSources,
     /// The conversations rein's threads run, by source key.
     owned: HashSet<String>,
-    max_heads: usize,
+    /// Both paths see this many newest files. One more head is reserved
+    /// for looking up an older transcript by filename.
+    window: usize,
 }
 
 impl Lookup {
     /// Visits the project's conversations, newest first, until `visit` breaks.
     /// A filename can locate a session beyond the preview limit, but it
-    /// cannot outrank a newer copy. The second argument says whether a rein thread already runs the
-    /// conversation without having imported it.
+    /// cannot outrank a newer copy. The second argument says whether a
+    /// rein thread already runs the conversation without having imported it.
     fn walk(
         &self,
         project_key: &str,
@@ -127,23 +129,9 @@ impl Lookup {
         warnings: &mut Vec<String>,
         mut visit: impl FnMut(FoundSession, bool) -> ControlFlow<()>,
     ) -> Walk {
-        let mut candidates =
-            discover_all(&self.claude_home, &self.codex_home, warnings, &self.cancel);
-        // Keep the picker's order. Only reserve the last slot for a
-        // filename outside the window, and never displace a listed copy
-        // whose preview already tells us it is the requested session.
-        if let Some(id) = named
-            && let Some(last) = self.max_heads.checked_sub(1)
-            && let Some(index) = candidates
-                .iter()
-                .position(|c| file_names_session(&c.path, id))
-            && index > last
-            && !self.cache.names(&candidates[last], id)
-        {
-            candidates.swap(last, index);
-        }
+        let candidates = discover_all(&self.claude_home, &self.codex_home, warnings, &self.cancel);
         let mut walk = Walk {
-            capped: candidates.len() > self.max_heads,
+            capped: candidates.len() > self.window,
             ..Walk::default()
         };
         let mut heads = Heads {
@@ -152,9 +140,17 @@ impl Lookup {
             ..Heads::default()
         };
         let names = Arc::new(names::CodexNames::new(&self.codex_home));
-        for candidate in candidates.into_iter().take(self.max_heads) {
+        let mut older = named;
+        for (index, candidate) in candidates.into_iter().enumerate() {
             if self.cancel.is_cancelled() {
                 break;
+            }
+            if index >= self.window {
+                let Some(id) = older else { break };
+                if !file_names_session(&candidate.path, id) {
+                    continue;
+                }
+                older = None;
             }
             let located = match examine(&candidate, &self.home, &self.imported, &mut heads) {
                 Examined::Located(located) => *located,
@@ -254,7 +250,7 @@ impl Lookup {
         if walk.capped {
             warnings.push(format!(
                 "Only the {} newest transcripts on this computer were read; name an older conversation by its session id.",
-                self.max_heads
+                self.window
             ));
         }
         warnings.extend(walk.unusable.into_iter().map(|(_, warning)| warning));
@@ -321,7 +317,7 @@ impl Lookup {
         let hint = if walk.capped {
             format!(
                 "Only the {} newest transcripts on this computer were read.",
-                self.max_heads
+                self.window
             )
         } else {
             "Scan again; the transcript may have been removed.".to_owned()
@@ -594,7 +590,7 @@ impl ImportService {
             codex_home: self.codex_home.clone(),
             imported: self.claims().await?,
             owned: self.owned().await?,
-            max_heads: MAX_HEADS,
+            window: MAX_HEADS - 1,
         })
     }
 }

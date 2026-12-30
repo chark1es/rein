@@ -715,9 +715,8 @@ async fn ownership_acquired_or_retired_after_discovery_uses_the_parsed_id() {
     fixture.claude("one", Some("one"), "Help", 100);
     let first = fixture.import(Some("one")).await;
     let mut meta = fixture.manager.thread_meta(&first.thread_id).await.unwrap();
-    fixture.claude("copy", None, "Continue", 20);
+    fixture.claude("copy", Some("late"), "Continue", 20);
     let found = fixture.find(None).await.unwrap();
-    fixture.claude("copy", Some("late"), "Continue", 10);
     for resume in [Some("late".to_owned()), None] {
         meta.resume_id = resume;
         fixture.journal.upsert_thread(&meta).await.unwrap();
@@ -849,7 +848,7 @@ async fn a_lookup_reads_a_bounded_number_of_heads_and_says_so() {
     fixture.claude("b", Some("b"), "Port the importer", 300);
     fixture.claude("c", Some("c"), "Tune the cache", 200);
     let mut lookup = fixture.import.lookup().await.unwrap();
-    lookup.max_heads = 2;
+    lookup.window = 2;
     let page = lookup.page(&fixture.key(), 0, 10).unwrap();
     assert_eq!(ids(&page), ["c", "b"]);
     assert!(
@@ -1084,7 +1083,7 @@ async fn clones_of_the_same_remote_are_separate_for_lookup_and_import() {
     assert_eq!(f.threads().await, 1);
     let registered = f.projects.list().await;
     assert_eq!(registered.len(), 1);
-    assert_eq!(Path::new(&registered[0].path), f.workspace);
+    assert_eq!(normalise_path(Path::new(&registered[0].path)), f.workspace);
     f.manager.shutdown().await;
 }
 
@@ -1252,9 +1251,11 @@ async fn named_lookup_uses_the_newer_renamed_copy_shown_in_the_picker() {
     let copy = f.claude("renamed", Some("T"), "Updated", 200);
     f.claude("other", Some("other"), "Other", 10);
     let mut lookup = f.import.lookup().await.unwrap();
-    lookup.max_heads = 2;
+    lookup.window = 2;
     let page = lookup.page(&f.key(), 0, 10).unwrap();
     assert_eq!(page.sessions[1].title.as_deref(), Some("Updated"));
+    // Selection cannot depend on whether the preview is still cached.
+    lookup.cache = cache::HeadCache::default();
     assert_eq!(
         lookup
             .find(&f.key(), Some("T"), &f.caller)
@@ -1301,7 +1302,7 @@ async fn a_restart_finishes_the_registration_after_the_import_commit() {
     f.import.recover_projects().await;
     let projects = f.projects.list().await;
     assert_eq!(projects.len(), 1);
-    assert_eq!(Path::new(&projects[0].path), f.workspace);
+    assert_eq!(normalise_path(Path::new(&projects[0].path)), f.workspace);
     assert_eq!(f.import.journal.list_threads().await.unwrap().len(), 1);
     f.projects.remove(&projects[0].id).await.unwrap();
     f.import.recover_projects().await;

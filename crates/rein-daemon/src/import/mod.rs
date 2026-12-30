@@ -678,7 +678,7 @@ impl ProjectLocation {
         if root != self.root || is_under_downloads(cwd, home) {
             return Err(SkipReason::DifferentProject);
         }
-        Ok((cwd != root).then(|| root.display().to_string()))
+        Ok((cwd.as_os_str() != root.as_os_str()).then(|| root.display().to_string()))
     }
 }
 
