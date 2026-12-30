@@ -1255,6 +1255,14 @@ The page draws what it knows while it reads ([ADR-298](decisions.md)):
   known, with the open thread's workspace first.
 - **A long file** in Files shows 2,000 lines, then **Show more**. A line with a drafted comment is always there.
 
+**What you type stays on this device** until the forge has it or you discard it: comments, replies, unfinished comments
+on a line, changes to drafted ones, and edits of the title, the description or a comment. An unfinished line comment is
+kept for its account, pull request, commit, path, side and line, and comes back there without taking the focus. When
+that commit, line or conversation is gone, or could not be read, the words are listed under **Text you have not sent**
+to copy or discard. They are never put on another line. After the forge refuses access, that list shows the words and
+nothing else of the repository. Removing the account in Settings removes them. As with other unsent text, an entry is
+dropped after 30 days, and only the newest 100 of each kind of store are kept.
+
 Turning a phone, or resizing the window past the phone layout, keeps the open pull request and its tab. The
 Issues page keeps its rows, filter, search, place and open issue in the same way. **New issue** sends nothing until
 this visit has read where the project files issues. For Linear and Jira it reads that again when you press **Create

@@ -22071,6 +22071,14 @@ the loaded pages and the scroll position. Turning a phone started the page again
 - **A new issue goes where the person saw it go.** Linear and Jira are asked for a project, and the daemon picks the
   team or project mapped by then. The dialog accepts only a mapping read on this visit, reads it once more when it
   sends, and asks when it is another one. It never changes the target by itself.
+- **Typed words belong to their exact place, or to a list** (`features/forge/discussion/keptText.ts`). An unfinished line
+  comment, a change to a drafted one, and an edit of the title, description or a comment are form drafts (ADR-260), keyed
+  by account, repository, pull request, commit, path, side and line, or by what is edited. A checksum of the line is kept
+  with it, never the code. It is shown on its line only where commit, numbers and checksum all match, and otherwise in
+  **Text you have not sent**. A refusal shows that list without paths. An entry goes when its text entered the review,
+  when the forge confirmed it or already has it, when the person discards it, or with the account. A submitted review
+  clears the comments and the summary it sent, and leaves what was written since. Replies stay in the comment store of
+  ADR-260, which has the same rules and also follows words on their way.
 - **The list stays mounted under the pull request.** It is not read while hidden. When the pull request closes, it reads
   as many pages as it had and replaces them at once.
 - **The open pull request or issue is kept for a change of layout only.** The page remembers it while the route is still
@@ -22083,13 +22091,15 @@ the loaded pages and the scroll position. Turning a phone started the page again
 - Closing a pull request after several **Load more** presses costs one request per loaded page.
 - A mapping that changes between that last read and the daemon's write still wins. Closing that gap needs the expected
   team in the request.
-- A refusal closes what was being written on a line of the diff, since its line may not be shown any more. Comments and
-  replies are kept on the device as before.
+- Unfinished text follows the side drafts' limits (ADR-260): 30 days, and the newest 100 form drafts. Someone who leaves
+  more than 100 forms unfinished loses the oldest.
+- Reviews started before this change do not say whose they are, so removing an account leaves them on the device.
 - A refresh to newer commits holds Merge and Approve until the diff has arrived, where before they were offered as soon
   as the pull request had been read.
 - Issues are not read ahead: the row fills the pane's header, and the read starts with the press.
 
 **Rejected.** Saving the copy on the device (private code would outlive the session, and rows would be older); showing
 actions on remembered rows and relying on the daemon's head check (it protects a merge, not a close or a comment
-made on a state that has changed); a flag per case (a review found six holes, one for each way the flags could disagree); reading a
+made on a state that has changed); a flag per case (a review found six holes, one for each way the flags could disagree); moving an unfinished comment
+to the line that looks the same after a push (it would be about code its author never saw); reading a
 pull request when the pointer rests on its row (each glance at a list would add polls); blanking the files on every refresh (it loses the reader's place).
