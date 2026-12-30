@@ -308,7 +308,7 @@ vi.mock("@/features/voice/DictationButton", () => ({
     onChange: (value: string) => void;
     onElsewhere: (words: string) => void;
   }) => (
-    <>
+    <span>
       <button
         type="button"
         aria-label="Test dictation"
@@ -320,7 +320,7 @@ vi.mock("@/features/voice/DictationButton", () => ({
         aria-label="Test late dictation"
         onClick={() => onElsewhere("late words")}
       />
-    </>
+    </span>
   ),
 }));
 
