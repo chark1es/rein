@@ -5302,6 +5302,42 @@ async fn editing_a_recovered_manual_wakeup_retires_its_launch_and_returns_the_sl
 }
 
 #[tokio::test]
+async fn a_failed_cancellation_keeps_the_recovered_wakeup_on_hold() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let thread = a_finished_thread(&f).await;
+    let wake = wakeup_for(&f, &thread, 10).await;
+    let (_, reservation) = f
+        .service
+        .admit(&wake.task_id, Trigger::Manual, None)
+        .await
+        .unwrap();
+    drop(reservation);
+    let restarted = reopen_dispatch(&f).await;
+    let mut edit = wake.draft();
+    edit.prompt = "new wake-up".into();
+    restarted.update(&wake.task_id, edit).await.unwrap();
+    let pool = f.journal.sql_pool().unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse_cancel BEFORE UPDATE OF launch ON daemon_schedules
+         WHEN NEW.launch IS NULL BEGIN SELECT RAISE(ABORT, 'cannot retire'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    restarted.run_due_settled().await;
+    assert!(lock(&restarted.inner.held_launches).contains_key(&wake.task_id));
+    assert!(restarted.run_now(&wake.task_id).await.is_err());
+    sqlx::query("DROP TRIGGER refuse_cancel")
+        .execute(pool)
+        .await
+        .unwrap();
+    f.clock.advance(backoff_for(1));
+    restarted.run_due_settled().await;
+    assert_eq!(restarted.next_due().await, wake.next_run_at);
+    assert!(restarted.runs(&wake.task_id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn an_unaccepted_manual_request_survives_without_spending_the_clock_slot() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let task = f
