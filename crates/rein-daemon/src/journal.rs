@@ -272,6 +272,7 @@ pub struct QuarantinedThread {
     pub(crate) workspace: Option<String>,
     pub(crate) project: Result<Option<String>, ()>,
     pub(crate) parent: Result<Option<ThreadId>, ()>,
+    pub(crate) references: Vec<ThreadId>,
     /// Known messages alone. Even an empty queue cannot prove that no
     /// replies, restart continuations or other work remain due.
     pub(crate) queued: Option<usize>,
@@ -300,6 +301,16 @@ impl From<&ThreadMeta> for QuarantinedThread {
                 .parent_thread_id
                 .clone()
                 .or_else(|| meta.side_chat_of.clone())),
+            references: meta
+                .forked_from
+                .iter()
+                .map(|fork| fork.thread_id.clone())
+                .chain(meta.side_chat_of.iter().cloned())
+                .chain(meta.moves.outgoing.iter().filter_map(|m| match &m.phase {
+                    rein_protocol::MovePhase::Departed { thread_id } => Some(thread_id.clone()),
+                    _ => None,
+                }))
+                .collect(),
             queued: Some(meta.queued.len()),
             claimed: Some(meta.claimed.len()),
             run: Default::default(),
@@ -338,6 +349,22 @@ impl QuarantinedThread {
                 })
                 .map(|id| id.map(ThreadId::new))
                 .map_err(|_| ()),
+            references: [
+                ("forked_json", "/thread_id"),
+                ("moves_json", "/outgoing/phase/thread_id"),
+            ]
+            .into_iter()
+            .filter_map(|(field, path)| {
+                let value = read::<serde_json::Value>(row, field).ok()??;
+                Some(ThreadId::new(value.pointer(path)?.as_str()?))
+            })
+            .chain(
+                row.try_get::<Option<String>, _>("side_chat_of")
+                    .ok()
+                    .flatten()
+                    .map(ThreadId::new),
+            )
+            .collect(),
             queued: read::<Vec<StoredQueuedMessage>>(row, "queued_json")
                 .ok()
                 .flatten()
@@ -2335,6 +2362,9 @@ pub trait Journal: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Skip these threads during journal compaction (ADR-302).
+    fn set_compaction_holds(&self, _ids: HashSet<ThreadId>) {}
+
     /// Removes thread summaries a later summary of the same thread replaced,
     /// among the events at or below `through` (ADR-124). At most `limit` are
     /// removed per call; returns how many were.
@@ -2694,6 +2724,7 @@ pub struct SqliteJournal {
     written: std::sync::Arc<tokio::sync::Mutex<WrittenRows>>,
     /// How much this journal wrote, for the write-path budget (ADR-124).
     counts: std::sync::Arc<WriteCounts>,
+    compaction_holds: std::sync::Arc<std::sync::RwLock<std::sync::Arc<HashSet<ThreadId>>>>,
     /// Whether this journal has made sure the summary index exists.
     summary_index: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether this journal has made sure the streamed-delta index exists.
@@ -2780,6 +2811,7 @@ impl SqliteJournal {
             reader,
             written: Default::default(),
             counts: Default::default(),
+            compaction_holds: Default::default(),
             summary_index: Default::default(),
             delta_index: Default::default(),
             tool_call_index: Default::default(),
@@ -4175,6 +4207,7 @@ const DELTAS_COMPACTED_THROUGH: &str = "deltas_compacted_through";
 
 /// One batch of [`Journal::compact_deltas`] inside the caller's transaction.
 async fn compact_deltas_on(
+    held: &HashSet<ThreadId>,
     conn: &mut sqlx::SqliteConnection,
     through: u64,
     limit: usize,
@@ -4227,6 +4260,9 @@ async fn compact_deltas_on(
             continue;
         }
         let thread_id: String = row.try_get("thread_id")?;
+        if !held.is_empty() && held.contains(&ThreadId::new(&thread_id)) {
+            continue;
+        }
         // Every delta of this reply in this turn before its completion, but
         // the first. Matching the turn too keeps a provider that reuses item
         // ids across turns from losing another reply's first delta.
@@ -4281,6 +4317,7 @@ const REPLACED_SUMMARIES: &str = "SELECT old.seq FROM daemon_wire_events AS old
            INDEXED BY idx_daemon_wire_events_summaries
      WHERE json_extract(old.event_json, '$.type') = 'thread_upserted'
        AND old.seq <= ?1
+       AND old.thread_id NOT IN (SELECT value FROM json_each(?3))
        AND EXISTS (
          SELECT 1 FROM daemon_wire_events AS newer
           WHERE newer.thread_id = old.thread_id
@@ -4288,8 +4325,24 @@ const REPLACED_SUMMARIES: &str = "SELECT old.seq FROM daemon_wire_events AS old
             AND json_extract(newer.event_json, '$.type') = 'thread_upserted')
      LIMIT ?2";
 
+impl SqliteJournal {
+    fn compaction_holds(&self) -> std::sync::Arc<HashSet<ThreadId>> {
+        self.compaction_holds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
 #[async_trait]
 impl Journal for SqliteJournal {
+    fn set_compaction_holds(&self, ids: HashSet<ThreadId>) {
+        *self
+            .compaction_holds
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = std::sync::Arc::new(ids);
+    }
+
     async fn compact_summaries(&self, through: u64, limit: usize) -> Result<u64, JournalError> {
         self.ensure_summary_index().await?;
         let removed = sqlx::query(&format!(
@@ -4297,6 +4350,7 @@ impl Journal for SqliteJournal {
         ))
         .bind(i64::try_from(through).unwrap_or(i64::MAX))
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(serde_json::to_string(self.compaction_holds().as_ref())?)
         .execute(&self.pool)
         .await?
         .rows_affected();
@@ -4455,7 +4509,7 @@ impl Journal for SqliteJournal {
         // upgrading a read, which `busy_timeout` cannot wait out.
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        match compact_deltas_on(&mut conn, through, limit).await {
+        match compact_deltas_on(&self.compaction_holds(), &mut conn, through, limit).await {
             Ok(done) => {
                 sqlx::query("COMMIT").execute(&mut *conn).await?;
                 WriteCounts::add(&self.counts.pruned_wire_events, done.removed);
@@ -7706,6 +7760,37 @@ mod tests {
         Event::ThreadUpserted(summary)
     }
 
+    #[tokio::test]
+    async fn held_summaries_never_fill_a_compaction_batch() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        for id in ["damaged", "parent", "healthy"] {
+            journal
+                .append(
+                    &meta(id),
+                    &[],
+                    &[summary_for(id, "first"), summary_for(id, "second")],
+                )
+                .await
+                .unwrap();
+        }
+        journal.set_compaction_holds(HashSet::from([
+            ThreadId::new("damaged"),
+            ThreadId::new("parent"),
+        ]));
+        assert_eq!(journal.compact_summaries(100, 1).await.unwrap(), 1);
+        assert_eq!(journal.compact_summaries(100, 1).await.unwrap(), 0);
+        for (id, count) in [("damaged", 2), ("parent", 2), ("healthy", 1)] {
+            assert_eq!(
+                journal
+                    .read_wire_since(&ThreadId::new(id), 0)
+                    .await
+                    .unwrap()
+                    .len(),
+                count
+            );
+        }
+    }
+
     /// Replaced summaries go; the newest summary of every thread, every other
     /// event and everything above the horizon stay (ADR-124).
     #[tokio::test]
@@ -7797,6 +7882,7 @@ mod tests {
         let rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {REPLACED_SUMMARIES}"))
             .bind(10_i64)
             .bind(5_i64)
+            .bind("[]")
             .fetch_all(&journal.pool)
             .await
             .unwrap();

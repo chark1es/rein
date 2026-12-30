@@ -567,7 +567,13 @@ impl SqliteJournal {
                     AND ({TOOL_CALL_HOLDS} & ~?5) = 0)"
         );
         let mut removed = 0;
+        let held = self.compaction_holds();
         for row in finished {
+            if !held.is_empty()
+                && held.contains(&ThreadId::new(row.try_get::<&str, _>("thread_id")?))
+            {
+                continue;
+            }
             let (Some(turn_id), Some(call_id)) = (
                 row.try_get::<Option<String>, _>("turn_id")?,
                 row.try_get::<Option<String>, _>("call_id")?,

@@ -31482,11 +31482,23 @@ impl Inner {
     /// then the streamed text of settled replies (ADR-229), then the rows
     /// finished tool calls replaced (ADR-263).
     async fn compact_journal(&self) {
-        // Compaction deletes across all threads. Preserve even superseded
-        // wire rows while they might be needed to recover a damaged one.
-        if self.quarantined.get().is_some_and(|rows| !rows.is_empty()) {
-            return;
+        // Keep each damaged thread and the records it points at. Global
+        // cursors still advance past skipped rows so other threads make progress.
+        let mut protected = HashSet::new();
+        for row in self
+            .quarantined
+            .get()
+            .into_iter()
+            .flat_map(|held| held.values())
+        {
+            protected.insert(row.id.clone());
+            protected.extend(row.parent.iter().flatten().cloned());
+            protected.extend(row.references.iter().cloned());
+            if let Some(run) = row.run.get() {
+                protected.insert(run.parent.clone());
+            }
         }
+        self.journal.set_compaction_holds(protected);
         let head = match self.journal.head().await {
             Ok(head) => head,
             Err(error) => {
