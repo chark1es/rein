@@ -27,6 +27,7 @@ use crate::journal::WireEvent;
 thread_local! {
     /// Test-only: make the next this-many durability flushes fail.
     static FAIL_SYNC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAIL_PARTIAL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only: every folder `sync_dir` has flushed, in order.
     static DIR_SYNCS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -360,8 +361,6 @@ struct RestoreOp {
     path: String,
     absolute: PathBuf,
     change: RestoreChange,
-    /// The leaf was a symlink when the restore was prepared.
-    leaf_symlink: bool,
 }
 
 /// What one path becomes.
@@ -632,10 +631,6 @@ pub(crate) fn prepare_restore(
             return Err(format!("{path} names the worktree itself"));
         }
         preflight_target(&root, inside, &path)?;
-        let leaf_symlink = absolute
-            .symlink_metadata()
-            .map(|meta| meta.file_type().is_symlink())
-            .unwrap_or(false);
         let change = match value {
             Some(crate::worktrees::git::CheckpointValue::File { bytes, executable }) => {
                 RestoreChange::File {
@@ -653,7 +648,6 @@ pub(crate) fn prepare_restore(
             path,
             absolute,
             change,
-            leaf_symlink,
         });
     }
 
@@ -716,7 +710,7 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
             // to write, and nothing to report as restored.
             continue;
         }
-        if let Err(error) = apply_op(op) {
+        if let Err(error) = apply_op(prepared, index) {
             let rollback_error = rollback(prepared, index + 1).err();
             return match rollback_error {
                 // The record is this restore's only way back; keep it until
@@ -760,7 +754,8 @@ impl RestoreOp {
                 self.absolute
                     .symlink_metadata()
                     .is_ok_and(|meta| meta.file_type().is_symlink())
-                    && fs::read_link(&self.absolute).is_ok_and(|current| &current == target)
+                    && fs::read_link(&self.absolute)
+                        .is_ok_and(|current| current.as_os_str() == target.as_os_str())
             }
             RestoreChange::Remove => matches!(
                 self.absolute.symlink_metadata(),
@@ -771,70 +766,33 @@ impl RestoreOp {
 }
 
 /// Applies one path, writing through nothing.
-fn apply_op(op: &RestoreOp) -> Result<(), String> {
-    let parent = op
-        .absolute
-        .parent()
-        .ok_or_else(|| format!("{} has no parent folder", op.absolute.display()))?;
-    create_dir_all_durable(parent)?;
-    match &op.change {
-        RestoreChange::File {
-            bytes,
-            executable,
-            mode,
-        } => {
-            // Keep the permission bits the file has now (a 0600 file stays
-            // private). A file the restore has to recreate gets the bits it
-            // had before the turn when a capture recorded them, never a
-            // blanket 0644.
-            let existing_mode = op
-                .absolute
-                .symlink_metadata()
-                .ok()
-                .filter(std::fs::Metadata::is_file)
-                .map(|meta| mode_of(&meta))
-                .or(*mode);
-            if op.leaf_symlink || op.absolute.is_dir() {
-                // A link is removed itself, never followed: a failed unlink
-                // must stop the restore instead of writing through the link
-                // into whatever it points at.
-                fs::remove_file(&op.absolute).map_err(|error| {
-                    format!(
-                        "could not remove the link at {} before writing it: {error}",
-                        op.path
-                    )
-                })?;
-            }
-            write_durable(&op.absolute, bytes)?;
-            set_restored_mode(&op.absolute, existing_mode, *executable)?;
+fn apply_op(prepared: &PreparedRestore, index: usize) -> Result<(), String> {
+    let op = &prepared.ops[index];
+    let entry = &prepared.entries[index];
+    let original =
+        || rollback_path(&prepared.root, op.absolute.clone(), entry).map(|state| state.is_none());
+    preflight_recorded_target(&prepared.root, &op.absolute, &op.path)?;
+    let replacement = match &op.change {
+        RestoreChange::File { bytes, .. } => {
+            // Exactly the bits recorded in the journal, including a private
+            // file's original mode. Never write through a link at the leaf.
+            let Some(BackupRecord::File {
+                mode: Some(mode), ..
+            }) = &entry.applied
+            else {
+                return Err(format!("missing recorded mode for {}", op.path));
+            };
+            Replacement::File(bytes, *mode)
         }
-        RestoreChange::Symlink { target } => {
-            if op.absolute.symlink_metadata().is_ok() {
-                fs::remove_file(&op.absolute).map_err(|error| {
-                    format!(
-                        "could not remove {} before replacing it with a link: {error}",
-                        op.path
-                    )
-                })?;
+        RestoreChange::Symlink { target } => Replacement::Link(target),
+        RestoreChange::Remove => {
+            if original()? {
+                remove_file_durable(&op.absolute)?;
             }
-            make_symlink(target, &op.absolute)?;
+            return Ok(());
         }
-        RestoreChange::Remove => match op.absolute.symlink_metadata() {
-            Ok(meta) if meta.is_dir() => {
-                return Err(format!(
-                    "{} is now a folder, so it cannot be restored",
-                    op.path
-                ));
-            }
-            Ok(_) => fs::remove_file(&op.absolute)
-                .map_err(|error| format!("could not remove {}: {error}", op.path))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!("could not inspect {}: {error}", op.path));
-            }
-        },
-    }
-    sync_dir(parent)
+    };
+    replace(&op.absolute, replacement, original)
 }
 
 /// Removes the restore journal after the cut committed.
@@ -1102,7 +1060,8 @@ fn rollback_path(
             ) && fs::read(&absolute).is_ok_and(|bytes| crate::fs::text::etag(&bytes) == *blob)
         }
         (BackupRecord::Symlink { target }, Ok(meta)) if meta.file_type().is_symlink() => {
-            fs::read_link(&absolute).is_ok_and(|current| current == Path::new(target))
+            fs::read_link(&absolute)
+                .is_ok_and(|current| current.as_os_str() == Path::new(target).as_os_str())
         }
         _ => false,
     };
@@ -1139,6 +1098,7 @@ fn rollback_record(store: &SnapshotStore, record: &RestoreRecord) -> Result<(), 
         let Some(absolute) = rollback_target(base, entry)? else {
             continue;
         };
+        let still_applied = || rollback_target(base, entry).map(|path| path.is_some());
         match &entry.backup {
             BackupRecord::Absent => match absolute.symlink_metadata() {
                 Ok(_) => remove_file_durable(&absolute)
@@ -1165,19 +1125,16 @@ fn rollback_record(store: &SnapshotStore, record: &RestoreRecord) -> Result<(), 
                 // Put back the exact bits the file had, not a default mode,
                 // and never write through a link that now sits at the path.
                 let mode = mode.unwrap_or(if *executable { 0o755 } else { 0o644 });
-                write_replacing(&absolute, &bytes, mode)
+                replace(&absolute, Replacement::File(&bytes, mode), still_applied)
                     .map_err(|error| format!("could not put {} back: {error}", entry.path))?;
             }
             BackupRecord::Symlink { target } => {
-                if absolute.symlink_metadata().is_ok() {
-                    remove_file_durable(&absolute)
-                        .map_err(|error| format!("could not put {} back: {error}", entry.path))?;
-                }
-                make_symlink(Path::new(target), &absolute)
-                    .map_err(|error| format!("could not put {} back: {error}", entry.path))?;
-                if let Some(parent) = absolute.parent() {
-                    sync_dir(parent)?;
-                }
+                replace(
+                    &absolute,
+                    Replacement::Link(Path::new(target)),
+                    still_applied,
+                )
+                .map_err(|error| format!("could not put {} back: {error}", entry.path))?;
             }
         }
     }
@@ -1345,11 +1302,6 @@ fn is_executable(_meta: &fs::Metadata) -> bool {
 /// only the executable bit is toggled. A file that did not exist before gets
 /// the conventional 0644 or 0755.
 #[cfg(unix)]
-fn set_restored_mode(path: &Path, existing: Option<u32>, executable: bool) -> Result<(), String> {
-    set_mode(path, restored_mode(existing, executable))
-}
-
-#[cfg(unix)]
 fn restored_mode(existing: Option<u32>, executable: bool) -> u32 {
     match existing {
         // Set exec bit where the file is readable, so a 0600 file that is
@@ -1366,31 +1318,6 @@ fn restored_mode(_: Option<u32>, _: bool) -> u32 {
     0
 }
 
-/// A platform without Unix permission bits keeps them as the filesystem gave
-/// them.
-#[cfg(not(unix))]
-fn set_restored_mode(
-    _path: &Path,
-    _existing: Option<u32>,
-    _executable: bool,
-) -> Result<(), String> {
-    Ok(())
-}
-
-/// Sets a file's permission bits exactly.
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|error| format!("could not restore the mode of {}: {error}", path.display()))
-}
-
-/// A platform without Unix permission bits has no mode to set.
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> Result<(), String> {
-    Ok(())
-}
-
 /// Writes bytes and makes them durable before returning.
 fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = fs::OpenOptions::new()
@@ -1404,51 +1331,77 @@ fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
     sync_file(&mut file, path)
 }
 
-/// Writes a file without ever following a link that now sits at its path.
-///
-/// The bytes go to a temporary file in the same folder and are renamed into
-/// place, so a symlink the restore created is replaced rather than written
-/// through into its target. A folder or another non-file at the path refuses.
-fn write_replacing(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+enum Replacement<'a> {
+    File(&'a [u8], u32),
+    Link(&'a Path),
+}
+
+/// Both directions of a restore must leave either the original or applied
+/// state at the journaled path, even during a failed write or a power loss.
+fn replace(
+    path: &Path,
+    replacement: Replacement<'_>,
+    still_needed: impl FnOnce() -> Result<bool, String>,
+) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent folder", path.display()))?;
     create_dir_all_durable(parent)?;
-    match path.symlink_metadata() {
-        Ok(meta) if meta.is_file() => {}
-        Ok(meta) if meta.is_dir() => {
-            return Err(format!(
-                "{} is now a folder, so it cannot be put back",
-                path.display()
-            ));
+    let staged = parent.join(format!(".rein-restore-{}.tmp", uuid::Uuid::now_v7()));
+    // Only clean up an entry we created. A collision must never remove
+    // somebody else's file, or allow us to write through their link.
+    let ready = match replacement {
+        Replacement::Link(target) => {
+            make_symlink(target, &staged)?;
+            Ok(())
         }
-        // A link (or any other non-file) is replaced by the rename below,
-        // never followed.
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!("could not inspect {}: {error}", path.display()));
+        Replacement::File(bytes, mode) => {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&staged)
+                .map_err(|e| format!("could not stage {}: {e}", path.display()))?;
+            (|| {
+                #[cfg(test)]
+                if FAIL_PARTIAL_WRITE.with(|flag| flag.replace(false)) {
+                    file.write_all(&bytes[..bytes.len() / 2])
+                        .map_err(|e| e.to_string())?;
+                    return Err("partial write (injected)".to_owned());
+                }
+                file.write_all(bytes)
+                    .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(fs::Permissions::from_mode(mode))
+                        .map_err(|e| {
+                            format!("could not restore the mode of {}: {e}", path.display())
+                        })?;
+                }
+                #[cfg(not(unix))]
+                let _ = mode;
+                sync_file(&mut file, &staged)
+            })()
         }
-    }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file");
-    let staged = parent.join(format!(
-        ".{name}.{}.rein-rollback.tmp",
-        uuid::Uuid::now_v7()
-    ));
-    let restored = write_durable(&staged, bytes)
-        .and_then(|()| set_mode(&staged, mode))
-        .and_then(|()| {
+    };
+    match ready.and_then(|()| still_needed()).and_then(|needed| {
+        if needed {
             fs::rename(&staged, path)
-                .map_err(|error| format!("could not put {} back: {error}", path.display()))
-        })
-        .and_then(|()| sync_dir(parent));
-    if restored.is_err() {
-        let _ = fs::remove_file(&staged);
+                .map_err(|e| format!("could not replace {}: {e}", path.display()))?;
+        }
+        Ok(needed)
+    }) {
+        Ok(true) => sync_dir(parent),
+        result => {
+            let _ = fs::remove_file(&staged);
+            result.map(|_| ())
+        }
     }
-    restored
 }
 
 /// Creates a folder chain one level at a time, flushing each new folder in its
@@ -1560,30 +1513,21 @@ fn rollback(prepared: &PreparedRestore, count: usize) -> Result<(), String> {
     for ((path, backup), entry) in prepared.backups.iter().zip(&prepared.entries).take(count) {
         // A later failed write or commit gives us no authority to overwrite
         // an edit made after applying this path. Restore the other safe paths.
+        let still_applied =
+            || rollback_path(&prepared.root, path.clone(), entry).map(|path| path.is_some());
         let restored = match rollback_path(&prepared.root, path.clone(), entry) {
             Err(error) => Err(error),
             Ok(None) => continue,
             Ok(Some(_)) => match backup {
-                Backup::File { bytes, mode } => write_replacing(path, bytes, *mode),
+                Backup::File { bytes, mode } => {
+                    replace(path, Replacement::File(bytes, *mode), still_applied)
+                }
                 Backup::Absent => match path.symlink_metadata() {
                     Ok(_) => remove_file_durable(path),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     Err(error) => Err(format!("could not inspect {}: {error}", path.display())),
                 },
-                Backup::Symlink(target) => {
-                    let removed = match path.symlink_metadata() {
-                        Ok(_) => remove_file_durable(path),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        Err(error) => Err(format!("could not inspect {}: {error}", path.display())),
-                    };
-                    removed.and_then(|()| {
-                        make_symlink(target, path)?;
-                        if let Some(parent) = path.parent() {
-                            sync_dir(parent)?;
-                        }
-                        Ok(())
-                    })
-                }
+                Backup::Symlink(target) => replace(path, Replacement::Link(target), still_applied),
             },
         };
         if let Err(error) = restored
@@ -2415,6 +2359,48 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_write_never_reaches_the_live_path_in_either_direction() {
+        let fixture = Fixture::new(&[("a.txt", "before")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        FAIL_PARTIAL_WRITE.with(|flag| flag.set(true));
+        assert!(
+            apply_restore(&prepared)
+                .unwrap_err()
+                .contains("partial write")
+        );
+        assert_eq!(read(&fixture.repo, "a.txt"), "after");
+        assert!(!prepared.record_path.exists());
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        apply_restore(&prepared).unwrap();
+        FAIL_PARTIAL_WRITE.with(|flag| flag.set(true));
+        assert!(
+            abort_restore(&prepared)
+                .unwrap_err()
+                .contains("partial write")
+        );
+        assert_eq!(read(&fixture.repo, "a.txt"), "before");
+        let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        recover_restore(&fixture.store, &pending, false).unwrap();
+        assert_eq!(read(&fixture.repo, "a.txt"), "after");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_with_a_trailing_slash_is_a_different_edit() {
+        use std::os::unix::fs::symlink;
+        let fixture = link_rollback_fixture();
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        let link = fixture.repo.join("a_link");
+        fs::remove_file(&link).unwrap();
+        symlink("target.txt/", &link).unwrap();
+        assert!(!prepared.ops[0].already_matches());
+        assert!(abort_restore(&prepared).is_err());
+        assert_eq!(fs::read_link(&link).unwrap().as_os_str(), "target.txt/");
+    }
+
+    #[test]
     fn a_restore_does_not_commit_a_file_that_was_not_flushed() {
         let fixture = Fixture::new(&[("a.txt", "before")]);
         fixture.checkpoint("turn_1");
@@ -2501,7 +2487,7 @@ mod tests {
         // Crash after the first path: every applied path is put back.
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         let id = prepared.restore_id().to_owned();
-        apply_op(&prepared.ops[0]).expect("apply the first path");
+        apply_op(&prepared, 0).expect("apply the first path");
         assert_eq!(read(&fixture.repo, "a.txt"), "before a");
         let pending = read_pending_restore(&fixture.store, &id).expect("read");
         recover_restore(&fixture.store, &pending, false).expect("recover");
@@ -3562,7 +3548,7 @@ mod tests {
         let fixture = link_rollback_fixture();
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         // The restore puts the link back first; the next write fails.
-        apply_op(&prepared.ops[0]).expect("restore the link first");
+        apply_op(&prepared, 0).expect("restore the link first");
         FAIL_SYNC.with(|flag| flag.set(1));
         let result = apply_restore(&prepared);
         FAIL_SYNC.with(|flag| flag.set(0));
@@ -3586,7 +3572,7 @@ mod tests {
         let fixture = link_rollback_fixture();
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         let restore_id = prepared.restore_id().to_owned();
-        apply_op(&prepared.ops[0]).expect("restore the link first");
+        apply_op(&prepared, 0).expect("restore the link first");
 
         let pending = read_pending_restore(&fixture.store, &restore_id).expect("read");
         recover_restore(&fixture.store, &pending, false).expect("recover");
@@ -3706,13 +3692,14 @@ mod tests {
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         let restore_id = prepared.restore_id().to_owned();
 
-        // The restored write and the rollback's write both fail to flush.
-        FAIL_SYNC.with(|flag| flag.set(2));
-        let result = apply_restore(&prepared);
+        // The applied replacement is durable. Its rollback fails to flush.
+        apply_restore(&prepared).unwrap();
+        FAIL_SYNC.with(|flag| flag.set(1));
+        let result = abort_restore(&prepared);
         FAIL_SYNC.with(|flag| flag.set(0));
 
         let error = result.unwrap_err();
-        assert!(error.contains("restore record is kept"), "{error}");
+        assert!(error.contains("could not flush"), "{error}");
         assert_eq!(
             pending_restore_ids(&fixture.store),
             vec![restore_id],
