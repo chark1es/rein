@@ -3509,6 +3509,23 @@ fn track_after_push(workspace: &Path, branch: &str, remote: &str, pin: &RemotePi
     result.is_ok()
 }
 
+// Aborting locally can leave receive-pack reporting a hangup. The
+// one requested ref's explicit refusal takes precedence over that message.
+fn push_refused(stdout: &str, stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.starts_with("The following submodule paths contain changes that can")
+            || line.starts_with("fatal: invalid refspec ")
+            || (line.starts_with("error: src refspec ")
+                && (line.ends_with(" does not match any")
+                    || line.ends_with(" matches more than one")))
+    }) || stdout.lines().any(|line| {
+        line.starts_with("!\t")
+            && line.split('\t').nth(2).is_some_and(|reason| {
+                reason.starts_with("[rejected]") || reason.starts_with("[remote rejected]")
+            })
+    })
+}
+
 fn push_result(output: Result<git::RawOutput, String>) -> Result<(), GitActionError> {
     let output = output.map_err(|error| classify_push_error(&error))?;
     if let Some(lock) = git::died_on_lock(&output) {
@@ -3516,6 +3533,9 @@ fn push_result(output: Result<git::RawOutput, String>) -> Result<(), GitActionEr
     }
     match combined(output) {
         (true, _stdout, _stderr) => Ok(()),
+        (false, stdout, stderr) if push_refused(&stdout, &stderr) => {
+            Err(classify_push_failure(&stdout, &stderr))
+        }
         (false, _stdout, stderr)
             if git::transfer_dropped(&stderr)
                 || stderr.lines().any(|line| {
