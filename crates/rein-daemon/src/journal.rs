@@ -871,6 +871,9 @@ pub struct ForkOrigin {
 /// shaped like the wire message.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoredQueuedMessage {
+    /// Guards for unedited automatic PR notifications (ADR-312).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pr_news: Vec<crate::pr_links::PrNews>,
     /// The message as a client sees it.
     #[serde(flatten)]
     pub message: rein_protocol::QueuedMessage,

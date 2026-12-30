@@ -535,6 +535,22 @@ pub trait PrWakeSink: Send + Sync {
         grant: Option<WatchGrant>,
     ) -> Result<(), WakeError>;
 
+    /// Send one message with independently removable parts. True when queued.
+    async fn wake_news(
+        &self,
+        thread_id: &ThreadId,
+        message: String,
+        grant: Option<WatchGrant>,
+        _news: Vec<PrNews>,
+    ) -> Result<bool, WakeError> {
+        self.wake(thread_id, message, grant).await.map(|()| false)
+    }
+
+    /// A final notice needs its identity only until it leaves the queue.
+    async fn waiting(&self, _thread: &ThreadId, _instance: DateTime<Utc>) -> bool {
+        false
+    }
+
     /// The thread's newest linked PR and what the latest read said about it,
     /// or `None` when it links none (ADR-112). A brief without a state keeps
     /// the state an earlier read of the same PR gave. A sink without rows (a
@@ -639,6 +655,22 @@ impl PrWakeSink for ThreadWakeSink {
         message: String,
         grant: Option<WatchGrant>,
     ) -> Result<(), WakeError> {
+        self.wake_news(thread_id, message, grant, Vec::new())
+            .await
+            .map(|_| ())
+    }
+
+    async fn waiting(&self, thread: &ThreadId, instance: DateTime<Utc>) -> bool {
+        self.manager.has_queued_pr_news(thread, instance).await
+    }
+
+    async fn wake_news(
+        &self,
+        thread_id: &ThreadId,
+        message: String,
+        grant: Option<WatchGrant>,
+        news: Vec<PrNews>,
+    ) -> Result<bool, WakeError> {
         let mut grant_for_turn = None;
         if let Some(grant) = grant {
             // Checked at the moment the work would start: a grant revoked after
@@ -655,15 +687,16 @@ impl PrWakeSink for ThreadWakeSink {
             grant_for_turn = Some(grant.work_grant());
         }
         self.manager
-            .send_wake(
+            .send_guarded_wake(
                 thread_id,
                 crate::threads::workflow_turns::WakeKind::PullRequest,
                 message,
                 grant_for_turn.as_ref().and_then(|grant| grant.ceiling),
                 grant_for_turn,
+                news,
             )
             .await
-            .map(|_| ())
+            .map(|accepted| accepted.queued_message_id.is_some())
             .map_err(|error| WakeError::Retry(error.to_string()))
     }
 }
@@ -821,6 +854,9 @@ pub struct PrLinkService {
     source: Arc<dyn PrSource>,
     sink: Arc<dyn PrWakeSink>,
     watches: Mutex<WatchRegistry>,
+    /// Order link changes with the lookup and registration of a watch.
+    /// Released before a network request or any publication to the thread.
+    link_order: tokio::sync::Mutex<()>,
     /// The poll loop and the shell-call follower.
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Shell calls that opened a PR and were linked, oldest first. A call
@@ -863,6 +899,7 @@ impl PrLinkService {
             source,
             sink,
             watches: Mutex::new(WatchRegistry::default()),
+            link_order: tokio::sync::Mutex::new(()),
             tasks: Mutex::new(Vec::new()),
             shell_links: Mutex::new(VecDeque::new()),
             persist: tokio::sync::Mutex::new(()),
@@ -1065,6 +1102,10 @@ impl PrLinkService {
             let mut watches = self.lock_watches();
             watches.quarantined = quarantined;
             for row in active {
+                if row.told.as_deref() == Some(FINAL_NOTICE) {
+                    watches.finished.push(row);
+                    continue;
+                }
                 let key = PrKey {
                     account_id: row.account_id,
                     repo: row.repo,
@@ -1093,6 +1134,8 @@ impl PrLinkService {
                     row.thread_id.as_str().to_owned(),
                     ThreadWatch {
                         generation,
+                        instance: row.watched_at,
+                        latest_head: seen.latest_head.take(),
                         held: seen.baseline.is_some() || seen.pending_head.is_some(),
                         seen,
                         grant: row.grant,
@@ -1101,6 +1144,7 @@ impl PrLinkService {
                 );
             }
         }
+        self.prune_finished().await;
         // Keep the file in step with what was actually restored (an inactive
         // thread's row is dropped here rather than polled forever).
         self.persist_watches().await;
@@ -1132,7 +1176,6 @@ impl PrLinkService {
         // persist that snapshotted before an unwatch could write after the
         // unwatch's own persist and bring the removed watch back on restart.
         let _order = self.persist.lock().await;
-        let now = Utc::now();
         let rows: Vec<StoredPrWatch> = {
             let watches = self.lock_watches();
             watches
@@ -1148,12 +1191,15 @@ impl PrLinkService {
                             repo: key.repo.clone(),
                             number: key.number,
                             grant: watch.grant.clone(),
-                            watched_at: now,
-                            told: watch
-                                .owed()
-                                .and_then(|seen| serde_json::to_string(seen).ok()),
+                            watched_at: watch.instance,
+                            told: {
+                                let mut stored = watch.owed().cloned().unwrap_or_default();
+                                stored.latest_head.clone_from(&watch.latest_head);
+                                serde_json::to_string(&stored).ok()
+                            },
                         })
                 })
+                .chain(watches.finished.iter().cloned())
                 .chain(watches.quarantined.iter().cloned())
                 .collect()
         };
@@ -1208,7 +1254,9 @@ impl PrLinkService {
             .into_iter()
             .find(|row| row.repo == *repo && row.number == number)
             .and_then(|row| row.outcome);
+        let order = self.link_order.lock().await;
         self.journal.upsert_pr_link(&record).await?;
+        self.retire_other_accounts(&record).await?;
         // The read just made is the truth about how the PR ended: a PR linked
         // after it merged is recorded as such (and so never settles the
         // thread), and a re-link of a reopened PR clears an old close.
@@ -1217,6 +1265,7 @@ impl PrLinkService {
         self.journal
             .set_pr_link_outcome(thread_id, repo, number, record.outcome.as_ref())
             .await?;
+        drop(order);
         self.publish_thread(thread_id, Some(&pr.summary), None)
             .await;
         Ok(self.thread_pull(record, Some(pr.summary), None))
@@ -1238,7 +1287,10 @@ impl PrLinkService {
             linked_at: Utc::now(),
             outcome: None,
         };
+        let order = self.link_order.lock().await;
         self.journal.upsert_pr_link(&record).await?;
+        self.retire_other_accounts(&record).await?;
+        drop(order);
         self.publish_thread(thread_id, None, None).await;
         Ok(())
     }
@@ -1261,6 +1313,34 @@ impl PrLinkService {
         self.link_known(thread_id, &account_id, repo, number).await
     }
 
+    async fn retire_other_accounts(&self, record: &PrLinkRecord) -> Result<(), PrLinkError> {
+        let changed = {
+            let mut watches = self.lock_watches();
+            let before = watches.finished.len();
+            watches.finished.retain(|row| {
+                row.thread_id != record.thread_id
+                    || row.repo != record.repo
+                    || row.number != record.number
+                    || row.account_id == record.account_id
+            });
+            let mut removed = before != watches.finished.len();
+            watches.prs.retain(|key, pr| {
+                if key.repo == record.repo
+                    && key.number == record.number
+                    && key.account_id != record.account_id
+                {
+                    removed |= pr.watchers.remove(record.thread_id.as_str()).is_some();
+                }
+                !pr.watchers.is_empty()
+            });
+            removed
+        };
+        if changed {
+            self.save_watches().await?;
+        }
+        Ok(())
+    }
+
     /// Removes one link and ends any watch on it.
     pub async fn unlink(
         &self,
@@ -1270,8 +1350,10 @@ impl PrLinkService {
     ) -> Result<(), PrLinkError> {
         // A crash between these writes may leave a link, never a watch
         // with no link through which to stop it.
+        let order = self.link_order.lock().await;
         self.unwatch(thread_id, repo, number).await?;
         self.journal.remove_pr_link(thread_id, repo, number).await?;
+        drop(order);
         self.forget_state_checks(repo, number).await;
         self.publish_thread(thread_id, None, None).await;
         Ok(())
@@ -1743,19 +1825,6 @@ impl PrLinkService {
         grant: Option<WatchGrant>,
         tells_agent: bool,
     ) -> Result<WatchStart, PrLinkError> {
-        let record = self
-            .journal
-            .pr_links_for_thread(thread_id)
-            .await?
-            .into_iter()
-            .find(|record| record.repo == *repo && record.number == number)
-            .ok_or_else(|| {
-                PrLinkError::NotLinked(format!(
-                    "{}#{number} is not linked to this thread",
-                    repo.full_name()
-                ))
-            })?;
-        let key = PrKey::from_record(&record);
         // Registered under the thread's record lock, after checking its
         // stored settlement there (ADR-056): a settled thread watches nothing,
         // and a settle cannot land between this check and the registration,
@@ -1773,9 +1842,26 @@ impl PrLinkService {
             }
             _ => {}
         }
+        let order = self.link_order.lock().await;
+        let record = self
+            .journal
+            .pr_links_for_thread(thread_id)
+            .await?
+            .into_iter()
+            .find(|record| record.repo == *repo && record.number == number)
+            .ok_or_else(|| {
+                PrLinkError::NotLinked(format!(
+                    "{}#{number} is not linked to this thread",
+                    repo.full_name()
+                ))
+            })?;
+        let key = PrKey::from_record(&record);
         let pending = self.source.recent_pending(&record.account_id, repo, number);
         let (generation, known) = {
             let mut watches = self.lock_watches();
+            watches.finished.retain(|row| {
+                &row.thread_id != thread_id || &row.repo != repo || row.number != number
+            });
             let fresh = watches.allocate_generation();
             let watched = watches.prs.entry(key.clone()).or_default();
             let watch = watched
@@ -1785,6 +1871,7 @@ impl PrLinkService {
                     generation: fresh,
                     ..ThreadWatch::default()
                 });
+            watch.instance = Utc::now();
             watch.held |= watch.seen.pending_head.is_some();
             if watch.seen.baseline.is_none() && pending.is_some() {
                 watch.seen.pending_head = pending;
@@ -1801,6 +1888,7 @@ impl PrLinkService {
                 watch.seen.baseline.is_some() || watch.seen.pending_head.is_some(),
             )
         };
+        drop(order);
         drop(hold);
 
         // A rate limit belongs to the account and the PR, so the watch must
@@ -1915,6 +2003,9 @@ impl PrLinkService {
             .quarantined
             .retain(|row| &row.thread_id != thread_id);
         let mut removed = watches.quarantined.len() != previous;
+        let before = watches.finished.len();
+        watches.finished.retain(|row| &row.thread_id != thread_id);
+        removed |= watches.finished.len() != before;
         watches.prs.retain(|_, watched| {
             removed |= watched.watchers.remove(thread_id.as_str()).is_some();
             !watched.watchers.is_empty()
@@ -1958,6 +2049,9 @@ impl PrLinkService {
 
     fn unwatch_unpersisted(&self, thread_id: &ThreadId, repo: &ForgeRepoRef, number: u32) {
         let mut watches = self.lock_watches();
+        watches
+            .finished
+            .retain(|row| &row.thread_id != thread_id || &row.repo != repo || row.number != number);
         watches
             .quarantined
             .retain(|row| &row.thread_id != thread_id || &row.repo != repo || row.number != number);
@@ -2187,7 +2281,23 @@ impl PrLinkService {
         .await;
     }
 
+    /// Check sent receipts outside both the registry and the persistence
+    /// lock. The thread record may itself be waiting to end its watches.
+    async fn prune_finished(&self) {
+        let receipts = self.lock_watches().finished.clone();
+        for receipt in receipts {
+            if !self
+                .sink
+                .waiting(&receipt.thread_id, receipt.watched_at)
+                .await
+            {
+                self.lock_watches().finished.retain(|row| row != &receipt);
+            }
+        }
+    }
+
     async fn poll(&self, now: DateTime<Utc>, wanted: impl Fn(&WatchedPr) -> bool) {
+        self.prune_finished().await;
         // Freeze membership before splitting the work. A new or replaced
         // watcher has its own baseline and cannot join an in-flight poll.
         let jobs: Vec<_> = {
@@ -2245,13 +2355,10 @@ impl PrLinkService {
                 };
                 let (key, generations) = &jobs[index];
                 running.push(async move {
-                    let (grouped, single) = self
-                        .poll_pr(key, generations, now)
-                        .await
+                    let rows = self.poll_pr(key, generations, now).await;
+                    let (grouped, single): (Vec<_>, Vec<_>) = rows
                         .into_iter()
-                        .partition::<Vec<_>, _>(|row| {
-                        shared.contains(row.wake.thread_id.as_str())
-                    });
+                        .partition(|row| shared.contains(row.wake.thread_id.as_str()));
                     self.deliver(single).await;
                     (index, grouped)
                 });
@@ -2434,30 +2541,43 @@ impl PrLinkService {
                 row.wake.thread_id == thread && row.wake.grant == grant
             });
             rows = rest;
+            let mut news = Vec::new();
             batch.retain(|row| {
-                self.lock_watches()
+                let watches = self.lock_watches();
+                let Some(watch) = watches
                     .prs
                     .get(row.lease.1)
                     .and_then(|pr| pr.watchers.get(thread.as_str()))
-                    .is_some_and(|watch| watch.generation == row.wake.generation)
+                    .filter(|watch| watch.generation == row.wake.generation)
+                else {
+                    return false;
+                };
+                news.push(PrNews {
+                    key: row.lease.1.clone(),
+                    instance: watch.instance,
+                    head: watch.latest_head.clone(),
+                    terminal: row.wake.ends_watch,
+                    text: row.wake.message.clone(),
+                });
+                true
             });
             if batch.is_empty() {
                 continue;
             }
-            let message = batch
+            let message = news
                 .iter()
-                .map(|row| row.wake.message.as_str())
+                .map(|part| part.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let result = self.sink.wake(&thread, message, grant).await;
+            let result = self.sink.wake_news(&thread, message, grant, news).await;
             for row in &mut batch {
                 let key = row.lease.1;
                 let generation = row.wake.generation;
                 match &result {
-                    Ok(()) => {
+                    Ok(queued) => {
                         self.note_wake_delivered(key, &thread, generation);
                         if row.wake.ends_watch {
-                            self.remove_watch_if(key, &thread, generation);
+                            self.end_watch_if(key, &thread, generation, *queued);
                         }
                     }
                     Err(WakeError::Revoked(reason)) => {
@@ -2481,6 +2601,10 @@ impl PrLinkService {
     /// thread may unwatch and watch again in that window, and the new watcher
     /// did not see this wake's events; it must survive the delivery.
     fn remove_watch_if(&self, key: &PrKey, thread_id: &ThreadId, generation: u64) {
+        self.end_watch_if(key, thread_id, generation, false);
+    }
+
+    fn end_watch_if(&self, key: &PrKey, thread_id: &ThreadId, generation: u64, queued: bool) {
         let mut watches = self.lock_watches();
         let Some(watched) = watches.prs.get_mut(key) else {
             return;
@@ -2497,9 +2621,22 @@ impl PrLinkService {
             );
             return;
         }
-        watched.watchers.remove(thread_id.as_str());
+        let Some(ended) = watched.watchers.remove(thread_id.as_str()) else {
+            return;
+        };
         if watched.watchers.is_empty() {
             watches.prs.remove(key);
+        }
+        if queued {
+            watches.finished.push(StoredPrWatch {
+                thread_id: thread_id.clone(),
+                account_id: key.account_id.clone(),
+                repo: key.repo.clone(),
+                number: key.number,
+                watched_at: ended.instance,
+                grant: ended.grant,
+                told: Some(FINAL_NOTICE.into()),
+            });
         }
     }
 
@@ -2734,8 +2871,21 @@ impl<'a> PollQueue<'a> {
     }
 }
 
+const FINAL_NOTICE: &str = r#"{"queued_final_notice":true}"#;
+
+/// One portion of an automatic message. This stays in the journal, never
+/// in the client queue or the transcript. Editing the row clears the guards.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrNews {
+    key: PrKey,
+    pub(crate) instance: DateTime<Utc>,
+    head: Option<String>,
+    terminal: bool,
+    pub(crate) text: String,
+}
+
 /// Identity of one watched PR.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct PrKey {
     account_id: String,
     repo: ForgeRepoRef,
@@ -2756,6 +2906,9 @@ impl PrKey {
 struct WatchRegistry {
     prs: HashMap<PrKey, WatchedPr>,
     quarantined: Vec<StoredPrWatch>,
+    /// Dormant receipts for final notices queued behind other work. They
+    /// confer no grant and never enter the polling or auto-settle sets.
+    finished: Vec<StoredPrWatch>,
     polling: HashSet<PrKey>,
     account_reads: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Every watcher generation, and every bump to one, is drawn from this one
@@ -2786,6 +2939,8 @@ struct WatchedPr {
 
 #[derive(Default)]
 struct ThreadWatch {
+    instance: DateTime<Utc>,
+    latest_head: Option<String>,
     /// Fresh evidence only. Never restored or inferred from what the agent was told.
     ci_until: Option<Instant>,
     /// What this watcher knows, and so what is not news to it.
@@ -2809,13 +2964,14 @@ struct ThreadWatch {
 
 impl ThreadWatch {
     fn note_ci(&mut self, snapshot: &PrSnapshot) {
+        self.latest_head.clone_from(&snapshot.summary.head_sha);
         let running = !is_over(snapshot)
             && snapshot
                 .checks
                 .checks
                 .iter()
                 .any(|job| is_running(job) && job.expected != Some(true));
-        self.ci_until = running.then(|| Instant::now() + Duration::from_secs(240));
+        self.ci_until = running.then(|| Instant::now() + Duration::from_secs(2 * WATCH_POLL_SECS));
     }
 
     /// Seed only what a pending read proved. All other fields on the first
@@ -2902,6 +3058,10 @@ impl ThreadWatch {
 /// was not delivered puts all of it back.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Seen {
+    /// Stored independently of a held baseline so stale queued work stays
+    /// stale across restart even when the agent was busy during a push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_head: Option<String>,
     /// The last activity read during a busy turn. Terminal detail has no
@@ -2932,6 +3092,7 @@ impl Seen {
     /// what its memory holds.
     fn knowing(snapshot: PrSnapshot) -> Self {
         Self {
+            latest_head: None,
             pending_head: None,
             held_activity: None,
             failure_seen: has_open_failure(&snapshot.checks),
@@ -3126,6 +3287,7 @@ impl WatchedPr {
             let previous = std::mem::replace(
                 &mut watch.seen,
                 Seen {
+                    latest_head: None,
                     pending_head: None,
                     held_activity: None,
                     baseline: Some(next),
@@ -3293,7 +3455,7 @@ fn include_workflows(checks: &mut ForgeChecks, workflows: &rein_forge::WorkflowR
     let runs = match workflows {
         WorkflowRuns::NotApplicable => return,
         WorkflowRuns::Unavailable => {
-            if !CheckGate::of(checks).required && checks.failed == 0 && checks.pending == 0 {
+            if !CheckGate::of(checks).required && checks.failed == 0 && !any_running(checks) {
                 checks.state = ForgeChecksState::Unknown;
             }
             return;
@@ -3306,8 +3468,7 @@ fn include_workflows(checks: &mut ForgeChecks, workflows: &rein_forge::WorkflowR
                 && job
                     .details_url
                     .as_deref()
-                    .and_then(|url| url.split_once("/actions/runs/"))
-                    .and_then(|(_, tail)| tail.split(['/', '?', '#']).next())
+                    .and_then(watch_memory::actions_run)
                     == Some(run.id.as_str())
         }) {
             continue;
@@ -3858,6 +4019,33 @@ impl crate::threads::SettleHook for PrLinkService {
 /// settlement), and how its linked PRs ended (a merge or a close settles it).
 #[async_trait]
 impl crate::threads::LinkFactsSource for PrLinkService {
+    fn current_news(&self, thread: &ThreadId, part: &PrNews) -> bool {
+        if !part.terminal
+            && self
+                .source
+                .read_permission(&part.key.account_id, &part.key.repo)
+                .is_err()
+        {
+            return false;
+        }
+        let watches = self.lock_watches();
+        if let Some(watch) = watches
+            .prs
+            .get(&part.key)
+            .and_then(|pr| pr.watchers.get(thread.as_str()))
+        {
+            return watch.instance == part.instance && watch.latest_head == part.head;
+        }
+        part.terminal
+            && watches.finished.iter().any(|row| {
+                row.thread_id == *thread
+                    && row.watched_at == part.instance
+                    && row.number == part.key.number
+                    && row.repo == part.key.repo
+                    && row.account_id == part.key.account_id
+            })
+    }
+
     async fn link_facts(&self, thread_id: &ThreadId) -> rein_core::LinkFacts {
         self.settle_link_facts(thread_id).await
     }
@@ -4111,6 +4299,7 @@ pub(crate) mod tests {
         /// Checks reads held between a watch's or poll's start and this test's
         /// release, so another read can overtake them. Served in call order.
         gated_checks: Mutex<VecDeque<GatedChecks>>,
+        gated_detail: Mutex<Option<GatedWake>>,
     }
 
     struct GatedChecks {
@@ -4147,7 +4336,23 @@ pub(crate) mod tests {
                 }),
                 logins: Mutex::new(HashMap::from([("acct_1".into(), "me".into())])),
                 gated_checks: Mutex::new(VecDeque::new()),
+                gated_detail: Mutex::new(None),
             })
+        }
+
+        fn gate_detail(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (started, started_rx) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            *self.gated_detail.lock().unwrap() = Some(GatedWake {
+                started,
+                release: release_rx,
+            });
+            (started_rx, release)
         }
 
         /// Holds the next checks read with the current body until released.
@@ -4239,6 +4444,13 @@ pub(crate) mod tests {
             _repo: &ForgeRepoRef,
             number: u32,
         ) -> Result<ForgePullRequest, PrSourceError> {
+            let gate = self.gated_detail.lock().unwrap().take();
+            if let Some(GatedWake { started, release }) = gate {
+                let value = self.state().pr.clone();
+                let _ = started.send(());
+                let _ = release.await;
+                return Ok(value);
+            }
             let mut state = self.state();
             state.get_pr_calls += 1;
             state.get_pr_reads.push((account_id.to_owned(), number));
@@ -6030,17 +6242,19 @@ pub(crate) mod tests {
     async fn secondary_throttles_back_off_until_a_successful_poll() {
         let (service, source, sink) = service().await;
         watched(&service, &sink, &thread("th_secondary")).await;
-        tokio::time::pause();
         source.reset_calls();
         source.set(|state| state.error = Some(PrSourceError::RateLimited { retry_after: None }));
         for (i, seconds) in [120, 240].into_iter().enumerate() {
             service.poll_once().await;
+            let key = service.lock_watches().prs.keys().next().unwrap().clone();
+            tokio::time::pause();
             tokio::time::advance(Duration::from_secs(seconds - 1)).await;
-            service.poll_once().await;
-            assert_eq!(source.get_pr_calls(), i + 1);
+            assert!(service.paused(&key));
             tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(!service.paused(&key));
+            tokio::time::resume();
+            assert_eq!(source.get_pr_calls(), i + 1);
         }
-        tokio::time::resume();
         source.set(|state| state.error = None);
         alice_commented(&source);
         service.poll_once().await;
@@ -6129,6 +6343,72 @@ pub(crate) mod tests {
         assert_eq!(wakes.len(), 1);
         assert_eq!(wakes[0].1.matches("was merged").count(), 3);
         assert!(!service.is_watched(&id));
+    }
+
+    #[tokio::test]
+    async fn a_slow_second_pr_does_not_hold_the_first_wake() {
+        let (service, source, sink) = service().await;
+        let id = thread("th_timeout");
+        watched(&service, &sink, &id).await;
+        service.link_known(&id, "acct_1", &repo(), 8).await.unwrap();
+        service.watch(&id, &repo(), 8).await.unwrap();
+        set_checks(
+            &source,
+            "sha-1",
+            vec![check(
+                "build",
+                ForgeCheckStatus::Failure,
+                Some(true),
+                Some(3),
+            )],
+        );
+        let (first, go) = source.gate_next_checks();
+        let (second, finish) = source.gate_next_checks();
+        let poll = tokio::spawn(async move { service.poll_once().await });
+        first.await.unwrap();
+        go.send(()).unwrap();
+        second.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sink.wakes().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first PR delivered before the slow read finished");
+        finish.send(()).unwrap();
+        poll.await.unwrap();
+        assert_eq!(sink.wakes().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn two_token_families_never_share_a_wake() {
+        let (service, source, sink) = service().await;
+        let id = thread("th_grants");
+        sink.add(&id);
+        for number in [7, 8] {
+            service
+                .link_known(&id, "acct_1", &repo(), number)
+                .await
+                .unwrap();
+            service
+                .watch_with_grant(
+                    &id,
+                    &repo(),
+                    number,
+                    Some(WatchGrant {
+                        family: format!("family-{number}"),
+                        client_id: "same".into(),
+                        ceiling: None,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        source.set(|state| state.pr.summary.state = ForgePrState::Merged);
+        service.poll_once().await;
+        let grants = sink.wake_grants();
+        assert_eq!(grants.len(), 2);
+        assert_ne!(grants[0], grants[1]);
     }
 
     #[test]
@@ -7638,7 +7918,8 @@ pub(crate) mod tests {
         let grants = Arc::new(OAuthStore::open(dir.path()).expect("grant store"));
         let sink = Arc::new(ThreadWakeSink::new(Arc::clone(&manager), grants));
         let source = MockSource::new();
-        let service = PrLinkService::new(journal, source.clone(), sink.clone());
+        let service = PrLinkService::new(journal.clone(), source.clone(), sink.clone());
+        manager.set_link_facts_source(service.clone());
         service
             .link_known(&thread_id, "acct_1", &repo(), 7)
             .await
@@ -7677,7 +7958,87 @@ pub(crate) mod tests {
         assert_eq!(page.queued[0].text, "typed");
         assert!(page.queued[1].text.contains("Checks failed"));
         assert!(!sink.is_busy(&thread_id).await, "nothing started");
+        let queued = &page.queued[1].message_id;
+        service.unwatch(&thread_id, &repo(), 7).await.unwrap();
+        manager
+            .queue_message(
+                &thread_id,
+                queued,
+                rein_protocol::QueueAction::SendNow { turn_id: None },
+            )
+            .await
+            .unwrap();
+        let left = manager.thread_queue(&thread_id, 0).await.unwrap();
+        assert_eq!(left.queued.len(), 1);
+        assert_eq!(left.queued[0].text, "typed");
+        assert!(!sink.is_busy(&thread_id).await);
+
+        // Automatic completion must still allow the final notice. Its
+        // receipt survives a watch registry restart but never polls again.
+        service.watch(&thread_id, &repo(), 7).await.unwrap();
+        source.set(|state| state.pr.summary.state = ForgePrState::Merged);
+        service.poll_once().await;
+        assert!(!service.is_watched(&thread_id));
+        let page = manager.thread_queue(&thread_id, 0).await.unwrap();
+        assert_eq!(page.queued.len(), 2);
+        assert!(page.queued[1].text.contains("was merged"));
+        let restored = PrLinkService::new(journal, source.clone(), sink.clone());
+        restored.restore_watches().await;
+        assert!(!restored.is_watched(&thread_id));
+        assert_eq!(restored.lock_watches().finished.len(), 1);
+        manager
+            .queue_message(
+                &thread_id,
+                &page.queued[1].message_id,
+                rein_protocol::QueueAction::SendNow { turn_id: None },
+            )
+            .await
+            .unwrap();
+        assert!(sink.is_busy(&thread_id).await);
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replacing_a_links_account_stops_its_original_poll() {
+        let (service, source, sink) = service().await;
+        let id = thread("th_replaced");
+        watched(&service, &sink, &id).await;
+        service.link_known(&id, "acct_2", &repo(), 7).await.unwrap();
+        source.reset_calls();
+        service.poll_once().await;
+        assert_eq!(source.get_pr_calls(), 0);
+        assert!(!service.is_watched(&id));
+    }
+
+    #[tokio::test]
+    async fn guarded_news_survives_restart_but_not_a_push_or_new_instance() {
+        use crate::threads::LinkFactsSource;
+        let (service, _, sink) = service().await;
+        let id = thread("th_generation");
+        watched(&service, &sink, &id).await;
+        let part = {
+            let watches = service.lock_watches();
+            let (key, pr) = watches.prs.iter().next().unwrap();
+            let watch = &pr.watchers[id.as_str()];
+            PrNews {
+                key: key.clone(),
+                instance: watch.instance,
+                head: watch.latest_head.clone(),
+                terminal: false,
+                text: "failed".into(),
+            }
+        };
+        let part: PrNews = serde_json::from_str(&serde_json::to_string(&part).unwrap()).unwrap();
+        let (restored, source, sink) = service_with_journal(service.journal.clone());
+        sink.add(&id);
+        restored.restore_watches().await;
+        assert!(restored.current_news(&id, &part));
+        set_checks(&source, "sha-2", vec![]);
+        restored.poll_once().await;
+        assert!(!restored.current_news(&id, &part));
+        set_checks(&source, "sha-1", vec![]);
+        restored.watch(&id, &repo(), 7).await.unwrap();
+        assert!(!restored.current_news(&id, &part));
     }
 
     #[tokio::test]
@@ -8019,8 +8380,8 @@ pub(crate) mod tests {
             state.pr = detail(ForgePrState::Merged, "sha-1", ForgeMergeable::Mergeable);
         });
 
-        // The re-watch read starts with the merged body and is held in checks.
-        let (started, release) = source.gate_next_checks();
+        // Hold the terminal detail itself. No checks read follows it.
+        let (started, release) = source.gate_detail();
         let service_for_watch = Arc::clone(&service);
         let thread_for_watch = thread_id.clone();
         let rewatch = tokio::spawn(async move {

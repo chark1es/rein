@@ -459,7 +459,7 @@ fn labelled(name: &str, url: Option<&str>) -> String {
 }
 
 /// The workflow run in a GitHub Actions job URL.
-fn actions_run(url: &str) -> Option<&str> {
+pub(super) fn actions_run(url: &str) -> Option<&str> {
     let (_, run) = url.split_once("/actions/runs/")?;
     let end = run.find(|c: char| !c.is_ascii_digit()).unwrap_or(run.len());
     (end > 0).then(|| &run[..end])
