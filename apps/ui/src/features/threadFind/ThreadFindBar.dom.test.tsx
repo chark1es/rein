@@ -188,7 +188,7 @@ describe("ThreadFindBar", () => {
     fireEvent.keyDown(field, { key: "Enter" });
     expect(screen.getByText("3 of 3")).toBeTruthy();
     fireEvent.change(field, { target: { value: "needlez" } });
-    expect(screen.getByText("No matches")).toBeTruthy();
+    expect(screen.getByText("No matches", { selector: ".q-find-count" })).toBeTruthy();
     fireEvent.change(field, { target: { value: "needle" } });
     expect(screen.getByText("1 of 3")).toBeTruthy();
   });
@@ -244,7 +244,7 @@ describe("ThreadFindBar", () => {
   it("says when nothing matches and closes on Escape", () => {
     render(<ThreadFindBar threadId="th" turns={turns} root={null} />);
     act(() => openThreadFind("th", "absent"));
-    expect(screen.getByText("No matches")).toBeTruthy();
+    expect(screen.getByText("No matches", { selector: ".q-find-count" })).toBeTruthy();
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Find in thread" }), { key: "Escape" });
     expect(getThreadFind().open).toBe(false);
     expect(screen.queryByRole("textbox", { name: "Find in thread" })).toBeNull();
