@@ -17,7 +17,7 @@
  * device is kept; no token, key or secret is ever written here.
  */
 
-import type { HostSummary, ThreadId, ThreadSummary } from "@/gen";
+import type { Attachment, HostSummary, ThreadId, ThreadSummary } from "@/gen";
 
 import type { StreamTurn, ThreadLog, TurnItem } from "../projection";
 import type { CacheBackend, CacheRow } from "./backend";
@@ -152,6 +152,19 @@ function keepsPathSummary(name: string): boolean {
 }
 
 /**
+ * An attachment as it is saved. `id` is empty: everything that fetches one goes
+ * by it, and a saved copy never asks a computer for anything. An image's
+ * content address is kept apart, only to find the bytes this device has
+ * (`imageCache.ts`, ADR-297).
+ */
+export type SavedAttachment = Attachment & { deviceImage?: string };
+
+/** The address to look for on this device, for an attachment shown from its saved copy. */
+export function deviceImageOf(attachment: SavedAttachment): string | null {
+  return attachment.id === "" ? (attachment.deviceImage ?? null) : null;
+}
+
+/**
  * One transcript item as it is saved: credential-shaped text redacted, and a
  * tool call reduced to its name and status, plus the (redacted) path or
  * pattern of a file tool. Raw tool arguments, output and command lines are
@@ -164,14 +177,17 @@ function savedItem(item: TurnItem): TurnItem {
         ...item,
         text: redactSecrets(item.text),
         streaming: false,
-        // The saved copy shows an attachment; it never fetches one, so the
-        // content id is not kept.
-        attachments: item.attachments.map((attachment) => ({
-          ...attachment,
-          id: "",
-          name: redactSecrets(attachment.name),
-          local_path: redactSecrets(attachment.local_path),
-        })),
+        attachments: item.attachments.map(
+          (attachment): SavedAttachment => ({
+            ...attachment,
+            id: "",
+            ...(attachment.id && attachment.mime.startsWith("image/")
+              ? { deviceImage: attachment.id }
+              : {}),
+            name: redactSecrets(attachment.name),
+            local_path: redactSecrets(attachment.local_path),
+          }),
+        ),
       };
     case "tool": {
       // An MCP App's arguments, result and private metadata never reach the

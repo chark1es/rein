@@ -296,7 +296,8 @@ in its own storage, of what each of your computers last sent it:
   reads, edits or searches files, the file path or search pattern; and the paths and line counts
   of files a turn changed;
 - the images in those threads that you have looked at, so they show again after a restart and
-  without a connection: up to 64 MB on a phone and 128 MB elsewhere, each at most 8 MB. Images
+  without a connection: up to 64 MB on a phone and 128 MB elsewhere, each at most 8 MB. The saved
+  message keeps each image's content address to find it here. Images
   from the computer the app itself runs on, and from one you added over SSH, are not kept;
 - the widgets your agents keep for the phone's home screen: their text, when it changed and the
   thread that keeps each. The phone app also puts this where its own widget can read it.

@@ -106,6 +106,22 @@ export function peekBlob(
 /** How long the device's copy may take before the download starts anyway. */
 const SAVED_IMAGE_WAIT_MS = 500;
 
+/**
+ * An image this device has, in memory or kept with the saved threads: its
+ * thumbnail, else the whole one. Null when it has neither: the computer is
+ * never asked.
+ */
+export async function deviceImage(client: ReinClient, id: AttachmentId): Promise<Blob | null> {
+  const hostKey = savedImageHost(client);
+  for (const thumbnail of [true, false]) {
+    const blob = peekBlob(client, id, thumbnail);
+    if (blob) return blob;
+    const saved = hostKey === null ? null : await loadSavedImage({ hostKey, id, thumbnail });
+    if (saved) return new Blob([new Uint8Array(saved.bytes).buffer], { type: saved.mime });
+  }
+  return null;
+}
+
 /** The entry's bytes: this device's copy, else downloaded, and then kept here. */
 async function readBlob(
   client: ReinClient,
