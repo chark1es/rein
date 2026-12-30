@@ -23588,7 +23588,8 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   the words that were on screen, a summary goes below the other window's, and a shortcut, or **Reset all**, leaves later
   choices as they are.
 - **A removed account is noted,** by its id. Whatever a window could not store yet for it is dropped once it hears of
-  that. A window asks whenever it stores such words, too, as it may not have heard yet.
+  that. A window asks whenever it stores such words, too, as it may not have heard yet. Added again, also under the
+  id it had, as on a computer restored from a copy, it is taken off that list.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.
