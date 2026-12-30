@@ -2154,7 +2154,7 @@ fn commit_pinned(
                 let (oid, subject) = line.split_once('\0')?;
                 subject.starts_with(&prefix).then_some((pos, oid))
             })
-            .next_back()?;
+            .last()?;
         (position < 64
             && matches!(oid.len(), 40 | 64)
             && oid.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -2264,7 +2264,7 @@ fn undo_staging(
     if !commit_target(workspace, &budget).is_ok_and(|now| now == *target) {
         return recover(match backup.still_staged(workspace, STATUS_TIMEOUT) {
             // The commit landed after all, or what moved the branch took them.
-            Some(false) =>return error,
+            Some(false) => return error,
             Some(true) => error.with_note(
                 "The files rein staged for this commit are still staged, because the branch or its last commit may have changed meanwhile.",
             ),

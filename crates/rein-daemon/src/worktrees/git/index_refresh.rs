@@ -611,6 +611,39 @@ fn visible(dir: &Path, index: &Path, limit: Duration) -> Option<Vec<u8>> {
 struct KeptIndex(PathBuf);
 
 impl KeptIndex {
+    fn matches(&self, index: &Path) -> bool {
+        use std::io::Read;
+        let (Ok(a), Ok(b)) = (Stamp::of(&self.0), Stamp::of(index)) else {
+            return false;
+        };
+        #[cfg(unix)]
+        if a == b {
+            return true;
+        }
+        // A filesystem without links gives the backup a different inode.
+        if a.size != b.size || a.modified != b.modified {
+            return false;
+        }
+        let (Ok(mut original), Ok(mut current)) =
+            (std::fs::File::open(&self.0), std::fs::File::open(index))
+        else {
+            return false;
+        };
+        let (mut first, mut second) = ([0; 8192], [0; 8192]);
+        let mut left = a.size;
+        while left > 0 {
+            let n = left.min(8192) as usize;
+            if original.read_exact(&mut first[..n]).is_err()
+                || current.read_exact(&mut second[..n]).is_err()
+                || first[..n] != second[..n]
+            {
+                return false;
+            }
+            left -= n as u64;
+        }
+        Stamp::of(index).ok() == Some(b)
+    }
+
     fn of(index: &Path) -> Option<Self> {
         let kept = Self(private_path(index));
         // One a crashed daemon with this same process id left behind.
@@ -789,7 +822,7 @@ pub(crate) enum Restore {
 
 impl IndexBackup {
     /// Remembers `dir`'s index. `None` when it cannot be named, or its folder
-    /// takes neither a link nor a copy; the commit then goes on without one.
+    /// takes neither a link nor a copy. An absent index needs no backup.
     pub(crate) fn take(dir: &Path, limit: Duration) -> Option<Self> {
         let index = index_path(dir, limit)?;
         let before = if index.try_exists().ok()? {
@@ -810,8 +843,7 @@ impl IndexBackup {
     /// another git may have staged files since the index was kept, which are
     /// not rein's to undo.
     pub(crate) fn before_add(&mut self) {
-        let now = Stamp::of(&self.index).ok();
-        let current = |kept: &KeptIndex| now.is_some() && Stamp::of(&kept.0).ok() == now;
+        let current = |kept: &KeptIndex| kept.matches(&self.index);
         match &self.staged {
             None if self.before.as_ref().is_some_and(current) => {}
             None => {
@@ -838,13 +870,21 @@ impl IndexBackup {
             return true;
         };
         let mut lookup = command(&root);
-        lookup.args(["rev-parse", "--path-format=absolute", "--git-path", "hooks"]);
+        lookup.args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "hooks/pre-commit",
+        ]);
         let Ok((status, out, _)) =
             run_raw_command(&mut lookup, limit.saturating_sub(start.elapsed()))
         else {
             return true;
         };
         let Ok(hooks) = path_output(out) else {
+            return true;
+        };
+        let Some(hooks) = hooks.parent() else {
             return true;
         };
         !status.success()
@@ -888,8 +928,7 @@ impl IndexBackup {
     pub(crate) fn unchanged(&self) -> bool {
         !self.shared
             && match self.staged.as_ref().or(self.before.as_ref()) {
-                Some(baseline) => Stamp::of(&baseline.0)
-                    .is_ok_and(|stamp| Stamp::of(&self.index).ok() == Some(stamp)),
+                Some(baseline) => baseline.matches(&self.index),
                 None => matches!(self.index.try_exists(), Ok(false)),
             }
     }
@@ -1066,7 +1105,7 @@ impl IndexBackup {
             return Restore::Changed;
         };
         if let Some(before) = &self.before {
-            if Stamp::of(&before.0).is_ok_and(|before| before == now) {
+            if before.matches(&self.index) {
                 // The staging changed nothing.
                 return Restore::Restored;
             }
@@ -1691,6 +1730,25 @@ mod tests {
             before,
             "the checkout's index was written"
         );
+    }
+
+    #[test]
+    fn absent_and_copied_indexes_can_be_used_for_staging() {
+        let empty = tempfile::tempdir().unwrap();
+        run(empty.path(), ["init", "-q"]).unwrap();
+        let limit = Duration::from_secs(10);
+        let mut first = IndexBackup::take(empty.path(), limit).unwrap();
+        assert!(first.before.is_none());
+        first.before_add();
+        assert!(first.unchanged());
+        let repo = touched_repo();
+        inject(Some(Fault::NoHardLinks));
+        let mut backup = IndexBackup::take(repo.path(), limit).unwrap();
+        backup.before_add();
+        inject(None);
+        assert!(backup.unchanged());
+        run(repo.path(), ["add", "b.txt"]).unwrap();
+        assert!(!backup.unchanged());
     }
 
     #[test]
