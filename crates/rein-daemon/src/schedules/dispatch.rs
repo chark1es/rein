@@ -291,7 +291,7 @@ pub(super) async fn refund_failed(
     journal: &dyn Journal,
     task: &mut ScheduleTask,
     key: &str,
-) -> Result<bool, JournalError> {
+) -> Result<Option<DateTime<Utc>>, JournalError> {
     let pool = journal
         .sql_pool()
         .ok_or_else(|| JournalError::Migration("Missing dispatch journal".into()))?;
@@ -309,7 +309,19 @@ pub(super) async fn refund_failed(
     {
         return Err(JournalError::Migration("The failed launch changed.".into()));
     }
-    Ok(refund(task, &intent))
+    if !refund(task, &intent) {
+        return Ok(None);
+    }
+    if let Some(due) = intent.task.next_run_at {
+        let failures = if task.updated_at == intent.task.updated_at {
+            task.once_retry
+                .map_or(1, |(_, count)| count.saturating_add(1))
+        } else {
+            0
+        };
+        task.once_retry = Some((due, failures));
+    }
+    Ok(Some(intent.task.updated_at))
 }
 
 /// An edit won the race with the accepting append. Only undo the

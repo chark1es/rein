@@ -7969,11 +7969,14 @@ pub(crate) struct ScheduleTuning {
     model: String,
     reasoning_effort: Option<String>,
     fast: Option<bool>,
+    /// Keep a returned slot across a pause, independently of model edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    once_retry: Option<(String, DateTime<Utc>, u32)>,
 }
 
 impl ScheduleTuning {
     fn json_of(task: &ScheduleTask) -> Result<Option<String>, JournalError> {
-        if task.reasoning_effort.is_none() && task.fast.is_none() {
+        if task.reasoning_effort.is_none() && task.fast.is_none() && task.once_retry.is_none() {
             return Ok(None);
         }
         Ok(Some(serde_json::to_string(&Self {
@@ -7982,11 +7985,19 @@ impl ScheduleTuning {
             model: task.model.clone(),
             reasoning_effort: task.reasoning_effort.clone(),
             fast: task.fast,
+            once_retry: task.once_retry.and_then(|(due, failures)| {
+                Some((task.schedule.once_slot(&task.timezone)?, due, failures))
+            }),
         })?))
     }
 
     /// Gives `task` the values, unless it has another model by now.
     fn apply(self, task: &mut ScheduleTask) {
+        if let Some((slot, due, failures)) = self.once_retry
+            && task.schedule.once_slot(&task.timezone).as_ref() == Some(&slot)
+        {
+            task.once_retry = Some((due, failures));
+        }
         if self.harness == task.harness
             && self.agent_id == task.agent_id
             && self.model == task.model
@@ -8160,6 +8171,7 @@ fn schedule_task_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleTask, 
         webhook_path_set,
         once_consumed,
         once_consumed_slot,
+        once_retry: None,
         next_run_at: next_run_at.and_then(|at| {
             DateTime::parse_from_rfc3339(&at)
                 .ok()
@@ -11293,6 +11305,7 @@ mod tests {
             webhook_path_set: false,
             once_consumed: false,
             once_consumed_slot: None,
+            once_retry: None,
             next_run_at: None,
             last_run: None,
             created_at: at,

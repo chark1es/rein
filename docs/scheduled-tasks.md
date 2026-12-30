@@ -72,9 +72,9 @@ Each run starts a thread or posts into one:
 Changing a one-thread task's workspace or harness starts a new thread on its
 next run, because the old conversation belongs to a different checkout or
 agent. If someone switches the receiving thread to a different harness or
-agent first, the run fails before sending the prompt. Switching to **New
-thread each run** drops the task's link to its old
-thread; the thread itself is not deleted. An existing thread takes the task's
+agent first, the run fails before sending the prompt and the task pauses.
+Check the destination before you resume it. Switching to **New thread each
+run** drops the task's link to its old thread. The thread remains available. An existing thread takes the task's
 model and any specified reasoning effort and fast tier when it accepts the
 prompt for an immediate start. A pause or edit that cancels the prompt leaves
 your session and its settings alone. A run that waits
@@ -148,6 +148,7 @@ requested on a paused task still runs and leaves the task paused.
 
 If rein cannot read the receipt or find the previous thread, it holds the
 task for repair. The task list shows the reason in place of the last run.
+Webhooks that arrive during the hold appear as skipped in the run history.
 Rein checks again every 30 seconds. A damaged conversation that opened
 read-only needs a restart after repair. If a launch is interrupted, rein uses
 the same receipt check to resume it or finish its history.
@@ -194,16 +195,17 @@ messages belong to ([composer.md](composer.md#follow-ups-the-queue-and-the-outbo
 **Run now** on a wake-up spends its one slot, so its clock run does not wake the
 thread a second time. **Run now** also works while a task is
 paused: the person asked for that run, and it leaves the schedule and the
-enabled state alone. Enabling a paused task computes its next run from now; it
-does not catch up on slots from while it was paused.
+enabled state alone. Resuming a recurring task computes its next run from now.
+It skips slots that passed while it was paused.
 
 If the journal confirms that a **Once** prompt failed before acceptance,
 the task gets its original due time back. That includes a wake-up you tried
-to run early. Another attempt waits at least 30 seconds, doubling up to an
-hour after repeated failures. Saving a change clears that wait. You can fix
-the prompt or model without moving the original date, even if it has passed.
-A pause before the failure is recorded still returns the slot and leaves the
-task paused.
+to run early. The first retry waits at least 30 seconds. The wait doubles
+after each failure. After eight failed starts the task pauses. Saving a
+change clears the wait and failure count. You can fix the prompt or model
+without moving the original date, even if it has passed. Pausing keeps the
+returned slot. If the time has passed when you resume the task, it can run
+immediately.
 
 If saving the history fails, rein retries only that write, with the same
 backoff. An accepted prompt never runs a second time, and a webhook or manual

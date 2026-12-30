@@ -60,7 +60,9 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, 
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::journal::{Journal, JournalError, ScheduledRun};
-use crate::threads::{Clock, CreatedThread, NewThread, ScheduledRunPlace, ThreadManager};
+use crate::threads::{
+    Clock, CreatedThread, ManagerError, NewThread, ScheduledRunPlace, ThreadManager,
+};
 
 /// How many runs one task keeps.
 pub const HISTORY_LIMIT: usize = 100;
@@ -252,6 +254,7 @@ const HELD_INTERRUPTED: &str =
     "The launch was interrupted. Rein will check whether the prompt arrived before trying again.";
 
 struct LaunchHold {
+    notice_due: bool,
     retry_at: DateTime<Utc>,
     reason: &'static str,
 }
@@ -427,6 +430,7 @@ impl ScheduleService {
                 (
                     id,
                     LaunchHold {
+                        notice_due: false,
                         retry_at: clock.now(),
                         reason: HELD_RECEIPT,
                     },
@@ -452,6 +456,7 @@ impl ScheduleService {
                 {
                     tracing::error!(task=%id,thread=%target,"scheduled thread is missing. Holding until repair");
                     holds.entry(id.clone()).or_insert(LaunchHold {
+                        notice_due: false,
                         retry_at: clock.now(),
                         reason: HELD_THREAD,
                     });
@@ -544,15 +549,7 @@ impl ScheduleService {
                     "The task's thread needs repair. Check the damaged conversations on this computer and restart rein after repair.",
                     |hold| hold.reason,
                 );
-                task.last_run = Some(ScheduleRun {
-                    run_id: 0,
-                    task_id: task.task_id.clone(),
-                    scheduled_for: task.next_run_at,
-                    started_at: self.inner.clock.now(),
-                    thread_id: None,
-                    outcome: ScheduleRunOutcome::Skipped,
-                    detail: Some(detail.into()),
-                });
+                self.inner.show_hold(task, detail);
             }
         }
         list.sort_by(|left, right| {
@@ -713,6 +710,7 @@ impl ScheduleService {
             .cloned()
             .ok_or_else(|| ScheduleServiceError::NotFound(task_id.clone()))?;
         task.enabled = enabled;
+        task.once_retry = task.once_retry.map(|(due, _)| (due, 0));
         task.updated_at = revision(task.updated_at, now);
         if enabled && !task.schedule.is_webhook() {
             if task.once_consumed && matches!(task.schedule, ScheduleSpec::Once { .. }) {
@@ -720,7 +718,10 @@ impl ScheduleService {
                     "This once task has already run and cannot run again.".into(),
                 ));
             }
-            task.next_run_at = self.advance(&task, now)?;
+            task.next_run_at = match task.once_retry {
+                Some((due, _)) => Some(due),
+                None => self.advance(&task, now)?,
+            };
             if task.next_run_at.is_none() && matches!(task.schedule, ScheduleSpec::Once { .. }) {
                 return Err(ScheduleServiceError::Invalid(
                     "This once task has already passed its date and cannot run again.".into(),
@@ -926,9 +927,32 @@ impl ScheduleService {
                 Ok(prompt) => prompt,
                 Err(message) => return WebhookOutcome::Rejected(message),
             };
-            self.admit_locked(task, Trigger::Webhook, None, Some(prompt.clone()))
-                .await
-                .map(|(task, reservation)| (task, reservation, prompt))
+            let result = self
+                .admit_locked(task, Trigger::Webhook, None, Some(prompt.clone()))
+                .await;
+            if matches!(result, Err(AdmissionError::Held)) {
+                // Only append history. Writing the task could overwrite the
+                // very receipt or timing data that needs repair.
+                let mut skip = ScheduleRun {
+                    run_id: 0,
+                    task_id: task_id.clone(),
+                    scheduled_for: None,
+                    started_at: self.inner.clock.now(),
+                    thread_id: None,
+                    outcome: ScheduleRunOutcome::Skipped,
+                    detail: Some("Webhook skipped while the task is held for recovery.".into()),
+                };
+                if let Err(error) = self
+                    .inner
+                    .journal
+                    .append_schedule_run(&mut skip, HISTORY_LIMIT)
+                    .await
+                {
+                    tracing::warn!(%task_id, %error, "could not save a skipped webhook");
+                }
+                return WebhookOutcome::Skipped;
+            }
+            result.map(|(task, reservation)| (task, reservation, prompt))
         };
         let (task, reservation, prompt) = match admitted {
             Ok(admitted) => admitted,
@@ -939,7 +963,7 @@ impl ScheduleService {
             }
             // The previous run is still waiting for its journal write. Do not
             // queue another delivery behind it.
-            Err(AdmissionError::Held | AdmissionError::Pending) => return WebhookOutcome::Skipped,
+            Err(AdmissionError::Pending) => return WebhookOutcome::Skipped,
             Err(_) => return WebhookOutcome::NotFound,
         };
         let service = self.clone();
@@ -972,10 +996,26 @@ impl ScheduleService {
                 tracing::warn!(task=%id, %error, "could not verify a held launch");
             }
         }
+        // Drop can mark a launch interrupted while the task map is
+        // locked. Publish on the runner wake, under the usual edit lock.
+        let notices: Vec<_> = lock(&self.inner.held_launches)
+            .iter()
+            .filter(|(_, hold)| hold.notice_due)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in notices {
+            let _write = self.write_lock(&id).await;
+            if let Some(task) = self.task(&id).await {
+                self.inner.announce(ScheduleEvent::Upserted {
+                    task: Box::new(task),
+                });
+            }
+        }
         // A manual or webhook dispatch owns a distinct request, independent
         // of any clock slot. Resume only the stored, unaccepted request.
         let resumed = std::mem::take(&mut *lock(&self.inner.resumed));
         for (id, (launch, intent)) in resumed {
+            let write = self.write_lock(&id).await;
             let Some(task) = self.task(&id).await else {
                 lock(&self.inner.in_flight).remove(&id);
                 continue;
@@ -983,9 +1023,13 @@ impl ScheduleService {
             if (!task.enabled && intent.trigger != Trigger::Manual)
                 || task.updated_at != intent.task.updated_at
             {
+                if let Err(error) = self.cancel_launch(task, &launch).await {
+                    tracing::warn!(task=%id,%error,"could not return a cancelled launch");
+                }
                 lock(&self.inner.in_flight).remove(&id);
                 continue;
             }
+            drop(write);
             if self.held(&task, &*self.inner.started_threads.lock().await) {
                 lock(&self.inner.resumed).insert(id, (launch, intent));
                 continue;
@@ -1137,6 +1181,7 @@ impl ScheduleService {
         let mut recovered = dispatch::recover(journal, std::slice::from_mut(&mut task)).await?;
         if recovered.held.contains(id) {
             if let Some(hold) = lock(&self.inner.held_launches).get_mut(id) {
+                hold.notice_due |= hold.reason != HELD_RECEIPT;
                 hold.reason = HELD_RECEIPT;
             }
             return Ok(());
@@ -1156,6 +1201,7 @@ impl ScheduleService {
         for target in task.thread_id.iter().chain(latest) {
             if !matches!(self.inner.manager.lookup_thread(target).await, Ok(Some(_))) {
                 if let Some(hold) = lock(&self.inner.held_launches).get_mut(id) {
+                    hold.notice_due |= hold.reason != HELD_THREAD;
                     hold.reason = HELD_THREAD;
                 }
                 return Ok(());
@@ -1514,9 +1560,8 @@ impl ScheduleService {
     }
 
     fn reset_admission_wait(&self, id: &ScheduleTaskId) {
-        if lock(&self.inner.admission_retry).remove(id).is_some() {
-            lock(&self.inner.retries).remove(id);
-        }
+        lock(&self.inner.admission_retry).remove(id);
+        lock(&self.inner.retries).remove(id);
     }
 
     fn defer_admission(&self, id: &ScheduleTaskId) {
@@ -1793,7 +1838,7 @@ impl ScheduleService {
         }
         let departed = self.departed_thread(&task).await;
         let result = match (&departed, place) {
-            (Some(_), _) => Err(THREAD_DEPARTED.to_owned()),
+            (Some(_), _) => Err(ManagerError::Conflict(THREAD_DEPARTED.to_owned())),
             (None, Some(place)) => {
                 self.start_in_place(&task, prompt, place, &reservation.launch)
                     .await
@@ -1805,6 +1850,9 @@ impl ScheduleService {
         // slot (ADR-250).
         let after = match &departed {
             Some(_) => AfterRun::Pause(Pause::ThreadDeparted),
+            None if matches!(result, Err(ManagerError::ScheduledProviderChanged)) => {
+                AfterRun::Pause(Pause::ProviderChanged(task.updated_at))
+            }
             None => AfterRun::Advance,
         };
         let (thread_id, outcome, detail) = match result {
@@ -1821,7 +1869,7 @@ impl ScheduleService {
                 } else {
                     self.busy_thread(&task).await
                 };
-                (target, ScheduleRunOutcome::Failed, Some(error))
+                (target, ScheduleRunOutcome::Failed, Some(error.to_string()))
             }
         };
         let run = ScheduleRun {
@@ -1863,7 +1911,7 @@ impl ScheduleService {
         prompt: String,
         place: OwnedSemaphorePermit,
         launch: &str,
-    ) -> Result<StartedRun, String> {
+    ) -> Result<StartedRun, ManagerError> {
         let start = self.start_thread(task, prompt, launch);
         tokio::pin!(start);
         tokio::select! {
@@ -1900,7 +1948,7 @@ impl ScheduleService {
         task: &ScheduleTask,
         prompt: String,
         launch: &str,
-    ) -> Result<StartedRun, String> {
+    ) -> Result<StartedRun, ManagerError> {
         #[cfg(test)]
         {
             let stall = lock(&self.inner.test.stall_starts)
@@ -1956,22 +2004,19 @@ impl ScheduleService {
                 .map(|accepted| StartedRun {
                     thread_id: accepted.thread_id,
                     waits: accepted.queued_message_id.is_some(),
-                })
-                .map_err(|error| error.to_string());
+                });
         }
         let (thread_id, turn_id) = if let Some(thread_id) = kept {
             let accepted = manager
                 .send_scheduled_fresh(thread_id, prompt, Some(task.runtime_mode), &run, launch)
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             (accepted.thread_id, accepted.turn_id)
         } else {
             let CreatedThread {
                 thread_id, turn_id, ..
             } = manager
                 .create_thread_for_work(open(prompt), Some(task.runtime_mode), None)
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             (thread_id, turn_id)
         };
         // The next slot has to know this turn from the person's (ADR-268). The
@@ -2179,6 +2224,25 @@ impl ScheduleService {
         }
     }
 
+    /// Both a resumed request and a live start may lose to an edit.
+    /// The caller owns the task write lock and its reservation.
+    async fn cancel_launch(&self, mut task: ScheduleTask, key: &str) -> Result<(), JournalError> {
+        if let Err(error) = dispatch::cancel(self.inner.journal.as_ref(), &mut task, key).await {
+            self.inner.hold_interrupted(&task.task_id);
+            return Err(error);
+        }
+        self.inner
+            .tasks
+            .lock()
+            .await
+            .insert(task.task_id.clone(), task.clone());
+        self.inner.announce(ScheduleEvent::Upserted {
+            task: Box::new(task),
+        });
+        self.wake();
+        Ok(())
+    }
+
     /// Appends a run and advances the task's clock, then tells every client.
     ///
     /// The task's post-run state goes live before the journal write: if the
@@ -2233,16 +2297,7 @@ impl ScheduleService {
             && task.updated_at != snapshot.updated_at
             && let Some(key) = launch.as_deref()
         {
-            dispatch::cancel(self.inner.journal.as_ref(), &mut task, key).await?;
-            self.inner
-                .tasks
-                .lock()
-                .await
-                .insert(task_id.clone(), task.clone());
-            self.inner.announce(ScheduleEvent::Upserted {
-                task: Box::new(task),
-            });
-            self.wake();
+            self.cancel_launch(task, key).await?;
             return Err(ScheduleServiceError::Conflict(
                 "The task changed before this run started.".into(),
             ));
@@ -2486,12 +2541,26 @@ impl ScheduleService {
         // a Once slot. Do not publish this copy before the receipt guard,
         // history and clock have committed, including on a history retry.
         let mut refunded = None;
+        let mut retry_revision = None;
         if run.outcome == ScheduleRunOutcome::Failed
             && task.once_consumed
             && let Some(key) = launch
         {
             let mut candidate = task.clone();
-            if dispatch::refund_failed(self.inner.journal.as_ref(), &mut candidate, key).await? {
+            retry_revision =
+                dispatch::refund_failed(self.inner.journal.as_ref(), &mut candidate, key).await?;
+            if retry_revision.is_some() {
+                // Once the next wait would be an hour, ask the person to
+                // resume explicitly. Only count failures to start a prompt.
+                if candidate.enabled
+                    && candidate.once_retry.is_some_and(|(_, count)| {
+                        backoff_for(count).num_seconds() >= RETRY_CAP_SECS
+                    })
+                {
+                    candidate.enabled = false;
+                    candidate.next_run_at = None;
+                    candidate.updated_at = revision(candidate.updated_at, self.inner.clock.now());
+                }
                 refunded = Some(candidate);
             }
         }
@@ -2506,7 +2575,7 @@ impl ScheduleService {
             .await?;
         if let Some(saved) = refunded {
             *task = saved;
-            if task.enabled {
+            if task.enabled && retry_revision == Some(task.updated_at) {
                 self.defer_admission(&task.task_id);
                 return Ok(());
             }
@@ -2573,6 +2642,7 @@ impl ScheduleService {
                     && task.next_run_at == run.scheduled_for
                     && !matches!(self.advance(task, now), Ok(Some(_)))
             }
+            Pause::ProviderChanged(version) => task.enabled && task.updated_at == version,
             Pause::ThreadDeparted => {
                 task.enabled
                     && run.thread_id.is_some()
@@ -2611,7 +2681,9 @@ impl ScheduleService {
                 self.inner.host
             )));
         }
-        let workspace = draft.workspace_path.trim();
+        let workspace = draft.workspace_path.as_str();
+        crate::projects::picker_path(std::path::Path::new(workspace))
+            .map_err(|error| ScheduleServiceError::Invalid(error.message))?;
         if workspace.is_empty() || !std::path::Path::new(workspace).is_absolute() {
             return Err(ScheduleServiceError::Invalid(
                 "The workspace must be an absolute path on this host.".into(),
@@ -2721,13 +2793,17 @@ impl ScheduleService {
             .filter(|slot| once_slot.as_deref() == Some(slot.as_str()));
         let once_consumed = once_consumed_slot.is_some();
         let schedule_is_webhook = draft.schedule.is_webhook();
+        let same_once = existing.filter(|task| {
+            once_slot.is_some() && task.schedule == draft.schedule && task.timezone == timezone
+        });
+        let once_retry = same_once
+            .and_then(|task| task.once_retry)
+            .map(|(due, _)| (due, 0));
         let computed_next = if schedule_is_webhook || once_consumed {
             None
-        } else if let Some(due) = existing
-            .filter(|task| {
-                once_slot.is_some() && task.schedule == draft.schedule && task.timezone == timezone
-            })
+        } else if let Some(due) = same_once
             .and_then(|task| task.next_run_at)
+            .or_else(|| once_retry.map(|(due, _)| due))
         {
             // Editing a failed prompt must not invalidate its original
             // reservation just because that instant is now in the past.
@@ -2772,6 +2848,7 @@ impl ScheduleService {
             webhook_path,
             once_consumed,
             once_consumed_slot,
+            once_retry,
             next_run_at,
             last_run: existing.and_then(|task| task.last_run.clone()),
             created_at,
@@ -2852,13 +2929,7 @@ impl Drop for Reservation {
         // of acceptance. Only the durable receipt can tell which.
         let mut in_flight = lock(&self.inner.in_flight);
         if !self.finished && !self.inner.closed.load(Ordering::SeqCst) {
-            lock(&self.inner.held_launches).insert(
-                self.task_id.clone(),
-                LaunchHold {
-                    retry_at: self.inner.clock.now() + backoff_for(1),
-                    reason: HELD_INTERRUPTED,
-                },
-            );
+            self.inner.hold_interrupted(&self.task_id);
         }
         lock(&self.inner.starting).remove(&self.task_id);
         in_flight.remove(&self.task_id);
@@ -2935,6 +3006,8 @@ enum Pause {
     NoNextSlot,
     /// The thread it continues moved to another computer (ADR-250).
     ThreadDeparted,
+    /// The receiving thread switched away from this revision's provider.
+    ProviderChanged(DateTime<Utc>),
 }
 
 /// A run whose journal write failed, waiting for its own retry deadline.
@@ -3060,8 +3133,38 @@ impl crate::threads::WakeupSource for ScheduleService {
 }
 
 impl Inner {
+    fn hold_interrupted(&self, id: &ScheduleTaskId) {
+        lock(&self.held_launches).insert(
+            id.clone(),
+            LaunchHold {
+                notice_due: true,
+                retry_at: self.clock.now() + backoff_for(1),
+                reason: HELD_INTERRUPTED,
+            },
+        );
+        self.wake.notify_one();
+    }
+
+    fn show_hold(&self, task: &mut ScheduleTask, detail: &str) {
+        task.last_run = Some(ScheduleRun {
+            run_id: 0,
+            task_id: task.task_id.clone(),
+            scheduled_for: task.next_run_at,
+            started_at: self.clock.now(),
+            thread_id: None,
+            outcome: ScheduleRunOutcome::Skipped,
+            detail: Some(detail.into()),
+        });
+    }
+
     /// Records a task change in the wake-up snapshot, then announces it.
-    fn announce(&self, event: ScheduleEvent) {
+    fn announce(&self, mut event: ScheduleEvent) {
+        if let ScheduleEvent::Upserted { task } = &mut event
+            && let Some(hold) = lock(&self.held_launches).get_mut(&task.task_id)
+        {
+            hold.notice_due = false;
+            self.show_hold(task, hold.reason);
+        }
         {
             let mut wakeups = lock(&self.wakeups);
             match &event {

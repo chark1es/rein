@@ -1293,7 +1293,7 @@ fn workspace_space(c: char) -> bool {
 
 /// Older clients trim workspace keys. Refuse ambiguous roots before
 /// browsing or registering them, including aliases and trailing separators.
-fn picker_path(path: &Path) -> Result<(), ProtoError> {
+pub(crate) fn picker_path(path: &Path) -> Result<(), ProtoError> {
     let Some(raw) = path.to_str() else {
         return Err(invalid(
             "The folder name is not valid UTF-8.",

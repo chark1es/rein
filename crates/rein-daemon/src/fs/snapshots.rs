@@ -352,15 +352,22 @@ impl SnapshotStore {
         protected: &HashSet<String>,
     ) -> PruneReport {
         let mut report = PruneReport::default();
+        let mut referenced = HashSet::new();
+        let mut complete = true;
         let dir = self.restores_dir();
         let journals = fs::read_dir(&dir)
             .map(|mut entries| {
                 entries.any(|entry| {
-                    // Match rewind::pending_journals. An unreadable inventory
-                    // remains a hold, unlike a temporary or retired journal.
-                    entry.map_or(true, |entry| {
-                        entry.path().extension().is_some_and(|ext| ext == "json")
-                    })
+                    let Ok(entry) = entry else { return true };
+                    let path = entry.path();
+                    let name = entry.file_name();
+                    if name.as_encoded_bytes().ends_with(b".json.aside") {
+                        // A retired journal can own the last copy of someone's
+                        // edits. An unreadable one may name any blob.
+                        complete &= entry.file_type().is_ok_and(|kind| kind.is_file())
+                            && crate::rewind::keep_retired_blobs(&path, &mut referenced);
+                    }
+                    path.extension().is_some_and(|ext| ext == "json")
                 })
             })
             .unwrap_or_else(|error| {
@@ -379,13 +386,11 @@ impl SnapshotStore {
         };
         let cutoff: DateTime<Utc> = DateTime::<Utc>::from(now)
             - chrono::Duration::from_std(retention.max_age).unwrap_or_default();
-        let mut referenced: HashSet<String> = HashSet::new();
         // Every repository a manifest kept a checkpoint ref in, kept or not.
         let mut git_dirs: HashSet<PathBuf> = HashSet::new();
         // Per repository, the (ref, tree) each removed turn's manifest
         // recorded, whatever install folder the ref sits in.
         let mut released: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
-        let mut complete = true;
         for thread in threads {
             let Ok(thread) = thread else {
                 complete = false;
@@ -2090,7 +2095,7 @@ mod tests {
         }
 
         fs::create_dir_all(store.restores_dir()).unwrap();
-        for name in ["r1.th_1.json.tmp", "r2.th_1.json.aside", ".DS_Store"] {
+        for name in ["r1.th_1.json.tmp", ".DS_Store"] {
             fs::write(store.restores_dir().join(name), "{}").unwrap();
         }
         // Past the age cap the turn goes. Its blob was written just now, so
@@ -2112,6 +2117,31 @@ mod tests {
         );
         assert!(store.entries(&thread, &turn).is_empty());
         assert!(!dir.path().join("snapshots").join("th_1").exists());
+    }
+
+    #[test]
+    fn retired_journals_keep_their_backups_until_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        fs::create_dir_all(store.restores_dir()).unwrap();
+        let kept = store.store_blob(b"uncommitted").unwrap();
+        let other = store.store_blob(b"unrelated").unwrap();
+        let aside = store.restores_dir().join("r.th.json.aside");
+        let later = SystemTime::now() + MAX_SNAPSHOT_AGE;
+        fs::write(&aside, "{").unwrap();
+        store.prune(later, Retention::default());
+        assert!(store.read_blob(&other).is_some());
+        let record = serde_json::json!({
+            "restore_id":"r.th", "thread_id":"th", "workspace":"/old",
+            "entries":[{"path":"a","backup":{"kind":"file","blob":kept}}]
+        });
+        fs::write(&aside, record.to_string()).unwrap();
+        store.prune(later, Retention::default());
+        assert!(store.read_blob(&other).is_none());
+        assert!(store.read_blob(&kept).is_some());
+        fs::remove_file(aside).unwrap();
+        store.prune(later, Retention::default());
+        assert!(store.read_blob(&kept).is_none());
     }
 
     #[test]

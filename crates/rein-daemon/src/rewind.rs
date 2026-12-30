@@ -27,6 +27,8 @@ use crate::journal::WireEvent;
 thread_local! {
     /// Test-only: make the next this-many durability flushes fail.
     static FAIL_SYNC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg(unix)]
+    static IGNORE_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_PARTIAL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only: every folder `sync_dir` has flushed, in order.
     static DIR_SYNCS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -393,6 +395,8 @@ enum Backup {
 /// A restore that wrote its journal and can now apply or roll back.
 #[derive(Debug)]
 pub(crate) struct PreparedRestore {
+    /// Only paths this apply actually changed belong to a live abort.
+    changed: std::sync::OnceLock<Vec<usize>>,
     restore_id: String,
     ops: Vec<RestoreOp>,
     backups: Vec<(PathBuf, Backup)>,
@@ -449,7 +453,7 @@ impl PendingRestore {
 }
 
 /// The on-disk restore journal.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct RestoreRecord {
     restore_id: String,
     thread_id: ThreadId,
@@ -475,7 +479,7 @@ impl RestoreRecord {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct RestoreRecordEntry {
     path: String,
     /// One random name for each direction, durable before either write.
@@ -489,7 +493,7 @@ struct RestoreRecordEntry {
     applied: Option<BackupRecord>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum BackupRecord {
     Absent,
@@ -692,6 +696,7 @@ pub(crate) fn prepare_restore(
         .map_err(|error| format!("could not name the restore journal: {error}"))?;
     let entries = write_record(store, &record_path, thread_id, &root, &repo, &ops, &backups)?;
     Ok(PreparedRestore {
+        changed: Default::default(),
         entries,
         restore_id,
         ops,
@@ -708,6 +713,7 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
         left_alone: prepared.left_alone.clone(),
         ..FileRestore::default()
     };
+    let mut written = Vec::new();
     for (index, op) in prepared.ops.iter().enumerate() {
         if op.already_matches() {
             // The path already holds the checkpoint's bytes and mode: nothing
@@ -715,10 +721,13 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
             continue;
         }
         let mut changed = false;
-        if let Err(error) = apply_op(prepared, index, &mut changed) {
-            // A failed preflight or rename never owned the person's
-            // latest edit. A failed folder sync follows a real change.
-            let rollback_error = rollback(prepared, index + usize::from(changed)).err();
+        let applied = apply_op(prepared, index, &mut changed);
+        // A failed folder sync can follow a successful replacement.
+        if changed {
+            written.push(index);
+        }
+        if let Err(error) = applied {
+            let rollback_error = rollback(prepared, &written).err();
             return match rollback_error {
                 // The record is this restore's only way back; keep it until
                 // the rollback itself is on disk, so the next startup can
@@ -733,11 +742,18 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
                 }
             };
         }
+        if !changed {
+            continue;
+        }
         match op.change {
             RestoreChange::Remove => result.deleted += 1,
             RestoreChange::File { .. } | RestoreChange::Symlink { .. } => result.files += 1,
         }
     }
+    prepared
+        .changed
+        .set(written)
+        .map_err(|_| "the prepared restore was already applied".to_string())?;
     Ok(result)
 }
 
@@ -819,7 +835,9 @@ pub(crate) fn finish_restore(prepared: &PreparedRestore) {
 /// The journal is kept when a file cannot be put back, so the next startup
 /// tries the rollback again instead of accepting a half-restored worktree.
 pub(crate) fn abort_restore(prepared: &PreparedRestore) -> Result<(), String> {
-    rollback(prepared, prepared.backups.len())?;
+    if let Some(written) = prepared.changed.get() {
+        rollback(prepared, written)?;
+    }
     remove_record(&prepared.record_path);
     Ok(())
 }
@@ -877,10 +895,29 @@ pub(crate) fn pending_journals(store: &SnapshotStore) -> Result<Vec<PendingJourn
     Ok(journals)
 }
 
+/// Set-aside journals are still backups, but are never replayed.
+pub(crate) fn keep_retired_blobs(path: &Path, referenced: &mut HashSet<String>) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_slice::<RestoreRecord>(&bytes) else {
+        return false;
+    };
+    for entry in record.entries {
+        if let BackupRecord::File { blob, .. } = entry.backup {
+            if blob.len() != 64 || !blob.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return false;
+            }
+            referenced.insert(blob);
+        }
+    }
+    true
+}
+
 /// Sets every pending journal for the worktree at `workspace` aside, before that is
 /// checked out again for `thread`: it is about the files of the old checkout, and
 /// recovery would write them over what is in the new one. Renamed beside the others,
-/// it is never read again, and keeps the blobs it names from being pruned. Answers
+/// it is never replayed again, and keeps the blobs it names from being pruned. Answers
 /// whose each was, and where it is.
 pub(crate) fn set_aside(
     store: &SnapshotStore,
@@ -986,11 +1023,19 @@ pub(crate) fn recover_while_open(
                 pending.workspace().display()
             ));
         }
-        for entry in &pending.record.entries {
+        let mut record = std::borrow::Cow::Borrowed(&pending.record);
+        for (index, entry) in pending.record.entries.iter().enumerate() {
             check()?;
-            clean_stages(&pending.record, entry)?;
+            if clean_stages(&pending.record, entry)? {
+                record.to_mut().entries[index].stage = Some(uuid::Uuid::now_v7());
+            }
         }
-        rollback_record(store, &pending.record, &check)?;
+        // A second crash must still leave the next staging name on disk.
+        if matches!(record, std::borrow::Cow::Owned(_)) {
+            check()?;
+            persist_record(&pending.path, &record)?;
+        }
+        rollback_record(store, &record, &check)?;
     }
     check()?;
     remove_file_durable(&pending.path)
@@ -1076,17 +1121,21 @@ fn write_record(
         root: root.display().to_string(),
         entries,
     };
+    persist_record(path, &record)?;
+    Ok(record.entries)
+}
+
+fn persist_record(path: &Path, record: &RestoreRecord) -> Result<(), String> {
     let json =
-        serde_json::to_vec_pretty(&record).map_err(|error| format!("restore journal: {error}"))?;
+        serde_json::to_vec_pretty(record).map_err(|error| format!("restore journal: {error}"))?;
     let Some(parent) = path.parent() else {
         return Err(format!("{} has no parent folder", path.display()));
     };
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension("json.tmp");
+    let temporary = path.with_extension(format!("{}.json.tmp", uuid::Uuid::now_v7()));
     write_durable(&temporary, &json)?;
     fs::rename(&temporary, path).map_err(|error| error.to_string())?;
-    sync_dir(parent)?;
-    Ok(record.entries)
+    sync_dir(parent)
 }
 
 /// An interrupted write can leave a mixture of original and applied files.
@@ -1425,19 +1474,22 @@ fn stage_path(path: &Path, id: uuid::Uuid, rollback: bool) -> PathBuf {
 
 /// Never glob a checkout for temporary files. Only the exact journaled
 /// sibling with the recorded contents or symlink target can be ours.
-fn clean_stages(record: &RestoreRecord, entry: &RestoreRecordEntry) -> Result<(), String> {
+/// Return true if a rollback needs a new name.
+fn clean_stages(record: &RestoreRecord, entry: &RestoreRecordEntry) -> Result<bool, String> {
     let Some(id) = entry.stage else {
-        return Ok(());
+        return Ok(entry.applied.is_some());
     };
     let target = record
         .base()
         .join(normalize_relative(&entry.path).map_err(|error| error.to_string())?);
+    // Check the shared parents using the destination. An unrelated
+    // directory occupying a staging name is just another collision.
+    preflight_recorded_target(Path::new(&record.workspace), &target, &entry.path)?;
     for rollback in [false, true] {
         let staged = stage_path(&target, id, rollback);
         if staged == target {
             return Err("invalid staging name in restore journal".into());
         }
-        preflight_recorded_target(Path::new(&record.workspace), &staged, &entry.path)?;
         if staged
             .symlink_metadata()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -1453,9 +1505,14 @@ fn clean_stages(record: &RestoreRecord, entry: &RestoreRecordEntry) -> Result<()
             (true, Ok(None)) | (false, Ok(Some(_)))
         ) {
             remove_file_durable(&staged)?;
+        } else {
+            tracing::warn!(path = %staged.display(), "left an unverified restore file untouched");
+            if rollback {
+                return Ok(true);
+            }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Both directions of a restore must leave either the original or applied
@@ -1503,10 +1560,24 @@ fn replace(
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(fs::Permissions::from_mode(mode))
+                    #[cfg(test)]
+                    let requested = if IGNORE_MODE.with(|flag| flag.replace(false)) {
+                        mode ^ 0o100
+                    } else {
+                        mode
+                    };
+                    #[cfg(not(test))]
+                    let requested = mode;
+                    file.set_permissions(fs::Permissions::from_mode(requested))
                         .map_err(|e| {
                             format!("could not restore the mode of {}: {e}", path.display())
                         })?;
+                    // A mount can accept chmod without changing the mode.
+                    // Refuse before replacing anything we could not verify.
+                    let actual = file.metadata().map_err(|e| e.to_string())?;
+                    if mode_of(&actual) != mode {
+                        return Err(format!("could not verify the mode of {}", path.display()));
+                    }
                 }
                 #[cfg(not(unix))]
                 let _ = mode;
@@ -1641,9 +1712,11 @@ fn remove_record(path: &Path) {
 ///
 /// Every path is attempted, and the first failure is returned: the caller keeps
 /// the journal until the whole rollback is on disk.
-fn rollback(prepared: &PreparedRestore, count: usize) -> Result<(), String> {
+fn rollback(prepared: &PreparedRestore, written: &[usize]) -> Result<(), String> {
     let mut first_error = None;
-    for ((path, backup), entry) in prepared.backups.iter().zip(&prepared.entries).take(count) {
+    for &index in written {
+        let (path, backup) = &prepared.backups[index];
+        let entry = &prepared.entries[index];
         // A later failed write or commit gives us no authority to overwrite
         // an edit made after applying this path. Restore the other safe paths.
         let still_applied =
@@ -2528,6 +2601,59 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_that_ignores_mode_changes_cannot_leave_an_unverifiable_restore() {
+        let fixture = Fixture::new(&[("a.txt", "before")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        IGNORE_MODE.with(|flag| flag.set(true));
+        let error = apply_restore(&prepared).unwrap_err();
+        assert!(error.contains("verify the mode"), "{error}");
+        assert_eq!(read(&fixture.repo, "a.txt"), "after");
+        assert!(!prepared.unresolved());
+    }
+
+    #[test]
+    fn a_folder_occupying_a_stage_name_is_left_alone() {
+        let fixture = Fixture::new(&[("a.txt", "before")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        apply_restore(&prepared).unwrap();
+        let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        let id = pending.record.entries[0].stage.unwrap();
+        let occupied = stage_path(&fixture.repo.join("a.txt"), id, true);
+        fs::create_dir(&occupied).unwrap();
+        recover_restore(&fixture.store, &pending, false).unwrap();
+        assert!(occupied.is_dir());
+        assert_eq!(read(&fixture.repo, "a.txt"), "after");
+    }
+
+    #[test]
+    fn an_incomplete_rollback_stage_is_preserved_and_replaced_in_the_journal() {
+        let fixture = Fixture::new(&[("a.txt", "before")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        apply_restore(&prepared).unwrap();
+        let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        let id = pending.record.entries[0].stage.unwrap();
+        let occupied = stage_path(&fixture.repo.join("a.txt"), id, true);
+        fs::write(&occupied, "aft").unwrap();
+        // Stop during the replacement. Its new name must already be durable.
+        FAIL_PARTIAL_WRITE.with(|flag| flag.set(true));
+        let error = recover_restore(&fixture.store, &pending, false).unwrap_err();
+        FAIL_PARTIAL_WRITE.with(|flag| flag.set(false));
+        assert!(error.contains("partial write"), "{error}");
+        let retry = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        assert_ne!(retry.record.entries[0].stage, Some(id));
+        recover_restore(&fixture.store, &retry, false).unwrap();
+        assert_eq!(fs::read_to_string(occupied).unwrap(), "aft");
+        assert_eq!(read(&fixture.repo, "a.txt"), "after");
+    }
+
     #[test]
     fn a_partial_write_never_reaches_the_live_path_in_either_direction() {
         let fixture = Fixture::new(&[("a.txt", "before")]);
@@ -2562,6 +2688,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         let fixture = link_rollback_fixture();
         let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        apply_restore(&prepared).unwrap();
         let link = fixture.repo.join("a_link");
         fs::remove_file(&link).unwrap();
         symlink("target.txt/", &link).unwrap();
@@ -2616,6 +2743,29 @@ mod tests {
         assert_eq!(read(&fixture.repo, "b.txt"), "new work");
         assert!(!prepared.unresolved());
         assert!(pending_restore_ids(&fixture.store).is_empty());
+    }
+
+    #[test]
+    fn live_rollback_never_undoes_a_checkpoint_match_it_skipped() {
+        for commit_fails in [false, true] {
+            let fixture = Fixture::new(&[("a", "before a"), ("b", "before b")]);
+            fixture.checkpoint("turn_1");
+            write(&fixture.repo, "a", "after a");
+            write(&fixture.repo, "b", "after b");
+            let prepared = fixture.prepare(&["turn_1"]).unwrap();
+            write(&fixture.repo, "a", "before a");
+            if commit_fails {
+                assert_eq!(apply_restore(&prepared).unwrap().files, 1);
+                abort_restore(&prepared).unwrap();
+                assert_eq!(read(&fixture.repo, "b"), "after b");
+            } else {
+                write(&fixture.repo, "b", "later edit");
+                assert!(apply_restore(&prepared).is_err());
+                assert_eq!(read(&fixture.repo, "b"), "later edit");
+            }
+            assert_eq!(read(&fixture.repo, "a"), "before a");
+            assert!(!prepared.unresolved());
+        }
     }
 
     #[test]
@@ -3755,11 +3905,8 @@ mod tests {
         let fixture = link_rollback_fixture();
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         // The restore puts the link back first; the next write fails.
-        apply_op(&prepared, 0, &mut false).expect("restore the link first");
-        FAIL_SYNC.with(|flag| flag.set(1));
+        write(&fixture.repo, "z.txt", "later edit");
         let result = apply_restore(&prepared);
-        FAIL_SYNC.with(|flag| flag.set(0));
-
         assert!(result.is_err(), "the second write fails and rolls back");
         assert_eq!(
             read(&fixture.repo, "target.txt"),
@@ -3874,6 +4021,7 @@ mod tests {
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         let restore_id = prepared.restore_id().to_owned();
 
+        apply_restore(&prepared).unwrap();
         let outside = tempfile::tempdir().unwrap();
         fs::create_dir_all(outside.path().join("a")).unwrap();
         swap_deep_for_a_link(&fixture, outside.path());

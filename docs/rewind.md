@@ -338,7 +338,10 @@ A short write leaves the previous file intact. If you edit a file before rein
 can replace it, rein leaves your edit alone and rolls back the earlier changes.
 After a crash, rein checks the temporary files named in the journal before
 removing them. It skips files it already put back and refuses to overwrite an
-edit it cannot account for.
+edit it cannot account for. If a previous write left an incomplete temporary
+file in the checkout, rein logs its path and uses a fresh name. Inspect the
+leftover file before removing it. When a drive cannot preserve the requested
+permissions, rein refuses the replacement while the original is still in place.
 
 The answer reports what the restore really did: it says files were restored only
 when it wrote or removed at least one path. A path that already holds the
@@ -353,9 +356,10 @@ touches anything a journal recorded; it leaves the files and the journal alone
 when they do not match. When rein checks a thread's removed worktree out again, a
 journal still pending for that folder is about the old checkout and is never
 applied to the new one: rein renames it to end in `.json.aside` before the
-checkout, and the thread and the log say where it is. Snapshots are not pruned
-while it is there, so delete it once you do not need it. If it cannot be renamed,
-the worktree is not checked out. A journal that cannot be read is not treated as an
+checkout, and the thread and the log say where it is. Rein keeps the backup
+files named by this journal until you remove it. Other snapshots can still
+expire. If rein cannot read the journal, it defers deleting snapshot files.
+If the journal cannot be renamed, the worktree is not checked out. A journal that cannot be read is not treated as an
 uncommitted restore: recovery refuses to roll anything back, keeps the journal,
 shows the error on its thread (the journal's name carries the thread id, so it
 is still known) and carries on booting, so one bad journal never keeps the whole
@@ -365,6 +369,11 @@ folder and reconnect any missing drive. A slow recovery continues in the
 background with its checkout reserved. If a restore fails, back up your edits,
 check the error in the thread or daemon log, correct the problem and restart
 rein. The journal stays in place so recovery can resume.
+
+To abandon a failed restore and keep the files as they are, back up the
+checkout first. A partial restore can contain a mixture of old and new files.
+Stop rein, append `.aside` to the named journal so it ends in `.json.aside`,
+then restart rein. Keep that journal if you may need the backups.
 
 The switch stays off by default while the file restore is still being hardened.
 A restore keeps the file's own permission bits and git's executable bit only, so
