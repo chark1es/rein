@@ -877,10 +877,29 @@ pub(crate) fn pending_journals(store: &SnapshotStore) -> Result<Vec<PendingJourn
     Ok(journals)
 }
 
+/// Set-aside journals are still backups, but are never replayed.
+pub(crate) fn keep_retired_blobs(path: &Path, referenced: &mut HashSet<String>) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_slice::<RestoreRecord>(&bytes) else {
+        return false;
+    };
+    for entry in record.entries {
+        if let BackupRecord::File { blob, .. } = entry.backup {
+            if blob.len() != 64 || !blob.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return false;
+            }
+            referenced.insert(blob);
+        }
+    }
+    true
+}
+
 /// Sets every pending journal for the worktree at `workspace` aside, before that is
 /// checked out again for `thread`: it is about the files of the old checkout, and
 /// recovery would write them over what is in the new one. Renamed beside the others,
-/// it is never read again, and keeps the blobs it names from being pruned. Answers
+/// it is never replayed again, and keeps the blobs it names from being pruned. Answers
 /// whose each was, and where it is.
 pub(crate) fn set_aside(
     store: &SnapshotStore,
