@@ -22208,19 +22208,29 @@ state and back, and at launch showed one computer out of several.
   if they pass the rules again: not removed here, not last seen switched off, and vouched for by the account or
   still on the list of compared codes with that key. The next complete read decides, and one without the
   account's devices (which carry the keys) decides nothing. A computer already in front goes too when the answer
-  withdraws its trust: this device is no longer linked, or the key it publishes was never compared. One that
-  refuses this device loses its rows, saved threads, images and launch entry, in front or behind. Saved copies of
-  every computer are kept current, and forgetting one computer never stops the saves of another.
+  withdraws its trust: this device is no longer linked, or the key it publishes was never compared. An answer
+  asked for before a pairing was claimed judges nothing and is asked for again. Saved copies of every computer
+  are kept current, and forgetting one computer never stops the saves of another.
+- **Only a final answer deletes.** A computer that refuses this device is no longer shown: its rows and its
+  launch entry go, in front or behind. Its saved threads and images go only when it says "device was revoked"
+  (close 4403). "Not paired" stops the dial and keeps them, since a daemon also says it while a pairing code is
+  open or before it knows every device. "Handshake failed" is a failed connection and is tried again: the daemon
+  answers it when several opens of one device are pending at once, and the two cannot be told apart.
 - **An app put away does not dial.** On Android a drop is left alone until the app is back, unless a reply, a
   start or an upload waits for that computer.
 - **A late tick means the device slept.** The transport compares the wall clock with the time each tick was
   due, on a page in view, and runs the resume path (ADR-113) on every platform.
 - **Chat images are kept beside the saved threads.** They have a database of their own, because an older
   build cannot open a thread database with a newer version, and could then neither show nor delete it.
-  Orphans an older build leaves are dropped at the next start. A sign-out empties that database in one
-  transaction that also names a new generation, and every write checks it, so a tab left open cannot put
-  anything back. Saved threads check a mark in `localStorage` the same way. A saved message keeps an image's
-  address apart from its id, to look on this device only: nothing that asks a computer reads it.
+  Orphans an older build leaves are dropped at the next start. A saved message keeps an image's address apart
+  from its id, to look on this device only: nothing that asks a computer reads it.
+- **Signing out wins over every write.** It empties each database in one transaction that also names a new
+  generation, and every write checks that generation inside its own transaction, so neither a tab left open nor
+  a write already under way puts anything back. A mark in `localStorage` tells the other tabs, which then keep
+  no thread, image or resume ticket until they are loaded again. This device lists the computers it keeps a
+  ticket for, because a keychain cannot be listed and a switched-off computer is in no other list.
+- **A computer restored from a backup is read from the start.** Its journal ends below what this device has
+  read, so reads under way end, and no cursor or row from before counts.
 
 ### Consequences
 
