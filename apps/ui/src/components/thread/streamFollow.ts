@@ -77,14 +77,6 @@ function closeKeyboard(): void {
 type FollowOptions = {
   /** Scrolls to the end. */
   pin: () => void;
-  /**
-   * How much of the end may stay under the composer, in px: what grew there by
-   * itself (`offeredRoom.ts`). With any, following scrolls no further than that
-   * short of the end, and never back from it.
-   */
-  room?: () => number;
-  /** Scrolls to a place short of the end; needed with `room`. */
-  pinTo?: (top: number) => void;
   /** Stops a pin still settling, so it does not pull against the reader. */
   cancel: () => void;
   /** Told when following starts or stops. */
@@ -233,7 +225,7 @@ export class StreamFollow {
       const element = this.element;
       if (!element) return;
       const fromEnd = element.scrollHeight - element.scrollTop - element.clientHeight;
-      if (fromEnd <= AT_END_PX + this.room()) this.set(true);
+      if (fromEnd <= AT_END_PX) this.set(true);
       else if (opens) this.set(false);
       else if (this.following) this.pinNow();
     };
@@ -247,7 +239,7 @@ export class StreamFollow {
     if (this.opening !== null) cancelAnimationFrame(this.opening);
     this.opening = null;
     this.set(true);
-    this.pinNow({ whole: true });
+    this.pinNow();
   }
 
   /**
@@ -261,23 +253,10 @@ export class StreamFollow {
     this.set(false);
   }
 
-  private room(): number {
-    return this.options.room?.() ?? 0;
-  }
-
-  /** `whole`: the reader asked for the end itself, whatever covers it. */
-  private pinNow({ whole = false } = {}): void {
+  private pinNow(): void {
     this.settleUntil = this.now() + PIN_SETTLE_MS;
+    this.options.pin();
     const element = this.element;
-    const room = whole || !element ? 0 : this.room();
-    if (element && room > 0) {
-      const target = element.scrollHeight - element.clientHeight - room;
-      // A pin still settling would go on to the end itself.
-      this.options.cancel();
-      if (element.scrollTop < target - 1) this.options.pinTo?.(target);
-    } else {
-      this.options.pin();
-    }
     if (!element) return;
     this.pinned = {
       top: element.scrollTop,
@@ -322,7 +301,7 @@ export class StreamFollow {
     // The end moved up past the last pin (content that shrank): where that pin
     // left the scroller says nothing any more.
     if (this.pinned && end < this.pinned.top - 1) this.pinned = null;
-    if (end - top <= AT_END_PX + this.room()) this.set(true);
+    if (end - top <= AT_END_PX) this.set(true);
     // An upward scroll the stream did not make (a scrollbar drag, focus
     // moving to an earlier row, assistive technology) is the reader's. A slow
     // drag moves a pixel at a time, so its place counts and not its step.
