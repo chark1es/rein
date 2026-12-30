@@ -186,7 +186,7 @@ export async function setThreadsGroup(
         error ??= caught;
       }
     }
-    endPatch(patches[index] ?? null, accepted);
+    endPatch(patches[index] ?? null, accepted ? "accepted" : "refused");
     if (!accepted) ok = false;
   }
   if (error !== null) {
@@ -251,13 +251,13 @@ async function eachComputer(
     const patch = patches[index] ?? null;
     const write = later(key);
     if (!reachable(key)) {
-      endPatch(patch, false);
+      endPatch(patch, "refused");
       remember(write);
       continue;
     }
     try {
       if (await send(key)) {
-        endPatch(patch, true);
+        endPatch(patch, "accepted");
         // Anything older still waiting for this computer is covered now.
         forget(write);
         continue;
@@ -267,7 +267,7 @@ async function eachComputer(
       ok = false;
       error ??= caught;
     }
-    endPatch(patch, false);
+    endPatch(patch, "refused");
     rememberFailed(write);
   }
   if (error !== null) failed(failure, error);

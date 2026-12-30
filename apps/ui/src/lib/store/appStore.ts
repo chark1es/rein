@@ -103,6 +103,7 @@ import { applyAppearance, themeColorFor } from "@/lib/theme/appearance";
 import { activeThread } from "@/lib/thread-selection";
 import {
   BULK_AT_ONCE,
+  type BulkOutcome,
   type BulkThreadAction,
   failuresByComputer,
   runPerComputer,
@@ -188,6 +189,7 @@ import {
 } from "./projection";
 import { forgetStreamPlaces } from "./streamPlaces";
 import { mergeThreadList } from "./threadList";
+import { inTurn } from "./threadTurns";
 
 export type Theme = "light" | "dark" | "system";
 
@@ -1025,17 +1027,16 @@ export function visitThread(threadId: ThreadId): void {
 }
 
 /** The unread mark goes at the press, unless another turn ends meanwhile. */
-function sendVisit(app: ReinClient, threadId: ThreadId, own: ThreadId): Promise<boolean> {
+function sendVisit(app: ReinClient, threadId: ThreadId, own: ThreadId): Promise<Answer> {
   return showEarly(
     {
       changes: [{ threadId, change: (thread) => ({ ...thread, unread: false }) }],
       watch: ["last_turn_completed_at"],
     },
     () =>
-      app.request({ type: "visit_thread", thread_id: own }).then(
-        () => true,
-        () => false,
-      ),
+      app
+        .request({ type: "visit_thread", thread_id: own })
+        .then((): Answer => "accepted", answerOf),
   );
 }
 
@@ -5470,41 +5471,137 @@ function threadHost(threadId: ThreadId): string {
   return summaryOf(threadId)?.host ?? i18n.t("shell:threadActions.theHost");
 }
 
-async function runThreadAction(
-  threadId: ThreadId,
-  label: ThreadActionKind,
-  body: Extract<
-    ClientRequest,
-    {
-      type:
-        | "set_thread_tab"
-        | "set_thread_runtime_mode"
-        | "set_thread_model"
-        | "set_thread_reasoning_effort"
-        | "set_thread_fast"
-        | "snooze"
-        | "interrupt"
-        | "force_stop_agent"
-        | "rename_thread"
-        | "settle_thread"
-        | "unsettle_thread"
-        | "archive_thread"
-        | "unarchive_thread"
-        | "pin_thread"
-        | "unpin_thread"
-        | "reorder_active_thread"
-        | "reorder_pinned_thread"
-        | "set_thread_auto_settle"
-        | "continue_thread"
-        | "set_thread_continue_after_restart";
-    }
-  >,
+/**
+ * What became of an action. `unclear`: the request was written but no answer
+ * came back, so it may have landed; the thread's next summary says (ADR-210).
+ */
+export type Answer = "accepted" | "refused" | "unclear";
+
+/** What a request that threw says about its action. */
+export function answerOf(error: unknown): Answer {
+  return outcomeUnknown(error) && !neverDispatched(error) ? "unclear" : "refused";
+}
+
+async function accepted(answer: Promise<Answer>): Promise<boolean> {
+  return (await answer) === "accepted";
+}
+
+type ThreadActionBody = Extract<
+  ClientRequest,
+  {
+    type:
+      | "set_thread_tab"
+      | "set_thread_runtime_mode"
+      | "set_thread_model"
+      | "set_thread_reasoning_effort"
+      | "set_thread_fast"
+      | "snooze"
+      | "interrupt"
+      | "force_stop_agent"
+      | "rename_thread"
+      | "settle_thread"
+      | "unsettle_thread"
+      | "archive_thread"
+      | "unarchive_thread"
+      | "pin_thread"
+      | "unpin_thread"
+      | "reorder_active_thread"
+      | "reorder_pinned_thread"
+      | "set_thread_auto_settle"
+      | "continue_thread"
+      | "set_thread_continue_after_restart";
+  }
+>;
+
+/** How a placement action goes out. */
+type SendHow = {
   /**
    * Where a failure goes instead of its own toast: a bulk action (ADR-146)
    * collects every thread's reason and says them once.
    */
-  report?: ActionReport,
+  report?: ActionReport;
+  /** Holds the request, though not its place in line, until this resolves. */
+  gate?: Promise<void>;
+  /** Other threads the same request changes: a drop's neighbours. */
+  also?: readonly ThreadId[];
+  /**
+   * A step of an Undo pressed at `pressedAt`, which has the thread's turn and
+   * took down other Undos at the press.
+   */
+  step?: { pressedAt: number };
+};
+
+/** Runs `run` when every earlier press on these threads (merged-list ids) was answered. */
+export function inThreadTurn<T>(threadIds: readonly ThreadId[], run: () => Promise<T>): Promise<T> {
+  return inTurn(
+    threadIds.map((id) => fixedThreadId(id)),
+    run,
+  );
+}
+
+/** What replaces a group's pin or unpin still waiting for the thread's computer. */
+const PLACES_PIN: ReadonlySet<ThreadActionKind> = new Set<ThreadActionKind>([
+  "pin",
+  "unpin",
+  "settle",
+  "archive",
+]);
+type PinPlaced = (threadId: ThreadId, pressedAt: number) => void;
+const pinPlacedListeners = new Set<PinPlaced>();
+
+/**
+ * Hears of each thread whose computer took an action that decides its pin, by
+ * its fixed id, with when it was pressed.
+ */
+export function onPinPlaced(listener: PinPlaced): () => void {
+  pinPlacedListeners.add(listener);
+  return () => pinPlacedListeners.delete(listener);
+}
+
+/**
+ * Asks for a change of a thread's place or name, in the order of the presses
+ * on that thread. Only these go through the line: a Stop must not wait behind
+ * a pin, and a model or permission choice must stay ahead of the message sent
+ * after it, which goes straight out.
+ */
+function placeThread(
+  threadId: ThreadId,
+  label: ThreadActionKind,
+  body: ThreadActionBody,
+  how: SendHow = {},
+): Promise<Answer> {
+  // Another computer can come to the front while this waits its turn.
+  const fixed = fixedThreadId(threadId);
+  const pressedAt = how.step?.pressedAt ?? Date.now();
+  const ask = async () => {
+    const answer = await askThread(fixed, label, body, how.report);
+    if (answer === "accepted" && PLACES_PIN.has(label)) {
+      for (const listener of pinPlacedListeners) listener(fixed, pressedAt);
+    }
+    return answer;
+  };
+  if (how.step) return ask();
+  return inThreadTurn([fixed, ...(how.also ?? [])], async () => {
+    if (how.gate) await how.gate;
+    return ask();
+  });
+}
+
+/** Sends an action now, whatever else is on its way for the thread. */
+function runThreadAction(
+  threadId: ThreadId,
+  label: ThreadActionKind,
+  body: ThreadActionBody,
 ): Promise<boolean> {
+  return accepted(askThread(threadId, label, body));
+}
+
+async function askThread(
+  threadId: ThreadId,
+  label: ThreadActionKind,
+  body: ThreadActionBody,
+  report?: ActionReport,
+): Promise<Answer> {
   const placement =
     (body.type === "set_thread_tab" && isPlacementMove(body.tab)) ||
     body.type === "settle_thread" ||
@@ -5518,7 +5615,7 @@ async function runThreadAction(
   const { key, threadId: own, client: app } = threadTarget(threadId);
   if (!app) {
     report?.(i18n.t("shell:bulk.notConnected"));
-    return false;
+    return "refused";
   }
   const request = { ...body, thread_id: own };
   setPendingAction(key, own, label);
@@ -5530,42 +5627,42 @@ async function runThreadAction(
     // through Working and is not a placement. The note is written only after
     // the daemon accepted the move; a failed move changed nothing to explain.
     if (placement) noteManualPlacement(threadId);
-    return true;
+    return "accepted";
   } catch (error) {
     const proto = toProtoError(error);
     if (
       body.type === "interrupt" &&
       (sliceFor(key)?.threads[own]?.turn_controls?.stopping || proto.code === "conflict")
     )
-      return true;
+      return "accepted";
     // Written, but no reply came back even after any resend: it may have
     // landed, and the thread's own update shows it if it did. That is not a
     // failure to report as one (ADR-210).
-    if (outcomeUnknown(error) && !neverDispatched(error)) {
+    if (answerOf(error) === "unclear") {
       const unclear = i18n.t("shell:threadActions.mayNotHaveSent", { host: threadHost(threadId) });
       if (report) {
         report(unclear, true);
-        return false;
+        return "unclear";
       }
       pushToast({
         variant: "info",
         title: unclear,
         description: i18n.t("shell:threadActions.mayNotHaveSentHint"),
       });
-      return false;
+      return "unclear";
     }
     if (report) {
       report(proto.hint ?? proto.message);
-      return false;
+      return "refused";
     }
     pushToast({
       variant: "error",
       title: i18n.t(`shell:threadActions.${label}`, { host: threadHost(threadId) }),
       description: proto.hint ?? proto.message,
     });
-    return false;
+    return "refused";
   } finally {
-    setPendingAction(key, own, undefined);
+    setPendingAction(key, own, undefined, label);
   }
 }
 
@@ -5574,10 +5671,14 @@ function setPendingAction(
   key: MachineKey | null,
   threadId: ThreadId,
   label: ThreadActionKind | undefined,
+  /** Clears only this one: another action may have started since. */
+  only?: ThreadActionKind,
 ): void {
-  patchMachine(key, (slice) => ({
-    pendingActions: { ...slice.pendingActions, [threadId]: label },
-  }));
+  patchMachine(key, (slice) =>
+    only !== undefined && slice.pendingActions[threadId] !== only
+      ? null
+      : { pendingActions: { ...slice.pendingActions, [threadId]: label } },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -5692,26 +5793,41 @@ export function layPatches(plans: readonly PatchPlan[]): Array<number | null> {
   return ids;
 }
 
-/**
- * The action was answered. Accepted, it holds until the summary shows it (or
- * for a few seconds, should none come); otherwise the thread reads as the
- * daemon has it again.
- */
-export function endPatch(id: number | null, accepted: boolean): void {
-  if (id === null) return;
+/** Edits every list of patches that holds `id`; answers whether any did. */
+function editPatch(
+  id: number,
+  edit: (own: readonly ThreadPatch[]) => readonly ThreadPatch[],
+): boolean {
   const next: SlicePatches = new Map();
   for (const [key, slice] of patchedSlices()) {
-    const patches = editPatches(slice.pendingPatches, (own) => {
-      if (!own.some((patch) => patch.id === id)) return own;
-      return accepted
-        ? own.map((patch) => (patch.id === id ? { ...patch, done: true } : patch))
-        : own.filter((patch) => patch.id !== id);
-    });
+    const patches = editPatches(slice.pendingPatches, (own) =>
+      own.some((patch) => patch.id === id) ? edit(own) : own,
+    );
     if (patches !== slice.pendingPatches) next.set(key, patches);
   }
-  if (next.size === 0) return;
-  writePatches(next);
-  if (accepted) setTimeout(() => endPatch(id, false), PATCH_RELEASE_MS);
+  if (next.size > 0) writePatches(next);
+  return next.size > 0;
+}
+
+function dropPatch(id: number): void {
+  editPatch(id, (own) => own.filter((patch) => patch.id !== id));
+}
+
+/**
+ * The action was answered. Refused, the thread reads as the daemon has it
+ * again. Otherwise it holds until the next summary says what became of it, or
+ * for a few seconds, should none come.
+ */
+export function endPatch(id: number | null, answer: Answer): void {
+  if (id === null) return;
+  if (answer === "refused") {
+    dropPatch(id);
+    return;
+  }
+  const held = editPatch(id, (own) =>
+    own.map((patch) => (patch.id === id ? { ...patch, done: true } : patch)),
+  );
+  if (held) setTimeout(() => dropPatch(id), PATCH_RELEASE_MS);
 }
 
 let patchWatch: (() => void) | null = null;
@@ -5739,36 +5855,36 @@ function judgePatches(): void {
   if (next.size > 0) writePatches(next);
 }
 
-/** Shows `plan` while `send` runs, and takes it back when `send` answers false. */
-export async function showEarly(plan: PatchPlan, send: () => Promise<boolean>): Promise<boolean> {
+/** Shows `plan` while `send` runs, and takes it back when `send` was refused. */
+export async function showEarly(plan: PatchPlan, send: () => Promise<Answer>): Promise<Answer> {
   // Sent first: what a request reads from the thread is from before its own change.
   const sent = send();
   const [id = null] = layPatches([plan]);
-  let ok = false;
+  let answer: Answer = "refused";
   try {
-    ok = await sent;
+    answer = await sent;
   } finally {
-    endPatch(id, ok);
+    endPatch(id, answer);
   }
-  return ok;
+  return answer;
 }
 
 /** An action on its way, with the Undo that puts its thread back. */
-type UndoableAction = { sent: Promise<boolean>; undo: UndoEntry };
+type UndoableAction = { sent: Promise<Answer>; undo: UndoEntry };
 
 /**
  * Shows an action and its Undo at the press; a refusal takes both back. An
  * action that shows nothing early offers its Undo once it was accepted.
  */
-async function runUndoable(plan: PatchPlan | null, start: () => UndoableAction): Promise<boolean> {
+async function runUndoable(plan: PatchPlan | null, start: () => UndoableAction): Promise<Answer> {
   const { sent, undo } = start();
   const [id = null] = plan ? layPatches([plan]) : [];
   if (id !== null) showUndoNotice(undo);
-  const ok = await sent;
-  endPatch(id, ok);
-  if (!ok) undo.claim.finish();
-  else if (id === null) showUndoNotice(undo);
-  return ok;
+  const answer = await sent;
+  endPatch(id, answer);
+  if (id === null && answer === "accepted") showUndoNotice(undo);
+  else if (id === null || answer === "refused") undo.claim.finish();
+  return answer;
 }
 
 const stampNow = () => new Date().toISOString();
@@ -6021,28 +6137,40 @@ function topPinKey(state: AppState = getState()): string | null {
   );
 }
 
+/** The Undos each action takes down at the press: they would fight it. */
+const OUTDATED: Partial<Record<ThreadActionKind, readonly UndoKind[]>> = {
+  // Pinning clears the snooze and reopens a settled or archived thread.
+  pin: ["pin", "settle", "snooze", "archive"],
+  unsettle: ["settle", "archive"],
+  wake: ["snooze"],
+  // Re-pinning or re-snoozing would un-settle.
+  settle: ["pin", "snooze", "archive"],
+  archive: ["settle", "pin", "snooze"],
+  unarchive: ["archive"],
+};
+
+function dropOutdatedUndos(threadId: ThreadId, action: ThreadActionKind): void {
+  for (const kind of OUTDATED[action] ?? []) dropThreadUndo(kind, threadId);
+}
+
 /** Sends a pin, at the top of the pinned run unless an order key is given. */
-async function sendPin(
+function sendPin(
   threadId: ThreadId,
   orderKey?: string,
   sectionKeys?: ThreadOrderKey[],
-  report?: ActionReport,
-): Promise<boolean> {
-  // Pinning clears the snooze, so an older settle or snooze Undo would fight it.
-  dropThreadUndo("pin", threadId);
-  dropThreadUndo("settle", threadId);
-  dropThreadUndo("snooze", threadId);
-  dropThreadUndo("archive", threadId);
+  how: SendHow = {},
+): Promise<Answer> {
+  if (!how.step) dropOutdatedUndos(threadId, "pin");
   if (!threadLifecycleFor(threadId)) {
-    return runThreadAction(
+    return placeThread(
       threadId,
       "pin",
       { type: "set_thread_tab", thread_id: threadId, tab: "working", pinned: true },
-      report,
+      how,
     );
   }
   const key = orderKey ?? topPinKey() ?? undefined;
-  return runThreadAction(
+  return placeThread(
     threadId,
     "pin",
     {
@@ -6051,27 +6179,26 @@ async function sendPin(
       ...(key ? { order_key: key } : {}),
       ...(sectionKeys ? { section_keys: sectionKeys } : {}),
     },
-    report,
+    how,
   );
 }
 
-async function sendUnsettle(
+function sendUnsettle(
   threadId: ThreadId,
   restoreUnsettledAt?: string | null,
   placement?: ActivePlacement,
-  report?: ActionReport,
-): Promise<boolean> {
-  dropThreadUndo("settle", threadId);
-  dropThreadUndo("archive", threadId);
+  how: SendHow = {},
+): Promise<Answer> {
+  if (!how.step) dropOutdatedUndos(threadId, "unsettle");
   if (!threadLifecycleFor(threadId)) {
-    return runThreadAction(
+    return placeThread(
       threadId,
       "unsettle",
       { type: "set_thread_tab", thread_id: threadId, tab: "done", pinned: false },
-      report,
+      how,
     );
   }
-  return runThreadAction(
+  return placeThread(
     threadId,
     "unsettle",
     {
@@ -6081,79 +6208,171 @@ async function sendUnsettle(
       ...(restoreUnsettledAt ? { restore_unsettled_at: restoreUnsettledAt } : {}),
       ...(placement ? { placement } : {}),
     },
-    report,
+    how,
   );
 }
 
-async function sendSnooze(
+/** Snoozes until a time, or wakes with `null`. */
+function sendSnooze(
   threadId: ThreadId,
   until: string | null,
   placement?: ActivePlacement,
-  report?: ActionReport,
-): Promise<boolean> {
-  return runThreadAction(
+  how: SendHow = {},
+): Promise<Answer> {
+  const action = until ? "snooze" : "wake";
+  if (!how.step) dropOutdatedUndos(threadId, action);
+  return placeThread(
     threadId,
-    until ? "snooze" : "wake",
+    action,
     { type: "snooze", thread_id: threadId, until, ...(placement ? { placement } : {}) },
-    report,
+    how,
   );
 }
 
-/** Runs one step of an Undo plan; it never raises a notice of its own. */
-function runUndoStep(threadId: ThreadId, step: ThreadUndoStep): Promise<boolean> {
+/** The action a step of an Undo is, for the other Undos it takes down. */
+function actionOfStep(step: ThreadUndoStep): ThreadActionKind {
   switch (step.action) {
     case "unsettle":
-      return sendUnsettle(threadId, step.restoreUnsettledAt);
+      return "unsettle";
     case "unsnooze":
-      dropThreadUndo("snooze", threadId);
-      return sendSnooze(threadId, null);
+      return "wake";
     case "pin":
-      return sendPin(threadId, step.orderKey);
+      return "pin";
+    case "reorderActive":
+      return "reorder";
+    case "snooze":
+      return "snooze";
+    case "legacyMove":
+      return step.pinned ? "pin" : "unsettle";
+  }
+}
+
+/** Runs one step of an Undo plan; it never raises a notice of its own. */
+function runUndoStep(threadId: ThreadId, step: ThreadUndoStep, pressedAt: number): Promise<Answer> {
+  const how: SendHow = { step: { pressedAt } };
+  switch (step.action) {
+    case "unsettle":
+      return sendUnsettle(threadId, step.restoreUnsettledAt, undefined, how);
+    case "unsnooze":
+      return sendSnooze(threadId, null, undefined, how);
+    case "pin":
+      return sendPin(threadId, step.orderKey, undefined, how);
     case "reorderActive":
       // An older daemon has no order keys to restore.
-      if (!threadLifecycleFor(threadId)) return Promise.resolve(true);
-      return runThreadAction(threadId, "reorder", {
-        type: "reorder_active_thread",
-        thread_id: threadId,
-        order_key: step.orderKey,
-      });
+      if (!threadLifecycleFor(threadId)) return Promise.resolve("accepted");
+      return placeThread(
+        threadId,
+        "reorder",
+        { type: "reorder_active_thread", thread_id: threadId, order_key: step.orderKey },
+        how,
+      );
     case "snooze":
-      return sendSnooze(threadId, step.snoozedUntil);
+      return sendSnooze(threadId, step.snoozedUntil, undefined, how);
     case "legacyMove":
-      if (step.pinned) return sendPin(threadId);
-      dropThreadUndo("settle", threadId);
-      return runThreadAction(threadId, "unsettle", {
-        type: "set_thread_tab",
-        thread_id: threadId,
-        tab: step.tab,
-        pinned: false,
-      });
+      if (step.pinned) return sendPin(threadId, undefined, undefined, how);
+      return placeThread(
+        threadId,
+        "unsettle",
+        { type: "set_thread_tab", thread_id: threadId, tab: step.tab, pinned: false },
+        how,
+      );
   }
 }
 
 /**
  * An Undo that shows the thread back in its place at the press. It may be
- * pressed while the action it undoes is still on its way: its requests follow
- * that one's answer, and a refused action leaves nothing to undo.
+ * pressed while the action it undoes is still on its way: it takes its place
+ * in the thread's line, so it follows that action's answer and goes before
+ * anything pressed after it. A refused action leaves nothing to undo.
  */
 function undoWith(
   threadId: ThreadId,
   before: ThreadSummary | undefined,
   plan: ThreadUndoPlan,
-  sent: Promise<boolean>,
+  sent: Promise<Answer>,
 ): () => Promise<boolean> {
-  return () =>
-    showEarly(
-      restorePlan(threadId, before),
-      async () =>
-        (await sent) && (await executeThreadUndo(plan, (step) => runUndoStep(threadId, step))),
+  return () => {
+    const pressedAt = Date.now();
+    // At the press, not as each step goes: by then a later action has an Undo of its own.
+    for (const step of plan) dropOutdatedUndos(threadId, actionOfStep(step));
+    return accepted(
+      showEarly(restorePlan(threadId, before), () =>
+        inThreadTurn([threadId], async () => {
+          let answer = await sent;
+          if (answer === "refused") return answer;
+          await executeThreadUndo(plan, async (step) => {
+            answer = await runUndoStep(threadId, step, pressedAt);
+            return answer === "accepted";
+          });
+          return answer;
+        }),
+      ),
     );
+  };
 }
 
 /** Pins a thread at the top of Pinned. */
 export async function pinThread(threadId: ThreadId): Promise<boolean> {
   const key = topPinKey() ?? undefined;
-  return showEarly(pinPlan(threadId, key), () => sendPin(threadId, key));
+  return accepted(showEarly(pinPlan(threadId, key), () => sendPin(threadId, key)));
+}
+
+/**
+ * One action on each thread, all of them pressed now: every row shows its
+ * change, every Undo is planned from the thread as it was, and every request
+ * has its place in its thread's line. The requests themselves go out a few at
+ * a time per computer. `collect` gathers the failures instead of raising a
+ * notice for each.
+ */
+async function actTogether(
+  threadIds: readonly ThreadId[],
+  start: (id: ThreadId, how: SendHow) => { sent: Promise<Answer>; undo?: UndoEntry },
+  plan: (id: ThreadId) => PatchPlan,
+  { collect = false, atOnce = BULK_AT_ONCE }: { collect?: boolean; atOnce?: number } = {},
+): Promise<{ outcome: BulkOutcome; undos: UndoEntry[] }> {
+  const undos: UndoEntry[] = [];
+  const started = new Map(
+    threadIds.map((id) => {
+      let open: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const said: { message?: string } = {};
+      const report: ActionReport = (message) => {
+        said.message = message;
+      };
+      return [id, { ...start(id, { gate, ...(collect ? { report } : {}) }), open, said }];
+    }),
+  );
+  const patches = layPatches(threadIds.map(plan));
+  const patchOf = new Map(threadIds.map((id, index) => [id, patches[index] ?? null]));
+  const outcome = await runPerComputer(
+    threadIds,
+    (id) => threadTarget(id).key,
+    async (id) => {
+      const action = started.get(id);
+      if (!action) return { ok: false };
+      action.open();
+      const answer = await action.sent;
+      endPatch(patchOf.get(id) ?? null, answer);
+      if (action.undo) {
+        if (answer !== "accepted") action.undo.claim.finish();
+        else if (action.undo.claim.isCurrent()) undos.push(action.undo);
+      }
+      return {
+        ok: answer === "accepted",
+        ...action.said,
+        ...(answer === "unclear" ? { unclear: true } : {}),
+      };
+    },
+    atOnce,
+  );
+  return { outcome, undos };
+}
+
+/** Pins without keys land in the order they are sent, so those go one by one. */
+function pinsAtOnce(keys: ReadonlyMap<ThreadId, string>, threadIds: readonly ThreadId[]): number {
+  return keys.size < threadIds.length ? 1 : BULK_AT_ONCE;
 }
 
 /**
@@ -6162,18 +6381,13 @@ export async function pinThread(threadId: ThreadId): Promise<boolean> {
  */
 export async function pinThreadsQuietly(threadIds: readonly ThreadId[]): Promise<Set<ThreadId>> {
   const keys = pinKeysFor([...threadIds].reverse());
-  const patches = layPatches(threadIds.map((id) => pinPlan(id, keys.get(id))));
-  const { done } = await runPerComputer(
+  const { outcome } = await actTogether(
     threadIds,
-    (id) => threadTarget(id).key,
-    async (id) => {
-      const ok = await sendPin(id, keys.get(id));
-      endPatch(patches[threadIds.indexOf(id)] ?? null, ok);
-      return { ok };
-    },
-    keys.size === threadIds.length ? BULK_AT_ONCE : 1,
+    (id, how) => ({ sent: sendPin(id, keys.get(id), undefined, how) }),
+    (id) => pinPlan(id, keys.get(id)),
+    { atOnce: pinsAtOnce(keys, threadIds) },
   );
-  return new Set(done);
+  return new Set(outcome.done);
 }
 
 /**
@@ -6198,7 +6412,7 @@ function pinKeysFor(threadIds: readonly ThreadId[]): Map<ThreadId, string> {
  * menus ask first (`requestUnpin`); this always unpins.
  */
 export async function unpinThread(threadId: ThreadId): Promise<boolean> {
-  return runUndoable(unpinPlan(threadId), () => sendUnpin(threadId));
+  return accepted(runUndoable(unpinPlan(threadId), () => sendUnpin(threadId)));
 }
 
 /**
@@ -6220,49 +6434,33 @@ export async function unpinThreads(threadIds: readonly ThreadId[]): Promise<Set<
 export async function unpinThreadsQuietly(
   threadIds: readonly ThreadId[],
 ): Promise<{ unpinned: Set<ThreadId>; undos: UndoEntry[] }> {
-  const undos: UndoEntry[] = [];
-  const before = new Map(threadIds.map((id) => [id, summaryOf(id)]));
-  const patches = layPatches(threadIds.map(unpinPlan));
-  const { done } = await runPerComputer(
+  const { outcome, undos } = await actTogether(
     threadIds,
-    (id) => threadTarget(id).key,
-    async (id) => {
-      const { sent, undo } = sendUnpin(id, undefined, undefined, before.get(id));
-      const ok = await sent;
-      endPatch(patches[threadIds.indexOf(id)] ?? null, ok);
-      if (!ok) undo.claim.finish();
-      else if (undo.claim.isCurrent()) undos.push(undo);
-      return { ok };
-    },
-    BULK_AT_ONCE,
+    (id, how) => sendUnpin(id, undefined, how),
+    unpinPlan,
   );
-  return { unpinned: new Set(done), undos };
+  return { unpinned: new Set(outcome.done), undos };
 }
 
-/** Unpins one thread, with the Undo that pins it back to where it was in `before`. */
+/** Unpins one thread, with the Undo that pins it back where it was. */
 function sendUnpin(
   threadId: ThreadId,
   placement?: ActivePlacement,
-  report?: ActionReport,
-  before: ThreadSummary | undefined = summaryOf(threadId),
+  how: SendHow = {},
 ): UndoableAction {
   // Undo pins it back on this computer, whichever one is in front by then.
   const fixed = fixedThreadId(threadId);
+  const before = summaryOf(threadId);
   const plan = planThreadUndo("unpin", undoState(threadId, before));
   const claim = claimThreadUndo("pin", threadId);
-  const sent = threadLifecycleFor(threadId)
-    ? runThreadAction(
-        threadId,
-        "unpin",
-        { type: "unpin_thread", thread_id: threadId, ...(placement ? { placement } : {}) },
-        report,
-      )
-    : runThreadAction(
-        threadId,
-        "unpin",
-        { type: "set_thread_tab", thread_id: threadId, tab: "working", pinned: false },
-        report,
-      );
+  const sent = placeThread(
+    threadId,
+    "unpin",
+    threadLifecycleFor(threadId)
+      ? { type: "unpin_thread", thread_id: threadId, ...(placement ? { placement } : {}) }
+      : { type: "set_thread_tab", thread_id: threadId, tab: "working", pinned: false },
+    how,
+  );
   return { sent, undo: { action: "unpinned", claim, undo: undoWith(fixed, before, plan, sent) } };
 }
 
@@ -6302,7 +6500,7 @@ export function togglePin(threadId: ThreadId): void {
 
 /** Settles a thread and offers Undo, which puts it back where it was. */
 export async function settleThread(threadId: ThreadId): Promise<boolean> {
-  return runUndoable(settlePlan(threadId), () => sendSettle(threadId));
+  return accepted(runUndoable(settlePlan(threadId), () => sendSettle(threadId)));
 }
 
 /**
@@ -6341,63 +6539,14 @@ export async function runBulkThreadAction(
     if (!asked.has(fixed)) asked.set(fixed, id);
   }
   const targets = [...asked.keys()];
-  const undos: UndoEntry[] = [];
+  const { until } = options;
+  if (action === "snooze" && !until) return new Set();
   const pinKeys = action === "pin" ? pinKeysFor(targets) : new Map<ThreadId, string>();
-  // Every row shows its change now, however long the last request waits its
-  // turn; each Undo is planned from the thread as it was before that.
-  const before = new Map(targets.map((id) => [id, summaryOf(id, state)]));
-  const patches = layPatches(
-    targets.map((id) => bulkPlan(action, id, options.until, pinKeys.get(id))),
-  );
-  const patchOf = new Map(targets.map((id, index) => [id, patches[index] ?? null]));
-  const outcome = await runPerComputer(
+  const { outcome, undos } = await actTogether(
     targets,
-    (id) => threadTarget(id, state).key,
-    async (id) => {
-      let message: string | undefined;
-      let unclear = false;
-      const report: ActionReport = (reason, maybe = false) => {
-        message = reason;
-        unclear = maybe;
-      };
-      const undoable = async ({ sent, undo }: UndoableAction) => {
-        const accepted = await sent;
-        if (!accepted) undo.claim.finish();
-        else if (undo.claim.isCurrent()) undos.push(undo);
-        return accepted;
-      };
-      let ok = false;
-      switch (action) {
-        case "settle":
-          ok = await undoable(sendSettle(id, report, before.get(id)));
-          break;
-        case "unpin":
-          ok = await undoable(sendUnpin(id, undefined, report, before.get(id)));
-          break;
-        case "snooze":
-          if (!options.until) break;
-          ok = await undoable(startSnooze(id, options.until, report, before.get(id)));
-          break;
-        case "unsettle":
-          ok = await sendUnsettle(id, undefined, undefined, report);
-          break;
-        case "wake":
-          dropThreadUndo("snooze", id);
-          ok = await sendSnooze(id, null, undefined, report);
-          break;
-        case "pin":
-          ok = await sendPin(id, pinKeys.get(id), undefined, report);
-          break;
-      }
-      endPatch(patchOf.get(id) ?? null, ok);
-      return {
-        ok,
-        ...(message === undefined ? {} : { message }),
-        ...(unclear ? { unclear } : {}),
-      };
-    },
-    // Pins without keys land in the order they are sent, so those go one by one.
-    action === "pin" && pinKeys.size < targets.length ? 1 : BULK_AT_ONCE,
+    (id, how) => bulkSend(action, id, until, pinKeys.get(id), how),
+    (id) => bulkPlan(action, id, until, pinKeys.get(id)),
+    { collect: true, atOnce: action === "pin" ? pinsAtOnce(pinKeys, targets) : BULK_AT_ONCE },
   );
   showUndoNotices(undos);
   const names = (machine: string | null) =>
@@ -6435,6 +6584,30 @@ export async function runBulkThreadAction(
   return new Set(outcome.done.map((id) => asked.get(id) ?? id));
 }
 
+/** Starts one thread of a bulk action, with its Undo where it has one. */
+function bulkSend(
+  action: BulkThreadAction,
+  id: ThreadId,
+  until: string | undefined,
+  pinKey: string | undefined,
+  how: SendHow,
+): { sent: Promise<Answer>; undo?: UndoEntry } {
+  switch (action) {
+    case "settle":
+      return sendSettle(id, how);
+    case "unsettle":
+      return { sent: sendUnsettle(id, undefined, undefined, how) };
+    case "snooze":
+      return startSnooze(id, until ?? "", how);
+    case "wake":
+      return { sent: sendSnooze(id, null, undefined, how) };
+    case "pin":
+      return { sent: sendPin(id, pinKey, undefined, how) };
+    case "unpin":
+      return sendUnpin(id, undefined, how);
+  }
+}
+
 /** What one thread of a bulk action shows at the press. */
 function bulkPlan(
   action: BulkThreadAction,
@@ -6458,61 +6631,64 @@ function bulkPlan(
   }
 }
 
-/** Settles one thread, with the Undo that puts it back where it was in `before`. */
-function sendSettle(
-  threadId: ThreadId,
-  report?: ActionReport,
-  before: ThreadSummary | undefined = summaryOf(threadId),
-): UndoableAction {
+/** Settles one thread, with the Undo that puts it back where it was. */
+function sendSettle(threadId: ThreadId, how: SendHow = {}): UndoableAction {
   // Undo un-settles it on this computer, whichever one is in front by then.
   const fixed = fixedThreadId(threadId);
+  const before = summaryOf(threadId);
   const plan = planThreadUndo("settle", undoState(threadId, before));
-  // An older unpin or snooze Undo would re-pin or re-snooze, which un-settles.
-  dropThreadUndo("pin", threadId);
-  dropThreadUndo("snooze", threadId);
-  dropThreadUndo("archive", threadId);
+  dropOutdatedUndos(threadId, "settle");
   const claim = claimThreadUndo("settle", threadId);
-  const sent = threadLifecycleFor(threadId)
-    ? runThreadAction(threadId, "settle", { type: "settle_thread", thread_id: threadId }, report)
-    : runThreadAction(
-        threadId,
-        "settle",
-        { type: "set_thread_tab", thread_id: threadId, tab: "settled", pinned: false },
-        report,
-      );
+  const sent = placeThread(
+    threadId,
+    "settle",
+    threadLifecycleFor(threadId)
+      ? { type: "settle_thread", thread_id: threadId }
+      : { type: "set_thread_tab", thread_id: threadId, tab: "settled", pinned: false },
+    how,
+  );
   return { sent, undo: { action: "settled", claim, undo: undoWith(fixed, before, plan, sent) } };
 }
 
 /** Brings a settled thread back to Active. */
 export async function unsettleThread(threadId: ThreadId): Promise<boolean> {
-  return showEarly(unsettlePlan(threadId), () => sendUnsettle(threadId));
+  return accepted(showEarly(unsettlePlan(threadId), () => sendUnsettle(threadId)));
 }
 
 /** Archives a thread and says where it went, with an Undo that restores it (ADR-274). */
 export async function archiveThread(threadId: ThreadId): Promise<boolean> {
   const fixed = fixedThreadId(threadId);
-  return runUndoable(archivePlan(threadId), () => {
-    // An older Undo would place the thread, which takes it out of the archive.
-    for (const kind of ["settle", "pin", "snooze"] as const) dropThreadUndo(kind, threadId);
-    const claim = claimThreadUndo("archive", threadId);
-    const sent = runThreadAction(threadId, "archive", {
-      type: "archive_thread",
-      thread_id: threadId,
-    });
-    const undo = () =>
-      showEarly(unarchivePlan(fixed), async () => (await sent) && (await sendUnarchive(fixed)));
-    return { sent, undo: { action: "archived", claim, undo } };
-  });
+  return accepted(
+    runUndoable(archivePlan(threadId), () => {
+      dropOutdatedUndos(threadId, "archive");
+      const claim = claimThreadUndo("archive", threadId);
+      const sent = placeThread(threadId, "archive", {
+        type: "archive_thread",
+        thread_id: threadId,
+      });
+      const undo = () =>
+        accepted(
+          showEarly(unarchivePlan(fixed), () =>
+            inThreadTurn([fixed], async () =>
+              (await sent) === "refused"
+                ? "refused"
+                : sendUnarchive(fixed, { step: { pressedAt: Date.now() } }),
+            ),
+          ),
+        );
+      return { sent, undo: { action: "archived", claim, undo } };
+    }),
+  );
 }
 
-function sendUnarchive(threadId: ThreadId): Promise<boolean> {
-  dropThreadUndo("archive", threadId);
-  return runThreadAction(threadId, "unarchive", { type: "unarchive_thread", thread_id: threadId });
+function sendUnarchive(threadId: ThreadId, how: SendHow = {}): Promise<Answer> {
+  if (!how.step) dropOutdatedUndos(threadId, "unarchive");
+  return placeThread(threadId, "unarchive", { type: "unarchive_thread", thread_id: threadId }, how);
 }
 
 /** Restores an archived thread to Active, or to Settled if it was settled before. */
 export function unarchiveThread(threadId: ThreadId): Promise<boolean> {
-  return showEarly(unarchivePlan(threadId), () => sendUnarchive(threadId));
+  return accepted(showEarly(unarchivePlan(threadId), () => sendUnarchive(threadId)));
 }
 
 /**
@@ -6530,29 +6706,22 @@ export function toggleSettle(threadId: ThreadId): void {
 
 /** Snoozes a thread until `until` and offers Undo. */
 export async function snoozeThread(threadId: ThreadId, until: string): Promise<boolean> {
-  return runUndoable(snoozePlan(threadId, until), () => startSnooze(threadId, until));
+  return accepted(runUndoable(snoozePlan(threadId, until), () => startSnooze(threadId, until)));
 }
 
 /** Snoozes one thread, with the Undo that wakes it or restores its earlier snooze. */
-function startSnooze(
-  threadId: ThreadId,
-  until: string,
-  report?: ActionReport,
-  before: ThreadSummary | undefined = summaryOf(threadId),
-): UndoableAction {
+function startSnooze(threadId: ThreadId, until: string, how: SendHow = {}): UndoableAction {
   const fixed = fixedThreadId(threadId);
+  const before = summaryOf(threadId);
   const claim = claimThreadUndo("snooze", threadId);
   const plan = planThreadUndo("snooze", undoState(threadId, before));
-  const sent = sendSnooze(threadId, until, undefined, report);
+  const sent = sendSnooze(threadId, until, undefined, how);
   return { sent, undo: { action: "snoozed", claim, undo: undoWith(fixed, before, plan, sent) } };
 }
 
 /** Ends a snooze now. */
 export async function wakeThread(threadId: ThreadId): Promise<boolean> {
-  return showEarly(snoozePlan(threadId, null), () => {
-    dropThreadUndo("snooze", threadId);
-    return sendSnooze(threadId, null);
-  });
+  return accepted(showEarly(snoozePlan(threadId, null), () => sendSnooze(threadId, null)));
 }
 
 /** Auto-settle behavior: `true` follows the machine settings, `false` is Never. */
@@ -6631,56 +6800,63 @@ export function dropInFlight(state: AppState = getState()): boolean {
 function dropRequest(
   thread: ThreadSummary,
   plan: Exclude<DropPlan, { kind: "none" }>,
-): (() => Promise<boolean>) | null {
+): (() => Promise<Answer>) | null {
   const threadId = thread.thread_id;
   const assignments = planAssignments(plan, threadId);
   const own = assignments.find((assignment) => assignment.id === threadId)?.orderKey;
   const sectionKeys: ThreadOrderKey[] = assignments
     .filter((assignment) => assignment.id !== threadId)
     .map((assignment) => ({ thread_id: assignment.id, order_key: assignment.orderKey }));
+  // Their places change with this request, so it stands in their lines too.
+  const how: SendHow = { also: sectionKeys.map((key) => key.thread_id) };
   const neighbours = sectionKeys.length > 0 ? { section_keys: sectionKeys } : {};
   switch (plan.kind) {
     case "settle":
       // The drop shows itself (`dropThread`), so what it sends does not.
-      return () => runUndoable(null, () => sendSettle(threadId));
+      return () => runUndoable(null, () => sendSettle(threadId, how));
     case "pin":
       // Neighbour keys (even none) also tell the daemon to move a thread
       // that is already pinned, which a plain pin leaves in place.
-      return () => sendPin(threadId, own ?? plan.orderKey, sectionKeys);
+      return () => sendPin(threadId, own ?? plan.orderKey, sectionKeys, how);
     case "reorder-pinned": {
       const key = own ?? thread.pin_order_key;
       if (!key) return null;
       return () =>
-        runThreadAction(threadId, "reorder", {
-          type: "reorder_pinned_thread",
-          thread_id: threadId,
-          order_key: key,
-          ...neighbours,
-        });
+        placeThread(
+          threadId,
+          "reorder",
+          {
+            type: "reorder_pinned_thread",
+            thread_id: threadId,
+            order_key: key,
+            ...neighbours,
+          },
+          how,
+        );
     }
     case "move-active": {
       if (plan.unpin || plan.unsettle || plan.unsnooze) {
         // The placement brings it all the way into Active (unpinned,
         // un-settled and awake) in one write; dragging never asks first.
         const placement: ActivePlacement = { ...(own ? { order_key: own } : {}), ...neighbours };
-        if (plan.unsnooze) {
-          return () => {
-            dropThreadUndo("snooze", threadId);
-            return sendSnooze(threadId, null, placement);
-          };
-        }
-        if (plan.unsettle) return () => sendUnsettle(threadId, undefined, placement);
-        return () => runUndoable(null, () => sendUnpin(threadId, placement));
+        if (plan.unsnooze) return () => sendSnooze(threadId, null, placement, how);
+        if (plan.unsettle) return () => sendUnsettle(threadId, undefined, placement, how);
+        return () => runUndoable(null, () => sendUnpin(threadId, placement, how));
       }
       const key = own ?? thread.active_order_key;
       if (!key) return null;
       return () =>
-        runThreadAction(threadId, "reorder", {
-          type: "reorder_active_thread",
-          thread_id: threadId,
-          order_key: key,
-          ...neighbours,
-        });
+        placeThread(
+          threadId,
+          "reorder",
+          {
+            type: "reorder_active_thread",
+            thread_id: threadId,
+            order_key: key,
+            ...neighbours,
+          },
+          how,
+        );
     }
   }
 }
@@ -6706,7 +6882,7 @@ export async function dropThread(
   const own = assignments.find((assignment) => assignment.id === threadId)?.orderKey;
   const keyField = section === "pinned" ? "pin_order_key" : "active_order_key";
   const settles = section === "settled";
-  return showEarly(
+  const answer = await showEarly(
     {
       changes: [
         { threadId, change: (shown) => applyDrop(shown, section, now, own) },
@@ -6722,6 +6898,7 @@ export async function dropThread(
     },
     request,
   );
+  return answer === "accepted";
 }
 
 /** A thread's place for Move up and Move down: its keyed section and the rows in it. */
@@ -6904,14 +7081,16 @@ export async function switchThreadHarness(
 export async function renameThread(threadId: ThreadId, title: string): Promise<boolean> {
   const trimmed = title.trim();
   if (!trimmed) return false;
-  return showEarly(
-    { changes: [{ threadId, change: (thread) => ({ ...thread, title: trimmed }) }] },
-    () =>
-      runThreadAction(threadId, "rename", {
-        type: "rename_thread",
-        thread_id: threadId,
-        title: trimmed,
-      }),
+  return accepted(
+    showEarly(
+      { changes: [{ threadId, change: (thread) => ({ ...thread, title: trimmed }) }] },
+      () =>
+        placeThread(threadId, "rename", {
+          type: "rename_thread",
+          thread_id: threadId,
+          title: trimmed,
+        }),
+    ),
   );
 }
 

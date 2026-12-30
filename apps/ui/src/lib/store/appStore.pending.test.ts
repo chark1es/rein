@@ -7,20 +7,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
 
 type Body = { type: string; thread_id?: string; [key: string]: unknown };
-type Held = { body: Body; answer: () => void; refuse: () => void };
+type Held = { body: Body; answer: () => void; refuse: () => void; lose: () => void };
 
 const fake = vi.hoisted(() => {
   const held: Array<{
     body: { type: string };
     answer: () => void;
     refuse: () => void;
+    lose: () => void;
   }> = [];
+  const lost: { make: () => Error } = { make: () => new Error("closed") };
   const request = (body: { type: string }) =>
     new Promise((resolve, reject) => {
       held.push({
         body,
         answer: () => resolve({ type: "ack" }),
         refuse: () => reject(new Error("a turn is running")),
+        // The connection went after the request was written.
+        lose: () => reject(lost.make()),
       });
     });
   const none = () => () => undefined;
@@ -41,7 +45,7 @@ const fake = vi.hoisted(() => {
     clientMessageIds: true,
     threadTail: false,
   };
-  return { held, client };
+  return { held, client, lost };
 });
 
 vi.mock("@/lib/client/config", () => ({
@@ -49,13 +53,16 @@ vi.mock("@/lib/client/config", () => ({
   readBootConfig: () => ({ remote: false }),
 }));
 
+import { regenerateTitle } from "@/features/threads/extras";
 import { archiveAndAdvance, settleAndAdvance } from "@/features/threads/flow";
+import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { inboxForState } from "@/lib/inbox";
 import { currentUndoNotice, resetThreadUndo, undoLatestThreadAction } from "@/lib/threadUndo";
 import { lastToast } from "@/test/toasts";
 import {
   archiveThread,
   getState,
+  interruptThread,
   openNewThread,
   pinThread,
   renameThread,
@@ -69,6 +76,7 @@ import {
   visitThread,
 } from "./appStore";
 import { mergedRows } from "./machines";
+import { resetThreadTurnsForTests } from "./threadTurns";
 
 function row(id: string, patch: Partial<ThreadSummary> = {}): ThreadSummary {
   return {
@@ -128,6 +136,7 @@ const waiting = () => fake.held as Held[];
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 /** Answers everything asked so far, and what that makes the app ask next. */
 async function answerAll(): Promise<void> {
+  await flush();
   while (waiting().length > 0) {
     waiting().shift()?.answer();
     await flush();
@@ -138,8 +147,12 @@ const routeId = () => {
   return route.kind === "thread" ? route.threadId : route.kind;
 };
 
+const kinds = () => waiting().map(({ body }) => body.type);
+
 beforeEach(() => {
   fake.held.length = 0;
+  fake.lost.make = () => new ReinRequestError(clientProto("internal", "closed"));
+  resetThreadTurnsForTests();
   resetThreadUndo();
 });
 afterEach(() => {
@@ -274,6 +287,101 @@ describe("Undo of an action still on its way", () => {
   });
 });
 
+describe("presses on one thread keep their order", () => {
+  const T1 = "2999-01-01T00:00:00.000Z";
+  const T2 = "2999-02-01T00:00:00.000Z";
+  /** Answers one request at a time; what each asked for, in the order they went out. */
+  async function sentInTurn(): Promise<Body[]> {
+    const sent: Body[] = [];
+    await flush();
+    while (waiting().length > 0) {
+      const next = waiting().shift() as Held;
+      sent.push(next.body);
+      next.answer();
+      await flush();
+    }
+    return sent;
+  }
+
+  it("wakes for an Undo before the snooze pressed after it, never after", async () => {
+    seed([row("a")]);
+    void snoozeThread("a", T1);
+    undoLatestThreadAction();
+    void snoozeThread("a", T2);
+    expect(summaryOf("a")?.snoozed_until).toBe(T2);
+    expect((await sentInTurn()).map((body) => body.until)).toEqual([T1, null, T2]);
+    expect(summaryOf("a")?.snoozed_until).toBe(T2);
+    // The second snooze still has its own Undo: the first one's took none down late.
+    expect(currentUndoNotice()).toEqual({ action: "snoozed", count: 1 });
+  });
+
+  it("sends an unpin after the bulk pin it takes back, though that one still waits", async () => {
+    const ids = ["a", "b", "c", "d", "e"];
+    seed(ids.map((id) => row(id)));
+    void runBulkThreadAction("pin", ids);
+    void unpinThread("e");
+    expect(section("pinned")).toEqual(["a", "b", "c", "d"]);
+    await flush();
+    // Four at a time: e's pin waits, and its unpin waits for that.
+    expect(waiting().map(({ body }) => body.thread_id)).toEqual(["a", "b", "c", "d"]);
+    const forE = (await sentInTurn()).filter((body) => body.thread_id === "e");
+    expect(forE.map((body) => body.type)).toEqual(["pin_thread", "unpin_thread"]);
+    expect(section("pinned")).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("holds up no other thread", () => {
+    seed([row("a"), row("b")]);
+    void pinThread("a");
+    void renameThread("a", "Later");
+    void settleThread("b");
+    expect(waiting().map(({ body }) => [body.thread_id, body.type])).toEqual([
+      ["a", "pin_thread"],
+      ["b", "settle_thread"],
+    ]);
+  });
+
+  it("sends the later press even when the earlier one was refused", async () => {
+    seed([row("a")]);
+    void pinThread("a");
+    void settleThread("a");
+    waiting().shift()?.refuse();
+    await flush();
+    expect(kinds()).toEqual(["settle_thread"]);
+    expect(section("settled")).toEqual(["a"]);
+  });
+
+  it("asks for a new title after the rename it was pressed after", async () => {
+    seed([row("a")]);
+    void pinThread("a");
+    void renameThread("a", "Mine");
+    void regenerateTitle("a");
+    expect((await sentInTurn()).map((body) => body.type)).toEqual([
+      "pin_thread",
+      "rename_thread",
+      "regenerate_thread_title",
+    ]);
+  });
+
+  it("lets a Stop past, and keeps its mark when the action before it is answered", async () => {
+    seed([row("a", { agent_state: "thinking", working: true, active_turn_id: "turn_1" })]);
+    void pinThread("a");
+    void interruptThread("a");
+    expect(kinds()).toEqual(["pin_thread", "interrupt"]);
+    waiting().shift()?.answer();
+    await flush();
+    expect(getState().pendingActions.a).toBe("interrupt");
+  });
+
+  it("takes down an older Undo at the press of a bulk action, not when its turn comes", () => {
+    const ids = ["b", "c", "d", "e", "a"];
+    seed(ids.map((id) => row(id)));
+    void snoozeThread("a", T1);
+    expect(currentUndoNotice()).toEqual({ action: "snoozed", count: 1 });
+    void runBulkThreadAction("settle", ids);
+    expect(currentUndoNotice()).toBeNull();
+  });
+});
+
 describe("a bulk action", () => {
   const ids = ["a", "b", "c", "d", "e", "f"];
 
@@ -281,6 +389,7 @@ describe("a bulk action", () => {
     seed(ids.map((id) => row(id)));
     const done = runBulkThreadAction("settle", ids);
     expect(section("settled").sort()).toEqual(ids);
+    await flush();
     expect(waiting()).toHaveLength(4);
     waiting().splice(1, 1)[0]?.refuse();
     await flush();
@@ -337,14 +446,15 @@ describe("settle and next", () => {
     expect(routeId()).toBe("a");
   });
 
+  const settleOf = (id: string) =>
+    waiting().find(({ body }) => body.type === "settle_thread" && body.thread_id === id);
+
   it("leaves the person in a draft they opened meanwhile", async () => {
     seed(three());
     open("a");
     const done = settleAndAdvance("a");
     openNewThread({ host: "atlas", workspace: "/work/api" });
-    waiting()
-      .find(({ body }) => body.type === "settle_thread")
-      ?.refuse();
+    settleOf("a")?.refuse();
     await done;
     expect(getState().ui.newThreadOpen).toBe(true);
     expect(routeId()).toBe("b");
