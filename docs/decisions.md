@@ -23197,49 +23197,48 @@ gives itself. That is made from the host's name. Two computers named alike had o
   daemon, and the daemon key every encrypted connection is checked against. `rein.kept.computers` holds these beside
   each owner (`keptComputers.ts`). The first of them that is seen names the owner, and it stays that name. So the
   owner is known before a computer answers, and a new journal changes nothing.
-- **Two ways in are one computer when they share one of these**, in practice the daemon key. A phone that uses the
-  pairing at home and the account elsewhere has one set of drafts. If the key becomes known later, the two sets
-  become one then. Where both have words for one folder, the others are offered. Two entries of the account's list
-  are always two computers, also with one key.
+- **A new way in to a computer that is known shares its owner when it has the same daemon key**, so a phone that uses
+  the pairing at home and the account elsewhere has one set of drafts. That holds where one record has the key. Two
+  entries of the account's list are always two computers, also with one key, and neither takes over a pairing then.
+  A way in that has an owner of its own keeps it.
 - **A daemon at a plain address has nothing pinned.** There its journal tells it apart, for that address alone. One
-  that names no journal gets a random name for that one connection, which nothing else ever gets. After a restart
+  that names no journal gets a random name with each hello, which nothing else ever gets. From the next hello on
   its words are offered.
 - **A thread says whose its words are.** Its id is on one computer, so which one is in front does not matter. For the
   next thread, the box asks once which computer it is on, when it opens. What was pressed there stays that one's.
-- **Old entries move when it is certain.** That is when their thread is on a computer, or when only one computer
-  this device knows has the name: connected, on the account, or known from before. Until the account has listed its
-  computers, nobody can say.
-- **What is not certain is offered** under **n unsent**, as written for a computer of that name. So is an old entry
-  that finds other words in its place. Files and chips stay beside the words they are about.
-- **A move is written down before its first copy** (`rein.kept.move.*`), one slot at a time. Until every copy is there,
-  it can be undone. From then on there is only forward: an old entry that storage does not remove counts as gone, and
-  its removal is tried again, also at the next start. So a crash neither loses words nor brings back a sent message.
-- **What was just typed takes part.** Waiting writes are stored before anything is compared. If the new place has
-  words, files or chips by then, all of the old draft stays and is offered.
-- **An open box moves with its words.** Every store asks where a key is now, so a box, or a start on its way, that
-  still has the old one reads, writes and clears the same draft. A box that is open on the new place shows the whole
-  draft that comes in. The other windows follow by the written note. Where one of them was typing, the old draft goes
-  back and is offered.
-- If storage has no room, the old entry is used where it is, and moves once there is some.
+- **Nothing an older build kept moves by itself.** It is offered where it is, under **n unsent**, by the name it was
+  kept for. A box that opens with nothing in it takes over what was kept for it, whole and in one step: words, files,
+  chips, stash and start. Every copy is written before the first old entry goes. If the app dies in between, the box
+  has nothing but copies, and the next opening does it again. Without room for all of it, all of it stays.
+- **A box only takes over what is certainly its own.** A thread says so by its id. For the next thread in a folder,
+  only one computer that this device knows may have the name: connected, on the account, or known from before. Until
+  the account has listed its computers, nobody can say, and the box opens empty. The next time it opens, it looks again.
+- **A file only leaves for the computer its draft is for.** That is asked right where it is sent, as another computer
+  of the same name can be in front before the box on screen has changed.
 - **Another pairing in a computer's place deletes none of the person's words.** Unsaved edits and review comments
   are offered like those of a computer that left the account. What came from the computer goes with its threads.
 
 ### What an older build sees
 
-It reads a moved entry as that of a host nobody has. It shows an empty box, leaves the entry alone and drops it
-after 30 days as this build would. What is typed there goes under the bare name again. This build then moves it, or
-offers it if the new place is taken. Neither has the same words twice.
+It reads an entry that was taken over as that of a host nobody has. It shows an empty box, leaves the entry alone and
+drops it after 30 days as this build would. What is typed there goes under the bare name again, and this build offers
+it or takes it over like any other.
 
 ### Consequences
 
 - If nobody has the name and somebody signed out on this device since, the old words are not offered. They could be
   another person's. They stay unseen, as before, and go after 30 days.
-- Only text can be offered. Files of a draft that is not certain stay stored with it until it is moved or goes.
+- Only text can be offered. The files of an old draft stay with it until a box takes it over, or go when it is
+  discarded.
+- **An earlier draft moved everything at once, in the background, into boxes that could be open.** That needed a journal
+  of moves, keys that lead to other keys, and windows that follow each other, and two reviews found most of their
+  faults there. The price of this way: a box that opens before the account's list is there, as the start screen's
+  often does, shows the old draft only when it is opened again. Until then it is under **n unsent**.
 - **Some computers cannot be recognised when they are reached in two ways.** Each way then has drafts of its own.
   Nothing is lost: a draft shows again when the computer is reached the way it was written. That is so
   - for a daemon at a plain address and the same one paired or on the account;
   - for a direct pairing whose key two entries of the account's list have;
-  - for a computer on the account until this device knows its key, which comes with the account's list.
+  - for two ways in that were both used before the same key showed for them.
 - A copied disk that also has the daemon's key cannot be told from the first one where both are reached by a direct
   pairing, as the pairing is with that key.
 - A computer without words is forgotten after a month without a hello, at the app's start or within the hour. A chosen
