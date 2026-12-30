@@ -988,7 +988,8 @@
       "terminalNote": "Commands run as that computer's user, so they can change its files too",
       "adminNote": "The paired device can change settings on {{host}}, and add or remove other devices.",
       "changedTitle": "The codes changed",
-      "changed": "This device's code changed, so nothing was decided about it. Compare the new one."
+      "changed": "This device's code changed, so nothing was decided about it. Compare the new one.",
+      "outdated": "rein on this computer is too old to confirm a device safely: the code could change while you compare. Update it and start it again, then compare anew. You can still reject the device."
     },
     "previousInstall": "Previous installation",
     "includesApp": "Includes the rein app",
