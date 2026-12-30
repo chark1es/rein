@@ -2785,7 +2785,6 @@ struct AcceptedWrite {
     attempt: u64,
     rewind: Option<u64>,
     boundary: Option<crate::journal::ProviderTurnRecord>,
-    pending_item: Option<String>,
 }
 
 /// What a delivery claim decided.
@@ -3071,12 +3070,11 @@ struct TurnDispatch {
     /// attempt starts or the turn ends without accepting them.
     write_attempt: AtomicU64,
     accepted_attempt: AtomicU64,
-    /// The attempt whose acceptance the journal has recorded.
-    ///
-    /// The harness accepting a prompt and the journal recording that are two
-    /// facts. Held output is released on the second: a completion is what lets a
-    /// switch hand the conversation over, and it must not be published before
-    /// the request it answers is durably the person's.
+    /// The journal knows the prompt reached the provider. Stop may
+    /// release its completion even if the boundary still needs a retry.
+    recorded_attempt: AtomicU64,
+    /// The attempt whose acceptance, handoff and boundary are all
+    /// recorded. This releases the held output in ordinary delivery.
     durable_attempt: AtomicU64,
     /// Wakes the pump when a write attempt settles: accepted, or failed.
     write_settled: tokio::sync::Notify,
@@ -3677,6 +3675,7 @@ impl TurnDispatch {
             on_the_wire: AtomicBool::new(false),
             write_attempt: AtomicU64::new(0),
             accepted_attempt: AtomicU64::new(0),
+            recorded_attempt: AtomicU64::new(0),
             durable_attempt: AtomicU64::new(0),
             write_settled: tokio::sync::Notify::new(),
             handoff_applied: AtomicBool::new(false),
@@ -26090,10 +26089,7 @@ impl Inner {
                 // metadata (especially its native rewind boundary) must
                 // never leave a restart thinking it should send this again.
                 dispatch.accept_write(attempt);
-                let mut pending_item = dispatch.prompt_item_id();
-                if self.mark_item_accepted(&handle, pending_item.clone()).await {
-                    pending_item = None;
-                }
+                self.mark_item_accepted(&handle, &dispatch, attempt).await;
                 // Remembered as the person wrote it: the memory block and a
                 // handoff are rein's, never part of what a suggestion repeats.
                 handle.lock().await.attachment_prompt =
@@ -26143,7 +26139,6 @@ impl Inner {
                         attempt,
                         rewind,
                         boundary,
-                        pending_item,
                     },
                 )
                 .await;
@@ -26484,7 +26479,6 @@ impl Inner {
             attempt,
             rewind,
             mut boundary,
-            mut pending_item,
         } = write;
         let mut delay = ACCEPTED_WRITE_RETRY;
         loop {
@@ -26500,11 +26494,9 @@ impl Inner {
                 dispatch.note_write_settled();
                 return;
             }
-            if pending_item.is_some() && self.mark_item_accepted(handle, pending_item.clone()).await
-            {
-                pending_item = None;
-            }
-            if pending_item.is_none()
+            let recorded = dispatch.recorded_attempt.load(Ordering::SeqCst) == attempt
+                || self.mark_item_accepted(handle, dispatch, attempt).await;
+            if recorded
                 && let Some(provider) = &boundary
                 && self
                     .save_provider_boundary(handle, dispatch, generation, attempt, provider)
@@ -26512,7 +26504,7 @@ impl Inner {
             {
                 boundary = None;
             }
-            let accepted = pending_item.is_none() && boundary.is_none();
+            let accepted = recorded && boundary.is_none();
             let cleared = if accepted && dispatch.handoff_applied() {
                 match dispatch.handoff_generation() {
                     Some(generation) => self.clear_handoff_pending(handle, generation).await,
@@ -26603,18 +26595,23 @@ impl Inner {
     ///
     /// Returns whether the journal now records the acceptance (or had nothing
     /// to record): the caller may mark the write durable only when it did.
-    async fn mark_item_accepted(&self, handle: &ThreadHandle, item_id: Option<String>) -> bool {
-        let Some(item_id) = item_id else {
-            return true;
-        };
-        let thread_id = handle.lock().await.meta.thread_id.clone();
-        match self.journal.mark_item_accepted(&thread_id, &item_id).await {
-            Ok(()) => true,
-            Err(error) => {
+    async fn mark_item_accepted(
+        &self,
+        handle: &ThreadHandle,
+        dispatch: &TurnDispatch,
+        attempt: u64,
+    ) -> bool {
+        if let Some(item_id) = dispatch.prompt_item_id() {
+            let thread_id = handle.lock().await.meta.thread_id.clone();
+            if let Err(error) = self.journal.mark_item_accepted(&thread_id, &item_id).await {
                 tracing::warn!(%error, "could not record an accepted user message");
-                false
+                return false;
             }
         }
+        dispatch
+            .recorded_attempt
+            .fetch_max(attempt, Ordering::SeqCst);
+        true
     }
 
     /// Ends a turn whose handoff history could not be read.
@@ -28281,6 +28278,23 @@ impl Inner {
                     .await;
                 }
                 HarnessEvent::TurnCompleted { status, usage } => {
+                    // A Stop can release a completion while the journal
+                    // still calls the prompt undelivered. End that turn as
+                    // interrupted. If only its rewind boundary is missing,
+                    // keep the provider's own result.
+                    let status = if status == TurnStatus::Completed
+                        && record.active.as_ref().is_some_and(|active| {
+                            let dispatch = &active.dispatch;
+                            dispatch.state() == DispatchState::ClaimedStopped
+                                && dispatch.write_accepted()
+                                && !dispatch.write_durable()
+                                && dispatch.recorded_attempt.load(Ordering::SeqCst)
+                                    != dispatch.write_attempt()
+                        }) {
+                        TurnStatus::Interrupted
+                    } else {
+                        status
+                    };
                     // The completion of a `/compact` rein sent for a refused
                     // prompt (ADR-245): the prompt goes again on this session,
                     // or the turn falls back to a fresh one.
@@ -70951,12 +70965,9 @@ mod tests {
         })
         .await
         .expect("a Stop left the turn running while its acceptance never landed");
-        // The provider already reported the turn, so the Stop may land on a
-        // completed turn or interrupt it; either way the turn ends.
-        assert!(
-            matches!(status, TurnStatus::Completed | TurnStatus::Interrupted),
-            "{status:?}"
-        );
+        // The journal still calls the prompt undelivered. Stop must
+        // end the turn without claiming that its reply is complete.
+        assert_eq!(status, TurnStatus::Interrupted);
         manager.shutdown().await;
     }
 
