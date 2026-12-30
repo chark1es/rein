@@ -514,7 +514,10 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
       // Read before opening the mic. A cached generator choice can be stale,
       // and checking only at Stop misses a switch to local and back.
       try {
-        const { view } = await client.request({ type: "local_speech", request: { type: "status" } });
+        const { view } = await client.request({
+          type: "local_speech",
+          request: { type: "status" },
+        });
         local ||= Boolean(view.selected || view.choice_required);
         epoch = view.speech_epoch;
         if (!epoch) {

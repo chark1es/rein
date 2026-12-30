@@ -39,7 +39,12 @@ vi.mock("./session", () => ({
   retryTranscription: (recording: Blob, callbacks: DictationCallbacks) => {
     mocks.retried.push({ recording, callbacks });
     if (mocks.refuseRetry) {
-      callbacks.onFailure({ kind: "host", message: "Update the host", hint: null, recording: null });
+      callbacks.onFailure({
+        kind: "host",
+        message: "Update the host",
+        hint: null,
+        recording: null,
+      });
     }
     return { finish: vi.fn(), discard: vi.fn(), suspend: vi.fn() };
   },
