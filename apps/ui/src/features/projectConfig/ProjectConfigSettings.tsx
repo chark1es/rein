@@ -86,7 +86,7 @@ export async function saveProjectOverrides(
           },
           { computer },
         );
-        putView(reply.view, client);
+        putView(reply.view, client, undefined, computer);
         return { saved: true };
       } catch (error) {
         const proto = toProtoError(error);
@@ -96,7 +96,7 @@ export async function saveProjectOverrides(
       }
       if (isKnown) {
         const now = await read();
-        putView(now.view, client);
+        putView(now.view, client, undefined, computer);
         return { saved: false, conflict: now.view.overrides };
       }
     }
@@ -106,7 +106,7 @@ export async function saveProjectOverrides(
     for (const field of Object.keys(patch) as OverrideField[]) {
       const known = [from[field] || null, patch[field] || null];
       if (!known.includes(theirs[field] || null)) {
-        putView(now.view, client);
+        putView(now.view, client, undefined, computer);
         return { saved: false, conflict: theirs };
       }
       if (!patch[field]) delete overrides[field];
@@ -115,7 +115,7 @@ export async function saveProjectOverrides(
       { type: "set_project_config_overrides", host, path, overrides },
       { computer },
     );
-    putView(reply.view, client);
+    putView(reply.view, client, undefined, computer);
     return { saved: true };
   } catch (error) {
     failure(error);
@@ -341,7 +341,7 @@ function ProjectGroup({
                   <button
                     type="button"
                     className="q-btn ghost"
-                    onClick={() => void revokeProjectConfig(view, client)}
+                    onClick={() => void revokeProjectConfig(view, client, entry?.computer)}
                   >
                     {t("projectConfig.withdraw")}
                   </button>
@@ -547,7 +547,8 @@ function ComputerProjects({ part }: { part: SettingsComputer }) {
     <div className="q-list q-pc-list">
       {projects.map((project) => (
         <ProjectGroup
-          key={project.id}
+          // Nothing typed here goes along to another computer at the same address.
+          key={`${part.client.computer} ${project.id}`}
           project={project}
           projects={projects}
           client={part.client}

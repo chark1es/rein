@@ -171,6 +171,10 @@
     "failed": "No se pudieron leer o guardar las carpetas del proyecto"
   },
   "errors": {
+    "computerReplaced": {
+      "message": "Ahora responde otro ordenador allí, así que no se envió nada.",
+      "hint": "Ciérralo y ábrelo de nuevo para ese ordenador."
+    },
     "notConnected": {
       "message": "El daemon no está conectado.",
       "hint": "Espera a que la barra de estado indique que está en línea y vuelve a intentarlo."
@@ -959,5 +963,10 @@
     "line_many": "No se pudieron leer {{count, number}} conversaciones",
     "line_other": "No se pudieron leer {{count, number}} conversaciones",
     "title": "Conversaciones que no se pudieron leer"
+  },
+  "computerReplaced": {
+    "title": "Ahora es otro ordenador",
+    "closed": "Lo que estaba abierto era para el anterior, así que se cerró.",
+    "stays": "Ahora es otro ordenador. Lo que escribiste era para el anterior, así que desde aquí ya no se envía nada más. Ciérralo y ábrelo de nuevo."
   }
 }

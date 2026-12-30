@@ -163,6 +163,10 @@
     "failed": "Couldn't read or save the project's folders"
   },
   "errors": {
+    "computerReplaced": {
+      "message": "Another computer answers there now, so nothing was sent.",
+      "hint": "Close this, and open it again for that computer."
+    },
     "notConnected": {
       "message": "The daemon is not connected.",
       "hint": "Wait until the status bar says online, then try again."
@@ -927,5 +931,10 @@
     "line_one": "{{count, number}} conversation could not be read",
     "line_other": "{{count, number}} conversations could not be read",
     "title": "Conversations that could not be read"
+  },
+  "computerReplaced": {
+    "title": "This is another computer now",
+    "closed": "What was open here was for the one before it, so it was closed.",
+    "stays": "This is another computer now. What you typed was for the one before it, so nothing more is sent from here. Close this, and open it again."
   }
 }

@@ -44,7 +44,6 @@ import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import { accountsForRepo, forgeLabel } from "@/features/forge/store";
 import { useVisit } from "@/features/forge/visit";
 import { wasRefused } from "@/features/forge/writeOnce";
-import { sameRepo } from "@/features/git-actions/logic";
 import { useProjects } from "@/features/projects/store";
 import type {
   ForgeAccount,
@@ -303,25 +302,13 @@ function accountOf(
   );
 }
 
-/** An account that a project on the page reads issues with now, and where. */
-type Reader =
-  | { tracker: "forge"; accountId: string; repo: ForgeRepoRef }
-  | { tracker: "linear" | "jira"; accountId: string };
-
-const readsPlaceOf = (reader: Reader, { scope }: IssueRow): boolean =>
-  reader.tracker === "forge"
-    ? scope.tracker === "forge" && sameRepo(reader.repo, scope.repo)
-    : reader.tracker === scope.tracker;
-
 /** Whether the page still reads with the account of `row` where it is from. */
-const isRead = (readers: readonly Reader[], row: IssueRow): boolean =>
-  readers.some((reader) => reader.accountId === row.accountId && readsPlaceOf(reader, row));
+const isRead = (readers: readonly Source[], row: IssueRow): boolean =>
+  readers.some((source) => isListed(source, row));
 
-/** Whether the page reads the repository of `row`, and with another account only. */
-const isReplaced = (readers: readonly Reader[], row: IssueRow): boolean =>
-  row.scope.tracker === "forge" &&
-  !isRead(readers, row) &&
-  readers.some((reader) => readsPlaceOf(reader, row));
+/** Whether the page reads where `row` is from, and with another account only. */
+const isReplaced = (readers: readonly Source[], row: IssueRow): boolean =>
+  !isRead(readers, row) && readers.some((source) => isFrom(source, row.scope));
 
 const NO_LINKS: ReadonlySet<string> = new Set();
 
@@ -467,21 +454,49 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
     row: IssueRow;
     capabilities: ForgeIssueCapabilities;
   } | null>(memory.open);
+  // Where the projects on the page read issues now, and with which account.
   const readers = useMemo(
     () =>
       projects
         .filter((project) => !hidden.has(project.id))
-        .flatMap((project): Reader[] => {
+        .flatMap((project): Source[] => {
+          const at = { projectId: project.id, page: 0, cursor: null, hasMore: false };
           const repo = repos[project.id];
           const account = repo && accountOf(project, repo, accounts, accountChoices);
           const mapping = mappings.find((each) => each.project_id === project.id);
           const binding = jira?.bindings.find((each) => each.project_id === project.id);
           return [
             ...(repo && account
-              ? [{ tracker: "forge" as const, accountId: account.account_id, repo }]
+              ? [
+                  {
+                    kind: "forge" as const,
+                    accountId: account.account_id,
+                    repo,
+                    page: 0,
+                    hasMore: false,
+                  },
+                ]
               : []),
-            ...(mapping ? [{ tracker: "linear" as const, accountId: mapping.account_id }] : []),
-            ...(binding ? [{ tracker: "jira" as const, accountId: binding.account_id }] : []),
+            ...(mapping
+              ? [
+                  {
+                    ...at,
+                    kind: "linear" as const,
+                    accountId: mapping.account_id,
+                    teamId: mapping.team_id,
+                  },
+                ]
+              : []),
+            ...(binding
+              ? [
+                  {
+                    ...at,
+                    kind: "jira" as const,
+                    accountId: binding.account_id,
+                    jiraProjectId: binding.project.id,
+                  },
+                ]
+              : []),
           ];
         }),
     [projects, hidden, repos, accounts, accountChoices, mappings, jira],

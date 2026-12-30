@@ -40,8 +40,15 @@ export class CommentPages {
     this.round += 1;
   }
 
-  /** Reads one more page; `take` gets it unless the issue is read again by then. */
-  async more<T>(read: () => Promise<T>, take: (page: T) => void): Promise<void> {
+  /**
+   * Reads one more page; `take` gets it unless the issue is read again by then. A refusal
+   * is heard in any case: that other read can fail in passing, and leave the text there.
+   */
+  async more<T>(
+    read: () => Promise<T>,
+    take: (page: T) => void,
+    isRefused: (cause: unknown) => boolean = mayNotRead,
+  ): Promise<void> {
     const { round } = this;
     this.depth += 1;
     try {
@@ -49,7 +56,7 @@ export class CommentPages {
       if (round === this.round) take(page);
     } catch (cause) {
       // A read of the whole issue that began since goes this deep itself.
-      if (round !== this.round) return;
+      if (round !== this.round && !isRefused(cause)) return;
       this.depth -= 1;
       throw cause;
     }

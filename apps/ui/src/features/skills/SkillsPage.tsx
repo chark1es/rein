@@ -25,6 +25,7 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { SkillConflict, SkillDuplicate, SkillInventory, SkillPlace, SkillTwin } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
+import { useOpenedOn } from "@/hooks/use-opened-on";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList } from "@/lib/i18n";
 import { formatRelativeTime } from "@/lib/i18n/durations";
@@ -439,6 +440,8 @@ export function SkillsPage() {
   const [detailsId, setDetailsId] = useState<string | null>(null);
   // The dialog follows the live row, so a change made in it shows at once.
   const details = inventory?.skills.find((skill) => skill.id === detailsId) ?? null;
+  // The next computer can have a skill of that id: it is not opened for that one.
+  useOpenedOn(details !== null, () => setDetailsId(null));
 
   useEffect(() => {
     ensureSkillEvents();
@@ -551,7 +554,8 @@ export function SkillsPage() {
               )}
             </div>
 
-            <DisabledSkills key={localHost} />
+            {/* What is picked here is this computer's, and goes with its list. */}
+            {inventory ? <DisabledSkills key={localHost} /> : null}
 
             {inventory && inventory.harnesses.length > 0 ? <Folders inventory={inventory} /> : null}
           </div>

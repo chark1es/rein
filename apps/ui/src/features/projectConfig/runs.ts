@@ -19,8 +19,9 @@ export type ConfigEntry = {
   view: ProjectConfigView | null;
   loading: boolean;
   error: ProtoError | null;
-  /** The client the entry was read from; another one makes it stale. */
+  /** The client the entry was read from, and the computer it led to; another one makes it stale. */
   client: ReinClient;
+  computer: number;
 };
 
 export type Reviewing = {

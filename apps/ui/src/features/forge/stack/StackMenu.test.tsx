@@ -11,7 +11,7 @@ import type {
   ForgeStackOutcome,
   ResponseBody,
 } from "@/gen";
-import { protoError, ReinRequestError } from "@/lib/client/errors";
+import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => ({
@@ -277,6 +277,23 @@ describe("merging a stack", () => {
       "disabled",
       true,
     );
+  });
+});
+
+describe("a change to a stack without an answer", () => {
+  it("says that it is not known, and does not offer it again over the same layers", async () => {
+    serve(three, new ReinRequestError(clientProto("internal", "requestTimeout")));
+    const calls = mount();
+    await choose(/Restack/);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restack" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain(
+      "Whether the stack was changed is not known.",
+    );
+    expect(within(dialog).queryByRole("button", { name: "Restack" })).toBeNull();
+    // The stack is read again meanwhile: the next question is about that one.
+    expect(calls.onChanged).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(sent("forge_get_pr_stack").length).toBeGreaterThan(1));
   });
 });
 

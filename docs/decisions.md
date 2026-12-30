@@ -23817,6 +23817,11 @@ deletes reads it again and decides.
   opened for: approving, withdrawing and running go there, whichever computer is in front by then. It closes when
   another computer answers on that connection. An import of skills, or a choice of folders to manage, is only for the
   computer that was scanned; for another one in front the dialog scans again. `ownedState.sweep.test.ts` refuses new keys of a bare thread, host or folder.
+- **A dialog or a row belongs to the computer it was opened for** (`openedOn.ts`, `useOpenedOn`): the connection, and the
+  number of the computer that it led to by then. When another one comes to the front, or answers at the same address, a
+  question closes and a notice says why. A dialog with typed words stays, says so, and sends nothing more. The lists of
+  MCP servers and skills, and what Settings shows of a `rein.json`, start empty and are read again there. Work of several
+  requests ends with the step that would have gone to the other one.
 - **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
   start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
   written over is put back first, and its copy goes only once all of it is there.

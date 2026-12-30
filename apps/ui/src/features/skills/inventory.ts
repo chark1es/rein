@@ -16,6 +16,7 @@ import type {
 import { clientProto, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
+import { assertStillOn, type OpenedOn, openedOn } from "@/lib/store/openedOn";
 import { frontOwner, isRetired, onOwnerRetired, ownedKey } from "@/lib/store/pageOwner";
 
 export type SkillAction = "enable" | "disable" | "remove";
@@ -153,9 +154,21 @@ export function setSkillsRequesterForTests(
   sendImpl = next;
 }
 
-export async function send(request: SkillsRequest): Promise<ResponseBody> {
+/**
+ * Sends to the computer in front, or for work of several requests to the one it `began`
+ * with ({@link openedOn}). No other one that answers by then gets it.
+ */
+export async function send(
+  request: SkillsRequest,
+  began: OpenedOn | null = null,
+): Promise<ResponseBody> {
   if (sendImpl) return sendImpl(request);
-  return (await getClient().request(request as never)) as unknown as ResponseBody;
+  const on = began ?? openedOn();
+  // `getClient` says why there is none.
+  if (!on) return (await getClient().request(request as never)) as unknown as ResponseBody;
+  assertStillOn(on);
+  const { client, computer } = on;
+  return (await client.request(request as never, { computer })) as unknown as ResponseBody;
 }
 
 export function resetSkillsStore(): void {
@@ -354,7 +367,11 @@ function attach(client: ReturnType<typeof getClient>): void {
   unsubscribe = client.onEvent(({ event }) => applySkillEvent(event));
   // Changes sent while the connection was down are gone. Before the first
   // handshake names the host, the page reads the list once it does.
+  let answered = client.computer;
   unsubscribeReady = client.onReady(() => {
+    // Another computer took its place at the same address: as with one in front.
+    if (answered && client.computer !== answered) follow(true);
+    answered = client.computer;
     if (skillsHost()) void loadSkills({ force: true });
   });
 }

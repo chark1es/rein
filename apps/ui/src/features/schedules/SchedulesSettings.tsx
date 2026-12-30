@@ -670,7 +670,7 @@ function ScheduleEditor({
     setErrors(found);
     if (Object.keys(found).length > 0) return;
     const sent = changes.current;
-    const told = conflict?.now ?? null;
+    const told = conflict;
     let clash: typeof conflict = null;
     setConflict(null);
     setSaveError(null);
@@ -686,7 +686,12 @@ function ScheduleEditor({
         })
       : await schedules.createSchedule(current);
     if (!saved) {
-      setForm((latest) => ({ ...latest, sending: null }));
+      // What was put back meanwhile is as it was before: it follows the task again.
+      const at = schedules.getSchedulesState().tasks.find((each) => each.task_id === task?.task_id);
+      setForm((latest) => {
+        const free = { ...latest, sending: null };
+        return at ? followTask(free, draftOf(at)) : free;
+      });
       setConflict(clash);
       if (!clash) setSaveError(schedules.getSchedulesState().saveError);
       return;
