@@ -237,7 +237,11 @@
       "several": "Este espacio de trabajo tiene varios remotos y rein no adivina adónde va un push: ninguno es origin, o el elegido tiene más de una dirección. Elige uno en una terminal y actualiza:",
       "none": "Este espacio de trabajo no tiene ningún remoto, así que no hay adónde hacer push.",
       "unconfirmed": "rein no pudo confirmar la única dirección a la que va un push desde aquí. Puede que el remoto tenga varias direcciones de push, o una que no se puede leer. Míralas en una terminal:"
-    }
+    },
+    "leftOut": "Dejaste fuera {{paths}}, pero aquí no se pueden elegir los cambios uno a uno, así que rein no puede dejarlo fuera. No se hace ningún commit hasta que decidas. Actualiza cuando haya menos cambios, o:",
+    "onlyStaged": "Solo los archivos preparados",
+    "takeEverything": "Incluir todos los archivos",
+    "tickedAgain": "Lo dejaste fuera en otra rama y en esta vuelve a estar en el commit: {{paths}}."
   },
   "pullRequest": {
     "title": "Crear pull request",
@@ -383,7 +387,8 @@
       "title": "La rama nueva hace push a otro sitio",
       "body": "Se creó {{branch}}, pero haría push a {{now}}, no a {{before}}. No se hizo ningún commit ni push.",
       "nowhere": "ningún sitio"
-    }
+    },
+    "leftOut": "Dejaste archivos fuera del próximo commit y este botón los incluye todos. Revisa la lista, escribe el mensaje aquí y el resto se ejecuta igual."
   },
   "guest": {
     "title": "Compartir con un invitado",

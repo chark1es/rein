@@ -45,6 +45,7 @@ import {
 import {
   buildMenuItems,
   CHAIN_LABEL,
+  CHAIN_STEPS,
   changesKey,
   type ForgeContext,
   forkBaseName,
@@ -64,6 +65,7 @@ import {
   type QuickLabel,
   resolveQuickAction,
   sameDestination,
+  stillChanged,
   unreadAction,
   unreadMenu,
 } from "./logic";
@@ -248,7 +250,9 @@ function ThreadGitActions({
    * The chain the panel continues once the person writes a message, or
    * mends the commit that failed with `error`.
    */
-  const [panelChain, setPanelChain] = useState<(Pinned & { error?: string }) | null>(null);
+  const [panelChain, setPanelChain] = useState<
+    (Pinned & { error?: string; leftOut?: true }) | null
+  >(null);
   /** The name typed for a new branch, until the branch is there. */
   const branchName = useFormDraft(["new-branch", summary.host, threadId]);
 
@@ -542,8 +546,19 @@ function ThreadGitActions({
         setConfirming({ action, status: pinned, forge: pinnedForge });
         return;
       }
-      if (!startGitAction(thread)) return;
       const sent = sentCommitDraft(threadId);
+      // The button takes every file and writes the message itself. Files left
+      // out in the panel are left out of the next commit, whoever starts it, on
+      // whatever branch: the panel shows them, and carries on from there.
+      if (
+        options.message === undefined &&
+        CHAIN_STEPS[action].includes("commit") &&
+        stillChanged(pinned, sent.draft?.excluded ?? []).length > 0
+      ) {
+        ask({ kind: "message", action, status: pinned, forge: pinnedForge, leftOut: true });
+        return;
+      }
+      if (!startGitAction(thread)) return;
       try {
         const outcome = await runGitChain(
           deps,
@@ -561,8 +576,9 @@ function ThreadGitActions({
           (next) => setGitStep(thread, next),
         );
         if (outcome.done.pr || outcome.done.existingPr) notifyThreadLinks(threadId);
-        // The commit took what the panel's draft was for, not what was written since.
-        if (outcome.done.commit) clearCommitDraft(threadId, sent);
+        // The panel's draft is done when it was what the commit was sent with, and
+        // only as far as it was. One the button wrote a message for used none of it.
+        if (outcome.done.commit && options.message !== undefined) clearCommitDraft(threadId, sent);
         if (outcome.done.push?.status_unavailable) noteUnreadPush(thread);
         const refusal =
           outcome.kind === "failed" && outcome.refused ? await whyRefused(outcome.refused) : null;
@@ -571,7 +587,7 @@ function ThreadGitActions({
         endGitAction(thread);
       }
     },
-    [deps, forge, report, running, status, thread, threadId, whyRefused],
+    [ask, deps, forge, report, running, status, thread, threadId, whyRefused],
   );
 
   /** Runs one step that is no chain, with its words on the button. */
@@ -889,18 +905,20 @@ function ThreadGitActions({
                   }),
                 ...(panelChain.error
                   ? { error: panelChain.error }
-                  : {
-                      notice: t("gitButton.needsMessage"),
-                      openSettings: () => {
-                        setPanelChain(null);
-                        onPanelOpenChange(false);
-                        navigate({
-                          kind: "placeholder",
-                          surface: "settings",
-                          path: "/settings/source-control",
-                        });
-                      },
-                    }),
+                  : panelChain.leftOut
+                    ? { notice: t("gitButton.leftOut") }
+                    : {
+                        notice: t("gitButton.needsMessage"),
+                        openSettings: () => {
+                          setPanelChain(null);
+                          onPanelOpenChange(false);
+                          navigate({
+                            kind: "placeholder",
+                            surface: "settings",
+                            path: "/settings/source-control",
+                          });
+                        },
+                      }),
                 run: (message: string, includeUnstaged: boolean, paths: string[] | null) => {
                   const { action, status: pinned, forge: pinnedForge } = panelChain;
                   setPanelChain(null);

@@ -378,11 +378,19 @@ reason and the same chain.
 Every listed path has a checkbox, all on. Taking some out commits only the
 rest, and **Generate** describes only those. A path listed as both staged and
 unstaged is one choice. The choice belongs to the branch it was made on: once a
-fresh status names another one, every file is ticked again. It goes along to a
-branch rein makes for the same changes.
+fresh status names another one, every file is ticked again, and the panel names
+those you had left out. It goes along to a branch rein makes for the same
+changes.
+
+A file you left out is never taken without a word. When the list is cut short,
+or the daemon is too old to take a choice, **Commit** and **Generate** wait:
+go back to **Only staged files**, when those are all listed, or **Take every
+file**. The git button commits everything, so while a changed file is left out
+it opens the panel instead, and the rest of its steps run from there.
 
 A commit forgets the message and the choice it was sent with. What you type
-while it runs is kept for the next one.
+while it runs is kept for the next one, and so is a message in the panel when
+the git button wrote its own.
 
 - Without **Include unstaged changes** only the staged files are on offer.
 - A commit of chosen files takes each file whole (`git commit --only`), so a

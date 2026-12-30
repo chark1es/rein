@@ -175,7 +175,7 @@ import {
   stateLabel,
   summaryChecksLabel,
 } from "@/features/forge/store";
-import { isConflict, NO_MESSAGE } from "@/features/git-actions/chain";
+import { isConflict, NO_MESSAGE, unconfirmedPush } from "@/features/git-actions/chain";
 import { lacksDestination, placeKey, sameRepo } from "@/features/git-actions/logic";
 import { NoDestination } from "@/features/git-actions/NoDestination";
 import { placeText } from "@/features/git-actions/place";
@@ -1441,7 +1441,7 @@ function OpenPrButton({
     open && from ? { threadId: from.thread_id, workspace: from.workspace_path } : null,
     repo,
   );
-  const status = source.kind === "ready" || source.kind === "elsewhere" ? source.status : null;
+  const status = "status" in source ? source.status : null;
   /** The thread's own word can be older than its checkout. */
   const strayed = status !== null && status.branch !== head?.branch;
   const sendable = source.kind === "ready" && !strayed && moved === null ? source : null;
@@ -1519,14 +1519,17 @@ function OpenPrButton({
       if (here) close();
       onOpened(pr, here, go.by);
     } catch (cause) {
+      const uncertain = unconfirmedPush(cause);
+      const reason = cause instanceof Error ? cause.message : String(cause);
       pushToast({
-        title: t("open.failed"),
-        description: cause instanceof Error ? cause.message : String(cause),
+        title: t(uncertain ? "dialogs:git.unconfirmed" : "open.failed"),
+        description: uncertain ? `${reason} ${t("dialogs:git.pushUnconfirmed")}` : reason,
         variant: "error",
       });
-      // Refused because something moved: say what. Nothing is sent again by itself.
-      // Another thread's reading is left alone: this says nothing about it.
-      if (isConflict(cause) && same()) check();
+      // Something moved, or nobody knows: say what is different. Nothing is sent
+      // again by itself. Another thread's reading is left alone: this says nothing
+      // about it.
+      if ((uncertain || isConflict(cause)) && same()) check();
     } finally {
       setBusy(false);
     }
@@ -1600,6 +1603,13 @@ function OpenPrButton({
                 {t("open.notRead", {
                   error: source.error === NO_MESSAGE ? t("dialogs:git.failed") : source.error,
                 })}{" "}
+                <button type="button" className="q-link" onClick={lookAgain}>
+                  {t("common:retry")}
+                </button>
+              </>
+            ) : source.kind === "locked" ? (
+              <>
+                {t("dialogs:git.indexLocked", { path: source.path })}{" "}
                 <button type="button" className="q-link" onClick={lookAgain}>
                   {t("common:retry")}
                 </button>
