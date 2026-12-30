@@ -298,6 +298,12 @@ The diagram names where a thread is listed, not every fact it carries: a pinned 
 - **Subagent limit.** **Settings → Threads → Subagents** limits how many subagents each thread may have at work at once, 1 to 50, off by default and per computer (ADR-273). A Delegate past it is refused inside the dialog, which keeps what was typed. A computer whose rein predates it shows no control, only a note to update.
 - **Older daemons.** A paired or relayed daemon older than ADR-056 (`hello.thread_lifecycle` below 2) sends only the legacy tab. The list derives its sections from that tab, the pin and the snooze; pin, settle, un-settle and snooze go through its `set_thread_tab` and `snooze` requests; undoing a settle moves the thread back to the tab it was in (Working, Done, or pinned in Working), and that move, like the settle, holds until its next turn starts, because the old requests cannot clear a move by hand. Such a daemon records no visits, so its rows say Done rather than Unread and carry no blue dot for it; Auto-settle behavior and the daemon settings are hidden with a short "Update rein on this machine" note.
 
+**Conversations that could not be read** (ADR-302). While a computer that gives this device full access
+has some, one line in `fg-3` says how many: above the folded sections while there is free room, else
+after the end of the list, and on the phone beside New thread. It has no colour and no icon, since nothing is
+lost and nothing is urgent. Its arrival, another number and its end move nothing. The dialog it opens is
+described in [computers.md](computers.md).
+
 ### Notifications
 
 Desktop and browser notifications, and when they stay quiet, are in
@@ -444,7 +450,9 @@ and **Navigate** (pull requests, MCP servers and skills, usage, memory, hosts, p
 settings, reconnect). Every row shows its shortcut, and the footer names the hosts being searched.
 One Escape closes it, even with a query typed, and focus returns to where it was. Typing searches every thread by title, branch, project, host and
 model, and, on a daemon that reports `thread_search`, message text and linked pull requests;
-`"exact phrase"` keeps words together, and accents on Latin letters are ignored. Message search
+`"exact phrase"` keeps words together, and accents on Latin letters are ignored. With ADR-314, straight and curly
+apostrophes match each other, as do the two lowercase forms of Greek sigma. Excerpts keep
+the original spelling. Message search
 reads the newest messages first; when older ones remain, **Search older messages** continues.
 While messages are still searched the palette says so rather than that nothing matches, and when
 they could not all be read, **Search messages again** goes on from where it failed.
@@ -565,6 +573,9 @@ controls are one row that scrolls sideways so Start stays in reach.
 **Rules**
 
 - New thread asks where first. A project's own New thread action (its sidebar row, or the composer's New thread command inside a thread) skips the chooser. "No project" starts a chat: the daemon gives it its own new, empty folder in the `chats` folder of the rein-managed folder (`~/rein/chats/<slug>` by default; it follows Settings → Cloned repositories, and chats already started keep their folders). Chats have no worktree or branch and sit together in the sidebar's and the phone inbox's **Chats** group. "Add project…" opens Add project and continues into the new thread in the project that add made, once Add project closes: the folder it opened or created, or the clone that finished while Add project still showed it. A project another device adds meanwhile is never opened. A clone sent to the background ends the wait: it does not open a draft when it finishes later, and its completion notification offers **Start a thread** instead. A worktree start waits for the host's fetch (up to five minutes); if even that runs out, the start is not reported as failed: the draft stays busy, a notification says it is still starting, and the thread opens when the host announces it, so starting again never makes a second worktree.
+- Add project lists numbered folders in numeric order before limiting the list to 500.
+  A slow link or Git badge may appear only on a later visit. A folder whose name ends
+  in whitespace cannot be registered because the app could confuse it with its sibling.
 - The empty inbox is a way into this flow, not a second composer: its four most recent projects open the draft there in one click, then **No project**, **Add project…**, and **New thread…** (`⌘⇧N`, the full chooser).
 - The draft's composer footer has the same compact controls as a thread's composer: harness (detected harnesses, then configured ACP agents), model (grouped under the harness, with search and "Use “…”" for an id the list lacks), thinking level with the fast tier, and permission mode.
 - The draft's box is the thread's composer (ADR-119, [composer.md](composer.md#the-new-thread-draft)), with **Start in background** (`⌘⌥↵`) to start a thread and draft the next one.

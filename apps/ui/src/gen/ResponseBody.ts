@@ -640,6 +640,10 @@ terminal_paste_ack?: boolean,
  */
 workspace_updates?: boolean, 
 /**
+ * Message identities, progressive file lists and branch pages (ADR-314).
+ */
+search_details?: boolean, 
+/**
  * Push and PR requests can opt into long pre-push hooks.
  */
 long_push?: boolean, 
@@ -989,7 +993,11 @@ paths: Array<string>,
  * More files match than `paths` holds, or the workspace has more
  * files than the daemon looks at.
  */
-truncated: boolean, } | { "type": "fs_download", 
+truncated: boolean, 
+/**
+ * A scan is in progress. Repeat the current query until this clears.
+ */
+scanning?: boolean, } | { "type": "fs_download", 
 /**
  * The file's own name.
  */

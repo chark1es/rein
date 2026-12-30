@@ -22641,6 +22641,25 @@ Pull request watches stay dormant and an explicit removal also removes a dormant
 A move with an outgoing attempt must record whether publication may have started. Only a
 departing attempt can be awaiting confirmation.
 
+### The interface
+
+One line per app, not per computer, says how many conversations could not be read, and opens a dialog
+with a part for each computer. The number comes with the hello and with every thread list, so late.
+Under the sidebar's list, where other late notices are, it would push up the folded sections, which stand
+at the list's bottom. So it takes the free room above them, and when the threads fill that, it stands past the
+end of the list, where only the scrolled length grows. When it goes, its room there stays until the list is
+scrolled up far enough to do without it. The phone's inbox has it in the room every list
+keeps beside New thread. The line keeps its height for any number and any language.
+
+No event says that another device repaired one. The dialog reads its list when it opens, when the
+computer is back and when the number changes, and reads the thread list again if the two disagree. A warm
+resume (ADR-114) keeps a list only while the number is the same. A **Try again** without an answer is not
+repeated: it worked only if the conversation itself can be read. Not being among the damaged ones is no
+proof, since the computer may have gone back to a backup without it. Its result holds for that run of the
+daemon, as the next start reads every conversation again.
+The export counts the rows left out from the sequences that a page's `note` names in brackets, as the
+protocol has no field for them. A change of that note's form needs one in the interface.
+
 ## ADR-303: Share reconnect work without carrying access across sessions
 
 **Status:** accepted. Extends ADR-097 and ADR-290.
@@ -23600,3 +23619,115 @@ against in `update_schedule.expected_updated_at`. For
 `expected_overrides`. A selected key omitted from `overrides` inherits again.
 The daemon compares only the selected values under the write lock. Older apps
 can omit these fields and older daemons still receive a complete merged edit.
+
+## ADR-314: Search hits identify their source and pickers can answer during a scan
+
+**Status:** accepted. Extends ADR-110, ADR-209, ADR-256 and ADR-301.
+
+### Context
+
+Two replies can contain the same words. A quote alone cannot identify which one the person chose.
+A fresh path index can take a whole walk, a comparison can list thousands of branches and one
+linked folder can lead to a drive that is offline. Moving work off the command loop leaves the
+person waiting for the last operation.
+
+### Decision
+
+The daemon advertises `search_details` in hello. Each capability below is optional. Older apps
+still receive complete file and branch answers within the existing result limits.
+
+- A message hit includes the turn and item when known. Find should load earlier pages until it
+  reaches that item in that turn of that thread, select the occurrence in the quote and abandon
+  the jump on an edit to the query, a rewind or a change of thread. Use text alone on older hosts.
+- With `progressive` set, a file query waits up to 75 ms for the shared walk. While `scanning`
+  is true, show the previous list's matches or a prefix of the first walk. Repeat the latest
+  visible query with backoff even if the text stays the same. Only `truncated` describes a cap.
+  A path offered during a refresh may have disappeared. Opening it always checks access and
+  resolves it again. Keep three lists. An early copy holds at most 16,384 paths and 2 MiB.
+- The comparison picker can ask on opening for a `query` and `limit`. The daemon filters before
+  paging, up to 200 names, and returns the current and default branches separately. At most
+  three sorted snapshots are reused for 30 seconds, each built from up to 100,000 refs and 8 MiB
+  of names. A `next_cursor` belongs to one snapshot and filter. On conflict, start at page one.
+- A cached directory has both a canonical path and an open file identity. The daemon checks both
+  after waiting. Clients must discard answers for a previous connection, computer, workspace,
+  query or page. Without the hello flag, omit the new request fields.
+- Folder browsing gives links and Git badges separate budgets. The worker holds its permit until
+  the operating system returns, even if a deadline passes or a client disconnects. Callers can
+  retry. An offline drive can still occupy a worker. It cannot create an unlimited backlog.
+
+### Consequences
+
+A slow link or badge can be absent until the folder is opened again. The picker must pass the
+original path through on selection, drop, Enter and blur. An empty input still opens home.
+The daemon refuses a selected or canonical folder ending in whitespace while clients trim
+workspace keys. That keeps two differently named folders from sharing a project or draft.
+
+### Requests and replies for the app
+
+These examples show request and response bodies in order. Read the hello again on each
+connection. With `{"type":"hello","thread_search":true,"search_details":true}` (other
+fields omitted), use the following exchanges. If `search_details` is false or absent, use
+the original requests, complete lists and text-based Find. Never send `search_threads`
+without `thread_search`. Associate each response id with its connection, host, workspace,
+query and picker opening. Ignore a late reply after any of those change, including a return
+to the same text after editing it. Abort pending navigation when its thread changes.
+
+**A quoted reply.** Search for `deploy`, then continue from the cursor only when more
+results are requested. Both messages might contain that word.
+
+```jsonl
+{"type":"search_threads","query":"deploy","limit":1}
+{"type":"thread_search","hits":[{"thread_id":"t1","kind":"message","role":"assistant","snippet":"deploy now","seq":44,"turn_id":"u4","item_id":"m6"}],"next_before_seq":44}
+{"type":"search_threads","query":"deploy","limit":1,"before_seq":44}
+{"type":"thread_search","hits":[{"thread_id":"t2","kind":"message","role":"user","snippet":"deploy later","seq":12,"turn_id":"u1","item_id":"m2"}]}
+```
+
+For the first result, page back in `t1` until `u4/m6` is loaded. Skip earlier occurrences in
+tools and other replies. A rewind or missing item ends the jump. Do not substitute a
+different matching message. PR hits have no message identity.
+
+**Files.** A previous snapshot can include a file deleted in the meantime. Replace the
+visible results on each accepted reply. The second example response is final even though
+the result limit was reached.
+
+```jsonl
+{"type":"fs_find_files","host":"h","workspace":"/code","query":"main","limit":1,"progressive":true}
+{"type":"fs_files","paths":["old/main.rs"],"truncated":false,"scanning":true}
+{"type":"fs_find_files","host":"h","workspace":"/code","query":"main","limit":1,"progressive":true}
+{"type":"fs_files","paths":["src/main.rs"],"truncated":true,"scanning":false}
+```
+
+Stop polling on dismissal, an error or a final answer. A conflict on opening a path means
+the file or workspace changed. Refresh the active query and let the person choose again.
+
+**Comparison branches.** Start with an empty query on opening. Typing a filter starts
+another first page. Append a page only for the exact cursor requested. The cursor examples
+stand for opaque daemon values.
+
+```jsonl
+{"type":"fs_branches","host":"h","workspace":"/code","query":"","limit":1}
+{"type":"fs_branches","branches":{"branches":["main"],"default_base":"main","current":"work","next_cursor":"c1"}}
+{"type":"fs_branches","host":"h","workspace":"/code","query":"fix","limit":1}
+{"type":"fs_branches","branches":{"branches":["fix/a"],"default_base":"main","current":"work","next_cursor":"c2"}}
+{"type":"fs_branches","host":"h","workspace":"/code","query":"fix","limit":1,"cursor":"c2"}
+{"type":"fs_branches","branches":{"branches":["fix/b"],"default_base":"main","current":"work"}}
+```
+
+Keep `current` and `default_base` accessible without duplicating names. A missing cursor
+ends the list. On a cursor conflict discard the old pages and repeat the first request
+for the current filter without the cursor. Never append an old page to a new snapshot.
+
+### Folder safety and admission
+
+Compare the resolved parents of proposed and reserved folders even before the first chat
+exists. A background clone writes its id in temporary local Git configuration. Remove
+the marker on success and keep the entire checkout even if registration fails. A failed
+clone may remove its own marked Git metadata and an empty folder it created. Leave
+unmarked older partial clones and any folder with other entries for manual inspection.
+Recheck Files access after waits and before creating, initializing or registering a project.
+
+Simultaneous identical editor reads and directory listings share only the running operation.
+At most half of each pool can serve one path group. Determine that group without waiting on
+a filesystem call, using a Windows volume or share, or the first two Unix path components.
+Different aliases of one drive may fall in separate groups. Every caller still needs access
+when its own reply is sent.

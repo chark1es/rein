@@ -1033,6 +1033,10 @@ pub enum ClientRequest {
         query: String,
         /// Result cap; the daemon clamps it.
         limit: u32,
+        /// Accept partial or previous results during a scan with search_details.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        progressive: Option<bool>,
     },
     /// Stream one file's bytes as binary `blob_chunk` frames (ADR-256).
     ///
@@ -1213,6 +1217,18 @@ pub enum ClientRequest {
         host: HostId,
         /// Canonical workspace root.
         workspace: String,
+        /// Case-insensitive substring for a branch page with search_details.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        query: Option<String>,
+        /// Maximum names on a page, clamped to 1 through 200.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
+        /// Continuation for the same workspace, ref snapshot and query.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cursor: Option<String>,
     },
     /// List every MCP server known to this daemon (phase 4).
     ///
@@ -4785,6 +4801,7 @@ mod tests {
                     workspace: "/w".into(),
                     query: "a".into(),
                     limit: 10,
+                    progressive: None,
                 },
                 Files,
             ),
@@ -4834,6 +4851,9 @@ mod tests {
             ),
             (
                 ClientRequest::FsBranches {
+                    query: None,
+                    limit: None,
+                    cursor: None,
                     host: HostId::new("h"),
                     workspace: "/w".into(),
                 },
@@ -5701,6 +5721,32 @@ mod tests {
         .unwrap();
         assert!(!row.capabilities.conditional_poll);
         assert!(!row.capabilities.pull_request_actions);
+    }
+
+    #[test]
+    fn old_pickers_request_complete_answers() {
+        let files: ClientRequest = serde_json::from_str(
+            r#"{"type":"fs_find_files","host":"h","workspace":"/w","query":"","limit":10}"#,
+        )
+        .unwrap();
+        let branches: ClientRequest =
+            serde_json::from_str(r#"{"type":"fs_branches","host":"h","workspace":"/w"}"#).unwrap();
+        assert!(matches!(
+            files,
+            ClientRequest::FsFindFiles {
+                progressive: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            branches,
+            ClientRequest::FsBranches {
+                query: None,
+                limit: None,
+                cursor: None,
+                ..
+            }
+        ));
     }
 
     #[test]

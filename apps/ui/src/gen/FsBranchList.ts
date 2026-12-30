@@ -11,4 +11,12 @@ branches: Array<string>,
 /**
  * The base a `Base { base: None }` request resolves to, when one exists.
  */
-default_base: string | null, };
+default_base: string | null, 
+/**
+ * Checked-out branch, even when outside the page.
+ */
+current?: string, 
+/**
+ * Continue this filtered snapshot, absent at the end.
+ */
+next_cursor?: string, };

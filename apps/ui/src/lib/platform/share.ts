@@ -39,6 +39,9 @@ export function canShareFiles(): boolean {
 
 export type ShareResult = "shared" | "cancelled" | "failed";
 
+/** The most the phone shells take of one file (`share_file.rs`). */
+export const SHARE_FILE_MAX = 50 * 1024 * 1024;
+
 /**
  * Opens the share sheet with `text`. A person closing the sheet is
  * `cancelled`, not a failure; `failed` carries no message because the caller
@@ -59,14 +62,17 @@ export async function shareText(text: string, title?: string): Promise<ShareResu
 /**
  * Opens the share sheet with a file: another app, or the system's own Save
  * Image (ADR-260). The phone shells get the bytes as base64, since Android's
- * IPC carries text only, and share a copy from their cache.
+ * IPC carries text only, and share a copy from their cache. Turning a large file
+ * into that takes a while: once `signal` is given up nothing is written or opened.
  */
-export async function shareFile(file: File): Promise<ShareResult> {
+export async function shareFile(file: File, signal?: AbortSignal): Promise<ShareResult> {
   const route = shareRoute();
   if (route === null) return "failed";
   return settle(async () => {
+    if (signal?.aborted) throw new DOMException("", "AbortError");
     if (route === "native") {
       const data = await base64Of(file);
+      if (signal?.aborted) throw new DOMException("", "AbortError");
       const mime = file.type || "application/octet-stream";
       await tauriInternals()?.invoke<null>("share_file", { name: file.name, mime, data });
     } else {

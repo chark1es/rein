@@ -419,6 +419,80 @@ sweepOrSkip("layout shifts", { concurrent: true, timeout: LONGEST_MS }, () => {
       }
     }));
 
+  // The number comes with a computer's answer, long after the list is drawn (ADR-302).
+  for (const { name, viewport, held, stands } of [
+    {
+      name: "a sidebar with free room",
+      viewport: { width: 1280, height: 1000 },
+      held: ".q-inbox [data-thread-id], .q-shelf",
+      stands: ".q-unreadable-room",
+    },
+    {
+      name: "a full sidebar",
+      viewport: { width: 1280, height: 360 },
+      held: ".q-inbox [data-thread-id], .q-shelf",
+      stands: ".q-unreadable-end",
+    },
+    {
+      name: "the phone's inbox",
+      viewport: PHONE,
+      held: ".q-inbox [data-thread-id], .q-ph-shelf, .q-ph-fab",
+      stands: ".q-ph-fab-gap",
+    },
+  ]) {
+    it(`moves nothing in ${name} when some conversations could not be read`, () =>
+      onPage(
+        "/",
+        async (page) => {
+          // The threads themselves: a skeleton has rows too, and no line. Their list
+          // names no number, so one that came later would take the line away again.
+          await settle(page, ".q-inbox [data-thread-id]");
+          await inApp(
+            page,
+            `for (let tries = 0; tries < 200; tries++) {
+              const now = store.getState();
+              if (now.connection.status === "online" && now.lastSyncAt !== null && !now.loadingThreads) return;
+              await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+            throw new Error("the list was never read");`,
+          );
+          await settle(page, held);
+          const before = await places(page, held);
+          expect(before.length).toBeGreaterThan(1);
+          const count = (number: number) =>
+            inApp(
+              page,
+              `store.store.setState({ ...store.getState(), damagedThreads: ${number} });
+              await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));`,
+            );
+          await count(1);
+          expect(await page.locator(".q-unreadable").count()).toBe(1);
+          expect(await page.locator(`${stands} > .q-unreadable`).count()).toBe(1);
+          expect(await places(page, held)).toEqual(before);
+          const [line] = await places(page, ".q-unreadable");
+          await count(1200);
+          expect(await places(page, held)).toEqual(before);
+          expect((await places(page, ".q-unreadable"))[0]).toBe(line);
+          // Read to the end, where the list would jump down as the line goes.
+          const list = page.locator(".q-side-list, .q-ph-body").first();
+          await list.evaluate((node) => {
+            node.scrollTop = node.scrollHeight;
+          });
+          const atEnd = await places(page, held);
+          await count(0);
+          expect(await page.locator(".q-unreadable").count()).toBe(0);
+          expect(await places(page, held)).toEqual(atEnd);
+          await list.evaluate(async (node) => {
+            node.scrollTop = 0;
+            await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+          });
+          expect(await page.locator(".q-unreadable-end").count()).toBe(0);
+          expect(await places(page, held)).toEqual(before);
+        },
+        { viewport },
+      ));
+  }
+
   it("keeps the header and the thread list still when the link drops and returns", () =>
     onPage("/t/thr_a", async (page) => {
       const HELD_HERE = ".q-th-head button, .q-side .q-row, .q-side-search";

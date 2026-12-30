@@ -6,10 +6,10 @@
 //! batches so a huge hit set cannot stall the socket or allocate the world:
 //! the client renders them as they arrive and can dismiss the search.
 
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
-use grep_matcher::Matcher as _;
+use grep_matcher::{LineTerminator, Matcher as _};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, SearcherBuilder, Sink, SinkMatch};
 use rein_protocol::FsSearchMatch;
@@ -61,15 +61,20 @@ pub fn spawn(
     search_id: &str,
     options: SearchOptions,
 ) -> Result<mpsc::Receiver<rein_protocol::FsSearchBatch>, FsError> {
+    static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let slot = WORKERS
+        .try_acquire()
+        .map_err(|_| FsError::Io("Too many active searches. Try again.".into()))?;
     let matcher = matcher(&options)?;
     let (tx, rx) = mpsc::channel(32);
     let id = search_id.to_owned();
 
     std::thread::Builder::new()
         .name("rein-fssearch".into())
-        .spawn(move || {
+        .spawn(crate::server::checked_worker(move || {
+            let _slot = slot;
             run(&id, &options, &matcher, &tx);
-        })
+        }))
         .map_err(|error| FsError::Io(format!("spawn search worker: {error}")))?;
 
     Ok(rx)
@@ -79,6 +84,11 @@ fn matcher(options: &SearchOptions) -> Result<RegexMatcher, FsError> {
     RegexMatcherBuilder::new()
         .case_insensitive(!options.case_sensitive)
         .fixed_strings(!options.regex)
+        // The searcher strips line endings before matching. Setting the
+        // matcher terminator would reject an explicit optional carriage
+        // return in a portable expression such as foo\r?$.
+        .crlf(options.regex)
+        .line_terminator(None)
         .build(&options.query)
         .map_err(|error| FsError::Invalid(format!("invalid search pattern: {error}")))
 }
@@ -104,6 +114,9 @@ fn run(
     matcher: &RegexMatcher,
     tx: &mpsc::Sender<rein_protocol::FsSearchBatch>,
 ) -> usize {
+    let Ok(root) = super::PickerRoot::open(options.workspace.clone()) else {
+        return 0;
+    };
     let mut builder = walker(&options.workspace);
     builder
         .max_filesize(Some(MAX_FILE_BYTES))
@@ -126,6 +139,11 @@ fn run(
     }
 
     let mut searcher = SearcherBuilder::new()
+        .line_terminator(if options.regex {
+            LineTerminator::crlf()
+        } else {
+            LineTerminator::byte(b'\n')
+        })
         .line_number(true)
         .binary_detection(BinaryDetection::quit(b'\0'))
         .heap_limit(Some(HEAP_LIMIT))
@@ -138,6 +156,9 @@ fn run(
     for entry in builder.build() {
         // Nobody listens any more: stop before the next file, not after
         // the next full batch (which a rare query may never fill).
+        if visited % 256 == 0 && crate::server::check_effect().is_err() {
+            return visited;
+        }
         if truncated || tx.is_closed() {
             break;
         }
@@ -147,21 +168,48 @@ fn run(
             continue;
         }
         let path = entry.path();
-        let relative = path
-            .strip_prefix(&options.workspace)
-            .unwrap_or(path)
-            .components()
-            .map(|component| component.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
+        let Ok(rel) = path.strip_prefix(&options.workspace) else {
+            continue;
+        };
+        let Some(name) = rel.to_str() else { continue };
+        if cfg!(unix) && name.contains('\\') {
+            continue;
+        }
+        let relative = name.replace('\\', "/");
+        if !path.canonicalize().is_ok_and(|p| p == path) || tx.is_closed() {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let Ok(opened) = same_file::Handle::from_file(file) else {
+            continue;
+        };
         let mut sink = MatchSink {
+            cancelled: Some(tx),
             relative,
             matcher,
             matches: Vec::new(),
             // One more than the cap allows, so reaching the cap is known.
             budget: options.max_results.saturating_sub(total).saturating_add(1),
         };
-        if searcher.search_path(matcher, path, &mut sink).is_err() {
+        if searcher
+            .search_reader(matcher, opened.as_file().take(MAX_FILE_BYTES), &mut sink)
+            .is_err()
+            || sink.matches.is_empty()
+            || tx.is_closed()
+        {
+            continue;
+        }
+        // A directory can be exchanged for a link between walking and
+        // opening. Only publish matches from the same file inside the root.
+        let Ok(resolved) = path.canonicalize() else {
+            continue;
+        };
+        if resolved != path
+            || root.check().is_err()
+            || same_file::Handle::from_path(resolved).ok().as_ref() != Some(&opened)
+        {
             continue;
         }
         for found in sink.matches {
@@ -186,6 +234,10 @@ fn run(
         }
     }
 
+    if !batch.is_empty() && root.check().is_err() {
+        batch.clear();
+        truncated = true;
+    }
     let _ = tx.blocking_send(rein_protocol::FsSearchBatch {
         search_id: id.to_owned(),
         results: batch,
@@ -196,6 +248,7 @@ fn run(
 }
 
 struct MatchSink<'a> {
+    cancelled: Option<&'a mpsc::Sender<rein_protocol::FsSearchBatch>>,
     relative: String,
     matcher: &'a RegexMatcher,
     matches: Vec<FsSearchMatch>,
@@ -208,15 +261,25 @@ impl Sink for MatchSink<'_> {
 
     fn matched(
         &mut self,
-        _searcher: &grep_searcher::Searcher,
+        searcher: &grep_searcher::Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
+        if self.cancelled.is_some_and(mpsc::Sender::is_closed) {
+            return Ok(false);
+        }
         let bytes = mat.bytes();
         let Some(text) = std::str::from_utf8(bytes).ok() else {
             return Ok(self.matches.len() < self.budget);
         };
         let line = text.trim_end_matches(['\n', '\r']);
-        let (start, end) = self.locate(text, line.len());
+        let (start, end) = self.locate(
+            if searcher.line_terminator().is_crlf() {
+                text.strip_suffix("\r\n").unwrap_or(text)
+            } else {
+                text
+            },
+            line.len(),
+        );
         self.matches.push(FsSearchMatch {
             path: self.relative.clone(),
             line_number: mat.line_number().unwrap_or(1).min(u32::MAX as u64) as u32,
@@ -289,7 +352,7 @@ mod tests {
 
     fn options(workspace: &std::path::Path, query: &str, max_results: usize) -> SearchOptions {
         SearchOptions {
-            workspace: workspace.to_path_buf(),
+            workspace: workspace.canonicalize().unwrap(),
             query: query.to_owned(),
             regex: false,
             case_sensitive: true,
@@ -329,6 +392,7 @@ mod tests {
         let matcher = matcher(&options(std::path::Path::new("."), "hit", 5)).unwrap();
         let text = "hit\n".repeat(100_000);
         let mut sink = MatchSink {
+            cancelled: None,
             relative: "many.txt".into(),
             matcher: &matcher,
             matches: Vec::new(),
@@ -408,6 +472,40 @@ mod tests {
     }
 
     #[test]
+    fn regex_line_ends_exclude_the_carriage_return_and_keep_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mixed"), "é 1;\r\n犬 1;\nx 1;").unwrap();
+        let find = |query| {
+            collect(
+                spawn(
+                    "mixed",
+                    SearchOptions {
+                        regex: true,
+                        ..options(dir.path(), query, 20)
+                    },
+                )
+                .unwrap(),
+            )
+            .0
+        };
+        let hits = find("1;$");
+        assert_eq!(hits.len(), 3);
+        for (i, hit) in hits.iter().enumerate() {
+            assert_eq!(hit.line_number, i as u32 + 1);
+            assert_eq!(hit.column, 3);
+            assert!(hit.preview.ends_with("1;"));
+        }
+        assert!(find("1;.$").is_empty());
+        assert_eq!(find(r"1;\r?$"), hits);
+        assert_eq!(
+            collect(spawn("literal", options(dir.path(), "1;\r", 20)).unwrap())
+                .0
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn a_regex_match_reports_its_own_column() {
         let dir = tempfile::tempdir().unwrap();
         let options = SearchOptions {
@@ -425,6 +523,25 @@ mod tests {
         let (found, truncated) = collect(rx);
         assert_eq!(found.len(), 10);
         assert!(truncated);
+    }
+
+    #[test]
+    fn a_cancelled_search_stops_on_the_first_match_inside_a_file() {
+        let matcher = matcher(&options(Path::new("."), "hit", 500)).unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let mut sink = MatchSink {
+            cancelled: Some(&tx),
+            relative: "a".into(),
+            matcher: &matcher,
+            matches: vec![],
+            budget: 500,
+        };
+        drop(rx);
+        SearcherBuilder::new()
+            .build()
+            .search_slice(&matcher, b"hit\nhit\n", &mut sink)
+            .unwrap();
+        assert!(sink.matches.is_empty());
     }
 
     #[test]

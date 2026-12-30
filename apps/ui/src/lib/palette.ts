@@ -14,6 +14,7 @@ export function fold(text: string): string {
     .normalize("NFD")
     .replace(/(?<=\p{Script=Latin})\p{M}+/gu, "")
     .replace(/[\u2018\u2019]/g, "'")
+    .replace(/ς/g, "σ")
     .normalize("NFC");
 }
 

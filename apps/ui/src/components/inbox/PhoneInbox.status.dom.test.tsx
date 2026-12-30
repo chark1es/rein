@@ -142,7 +142,7 @@ describe("the phone connection icon", () => {
   });
 
   it("offers to retry the list when the machine connects but refreshing saved threads fails", async () => {
-    const retry = vi.spyOn(appStore, "retryThreadList").mockImplementation(() => {});
+    const retry = vi.spyOn(appStore, "retryThreadList").mockResolvedValue();
     store.setState({
       ...getState(),
       savedData: { savedAt: new Date(2026, 11, 6, 13, 58).getTime(), hostKey: "h" },

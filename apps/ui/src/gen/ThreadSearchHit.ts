@@ -2,6 +2,7 @@
 import type { MessageRole } from "./MessageRole";
 import type { ThreadId } from "./ThreadId";
 import type { ThreadSearchHitKind } from "./ThreadSearchHitKind";
+import type { TurnId } from "./TurnId";
 
 /**
  * One thread a search found, with the first thing in it that matched.
@@ -27,4 +28,12 @@ snippet: string,
 /**
  * Journal sequence of the matching message; absent for a pull request.
  */
-seq?: number, };
+seq?: number, 
+/**
+ * Turn containing the quoted message, when known.
+ */
+turn_id?: TurnId, 
+/**
+ * Message within that turn, when known.
+ */
+item_id?: string, };

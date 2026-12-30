@@ -583,6 +583,14 @@ export type AppState = {
   threadGroups: boolean | null;
   threadMoves: boolean | null;
   /**
+   * How many saved threads the daemon could not read and set apart (ADR-302):
+   * `null` when it does not say so to this device (an older daemon, a guest, a
+   * device without full access).
+   */
+  damagedThreads: number | null;
+  /** The daemon's run (`hello.daemon_boot_id`): another one read every saved thread again. */
+  daemonBootId: string | null;
+  /**
    * The connect machine the connected daemon owns, from its `hello`.
    *
    * A direct socket reaches exactly this daemon, so this is the machine the
@@ -649,6 +657,8 @@ export const SLICE_KEYS = [
   "continueAfterRestart",
   "threadGroups",
   "threadMoves",
+  "damagedThreads",
+  "daemonBootId",
   "daemonMachineId",
   "pendingCreates",
   "pendingActions",
@@ -724,6 +734,8 @@ function createInitialState(): AppState {
     continueAfterRestart: null,
     threadGroups: null,
     threadMoves: null,
+    damagedThreads: null,
+    daemonBootId: null,
     daemonMachineId: null,
     pendingCreates: [],
     pendingActions: {},
@@ -3379,12 +3391,15 @@ function wireClient(app: ReinClient): void {
     // change included: a warm resume keeps it instead of reading up to 1,000
     // summaries again (ADR-114). A cold start, a skipped gap, another
     // computer or a restarted daemon (whose restore re-read fields such as a
-    // branch without journaling them) reads it. These marks are the front's
-    // own; a computer in the back keeps its own (`backgroundReady`).
+    // branch without journaling them) reads it. So does another number of
+    // unreadable threads: one that was repaired came into the list without an
+    // event (ADR-302). These marks are the front's own; a computer in the back
+    // keeps its own (`backgroundReady`).
     const keepList =
       info.resumedFrom !== null &&
       !info.snapshotRequired &&
       getState().savedData === null &&
+      getState().damagedThreads === (info.damagedThreads ?? null) &&
       listedHostKey !== null &&
       listedHostKey === liveHostKey &&
       hostKeyFor(info.journalId ?? null, info.daemonMachineId) === liveHostKey &&
@@ -3528,6 +3543,8 @@ function readyFields(
     continueAfterRestart: info.continueAfterRestart ?? null,
     threadGroups: info.threadGroups ?? null,
     threadMoves: info.threadMoves ?? null,
+    damagedThreads: info.damagedThreads ?? null,
+    daemonBootId: info.daemonBootId,
     daemonMachineId: info.daemonMachineId,
   };
 }
@@ -3699,6 +3716,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     !info.snapshotRequired &&
     entry.listed &&
     state.elsewhere[key]?.savedData === null &&
+    state.elsewhere[key].damagedThreads === (info.damagedThreads ?? null) &&
     previous !== null &&
     hostKey !== null &&
     previousHostKey === hostKey &&
@@ -3767,19 +3785,20 @@ function dropSliceView(slice: MachineSlice): Partial<MachineSlice> {
     threadSeqs: {},
     logs,
     queues: {},
+    damagedThreads: null,
+    daemonBootId: null,
     savedData: null,
     lastSyncAt: null,
     loadingThreads: true,
   };
 }
 
-/** Retry the list for the computer named in the phone's status popover. */
-export function retryThreadList(key: MachineKey | null): void {
-  if (key === getState().focus) {
-    void loadThreads();
-  } else if (key !== null) {
+/** Reads one computer's list again, wherever it is. A failure is said where the list is. */
+export async function retryThreadList(key: MachineKey | null): Promise<void> {
+  if (key === getState().focus) await loadThreads();
+  else if (key !== null) {
     const entry = background.get(key);
-    if (entry) void listBackground(key, entry.client);
+    if (entry) await listBackground(key, entry.client);
   }
 }
 
@@ -3843,6 +3862,7 @@ function applyBackgroundList(
       response.head_seq,
       slice.pendingCreates.map((pending) => pending.tempId),
     ),
+    damagedThreads: response.damaged_thread_count ?? null,
     loadingThreads: false,
     threadsError: null,
     lastSyncAt: Date.now(),
@@ -4964,6 +4984,8 @@ function dropShownView(): void {
     threadSeqs: {},
     logs,
     queues: {},
+    damagedThreads: null,
+    daemonBootId: null,
     savedData: null,
     lastSyncAt: null,
     loadingThreads: !state.noComputer,
@@ -5626,6 +5648,7 @@ function applyFrontList(
   setState({
     ...current,
     threads,
+    damagedThreads: response.damaged_thread_count ?? null,
     loadingThreads: false,
     threadsError: null,
     lastSyncAt: Date.now(),

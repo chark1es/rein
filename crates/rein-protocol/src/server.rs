@@ -799,6 +799,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         workspace_updates: bool,
+        /// Message identities, progressive file lists and branch pages (ADR-314).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        search_details: bool,
         /// Push and PR requests can opt into long pre-push hooks.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
@@ -1163,6 +1167,10 @@ pub enum ResponseBody {
         /// More files match than `paths` holds, or the workspace has more
         /// files than the daemon looks at.
         truncated: bool,
+        /// A scan is in progress. Repeat the current query until this clears.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        scanning: Option<bool>,
     },
     /// A file's bytes follow as binary `blob_chunk` frames (ADR-256).
     ///
