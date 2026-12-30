@@ -456,6 +456,19 @@
   font-size: 12px;
   color: var(--fg-3);
 }
+/* What there is to say about the changes. Long addresses, before and now, scroll
+   here: they neither push the files away nor run into what is under the box. */
+.q-git-notes {
+  display: grid;
+  gap: 6px;
+  flex: none;
+  max-height: 96px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.q-git-notes:empty {
+  display: none;
+}
 /* Which commit, and where it goes: addresses have no spaces to break at. */
 .q-git-place {
   display: grid;

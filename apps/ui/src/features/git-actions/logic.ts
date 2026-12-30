@@ -107,6 +107,7 @@ export type QuickHint =
   | "behind"
   | "noRemote"
   | "ambiguousRemote"
+  | "unconfirmedRemote"
   | "forgeLoading"
   | "noCommits"
   | "upToDate"
@@ -313,12 +314,23 @@ function blockedOnDefault(status: GitThreadStatus, forge: ForgeContext): boolean
 }
 
 /**
- * Why there is nowhere to push: no remote at all, or several and none of them
+ * Why there is nowhere to push: no remote at all, several and none of them
  * chosen (no `origin`, no `branch.<name>.remote`), which a person fixes by
- * setting the branch's upstream rather than by adding a remote.
+ * setting the branch's upstream rather than by adding a remote, or one whose
+ * single address could not be confirmed, such as a remote with two push URLs.
  */
-function noRemoteReason(status: GitThreadStatus): "noRemote" | "ambiguousRemote" {
-  return (status.remote_count ?? 0) > 1 ? "ambiguousRemote" : "noRemote";
+export function destinationGap(status: GitThreadStatus): "none" | "several" | "unconfirmed" {
+  const count = status.remote_count;
+  if (count == null) return namesDestination(status) ? "unconfirmed" : "none";
+  return count === 0 ? "none" : count === 1 ? "unconfirmed" : "several";
+}
+
+function noRemoteReason(
+  status: GitThreadStatus,
+): "noRemote" | "ambiguousRemote" | "unconfirmedRemote" {
+  const gap = destinationGap(status);
+  if (gap === "several") return "ambiguousRemote";
+  return gap === "none" ? "noRemote" : "unconfirmedRemote";
 }
 
 /** The open pull request for this branch, when the forge reported one. */
@@ -450,6 +462,7 @@ export type MenuReason =
   | "behind"
   | "noRemote"
   | "ambiguousRemote"
+  | "unconfirmedRemote"
   | "nothingToPush"
   | "nothingToPull"
   | "diverged"

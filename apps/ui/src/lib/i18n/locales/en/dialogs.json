@@ -226,8 +226,9 @@
     "before": "Before: {{place}}",
     "now": "Now: {{place}}",
     "noDestination": {
-      "several": "This workspace has several remotes and none is origin, so rein does not guess where a push goes. Choose one in a terminal, then refresh:",
-      "none": "This workspace has no remote, so there is nowhere to push to."
+      "several": "This workspace has several remotes, and rein does not guess where a push goes: none is origin, or the chosen one has more than one address. Choose one in a terminal, then refresh:",
+      "none": "This workspace has no remote, so there is nowhere to push to.",
+      "unconfirmed": "rein could not confirm the one address a push from here goes to. The remote may have several push addresses, or one that cannot be read. See them in a terminal:"
     }
   },
   "pullRequest": {
@@ -293,9 +294,10 @@
       "noRemote": "This workspace has no remote to push to.",
       "noCommits": "No commits to push yet.",
       "upToDate": "Up to date: nothing to commit or push.",
-      "ambiguousRemote": "Several remotes and none is origin. Set this branch's upstream first, and the push will use it.",
+      "ambiguousRemote": "Several remotes, and it is not clear which one a push goes to. Set this branch's upstream first, and the push will use it.",
       "forgeLoading": "Checking the forge…",
-      "unread": "Pushed. The status after it could not be read yet; rein asks again."
+      "unread": "Pushed. The status after it could not be read yet; rein asks again.",
+      "unconfirmedRemote": "The one address a push goes to could not be confirmed. The remote may have several push addresses."
     },
     "menu": {
       "commit": "Commit…",
@@ -323,9 +325,10 @@
       "onDefault": "You are on the default branch.",
       "noCommits": "No commits for a pull request yet.",
       "noCommitsAhead": "No commits ahead of {{base}} yet.",
-      "ambiguousRemote": "Several remotes and none is origin; set this branch's upstream first.",
+      "ambiguousRemote": "Several remotes, and it is not clear which one a push goes to; set this branch's upstream first.",
       "forgeElsewhere": "This branch pushes to {{remote}}, which is not a supported forge remote.",
-      "unread": "The status after the push could not be read yet."
+      "unread": "The status after the push could not be read yet.",
+      "unconfirmedRemote": "The push address could not be confirmed."
     },
     "failed": {
       "commit": "Commit failed",
