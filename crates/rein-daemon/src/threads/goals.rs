@@ -137,6 +137,8 @@ impl ThreadManager {
                     .unwrap_or_else(goals::new_goal_id);
                 StoredQueuedMessage {
                     message: QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: QueuedMessageId::new_uuid_v7(),
                         text,
                         attachments: Vec::new(),
@@ -532,6 +534,8 @@ impl Inner {
         if !waiting {
             record.meta.queued.push(StoredQueuedMessage {
                 message: QueuedMessage {
+                    client_message_id: None,
+                    revision: 0,
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: prompt,
                     attachments: Vec::new(),

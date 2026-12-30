@@ -6005,6 +6005,7 @@ impl ThreadRecord {
             Some(position) => {
                 let place = &mut self.meta.queued[position];
                 row.message.message_id.clone_from(&place.message.message_id);
+                row.message.revision = place.message.revision.saturating_add(1);
                 *place = row;
                 place.message.message_id.clone()
             }
@@ -13618,6 +13619,8 @@ impl ThreadManager {
                         // restart to show, and a definite refusal removes it.
                         let claimed = StoredQueuedMessage {
                             message: QueuedMessage {
+                                client_message_id: client_message_id.clone(),
+                                revision: 0,
                                 message_id: message_id.clone(),
                                 text: text.clone(),
                                 attachments: resolved_attachments.clone(),
@@ -13807,7 +13810,12 @@ impl ThreadManager {
                             drop(record);
                             if starts {
                                 let _ = self
-                                    .start_requeued_steer(handle, thread_id, &id, yields_to_stop)
+                                    .start_requeued_steer(
+                                        handle,
+                                        thread_id,
+                                        QueueTarget::any(&id),
+                                        yields_to_stop,
+                                    )
                                     .await;
                             }
                             return Ok(AcceptedMessage {
@@ -14111,6 +14119,8 @@ impl ThreadManager {
                 self.inner
                     .release_armed_limit(&mut record, release_pending, &mut domain);
             let mut queued = QueuedMessage {
+                client_message_id: client_message_id.clone(),
+                revision: 0,
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text,
                 attachments: resolved_attachments,
@@ -14332,6 +14342,7 @@ impl ThreadManager {
                     // The newer fire's authority is the one that applies, and
                     // so is a task's newer prompt (ADR-268).
                     let row = &mut record.meta.queued[position];
+                    row.message.revision = row.message.revision.saturating_add(1);
                     row.message.text = text;
                     row.message.attachments = resolved_attachments;
                     row.ceiling = ceiling;
@@ -14343,6 +14354,8 @@ impl ThreadManager {
                     let message_id = QueuedMessageId::new_uuid_v7();
                     record.meta.queued.push(StoredQueuedMessage {
                         message: QueuedMessage {
+                            client_message_id: client_message_id.clone(),
+                            revision: 0,
                             message_id: message_id.clone(),
                             text,
                             attachments: resolved_attachments,
@@ -14398,6 +14411,8 @@ impl ThreadManager {
         {
             let snapshot = record.start_snapshot();
             let mut queued = QueuedMessage {
+                client_message_id: client_message_id.clone(),
+                revision: 0,
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text,
                 attachments: resolved_attachments,
@@ -14600,6 +14615,8 @@ impl ThreadManager {
         record.meta.claimed.push(QueuedClaim {
             message: StoredQueuedMessage {
                 message: QueuedMessage {
+                    client_message_id: client_message_id.clone(),
+                    revision: 0,
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: text.clone(),
                     attachments: resolved_attachments.clone(),
@@ -14708,8 +14725,28 @@ impl ThreadManager {
         message_id: &QueuedMessageId,
         action: QueueAction,
     ) -> Result<QueueUpdate, ManagerError> {
-        self.change_queue(thread_id, message_id, action, false)
+        self.queue_message_at(thread_id, message_id, action, None)
             .await
+    }
+
+    /// Apply the action to the version the caller actually read.
+    pub(crate) async fn queue_message_at(
+        &self,
+        thread_id: &ThreadId,
+        message_id: &QueuedMessageId,
+        action: QueueAction,
+        revision: Option<u32>,
+    ) -> Result<QueueUpdate, ManagerError> {
+        self.change_queue(
+            thread_id,
+            QueueTarget {
+                id: message_id,
+                revision,
+            },
+            action,
+            false,
+        )
+        .await
     }
 
     /// [`Self::queue_message`], for the person or for an agent. An agent's
@@ -14718,7 +14755,7 @@ impl ThreadManager {
     async fn change_queue(
         &self,
         thread_id: &ThreadId,
-        message_id: &QueuedMessageId,
+        target: QueueTarget<'_>,
         action: QueueAction,
         yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
@@ -14728,7 +14765,7 @@ impl ThreadManager {
             QueueAction::Edit { text, attachments } => {
                 if attachments.is_empty() {
                     return self
-                        .edit_queued(&handle, thread_id, message_id, text, Vec::new())
+                        .edit_queued(&handle, thread_id, target, text, Vec::new())
                         .await;
                 }
                 // Held like a send's: the message may start while the files
@@ -14739,7 +14776,7 @@ impl ThreadManager {
                     .resolve_attachments(thread_id, &attachments, Some(&holder))
                     .await?;
                 let edited = self
-                    .edit_queued(&handle, thread_id, message_id, text, resolved)
+                    .edit_queued(&handle, thread_id, target, text, resolved)
                     .await;
                 self.inner.settle_attachments(&holder, edited.is_ok()).await;
                 edited
@@ -14751,7 +14788,7 @@ impl ThreadManager {
                         "thread {thread_id} is closed"
                     )));
                 }
-                let index = queue_position(&record, message_id)?;
+                let index = target.position(&record)?;
                 let previous = record.meta.queued.clone();
                 record.meta.queued.remove(index);
                 record.note_queue_change();
@@ -14771,7 +14808,7 @@ impl ThreadManager {
                         "thread {thread_id} is closed"
                     )));
                 }
-                let index = queue_position(&record, message_id)?;
+                let index = target.position(&record)?;
                 let target = match direction {
                     QueueDirection::Up => index.checked_sub(1),
                     QueueDirection::Down => {
@@ -14796,18 +14833,11 @@ impl ThreadManager {
                 Ok(queue_update(thread_id, &record, seq))
             }
             QueueAction::SendNow { turn_id } => {
-                self.send_queued(
-                    handle,
-                    thread_id,
-                    message_id,
-                    turn_id,
-                    false,
-                    yields_to_stop,
-                )
-                .await
+                self.send_queued(handle, thread_id, target, turn_id, false, yields_to_stop)
+                    .await
             }
             QueueAction::Steer { turn_id } => {
-                self.send_queued(handle, thread_id, message_id, turn_id, true, yields_to_stop)
+                self.send_queued(handle, thread_id, target, turn_id, true, yields_to_stop)
                     .await
             }
         }
@@ -14819,7 +14849,7 @@ impl ThreadManager {
         &self,
         handle: &ThreadHandle,
         thread_id: &ThreadId,
-        message_id: &QueuedMessageId,
+        target: QueueTarget<'_>,
         text: String,
         attachments: Vec<Attachment>,
     ) -> Result<QueueUpdate, ManagerError> {
@@ -14829,10 +14859,14 @@ impl ThreadManager {
                 "thread {thread_id} is closed"
             )));
         }
-        let index = queue_position(&record, message_id)?;
+        let index = target.position(&record)?;
         let previous = record.meta.queued.clone();
         {
             let item = &mut record.meta.queued[index].message;
+            item.revision = item
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| ManagerError::Conflict("this message has too many edits".into()))?;
             item.text = text;
             item.attachments = attachments;
         }
@@ -14893,11 +14927,12 @@ impl ThreadManager {
         &self,
         handle: ThreadHandle,
         thread_id: &ThreadId,
-        message_id: &QueuedMessageId,
+        target: QueueTarget<'_>,
         turn_id: Option<TurnId>,
         steer_only: bool,
         yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
+        let message_id = target.id;
         let (index, active, harness, live, ceiling, grant, bound) = {
             let record = handle.lock().await;
             if record.closed {
@@ -14905,7 +14940,7 @@ impl ThreadManager {
                     "thread {thread_id} is closed"
                 )));
             }
-            let index = queue_position(&record, message_id)?;
+            let index = target.position(&record)?;
             record.check_queue_steer(message_id, yields_to_stop)?;
             let stored = &record.meta.queued[index];
             (
@@ -14940,7 +14975,7 @@ impl ThreadManager {
                 ));
             }
             return self
-                .move_queued_to_front(handle, thread_id, message_id, index, yields_to_stop)
+                .move_queued_to_front(handle, thread_id, target, index, yields_to_stop)
                 .await;
         }
 
@@ -14956,13 +14991,7 @@ impl ThreadManager {
         {
             if session.steer_mode == rein_protocol::SteerMode::Restart {
                 let update = self
-                    .move_queued_to_front(
-                        handle.clone(),
-                        thread_id,
-                        message_id,
-                        index,
-                        yields_to_stop,
-                    )
+                    .move_queued_to_front(handle.clone(), thread_id, target, index, yields_to_stop)
                     .await?;
                 self.restart_after_queue(&handle, &active_turn_id, message_id, yields_to_stop)
                     .await;
@@ -14986,7 +15015,7 @@ impl ThreadManager {
             let claimed = self
                 .claim_queued_for_steer(
                     &handle,
-                    message_id,
+                    target,
                     index,
                     &active_turn_id,
                     &grants,
@@ -15005,7 +15034,7 @@ impl ThreadManager {
                     ));
                 }
                 return self
-                    .move_queued_to_front(handle, thread_id, message_id, index, yields_to_stop)
+                    .move_queued_to_front(handle, thread_id, target, index, yields_to_stop)
                     .await;
             };
             // Mark the claim in flight before the `sending` save: from here
@@ -15047,7 +15076,7 @@ impl ThreadManager {
                 drop(record);
                 if starts {
                     return self
-                        .start_requeued_steer(handle, thread_id, message_id, yields_to_stop)
+                        .start_requeued_steer(handle, thread_id, target, yields_to_stop)
                         .await;
                 }
                 return Err(ManagerError::Internal(
@@ -15182,7 +15211,7 @@ impl ThreadManager {
                     if starts {
                         drop(record);
                         return self
-                            .start_requeued_steer(handle, thread_id, message_id, yields_to_stop)
+                            .start_requeued_steer(handle, thread_id, target, yields_to_stop)
                             .await;
                     }
                     if let SteerFailure::Rejected(error) = failure {
@@ -15374,7 +15403,7 @@ impl ThreadManager {
             });
         }
 
-        self.move_queued_to_front(handle, thread_id, message_id, index, yields_to_stop)
+        self.move_queued_to_front(handle, thread_id, target, index, yields_to_stop)
             .await
     }
 
@@ -15392,14 +15421,15 @@ impl ThreadManager {
     async fn claim_queued_for_steer(
         &self,
         handle: &ThreadHandle,
-        message_id: &QueuedMessageId,
+        target: QueueTarget<'_>,
         expected_index: usize,
         turn_id: &TurnId,
         grants: &SteerGrants,
         yields_to_stop: bool,
     ) -> Result<Option<StoredQueuedMessage>, ManagerError> {
+        let message_id = target.id;
         let mut record = handle.lock().await;
-        let current = queue_position(&record, message_id)?;
+        let current = target.position(&record)?;
         record.check_queue_steer(message_id, yields_to_stop)?;
         if current != expected_index {
             return Err(ManagerError::Conflict(
@@ -15467,10 +15497,11 @@ impl ThreadManager {
         &self,
         handle: ThreadHandle,
         thread_id: &ThreadId,
-        message_id: &QueuedMessageId,
+        target: QueueTarget<'_>,
         index: usize,
         yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
+        let message_id = target.id;
         let switch_lock = handle.lock().await.switch_lock.clone();
         let _switch = switch_lock.lock().await;
         let record = handle.lock().await;
@@ -15479,7 +15510,7 @@ impl ThreadManager {
                 "thread {thread_id} is closed"
             )));
         }
-        let current = queue_position(&record, message_id)?;
+        let current = target.position(&record)?;
         record.check_queue_steer(message_id, yields_to_stop)?;
         if current != index {
             return Err(ManagerError::Conflict(
@@ -15501,13 +15532,14 @@ impl ThreadManager {
         &self,
         handle: ThreadHandle,
         thread_id: &ThreadId,
-        message_id: &QueuedMessageId,
+        target: QueueTarget<'_>,
         yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
+        let message_id = target.id;
         let switch_lock = handle.lock().await.switch_lock.clone();
         let _switch = switch_lock.lock().await;
         let mut record = handle.lock().await;
-        let index = queue_position(&record, message_id)?;
+        let index = target.position(&record)?;
         if !record.requeued_steer_starts() {
             let (_, seq) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await?;
             return Ok(queue_update(thread_id, &record, seq));
@@ -21846,7 +21878,7 @@ impl Inner {
                 // Whose steer it was is not known here, and need not be: a
                 // person's lifted their Stop as the provider took it.
                 if let Err(error) = manager
-                    .start_requeued_steer(task, &thread_id, &message_id, true)
+                    .start_requeued_steer(task, &thread_id, QueueTarget::any(&message_id), true)
                     .await
                 {
                     tracing::warn!(%thread_id, %error, "a declined steer was not started");
@@ -30851,6 +30883,8 @@ impl Inner {
                 0,
                 StoredQueuedMessage {
                     message: QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: QueuedMessageId::new_uuid_v7(),
                         text: prompt.clone(),
                         attachments: Vec::new(),
@@ -32578,21 +32612,41 @@ fn harness_refs(attachments: &[Attachment]) -> Vec<AttachmentRef> {
         .collect()
 }
 
-/// Where a queued message sits, or the conflict that says it already started.
-fn queue_position(
-    record: &ThreadRecord,
-    message_id: &QueuedMessageId,
-) -> Result<usize, ManagerError> {
-    record
-        .meta
-        .queued
-        .iter()
-        .position(|entry| &entry.message.message_id == message_id)
-        .ok_or_else(|| {
-            ManagerError::Conflict(format!(
-                "message {message_id} is no longer queued; its turn has already started"
-            ))
-        })
+/// Carry the caller's version across attachment resolution, permission
+/// checks and the switch gate. Each effect looks again under its own lock.
+#[derive(Clone, Copy)]
+struct QueueTarget<'a> {
+    id: &'a QueuedMessageId,
+    revision: Option<u32>,
+}
+
+impl<'a> QueueTarget<'a> {
+    fn any(id: &'a QueuedMessageId) -> Self {
+        Self { id, revision: None }
+    }
+
+    fn position(self, record: &ThreadRecord) -> Result<usize, ManagerError> {
+        let id = self.id;
+        let index = record
+            .meta
+            .queued
+            .iter()
+            .position(|row| &row.message.message_id == id)
+            .ok_or_else(|| {
+                ManagerError::Conflict(format!(
+                    "message {id} is no longer queued; its turn has already started"
+                ))
+            })?;
+        if self
+            .revision
+            .is_some_and(|revision| record.meta.queued[index].message.revision != revision)
+        {
+            return Err(ManagerError::Conflict(format!(
+                "message {id} changed. Read the queue again before continuing."
+            )));
+        }
+        Ok(index)
+    }
 }
 
 /// Puts a message that failed to steer back where it was.
@@ -37364,6 +37418,8 @@ mod tests {
                 .queued
                 .push(crate::journal::StoredQueuedMessage {
                     message: rein_protocol::QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: rein_protocol::QueuedMessageId::new("qm_uncertain"),
                         text: "maybe delivered".into(),
                         attachments: Vec::new(),
@@ -37394,6 +37450,8 @@ mod tests {
             record.meta.claimed.push(crate::journal::QueuedClaim {
                 message: crate::journal::StoredQueuedMessage {
                     message: rein_protocol::QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: rein_protocol::QueuedMessageId::new("qm_sending"),
                         text: "in flight".into(),
                         attachments: Vec::new(),
@@ -56026,6 +56084,8 @@ mod tests {
                 .queued
                 .push(crate::journal::StoredQueuedMessage {
                     message: QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: message_id.clone(),
                         text: "go left".into(),
                         attachments: Vec::new(),
@@ -56454,7 +56514,7 @@ mod tests {
         manager
             .claim_queued_for_steer(
                 &handle,
-                &message_id,
+                QueueTarget::any(&message_id),
                 0,
                 &created.turn_id,
                 &SteerGrants::default(),
@@ -59234,6 +59294,8 @@ mod tests {
         meta.claimed.push(QueuedClaim {
             message: StoredQueuedMessage {
                 message: QueuedMessage {
+                    client_message_id: None,
+                    revision: 0,
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: "accepted already".into(),
                     attachments: Vec::new(),
@@ -59428,6 +59490,8 @@ mod tests {
         meta.claimed.push(QueuedClaim {
             message: StoredQueuedMessage {
                 message: QueuedMessage {
+                    client_message_id: None,
+                    revision: 0,
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: "refused while idle".into(),
                     attachments: Vec::new(),
@@ -59511,6 +59575,8 @@ mod tests {
         meta.claimed.push(QueuedClaim {
             message: StoredQueuedMessage {
                 message: QueuedMessage {
+                    client_message_id: None,
+                    revision: 0,
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: "from an older daemon".into(),
                     attachments: Vec::new(),
@@ -59595,7 +59661,7 @@ mod tests {
         let claimed = manager
             .claim_queued_for_steer(
                 &handle,
-                &message_id,
+                QueueTarget::any(&message_id),
                 0,
                 &created.turn_id,
                 &SteerGrants::default(),
@@ -60867,7 +60933,14 @@ mod tests {
         let mut ids = Vec::new();
         for text in ["alpha", "beta", "gamma"] {
             let accepted = manager
-                .send_message(&created.thread_id, text.into(), Vec::new())
+                .send_client_message(
+                    &created.thread_id,
+                    text.into(),
+                    Vec::new(),
+                    SendMode::Queue,
+                    None,
+                    text,
+                )
                 .await
                 .expect("queue");
             ids.push(accepted.queued_message_id.expect("queued id"));
@@ -60883,6 +60956,25 @@ mod tests {
             )
             .await
             .expect("edit");
+        let rows = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(rows.queued[1].client_message_id.as_deref(), Some("beta"));
+        assert_eq!(rows.queued[1].revision, 1);
+        for action in [
+            QueueAction::Remove,
+            QueueAction::Edit {
+                text: "stale".into(),
+                attachments: vec![],
+            },
+            QueueAction::SendNow { turn_id: None },
+            QueueAction::Steer {
+                turn_id: Some(created.turn_id.clone()),
+            },
+        ] {
+            let result = manager
+                .queue_message_at(&created.thread_id, &ids[1], action, Some(0))
+                .await;
+            assert!(matches!(result, Err(ManagerError::Conflict(_))));
+        }
         manager
             .queue_message(
                 &created.thread_id,
@@ -64854,6 +64946,8 @@ mod tests {
             record.meta.claimed.push(QueuedClaim {
                 message: StoredQueuedMessage {
                     message: QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: QueuedMessageId::new_uuid_v7(),
                         text: "claimed".into(),
                         attachments: Vec::new(),
@@ -69345,6 +69439,8 @@ mod tests {
             .expect("handle");
         handle.lock().await.meta.queued.push(StoredQueuedMessage {
             message: QueuedMessage {
+                client_message_id: None,
+                revision: 0,
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text: "queued".into(),
                 attachments: Vec::new(),

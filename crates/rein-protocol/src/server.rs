@@ -512,6 +512,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         client_message_ids: bool,
+        /// Whether queue actions check the revision of a message and rows carry client ids.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        queue_message_revisions: bool,
         /// Whether summaries report the permission mode of the running turn.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]

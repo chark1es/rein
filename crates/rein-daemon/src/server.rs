@@ -3186,6 +3186,7 @@ impl Connection {
                                 ),
                             ),
                             client_message_ids: true,
+                            queue_message_revisions: true,
                             turn_runtime_modes: true,
                             connect_sign_in: !self.origin.is_remote(),
                             thread_extras: true,
@@ -3615,6 +3616,7 @@ impl Connection {
                     })
                     .map_err(crate::threads::ManagerError::into_proto),
                 ClientRequest::QueueMessage {
+                    expected_revision,
                     thread_id,
                     message_id,
                     action,
@@ -3629,7 +3631,7 @@ impl Connection {
                     let result = self
                         .state
                         .manager
-                        .queue_message(&thread_id, &message_id, action)
+                        .queue_message_at(&thread_id, &message_id, action, expected_revision)
                         .await;
                     if result.is_ok() {
                         self.audit(

@@ -228,7 +228,7 @@ impl ThreadManager {
         message_id: &QueuedMessageId,
         action: QueueAction,
     ) -> Result<QueueUpdate, ManagerError> {
-        self.change_queue(thread_id, message_id, action, true)
+        self.change_queue(thread_id, QueueTarget::any(message_id), action, true)
             .await
             .map_err(without_after_stop)
     }
@@ -814,7 +814,14 @@ mod tests {
         let row = rig.queue("go left").await;
         let handle = rig.handle().await;
         rig.manager
-            .claim_queued_for_steer(&handle, &row, 0, &rig.turn, &SteerGrants::default(), true)
+            .claim_queued_for_steer(
+                &handle,
+                QueueTarget::any(&row),
+                0,
+                &rig.turn,
+                &SteerGrants::default(),
+                true,
+            )
             .await
             .expect("claim")
             .expect("the turn takes messages");

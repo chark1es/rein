@@ -354,6 +354,10 @@ journal_id?: string,
  */
 client_message_ids?: boolean, 
 /**
+ * Whether queue actions check the revision of a message and rows carry client ids.
+ */
+queue_message_revisions?: boolean, 
+/**
  * Whether summaries report the permission mode of the running turn.
  */
 turn_runtime_modes?: boolean, 

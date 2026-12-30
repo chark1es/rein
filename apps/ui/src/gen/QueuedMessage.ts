@@ -11,6 +11,14 @@ export type QueuedMessage = {
  */
 message_id: QueuedMessageId, 
 /**
+ * The id supplied by the original sender, when one was supplied.
+ */
+client_message_id?: string, 
+/**
+ * Changes on edits, independently of other messages or a daemon restart.
+ */
+revision?: number, 
+/**
  * Message text.
  */
 text: string, 

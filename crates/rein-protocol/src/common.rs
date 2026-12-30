@@ -1584,6 +1584,14 @@ pub struct ThreadLifecycleView {
 pub struct QueuedMessage {
     /// Stable id used to edit, remove, move or steer this message.
     pub message_id: crate::ids::QueuedMessageId,
+    /// The id supplied by the original sender, when one was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_message_id: Option<String>,
+    /// Changes on edits, independently of other messages or a daemon restart.
+    #[serde(default)]
+    #[ts(as = "Option<u32>", optional)]
+    pub revision: u32,
     /// Message text.
     pub text: String,
     /// Attachments delivered with the message, in the order they were added.
@@ -2150,6 +2158,8 @@ mod tests {
 
     fn queued(text: &str) -> QueuedMessage {
         QueuedMessage {
+            client_message_id: None,
+            revision: 0,
             message_id: crate::ids::QueuedMessageId::new_uuid_v7(),
             text: text.into(),
             attachments: Vec::new(),

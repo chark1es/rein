@@ -309,6 +309,10 @@ pub enum ClientRequest {
         thread_id: ThreadId,
         /// Message to change.
         message_id: crate::ids::QueuedMessageId,
+        /// The revision of this message the person saw. A mismatch refuses the action.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_revision: Option<u32>,
         /// What to do with it.
         action: QueueAction,
     },
@@ -4242,6 +4246,7 @@ mod tests {
     #[test]
     fn queue_actions_round_trip() {
         let request = ClientRequest::QueueMessage {
+            expected_revision: None,
             thread_id: ThreadId::new("th_1"),
             message_id: crate::ids::QueuedMessageId::new("qm_1"),
             action: QueueAction::Edit {

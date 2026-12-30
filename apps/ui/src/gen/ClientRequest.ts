@@ -320,6 +320,10 @@ thread_id: ThreadId,
  */
 message_id: QueuedMessageId, 
 /**
+ * The revision of this message the person saw. A mismatch refuses the action.
+ */
+expected_revision?: number, 
+/**
  * What to do with it.
  */
 action: QueueAction, } | { "type": "get_thread_queue", 
