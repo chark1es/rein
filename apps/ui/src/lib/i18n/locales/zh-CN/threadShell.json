@@ -54,6 +54,7 @@
   "approval": {
     "label": "审批请求",
     "answered": "已回答",
+    "hiddenAnswer": "为保护隐私，已隐藏旧回答",
     "noAnswer": "没有回答",
     "theHost": "主机",
     "agent": "智能体",

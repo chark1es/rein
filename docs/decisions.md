@@ -23341,6 +23341,10 @@ turn, because every place rein keeps is a row, and a turn is one row.
   If Codex marks any question in a batch `isSecret`, the whole batch uses the turn’s private
   card (ADR-151), even with MCP tools off. Codex receives only file paths, one per field.
   A withdrawn request closes the card. A malformed or unavailable card sends no answers.
+  Older Codex questions stored no privacy mark and had no structured question list. The app
+  hides all such unmarked answers on replay and cache load, including plain questions from
+  other agents with the same shape. New ordinary answers carry `public_answer`. The owner can
+  [remove old answers from the journal](private-answers.md).
 - **What Find opens is not the person's choice.** It is not remembered, and closing a row closes it under the
   match until the next step.
 - **One region reads the thread out,** from the log. Virtual rows cannot: they are not there while the reader

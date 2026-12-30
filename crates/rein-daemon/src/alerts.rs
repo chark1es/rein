@@ -353,6 +353,7 @@ fn secret_card_as_hand(event: Event) -> (Event, bool) {
             thread_id,
             approval_id: request_id,
             option_id: None,
+            public_answer: None,
             by_device: None,
         },
         other => other,
@@ -1700,6 +1701,7 @@ mod tests {
             thread_id: ThreadId::new("th_test"),
             approval_id: "approval_1".into(),
             option_id: None,
+            public_answer: None,
             by_device: None,
         }
     }
@@ -2191,6 +2193,7 @@ mod tests {
                 thread_id: parent.clone(),
                 approval_id: "apr_child".into(),
                 option_id: None,
+                public_answer: None,
                 by_device: None,
             },
             AgentAlertState::Approval,
@@ -2984,6 +2987,7 @@ mod tests {
             thread_id: ThreadId::new("th_test"),
             approval_id: id.into(),
             option_id: None,
+            public_answer: None,
             by_device: None,
         }
     }

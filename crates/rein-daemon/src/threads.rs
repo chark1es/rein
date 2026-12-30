@@ -8153,6 +8153,7 @@ fn approval_resolutions(
             thread_id: thread_id.clone(),
             approval_id: approval_id.clone(),
             option_id: None,
+            public_answer: None,
             by_device: None,
         });
     }
@@ -8800,6 +8801,7 @@ impl ThreadManager {
                 thread_id: parent_thread_id.clone(),
                 approval_id,
                 option_id: None,
+                public_answer: None,
                 by_device: None,
             });
         }
@@ -8950,6 +8952,7 @@ impl ThreadManager {
             thread_id: thread_id.clone(),
             approval_id: approval_id.to_owned(),
             option_id,
+            public_answer: None,
             by_device,
         }];
         self.inner.emit(&mut record, domain, wire).await?;
@@ -10722,6 +10725,7 @@ impl ThreadManager {
                         thread_id: parent_thread_id.clone(),
                         approval_id,
                         option_id: None,
+                        public_answer: None,
                         by_device: None,
                     });
                 }
@@ -10768,6 +10772,7 @@ impl ThreadManager {
                 thread_id: child_thread_id.clone(),
                 approval_id,
                 option_id: None,
+                public_answer: None,
                 by_device: None,
             });
         }
@@ -17670,6 +17675,7 @@ impl ThreadManager {
                     thread_id: target_thread.clone(),
                     approval_id: target_approval,
                     option_id: option_id.clone(),
+                    public_answer: Some(true),
                     by_device: by_device.clone(),
                 }];
                 self.inner.emit(&mut target_record, domain, wire).await?;
@@ -17693,6 +17699,7 @@ impl ThreadManager {
                         thread_id: copy.thread_id,
                         approval_id: copy.approval_id,
                         option_id: option_id.clone(),
+                        public_answer: Some(true),
                         by_device: by_device.clone(),
                     }];
                     let _ = self.inner.emit(&mut mirror_record, domain, wire).await;
@@ -17729,6 +17736,7 @@ impl ThreadManager {
                 thread_id: thread_id.clone(),
                 approval_id: approval_id.to_owned(),
                 option_id: None,
+                public_answer: None,
                 by_device: None,
             }];
             if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
@@ -21979,6 +21987,7 @@ impl Inner {
             thread_id: mirror.thread_id,
             approval_id: mirror.approval_id,
             option_id: None,
+            public_answer: None,
             by_device: None,
         }];
         if let Err(error) = self.emit(&mut record, domain, wire).await {
@@ -23978,6 +23987,7 @@ impl Inner {
                         thread_id: record.meta.thread_id.clone(),
                         approval_id,
                         option_id: None,
+                        public_answer: None,
                         by_device: None,
                     }
                 }));
@@ -29709,6 +29719,7 @@ impl Inner {
                             thread_id: thread_id.clone(),
                             approval_id: cue,
                             option_id: None,
+                            public_answer: None,
                             by_device: None,
                         });
                         withdrawn_mirror =

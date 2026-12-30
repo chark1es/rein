@@ -60,6 +60,8 @@ export type ApprovalItem = {
    * list for each question (ADR-315). Never the raw answer.
    */
   answers?: string[][];
+  /** Old unstructured answers could include a private Codex question. */
+  publicAnswer?: boolean;
 };
 
 export type LimitItem = {
@@ -1313,8 +1315,11 @@ function keepAnswers(draft: Draft, event: Extract<Event, { type: "approval_resol
     // Only a question has words worth keeping: the others show what was allowed
     // by what the agent then did.
     if (item.approvalKind !== "question") return;
-    const answers = questionAnswers(item, event.option_id);
-    ownTurnAt(draft, index).items[at] = { ...item, answers };
+    // Old Codex cards never had structured questions or a privacy bit.
+    const publicAnswer =
+      event.public_answer === true || !!item.questions?.length || event.option_id == null;
+    const answers = publicAnswer ? questionAnswers(item, event.option_id) : [];
+    ownTurnAt(draft, index).items[at] = { ...item, publicAnswer, answers };
     return;
   }
   // It may have been asked in a turn not read yet (ADR-229).

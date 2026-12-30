@@ -2699,6 +2699,10 @@ pub enum Event {
         approval_id: String,
         /// Selected option id, when the hand was a question.
         option_id: Option<String>,
+        /// The answering daemon separated private questions before accepting this answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        public_answer: Option<bool>,
         /// Device that answered, when the daemon knows it.
         by_device: Option<DeviceId>,
     },

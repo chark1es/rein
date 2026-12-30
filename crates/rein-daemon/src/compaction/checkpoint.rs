@@ -1019,6 +1019,7 @@ pub(crate) mod tests {
             thread_id: Script::thread(),
             approval_id: "a2".into(),
             option_id: None,
+            public_answer: None,
             by_device: None,
         });
         let (checkpoint, _) = script.build();
