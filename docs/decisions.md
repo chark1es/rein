@@ -23733,9 +23733,13 @@ while a message waits behind the person's work.
 
 ### Decision
 
-Use GitHub's checked test merge when its parents match the PR and it has a
-rollup. Keep the head as the PR identity. Resolve the target again after
-paging checks, since the first rollup can appear without a push. Recheck
+Use GitHub's test merge when it has a rollup, its ID matches the PR's
+merge commit and the PR head is a parent. The other parent can differ
+from the recorded base. Otherwise use the head, which remains the PR
+identity. Recheck every open PR after paging checks, since the merge
+or its first rollup can appear without a push. Retry a changed pairing
+once. The watch shares the initial detail and reviews within that read.
+A complete rollup query also verifies the PR, saving a REST read. Recheck
 the pairing before each suite request. A watch also uses its existing
 Actions read to count unfinished runs without jobs. Drop those temporary
 rows when the runs disappear. Only the advisory pass needs that evidence. A missing
@@ -23759,8 +23763,11 @@ never see these receipts as live watches.
 
 Before delivery check each part under the thread lock against its watch
 and account, including the account creation time for final notices. Check
-CI against the latest observed head, base, checked commit and revision of
-the jobs and approvals. A push leaves remarks in the queue. A person's edit
+passes against the head, base, checked commit and revision of the jobs
+that decide the result. Match a failure to its attempt and each approval
+to its run and environment. Progress elsewhere leaves them queued. A push
+leaves remarks in the queue. If the registry could not load, preserve
+guarded rows until the daemon can validate them. A person's edit
 removes the automatic guards.
 
 With Keep Awake enabled, a watched build counts as work for four minutes
@@ -23771,7 +23778,7 @@ and unwatch release it sooner. ADR-262's one-minute grace still applies.
 ### Consequences
 
 A token without Actions access can miss an advisory pass. An unread test
-merge prevents a confident check result. A laptop may run longer on battery
+merge leaves only head checks available. A laptop may run longer on battery
 during CI. No client protocol changes are required. Older queue rows lack
 watch identity and retain their previous delivery behaviour.
 

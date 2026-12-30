@@ -2264,7 +2264,7 @@ impl PrLinkService {
         for _ in 0..MAX_HEAD_READS {
             let result = crate::server::checked_task(
                 permission.clone(),
-                self.read_one_head(account_id, repo, number),
+                rein_forge::pr_snapshot(self.read_one_head(account_id, repo, number)),
             )
             .await;
             if let Some(pin) = &permission {
@@ -2360,9 +2360,8 @@ impl PrLinkService {
         let jobs = checks.checks.len();
         include_workflows(&mut checks, &signals.workflows);
         let synthetic = checks.checks.len() - jobs;
-        let ci = Some(CiRevision::new(checked, pr.base_sha, &checks, &signals));
-        Ok(Some(PrSnapshot {
-            ci,
+        let mut snapshot = PrSnapshot {
+            ci: None,
             synthetic,
             summary: pr.summary,
             mergeable: pr.mergeable,
@@ -2370,7 +2369,9 @@ impl PrLinkService {
             comments,
             signals,
             memory: WatchMemory::default(),
-        }))
+        };
+        snapshot.ci = Some(CiRevision::new(checked, pr.base_sha, &snapshot));
+        Ok(Some(snapshot))
     }
 
     /// One poll of every watched PR, shared by all its threads.
@@ -2703,9 +2704,12 @@ impl PrLinkService {
                         ticket: None,
                         head: watch.latest_head.clone(),
                         terminal: row.wake.ends_watch,
-                        ci: (*kind == NewsKind::Ci)
-                            .then(|| watch.latest_ci.clone())
-                            .flatten(),
+                        ci: match kind {
+                            NewsKind::Ci(fact) => {
+                                watch.latest_ci.as_ref().map(|ci| ci.for_notice(fact))
+                            }
+                            _ => None,
+                        },
                         remark: *kind == NewsKind::Remark,
                         text: text.clone(),
                     });
@@ -3071,38 +3075,50 @@ impl<'a> PollQueue<'a> {
 pub(crate) const RECEIPT_PREFIX: &str = "pr-watch:";
 pub(crate) const FINAL_NOTICE: &str = r#"{"queued_final_notice":true}"#;
 
+/// A queue row can outlive several polls. Each statement in it depends
+/// only on the jobs or approvals it actually describes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum CiFact {
+    Approval(String),
+    Failure(String),
+    Passed(String),
+    Finished(u32, u32),
+    NoChecks,
+}
+
 /// Stable across polls that differ only in retrieval time or result ordering.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CiRevision {
     checked: String,
     base: Option<String>,
     revision: String,
+    // A live watch keeps all current facts. Each queued part needs just one.
+    // Older rows have only a revision covering the entire read.
+    #[serde(default)]
+    facts: BTreeSet<CiFact>,
 }
 
 impl CiRevision {
-    fn new(
-        checked: String,
-        base: Option<String>,
-        checks: &ForgeChecks,
-        signals: &PrWatchSignals,
-    ) -> Self {
-        let mut rows: Vec<_> = checks
-            .checks
-            .iter()
-            .map(|job| {
-                serde_json::to_string(&(
-                    &job.name,
-                    job.status,
-                    job.required,
-                    job.expected,
-                    job.started_at,
-                    job.completed_at,
-                    &job.details_url,
-                ))
-                .expect("check fields serialize")
-            })
+    fn new(checked: String, base: Option<String>, snapshot: &PrSnapshot) -> Self {
+        let checks = &snapshot.checks;
+        let signals = &snapshot.signals;
+        let mut facts: BTreeSet<_> = watch_memory::holds(snapshot)
+            .into_iter()
+            .map(|hold| CiFact::Approval(hold.key))
             .collect();
-        rows.sort_unstable();
+        facts.extend(failure_keys(checks).into_iter().map(CiFact::Failure));
+        let gate = CheckGate::of(checks);
+        if gate.passed() {
+            facts.insert(CiFact::Passed(gate.revision()));
+        }
+        if !has_reported_checks(checks) {
+            facts.insert(CiFact::NoChecks);
+        } else if !any_running(checks)
+            && !matches!(signals.workflows, rein_forge::WorkflowRuns::Unavailable)
+        {
+            facts.insert(CiFact::Finished(checks.passed, checks.failed));
+        }
+        let rows = job_revisions(checks.checks.iter());
         let mut holds: Vec<_> = signals
             .approvals
             .iter()
@@ -3116,8 +3132,56 @@ impl CiRevision {
             checked,
             base,
             revision: blake3::hash(&bytes).to_hex().to_string(),
+            facts,
         }
     }
+
+    fn for_notice(&self, fact: &CiFact) -> Self {
+        Self {
+            checked: self.checked.clone(),
+            base: self.base.clone(),
+            revision: self.revision.clone(),
+            facts: BTreeSet::from([fact.clone()]),
+        }
+    }
+
+    fn still_true(&self, current: &Self) -> bool {
+        // An approval belongs to a run on this head even if GitHub
+        // recalculates the proposed merge. A changed environment is new.
+        if let Some(CiFact::Approval(key)) = self.facts.first()
+            && self.facts.len() == 1
+        {
+            return current.facts.iter().any(
+                |fact| matches!(fact, CiFact::Approval(now) if watch_memory::same_hold(key, now)),
+            );
+        }
+        self.checked == current.checked
+            && self.base == current.base
+            && if self.facts.is_empty() {
+                self.revision == current.revision
+            } else {
+                self.facts.is_subset(&current.facts)
+            }
+    }
+}
+
+fn job_revisions<'a>(jobs: impl Iterator<Item = &'a ForgeCheck>) -> Vec<String> {
+    let mut rows: Vec<_> = jobs
+        .map(|job| {
+            serde_json::to_string(&(
+                &job.name,
+                job.status,
+                job.required,
+                job.expected,
+                job.started_at,
+                job.completed_at,
+                &job.details_url,
+            ))
+            .expect("check fields serialize")
+        })
+        .collect();
+    rows.sort_unstable();
+    rows
 }
 
 /// One portion of an automatic message. This stays in the journal, never
@@ -3258,8 +3322,31 @@ impl ThreadWatch {
     }
 
     fn note_ci(&mut self, snapshot: &PrSnapshot) {
+        let mut latest = snapshot.ci.clone();
+        if self.latest_head == snapshot.summary.head_sha
+            && let (Some(previous), Some(current)) = (&self.latest_ci, &mut latest)
+        {
+            // Missing run information cannot revoke a known approval. An
+            // empty check page cannot retire an outstanding failure either.
+            let unknown_holds = snapshot.summary.repo.forge == rein_protocol::ForgeKind::GitHub
+                && snapshot.signals.approvals.is_none();
+            let missing_jobs = !has_reported_checks(&snapshot.checks)
+                && previous.checked == current.checked
+                && previous.base == current.base;
+            current.facts.extend(
+                previous
+                    .facts
+                    .iter()
+                    .filter(|fact| match fact {
+                        CiFact::Approval(_) => unknown_holds,
+                        CiFact::Failure(_) | CiFact::Finished(..) => missing_jobs,
+                        _ => false,
+                    })
+                    .cloned(),
+            );
+        }
         self.latest_head.clone_from(&snapshot.summary.head_sha);
-        self.latest_ci.clone_from(&snapshot.ci);
+        self.latest_ci = latest;
         let mut jobs: Vec<_> = snapshot
             .checks
             .checks
@@ -3483,9 +3570,9 @@ impl Drop for ReadyWake<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum NewsKind {
-    Ci,
+    Ci(CiFact),
     Remark,
     Pull,
 }
@@ -3587,6 +3674,14 @@ impl WatchedPr {
             // baseline would wake "checks finished" now and replay every
             // failure as new on the next full read, so the checks this
             // watcher already knows stay its baseline.
+            // A remembered failure can keep a completion due, but only
+            // an actual job in this read can establish that CI finished.
+            let reported = next
+                .checks
+                .checks
+                .iter()
+                .take(next.checks.checks.len().saturating_sub(next.synthetic))
+                .any(|check| check.expected != Some(true));
             let mut failure_seen = has_open_failure(&next.checks)
                 || (prior_failure
                     && matches!(
@@ -3623,16 +3718,22 @@ impl WatchedPr {
                 next.mergeable = baseline.mergeable;
             }
             let (passed, newly_passed) = passed_checks(watch.seen.passed.as_ref(), &next.checks);
-            let mut events = events_between(baseline, &next, prior_failure, newly_passed);
+            let mut events =
+                events_between(baseline, &next, prior_failure && reported, newly_passed);
             let mut memory = baseline.memory.clone();
             events.extend(memory.advance(&next, &pr_url(&next), new_head, viewer, now));
             next.memory = memory;
-            // A pass names everything that waits for an approval, new or not.
-            let pass_names_them = events.iter().any(
-                |event| matches!(event, WatchEvent::ChecksPassed { held, .. } if !held.is_empty()),
-            );
-            if pass_names_them {
+            // Keep each hold independently redeemable if the pass goes stale.
+            if newly_passed && !terminal {
                 events.retain(|event| !matches!(event, WatchEvent::AwaitingApproval { .. }));
+                events.extend(watch_memory::holds(&next).into_iter().map(|hold| {
+                    WatchEvent::AwaitingApproval {
+                        key: hold.key,
+                        label: hold.label,
+                        with_pass: true,
+                        url: pr_url(&next),
+                    }
+                }));
             }
             let comment_only_wakes = if events.is_empty() {
                 watch.seen.comment_only_wakes
@@ -3642,15 +3743,20 @@ impl WatchedPr {
                 0
             };
             let mut parts = Vec::new();
-            for kind in [NewsKind::Pull, NewsKind::Ci, NewsKind::Remark] {
-                let selected: Vec<_> = events
-                    .iter()
-                    .filter(|event| event.kind() == kind)
-                    .cloned()
-                    .collect();
-                if !selected.is_empty() {
-                    parts.push((kind, wake_message(&selected, &next)));
+            let mut remarks = Vec::new();
+            let mut pull = Vec::new();
+            for event in events {
+                match event.kind() {
+                    NewsKind::Pull => pull.push(event),
+                    NewsKind::Remark => remarks.push(event),
+                    kind @ NewsKind::Ci(_) => parts.push((kind, wake_message(&[event], &next))),
                 }
+            }
+            if !pull.is_empty() {
+                parts.insert(0, (NewsKind::Pull, wake_message(&pull, &next)));
+            }
+            if !remarks.is_empty() {
+                parts.push((NewsKind::Remark, wake_message(&remarks, &next)));
             }
             let previous = std::mem::replace(
                 &mut watch.seen,
@@ -3733,7 +3839,8 @@ struct PrSnapshot {
 #[derive(Clone, Debug, PartialEq)]
 enum WatchEvent {
     CheckFailed {
-        names: Vec<String>,
+        key: String,
+        name: String,
         url: String,
     },
     ChecksPassed {
@@ -3743,13 +3850,13 @@ enum WatchEvent {
         /// it cannot say whether one is.
         none_required: bool,
         count: usize,
-        /// What still waits for someone's approval, in quotes.
-        held: Vec<String>,
+        revision: String,
         url: String,
     },
     AwaitingApproval {
-        /// In quotes, each with its link.
-        names: Vec<String>,
+        key: String,
+        label: String,
+        with_pass: bool,
         url: String,
     },
     NoChecks {
@@ -3802,11 +3909,13 @@ enum WatchEvent {
 impl WatchEvent {
     fn kind(&self) -> NewsKind {
         match self {
-            Self::CheckFailed { .. }
-            | Self::ChecksPassed { .. }
-            | Self::ChecksFinishedAfterFailure { .. }
-            | Self::AwaitingApproval { .. }
-            | Self::NoChecks { .. } => NewsKind::Ci,
+            Self::CheckFailed { key, .. } => NewsKind::Ci(CiFact::Failure(key.clone())),
+            Self::ChecksPassed { revision, .. } => NewsKind::Ci(CiFact::Passed(revision.clone())),
+            Self::ChecksFinishedAfterFailure { passed, failed, .. } => {
+                NewsKind::Ci(CiFact::Finished(*passed, *failed))
+            }
+            Self::AwaitingApproval { key, .. } => NewsKind::Ci(CiFact::Approval(key.clone())),
+            Self::NoChecks { .. } => NewsKind::Ci(CiFact::NoChecks),
             event if event.is_comment_only() => NewsKind::Remark,
             _ => NewsKind::Pull,
         }
@@ -3926,6 +4035,12 @@ impl<'a> CheckGate<'a> {
         }
     }
 
+    fn revision(&self) -> String {
+        let rows = job_revisions(self.checks.iter().copied());
+        let bytes = serde_json::to_vec(&rows).expect("job revisions serialize");
+        blake3::hash(&bytes).to_hex().to_string()
+    }
+
     fn passed(&self) -> bool {
         self.known
             && !self.checks.is_empty()
@@ -4004,22 +4119,20 @@ fn events_between(
     // Only a failure this watcher has not seen is news. A shrinking set (a
     // re-run passed) is not a new failure, and a re-run that fails again
     // carries a new completion time, so it is.
-    let new_failures: Vec<String> = failure_keys(&next.checks)
-        .into_iter()
-        .filter(|key| !previous_failures.contains(key))
-        .collect();
-    if !new_failures.is_empty() {
-        let names = next
-            .checks
-            .checks
-            .iter()
-            .filter(|check| check.status.is_failure() && new_failures.contains(&failure_key(check)))
-            .map(|check| check.name.clone())
-            .collect();
-        events.push(WatchEvent::CheckFailed {
-            names,
-            url: url.clone(),
-        });
+    for check in next
+        .checks
+        .checks
+        .iter()
+        .filter(|check| check.status.is_failure())
+    {
+        let key = failure_key(check);
+        if !previous_failures.contains(&key) {
+            events.push(WatchEvent::CheckFailed {
+                key,
+                name: check.name.clone(),
+                url: url.clone(),
+            });
+        }
     }
 
     let gate = CheckGate::of(&next.checks);
@@ -4031,7 +4144,7 @@ fn events_between(
                 .iter()
                 .all(|check| check.required == Some(false)),
             count: gate.checks.len(),
-            held: waiting_for_approval(next),
+            revision: gate.revision(),
             url: url.clone(),
         });
     }
@@ -4147,26 +4260,21 @@ fn wake_message(events: &[WatchEvent], snapshot: &PrSnapshot) -> String {
     let mut lines = Vec::new();
     for event in events {
         lines.push(match event {
-            WatchEvent::CheckFailed { names, url } => format!(
+            WatchEvent::CheckFailed { name, url, .. } => format!(
                 "Checks failed on PR #{number} {title}: {}. {url}",
-                quoted_names(names)
+                quote_for_agent(name)
             ),
             WatchEvent::ChecksPassed {
                 required,
                 none_required,
                 count,
-                held,
                 url,
+                ..
             } => {
                 let which = match (required, count) {
                     (true, _) => "The required checks".to_owned(),
                     (false, 1) => "The one check".to_owned(),
                     (false, count) => format!("All {count} checks"),
-                };
-                let held = if held.is_empty() {
-                    String::new()
-                } else {
-                    format!(" Waiting for approval: {}.", listed(held))
                 };
                 let rules = match (required, none_required) {
                     (true, _) => "",
@@ -4176,12 +4284,13 @@ fn wake_message(events: &[WatchEvent], snapshot: &PrSnapshot) -> String {
                          requirements to merge are met is unknown."
                     }
                 };
-                format!("{which} passed on PR #{number} {title}.{held}{rules} {url}")
+                format!("{which} passed on PR #{number} {title}.{rules} {url}")
             }
-            WatchEvent::AwaitingApproval { names, url } => format!(
+            WatchEvent::AwaitingApproval { label, url, with_pass: true, .. } =>
+                format!("PR #{number} {title}. Waiting for approval: {label}. {url}"),
+            WatchEvent::AwaitingApproval { label, url, .. } => format!(
                 "Checks on PR #{number} {title} are waiting for someone to approve or start \
-                 them: {}. They do not continue on their own. {url}",
-                listed(names)
+                 them: {label}. They do not continue on their own. {url}"
             ),
             WatchEvent::NoChecks {
                 minutes,
@@ -4425,6 +4534,10 @@ impl crate::threads::SettleHook for PrLinkService {
 /// settlement), and how its linked PRs ended (a merge or a close settles it).
 #[async_trait]
 impl crate::threads::LinkFactsSource for PrLinkService {
+    fn news_ready(&self) -> bool {
+        self.lock_watches().loaded
+    }
+
     fn current_news(&self, thread: &ThreadId, part: &PrNews) -> bool {
         if part.account_created.is_some()
             && part.account_created
@@ -4450,10 +4563,12 @@ impl crate::threads::LinkFactsSource for PrLinkService {
             return watch.instance == part.instance
                 && (part.remark
                     || (watch.latest_head == part.head
-                        && part
-                            .ci
-                            .as_ref()
-                            .is_none_or(|ci| watch.latest_ci.as_ref() == Some(ci))));
+                        && part.ci.as_ref().is_none_or(|ci| {
+                            watch
+                                .latest_ci
+                                .as_ref()
+                                .is_some_and(|current| ci.still_true(current))
+                        })));
         }
         part.terminal
             && watches.finished.iter().any(|row| {
@@ -4960,6 +5075,7 @@ pub(crate) mod tests {
         active: Mutex<HashSet<String>>,
         titles: Mutex<HashMap<String, String>>,
         wakes: Mutex<Vec<(String, String)>>,
+        last_news: Mutex<Vec<PrNews>>,
         /// The grant each delivered wake carried.
         wake_grants: Mutex<Vec<Option<WatchGrant>>>,
         fail_wakes: Mutex<usize>,
@@ -5117,6 +5233,18 @@ pub(crate) mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains(thread_id.as_str())
+        }
+
+        async fn wake_news(
+            &self,
+            thread_id: &ThreadId,
+            message: String,
+            grant: Option<WatchGrant>,
+            news: Vec<PrNews>,
+        ) -> Result<bool, WakeError> {
+            self.wake(thread_id, message, grant).await?;
+            *self.last_news.lock().unwrap() = news;
+            Ok(false)
         }
 
         async fn wake(
@@ -8496,7 +8624,7 @@ pub(crate) mod tests {
                 thread_id: None,
                 parent_thread_id: None,
                 subagent_id: None,
-                host,
+                host: host.clone(),
                 harness: rein_protocol::HarnessKind::ClaudeCode,
                 agent_id: None,
                 workspace_path: dir.path().display().to_string(),
@@ -8515,7 +8643,7 @@ pub(crate) mod tests {
             .expect("create")
             .thread_id;
         let grants = Arc::new(OAuthStore::open(dir.path()).expect("grant store"));
-        let sink = Arc::new(ThreadWakeSink::new(Arc::clone(&manager), grants));
+        let sink = Arc::new(ThreadWakeSink::new(Arc::clone(&manager), grants.clone()));
         let source = MockSource::new();
         let service = PrLinkService::new(journal.clone(), source.clone(), sink.clone());
         manager.set_link_facts_source(service.clone());
@@ -8585,7 +8713,42 @@ pub(crate) mod tests {
         let page = manager.thread_queue(&thread_id, 0).await.unwrap();
         assert_eq!(page.queued.len(), 2);
         assert!(page.queued[1].text.contains("was merged"));
+        manager.shutdown().await;
+        let (harness, _restarted_gate) = FakeHarness::new().with_completion_gate();
+        let manager = Arc::new(
+            ThreadManager::open(
+                journal.clone(),
+                Arc::new(StaticHarnessCatalog::with(Arc::new(harness))),
+                host,
+                ThreadManagerOptions {
+                    tick_interval: Duration::from_secs(3600),
+                    ..ThreadManagerOptions::default()
+                },
+                None,
+            )
+            .await
+            .expect("restart manager"),
+        );
+        let sink = Arc::new(ThreadWakeSink::new(manager.clone(), grants));
         let restored = PrLinkService::new(journal, source.clone(), sink.clone());
+        manager.set_link_facts_source(restored.clone());
+        // A failed startup read leaves the registry unloaded. Keep the row
+        // without authorizing a send until the watch can be checked.
+        assert!(
+            manager
+                .queue_message(
+                    &thread_id,
+                    &page.queued[1].message_id,
+                    rein_protocol::QueueAction::SendNow { turn_id: None },
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager.thread_queue(&thread_id, 0).await.unwrap().queued,
+            page.queued
+        );
+        assert!(!sink.is_busy(&thread_id).await);
         restored.restore_watches().await;
         assert!(!restored.is_watched(&thread_id));
         assert_eq!(restored.lock_watches().finished.len(), 1);

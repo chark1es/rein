@@ -154,7 +154,8 @@ async fn one_pr_read_shares_the_first_snapshot_and_rechecks_the_head() {
             .filter(|request| request.url.path().ends_with(suffix))
             .count()
     };
-    assert_eq!(count("pulls/42"), 1);
+    // One initial detail shared by all sections and one verification after paging.
+    assert_eq!(count("pulls/42"), 2);
     assert_eq!(count("pulls/42/reviews"), 1);
     assert_eq!(count("pulls/42/comments"), 0);
     client.get_pr(&repo, 42).await.unwrap();
@@ -166,7 +167,7 @@ async fn one_pr_read_shares_the_first_snapshot_and_rechecks_the_head() {
             .iter()
             .filter(|request| request.url.path().ends_with("pulls/42"))
             .count(),
-        2
+        3
     );
 }
 
@@ -1525,4 +1526,48 @@ async fn gitlab_changing_or_oversized_job_total_is_an_error() {
     let server = gitlab_paged_jobs(1, &[5_001], "success").await;
     let result = gitlab_checks(&server).await;
     assert!(matches!(result, Err(ForgeError::Parse(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_blocked_watch_reads_rules_and_cancelled_workflows_once() {
+    let server = github_server(
+        ok(GH_RUNS_SUPERSEDED),
+        ok(r#"{"total_count":0,"statuses":[]}"#),
+    )
+    .await;
+    let mut pr = fixture(GH_PR);
+    pr["mergeable_state"] = json!("blocked");
+    Mock::given(method("GET"))
+        .and(path(format!("{GH_BASE}/pulls/42")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    for (suffix, response) in [
+        ("rules/branches/main", ok("[]")),
+        (
+            "branches/main/protection/required_status_checks",
+            ok(r#"{"strict":false,"contexts":[]}"#),
+        ),
+        ("actions/runs", ok(GH_WORKFLOW_RUNS)),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("{GH_BASE}/{suffix}")))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let repo = repo(ForgeKind::GitHub, &server.uri());
+    rein_forge::pr_snapshot(async {
+        client.checked_commit(&repo, 42).await.unwrap();
+        let signals = client.watch_signals(&repo, 42).await.unwrap();
+        assert_eq!(signals.rebase_required, Some(false));
+        assert_eq!(
+            signals.workflows,
+            rein_forge::WorkflowRuns::Unfinished(vec![])
+        );
+    })
+    .await;
 }

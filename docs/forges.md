@@ -728,10 +728,11 @@ requests with open and unlink, and names each issue by its scope
 ## Checks, logs, re-run and commits
 
 On open GitHub PRs, rein checks whether GitHub has a status rollup on
-the proposed merge. It compares the merge's parents with the base and head
-first. When there is a rollup, both check runs and commit statuses come from
-that merge. Without one they come from the head. Closed PRs use the head.
-A partial answer or a changed pairing interrupts the read. The app still
+the proposed merge. When the merge ID matches the PR and one parent is
+its head, rein reads both check runs and commit statuses from that merge.
+The other parent can be a newer base tip or the proposed merge of a PR
+lower in the stack. Without a usable rollup, or on a closed PR, rein reads
+the head. A partial list of checks interrupts the read. The app still
 identifies the PR by its actual head. Before each re-run rein verifies that the
 head, base and commit running CI still match the ones used to find the suite.
 
@@ -1558,8 +1559,9 @@ and grant, including its permission ceiling. The first result waits up to
 200 ms for the others. Other threads can still get news while one waits.
 Stopping or replacing a watch or removing its account retires the affected
 update, including any private remarks. A push or a change to the tested
-merge or its checks retires old CI results. Reviews and comments in that
-message can still reach the agent.
+merge retires old CI results. Progress in another job leaves pending
+approvals, failures and required-check results in the queue. Reviews and
+comments in that message can still reach the agent after a push.
 
 Accepting the message and recording what the watch reported happen together.
 A queued merge or close survives a restart even though its watch has ended.
@@ -1573,7 +1575,8 @@ becomes the first baseline.
 
 When GitHub names no required checks, queued workflows can delay the pass
 even before a job appears. A run already represented by a running job
-counts once. Replaced runs and approvals do not count as builds. If rein
+counts once. Concurrent runs count separately until each finishes, even
+if a newer run finishes first. Approval waits do not count as builds. If rein
 cannot read Actions, it cannot confirm that all advisory checks passed.
 Branch rules that name required checks still decide the pass on their own.
 

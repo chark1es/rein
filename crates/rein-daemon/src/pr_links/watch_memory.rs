@@ -62,10 +62,10 @@ struct KnownText {
 }
 
 /// One thing that waits for a person, and what tells it apart from others.
-struct Hold {
-    key: String,
+pub(super) struct Hold {
+    pub(super) key: String,
     /// Its name in quotes, since a pull request can choose it, and its link.
-    label: String,
+    pub(super) label: String,
 }
 
 impl WatchMemory {
@@ -162,15 +162,15 @@ impl WatchMemory {
     fn approvals(&mut self, next: &PrSnapshot, url: &str, events: &mut Vec<WatchEvent>) -> bool {
         let holds = holds(next);
         let waiting = !holds.is_empty();
-        let new: Vec<&Hold> = holds
-            .iter()
-            .filter(|hold| !self.holds.iter().any(|told| same_hold(told, &hold.key)))
-            .collect();
-        if !new.is_empty() {
-            events.push(WatchEvent::AwaitingApproval {
-                names: new.iter().map(|hold| hold.label.clone()).collect(),
-                url: url.to_owned(),
-            });
+        for hold in &holds {
+            if !self.holds.iter().any(|told| same_hold(told, &hold.key)) {
+                events.push(WatchEvent::AwaitingApproval {
+                    key: hold.key.clone(),
+                    label: hold.label.clone(),
+                    with_pass: false,
+                    url: url.to_owned(),
+                });
+            }
         }
         let keys = holds.into_iter().map(|hold| hold.key);
         if next.summary.repo.forge == ForgeKind::GitHub && next.signals.approvals.is_none() {
@@ -427,7 +427,7 @@ pub(super) fn waiting_for_approval(next: &PrSnapshot) -> Vec<String> {
 }
 
 /// Everything in a read that waits for a person, each once.
-fn holds(next: &PrSnapshot) -> Vec<Hold> {
+pub(super) fn holds(next: &PrSnapshot) -> Vec<Hold> {
     let github = next.summary.repo.forge == ForgeKind::GitHub;
     let approvals = next.signals.approvals.as_deref();
     let mut holds: Vec<Hold> = approvals
@@ -486,7 +486,7 @@ pub(super) fn actions_run(url: &str) -> Option<&str> {
 
 /// Whether two keys name the same hold. A run whose environment one of the
 /// reads could not tell stands for all of that run.
-fn same_hold(told: &str, now: &str) -> bool {
+pub(super) fn same_hold(told: &str, now: &str) -> bool {
     let covers = |whole: &str, part: &str| {
         whole.starts_with("run:")
             && part

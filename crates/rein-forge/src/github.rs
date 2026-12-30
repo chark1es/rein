@@ -71,6 +71,27 @@ const RULES_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 
 struct Snapshot {
     pr: Arc<tokio::sync::OnceCell<Result<Value>>>,
     reviews: Arc<ReviewRead>,
+    // Only used within a single explicit PR read, after paging checks.
+    verified: tokio::sync::OnceCell<VerifiedChecks>,
+}
+
+enum WorkflowRead {
+    Unread,
+    Read(Option<Vec<Value>>),
+}
+
+struct VerifiedChecks {
+    pr: Value,
+    strict: Option<bool>,
+    workflows: WorkflowRead,
+    // The public log URL can differ from the job's Actions URL.
+    running: std::collections::HashSet<String>,
+}
+
+struct CheckTarget {
+    sha: String,
+    // The target query also confirmed every field checked by REST.
+    confirmed: bool,
 }
 
 #[derive(Default)]
@@ -252,6 +273,7 @@ impl GitHubClient {
             // Only an explicit multi-section read may use finished parts.
             Some(snapshot) if generation != 0 => return snapshot,
             Some(previous) => Arc::new(Snapshot {
+                verified: Default::default(),
                 pr: pending(&previous.pr),
                 reviews: if previous.reviews.complete.initialized() {
                     Arc::default()
@@ -583,7 +605,7 @@ fragment row on PullRequest {{
         &self,
         repo: &ForgeRepoRef,
         base_ref: &str,
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<(Option<Vec<String>>, Option<bool>)> {
         let base = self.repo_url(repo);
         let branch = encode_segment(base_ref);
         let classic = self
@@ -600,9 +622,10 @@ fragment row on PullRequest {{
             )
             .await?;
         if classic.is_none() && rules.is_none() {
-            return Ok(None);
+            return Ok((None, None));
         }
 
+        let strict = strict_checks(classic.as_ref(), rules.as_deref());
         let malformed = || ForgeError::Parse("invalid GitHub required status checks".into());
         let mut names = Vec::new();
         if let Some(value) = classic {
@@ -632,7 +655,7 @@ fragment row on PullRequest {{
                 }
             }
         }
-        Ok(Some(names))
+        Ok((Some(names), strict))
     }
 
     /// Both commit APIs return a total_count. Never accept a truncated
@@ -704,12 +727,12 @@ fragment row on PullRequest {{
         sha: &str,
         runs: &mut Vec<Value>,
         required: &[String],
-    ) -> Result<()> {
+    ) -> Result<WorkflowRead> {
         if !runs
             .iter()
             .any(|run| run["conclusion"] == "cancelled" && run["check_suite"]["id"].is_u64())
         {
-            return Ok(());
+            return Ok(WorkflowRead::Unread);
         }
         let Some(workflow_runs) = self
             .linked_pages(
@@ -718,7 +741,7 @@ fragment row on PullRequest {{
             )
             .await?
         else {
-            return Ok(());
+            return Ok(WorkflowRead::Read(None));
         };
         // (workflow id, event) → newest run number, and suite → its run.
         let mut newest: std::collections::HashMap<(u64, String), u64> =
@@ -759,7 +782,7 @@ fragment row on PullRequest {{
                 .is_some_and(|id| superseded.contains(&id))
                 || required.iter().any(|name| run["name"] == *name)
         });
-        Ok(())
+        Ok(WorkflowRead::Read(Some(workflow_runs)))
     }
 
     /// Whether the branch rules refuse the merge until the branch contains
@@ -769,7 +792,12 @@ fragment row on PullRequest {{
     /// that also misses a review reads as `blocked`; the rule and the commit
     /// distance are then read on their own. `None` when GitHub has not worked
     /// it out, the branch conflicts, or no rule source is readable.
-    async fn rebase_required(&self, repo: &ForgeRepoRef, pr: &Value) -> Result<Option<bool>> {
+    async fn rebase_required(
+        &self,
+        repo: &ForgeRepoRef,
+        pr: &Value,
+        verified: Option<&VerifiedChecks>,
+    ) -> Result<Option<bool>> {
         match pr["mergeable_state"].as_str() {
             Some("behind") => return Ok(Some(true)),
             Some("clean" | "unstable" | "has_hooks") => return Ok(Some(false)),
@@ -780,7 +808,11 @@ fragment row on PullRequest {{
         else {
             return Ok(None);
         };
-        match self.requires_newest_base(repo, branch).await? {
+        let strict = match verified {
+            Some(read) => read.strict,
+            None => self.requires_newest_base(repo, branch).await?,
+        };
+        match strict {
             Some(true) => {}
             known => return Ok(known),
         }
@@ -823,16 +855,7 @@ fragment row on PullRequest {{
                 None,
             )
             .await?;
-        let strict = rules.iter().flatten().any(|rule| {
-            rule["type"] == "required_status_checks"
-                && rule["parameters"]["strict_required_status_checks_policy"].as_bool()
-                    == Some(true)
-        });
-        Ok(match (strict, classic) {
-            (true, _) => Some(true),
-            (false, Some(_)) => Some(false),
-            (false, None) => None,
-        })
+        Ok(strict_checks(classic.as_ref(), rules.as_deref()))
     }
 
     /// Every workflow run of the head commit that waits for a person: a
@@ -845,22 +868,30 @@ fragment row on PullRequest {{
         &self,
         repo: &ForgeRepoRef,
         pr: &Value,
+        verified: Option<&VerifiedChecks>,
     ) -> Result<Option<(Vec<PendingApproval>, Vec<crate::WorkflowRun>)>> {
         let Some(sha) = pr["head"]["sha"].as_str() else {
             return Ok(None);
         };
         let base = self.repo_url(repo);
-        let Some(runs) = self
-            .linked_pages(
-                &format!("{base}/actions/runs?head_sha={sha}&per_page=100"),
-                Some("workflow_runs"),
-            )
-            .await?
-        else {
+        let fetched;
+        let runs = match verified.map(|read| &read.workflows) {
+            Some(WorkflowRead::Read(runs)) => runs,
+            _ => {
+                fetched = self
+                    .linked_pages(
+                        &format!("{base}/actions/runs?head_sha={sha}&per_page=100"),
+                        Some("workflow_runs"),
+                    )
+                    .await?;
+                &fetched
+            }
+        };
+        let Some(runs) = runs else {
             return Ok(None);
         };
         let runs: Vec<_> = runs
-            .into_iter()
+            .iter()
             .filter(|run| run["head_sha"].as_str().is_none_or(|head| head == sha))
             .collect();
         let attempt = |run: &Value| {
@@ -879,7 +910,7 @@ fragment row on PullRequest {{
             ))
         };
         let mut newest = std::collections::HashMap::new();
-        for run in &runs {
+        for &run in &runs {
             if let (Some(lineage), Some(number)) = (lineage(run), attempt(run)) {
                 let top = newest.entry(lineage).or_insert(number);
                 *top = (*top).max(number);
@@ -889,12 +920,14 @@ fragment row on PullRequest {{
         let mut unfinished = Vec::new();
         let mut approvals = Vec::new();
         let mut reads = 0;
-        for run in &runs {
+        for &run in &runs {
             let replaced = lineage(run)
                 .and_then(|lineage| newest.get(&lineage))
                 .zip(attempt(run))
                 .is_some_and(|(top, number)| number < *top);
-            if replaced {
+            // Separate runs of a workflow can execute concurrently. Only
+            // retire old completed approval requests for a newer attempt.
+            if replaced && run["status"] == "completed" {
                 continue;
             }
             let id = run["id"].as_u64().ok_or_else(|| {
@@ -1062,20 +1095,29 @@ query($owner: String!, $repo: String!, $number: Int!) {
     /// GitHub prefers the checks of its test merge when that commit has a
     /// rollup. Never combine contexts from different trees. REST also uses
     /// merge_commit_sha for the final merge, which is not a test merge.
-    async fn check_target(&self, repo: &ForgeRepoRef, number: u32, pr: &Value) -> Result<String> {
+    async fn check_target(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        pr: &Value,
+    ) -> Result<CheckTarget> {
         let head = pr["head"]["sha"]
             .as_str()
             .ok_or_else(|| ForgeError::Parse("the PR has no head SHA".into()))?;
+        let fallback = || CheckTarget {
+            sha: head.to_owned(),
+            confirmed: false,
+        };
         let Some(merge) = pr["merge_commit_sha"]
             .as_str()
             .filter(|_| matches!(pr_state(pr), ForgePrState::Open | ForgePrState::Draft))
         else {
-            return Ok(head.to_owned());
+            return Ok(fallback());
         };
         let query = r#"query($owner: String!, $repo: String!, $number: Int!) {
           repository(owner: $owner, name: $repo) {
             pullRequest(number: $number) {
-              headRefOid baseRefOid
+              headRefOid baseRefOid baseRefName state isDraft
               potentialMergeCommit {
                 oid parents(first: 2) { nodes { oid } }
                 statusCheckRollup { state }
@@ -1086,36 +1128,53 @@ query($owner: String!, $repo: String!, $number: Int!) {
         let body = json!({"query": query, "variables": {
             "owner": repo.owner, "repo": repo.repo, "number": number
         }});
-        let result = self.http.post_json(&self.graphql, &body).await?;
+        let result = match self.http.post_json(&self.graphql, &body).await {
+            Ok(value) => value,
+            Err(
+                error @ (ForgeError::RateLimited { .. }
+                | ForgeError::Unauthorized { .. }
+                | ForgeError::Conflict(_)),
+            ) => return Err(error),
+            Err(_) => return Ok(fallback()),
+        };
         if let Some(error) = graphql_rate_limit(&result) {
             return Err(error);
         }
-        let incomplete = || ForgeError::Parse("incomplete GitHub test merge checks".into());
-        if result["errors"].as_array().is_some_and(|e| !e.is_empty()) {
-            return Err(incomplete());
-        }
         let pull = &result["data"]["repository"]["pullRequest"];
-        let base = pr["base"]["sha"].as_str().ok_or_else(incomplete)?;
-        if pull["headRefOid"] != head || pull["baseRefOid"] != base {
+        if pull["headRefOid"].as_str().is_some_and(|oid| oid != head) {
             return Err(ForgeError::Conflict(
-                "the PR moved while resolving its test merge".into(),
+                "the PR head moved while resolving its test merge".into(),
             ));
         }
-        let commit = pull.get("potentialMergeCommit").ok_or_else(incomplete)?;
-        if commit.is_null() {
-            return Ok(head.to_owned());
+        let commit = &pull["potentialMergeCommit"];
+        if result["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+            return Ok(fallback());
         }
-        let parents = &commit["parents"]["nodes"];
-        if commit["oid"] != merge || parents[0]["oid"] != base || parents[1]["oid"] != head {
-            return Err(ForgeError::Conflict(
-                "the test merge is for another head or base".into(),
-            ));
+        let confirmed = pull["headRefOid"] == head
+            && pull["baseRefOid"].is_string()
+            && pull["baseRefOid"] == pr["base"]["sha"]
+            && pull["baseRefName"].is_string()
+            && pull["baseRefName"] == pr["base"]["ref"]
+            && pull["state"] == "OPEN"
+            && pull["isDraft"].as_bool() == Some(pr_state(pr) == ForgePrState::Draft)
+            && commit["oid"] == merge;
+        if !commit["statusCheckRollup"]["state"].is_string() {
+            return Ok(CheckTarget {
+                confirmed,
+                ..fallback()
+            });
         }
-        match commit.get("statusCheckRollup") {
-            Some(Value::Null) => Ok(head.to_owned()),
-            Some(rollup) if rollup["state"].is_string() => full_sha(merge),
-            _ => Err(incomplete()),
+        // The other parent can be a newer base tip or the test merge
+        // below this PR in a stack. Only the PR head has to be a parent.
+        if commit["oid"] == merge
+            && commit["parents"]["nodes"]
+                .as_array()
+                .is_some_and(|parents| parents.iter().any(|parent| parent["oid"] == head))
+            && let Ok(sha) = full_sha(merge)
+        {
+            return Ok(CheckTarget { sha, confirmed });
         }
+        Ok(fallback())
     }
 
     async fn verify_check_target(
@@ -1144,6 +1203,92 @@ query($owner: String!, $repo: String!, $number: Int!) {
             ));
         }
         Ok(current)
+    }
+
+    async fn checks_for_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        pr: &Value,
+        snapshot: &Snapshot,
+    ) -> Result<(ForgeChecks, String)> {
+        let sha = pr["head"]["sha"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| ForgeError::Parse("the PR has no head SHA".into()))?;
+        let base = self.repo_url(repo);
+
+        // Both sources must be read in full. A rate-limited or failed
+        // check-runs read next to a green commit status would otherwise look
+        // like a complete, passing list while CI is still running.
+        let target = self.check_target(repo, number, pr).await?.sha;
+        let commit = format!("{base}/commits/{target}");
+        let (mut runs, statuses, (required, strict)) = tokio::try_join!(
+            self.check_pages(&commit, CheckSource::Runs),
+            self.check_pages(&commit, CheckSource::Statuses),
+            async {
+                match pr["base"]["ref"].as_str() {
+                    Some(branch) => self.required_contexts(repo, branch).await,
+                    None => Ok((None, None)),
+                }
+            }
+        )?;
+        let workflows = self
+            .drop_superseded_cancelled(
+                &base,
+                &target,
+                &mut runs,
+                required.as_deref().unwrap_or_default(),
+            )
+            .await?;
+        // Check runs and commit statuses are independent even if their
+        // names coincide. Either can be a failing branch gate.
+        let mut checks: Vec<_> = runs
+            .iter()
+            .map(map_check_run)
+            .chain(statuses.iter().map(map_status_context))
+            .collect();
+        if let Some(required) = required {
+            mark_required(&mut checks, &required, RequiredSyntax::Exact);
+        }
+        let mut verified = None;
+        if matches!(pr_state(pr), ForgePrState::Open | ForgePrState::Draft) {
+            // A merge or its first rollup can appear without a push. The
+            // second GraphQL observation also verifies the PR when complete.
+            let after = self.check_target(repo, number, pr).await?;
+            if after.sha != target {
+                return Err(ForgeError::Conflict(
+                    "the commit running CI changed while paging checks".into(),
+                ));
+            }
+            if !after.confirmed {
+                verified = Some(self.verify_check_target(repo, number, pr).await?);
+            }
+        }
+        if READ.try_with(|_| ()).is_ok() {
+            let running = runs
+                .iter()
+                .zip(&checks)
+                .filter(|(_, check)| {
+                    check.status.is_pending()
+                        && check.status != rein_protocol::ForgeCheckStatus::ActionRequired
+                })
+                .filter_map(|(raw, _)| actions_run_id(raw))
+                .map(str::to_owned)
+                .collect();
+            let _ = snapshot.verified.set(VerifiedChecks {
+                pr: verified.unwrap_or_else(|| pr.clone()),
+                strict,
+                // Head workflows can differ from the merge's workflows.
+                workflows: if target == sha {
+                    workflows
+                } else {
+                    WorkflowRead::Unread
+                },
+                running,
+            });
+        }
+        Ok((finish_checks(repo, number, sha, checks), target))
     }
 
     /// The check suites of commit `sha` with a failed run, each once. Reads
@@ -1189,11 +1334,11 @@ query($owner: String!, $repo: String!, $number: Int!) {
         if let Some(head) = expected {
             check_head(head, &text(&pr["head"], "sha"), "re-run")?;
         }
-        let target = self.check_target(repo, number, &pr).await?;
+        let target = self.check_target(repo, number, &pr).await?.sha;
         let suites = self.failed_suites(repo, &target).await?;
         for id in &suites {
             let fresh = self.verify_check_target(repo, number, &pr).await?;
-            if self.check_target(repo, number, &fresh).await? != target {
+            if self.check_target(repo, number, &fresh).await?.sha != target {
                 return Err(ForgeError::Conflict("the commit running CI changed".into()));
             }
             self.http
@@ -1455,61 +1600,27 @@ impl Forge for GitHubClient {
             .await
             .as_ref()
             .map_err(Clone::clone)?;
-        let sha = pr["head"]["sha"]
-            .as_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| ForgeError::Parse("the PR has no head SHA".into()))?;
-        let base = self.repo_url(repo);
-
-        // Both sources must be read in full. A rate-limited or failed
-        // check-runs read next to a green commit status would otherwise look
-        // like a complete, passing list while CI is still running.
-        let target = self.check_target(repo, number, pr).await?;
-        let commit = format!("{base}/commits/{target}");
-        let (mut runs, statuses, required) = tokio::try_join!(
-            self.check_pages(&commit, CheckSource::Runs),
-            self.check_pages(&commit, CheckSource::Statuses),
-            async {
-                match pr["base"]["ref"].as_str() {
-                    Some(branch) => self.required_contexts(repo, branch).await,
-                    None => Ok(None),
-                }
+        match self.checks_for_pr(repo, number, pr, &snapshot).await {
+            Err(ForgeError::Conflict(_)) => {
+                // Retry once with a new pairing, outside the initial snapshot.
+                let fresh = self
+                    .http
+                    .get_json_fresh(&format!("{}/pulls/{number}", self.repo_url(repo)))
+                    .await?;
+                self.checks_for_pr(repo, number, &fresh, &snapshot).await
             }
-        )?;
-        self.drop_superseded_cancelled(
-            &base,
-            &target,
-            &mut runs,
-            required.as_deref().unwrap_or_default(),
-        )
-        .await?;
-        // Check runs and commit statuses are independent even if their
-        // names coincide. Either can be a failing branch gate.
-        let mut checks: Vec<_> = runs
-            .iter()
-            .map(map_check_run)
-            .chain(statuses.iter().map(map_status_context))
-            .collect();
-        if let Some(required) = required {
-            mark_required(&mut checks, &required, RequiredSyntax::Exact);
+            result => result,
         }
-        if pr["merge_commit_sha"].is_string()
-            && matches!(pr_state(pr), ForgePrState::Open | ForgePrState::Draft)
-        {
-            let fresh = self.verify_check_target(repo, number, pr).await?;
-            // The first rollup can arrive without either SHA changing.
-            if self.check_target(repo, number, &fresh).await? != target {
-                return Err(ForgeError::Conflict(
-                    "the commit running CI changed while paging checks".into(),
-                ));
-            }
-        }
-        Ok((finish_checks(repo, number, sha, checks), target))
     }
 
     async fn watch_signals(&self, repo: &ForgeRepoRef, number: u32) -> Result<PrWatchSignals> {
         validate_repo(repo)?;
-        let pr = self.fetch_pr(repo, number).await?;
+        let snapshot = self.snapshot(repo, number);
+        let verified = snapshot.verified.get();
+        let pr = match verified {
+            Some(checked) => checked.pr.clone(),
+            None => self.fetch_pr(repo, number).await?,
+        };
         if !matches!(pr_state(&pr), ForgePrState::Open | ForgePrState::Draft) {
             return Ok(PrWatchSignals {
                 head_sha: optional_text(&pr["head"], "sha"),
@@ -1517,14 +1628,19 @@ impl Forge for GitHubClient {
                 ..PrWatchSignals::default()
             });
         }
-        let rebase_required = optional("rebase", self.rebase_required(repo, &pr).await)?;
-        let (approvals, workflows) =
-            match optional("workflow runs", self.workflow_runs(repo, &pr).await)? {
-                Some((held, unfinished)) => {
-                    (Some(held), crate::WorkflowRuns::Unfinished(unfinished))
+        let rebase_required = optional("rebase", self.rebase_required(repo, &pr, verified).await)?;
+        let (approvals, workflows) = match optional(
+            "workflow runs",
+            self.workflow_runs(repo, &pr, verified).await,
+        )? {
+            Some((held, mut unfinished)) => {
+                if let Some(checked) = verified {
+                    unfinished.retain(|run| !checked.running.contains(&run.id));
                 }
-                None => (None, crate::WorkflowRuns::Unavailable),
-            };
+                (Some(held), crate::WorkflowRuns::Unfinished(unfinished))
+            }
+            None => (None, crate::WorkflowRuns::Unavailable),
+        };
         Ok(PrWatchSignals {
             head_sha: optional_text(&pr["head"], "sha"),
             base_sha: optional_text(&pr["base"], "sha"),
@@ -2434,6 +2550,24 @@ fn map_review(value: &Value) -> Option<ForgeReview> {
             .ok()
             .flatten(),
         body: optional_text(value, "body").filter(|body| !body.is_empty()),
+    })
+}
+
+fn strict_checks(classic: Option<&Value>, rules: Option<&[Value]>) -> Option<bool> {
+    if rules.into_iter().flatten().any(|rule| {
+        rule["type"] == "required_status_checks"
+            && rule["parameters"]["strict_required_status_checks_policy"].as_bool() == Some(true)
+    }) {
+        return Some(true);
+    }
+    classic.map(|rule| rule["strict"].as_bool() == Some(true))
+}
+
+fn actions_run_id(row: &Value) -> Option<&str> {
+    ["details_url", "html_url"].into_iter().find_map(|field| {
+        let (_, path) = row[field].as_str()?.split_once("/actions/runs/")?;
+        let id = path.split(['/', '?', '#']).next()?;
+        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
     })
 }
 
