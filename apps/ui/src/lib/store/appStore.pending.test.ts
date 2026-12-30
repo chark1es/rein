@@ -56,6 +56,7 @@ import { lastToast } from "@/test/toasts";
 import {
   archiveThread,
   getState,
+  openNewThread,
   pinThread,
   renameThread,
   runBulkThreadAction,
@@ -334,6 +335,19 @@ describe("settle and next", () => {
       ?.refuse();
     expect(await done).toBe(false);
     expect(routeId()).toBe("a");
+  });
+
+  it("leaves the person in a draft they opened meanwhile", async () => {
+    seed(three());
+    open("a");
+    const done = settleAndAdvance("a");
+    openNewThread({ host: "atlas", workspace: "/work/api" });
+    waiting()
+      .find(({ body }) => body.type === "settle_thread")
+      ?.refuse();
+    await done;
+    expect(getState().ui.newThreadOpen).toBe(true);
+    expect(routeId()).toBe("b");
   });
 
   it("leaves the person where they went meanwhile", async () => {

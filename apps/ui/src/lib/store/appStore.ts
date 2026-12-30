@@ -8990,11 +8990,15 @@ export async function forkThread(threadId: ThreadId, turnId: string): Promise<bo
 const forksInFlight = new Set<string>();
 
 /**
- * Where the person is: the computer in front and the route. A result that
- * arrives late compares it with the mark taken when the action started.
+ * Where the person is: the computer in front, the route, and the new-thread
+ * draft they have open over it (the start screen's own follows the route). A
+ * result that arrives late compares it with the mark taken when the action
+ * started.
  */
 export function screenMark(state: AppState = getState()): string {
-  return JSON.stringify([state.focus ?? null, state.ui.route]);
+  const { route, newThreadOpen, newThreadPreset } = state.ui;
+  const draft = newThreadOpen && newThreadPreset?.auto !== true ? (newThreadPreset ?? true) : null;
+  return JSON.stringify([state.focus ?? null, route, draft]);
 }
 
 /**
