@@ -44,6 +44,7 @@ a turn's end, a permission question or reply text. rein handles that like this:
   have: completed, failed with OpenCode's error, or stopped. rein restores tool results and appends
   saved text only where the reply already shown matches the start of the saved blocks. If the
   stream returns midway through a block, rein waits for its full text before showing the rest.
+  After several reconnects the full block must contain each connection’s words in order.
   When no complete copy arrives, rein keeps the fragments it received. A tool
   OpenCode explicitly aborted closes with the interruption reason in its output.
   rein also lists each session's waiting permission requests

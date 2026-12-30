@@ -2370,6 +2370,44 @@ mod tests {
     }
 
     #[test]
+    fn two_gaps_in_a_block_keep_the_live_pieces_in_order() {
+        for live in [true, false] {
+            for (full, expected) in [
+                ("onetwothreefourfive", "onetwothreefourfive"),
+                ("onetwoOLDfourfive", "onethreefive"),
+                ("onefivethree", "onethreefive"),
+            ] {
+                let mut parser = OpenCodeParser::new();
+                parser.adopt_session(OWN);
+                parser.begin_send(100);
+                let delta = |text: &str| json!({"type":"session.text.delta","data":{"assistantMessageID":"a","delta":text}});
+                let mut events = parser.push_value(&delta("one"));
+                parser.reconnected().unwrap();
+                events.extend(parser.push_value(&delta("three")));
+                let probe = parser.reconnected().unwrap();
+                events.extend(parser.push_value(&delta("five")));
+                if live {
+                    events.extend(parser.push_value(&json!({
+                        "type":"session.text.ended","data":{"assistantMessageID":"a","text":full}
+                    })));
+                    events.extend(parser.push_value(&own("session.execution.succeeded")));
+                } else {
+                    events.extend(parser.settle_from_history(&probe, &saved_blocks("a", &[full])));
+                }
+                let reply: String = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        HarnessEvent::TextDelta { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(reply, expected);
+                assert_eq!(ended(&events), [TurnStatus::Completed]);
+            }
+        }
+    }
+
+    #[test]
     fn a_stale_copy_cannot_replace_resumed_words_even_at_the_same_length() {
         for stale in ["oneOLD", "one longer OLD"] {
             let mut parser = OpenCodeParser::new();

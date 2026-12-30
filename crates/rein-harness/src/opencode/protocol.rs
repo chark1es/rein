@@ -77,7 +77,8 @@ struct TextBlock {
     shown: String,
     /// Deltas after reconnect may be missing a middle. Wait for this
     /// block's complete text before committing them to the journal.
-    resumed: Option<String>,
+    /// Each connection contributes one contiguous piece, possibly empty.
+    resumed: Vec<String>,
     interleaved: bool,
     ended: bool,
 }
@@ -92,13 +93,13 @@ impl TextBlock {
             return None;
         }
         let suffix = full.strip_prefix(&self.shown)?;
-        // A stale saved copy must not discard later live deltas.
-        if self
-            .resumed
-            .as_ref()
-            .is_some_and(|tail| !suffix.ends_with(tail.as_str()))
-        {
-            return None;
+        // To rule out a stale copy, require every live piece in order, without
+        // overlap. Only the current connection reaches the end of the block.
+        if let Some((tail, earlier)) = self.resumed.split_last() {
+            let mut middle = suffix.strip_suffix(tail.as_str())?;
+            for piece in earlier {
+                middle = middle.split_once(piece.as_str())?.1;
+            }
         }
         Some(suffix)
     }
@@ -698,8 +699,10 @@ impl OpenCodeParser {
         let probe = self.turn_probe()?;
         // The gap may also have covered the start of a new block.
         self.may_have_missed_start = true;
-        if let Some(last) = self.reply.last_mut().filter(|block| !block.ended) {
-            last.resumed.get_or_insert_with(String::new);
+        if let Some(last) = self.reply.last_mut().filter(|block| !block.ended)
+            && last.resumed.last().is_none_or(|piece| !piece.is_empty())
+        {
+            last.resumed.push(String::new());
         }
         Some(probe)
     }
@@ -707,7 +710,10 @@ impl OpenCodeParser {
     /// No complete copy arrived. Keep the live deltas we actually received.
     pub(super) fn flush_resumed_text(&mut self) -> Option<HarnessEvent> {
         let last = self.reply.last_mut()?;
-        let text = last.resumed.take().filter(|text| !text.is_empty())?;
+        let text = std::mem::take(&mut last.resumed).concat();
+        if text.is_empty() {
+            return None;
+        }
         last.shown.push_str(&text);
         Some(HarnessEvent::TextDelta { text })
     }
@@ -822,7 +828,7 @@ impl OpenCodeParser {
                         continue;
                     }
                     let offset = self.reply.get_mut(index).map_or(0, |block| {
-                        block.resumed = None;
+                        block.resumed.clear();
                         block.shown.len()
                     });
                     if offset < text.len() {
@@ -1294,7 +1300,11 @@ impl OpenCodeParser {
             self.reply.push(TextBlock {
                 message: message.to_owned(),
                 ordinal,
-                resumed: (after_gap && !ended).then(String::new),
+                resumed: if after_gap && !ended {
+                    vec![String::new()]
+                } else {
+                    Vec::new()
+                },
                 ..TextBlock::default()
             });
         }
@@ -1307,9 +1317,9 @@ impl OpenCodeParser {
             let Some(suffix) = block.suffix(text) else {
                 return events;
             };
-            block.resumed = None;
+            block.resumed.clear();
             suffix
-        } else if let Some(resumed) = &mut block.resumed {
+        } else if let Some(resumed) = block.resumed.last_mut() {
             resumed.push_str(text);
             events.extend(self.progress.tick());
             return events;
