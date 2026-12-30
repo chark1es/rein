@@ -582,6 +582,7 @@ controls are one row that scrolls sideways so Start stays in reach.
 - Add project lists numbered folders in numeric order before limiting the list to 500.
   A slow link or Git badge may appear only on a later visit. A folder whose name ends
   in whitespace cannot be registered because the app could confuse it with its sibling.
+- Add project opens a folder path exactly as typed, spaces at its ends included; an empty field opens the home folder. The button waits while the folder is being read, and stays off when it could not be. A folder's answer never replaces a path typed since.
 - The empty inbox is a way into this flow, not a second composer: its four most recent projects open the draft there in one click, then **No project**, **Add project…**, and **New thread…** (`⌘⇧N`, the full chooser).
 - The draft's composer footer has the same compact controls as a thread's composer: harness (detected harnesses, then configured ACP agents), model (grouped under the harness, with search and "Use “…”" for an id the list lacks), thinking level with the fast tier, and permission mode.
 - The draft's box is the thread's composer (ADR-119, [composer.md](composer.md#the-new-thread-draft)), with **Start in background** (`⌘⌥↵`) to start a thread and draft the next one.
