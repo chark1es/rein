@@ -834,14 +834,18 @@ pub(super) fn history_end(messages: &[Value], since_ms: Option<i64>) -> Option<H
         }
         let id = message["id"].as_str().unwrap_or_default();
         let mut ordinal = 0;
+        let mut starts_message = true;
         for part in message["content"].as_array().into_iter().flatten() {
             match part["type"].as_str() {
                 Some("text") => {
+                    let text = part["text"].as_str().unwrap_or_default();
                     parts.push(HistoryPart::Text {
+                        starts_message,
                         message: id.to_owned(),
                         ordinal,
-                        text: part["text"].as_str().unwrap_or_default().to_owned(),
+                        text: text.to_owned(),
                     });
+                    starts_message &= text.is_empty();
                     ordinal += 1;
                 }
                 Some("tool") => parts.push(HistoryPart::Tool(part.clone())),
@@ -1843,7 +1847,7 @@ mod tests {
             HarnessEvent::ToolCall { tool_call: fail },
             HarnessEvent::TextDelta { text: next },
             HarnessEvent::TurnCompleted { .. }
-        ] if tail == "🚀" && next == "four" && abort.name == "webfetch"
+        ] if tail == "🚀" && next == "\n\nfour" && abort.name == "webfetch"
             && abort.output.as_deref() == Some("Interrupted: cancelled")
             && abort.status == rein_protocol::ToolCallStatus::Completed
             && fail.status == rein_protocol::ToolCallStatus::Failed),
@@ -2044,6 +2048,32 @@ mod tests {
                 .collect();
             assert_eq!(tail, expected);
         }
+    }
+
+    #[test]
+    fn restored_messages_have_a_blank_line_between_them_but_blocks_do_not() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let messages = [
+            idle("succeeded", 300),
+            json!({"type":"assistant", "time":{"created":250}, "content":[
+                {"type":"text","text":""}, {"type":"text","text":"Next."}
+            ]}),
+            json!({"type":"assistant", "time":{"created":200}, "content":[
+                {"type":"text","text":"First"}, {"type":"text","text":"."}
+            ]}),
+        ];
+        let end = history_end(&messages, Some(100)).unwrap();
+        let events = parser.settle_from_history(&parser.turn_probe().unwrap(), &end);
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "First.\n\nNext.");
     }
 
     #[test]

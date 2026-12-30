@@ -60,6 +60,7 @@ pub(super) struct HistoryEnd {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum HistoryPart {
     Text {
+        starts_message: bool,
         message: String,
         ordinal: u64,
         text: String,
@@ -497,6 +498,7 @@ impl OpenCodeParser {
         for part in &end.parts {
             match part {
                 HistoryPart::Text {
+                    starts_message,
                     message,
                     ordinal,
                     text,
@@ -520,9 +522,15 @@ impl OpenCodeParser {
                         block.shown.len()
                     });
                     if offset < text.len() {
-                        events.push(HarnessEvent::TextDelta {
-                            text: text[offset..].to_owned(),
-                        });
+                        // History used to join whole messages with a blank
+                        // line. Keep blocks and a streamed prefix together.
+                        let tail = &text[offset..];
+                        let text = if index > 0 && *starts_message && offset == 0 {
+                            format!("\n\n{tail}")
+                        } else {
+                            tail.to_owned()
+                        };
+                        events.push(HarnessEvent::TextDelta { text });
                     }
                     index += 1;
                 }
