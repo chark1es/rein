@@ -24,6 +24,7 @@ import type {
 } from "@/gen";
 import { useFormDraft } from "@/hooks/use-form-draft";
 import { usePress } from "@/hooks/use-press";
+import { neverDispatched } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -267,10 +268,19 @@ export function NewIssueDialog({
       onOpenChange(false);
       onCreated(row, target.capabilities);
     } catch (cause) {
-      if (isSent && !wasRefused(cause)) {
+      // Older daemons can return a conflict while reading back a filed issue.
+      // Only a compared destination that moved explains a refusal here.
+      const conflict = isSent && !neverDispatched(cause) && toProtoError(cause).code === "conflict";
+      const moved =
+        conflict &&
+        target.kind !== "forge" &&
+        go.expects &&
+        target.capabilities.expected_destination === true &&
+        !(await recheck(target, go).catch(() => true));
+      if (isSent && !moved && (conflict || !wasRefused(cause))) {
         setError(
           joinSentences([
-            cause instanceof WriteUnconfirmedError ? null : issueError(cause),
+            conflict || cause instanceof WriteUnconfirmedError ? null : issueError(cause),
             t("create.unconfirmed"),
           ]),
         );
@@ -279,11 +289,6 @@ export function NewIssueDialog({
       }
       // An earlier send that nobody answered is as unknown as before.
       settle(earlier);
-      // Refused for its destination: say where it goes now. Nothing is sent again.
-      const moved =
-        target.kind !== "forge" &&
-        toProtoError(cause).code === "conflict" &&
-        !(await recheck(target, go).catch(() => true));
       setError(moved ? t("create.targetChanged") : issueError(cause));
     } finally {
       setBusy(false);

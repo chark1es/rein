@@ -40,7 +40,7 @@
     "useTarget": "Usar {{target}}",
     "away": "Escribiste esto para {{target}}, que ahora no se puede elegir aquí. Elige dónde crearlo.",
     "checking": "Comprobando dónde crea los issues este proyecto…",
-    "unconfirmed": "No llegó ninguna respuesta, así que puede que este issue ya esté creado. Búscalo en el gestor antes de crearlo de nuevo."
+    "unconfirmed": "Puede que este issue ya esté creado. Búscalo en el gestor antes de crearlo de nuevo."
   },
   "projects": {
     "label": "Proyectos",

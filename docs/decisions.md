@@ -22391,7 +22391,9 @@ the loaded pages and the scroll position. Turning a phone started the page again
   where that one cannot be chosen any more, the dialog says so and waits for the person to pick another.
 - **A lost answer is not a refusal, on either page.** One rule tells them apart (`wasRefused` in `writeOnce.ts`):
   only an answer that turns the change down, or a request that never left, says that nothing changed. After anything
-  else the page says that it is not confirmed and reads again. A new issue says that it may already be filed, also when
+  else the page says that it is not confirmed and reads again. A conflict while filing can come from an older
+  daemon reading the issue back. Keep the warning unless the compared destination changed.
+  A new issue says that it may already be filed, also when
   the page or the app was left meanwhile. Its text is a form draft of the computer (ADR-260). Each send marks it with a
   name of its own, so an answer settles only its own mark, and only the words it was sent with. A hand-over that was not
   answered offers the agent's thread.
