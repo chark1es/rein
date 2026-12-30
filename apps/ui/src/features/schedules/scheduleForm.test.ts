@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ScheduleTask } from "@/gen";
-import { ensureNamespaces } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import {
   cronProblem,
   describeDestination,
@@ -12,6 +12,7 @@ import {
   followTask,
   formFor,
   nextRunText,
+  scheduleNotice,
   validateDraft,
   withKind,
 } from "./scheduleForm";
@@ -42,6 +43,18 @@ const task: ScheduleTask = {
 };
 
 describe("scheduled task form", () => {
+  it("translates recovery notices and preserves other diagnostics", async () => {
+    try {
+      await setLocalePreference("es");
+      expect(scheduleNotice("Webhook skipped while the task is held for recovery.")).toBe(
+        "Se omitió el webhook mientras se recupera la tarea.",
+      );
+      expect(scheduleNotice("Disk error at /data")).toBe("Disk error at /data");
+    } finally {
+      await setLocalePreference("en");
+    }
+  });
+
   it("knows an older daemon by tasks that come without an effort", () => {
     expect(effortKnown([task])).toBe(false);
     expect(draftOf(task)).not.toHaveProperty("reasoning_effort");
