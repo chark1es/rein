@@ -10193,6 +10193,13 @@ html.q-scanning #root {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Words that wrap (SwapText): the tallest one's room. */
+.q-swap-label.q-swap-lines {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  white-space: normal;
+}
 .q-swap-i[data-text]::before {
   content: attr(data-text);
 }

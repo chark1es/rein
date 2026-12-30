@@ -5,11 +5,40 @@ import { join } from "node:path";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { LoadingState, Skeleton, SkeletonFields, SwitchSkeleton } from "./skeleton";
+import { HeldGroup, LoadingState, Skeleton, SkeletonFields, SwitchSkeleton } from "./skeleton";
 
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+});
+
+describe("HeldGroup", () => {
+  const group = (waiting: boolean) => (
+    <HeldGroup waiting={waiting} label="Loading">
+      <h2>Sleep</h2>
+      <button type="button" role="switch" aria-checked="true" aria-label="Keep awake" />
+    </HeldGroup>
+  );
+
+  it("draws the same elements while it waits, and none of them can be used or read out", () => {
+    vi.useFakeTimers();
+    const { container, rerender } = render(group(true));
+    const held = container.querySelector(".q-group") as HTMLElement;
+    const control = held.querySelector("button");
+    expect(held.hasAttribute("inert")).toBe(true);
+    expect(held.getAttribute("aria-busy")).toBe("true");
+    // The value drawn is a stand-in: nobody is told it is on.
+    expect(screen.queryByRole("switch")).toBeNull();
+    act(() => vi.advanceTimersByTime(200));
+    expect(screen.getByRole("status").textContent).toBe("Loading");
+    expect(held.contains(screen.getByRole("status"))).toBe(false);
+
+    rerender(group(false));
+    expect(container.querySelector(".q-group")).toBe(held);
+    expect(screen.getByRole("switch")).toBe(control);
+    expect(held.hasAttribute("inert")).toBe(false);
+    expect(held.hasAttribute("data-held")).toBe(false);
+  });
 });
 
 describe("LoadingState", () => {
