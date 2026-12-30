@@ -75,6 +75,7 @@ import {
   removeSessionState,
   writeSessionState,
 } from "@/lib/platform/sessionState";
+import { reloadPage } from "@/lib/platform/staleChunks";
 import { listenOnShell } from "@/lib/platform/tauri";
 import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
 import { clearSearchHistory } from "@/lib/searchHistory";
@@ -97,6 +98,7 @@ import {
   forgetRemovedMachines,
   forgetSavedTarget,
   forgetSavedThreads,
+  isLeftOver,
   joinStoredAccount,
   leaveSavedThreads,
   setAccountArrival,
@@ -2140,6 +2142,9 @@ async function pollLogin(login: DeviceCodeLogin, intervalSecs: number): Promise<
       case "approved":
         if (result.tokens && result.user && result.device) {
           await establish(connectUrl, result.tokens, result.user, result.device);
+          // Another tab ended the session this page was loaded for. It starts anew with
+          // what is stored, as after a sign-in that leaves the page.
+          if (isLeftOver()) reloadPage();
         }
         return;
       case "denied":

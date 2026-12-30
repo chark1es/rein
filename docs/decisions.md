@@ -23703,7 +23703,12 @@ deletes reads it again and decides.
   searches, files of drafts or alerts, nor does it make a new device key. One function forgets what is stored
   (`forgetAccountHere`), and the teardowns that features register end what is in memory alone. A sign-in over another
   account's session, without a sign-out, ends that account here first, so its window can tell. A window signed out
-  this way stays so until it is loaded again or somebody signs in there.
+  this way stays so until it is loaded again or somebody signs in there. The databases (saved threads, images and
+  unsaved edits) are closed to it all that time: one wrapper (`guarded`) asks as each call starts and again inside the
+  transaction, so nothing that waited since before the sign-out reads, writes or deletes either. The list of what was
+  not sent shows nothing there. A sign-in in that window opens the rest of the storage at once, and loads the page
+  again for the databases, asking first where words would be lost. Until then nothing is stored there, and it says so.
+  The claims on waiting replies stay open to it: they name a reply and nobody, and keep it from being sent twice.
 - **A switched-off computer is disconnected, and its threads and unsent work stay.** Only Remove on this device
   deletes them.
 - **A waiting reply carries the pinned key and the journal it was written for.** Anywhere else it stays as Not

@@ -100,6 +100,23 @@ describe("a computer that refuses this device (ADR-297)", () => {
     expect(drafts.readThreadDraft("host_orion", "t_1")).toBe("");
   });
 
+  it("offers nothing any more once another window ended this one's session", async () => {
+    drafts.writeThreadDraft("host_orion", "t_1", "Of the next session");
+    drafts.flush();
+    noteRefusal(ORION, about);
+    const { container } = render(<HiddenComputers />);
+    expect(screen.getByRole("button", { name: "1 unsent" })).toBeTruthy();
+    const key = "rein.saved.forgotten";
+    localStorage.setItem(key, "elsewhere");
+    try {
+      act(() => void window.dispatchEvent(new StorageEvent("storage", { key })));
+      expect(container.textContent).toBe("");
+      expect(drafts.readThreadDraft("host_orion", "t_1")).toBe("Of the next session");
+    } finally {
+      localStorage.removeItem(key);
+    }
+  });
+
   it("discards one row for a double click, not the one that moves up under it", async () => {
     drafts.writeThreadDraft("host_orion", "t_1", "The first words");
     drafts.writeThreadDraft("host_orion", "t_2", "The second words");
