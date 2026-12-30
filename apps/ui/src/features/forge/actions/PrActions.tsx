@@ -21,6 +21,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import {
   Menu,
   MenuContent,
@@ -369,7 +370,15 @@ function PrimaryControl({
   }
 
   const now = primary.kind === "merge";
-  const text = now && method ? t(`lifecycle.method.${method}`) : t("lifecycle.enable_auto_merge");
+  const text = (
+    <SwapLabel
+      labels={[
+        t("lifecycle.enable_auto_merge"),
+        ...(method ? [t(`lifecycle.method.${method}`)] : []),
+      ]}
+      on={now && method !== null}
+    />
+  );
   const start = () => {
     if (!now) onStart(autoMerge(method));
     else if (method) onStart({ type: "merge", method });

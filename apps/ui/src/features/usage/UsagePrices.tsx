@@ -2,6 +2,7 @@ import { PlusIcon, RotateCcwIcon, Undo2Icon, XIcon } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -550,14 +551,14 @@ export function UsagePricesDialog({
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            {editable ? t("prices.cancel") : t("prices.close")}
+            <SwapLabel labels={[t("prices.close"), t("prices.cancel")]} on={editable} />
           </Button>
           {editable ? (
             <Button
               disabled={saving || (changes.length === 0 && !invalid) || (tried && invalid)}
               onClick={() => void save()}
             >
-              {saving ? t("prices.saving") : t("prices.save")}
+              <SwapLabel labels={[t("prices.save"), t("prices.saving")]} on={saving} />
             </Button>
           ) : null}
         </DialogFooter>

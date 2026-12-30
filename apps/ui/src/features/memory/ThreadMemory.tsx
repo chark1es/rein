@@ -3,6 +3,7 @@ import { BookMarkedIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import type { Memory, MemoryInjection } from "@/gen";
@@ -51,7 +52,11 @@ function Indicator({ threadId }: { threadId: string }) {
     <Popover>
       <PopoverTrigger className={cn("q-mem-ind", view?.disabled && "off")} aria-label={label}>
         <BookMarkedIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        <span className="lbl">{view?.disabled ? t("thread.offShort") : t("thread.short")}</span>
+        <SwapLabel
+          className="lbl"
+          labels={[t("thread.short"), t("thread.offShort")]}
+          on={view?.disabled === true}
+        />
         {view && !view.disabled && count > 0 ? (
           <span className="q-num ct">{formatNumber(count)}</span>
         ) : null}

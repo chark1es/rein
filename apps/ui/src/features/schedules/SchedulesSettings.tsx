@@ -12,6 +12,7 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { SuggestInput } from "@/components/ui/autocomplete";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
@@ -403,7 +404,10 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
             }}
           >
             <RotateCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {rotating ? t("schedules.webhook.rotating") : t("schedules.webhook.rotate")}
+            <SwapLabel
+              labels={[t("schedules.webhook.rotate"), t("schedules.webhook.rotating")]}
+              on={rotating}
+            />
           </button>
         </div>
       </div>
@@ -1008,7 +1012,7 @@ function ScheduleEditor({
           disabled={saving || on?.online === false}
           onClick={() => void save()}
         >
-          {saving ? t("common:saving") : t("schedules.editor.save")}
+          <SwapLabel labels={[t("schedules.editor.save"), t("common:saving")]} on={saving} />
         </button>
       </div>
     </section>
@@ -1120,7 +1124,10 @@ function TaskRow({
             aria-label={t("schedules.task.runLabel", { name: task.name })}
             onClick={() => void run()}
           >
-            {running ? t("forges.device.starting") : t("schedules.task.run")}
+            <SwapLabel
+              labels={[t("schedules.task.run"), t("forges.device.starting")]}
+              on={running}
+            />
           </button>
         ) : null}
         {/* The rest folds into a menu, as an access key's row does, so every

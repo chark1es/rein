@@ -24,6 +24,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { CompactPicker } from "@/components/thread/CompactPicker";
 import { chipsToSend, composerMessage } from "@/components/thread/composerMessage";
 import { PermissionPicker } from "@/components/thread/PermissionPicker";
@@ -1921,7 +1922,6 @@ export function NewThreadView() {
   // names the folder. On a phone it is T3 Code's one-tap toggle (its icon and
   // the mode, no chevron; the name says the mode, the description what a tap
   // does); on a desktop, T3's Local / New worktree menu.
-  const workspaceLabel = worktree ? t("newThread.branch.worktree") : t("newThread.branch.local");
   const workspacePicker =
     !gitProject || pull ? null : isPhone ? (
       // Named by the word it shows, which is its state (WCAG 2.5.3); no
@@ -1949,7 +1949,11 @@ export function NewThreadView() {
           ) : (
             <FolderIcon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
           )}
-          <span className="min-w-0 truncate">{workspaceLabel}</span>
+          <SwapLabel
+            className="min-w-0"
+            labels={[t("newThread.branch.local"), t("newThread.branch.worktree")]}
+            on={worktree}
+          />
         </button>
         <span id={workspaceWhereId} className="sr-only">
           {t("newThread.branch.where")}
@@ -2331,9 +2335,13 @@ export function NewThreadView() {
               <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               {isPhone ? null : (
                 <span className="q-stash-label">
-                  {stashes.length > 1
-                    ? t("composer:stash.stashedCount", { count: stashes.length })
-                    : t("composer:stash.stashed")}
+                  <SwapLabel
+                    labels={[
+                      t("composer:stash.stashed"),
+                      t("composer:stash.stashedCount", { count: Math.max(stashes.length, 2) }),
+                    ]}
+                    on={stashes.length > 1}
+                  />
                 </span>
               )}
             </button>

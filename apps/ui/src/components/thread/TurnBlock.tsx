@@ -18,6 +18,7 @@ import {
 import { memo, type ReactNode, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
@@ -161,7 +162,7 @@ function GoalPromptRow({ item, at }: { item: MessageItem; at: string }) {
             aria-expanded={open}
             onClick={() => setOpen((value) => !value)}
           >
-            {open ? t("turn.goalPrompt.hide") : t("turn.goalPrompt.show")}
+            <SwapLabel labels={[t("turn.goalPrompt.show"), t("turn.goalPrompt.hide")]} on={open} />
           </button>
         ) : null}
         <span className="when">{absoluteTime(at)}</span>

@@ -24,6 +24,7 @@ import {
 import { type FormEvent, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { PhoneBackButton, PhoneLargeTitle, PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { Markdown } from "@/components/thread/Markdown";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
@@ -1203,7 +1204,7 @@ function StepRow({ step }: { step: WorkflowStepRun }) {
               aria-expanded={open}
               onClick={() => setOpen((value) => !value)}
             >
-              {open ? t("run.hideOutput") : t("run.showOutput")}
+              <SwapLabel labels={[t("run.showOutput"), t("run.hideOutput")]} on={open} />
             </button>
           ) : null}
         </div>

@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -446,13 +447,14 @@ export function MergeModelsDialog({
             }
             onClick={() => void submit()}
           >
-            {mode === "merge"
-              ? saving
-                ? t("merge.submitting")
-                : t("merge.submit")
-              : saving
-                ? t("merge.saving")
-                : t("merge.save")}
+            <SwapLabel
+              labels={
+                mode === "merge"
+                  ? [t("merge.submit"), t("merge.submitting")]
+                  : [t("merge.save"), t("merge.saving")]
+              }
+              on={saving}
+            />
           </Button>
         </DialogFooter>
       </DialogContent>

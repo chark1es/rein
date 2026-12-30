@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingAnnouncement } from "@/components/ui/skeleton";
@@ -1188,7 +1189,10 @@ export function UsagePage() {
                     className="q-btn ghost"
                     onClick={() => setTableView(!tableView)}
                   >
-                    {tableView ? t("chart.viewChart") : t("chart.viewTable")}
+                    <SwapLabel
+                      labels={[t("chart.viewTable"), t("chart.viewChart")]}
+                      on={tableView}
+                    />
                   </button>
                   <GroupPicker />
                   <MetricPicker />

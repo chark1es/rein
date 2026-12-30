@@ -684,7 +684,6 @@ export function AddSshPage() {
                   disabled={!ready}
                   onClick={() => start("test")}
                 >
-                  {phase.kind === "testing" ? <BusyIcon /> : null}
                   <SwapLabel labels={[t("test"), t("testing")]} on={phase.kind === "testing"} />
                 </button>
                 <button type="submit" className="q-btn primary" disabled={!ready}>

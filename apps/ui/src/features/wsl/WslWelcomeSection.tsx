@@ -7,7 +7,7 @@
 import { CheckIcon } from "lucide-react";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
-import { BusyIcon } from "@/components/common/BusyIcon";
+
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { cn } from "@/lib/utils";
 import { useWslDetail } from "./WslFallbackNotice";
@@ -43,7 +43,6 @@ export function WslWelcomeSection() {
             disabled={busy || anyInstalling}
             onClick={() => void installAllWsl()}
           >
-            {anyInstalling ? <BusyIcon /> : null}
             <SwapLabel
               labels={[t("settings:wsl.installAll"), t("welcome:wsl.installing")]}
               on={anyInstalling}

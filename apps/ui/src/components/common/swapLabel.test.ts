@@ -11,73 +11,62 @@ import { describe, expect, it } from "vitest";
 const root = new URL("../../", import.meta.url);
 
 /**
- * Files that still do, each with its own screen and its own round of work.
- * Take a file off once its buttons use `SwapLabel`; never add one for a new
- * button.
+ * Buttons that choose between words once and then keep them: the file, what the
+ * choice depends on, and why it cannot change while the button is on screen.
+ * Room for the other words would only make these wider. A label that does
+ * change never goes here.
  */
-const ALLOWED = new Set([
-  // The shell's error screen and the connection's details, one button each.
-  "components/shell/ConnectionDetails.tsx",
-  "components/shell/ErrorBoundaries.tsx",
-  // The thread's stream, cards and composer.
-  "components/thread/ApprovalCard.tsx",
-  "components/thread/Markdown.tsx",
-  "components/thread/PlainApprovalAnswer.tsx",
-  "components/thread/QueuedTurn.tsx",
-  "components/thread/RenameThreadDialog.tsx",
-  "components/thread/RewindDialog.tsx",
-  "components/thread/ThreadStream.tsx",
-  "components/thread/ToolCard.tsx",
-  "components/thread/TurnBlock.tsx",
-  "features/guest/GuestShareDialog.tsx",
-  "features/instructions/ThreadInstructions.tsx",
-  "features/instructions/TryPrompt.tsx",
-  "features/mcpApps/McpAppFrame.tsx",
-  "features/memory/ThreadMemory.tsx",
-  "features/newThread/NewThreadView.tsx",
-  "features/threads/RestartContinueBar.tsx",
-  // The right panel, the browser and the IDE.
-  "features/browser/ServerBrowserPane.tsx",
-  "features/ide/DiffView.tsx",
-  "features/ide/IdePane.tsx",
-  "features/servers/ServersList.tsx",
-  // Pull requests and issues.
-  "features/forge/ForgeSettings.tsx",
-  "features/forge/PrActions.tsx",
-  "features/forge/PullRequestsPage.tsx",
-  "features/forge/discussion/ChoicePicker.tsx",
-  "features/forge/discussion/ReviewForm.tsx",
-  "features/forge/discussion/SubjectText.tsx",
-  "features/forge/list/PrListTools.tsx",
-  "features/forge/review/GuidePanel.tsx",
-  "features/forge/stack/StackDialog.tsx",
-  "features/issues/IssuesPage.tsx",
-  "features/issues/JiraIssueDetail.tsx",
-  "features/issues/JiraSettings.tsx",
-  "features/issues/LinearSettings.tsx",
-  "features/issues/NewIssueDialog.tsx",
-  "features/issues/SavedFilters.tsx",
-  // Memory, usage, projects, workflows and first run.
-  "features/hostLoad/LoadNotice.tsx",
-  "features/memory/MemoryDetail.tsx",
-  "features/memory/MemoryEditor.tsx",
-  "features/memory/MemoryTransfer.tsx",
-  "features/memory/ProjectIdentity.tsx",
-  "features/projects/AddProjectDialog.tsx",
-  "features/projects/ImportPanel.tsx",
-  "features/schedules/SchedulesSettings.tsx",
-  "features/usage/MergeModels.tsx",
-  "features/usage/UsagePage.tsx",
-  "features/usage/UsagePrices.tsx",
-  "features/usage/recap/RecapFigure.tsx",
-  "features/usage/recap/RecapShare.tsx",
-  "features/usage/recap/YearReviewDialog.tsx",
-  "features/welcome/WelcomePage.tsx",
-  "features/workflows/WorkflowsPage.tsx",
-]);
+const FIXED: Record<string, Record<string, string>> = {
+  "components/thread/ApprovalCard.tsx": {
+    isQuestion: "what is asked; the card is keyed by its request",
+  },
+  "components/thread/PlainApprovalAnswer.tsx": {
+    isQuestion: "what is asked; each request has a sheet of its own",
+  },
+  "features/forge/ForgeSettings.tsx": {
+    'forge === "cursor_origin"': "a list of forges, one button each",
+  },
+  "features/mcpApps/McpAppFrame.tsx": {
+    "title === null": "a page or a server's app, for as long as it is shown",
+    'ask.kind === "link"': "what the app asks, one card per request",
+  },
+  "features/memory/MemoryDetail.tsx": {
+    'proposal?.kind === "forget"': "what is suggested, one block per suggestion",
+  },
+  "features/memory/MemoryEditor.tsx": {
+    review: "what the dialog was opened for",
+  },
+  "features/newThread/NewThreadView.tsx": {
+    onStartScreen: "the screen it goes back to, which leaves with it",
+  },
+  "features/projectConfig/ReviewDialog.tsx": {
+    runAfter: "what the dialog was opened for",
+  },
+  "features/remote/AddComputerPage.tsx": {
+    primary: "names the sign-in provider, which nobody knows before the relay answers",
+  },
+  "features/remote/ConnectSignIn.tsx": {
+    primary: "names the sign-in provider, which nobody knows before the relay answers",
+  },
+  "features/remote/LocalMachineAction.tsx": {
+    mobile: "the kind of device rein runs on",
+  },
+  "features/servers/ServersList.tsx": {
+    phone: "the width of the screen",
+  },
+  "features/usage/UsageFooter.tsx": {
+    "usage.estimated": "a count that grows, at the end of its line's words",
+  },
+  "features/usage/recap/RecapShare.tsx": {
+    "route === null": "what this device can share with",
+  },
+};
 
 /** `button`, `Button`, `MenuTrigger`, `DialogClose` and the like. */
 const BUTTON = /^(?:button|\w*Button|\w*Close|\w*Trigger)$/;
+
+/** What `useTranslation` returns goes by `t`, or by a name of the file's own. */
+let translators = new Set(["t"]);
 
 function bare(node: ts.Expression): ts.Expression {
   return ts.isParenthesizedExpression(node) ? bare(node.expression) : node;
@@ -87,7 +76,7 @@ function bare(node: ts.Expression): ts.Expression {
 function translates(node: ts.Node): boolean {
   if (ts.isCallExpression(node)) {
     const callee = node.expression;
-    if (ts.isIdentifier(callee) && callee.text === "t") return true;
+    if (ts.isIdentifier(callee) && translators.has(callee.text)) return true;
     if (ts.isPropertyAccessExpression(callee) && callee.name.text === "t") return true;
   }
   return ts.forEachChild(node, translates) ?? false;
@@ -107,10 +96,40 @@ function swapsWords(node: ts.Expression): boolean {
   });
 }
 
-/** The lines of `text` where a button swaps its words by itself. */
-function offences(name: string, text: string): number[] {
+/** A mark for work that is only there while it works: `{busy ? <BusyIcon /> : null}`. */
+function addsSpinner(node: ts.Expression): boolean {
+  const choice = bare(node);
+  if (!ts.isConditionalExpression(choice)) return false;
+  const [one, other] = [bare(choice.whenTrue), bare(choice.whenFalse)];
+  const nothing = (side: ts.Expression) => side.kind === ts.SyntaxKind.NullKeyword;
+  if (nothing(one) === nothing(other)) return false;
+  return /<BusyIcon|q-spin|animate-spin/.test(choice.getText());
+}
+
+type Found = { line: number; when: string };
+
+/** Where a button of `text` swaps its words by itself or adds a spinner to them. */
+function offences(name: string, text: string): Found[] {
   const source = ts.createSourceFile(name, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const lines: number[] = [];
+  translators = new Set([
+    "t",
+    ...[...text.matchAll(/\{ t: (\w+)/g)].map(([, alias]) => alias ?? "t"),
+  ]);
+  // `const label = busy ? t("saving") : t("save")`, shown as `{label}` further down.
+  const labels = new Map<string, ts.Expression>();
+  const collect = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      swapsWords(node.initializer)
+    ) {
+      labels.set(node.name.text, node.initializer);
+    }
+    ts.forEachChild(node, collect);
+  };
+  collect(source);
+  const found: Found[] = [];
   const visit = (node: ts.Node, inButton: boolean): void => {
     const button =
       inButton ||
@@ -119,15 +138,22 @@ function offences(name: string, text: string): number[] {
       button &&
       ts.isJsxExpression(node) &&
       node.expression &&
-      (ts.isJsxElement(node.parent) || ts.isJsxFragment(node.parent)) &&
-      swapsWords(node.expression)
+      (ts.isJsxElement(node.parent) || ts.isJsxFragment(node.parent))
     ) {
-      lines.push(source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1);
+      const shown = bare(node.expression);
+      const label = (ts.isIdentifier(shown) && labels.get(shown.text)) || shown;
+      if (swapsWords(label) || addsSpinner(label)) {
+        const choice = bare(label) as ts.ConditionalExpression;
+        found.push({
+          line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1,
+          when: choice.condition.getText(source),
+        });
+      }
     }
     ts.forEachChild(node, (child) => visit(child, button));
   };
   visit(source, false);
-  return lines;
+  return found;
 }
 
 describe("button labels that change", () => {
@@ -136,12 +162,21 @@ describe("button labels that change", () => {
       .map((file) => file.replace(/\\/g, "/"))
       .filter((file) => file.endsWith(".tsx") && !file.endsWith(".test.tsx"));
     expect(files.length).toBeGreaterThan(200);
-    const found = files
-      .filter((file) => !ALLOWED.has(file))
-      .flatMap((file) =>
-        offences(file, readFileSync(new URL(file, root), "utf8")).map((line) => `${file}:${line}`),
-      );
+    const unused = new Set(
+      Object.entries(FIXED).flatMap(([file, choices]) =>
+        Object.keys(choices).map((when) => `${file}: ${when}`),
+      ),
+    );
+    const found = files.flatMap((file) =>
+      offences(file, readFileSync(new URL(file, root), "utf8")).flatMap(({ line, when }) => {
+        if (!FIXED[file]?.[when]) return [`${file}:${line}: ${when}`];
+        unused.delete(`${file}: ${when}`);
+        return [];
+      }),
+    );
     expect(found).toEqual([]);
+    // An entry whose button is gone would let the next one through.
+    expect([...unused]).toEqual([]);
   });
 
   it("are found in the forms they take, and only in buttons", () => {
@@ -153,5 +188,18 @@ describe("button labels that change", () => {
     expect(found('<button aria-label={on ? t("a") : t("b")}>{t("c")}</button>')).toBe(0);
     expect(found("<button>{busy ? <Busy /> : <Icon />}</button>")).toBe(0);
     expect(found('<button><SwapLabel labels={[t("a"), t("b")]} on={on} /></button>')).toBe(0);
+  });
+
+  it("are found behind a name, another translator and a spinner", () => {
+    const found = (text: string) => offences("a.tsx", text).length;
+    expect(found('const l = on ? t("a") : t("b"); const a = <button>{l}</button>;')).toBe(1);
+    expect(found('const l = on ? t("a") : t("b"); const a = <p>{l}</p>;')).toBe(0);
+    expect(
+      found(
+        'const { t: tc } = useTranslation("x"); const a = <button>{on ? tc("a") : t("b")}</button>;',
+      ),
+    ).toBe(1);
+    expect(found('const a = <button>{busy ? <BusyIcon /> : null}{t("a")}</button>;')).toBe(1);
+    expect(found("const a = <button>{busy ? <BusyIcon /> : <Icon />}</button>;")).toBe(0);
   });
 });

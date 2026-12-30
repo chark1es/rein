@@ -46,7 +46,13 @@ export function ReviewButton(props: FormProps) {
     <>
       <ActButton className="q-btn secondary" disabled={held} onClick={() => setOpen(true)}>
         <MessageSquareDiffIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        {count === 0 ? t("discussion.review") : t("discussion.reviewCount", { count })}
+        <SwapLabel
+          labels={[
+            t("discussion.review"),
+            t("discussion.reviewCount", { count: Math.max(count, 1) }),
+          ]}
+          on={count > 0 ? 1 : 0}
+        />
       </ActButton>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>

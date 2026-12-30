@@ -26,6 +26,7 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import {
   hasPreviewOrigin,
@@ -532,7 +533,7 @@ export function AskBar({ ask, server }: { ask: Ask; server: string }) {
             className="q-mcp-app-ask-more"
             onClick={() => setExpanded((v) => !v)}
           >
-            {expanded ? t("mcpApp.showLess") : t("mcpApp.showAll")}
+            <SwapLabel labels={[t("mcpApp.showAll"), t("mcpApp.showLess")]} on={expanded} />
           </button>
         ) : null}
       </div>

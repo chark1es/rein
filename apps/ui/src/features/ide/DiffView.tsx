@@ -21,6 +21,7 @@ import {
 import { Trans, useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type {
@@ -1143,12 +1144,17 @@ export function DiffView({
             style={{ height: 24 }}
             onClick={() => openDraft(0)}
           >
-            {range.endLine === range.startLine
-              ? t("comments.commentOn", { line: lineNumber(range.startLine) })
-              : t("comments.commentOnRange", {
+            {/* As wide for one line as for the range it may grow to. */}
+            <SwapLabel
+              labels={[
+                t("comments.commentOn", { line: lineNumber(range.startLine) }),
+                t("comments.commentOnRange", {
                   start: lineNumber(range.startLine),
                   end: lineNumber(range.endLine),
-                })}
+                }),
+              ]}
+              on={range.endLine !== range.startLine}
+            />
           </button>
         ) : null}
         <span className="q-diff-comments">{t("comments.count", { count: comments.length })}</span>

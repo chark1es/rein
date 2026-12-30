@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Tip } from "@/components/ui/tooltip";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
@@ -98,11 +99,10 @@ export function QueuedTurn({
           }
         >
           <CornerDownRightIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {message.delivery_unknown
-            ? t("queue.sendAgain")
-            : isTurnRunning(summary) && !steers
-              ? t("queue.front")
-              : t("queue.sendNow")}
+          <SwapLabel
+            labels={[t("queue.sendNow"), t("queue.front"), t("queue.sendAgain")]}
+            on={message.delivery_unknown ? 2 : isTurnRunning(summary) && !steers}
+          />
         </button>
         <button
           type="button"
@@ -126,7 +126,10 @@ export function QueuedTurn({
           title={message.delivery_unknown ? t("queue.discardTitle") : t("queue.removeTitle")}
         >
           <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {message.delivery_unknown ? t("queue.discard") : t("common:remove")}
+          <SwapLabel
+            labels={[t("common:remove"), t("queue.discard")]}
+            on={message.delivery_unknown}
+          />
         </button>
         <span className="grow" />
         <Tip label={t("queue.moveUp")}>

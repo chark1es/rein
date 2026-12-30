@@ -1,6 +1,7 @@
 import { CircleAlertIcon, CopyIcon, RefreshCwIcon, RotateCcwIcon } from "lucide-react";
 import { Component, type ErrorInfo, type ReactNode, useEffect, useState } from "react";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { i18n } from "@/lib/i18n";
 import { noteRenderCrash } from "@/lib/renderHealth";
 import { pushToast } from "@/lib/toast";
@@ -62,7 +63,10 @@ export function CopyDetailsButton({ details }: { details: () => string }) {
     <>
       <button type="button" className="q-btn ghost" onClick={copy} aria-live="polite">
         <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        {state === "copied" ? i18n.t("common:crash.copied") : i18n.t("common:crash.copyDetails")}
+        <SwapLabel
+          labels={[i18n.t("common:crash.copyDetails"), i18n.t("common:crash.copied")]}
+          on={state === "copied"}
+        />
       </button>
       {state === "manual" ? (
         <div className="w-full basis-full text-start" data-crash-details>

@@ -1031,8 +1031,10 @@ function PasteSection({ inputRef }: { inputRef: RefObject<HTMLInputElement | nul
           className={cn("q-btn sm", ready ? "primary" : "secondary")}
           disabled={!ready || sending || busy !== null}
         >
-          {sending || busy?.kind === "claimingPairing" ? <BusyIcon /> : null}
-          {t("add.paste.submit")}
+          <SwapLabel
+            labels={[t("add.paste.submit"), t("actions.pairing")]}
+            on={sending || busy?.kind === "claimingPairing"}
+          />
         </button>
       </form>
       {error ? (

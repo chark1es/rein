@@ -23,6 +23,7 @@ import { type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } 
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import {
   Menu,
   MenuContent,
@@ -283,11 +284,10 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
                     aria-label={t("load.stopLabel", { title })}
                     onClick={() => setConfirm({ agent, title })}
                   >
-                    {done
-                      ? t("load.stopped")
-                      : stopping === key
-                        ? t("load.stopping")
-                        : t("load.stop")}
+                    <SwapLabel
+                      labels={[t("load.stop"), t("load.stopping"), t("load.stopped")]}
+                      on={done ? 2 : stopping === key}
+                    />
                   </button>
                 </li>
               );

@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { type ChipOption, ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
-import { SwapText } from "@/components/common/SwapLabel";
+import { SwapLabel, SwapText } from "@/components/common/SwapLabel";
 import { useProjects } from "@/features/projects/store";
 import type { JiraAccount, JiraProject, JiraProjectBinding, Project } from "@/gen";
 import { formatRelativeTime } from "@/lib/i18n";
@@ -276,7 +276,7 @@ export function JiraSettings({
             onChange={(event) => setToken(event.target.value)}
           />
           <button type="submit" className="q-btn primary" disabled={!ready}>
-            {busy ? t("common:checking") : t("linear.connect")}
+            <SwapLabel labels={[t("linear.connect"), t("common:checking")]} on={busy} />
           </button>
         </div>
       </form>

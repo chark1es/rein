@@ -1,4 +1,3 @@
-import { BusyIcon } from "@/components/common/BusyIcon";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { Tip } from "@/components/ui/tooltip";
 import "./hostMap.css";
@@ -649,8 +648,10 @@ export function HostMap({
                         disabled={busy !== null}
                         onClick={() => node.machine && void activateMachine(node.machine.id)}
                       >
-                        {node.machine.id === connectingId ? <BusyIcon /> : null}
-                        {t("hosts.connect")}
+                        <SwapLabel
+                          labels={[t("hosts.connect"), t("hosts.connecting")]}
+                          on={node.machine.id === connectingId}
+                        />
                       </button>
                     ) : null}
                   </div>

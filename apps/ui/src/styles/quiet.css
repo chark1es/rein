@@ -8112,8 +8112,20 @@ html.q-scanning #root {
 :where(.q-icon, svg, .q-th-state > *) + .q-swap-label {
   justify-items: start;
 }
-.q-inline-end > .q-swap-label {
+/* A text link has no box to be centred in: it starts where it did, or ends there
+   at a line's end. The underline does not reach into the grid by itself. */
+:where(.q-link, .q-wf-link, .q-mcp-app-ask-more) > .q-swap-label {
+  justify-items: start;
+}
+.q-inline-end > .q-swap-label,
+.q-imp-link > .q-swap-label,
+.q-mem-label > .q-link > .q-swap-label {
   justify-items: end;
+}
+@media (hover: hover) {
+  .q-link:hover > .q-swap-label > [data-on] {
+    text-decoration: underline;
+  }
 }
 @keyframes q-spin {
   to {

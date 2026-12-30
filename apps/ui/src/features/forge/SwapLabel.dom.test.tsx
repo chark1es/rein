@@ -2,21 +2,9 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ActButton, SwapLabel } from "./SwapLabel";
+import { ActButton } from "./SwapLabel";
 
 afterEach(cleanup);
-
-describe("SwapLabel", () => {
-  it("lays every word out, and names the button by the one that is on", () => {
-    render(
-      <button type="button">
-        <SwapLabel on={1} labels={["Comment", "Posting…"]} />
-      </button>,
-    );
-    const button = screen.getByRole("button", { name: "Posting…" });
-    expect(button.textContent).toContain("Comment");
-  });
-});
 
 describe("ActButton", () => {
   const draw = (busy: boolean, onClick: () => void) => (

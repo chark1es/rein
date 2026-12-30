@@ -2,6 +2,7 @@ import { BotIcon, ShieldCheckIcon } from "lucide-react";
 import { useEffect, useLayoutEffect } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { giveFocusBack } from "@/features/composer/autofocus";
 import {
@@ -223,8 +224,11 @@ function ApprovalCardBody({
             : isPlan
               ? t("approval.keepPlanning")
               : t("approval.deny")}{" "}
-          {shortcuts && !isQuestion && !(isPlan && feedback) ? (
-            <ShortcutCaps command="approval.deny" />
+          {shortcuts && !isQuestion ? (
+            <ShortcutCaps
+              command="approval.deny"
+              className={isPlan && feedback ? "invisible" : undefined}
+            />
           ) : null}
         </button>
         {isQuestion && !draft.showSend ? null : (
@@ -240,18 +244,24 @@ function ApprovalCardBody({
               if (optionId !== null) respond("approve", optionId);
             }}
           >
-            {sending ? (
-              t("approval.approving")
-            ) : isQuestion ? (
-              t("approval.sendAnswer")
-            ) : (
-              <>
-                {isPlan ? t("approval.approvePlan") : t("approval.approve")}{" "}
-                {shortcuts && !(isPlan && feedback) ? (
-                  <ShortcutCaps command="approval.approve" />
-                ) : null}
-              </>
-            )}
+            <SwapLabel
+              labels={[
+                isQuestion
+                  ? t("approval.sendAnswer")
+                  : isPlan
+                    ? t("approval.approvePlan")
+                    : t("approval.approve"),
+                t("approval.approving"),
+              ]}
+              on={sending}
+            />
+            {/* The keys keep their room while they do nothing, so Deny stays put. */}
+            {shortcuts && !isQuestion ? (
+              <ShortcutCaps
+                command="approval.approve"
+                className={sending || (isPlan && feedback) ? "invisible" : undefined}
+              />
+            ) : null}
           </button>
         )}
       </div>

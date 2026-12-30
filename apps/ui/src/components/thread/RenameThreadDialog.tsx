@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -112,7 +113,7 @@ export function RenameThreadDialog({
             {t("common:cancel")}
           </Button>
           <Button disabled={saving || !value.trim()} onClick={() => void submit()}>
-            {saving ? t("common:saving") : t("rename.save")}
+            <SwapLabel labels={[t("rename.save"), t("common:saving")]} on={saving} />
           </Button>
         </DialogFooter>
       </DialogContent>

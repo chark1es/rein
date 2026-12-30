@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -281,7 +282,10 @@ export function MoveNotesDialog({ open, onClose }: { open: boolean; onClose: () 
                         setPicked(all ? new Set() : new Set(notes.map((memory) => memory.id)))
                       }
                     >
-                      {all ? t("projects.move.none") : t("projects.move.all")}
+                      <SwapLabel
+                        labels={[t("projects.move.all"), t("projects.move.none")]}
+                        on={all}
+                      />
                     </button>
                   </legend>
                   <ul>

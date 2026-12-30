@@ -12,6 +12,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
 import { baseUrlsMatch, type ForgeAccounts, ForgeApi, forgeLabel } from "@/features/forge/store";
@@ -506,7 +507,7 @@ function AddAccountForm({
             onClick={() => void submit()}
           >
             <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {busy ? t("common:checking") : t("forges.add.button")}
+            <SwapLabel labels={[t("forges.add.button"), t("common:checking")]} on={busy} />
           </button>
           {missingOrganization ? (
             <span className="q-warn text-xs">{t("forges.add.missingOrganization")}</span>
@@ -652,7 +653,10 @@ function DeviceFlow({ baseUrl, onComplete }: { baseUrl: string; onComplete: () =
               disabled={busy}
               onClick={() => void start()}
             >
-              {busy ? t("forges.device.starting") : t("forges.device.start")}
+              <SwapLabel
+                labels={[t("forges.device.start"), t("forges.device.starting")]}
+                on={busy}
+              />
             </button>
           </div>
         </div>

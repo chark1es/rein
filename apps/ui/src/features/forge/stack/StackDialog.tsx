@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
@@ -165,10 +166,6 @@ export function StackDialog({
   const resultTitle = (done: ForgeStackOutcome) =>
     done.complete ? t(`stack.result.${done.action}`) : t(`stack.result.${done.action}Partly`);
 
-  const confirm = merging
-    ? t("stack.ask.mergeConfirm", { count: taken.length })
-    : t("stack.ask.restackConfirm");
-
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
@@ -257,7 +254,10 @@ export function StackDialog({
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            {outcome || busy ? t("common:close") : t("common:cancel")}
+            <SwapLabel
+              labels={[t("common:cancel"), t("common:close")]}
+              on={busy || outcome !== null}
+            />
           </Button>
           {outcome ? null : (
             // After a refusal the pins are old, so the question starts over.
@@ -267,7 +267,16 @@ export function StackDialog({
               disabled={held || !ready || error !== null}
               onClick={() => void run()}
             >
-              {confirm}
+              <SwapLabel
+                // As wide as for the whole stack, so picking a layer never moves Cancel.
+                labels={
+                  merging
+                    ? [taken.length, path.length].map((count) =>
+                        t("stack.ask.mergeConfirm", { count }),
+                      )
+                    : [t("stack.ask.restackConfirm")]
+                }
+              />
             </ActButton>
           )}
         </DialogFooter>

@@ -22,6 +22,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { KeyCaps, TAB } from "@/components/ui/kbd";
 import { Menu, MenuContent, MenuContextTrigger, MenuItem } from "@/components/ui/menu";
 import { AttachMenu, offersCamera } from "@/features/attachments/AttachMenu";
@@ -1604,8 +1605,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const attachTitle = useShortcutTitle(t("attach.label"), "composer.attach");
   const stopTitle = useShortcutTitle(t("thread:header.stop"), "turn.interrupt");
   const boxOccupied = isOccupied({ text, attachments: attachments.tasks, references });
-  const stashCount =
-    stashes.length > 1 ? t("stash.stashedCount", { count: stashes.length }) : t("stash.stashed");
+  const stashLabels = [
+    t("stash.stashed"),
+    t("stash.stashedCount", { count: Math.max(stashes.length, 2) }),
+  ];
   const stashButton =
     stashes.length > 0 && !editing ? (
       <button
@@ -1617,7 +1620,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         aria-label={t("stash.restoreTitle")}
       >
         <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        {stashCount}
+        <SwapLabel labels={stashLabels} on={stashes.length > 1} />
       </button>
     ) : null;
   // A phone has no chord and no hover: the button is a tap target beside the
@@ -1630,14 +1633,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         className={cn("q-suggest-use gap-1.5", boxOccupied && "opacity-60")}
         aria-disabled={boxOccupied || undefined}
         disabled={sending}
-        aria-label={`${stashCount}. ${t("stash.restoreTitle")}`}
+        aria-label={`${stashLabels[stashes.length > 1 ? 1 : 0]}. ${t("stash.restoreTitle")}`}
         onClick={() => {
           if (boxOccupied) pushToast({ variant: "info", title: t("stash.occupied") });
           else toggleStash();
         }}
       >
         <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        {stashCount}
+        <SwapLabel labels={stashLabels} on={stashes.length > 1} />
       </button>
     ) : null;
 
