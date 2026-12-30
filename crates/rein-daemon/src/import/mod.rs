@@ -436,12 +436,13 @@ fn message_cost(message: &KeptMessage) -> usize {
     message.text.len().saturating_add(16)
 }
 
-/// Truncates text to at most `bytes`, on a character boundary.
-fn truncate_on_char(mut text: String, bytes: usize) -> String {
-    if text.len() <= bytes {
+/// Keep the ellipsis inside the title's UTF-8 byte limit.
+fn shorten_title(mut text: String) -> String {
+    const LIMIT: usize = 100;
+    if text.len() <= LIMIT {
         return text;
     }
-    let mut cut = bytes;
+    let mut cut = LIMIT - '…'.len_utf8();
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -455,7 +456,7 @@ fn truncate_on_char(mut text: String, bytes: usize) -> String {
 pub(crate) fn derive_title(text: &str) -> String {
     let text = strip_wake_envelope(text);
     let line = text.trim().split('\n').next().unwrap_or_default();
-    truncate_on_char(line.trim().to_owned(), 100)
+    shorten_title(line.trim().to_owned())
 }
 
 fn strip_wake_envelope(text: &str) -> &str {
@@ -3096,5 +3097,19 @@ mod tests {
             &home.path().join("code/api"),
             home.path()
         ));
+    }
+
+    #[test]
+    fn a_shortened_request_includes_the_ellipsis_in_its_byte_limit() {
+        let exact = "x".repeat(100);
+        assert_eq!(derive_title(&exact), exact);
+        assert_eq!(
+            derive_title(&"x".repeat(101)),
+            format!("{}…", "x".repeat(97))
+        );
+        assert_eq!(
+            derive_title(&"界".repeat(34)),
+            format!("{}…", "界".repeat(32))
+        );
     }
 }
