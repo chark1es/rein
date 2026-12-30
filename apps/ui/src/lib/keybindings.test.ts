@@ -192,7 +192,7 @@ describe("a saved binding on a chord that became another command's default", () 
       const controls = await import("@/features/terminal/focus-controls");
       expect(keys.bindingFor("sidebar.toggle")).toBe("mod+shift+f6");
       expect(keys.bindingFor("terminal.focusControls")).toBe("mod+shift+f7");
-      expect(keys.defaultTakenBy("terminal.focusControls")).toEqual({
+      expect(keys.chordTakenFrom("terminal.focusControls")).toEqual({
         binding: "mod+shift+f6",
         by: "sidebar.toggle",
       });

@@ -132,8 +132,8 @@ import {
   type CommandId,
   type CommandSpec,
   chordFromEvent,
+  chordTakenFrom,
   chordText,
-  defaultTakenBy,
   formatChord,
   isApplePlatform,
   isCustomized,
@@ -1039,8 +1039,8 @@ function ShortcutRow({
   const customized = isCustomized(command.id);
   const name = commandName(command.id);
   const unbound = bindingFor(command.id) === "";
-  // Its default is held by a binding saved on another command.
-  const taken = defaultTakenBy(command.id);
+  // Its chord is held by another command.
+  const taken = chordTakenFrom(command.id);
   // What Reset gives: the default, a fallback, or nothing when all are taken.
   const afterReset = bindingAfterReset(command.id);
 

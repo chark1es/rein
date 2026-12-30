@@ -150,6 +150,15 @@ export function createSideDrafts<T>(
       if (!entry) continue;
       const raw = JSON.stringify(entry);
       try {
+        // Refused for a while, it may not be the latest any more: another window's
+        // later words stay, as with a thread's draft.
+        const there = parseEntry(storage.getItem(key));
+        if (there && there.updatedAt > entry.updatedAt) {
+          pending.delete(key);
+          entries.set(key, there);
+          changed(key);
+          continue;
+        }
         try {
           storage.setItem(key, raw);
         } catch (error) {

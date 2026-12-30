@@ -119,7 +119,11 @@ export function setGroupByProject(groupByProject: boolean): void {
 }
 
 export function toggleSection(section: ShelfSection): void {
-  update({ openSections: { ...current.openSections, [section]: !current.openSections[section] } });
+  const isOpen = !current.openSections[section];
+  stored.update((latest) => ({
+    ...latest,
+    openSections: { ...latest.openSections, [section]: isOpen },
+  }));
 }
 
 /** Reads the stored settings again (tests). */

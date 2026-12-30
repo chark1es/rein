@@ -55,6 +55,22 @@ describe("side drafts", () => {
     expect(isBusy()).toBe(false);
   });
 
+  it("do not go over later words of another window once storage takes them", () => {
+    const drafts = store(() => 1_000 + Date.now());
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    drafts.write(["h", "t"], "refused");
+    drafts.flush();
+    full.mockRestore();
+    const other = store(() => 2_000 + Date.now());
+    other.write(["h", "t"], "written since");
+    other.flush();
+    drafts.flush();
+    expect(store().read(["h", "t"])).toBe("written since");
+    expect(drafts.read(["h", "t"])).toBe("written since");
+  });
+
   it("are dropped after a month, and when they cannot be read", () => {
     const old = store(() => Date.now() - DRAFT_MAX_AGE_MS - 1_000);
     old.write(["h", "t"], "stale");

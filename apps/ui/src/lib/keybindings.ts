@@ -753,6 +753,34 @@ function known(saved: Record<string, unknown>): Overrides {
   return out;
 }
 
+/** Chords chosen here that another command had by the time they could be stored, and that command. */
+const dropped = new Map<CommandId, { binding: string; by: CommandId }>();
+
+/**
+ * A chord chosen while storage did not take it was checked against the bindings of
+ * then. Those stored by now decide: one that another command has runs that command,
+ * never both, so the one chosen here goes back to what is stored for it.
+ */
+function withoutClashes(
+  value: Record<string, unknown>,
+  stored: Record<string, unknown>,
+): Record<string, unknown> {
+  let made = value;
+  for (;;) {
+    const now = known(made);
+    const clash = COMMANDS.flatMap(({ id }) => {
+      const binding = now[id];
+      if (binding === undefined || made[id] === stored[id]) return [];
+      const other = COMMANDS.find((each) => each.id !== id && bindingIn(now, each.id) === binding);
+      return other ? [{ id, binding, by: other.id }] : [];
+    })[0];
+    if (!clash) return made;
+    dropped.set(clash.id, { binding: clash.binding, by: clash.by });
+    const { [clash.id]: _chosen, ...rest } = made;
+    made = clash.id in stored ? { ...rest, [clash.id]: stored[clash.id] } : rest;
+  }
+}
+
 let version = 0;
 const listeners = new Set<() => void>();
 
@@ -760,9 +788,11 @@ const listeners = new Set<() => void>();
 // starts from what is stored now, so another tab's rebinds stay. They are kept
 // raw, those of a newer version included, so an entry this one cannot read goes
 // back as it was.
+let overrides: Overrides = {};
 const storedOverrides = storedSetting<Record<string, unknown>>({
   key: STORAGE_KEY,
   parse: recordIn,
+  validate: withoutClashes,
   onChange: () => {
     overrides = known(storedOverrides.get());
     version += 1;
@@ -770,7 +800,7 @@ const storedOverrides = storedSetting<Record<string, unknown>>({
   },
 });
 
-let overrides: Overrides = known(storedOverrides.get());
+overrides = known(storedOverrides.get());
 
 /** Changes the saved bindings from the stored ones; a refused write still applies. */
 function commit(change: (latest: Record<string, unknown>) => Record<string, unknown>): void {
@@ -820,7 +850,7 @@ export function commandClaiming(binding: string): CommandId | null {
     const own =
       overrides[command.id] ??
       [defaultBinding(spec), ...(spec.fallbacks ?? [])].find(
-        (candidate) => !savedOnOther(candidate, command.id),
+        (candidate) => !savedOnOther(overrides, candidate, command.id),
       );
     if (own === wanted) return command.id;
   }
@@ -828,8 +858,8 @@ export function commandClaiming(binding: string): CommandId | null {
 }
 
 /** The other command whose saved binding is `binding`, if any. */
-function savedOnOther(binding: string, id: CommandId): CommandId | null {
-  for (const [other, saved] of Object.entries(overrides)) {
+function savedOnOther(saves: Overrides, binding: string, id: CommandId): CommandId | null {
+  for (const [other, saved] of Object.entries(saves)) {
     if (other !== id && saved === binding) return other as CommandId;
   }
   return null;
@@ -846,7 +876,11 @@ function savedOnOther(binding: string, id: CommandId): CommandId | null {
  * shortcut and never matches.
  */
 export function bindingFor(id: CommandId): string {
-  return overrides[id] ?? bindingAfterReset(id);
+  return bindingIn(overrides, id);
+}
+
+function bindingIn(saves: Overrides, id: CommandId): string {
+  return saves[id] ?? resetIn(saves, id);
 }
 
 /**
@@ -854,9 +888,13 @@ export function bindingFor(id: CommandId): string {
  * the first free fallback, or `""`. What Settings' Reset would give it.
  */
 export function bindingAfterReset(id: CommandId): string {
+  return resetIn(overrides, id);
+}
+
+function resetIn(saves: Overrides, id: CommandId): string {
   const spec = commandSpec(id);
   for (const candidate of [defaultBinding(spec), ...(spec.fallbacks ?? [])]) {
-    if (!savedOnOther(candidate, id) && candidate !== globalChord) return candidate;
+    if (!savedOnOther(saves, candidate, id) && candidate !== globalChord) return candidate;
   }
   return "";
 }
@@ -865,13 +903,19 @@ export function bindingAfterReset(id: CommandId): string {
 export type DefaultHolder = CommandId | "windowCapture";
 
 /**
- * When `id` is off its default because a binding saved on another command
- * (or the window capture shortcut) uses it: that default and its holder.
+ * The chord `id` does not run though it is its default, or was chosen for it, and what
+ * holds that chord: a binding saved on another command, or the window capture shortcut.
  */
-export function defaultTakenBy(id: CommandId): { binding: string; by: DefaultHolder } | null {
-  if (overrides[id] !== undefined) return null;
+export function chordTakenFrom(id: CommandId): { binding: string; by: DefaultHolder } | null {
+  const lost = dropped.get(id);
+  if (lost && bindingFor(lost.by) === lost.binding) return lost;
+  const own = overrides[id];
+  if (own !== undefined) {
+    const other = commandForBinding(own, id);
+    return other ? { binding: own, by: other } : null;
+  }
   const binding = defaultBinding(commandSpec(id));
-  const by = savedOnOther(binding, id);
+  const by = savedOnOther(overrides, binding, id);
   if (by) return { binding, by };
   return binding === globalChord ? { binding, by: "windowCapture" } : null;
 }
@@ -886,6 +930,15 @@ export function commandForBinding(binding: string, except?: CommandId): CommandI
     if (command.id !== except && bindingFor(command.id) === binding) return command.id;
   }
   return null;
+}
+
+/**
+ * The command a chord runs. None while two have it, which only bindings stored by two
+ * windows at one moment can bring about: one of them may be Approve.
+ */
+export function commandRunBy(binding: string): CommandId | null {
+  const command = commandForBinding(binding);
+  return command && commandForBinding(binding, command) === null ? command : null;
 }
 
 export type ApplyRebindResult =
@@ -913,6 +966,7 @@ export function applyRebind(id: CommandId, binding: string): ApplyRebindResult {
   if (taken) {
     return { ok: false, code: "alreadyUsed", taken };
   }
+  dropped.delete(id);
   commit((latest) => {
     const next = { ...latest };
     if (normalized === defaultBinding(commandSpec(id))) delete next[id];
@@ -923,6 +977,7 @@ export function applyRebind(id: CommandId, binding: string): ApplyRebindResult {
 }
 
 export function resetBinding(id: CommandId): void {
+  dropped.delete(id);
   commit((latest) => {
     const next = { ...latest };
     delete next[id];
@@ -931,11 +986,12 @@ export function resetBinding(id: CommandId): void {
 }
 
 export function resetAllBindings(): void {
+  dropped.clear();
   commit(() => ({}));
 }
 
 export function matchCommand(chord: Chord): CommandId | null {
-  return commandForBinding(formatChord(chord));
+  return commandRunBy(formatChord(chord));
 }
 
 /** Re-renders when any binding changes. */

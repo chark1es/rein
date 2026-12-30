@@ -23306,7 +23306,11 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   refuses is not made in memory either. The editor stays open and says why. A read the browser refuses counts as
   that too: it says nothing about what is stored, and taken for an empty key it had one new comment replace every
   other review. Whatever changes a part of what one key holds goes through `sharedKey.ts`, which writes nothing then.
-  Choices that are not all or nothing apply for the session, and go on top of the stored ones once those can be read.
+  Choices that are not all or nothing apply for the session, and go on top of the stored ones once those can be read
+  and written. What waits for that is kept as the change it makes, never as the value it made: another window can
+  store something else meanwhile, and it runs on that. A rule between entries that held when the change was made may
+  not hold there, so the owner of a key can look at the result before it is stored. A shortcut chosen then gives way
+  to the command that has its chord by now, and Settings says which. A chord that two commands have runs neither.
   Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
   it is left. That question now covers everything of a started review that is not stored.
@@ -23330,8 +23334,7 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
 
 - Where the control shows only a glyph, the mode in force is named by its tip and menu alone while a change is
   on its way. The phone's one-row composer has no control, so there only the menu says it.
-- A comment kept until reload is also lost when another tab stores a change to a review, as any setting
-  storage refused is.
+- A comment kept until reload is stored after all if storage takes it before the page goes.
 - The forges' own trimming of a review's text, and a guest's, are the daemon's and stay as they are.
 
 ## ADR-311: Git writes use the checkout and branch the person confirmed

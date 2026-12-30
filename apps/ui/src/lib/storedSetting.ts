@@ -16,9 +16,9 @@ export type StoredSetting<T> = {
   /** The value this tab shows. */
   get(): T;
   /**
-   * Changes the value, starting from what is stored now (unless this tab
-   * holds a change storage refused), writes it and tells `onChange`. `change` can
-   * run again, on what is stored, when storage did not say what that is.
+   * Changes the value, starting from what is stored now, writes it and tells
+   * `onChange`. While storage refuses it `change` waits, and runs again on what is
+   * stored by then.
    */
   update(change: (latest: T) => T): T;
   /**
@@ -44,11 +44,14 @@ export function storedSetting<T>(options: {
   parse: (stored: string | null) => T;
   /** The text to store; JSON unless given. */
   format?: (value: T) => string;
+  /** What of a changed value may be stored beside what is (`sharedKey.ts`). */
+  validate?: (value: T, stored: T) => T;
   /** Runs after every change of the value this tab shows. */
   onChange: () => void;
 }): StoredSetting<T> {
-  const { key, parse, format, onChange } = options;
-  const shared = sharedKey<T>({ key, parse, ...(format ? { format } : {}) });
+  const { onChange, ...rest } = options;
+  const { key } = rest;
+  const shared = sharedKey<T>(rest);
   let value = shared.read();
   const show = () => {
     value = shared.read();
@@ -58,7 +61,6 @@ export function storedSetting<T>(options: {
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("storage", (event) => {
       if (event.key !== key && event.key !== null) return;
-      shared.follow();
       show();
     });
   }
