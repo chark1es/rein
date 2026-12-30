@@ -361,6 +361,11 @@ impl SnapshotStore {
                     let Ok(entry) = entry else { return true };
                     let path = entry.path();
                     let name = entry.file_name();
+                    if let Some(name) = name.to_str()
+                        && name.ends_with(".tmp")
+                    {
+                        prune_abandoned_stage(&entry, name, now, None);
+                    }
                     if name.as_encoded_bytes().ends_with(b".json.aside") {
                         // A retired journal can own the last copy of someone's
                         // edits. An unreadable one may name any blob.
@@ -658,6 +663,10 @@ impl SnapshotStore {
             };
             for file in files.flatten() {
                 let name = file.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".tmp") {
+                    prune_abandoned_stage(&file, &name, now, Some(&shard_name));
+                    continue;
+                }
                 // A snapshot blob is named by its whole address under the
                 // shard of its first two characters; an attachment is named
                 // by the rest of its id, so it never matches.
@@ -1437,12 +1446,20 @@ impl SnapshotStore {
             .blob_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if path.exists() {
-            // Reused: its age restarts, so a prune keeps it until the
-            // manifest that names it again is on disk.
-            if let Ok(file) = fs::File::options().append(true).open(&path) {
-                let _ = file.set_modified(SystemTime::now());
-            }
+        let io = |error: std::io::Error| FsError::Io(error.to_string());
+        // Older writers could leave a short file at its final address on
+        // disk-full. Only reuse a complete backup, and refresh its age so
+        // a concurrent sweep cannot remove it before the journal is saved.
+        if let Ok(meta) = path.symlink_metadata()
+            && meta.is_file()
+            && meta.len() == bytes.len() as u64
+            && fs::read(&path).map_err(io)? == bytes
+            && fs::File::options()
+                .append(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(SystemTime::now()))
+                .is_ok()
+        {
             return Ok(());
         }
         let Some(parent) = path.parent() else {
@@ -1451,16 +1468,11 @@ impl SnapshotStore {
                 path.display()
             )));
         };
-        fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
-        // A restore journal names these bytes as its way back, so they must be
-        // on disk before the journal can be written.
-        let mut file = fs::File::create(&path).map_err(|error| FsError::Io(error.to_string()))?;
-        file.write_all(bytes)
-            .map_err(|error| FsError::Io(error.to_string()))?;
-        file.sync_all()
-            .map_err(|error| FsError::Io(error.to_string()))?;
-        drop(file);
-        sync_dir(parent).map_err(|error| FsError::Io(error.to_string()))
+        fs::create_dir_all(parent).map_err(io)?;
+        crate::atomic_file::write_atomic(&path, bytes).map_err(io)?;
+        // A restore journal needs a durable name even if the directory
+        // flush attempted by write_atomic failed.
+        sync_dir(parent).map_err(io)
     }
 
     fn blob_path(&self, address: &str) -> PathBuf {
@@ -1826,6 +1838,43 @@ fn mode_of(_metadata: &fs::Metadata) -> Option<u32> {
     None
 }
 
+/// A crash can strand a private staging file. Only collect our own
+/// names after a full grace period, never a journal, another program's
+/// temporary file or an attachment in the shared blob directory.
+fn prune_abandoned_stage(entry: &fs::DirEntry, name: &str, now: SystemTime, shard: Option<&str>) {
+    let Some(stem) = name.strip_suffix(".tmp") else {
+        return;
+    };
+    // write_atomic uses .<destination>.<uuid>.tmp. Older restore
+    // journals used <restore>.<thread>.<uuid>.json.tmp.
+    let parts: Vec<_> = stem.split('.').collect();
+    let ours = match (shard, parts.as_slice()) {
+        (Some(shard), ["", target, nonce]) => {
+            target.len() == 64
+                && target.starts_with(shard)
+                && target.bytes().all(|b| b.is_ascii_hexdigit())
+                && uuid::Uuid::parse_str(nonce).is_ok()
+        }
+        (None, ["", restore, thread, "json", nonce] | [restore, thread, nonce, "json"]) => {
+            restore
+                .strip_prefix("restore_")
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                && !thread.is_empty()
+                && uuid::Uuid::parse_str(nonce).is_ok()
+        }
+        _ => false,
+    };
+    if ours
+        && entry.file_type().is_ok_and(|kind| kind.is_file())
+        && entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age >= BLOB_GRACE))
+    {
+        let _ = fs::remove_file(entry.path());
+    }
+}
+
 /// Makes an identifier safe as one path component without losing uniqueness.
 ///
 /// Ordinary ids (`th_<uuid>`, `turn_<uuid>`) pass through; anything with a
@@ -1921,6 +1970,53 @@ mod tests {
         assert_eq!(report.turns, 2);
         assert_eq!(report.blobs, 1);
         assert!(thread.join(".DS_Store").exists());
+    }
+
+    #[test]
+    fn prune_only_collects_abandoned_snapshot_and_journal_stages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        fs::create_dir_all(store.restores_dir()).unwrap();
+        let address = store.store_blob(b"backup").unwrap();
+        let id = uuid::Uuid::now_v7();
+        let nonce = uuid::Uuid::now_v7();
+        let stages = [
+            store
+                .restores_dir()
+                .join(format!("restore_{id}.th.{nonce}.json.tmp")),
+            store
+                .restores_dir()
+                .join(format!(".restore_{id}.th.json.{}.tmp", nonce.simple())),
+            store
+                .blob_path(&address)
+                .with_file_name(format!(".{address}.{}.tmp", nonce.simple())),
+        ];
+        let unrelated = store.restores_dir().join("notes.json.tmp");
+        fs::write(&unrelated, "").unwrap();
+        for path in &stages {
+            fs::write(path, "").unwrap();
+        }
+        let now = SystemTime::now();
+        store.prune(now, Retention::default());
+        assert!(stages.iter().all(|path| path.exists()));
+        store.prune(
+            now + BLOB_GRACE + std::time::Duration::from_secs(5),
+            Retention::default(),
+        );
+        assert!(stages.iter().all(|path| !path.exists()));
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn storing_a_backup_repairs_incomplete_and_wrong_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        let address = store.store_blob(b"backup").unwrap();
+        for damaged in ["back", "broken"] {
+            fs::write(store.blob_path(&address), damaged).unwrap();
+            assert_eq!(store.store_blob(b"backup").unwrap(), address);
+            assert_eq!(store.read_blob(&address).unwrap(), b"backup");
+        }
     }
 
     #[test]

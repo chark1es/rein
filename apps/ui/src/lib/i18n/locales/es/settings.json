@@ -595,6 +595,13 @@
       "deleteLabel": "Eliminar {{name}}"
     },
     "run": {
+      "heldReceipt": "Rein no puede leer el recibo de inicio o la programación guardados. Volverá a comprobarlos automáticamente.",
+      "heldThread": "La conversación anterior de la tarea no está disponible. Consulta el registro del daemon y restaura la conversación.",
+      "heldInterrupted": "El inicio se interrumpió. Rein comprobará si llegó el mensaje antes de volver a intentarlo.",
+      "heldRepair": "La conversación de la tarea necesita reparación. Revisa las conversaciones dañadas en este equipo y reinicia rein tras repararlas.",
+      "heldWebhook": "Se omitió el webhook mientras se recupera la tarea.",
+      "heldRun": "La tarea espera a que se verifique el recibo de inicio o la conversación anterior. Consulta el registro del daemon.",
+      "unsavedLaunch": "Rein no pudo guardar este inicio. Comprueba el espacio disponible en disco y vuelve a intentarlo.",
       "never": "Nunca se ha ejecutado",
       "ran": "Se ejecutó {{when}}",
       "skipped": "Se omitió {{when}}",

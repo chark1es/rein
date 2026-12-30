@@ -266,7 +266,8 @@ not change since the last checkpoint are not hashed at all (see
 in one batch too. A path the line protocol cannot carry (one with a newline, or
 starting with a quote) is hashed on its own.
 
-The permission bits on disk are kept — only the executable bit is set or
+On drives that support Unix permissions, the bits on disk are kept. Only
+the executable bit is set or
 cleared, and it comes from the checkpoint. A file counts as executable by git's
 own rule, the owner's execute bit: a file that only its group or others can
 run is recorded as `100644`, as git records it. A file the restore has to recreate
@@ -310,8 +311,9 @@ after the chosen message. The restore wants the whole tree at the checkpoint.
 A symlink the turn added is removed itself, never its target, and a restore
 never writes through a symlinked parent.
 
-The restore writes a durable journal first: the intended changes and a blob of
-the bytes each path held before, with its permission bits. The backup blobs, the
+Before changing files, rein saves each original file as a backup blob and
+records the intended changes in a journal. It checks existing blobs against
+the original bytes before reuse. The backup blobs, the
 journal and every restored file and folder are flushed to disk before the
 journal says the restore is committed; a folder chain the restore creates is
 flushed one level at a time in its parent. Then it applies the files, commits
@@ -340,8 +342,11 @@ After a crash, rein checks the temporary files named in the journal before
 removing them. It skips files it already put back and refuses to overwrite an
 edit it cannot account for. If a previous write left an incomplete temporary
 file in the checkout, rein logs its path and uses a fresh name. Inspect the
-leftover file before removing it. When a drive cannot preserve the requested
-permissions, rein refuses the replacement while the original is still in place.
+leftover file before removing it. On drives that support Unix permissions,
+rein verifies them before replacing the original. On drives that report fixed
+permissions, rein records the mode as unknown and checks file contents during
+rollback. If your editor already made the intended change, rein removes the
+skipped path from the journal before continuing. Recovery leaves it alone.
 
 The answer reports what the restore really did: it says files were restored only
 when it wrote or removed at least one path. A path that already holds the

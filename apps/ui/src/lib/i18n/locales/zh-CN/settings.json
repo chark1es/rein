@@ -581,6 +581,13 @@
       "deleteLabel": "删除 {{name}}"
     },
     "run": {
+      "heldReceipt": "Rein 无法读取已保存的启动回执或计划，稍后会自动重新检查。",
+      "heldThread": "此任务之前的会话不可用。请检查守护进程日志并恢复丢失的会话。",
+      "heldInterrupted": "启动已中断。Rein 会先检查提示词是否已送达，再重试。",
+      "heldRepair": "此任务的会话需要修复。请检查此计算机上损坏的会话，修复后重启 rein。",
+      "heldWebhook": "任务正在恢复，已跳过此 Webhook。",
+      "heldRun": "任务正在等待验证启动回执或之前的会话。请检查守护进程日志。",
+      "unsavedLaunch": "Rein 无法保存本次启动。请检查磁盘可用空间后重试。",
       "never": "从未运行",
       "ran": "运行于 {{when}}",
       "skipped": "已跳过 {{when}}",

@@ -588,6 +588,13 @@
       "deleteLabel": "Delete {{name}}"
     },
     "run": {
+      "heldReceipt": "Rein cannot read the saved launch receipt or schedule. It will check again automatically.",
+      "heldThread": "The task's previous thread is unavailable. Check the daemon log and restore the missing thread.",
+      "heldInterrupted": "The launch was interrupted. Rein will check whether the prompt arrived before trying again.",
+      "heldRepair": "The task's thread needs repair. Check the damaged conversations on this computer and restart rein after repair.",
+      "heldWebhook": "Webhook skipped while the task is held for recovery.",
+      "heldRun": "This task is waiting for its launch receipt or previous thread to be verified. Check the daemon log.",
+      "unsavedLaunch": "Rein could not save this launch. Check available disk space and try again.",
       "never": "Never run",
       "ran": "Ran {{when}}",
       "skipped": "Skipped {{when}}",

@@ -90,6 +90,7 @@ import {
   type SchedulesStore,
   savedFilters,
   scheduleKindLabel,
+  scheduleNotice,
   unitLabel,
   validateDraft,
   WEBHOOK_PLACEHOLDERS,
@@ -1050,7 +1051,7 @@ function RunRow({ run }: { run: ScheduleRun }) {
           {run.scheduled_for
             ? ` · ${t("schedules.run.scheduled", { when: formatDateTime(new Date(run.scheduled_for)) })}`
             : ""}
-          {run.detail ? ` · ${run.detail}` : ""}
+          {run.detail ? ` · ${scheduleNotice(run.detail)}` : ""}
         </div>
       </div>
       <div className="ctl">
@@ -1095,7 +1096,10 @@ function TaskRow({
     setRunning(true);
     setError(null);
     const ok = await schedules.runScheduleNow(task.task_id);
-    if (!ok) setError(schedules.getSchedulesState().saveError ?? t("schedules.task.runFailed"));
+    if (!ok) {
+      const message = schedules.getSchedulesState().saveError;
+      setError(message ? scheduleNotice(message) : t("schedules.task.runFailed"));
+    }
     setRunning(false);
   };
   return (

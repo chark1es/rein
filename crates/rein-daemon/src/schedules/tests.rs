@@ -685,6 +685,12 @@ async fn run_now_records_a_manual_run_and_refuses_webhook_tasks() {
         ))
         .await
         .expect("create");
+    fixture.service.fail_next_upsert();
+    let error = fixture.service.run_now(&task.task_id).await.unwrap_err();
+    assert!(matches!(
+        error,
+        ScheduleServiceError::Internal(message) if message.contains("could not save this launch")
+    ));
     let run = fixture
         .service
         .run_now(&task.task_id)
@@ -1141,6 +1147,23 @@ fn event(secret: &str, action: &str) -> WebhookRequest {
 }
 
 #[tokio::test]
+async fn an_unsaved_webhook_launch_is_retryable() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let (task, secret) = opened_only(&f).await;
+    f.service.fail_next_upsert();
+    assert_eq!(
+        deliver(&f.service, &secret, event(&secret, "opened")).await,
+        WebhookOutcome::Unavailable
+    );
+    assert!(f.service.runs(&task.task_id).await.unwrap().is_empty());
+    assert_eq!(
+        deliver(&f.service, &secret, event(&secret, "opened")).await,
+        WebhookOutcome::Accepted
+    );
+    wait_runs(&f.service, &task.task_id, 1).await;
+}
+
+#[tokio::test]
 async fn an_interrupted_launch_announces_its_hold_and_records_a_skipped_webhook() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let (task, secret) = opened_only(&f).await;
@@ -1162,7 +1185,7 @@ async fn an_interrupted_launch_announces_its_hold_and_records_a_skipped_webhook(
     assert!(f.service.runs(&task.task_id).await.unwrap().is_empty());
     assert_eq!(
         deliver(&f.service, &secret, event(&secret, "opened")).await,
-        WebhookOutcome::Skipped
+        WebhookOutcome::Held
     );
     let history = f.service.runs(&task.task_id).await.unwrap();
     assert_eq!(history.len(), 1);
@@ -4020,6 +4043,28 @@ async fn a_paused_wakeup_recovers_its_slot_when_the_failure_is_saved() {
 }
 
 #[tokio::test]
+async fn a_restart_keeps_the_remaining_once_delay_and_the_next_backoff() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let thread = a_finished_thread(&f).await;
+    let task = wakeup_for(&f, &thread, 10).await;
+    f.clock.advance(chrono::Duration::minutes(11));
+    f.manager.fail_next_append("cannot accept this prompt");
+    f.service.run_due_settled().await;
+    let deadline = f.clock.now() + backoff_for(1);
+    f.clock.advance(chrono::Duration::seconds(5));
+    let restarted = reopen_dispatch(&f).await;
+    assert_eq!(restarted.next_due().await, Some(deadline));
+    restarted.run_due_settled().await;
+    assert_eq!(restarted.runs(&task.task_id).await.unwrap().len(), 1);
+    f.clock.advance(deadline - f.clock.now());
+    f.manager
+        .fail_next_append("still cannot accept this prompt");
+    restarted.run_due_settled().await;
+    assert_eq!(restarted.next_due().await, Some(deadline + backoff_for(2)));
+    assert_eq!(restarted.runs(&task.task_id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn a_repeatedly_failed_once_prompt_pauses_before_the_hourly_retry() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let thread = a_finished_thread(&f).await;
@@ -4955,6 +5000,10 @@ async fn an_admitted_run_paused_before_it_starts_gives_its_once_slot_back() {
         .find(|stored| stored.task_id == task.task_id)
         .expect("stored task");
     assert!(!stored.once_consumed, "the give-back is durable");
+    assert_eq!(stored.once_retry, Some((slot, 0)));
+    let restarted = reopen_dispatch(&fixture).await;
+    let resumed = restarted.set_enabled(&task.task_id, true).await.unwrap();
+    assert_eq!(resumed.next_run_at, Some(slot));
     assert!(
         lock(&fixture.service.inner.in_flight).is_empty(),
         "the reservation is released"
@@ -5022,6 +5071,36 @@ async fn reopen_dispatch(f: &Fixture) -> ScheduleService {
     )
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn a_pause_interrupted_before_refund_preserves_the_overdue_once_slot() {
+    let f = fixture(
+        FakeHarness::new(),
+        Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+    )
+    .await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            once_at_half_past_two(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(chrono::Duration::minutes(12 * 60 + 31));
+    let (_, reservation) = f
+        .service
+        .admit(&task.task_id, Trigger::Scheduled, task.next_run_at)
+        .await
+        .unwrap();
+    f.service.set_enabled(&task.task_id, false).await.unwrap();
+    drop(reservation);
+    let restarted = reopen_dispatch(&f).await;
+    let resumed = restarted.set_enabled(&task.task_id, true).await.unwrap();
+    assert_eq!(resumed.next_run_at, task.next_run_at);
+    assert_eq!(resumed.once_retry, task.next_run_at.map(|due| (due, 0)));
 }
 
 #[tokio::test]

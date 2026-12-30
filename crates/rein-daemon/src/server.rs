@@ -864,6 +864,19 @@ pub(crate) async fn serve_webhook_request(
             })),
         )
             .into_response(),
+        crate::schedules::WebhookOutcome::Held => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "skipped",
+                "reason": "the task is waiting for recovery",
+            })),
+        )
+            .into_response(),
+        crate::schedules::WebhookOutcome::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "could not save this launch; try again later" })),
+        )
+            .into_response(),
         crate::schedules::WebhookOutcome::NotFound => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no webhook task owns this path" })),
