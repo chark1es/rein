@@ -109,7 +109,19 @@ device: DeviceInfo, } | { "type": "list_hosts" } | { "type": "list_threads",
 /**
  * Filter to apply.
  */
-filter: ThreadFilter, } | { "type": "search_threads", 
+filter: ThreadFilter, } | { "type": "list_damaged_threads" } | { "type": "export_damaged_thread", 
+/**
+ * Reserved thread id.
+ */
+thread_id: ThreadId, 
+/**
+ * Resume after this sequence.
+ */
+after_seq?: number, } | { "type": "retry_damaged_thread", 
+/**
+ * Reserved thread id.
+ */
+thread_id: ThreadId, } | { "type": "search_threads", 
 /**
  * What the person typed: words that must all appear, and
  * `"exact phrases"` in double quotes.
@@ -120,7 +132,7 @@ query: string,
  */
 before_seq?: number, 
 /**
- * Most threads to return; the daemon caps it.
+ * Maximum message hits. Linked pull requests are additional.
  */
 limit?: number, } | { "type": "get_thread", 
 /**

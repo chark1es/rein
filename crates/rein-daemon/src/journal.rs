@@ -274,6 +274,8 @@ pub struct QuarantinedThread {
     pub(crate) parent: Result<Option<ThreadId>, ()>,
     pub(crate) references: Vec<ThreadId>,
     pub(crate) delegated: bool,
+    pub(crate) lifecycle_error: bool,
+    pub(crate) title: Option<String>,
     /// Known messages alone. Even an empty queue cannot prove that no
     /// replies, restart continuations or other work remain due.
     pub(crate) queued: Option<usize>,
@@ -302,6 +304,8 @@ impl From<&ThreadMeta> for QuarantinedThread {
                 .parent_thread_id
                 .clone()
                 .or_else(|| meta.side_chat_of.clone())),
+            lifecycle_error: true,
+            title: Some(meta.title.clone()),
             delegated: meta.parent_thread_id.is_some(),
             references: meta
                 .forked_from
@@ -359,6 +363,8 @@ impl QuarantinedThread {
                 })
                 .map(|id| id.map(ThreadId::new))
                 .map_err(|_| ()),
+            lifecycle_error: false,
+            title: row.try_get("title").ok(),
             delegated: !matches!(
                 row.try_get::<Option<String>, _>("parent_thread_id"),
                 Ok(None)
@@ -4372,6 +4378,154 @@ impl SqliteJournal {
     }
 }
 
+fn decode_thread(
+    row: &sqlx::sqlite::SqliteRow,
+    thread_id: &str,
+) -> Result<ThreadMeta, JournalError> {
+    let recovery = upkeep::Recovery::decode(row)?;
+    let host: String = row.try_get("host")?;
+    let harness: String = row.try_get("harness")?;
+    let usage_json: String = row.try_get("usage_json")?;
+    let created_at: String = row.try_get("created_at")?;
+    let runtime_mode: String = row.try_get("runtime_mode")?;
+    let worktree_json: Option<String> = row.try_get("worktree_json")?;
+    let workspace_path: String = row.try_get("workspace_path")?;
+    let recorded = row
+        .try_get::<Option<String>, _>("checkout_json")?
+        .and_then(|json| serde_json::from_str::<ThreadCheckout>(&json).ok());
+    // An older daemon moved the thread out of the folder: a pull
+    // request's code stayed there too (ADR-266).
+    let left = recorded
+        .as_ref()
+        .is_some_and(|checkout| !checkout.path.is_empty() && checkout.path != workspace_path);
+    let checkout = recorded.filter(|checkout| checkout.path == workspace_path);
+    let created_at = DateTime::parse_from_rfc3339(&created_at)
+        .map(|value| value.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    Ok(ThreadMeta {
+        thread_id: ThreadId::new(thread_id),
+        parent_thread_id: row
+            .try_get::<Option<String>, _>("parent_thread_id")?
+            .map(ThreadId::new),
+        subagent_id: row
+            .try_get::<Option<String>, _>("subagent_id")?
+            .map(SubagentId::new),
+        host: HostId::new(host),
+        harness: serde_json::from_str(&format!("\"{harness}\""))?,
+        agent_id: row.try_get("agent_id")?,
+        title: row.try_get("title")?,
+        title_source: TitleSource::parse(
+            &row.try_get::<String, _>("title_source")
+                .unwrap_or_else(|_| "prompt".to_owned()),
+        ),
+        workspace_path,
+        model: row.try_get("model")?,
+        reported_model: row
+            .try_get::<Option<String>, _>("reported_model")
+            .unwrap_or(None),
+        effort_named: row
+            .try_get::<Option<i64>, _>("effort_named")
+            .unwrap_or(None)
+            .map(|named| named != 0),
+        runtime_mode: serde_json::from_str(&format!("\"{runtime_mode}\""))?,
+        reasoning_effort: row.try_get("reasoning_effort")?,
+        fast: row.try_get::<i64, _>("fast")? != 0,
+        model_fast: row
+            .try_get::<Option<String>, _>("model_fast_json")?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
+        advertised_models: row
+            .try_get::<Option<String>, _>("advertised_models_json")?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
+        worktree: worktree_json
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .flatten(),
+        created_at,
+        usage: serde_json::from_str(&usage_json).unwrap_or_default(),
+        context: row
+            .try_get::<Option<String>, _>("context_json")
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        resume_id: row.try_get("resume_id")?,
+        agent_fingerprint: row.try_get("agent_fingerprint")?,
+        parked: recovery.parked,
+        queued: recovery.queued,
+        claimed: recovery.claimed,
+        imported: row
+            .try_get::<Option<String>, _>("imported_json")?
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        pending_rewind: recovery.pending_rewind,
+        worktree_identity: row
+            .try_get::<Option<String>, _>("worktree_identity_json")?
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        provider_turns: row
+            .try_get::<Option<String>, _>("provider_turns_json")?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
+        forked_from: row
+            .try_get::<Option<String>, _>("forked_json")?
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        handoff_pending: row.try_get::<i64, _>("handoff_pending")? != 0,
+        switch_generation: row.try_get::<i64, _>("switch_generation").unwrap_or(0) as u64,
+        chat: row.try_get::<i64, _>("chat").unwrap_or(0) != 0,
+        start_id: row.try_get::<Option<String>, _>("start_id").unwrap_or(None),
+        previous_harnesses: row
+            .try_get::<Option<String>, _>("previous_harnesses_json")
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
+        side_chat_of: row
+            .try_get::<Option<String>, _>("side_chat_of")
+            .unwrap_or(None)
+            .map(ThreadId::new),
+        restart: recovery.restart,
+        moves: recovery.moves,
+        // An older daemon's row has no column, so no group (ADR-145).
+        group: row
+            .try_get::<Option<String>, _>("group_json")
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        goal: recovery.goal,
+        goal_controls: recovery.goal_controls,
+        // An older daemon's row has no column: nothing known.
+        instructions: row
+            .try_get::<Option<String>, _>("instructions_json")
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
+        checkout,
+        on_pull_request: row.try_get::<i64, _>("on_pull_request")? != 0 && !left,
+    })
+}
+
+pub(crate) async fn retry_meta(
+    pool: &SqlitePool,
+    id: &ThreadId,
+) -> Result<ThreadMeta, JournalError> {
+    let row = sqlx::query("SELECT * FROM daemon_threads WHERE thread_id=?")
+        .bind(id.as_str())
+        .fetch_one(pool)
+        .await?;
+    let mut meta = decode_thread(&row, id.as_str())?;
+    for turn in
+        sqlx::query("SELECT turn_id,record_json FROM daemon_provider_turns WHERE thread_id=?")
+            .bind(id.as_str())
+            .fetch_all(pool)
+            .await?
+    {
+        meta.provider_turns.insert(
+            turn.try_get("turn_id")?,
+            serde_json::from_str(turn.try_get("record_json")?)?,
+        );
+    }
+    Ok(meta)
+}
+
 #[async_trait]
 impl Journal for SqliteJournal {
     fn set_compaction_holds(&self, ids: HashSet<ThreadId>) {
@@ -4670,134 +4824,10 @@ impl Journal for SqliteJournal {
         .fetch_all(&self.pool)
         .await?;
 
-        fn decode(
-            row: &sqlx::sqlite::SqliteRow,
-            thread_id: &str,
-        ) -> Result<ThreadMeta, JournalError> {
-            let recovery = upkeep::Recovery::decode(row)?;
-            let host: String = row.try_get("host")?;
-            let harness: String = row.try_get("harness")?;
-            let usage_json: String = row.try_get("usage_json")?;
-            let created_at: String = row.try_get("created_at")?;
-            let runtime_mode: String = row.try_get("runtime_mode")?;
-            let worktree_json: Option<String> = row.try_get("worktree_json")?;
-            let workspace_path: String = row.try_get("workspace_path")?;
-            let recorded = row
-                .try_get::<Option<String>, _>("checkout_json")?
-                .and_then(|json| serde_json::from_str::<ThreadCheckout>(&json).ok());
-            // An older daemon moved the thread out of the folder: a pull
-            // request's code stayed there too (ADR-266).
-            let left = recorded.as_ref().is_some_and(|checkout| {
-                !checkout.path.is_empty() && checkout.path != workspace_path
-            });
-            let checkout = recorded.filter(|checkout| checkout.path == workspace_path);
-            let created_at = DateTime::parse_from_rfc3339(&created_at)
-                .map(|value| value.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            Ok(ThreadMeta {
-                thread_id: ThreadId::new(thread_id),
-                parent_thread_id: row
-                    .try_get::<Option<String>, _>("parent_thread_id")?
-                    .map(ThreadId::new),
-                subagent_id: row
-                    .try_get::<Option<String>, _>("subagent_id")?
-                    .map(SubagentId::new),
-                host: HostId::new(host),
-                harness: serde_json::from_str(&format!("\"{harness}\""))?,
-                agent_id: row.try_get("agent_id")?,
-                title: row.try_get("title")?,
-                title_source: TitleSource::parse(
-                    &row.try_get::<String, _>("title_source")
-                        .unwrap_or_else(|_| "prompt".to_owned()),
-                ),
-                workspace_path,
-                model: row.try_get("model")?,
-                reported_model: row
-                    .try_get::<Option<String>, _>("reported_model")
-                    .unwrap_or(None),
-                effort_named: row
-                    .try_get::<Option<i64>, _>("effort_named")
-                    .unwrap_or(None)
-                    .map(|named| named != 0),
-                runtime_mode: serde_json::from_str(&format!("\"{runtime_mode}\""))?,
-                reasoning_effort: row.try_get("reasoning_effort")?,
-                fast: row.try_get::<i64, _>("fast")? != 0,
-                model_fast: row
-                    .try_get::<Option<String>, _>("model_fast_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                advertised_models: row
-                    .try_get::<Option<String>, _>("advertised_models_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                worktree: worktree_json
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .flatten(),
-                created_at,
-                usage: serde_json::from_str(&usage_json).unwrap_or_default(),
-                context: row
-                    .try_get::<Option<String>, _>("context_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                resume_id: row.try_get("resume_id")?,
-                agent_fingerprint: row.try_get("agent_fingerprint")?,
-                parked: recovery.parked,
-                queued: recovery.queued,
-                claimed: recovery.claimed,
-                imported: row
-                    .try_get::<Option<String>, _>("imported_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                pending_rewind: recovery.pending_rewind,
-                worktree_identity: row
-                    .try_get::<Option<String>, _>("worktree_identity_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                provider_turns: row
-                    .try_get::<Option<String>, _>("provider_turns_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                forked_from: row
-                    .try_get::<Option<String>, _>("forked_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                handoff_pending: row.try_get::<i64, _>("handoff_pending")? != 0,
-                switch_generation: row.try_get::<i64, _>("switch_generation").unwrap_or(0) as u64,
-                chat: row.try_get::<i64, _>("chat").unwrap_or(0) != 0,
-                start_id: row.try_get::<Option<String>, _>("start_id").unwrap_or(None),
-                previous_harnesses: row
-                    .try_get::<Option<String>, _>("previous_harnesses_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                side_chat_of: row
-                    .try_get::<Option<String>, _>("side_chat_of")
-                    .unwrap_or(None)
-                    .map(ThreadId::new),
-                restart: recovery.restart,
-                moves: recovery.moves,
-                // An older daemon's row has no column, so no group (ADR-145).
-                group: row
-                    .try_get::<Option<String>, _>("group_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                goal: recovery.goal,
-                goal_controls: recovery.goal_controls,
-                // An older daemon's row has no column: nothing known.
-                instructions: row
-                    .try_get::<Option<String>, _>("instructions_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                checkout,
-                on_pull_request: row.try_get::<i64, _>("on_pull_request")? != 0 && !left,
-            })
-        }
         let mut metas = Vec::with_capacity(rows.len());
         for row in rows {
             let thread_id: String = row.try_get("thread_id")?;
-            match decode(&row, &thread_id) {
+            match decode_thread(&row, &thread_id) {
                 Ok(meta) => metas.push(meta),
                 Err(error) if error.is_damaged_row() => {
                     tracing::error!(%thread_id, "thread quarantined during recovery (ADR-302)");
@@ -7932,8 +7962,9 @@ mod tests {
             details
                 .iter()
                 .filter(|detail| detail.starts_with("SCAN") || detail.starts_with("SEARCH"))
-                .all(|detail| detail.contains("idx_daemon_wire_events_summaries")),
-            "only the summary index is walked: {details:?}"
+                .all(|detail| detail.contains("idx_daemon_wire_events_summaries")
+                    || detail.contains("json_each")),
+            "only the summary index and the protected id list are walked: {details:?}"
         );
         assert!(
             details

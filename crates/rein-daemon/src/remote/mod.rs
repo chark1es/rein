@@ -330,6 +330,17 @@ pub fn authorize_scopes(
     authorize_scope(devices, origin, request.required_scope())?;
     if matches!(
         request,
+        ListDamagedThreads | ExportDamagedThread { .. } | RetryDamagedThread { .. }
+    ) && !may_recover_threads(devices, origin)
+    {
+        return Err(rein_protocol::ProtoError::new(
+            rein_protocol::ProtoErrorCode::Forbidden,
+            "Thread recovery requires full access to this computer.",
+            "Use the desktop app or a fully authorised device.",
+        ));
+    }
+    if matches!(
+        request,
         ThreadMoveOptions { .. }
             | MoveThreadToComputer { .. }
             | CancelThreadMove { .. }
@@ -343,6 +354,19 @@ pub fn authorize_scopes(
         ));
     }
     Ok(())
+}
+
+pub(crate) fn may_recover_threads(devices: &DeviceRegistry, origin: &SessionOrigin) -> bool {
+    !origin.is_remote()
+        || origin
+            .device_key
+            .and_then(|key| devices.authorization(&key))
+            .is_some_and(|auth| {
+                auth.role == Role::Client
+                    && rein_protocol::PairScope::ALL
+                        .iter()
+                        .all(|scope| auth.scopes.contains(scope))
+            })
 }
 
 pub(crate) fn account_or_admin(devices: &DeviceRegistry, origin: &SessionOrigin) -> bool {
@@ -462,6 +486,39 @@ mod tests {
             authorize_scopes(&devices, &SessionOrigin::secure([1u8; KEY_LEN]), &request).is_err()
         );
         assert!(authorize_scopes(&devices, &SessionOrigin::local(), &request).is_ok());
+    }
+
+    #[test]
+    fn a_partial_admin_cannot_inspect_or_retry_damaged_threads() {
+        let devices = DeviceRegistry::in_memory();
+        devices
+            .insert_scoped(
+                "phone",
+                [1u8; KEY_LEN],
+                vec![PairScope::View, PairScope::Admin],
+            )
+            .unwrap();
+        devices
+            .insert_scoped("desk", [2u8; KEY_LEN], PairScope::ALL.to_vec())
+            .unwrap();
+        for ask in [
+            ClientRequest::ListDamagedThreads,
+            ClientRequest::ExportDamagedThread {
+                thread_id: ThreadId::new("th"),
+                after_seq: None,
+            },
+            ClientRequest::RetryDamagedThread {
+                thread_id: ThreadId::new("th"),
+            },
+        ] {
+            assert!(
+                authorize_scopes(&devices, &SessionOrigin::secure([1; KEY_LEN]), &ask).is_err()
+            );
+            assert!(authorize_scopes(&devices, &SessionOrigin::secure([2; KEY_LEN]), &ask).is_ok());
+            assert!(
+                authorize_scopes(&devices, &SessionOrigin::local_authenticated(), &ask).is_ok()
+            );
+        }
     }
 
     #[test]

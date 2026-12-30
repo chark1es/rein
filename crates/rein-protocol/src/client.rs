@@ -100,6 +100,22 @@ pub enum ClientRequest {
         /// Filter to apply.
         filter: ThreadFilter,
     },
+    /// Inspect saved threads that failed to load.
+    ListDamagedThreads,
+    /// Read the recoverable transcript without changing the journal.
+    ExportDamagedThread {
+        /// Reserved thread id.
+        thread_id: ThreadId,
+        /// Resume after this sequence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        after_seq: Option<u64>,
+    },
+    /// Validate the saved thread again without running it.
+    RetryDamagedThread {
+        /// Reserved thread id.
+        thread_id: ThreadId,
+    },
     /// Search every thread's messages and linked pull requests (ADR-110).
     ///
     /// Titles, branches and projects are in the summaries a client already
@@ -116,7 +132,7 @@ pub enum ClientRequest {
         #[serde(default)]
         #[ts(optional, type = "number")]
         before_seq: Option<u64>,
-        /// Most threads to return; the daemon caps it.
+        /// Maximum message hits. Linked pull requests are additional.
         #[serde(default)]
         #[ts(optional)]
         limit: Option<u32>,
@@ -3987,6 +4003,9 @@ impl ClientRequest {
             | Self::RunScheduleNow { .. }
             | Self::RotateScheduleWebhook { .. }
             | Self::GetScheduleWebhookUrl { .. }
+            | Self::ListDamagedThreads
+            | Self::ExportDamagedThread {..}
+            | Self::RetryDamagedThread {..}
             | Self::SetMachineAppearance { .. } => Admin,
             // Whether `op` is there is a view, like the rest of Settings;
             // running it is the owner's. Giving an agent a value is the

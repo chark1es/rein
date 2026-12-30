@@ -3138,6 +3138,16 @@ impl Connection {
                                     .continue_after_restart,
                             ),
                             thread_search: true,
+                            thread_recovery: crate::remote::may_recover_threads(
+                                &self.state.devices,
+                                &self.origin,
+                            )
+                            .then_some(true),
+                            damaged_thread_count: crate::remote::may_recover_threads(
+                                &self.state.devices,
+                                &self.origin,
+                            )
+                            .then(|| self.state.manager.damaged_count()),
                             always_on: self.state.uptime.always_on(),
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
@@ -3251,9 +3261,37 @@ impl Connection {
                     let head_seq = self.state.manager.journal_head().await.ok();
                     Ok(ResponseBody::Threads {
                         threads: self.state.manager.list_threads(&filter).await,
+                        damaged_thread_count: crate::remote::may_recover_threads(
+                            &self.state.devices,
+                            &self.origin,
+                        )
+                        .then(|| self.state.manager.damaged_count()),
                         head_seq,
                     })
                 }
+                ClientRequest::ListDamagedThreads => self
+                    .state
+                    .manager
+                    .damaged_threads(&self.state.schedules)
+                    .await
+                    .map(|threads| ResponseBody::DamagedThreads { threads })
+                    .map_err(crate::threads::ManagerError::into_proto),
+                ClientRequest::ExportDamagedThread {
+                    thread_id,
+                    after_seq,
+                } => self
+                    .state
+                    .manager
+                    .export_damaged_thread(&thread_id, after_seq.unwrap_or_default())
+                    .await
+                    .map_err(crate::threads::ManagerError::into_proto),
+                ClientRequest::RetryDamagedThread { thread_id } => self
+                    .state
+                    .manager
+                    .retry_damaged_thread(&thread_id)
+                    .await
+                    .map(|()| ResponseBody::Ack)
+                    .map_err(crate::threads::ManagerError::into_proto),
                 ClientRequest::SearchThreads {
                     query,
                     before_seq,
@@ -5900,6 +5938,7 @@ mod tests {
             ResponseBody::Threads {
                 threads: vec![summary],
                 head_seq: None,
+                damaged_thread_count: None,
             },
             None,
         );
@@ -7706,7 +7745,10 @@ mod tests {
         let created = creating.await.expect("join").expect("create");
         match serde_json::from_str::<ServerFrame>(&reply).expect("frame") {
             ServerFrame::Response {
-                result: Ok(ResponseBody::Threads { threads, head_seq }),
+                result:
+                    Ok(ResponseBody::Threads {
+                        threads, head_seq, ..
+                    }),
                 ..
             } => {
                 let head_seq = head_seq.expect("the list names its head");

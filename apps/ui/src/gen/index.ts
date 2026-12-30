@@ -108,6 +108,7 @@ export type * from "./ConnectSignInOutcome";
 export type * from "./ConnectUser";
 export type * from "./CouncilReviewer";
 export type * from "./CouncilSettings";
+export type * from "./DamagedThread";
 export type * from "./DeviceApproval";
 export type * from "./DeviceGrantApproveRequest";
 export type * from "./DeviceGrantApproveResponse";

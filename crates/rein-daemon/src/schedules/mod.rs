@@ -892,6 +892,29 @@ impl ScheduleService {
         }
     }
 
+    pub(crate) async fn held_by_thread(&self) -> HashMap<rein_protocol::ThreadId, u32> {
+        let previous = self.inner.started_threads.lock().await.clone();
+        let mut counts = HashMap::new();
+        for task in self
+            .inner
+            .tasks
+            .lock()
+            .await
+            .values()
+            .filter(|task| task.enabled)
+        {
+            let prior = previous
+                .get(&task.task_id)
+                .filter(|id| Some(*id) != task.thread_id.as_ref());
+            for id in task.thread_id.iter().chain(prior) {
+                if self.inner.manager.quarantined(id) {
+                    *counts.entry(id.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+    }
+
     fn held(
         &self,
         task: &ScheduleTask,
