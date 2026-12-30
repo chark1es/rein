@@ -685,6 +685,12 @@ async fn run_now_records_a_manual_run_and_refuses_webhook_tasks() {
         ))
         .await
         .expect("create");
+    fixture.service.fail_next_upsert();
+    let error = fixture.service.run_now(&task.task_id).await.unwrap_err();
+    assert!(matches!(
+        error,
+        ScheduleServiceError::Internal(message) if message.contains("could not save this launch")
+    ));
     let run = fixture
         .service
         .run_now(&task.task_id)
