@@ -22123,9 +22123,9 @@ header, which the code never did.
 - **Focus follows a person's own action.** The composer takes it when a press or a key in the last
   1.5 seconds opened the thread, or when a character is typed with focus nowhere, on devices whose
   main pointer is fine. Everything that uses the keyboard keeps it. The approve and deny shortcuts
-  work from a composer nothing was written in, since the person may not have put focus there. Once it
-  has held words or a queued message they stop at the composer until another thread is opened, also
-  when it is empty again: approving a command by mistake costs more than a second key press.
+  never act from the composer or any other text field: approving a command by mistake costs more than
+  a second key press. An approval that arrives takes back a focus only rein had set (ADR-310, which
+  replaced the first rule here: that an unused composer let them through).
 - **A terminal panel is mounted only for the thread it was opened on.** A hidden panel asks the
   daemon for nothing, so it can never start a shell. Terminals already outlive their panel (ADR-258).
 
@@ -22154,13 +22154,18 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
 
 ### Decision
 
-- **From the message box, the approve and deny shortcuts work only if nothing has been in it since
-  its thread was opened, and nobody was in it at that moment.** This is ADR-295's rule, kept by the
-  box itself instead of by each way to change it, so undo, recall, another window, a file or a chip
-  cannot be forgotten.
+- **The approve and deny shortcuts never act while the focus is in a text field, empty or not.** They
+  act only on the approval whose card is on screen and takes an answer now, and never with a draft, a
+  dialog, a sheet, a menu or the find bar over the thread. `hooks/approvalShortcut.ts` decides that
+  for the whole app, so no field guards itself. ADR-295 let an unused message box pass them on, which
+  needed a perfect account of everything the box had ever held, across remounts, drafts and find
+  bars. Two reviews each found new ways past it.
+- **An approval gets rein's own focus back.** If it arrives while the caret is in the message box only
+  because rein put it there, and nothing was pressed or written since, the box lets go. `Esc` does the
+  same for somebody who was writing.
 - **What a press starts belongs to the text it was pressed on,** and to its computer, which is named
   before anything waits. A send carries the chips there when its file check ends, as before, until
-  the draft is written again, even with the same words. From then a chip added belongs to the next
+  the draft is written again, even with the same words, or with some that are erased again. From then a chip added belongs to the next
   message. A `/goal` that has to go as a message goes with nothing beside it. A recording is for the draft or the queued message that had the box. If another text
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
@@ -22182,7 +22187,8 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   also what keeps a sent message from coming back. It holds words that were deleted, so leaving the account
   or removing any computer forgets all of it. Drafts themselves stay, as before.
 - **AltGr is never part of a shortcut.** Windows reports it as Ctrl+Alt, so AltGr+Enter was Start in
-  background. A Mac is left out, because Firefox answers the same question for its Option key.
+  background. Firefox there says AltGr for the two keys themselves as well, so an Alt key seen going
+  down decides. A Mac is left out, because Firefox answers the same question for its Option key.
 - **A copy that failed says so.** Without the clipboard API, or refused by it, the browser's copy
   command is tried first.
 
