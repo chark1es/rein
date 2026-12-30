@@ -1004,17 +1004,30 @@ describe("a computer whose link drops while its page is open (ADR-297)", () => {
     expect(prompt.value).toBe("Review the diff.");
   });
 
-  it("shows a computer that has not answered yet as loading, without a notice", () => {
-    links({ atlas: { status: "connecting" }, orion: { status: "connecting" } });
-    render(
-      <>
-        <SettingsScopeBar />
-        <SchedulesSettings />
-      </>,
-    );
-    expect(document.querySelector('[aria-busy="true"]')).not.toBeNull();
-    expect(screen.queryByText(/not connected/)).toBeNull();
-  });
+  // Seen online earlier in this visit, or not at all yet.
+  it.each([true, false])(
+    "shows a computer that has not answered yet as loading, without a notice (seen before: %s)",
+    async (seen) => {
+      if (!seen) act(() => endVisit());
+      links({ atlas: { status: "connecting" }, orion: { status: "connecting" } });
+      if (!seen) endVisit = beginSettingsVisit();
+      render(
+        <>
+          <SettingsScopeBar />
+          <SchedulesSettings />
+        </>,
+      );
+      // Said to a screen reader, and shown as placeholders.
+      await waitFor(() =>
+        expect(
+          screen.getAllByRole("status").some((status) => status.textContent === "Loading…"),
+        ).toBe(true),
+      );
+      expect(document.querySelector('[data-slot="skeleton"]')).not.toBeNull();
+      expect(screen.queryByText(/not connected/)).toBeNull();
+      expect(screen.queryByText("Offline")).toBeNull();
+    },
+  );
 });
 
 describe("Settings → Scheduled tasks under the Settings scope", () => {
