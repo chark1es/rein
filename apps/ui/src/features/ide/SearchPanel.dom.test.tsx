@@ -19,6 +19,7 @@ const search: SearchState = {
   searchId: "s1",
   running: false,
   results: [],
+  stale: false,
   truncated: false,
   error: null,
 };
@@ -52,6 +53,23 @@ describe("the IDE's search panel", () => {
     expect(drawn).toBe(1);
     fireEvent.click(screen.getByText("a word"));
     expect(onOpen).toHaveBeenCalledWith("a.ts", 1);
+  });
+
+  it("holds the last search's matches in place, out of reach, while another runs", () => {
+    const results = [{ path: "a.ts", line_number: 1, column: 1, preview: "a word" }];
+    const panel = (stale: boolean) => (
+      <SearchPanel
+        search={{ ...search, results, stale, running: stale }}
+        onQuery={() => undefined}
+        onOption={() => undefined}
+        onRun={() => undefined}
+        onOpen={() => undefined}
+      />
+    );
+    const { rerender } = render(panel(true));
+    expect(screen.getByText("a word").closest("[inert]")).not.toBeNull();
+    rerender(panel(false));
+    expect(screen.getByText("a word").closest("[inert]")).toBeNull();
   });
 
   it("leaves the focus ring on the file pattern field", () => {

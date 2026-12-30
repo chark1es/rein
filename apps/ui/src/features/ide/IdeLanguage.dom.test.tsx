@@ -106,6 +106,7 @@ function search(overrides: Partial<SearchState> = {}): SearchState {
     glob: null,
     running: false,
     results: [],
+    stale: false,
     truncated: false,
     error: null,
     searchId: "s1",
