@@ -38,7 +38,10 @@ export function exportLimit(): number {
   return shareRoute() === "native" ? SHARE_FILE_MAX : Number.POSITIVE_INFINITY;
 }
 
-/** The rows a page left out: the daemon names them in its note, as `[12, 13]`. */
+/**
+ * The rows a page left out: the daemon names them in its note, as `[12, 13]`. How many
+ * they are, a newer one says itself (`omitted_count`).
+ */
 export function rowsLeftOut(note: string): number[] {
   const named = /\[([\d,\s]*)\]/.exec(note)?.[1] ?? "";
   return named
@@ -89,7 +92,8 @@ export async function readExport(
     parts.push(text);
   };
   add(`{\n"conversation": ${JSON.stringify(thread)},\n"events": [`);
-  const leftOut: number[] = [];
+  const named: number[] = [];
+  let leftOut = 0;
   let after = 0;
   let first = true;
   for (;;) {
@@ -108,16 +112,18 @@ export async function readExport(
       add(rows);
       first = false;
     }
-    leftOut.push(...rowsLeftOut(page.note));
+    const rowsNamed = rowsLeftOut(page.note);
+    named.push(...rowsNamed);
+    leftOut += page.omitted_count ?? rowsNamed.length;
     if (!page.more) break;
     // A page that leads nowhere would be asked for without end.
     if (page.next_seq <= after) throw new Error(i18n.t("dialogs:unreadable.exportStuck"));
     after = page.next_seq;
   }
-  add(`\n],\n"unreadable_rows": ${JSON.stringify(leftOut)}\n}\n`);
+  add(`\n],\n"unreadable_rows": ${JSON.stringify(named)}\n}\n`);
   return {
     file: new File(parts, fileName(thread), { type: "application/json" }),
-    leftOut: leftOut.length,
+    leftOut,
   };
 }
 

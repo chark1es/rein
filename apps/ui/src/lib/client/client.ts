@@ -1262,6 +1262,9 @@ export class ReinClient {
   private readonly availableListeners = new Set<(version: string | null) => void>();
   private readonly threadGroupsListeners = new Set<(enabled: boolean) => void>();
   private readonly threadMovesListeners = new Set<(enabled: boolean) => void>();
+  private readonly damagedThreadsListeners = new Set<(count: number) => void>();
+  /** A count of unreadable threads that came before its hello's ready was sent. */
+  private heldDamaged: number | undefined;
   /** This computer's Labs → Devices switch; `null` from a daemon without devices (ADR-153). */
   private devicesNow: boolean | null = null;
   private readonly devicesListeners = new Set<(enabled: boolean | null) => void>();
@@ -1911,6 +1914,16 @@ export class ReinClient {
   onThreadMovesChanged(listener: (enabled: boolean) => void): () => void {
     this.threadMovesListeners.add(listener);
     return () => this.threadMovesListeners.delete(listener);
+  }
+
+  /**
+   * Another number of threads this connection's computer cannot read, also after a
+   * repair on another device (`hello.thread_recovery_counts`, ADR-325). A count that
+   * came before the ready of its hello is in that ready.
+   */
+  onDamagedThreadsChanged(listener: (count: number) => void): () => void {
+    this.damagedThreadsListeners.add(listener);
+    return () => this.damagedThreadsListeners.delete(listener);
   }
 
   /**
@@ -2639,7 +2652,8 @@ export class ReinClient {
     ) {
       frame.body = { ...frame.body, long_push: true };
     }
-    if (body.type === "subscribe") {
+    // The one for the count of unreadable threads closes no replay ({@link watchDamagedThreads}).
+    if (body.type === "subscribe" && !("watch_damaged_threads" in body)) {
       // Remember the request so a late answer (after the request's own
       // timeout) can still close the replay at the boundary it names.
       const subscribe = body as Extract<ClientRequest, { type: "subscribe" }>;
@@ -2817,6 +2831,26 @@ export class ReinClient {
     }
   }
 
+  /**
+   * Asks for the count of unreadable threads and its changes. A hello has to offer it
+   * first, and the subscribe went out with the hello, so this is a second one, after
+   * the handshake and with nobody waiting for it. It names this client's own cursor: a
+   * live-edge subscribe on a connection that already streams would let the daemon skip
+   * an event it has not forwarded yet, and one sent twice is dropped by its sequence.
+   */
+  private watchDamagedThreads(): void {
+    const topics = this.options.topics ?? ["all"];
+    if (!this.damagedCountsSupported || !topics.some((it) => it === "all" || it === "threads"))
+      return;
+    // Without an answer the count comes with the next hello and list, as before.
+    void this.request({
+      type: "subscribe",
+      topics,
+      since_seq: Math.max(this.lastSeq, this.ackSeq),
+      watch_damaged_threads: true,
+    }).catch(() => undefined);
+  }
+
   private async performHello(): Promise<void> {
     // The socket this hello runs on. It can close, or another hello can take
     // over, during any wait below; from then on this one changes nothing.
@@ -2915,6 +2949,7 @@ export class ReinClient {
       this.holdingAvailable = true;
       this.heldAvailable = undefined;
       this.heldAppearance = undefined;
+      this.heldDamaged = undefined;
       this.accountLimitsSupported = hello.account_limits ?? false;
       this.usagePricesSupported = hello.usage_prices ?? false;
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
@@ -3190,7 +3225,9 @@ export class ReinClient {
         continueAfterRestart: hello.continue_after_restart ?? null,
         threadGroups: hello.thread_groups ?? null,
         threadMoves: hello.thread_moves ?? null,
-        damagedThreads: hello.thread_recovery ? (hello.damaged_thread_count ?? 0) : null,
+        damagedThreads: hello.thread_recovery
+          ? (this.heldDamaged ?? hello.damaged_thread_count ?? 0)
+          : null,
         // Unknown until the daemon measured two days, and from an older one.
         alwaysOn: hello.always_on ?? null,
         computerName: hello.computer_name ?? null,
@@ -3216,7 +3253,10 @@ export class ReinClient {
       this.holdingAvailable = false;
       this.heldAvailable = undefined;
       this.heldAppearance = undefined;
+      this.heldDamaged = undefined;
       emit([...this.readyListeners], ready);
+      // One still unanswered closes its own replay first (`applySubscribeResult`).
+      if (live() && this.subscribeAccepted) this.watchDamagedThreads();
     } catch (error) {
       const proto = error instanceof ReinRequestError ? error.proto : null;
       // The daemon's refusal still counts when the socket closed right behind
@@ -3514,6 +3554,12 @@ export class ReinClient {
       return;
     }
 
+    if (frame.kind === "damaged_thread_count_changed") {
+      if (this.holdingAvailable) this.heldDamaged = frame.count;
+      else emit([...this.damagedThreadsListeners], frame.count);
+      return;
+    }
+
     // This computer's colour changed after its hello (ADR-150); a
     // reconnect's hello says it again, so nothing is replayed.
     if (frame.kind === "machine_appearance") {
@@ -3726,6 +3772,8 @@ export class ReinClient {
           if (behind) this.historyReplaced = true;
         }
         this.finishSubscribe(answer.replay_through ?? null, true);
+        // It came after the handshake stopped waiting for it.
+        if (this.sessionLive) this.watchDamagedThreads();
       } else if (answer.type === "ack") {
         // An older daemon acknowledges the subscribe without naming a
         // boundary. A live-edge subscribe (`since_seq: null`) replayed

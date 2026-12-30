@@ -3245,7 +3245,49 @@ function defaultListThreadsFilter() {
  * `subscribe` (ADR-178), consumed by `loadThreads` / `listBackground` on
  * `ready` (or discarded on a warm resume that keeps its existing list).
  */
-const prefetchedLists = new WeakMap<ReinClient, Promise<ResponseOf<"list_threads">>>();
+const prefetchedLists = new WeakMap<ReinClient, Promise<ListAnswer>>();
+
+/** A thread list, and how many counts of unreadable threads were heard when it was asked for. */
+type ListAnswer = { response: ResponseOf<"list_threads">; heard: number };
+
+/** How often each connection said by itself how many threads it cannot read (ADR-325). */
+const damagedHeard = new WeakMap<ReinClient, number>();
+
+async function askThreadList(
+  app: ReinClient,
+  options?: { pipelineAfterHello: true },
+): Promise<ListAnswer> {
+  const heard = damagedHeard.get(app) ?? 0;
+  const body = { type: "list_threads", filter: defaultListThreadsFilter() } as const;
+  return { response: await (options ? app.request(body, options) : app.request(body)), heard };
+}
+
+/** The count in a list answer, or `held` where the computer said a newer one since. */
+function damagedIn(
+  app: ReinClient | null,
+  { response, heard }: ListAnswer,
+  held: number | null,
+): number | null {
+  if (app && (damagedHeard.get(app) ?? 0) !== heard) return held;
+  return response.type === "threads" ? (response.damaged_thread_count ?? null) : held;
+}
+
+/**
+ * Another number of threads a computer cannot read, also after a repair on another
+ * device (ADR-325). One that can be read again is in the list from then on, and no
+ * event says so (ADR-302): the list is read.
+ */
+function noteDamagedCount(app: ReinClient, count: number): void {
+  if (refusesNow(app)) return;
+  const key = app === client ? getState().focus : clientKeys.get(app);
+  if (key === undefined) return;
+  damagedHeard.set(app, (damagedHeard.get(app) ?? 0) + 1);
+  const held = sliceFor(key)?.damagedThreads ?? null;
+  if (held === count) return;
+  if (app === client) setState({ ...getState(), damagedThreads: count });
+  else patchBackground(app, () => ({ damagedThreads: count }));
+  if (held !== null && count < held) void retryThreadList(key);
+}
 
 function shouldPrefetchList(app: ReinClient): boolean {
   if (app === client) {
@@ -3272,13 +3314,7 @@ function wireClient(app: ReinClient): void {
   // skip prefetching.
   app.onHelloSent?.(() => {
     if (!shouldPrefetchList(app)) return;
-    const promise = app.request(
-      {
-        type: "list_threads",
-        filter: defaultListThreadsFilter(),
-      },
-      { pipelineAfterHello: true },
-    );
+    const promise = askThreadList(app, { pipelineAfterHello: true });
     void promise.catch(() => undefined);
     prefetchedLists.set(app, promise);
   });
@@ -3367,6 +3403,7 @@ function wireClient(app: ReinClient): void {
       setState({ ...state, threadMoves: enabled });
     }
   });
+  app.onDamagedThreadsChanged?.((count) => noteDamagedCount(app, count));
   // Another device changed this computer's colour (ADR-150).
   app.onMachineAppearance((appearance) => noteMachineColor(app, appearance.color));
 
@@ -3849,15 +3886,11 @@ async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
   try {
     const prefetched = prefetchedLists.get(app);
     if (prefetched) prefetchedLists.delete(app);
-    const response = await (prefetched ??
-      app.request({
-        type: "list_threads",
-        filter: defaultListThreadsFilter(),
-      }));
-    if (response.type !== "threads" || refusesNow(app)) return;
+    const answer = await (prefetched ?? askThreadList(app));
+    if (refusesNow(app)) return;
     // Opened meanwhile: the list is still the one this computer waits for.
-    if (app === client) applyFrontList(response, scope.hostKey, forBoot);
-    else applyBackgroundList(app, response, forBoot);
+    if (app === client) applyFrontList(answer, scope.hostKey, forBoot);
+    else applyBackgroundList(app, answer, forBoot);
   } catch (error) {
     listFailed(app, error);
   }
@@ -3875,11 +3908,8 @@ function listFailed(app: ReinClient, error: unknown): void {
  * computer kept in the background. `forBoot` is the daemon run it was asked
  * of. Returns whether it was applied.
  */
-function applyBackgroundList(
-  app: ReinClient,
-  response: ResponseOf<"list_threads">,
-  forBoot: string | null,
-): boolean {
+function applyBackgroundList(app: ReinClient, answer: ListAnswer, forBoot: string | null): boolean {
+  const { response } = answer;
   if (response.type !== "threads") return false;
   const key = clientKeys.get(app);
   const entry = key === undefined ? undefined : background.get(key);
@@ -3899,7 +3929,7 @@ function applyBackgroundList(
       response.head_seq,
       slice.pendingCreates.map((pending) => pending.tempId),
     ),
-    damagedThreads: response.damaged_thread_count ?? null,
+    damagedThreads: damagedIn(app, answer, slice.damagedThreads),
     loadingThreads: false,
     threadsError: null,
     lastSyncAt: Date.now(),
@@ -5677,20 +5707,16 @@ export async function loadThreads(): Promise<void> {
     target = getClient();
     const prefetched = prefetchedLists.get(target);
     if (prefetched) prefetchedLists.delete(target);
-    const response = await (prefetched ??
-      target.request({
-        type: "list_threads",
-        filter: defaultListThreadsFilter(),
-      }));
-    if (response.type !== "threads" || refusesNow(target)) return;
+    const answer = await (prefetched ?? askThreadList(target));
+    if (refusesNow(target)) return;
     // The connection in front changed during the read: the list is the
     // computer it was asked of, never the one in front now. A computer moved
     // to the back takes it into its own copy; one replaced or removed drops it.
     if (target !== client) {
-      applyBackgroundList(target, response, forBoot);
+      applyBackgroundList(target, answer, forBoot);
       return;
     }
-    applyFrontList(response, forHost, forBoot);
+    applyFrontList(answer, forHost, forBoot);
   } catch (error) {
     if (target) listFailed(target, error);
     else setState({ ...getState(), loadingThreads: false, threadsError: toProtoError(error) });
@@ -5701,11 +5727,9 @@ export async function loadThreads(): Promise<void> {
  * Puts a list the computer in front answered on screen. `forHost` and
  * `forBoot` are the host and the daemon run it was asked of.
  */
-function applyFrontList(
-  response: Extract<ResponseOf<"list_threads">, { type: "threads" }>,
-  forHost: string | null,
-  forBoot: string | null,
-): void {
+function applyFrontList(answer: ListAnswer, forHost: string | null, forBoot: string | null): void {
+  const { response } = answer;
+  if (response.type !== "threads") return;
   // Events that arrived before the list are folded first: one at or below
   // its head would otherwise land after it and put an older row back.
   flushEvents();
@@ -5722,7 +5746,7 @@ function applyFrontList(
   setState({
     ...current,
     threads,
-    damagedThreads: response.damaged_thread_count ?? null,
+    damagedThreads: damagedIn(client, answer, current.damagedThreads),
     loadingThreads: false,
     threadsError: null,
     lastSyncAt: Date.now(),

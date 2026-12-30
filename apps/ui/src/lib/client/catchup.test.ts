@@ -65,6 +65,10 @@ class Daemon implements Transport {
     } as ServerFrame);
   }
 
+  damaged(count: number): void {
+    this.frame({ kind: "damaged_thread_count_changed", count });
+  }
+
   drop(): void {
     this.handlers?.onClose({ code: 1006, reason: "", wasClean: false });
   }
@@ -393,5 +397,48 @@ describe("the run that issued a cursor (ADR-325)", () => {
     const longGap = await restart(restored());
     expect(longGap.ready[1]?.historyReplaced).toBeUndefined();
     longGap.client.stop();
+  });
+});
+
+describe("the number of unreadable threads (ADR-325)", () => {
+  const offering = (offers: Partial<Hello>) => {
+    const daemon = new Daemon(
+      "jrn_a",
+      () => replayed(50),
+      (socket) => socket.emit(45),
+    );
+    daemon.offers = { thread_recovery: true, damaged_thread_count: 2, ...offers };
+    return daemon;
+  };
+
+  it("is asked for from this client's own cursor, and heard as it changes", async () => {
+    const daemon = offering({ thread_recovery_counts: true });
+    const { client, events, ready } = boot([daemon]);
+    const counts: number[] = [];
+    client.onDamagedThreadsChanged((count) => counts.push(count));
+    client.seedCursor(Promise.resolve<CursorSeed>({ journalId: "jrn_a", seq: 40 }));
+    client.start();
+    await settle();
+
+    expect(ready[0]?.damagedThreads).toBe(2);
+    expect(daemon.subscribes.map((body) => body.watch_damaged_threads)).toEqual([undefined, true]);
+    // From the live edge the daemon could skip an event it had not sent yet.
+    expect(daemon.subscribes[1]?.since_seq).toBe(50);
+    daemon.damaged(0);
+    expect(counts).toEqual([0]);
+    // What it sends again is not news twice, and the replay is long closed.
+    expect(events).toHaveLength(1);
+    daemon.emit(51);
+    expect(events.at(-1)).toMatchObject({ seq: 51 });
+    client.stop();
+  });
+
+  it("is not asked of a daemon that does not offer it", async () => {
+    const daemon = offering({});
+    const { client } = boot([daemon]);
+    client.start();
+    await settle();
+    expect(daemon.subscribes).toHaveLength(1);
+    client.stop();
   });
 });
