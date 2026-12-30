@@ -829,11 +829,9 @@ describe("thread group writes across computers (ADR-145)", () => {
       await Promise.all([pinning, leaving]);
       expect(removals()).toEqual([]);
       expect(groups.groupOfRow("t_desk")).toBe("g2");
-      // A second move could happen after the read, before an unconditional removal.
-      expect(await groups.setThreadsGroup(["t_desk"], null)).toBe(false);
-      expect(removals()).toEqual([]);
-      expect(groups.groupOfRow("t_desk")).toBe("g2");
-      expect(fake.toasts.at(-1)?.description).toContain("Update rein");
+      // Still in the group it shows, it goes as before.
+      expect(await groups.setThreadsGroup(["t_desk"], null)).toBe(true);
+      expect(removals()).toEqual([{ type: "set_thread_group", thread_id: "t_desk", group: null }]);
     });
 
     it("leaves it in the group it had when the join before it was refused", async () => {

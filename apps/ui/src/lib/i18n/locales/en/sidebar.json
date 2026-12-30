@@ -239,7 +239,6 @@
     "toasts": {
       "joinFailed": "Couldn’t add the thread to the group",
       "leaveFailed": "Couldn’t take the thread out of its group",
-      "leaveUpdate": "Update rein on {{computer}} to remove a single thread from a group.",
       "renameFailed": "Couldn’t rename the group",
       "ungroupFailed": "Couldn’t ungroup the threads",
       "noComputer": "No computer with this group is online to start a thread on.",
