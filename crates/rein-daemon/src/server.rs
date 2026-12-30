@@ -4640,22 +4640,22 @@ where
             if revoked() {
                 return Ok(());
             }
-            if let Some(sender) = paired {
-                for frame in split(text) {
-                    if revoked() {
-                        return Ok(());
-                    }
+            for frame in split(text) {
+                if revoked() {
+                    return Ok(());
+                }
+                if let Some(sender) = &paired {
                     match sender.send_reply(frame, bulk) {
                         Ok(()) => {}
                         Err(SecureError::Replaced) => return Ok(()),
                         Err(_) => return Err(()),
                     }
+                } else {
+                    tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(frame.into())))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
                 }
-            } else {
-                tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(text.into())))
-                    .await
-                    .map_err(|_| ())?
-                    .map_err(|_| ())?;
             }
             if let Some(written) = written {
                 let _ = written.send(());
@@ -8422,6 +8422,31 @@ mod tests {
         assert_eq!(seen[0], 1);
         seen.sort();
         assert_eq!(seen, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn a_guarded_broadcast_still_chunks_and_checks_each_fragment() {
+        let recording = RecordingSink::default();
+        let (mut sink, _stream) = futures::StreamExt::split(recording.clone());
+        let sent = recording.sent.clone();
+        let permission = Permission::new(move || {
+            if sent.lock().unwrap().is_empty() {
+                Ok(())
+            } else {
+                Err(ProtoError::plain(ProtoErrorCode::Forbidden, "removed"))
+            }
+        });
+        let text = "x".repeat(WIRE_CHUNK_BYTES * 2);
+        let fragments = chunked_frames(&text, WIRE_CHUNK_BYTES);
+        assert!(fragments.len() >= 2);
+        let message = Outbound::Text(text).guarded(Some(permission));
+        write_outbound(&mut sink, message, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            *recording.sent.lock().unwrap(),
+            vec![Message::Text(fragments[0].clone().into())]
+        );
     }
 
     #[tokio::test]
