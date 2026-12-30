@@ -68,6 +68,14 @@ impl HeadCache {
         Ok(head)
     }
 
+    pub(super) fn names(&self, file: &Candidate, id: &str) -> bool {
+        let entries = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        entries
+            .previews
+            .get(file)
+            .is_some_and(|head| head.session_id.as_deref() == Some(id))
+    }
+
     pub(super) fn forget(&self, file: &Candidate) {
         let mut entries = self.0.lock().unwrap_or_else(|p| p.into_inner());
         entries.previews.remove(file);

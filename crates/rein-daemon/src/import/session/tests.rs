@@ -849,7 +849,7 @@ async fn a_lookup_reads_a_bounded_number_of_heads_and_says_so() {
             .iter()
             .any(|warning| warning.contains("2 newest"))
     );
-    // A file named after the session is read first, however old it is.
+    // A file named after the session remains reachable beyond the window.
     assert!(
         lookup
             .find(&fixture.key(), Some("a"), &fixture.caller)
@@ -1234,5 +1234,30 @@ async fn a_grant_revoked_during_discovery_cannot_start_a_batch() {
     assert_eq!(error.code, ProtoErrorCode::Forbidden);
     assert!(f.import.status().await.is_none());
     assert_eq!(f.threads().await, 0);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn named_lookup_uses_the_newer_renamed_copy_shown_in_the_picker() {
+    let f = Fixture::new().await;
+    f.claude("T", Some("T"), "Original", 300);
+    let copy = f.claude("renamed", Some("T"), "Updated", 200);
+    f.claude("other", Some("other"), "Other", 10);
+    let mut lookup = f.import.lookup().await.unwrap();
+    lookup.max_heads = 2;
+    let page = lookup.page(&f.key(), 0, 10).unwrap();
+    assert_eq!(page.sessions[1].title.as_deref(), Some("Updated"));
+    assert_eq!(
+        lookup
+            .find(&f.key(), Some("T"), &f.caller)
+            .unwrap()
+            .file
+            .candidate
+            .path,
+        copy
+    );
+    let imported = f.import(Some("T")).await;
+    let meta = f.manager.thread_meta(&imported.thread_id).await.unwrap();
+    assert_eq!(meta.title, "Updated");
     f.manager.shutdown().await;
 }

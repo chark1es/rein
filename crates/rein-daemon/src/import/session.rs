@@ -117,8 +117,8 @@ struct Lookup {
 
 impl Lookup {
     /// Visits the project's conversations, newest first, until `visit` breaks.
-    /// With `named`, transcripts whose file carries that id come first. The
-    /// second argument says whether a rein thread already runs the
+    /// A filename can locate a session beyond the preview limit, but it
+    /// cannot outrank a newer copy. The second argument says whether a rein thread already runs the
     /// conversation without having imported it.
     fn walk(
         &self,
@@ -129,9 +129,18 @@ impl Lookup {
     ) -> Walk {
         let mut candidates =
             discover_all(&self.claude_home, &self.codex_home, warnings, &self.cancel);
-        if let Some(id) = named {
-            // Stable, so equal ones keep their order.
-            candidates.sort_by_key(|candidate| !file_names_session(&candidate.path, id));
+        // Keep the picker's order. Only reserve the last slot for a
+        // filename outside the window, and never displace a listed copy
+        // whose preview already tells us it is the requested session.
+        if let Some(id) = named
+            && let Some(last) = self.max_heads.checked_sub(1)
+            && let Some(index) = candidates
+                .iter()
+                .position(|c| file_names_session(&c.path, id))
+            && index > last
+            && !self.cache.names(&candidates[last], id)
+        {
+            candidates.swap(last, index);
         }
         let mut walk = Walk {
             capped: candidates.len() > self.max_heads,
