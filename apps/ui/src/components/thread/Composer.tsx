@@ -39,7 +39,11 @@ import {
   waitForUploads,
 } from "@/features/attachments/pendingSends";
 import { threadTrayKey } from "@/features/attachments/persistence";
-import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
+import {
+  readTray,
+  useAttachmentDrafts,
+  useAttachShortcut,
+} from "@/features/attachments/use-attachments";
 import { useCaptureSlot } from "@/features/capture/target";
 import { compactThread, parseCompactCommand } from "@/features/compaction/compaction";
 import { focusOnOpen, typeInto } from "@/features/composer/autofocus";
@@ -137,6 +141,7 @@ import {
 } from "@/lib/store/appStore";
 import { useLinkDown } from "@/lib/store/linkDown";
 import { LOCAL_MACHINE, scopedThreadId } from "@/lib/store/machines";
+import { forgetRefusedSend, useRefusedSend } from "@/lib/store/refusedSends";
 import { cn } from "@/lib/utils";
 import { sizesItself } from "./AnswerField";
 import { chipsToSend, composerMessage } from "./composerMessage";
@@ -396,6 +401,31 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       {t("thread:header.stopping")}
     </div>
   ) : null;
+  // Why the draft in the box did not go (ADR-315), for whoever comes back to it
+  // after the toast went.
+  const { key: ownMachine, threadId: ownId } = threadTarget(summary.thread_id);
+  const refused = useRefusedSend(ownMachine, ownId);
+  useEffect(() => {
+    // Nothing is left of the draft it was about. A recalled prompt is no draft.
+    if (refused === null || editing || box.history.current.index >= 0) return;
+    if (text === "" && !isSlotOccupied(draftSlot)) forgetRefusedSend(ownMachine, ownId, refused.id);
+  }, [refused, editing, text, draftSlot, ownMachine, ownId, box.history]);
+  const refusedNotice =
+    refused !== null && !editing ? (
+      <div className="q-stop-notice" data-refused-send>
+        <span>
+          <b>{t("thread:stream.notSent")}</b> <bdi>{refused.why}</bdi>
+        </span>
+        <button
+          type="button"
+          className="q-ibtn"
+          aria-label={t("common:close")}
+          onClick={() => forgetRefusedSend(ownMachine, ownId, refused.id)}
+        >
+          <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        </button>
+      </div>
+    ) : null;
   const defaultAction = running && canSteer && reachable ? followUp : "queue";
   // A text reply to a thread the daemon already has can be written and sent
   // while its host reconnects: the outbox holds it and sends it when the host
@@ -1184,7 +1214,28 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const earlierRows = (sliceFor(machine)?.queues[submittedThread]?.queued ?? []).map(
       (message) => message.message_id,
     );
+    /**
+     * Whether the draft that was sent is still all there, for a refusal: in
+     * storage, which is where a box that shows another thread, and another
+     * tab, have it. A recalled prompt is only on screen.
+     */
+    const inBox = () => {
+      const files = readTray(trayKey).keys;
+      if (!submission.keys.every((key) => files.includes(key))) return false;
+      const chips = readReferences(refsKey).map(referenceKey);
+      if (!sentReferences.every((chip) => chips.includes(referenceKey(chip)))) return false;
+      if (recalled) {
+        return (
+          showsDraftOf(submittedHost, submittedThread) &&
+          box.history.current.index === submittedHistoryIndex &&
+          ref.current?.value === typed
+        );
+      }
+      const draft = readThreadDraftEntry(submittedHost, submittedThread);
+      return draft.revision === submitted || draft.text === typed;
+    };
     const outcome = await sendMessage(ownThread, value, submission.attachments, {
+      inBox,
       steer,
       ...(steer ? { observedTurnId } : {}),
     });
@@ -1218,6 +1269,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     discardSent(submission.keys, submission.attachments);
     // The chips that went with it leave too; one added meanwhile stays.
     removeSentReferences(refsKey, sentReferences);
+    // Refused with other words in the box by now: the thread keeps this one as
+    // Not sent, with its files and chips, and the box keeps what it shows.
+    if (outcome === "kept") {
+      if (!recalled) leaveBox();
+      return;
+    }
     leaveBox();
     if (advance && isOpenThread(submittedThread)) advance();
   };
@@ -1865,6 +1922,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         }}
       >
         {stopNotice}
+        {refusedNotice}
         {uploadNotice}
         {goalChip}
         {heldReason !== null ? (
@@ -1963,6 +2021,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         {draftTray}
 
         {stopNotice}
+        {refusedNotice}
         {uploadNotice}
         {goalChip}
 

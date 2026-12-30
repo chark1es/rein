@@ -115,6 +115,7 @@ import {
   syncQueueWithSummary,
   TAIL_TURNS,
   threadArrangeSupported,
+  threadTarget,
   togglePin,
   toggleSettle,
   unarchiveThread,
@@ -125,6 +126,7 @@ import {
 import { readAllHeldReplies, setHeldReplyStorageForTests } from "./heldReplies";
 import { mergedRows } from "./machines";
 import { createThreadLog, foldEvents } from "./projection";
+import { refusedSend } from "./refusedSends";
 
 function hostSummary(hostId: string): HostSummary {
   return {
@@ -3234,6 +3236,158 @@ describe("the send outbox (ADR-093)", () => {
     const [refused, retried] = sends();
     expect(retried?.client_message_id).not.toBe(refused?.client_message_id);
     expect(pending()[0]).toMatchObject({ unsent: false, sending: false });
+  });
+
+  const refusal = (message: string) => new ReinRequestError(protoError("conflict", message), null);
+  /** Holds the next send's answer until the test gives it. */
+  const holdAnswer = () => {
+    let answer: (value: unknown) => void = () => undefined;
+    let refuse: (error: unknown) => void = () => undefined;
+    fake.request.mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          answer = resolve;
+          refuse = reject;
+        }),
+    );
+    return { answer: (value: unknown) => answer(value), refuse: (error: unknown) => refuse(error) };
+  };
+  const heldReplies = () => readAllHeldReplies().flatMap((thread) => thread.replies);
+
+  it("keeps a refused message in the thread when the box has other words by then", async () => {
+    const wire = holdAnswer();
+    let inBox = true;
+    const outcome = sendMessage(threadId, "first", [], { inBox: () => inBox });
+    await settle();
+    inBox = false;
+    wire.refuse(refusal("the agent is still starting"));
+
+    expect(await outcome).toBe("kept");
+    expect(pending()).toEqual([
+      expect.objectContaining({
+        text: "first",
+        unsent: true,
+        why: "the agent is still starting",
+      }),
+    ]);
+    // It is there after a reload too, once, and nothing sent it again.
+    expect(heldReplies()).toEqual([expect.objectContaining({ text: "first", status: "refused" })]);
+    expect(refusedSend(threadTarget(threadId).key, threadId)).toBeNull();
+    expect(sends()).toHaveLength(1);
+  });
+
+  it("keeps the reason with a refused draft until the thread sends again", async () => {
+    const reason = () => refusedSend(threadTarget(threadId).key, threadId)?.why ?? null;
+    fake.request.mockRejectedValueOnce(refusal("no such model"));
+    const outcome = await sendMessage(threadId, "draft", [], { inBox: () => true });
+    expect(outcome).toBe("failed");
+    expect(pending()).toEqual([]);
+    expect(reason()).toBe("no such model");
+
+    // A side chat or an app that writes to the thread says nothing about the box.
+    fake.request.mockResolvedValue(accepted);
+    await sendMessage(threadId, "from elsewhere");
+    expect(reason()).toBe("no such model");
+    await sendMessage(threadId, "draft", [], { inBox: () => true });
+    expect(reason()).toBeNull();
+  });
+
+  it("says why on a row refused after it was queued, until it is sent again", async () => {
+    setConnection("offline");
+    await sendMessage(threadId, "refused later");
+    fake.request.mockRejectedValueOnce(refusal("the agent is still starting"));
+    setConnection("online");
+    await settle();
+    expect(pending()[0]?.why).toBe("the agent is still starting");
+    fake.request.mockResolvedValue(accepted);
+    retryUnsentMessage(threadId, pending()[0]?.id ?? "");
+    expect(pending()[0]?.why).toBeUndefined();
+    await settle();
+  });
+
+  const showInTranscript = (clientMessageId: string | undefined, text: string, seq: number) =>
+    store.setState(
+      applyEvent(getState(), {
+        seq,
+        event: {
+          type: "item_completed",
+          thread_id: threadId,
+          turn_id: "turn_1",
+          item: {
+            kind: "message",
+            item_id: `item_client_${clientMessageId}`,
+            role: "user",
+            text,
+            attachments: [],
+          },
+        },
+      } as EventEnvelope),
+    );
+
+  it("takes a message in the transcript for sent before its answer comes, once", async () => {
+    const wire = holdAnswer();
+    const outcome = sendMessage(threadId, "same words");
+    await settle();
+    // Another message with the same words says nothing about this one.
+    showInTranscript("someone_else", "same words", 60);
+    await settle();
+    expect(pending()).toHaveLength(1);
+
+    showInTranscript(sends()[0]?.client_message_id, "same words", 61);
+    expect(await outcome).toBe("sent");
+    expect(heldReplies()).toEqual([]);
+
+    // The next one goes at once, and the late error of the first changes nothing.
+    fake.request.mockResolvedValue(accepted);
+    expect(await sendMessage(threadId, "next")).toBe("sent");
+    const toasts = shownToasts().length;
+    wire.refuse(dropped());
+    await settle();
+    expect(sends().map((body) => body.text)).toEqual(["same words", "next"]);
+    expect(pending().map((row) => row.text)).toEqual(["next"]);
+    expect(shownToasts()).toHaveLength(toasts);
+  });
+
+  it("waits for the answer to a steer, whatever the transcript shows", async () => {
+    const wire = holdAnswer();
+    let outcome: string | null = null;
+    void sendMessage(threadId, "steer", [], { steer: true, observedTurnId: "turn_1" }).then(
+      (result) => {
+        outcome = result;
+      },
+    );
+    await settle();
+    showInTranscript(sends()[0]?.client_message_id, "steer", 60);
+    await settle();
+    expect(outcome).toBeNull();
+    wire.answer(accepted);
+    await settle();
+    expect(outcome).toBe("sent");
+  });
+
+  it("asks again for held replies the browser refused to read, and sends each once", async () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage();
+    const getItem = storage.getItem;
+    setHeldReplyStorageForTests(storage);
+    setConnection("offline");
+    await sendMessage(threadId, "A");
+    await sendMessage(threadId, "B");
+    resetOutboxForTests();
+    store.setState({
+      ...getState(),
+      logs: { [threadId]: { ...createThreadLog(), loaded: true } },
+    });
+    storage.getItem = () => {
+      throw new Error("the disk is busy");
+    };
+    restoreHeldReplies();
+    expect(pending()).toEqual([]);
+    storage.getItem = getItem;
+    vi.advanceTimersByTime(500);
+    expect(pending().map((row) => row.text)).toEqual(["A", "B"]);
+    vi.advanceTimersByTime(60_000);
+    expect(pending()).toHaveLength(2);
   });
 
   const fallbackToasts = () =>

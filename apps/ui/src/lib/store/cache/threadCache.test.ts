@@ -353,6 +353,7 @@ describe("savedLogFrom", () => {
           multi_select: false,
         },
       ],
+      answers: [[`use ${key}`]],
     } as unknown as StreamTurn["items"][number];
     const cache = new ThreadCache(memoryBackend());
     await cache.saveHost("local", snapshot("journal:jrn_a"));

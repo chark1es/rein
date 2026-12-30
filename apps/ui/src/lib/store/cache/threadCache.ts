@@ -229,6 +229,9 @@ function savedItem(item: TurnItem): TurnItem {
             description: option.description === null ? null : redactSecrets(option.description),
           })),
         })),
+        ...(item.answers === undefined
+          ? {}
+          : { answers: item.answers.map((answer) => answer.map(redactSecrets)) }),
       };
     case "system_notice":
       return { ...item, message: redactSecrets(item.message) };

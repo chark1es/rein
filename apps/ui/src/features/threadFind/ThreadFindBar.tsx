@@ -119,6 +119,11 @@ export function ThreadFindBar({
       !log.earlierFailed
     );
   });
+  /** Older pages may still have the query: nothing is said about it yet. */
+  const moreToRead = useApp((state) => {
+    const log = state.logs[threadId];
+    return log?.earlier !== undefined && !log.earlierFailed && !log.cached;
+  });
   const hasMatch = matches.length > 0;
   useEffect(() => {
     const query = find.query;
@@ -152,6 +157,26 @@ export function ThreadFindBar({
   useEffect(() => {
     setPlace(currentId === null ? null : { query: find.query, index, id: currentId });
   }, [currentId, index, find.query]);
+
+  // What is read out: where a search or a step of the person's own landed. The
+  // count beside it goes on by itself while a reply streams, unsaid (ADR-315).
+  const [said, setSaid] = useState("");
+  const searching = !hasMatch && moreToRead;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another query, a step and the end of a search are the triggers
+  useEffect(() => {
+    if (searching) return;
+    const { matches, index } = latest.current;
+    setSaid(
+      !open || !find.query.trim()
+        ? ""
+        : matches.length === 0
+          ? t("find.none")
+          : t("find.said", {
+              current: formatNumber(index + 1),
+              total: formatNumber(matches.length),
+            }),
+    );
+  }, [open, find.query, steps, searching]);
 
   const stream = useCallback(() => root?.querySelector<HTMLElement>(".q-stream") ?? null, [root]);
 
@@ -328,7 +353,10 @@ export function ThreadFindBar({
           }
         }}
       />
-      <span className="q-find-count q-num" aria-live="polite">
+      <span className="sr-only" role="status" aria-live="polite">
+        {said}
+      </span>
+      <span className="q-find-count q-num">
         {hasQuery
           ? matches.length > 0
             ? t("find.count", {

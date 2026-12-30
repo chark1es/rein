@@ -17,6 +17,7 @@ import { RECONNECT_GRACE_MS, resetPendingSends } from "@/features/attachments/pe
 import { threadTrayKey } from "@/features/attachments/persistence";
 import type { Attachment, MessageRole, ThreadSummary } from "@/gen";
 import type { StreamTurn, ThreadLog, TurnItem } from "@/lib/store/projection";
+import { noteRefusedSend, resetRefusedSendsForTests } from "@/lib/store/refusedSends";
 
 const mock = vi.hoisted(() => {
   const restoredAttachments: {
@@ -98,8 +99,8 @@ const mock = vi.hoisted(() => {
           threadId: string,
           text: string,
           attachments: unknown[],
-          options?: { steer?: boolean },
-        ) => Promise<"sent" | "queued" | "unclear" | "failed">
+          options?: { steer?: boolean; inBox?: () => boolean },
+        ) => Promise<"sent" | "queued" | "unclear" | "failed" | "kept">
       >(),
     editQueuedMessage: vi.fn(async () => true),
     interruptThread: vi.fn(),
@@ -595,6 +596,7 @@ beforeEach(() => {
   mock.loadEarlierUntil.mockReset();
   mock.loadEarlierUntil.mockResolvedValue(undefined);
   mock.front.key = null;
+  resetRefusedSendsForTests();
   resetReferenceMemory();
   resetStashMemory();
   for (const thread of [THREAD, "thread_other"]) queuedEdits.write([HOST, thread], null);
@@ -1181,6 +1183,72 @@ describe("Composer drafts and history", () => {
       expect.objectContaining({ steer: false }),
     );
     expect(readThreadDraft(HOST, THREAD)).toBe("");
+  });
+
+  describe("a refused message (ADR-315)", () => {
+    /** Presses Send on `text` and returns the check it went with, and its answer. */
+    const press = async (text: string) => {
+      let answer: (outcome: "failed" | "kept") => void = () => undefined;
+      mock.sendMessage.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+      );
+      fireEvent.change(textarea(), { target: { value: text } });
+      fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+      await waitFor(() => expect(mock.sendMessage).toHaveBeenCalled());
+      const inBox = mock.sendMessage.mock.calls.at(-1)?.[3]?.inBox;
+      if (!inBox) throw new Error("the send said nothing about the box");
+      return { inBox, answer: (outcome: "failed" | "kept") => act(async () => answer(outcome)) };
+    };
+
+    it("is still in the box until its words are others, here or in another tab", async () => {
+      renderComposer();
+      const { inBox, answer } = await press("first");
+      expect(inBox()).toBe(true);
+      fireEvent.change(textarea(), { target: { value: "second" } });
+      expect(inBox()).toBe(false);
+      fireEvent.change(textarea(), { target: { value: "first" } });
+      expect(inBox()).toBe(true);
+      writeThreadDraft(HOST, THREAD, "from another tab");
+      expect(inBox()).toBe(false);
+      await answer("failed");
+    });
+
+    it("leaves the newer words alone", async () => {
+      renderComposer();
+      const { answer } = await press("first");
+      fireEvent.change(textarea(), { target: { value: "second" } });
+      await answer("kept");
+      expect(textarea().value).toBe("second");
+      expect(readThreadDraft(HOST, THREAD)).toBe("second");
+    });
+
+    it("says by the draft why it did not go, until it is closed", async () => {
+      renderComposer();
+      const { answer } = await press("first");
+      act(() => noteRefusedSend(mock.front.key, THREAD, { id: "a", why: "No such model." }));
+      await answer("failed");
+      expect(screen.getByText("No such model.")).toBeTruthy();
+      cleanup();
+      // Another thread was open meanwhile: the reason is still there.
+      renderComposer();
+      const notice = screen.getByText("No such model.").closest("[data-refused-send]");
+      fireEvent.click(within(notice as HTMLElement).getByRole("button", { name: "Close" }));
+      expect(screen.queryByText("No such model.")).toBeNull();
+      expect(textarea().value).toBe("first");
+    });
+
+    it("forgets the reason once the box is emptied", async () => {
+      renderComposer();
+      const { answer } = await press("first");
+      act(() => noteRefusedSend(mock.front.key, THREAD, { id: "a", why: "No such model." }));
+      await answer("failed");
+      fireEvent.change(textarea(), { target: { value: "" } });
+      fireEvent.change(textarea(), { target: { value: "something else" } });
+      expect(screen.queryByText("No such model.")).toBeNull();
+    });
   });
 
   it("sends and opens the next thread with Cmd/Ctrl+Enter in an idle thread", async () => {

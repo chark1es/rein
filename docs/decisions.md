@@ -22652,6 +22652,56 @@ A message, a new thread, recall and a review's summary go through `trimMessage`
 (`lib/messageText.ts`), which keeps the first line's indentation. A guest's message and the forges'
 own trimming of a review are the daemon's, and still trim whole.
 
+## ADR-315: Nothing written or answered in a thread is lost, and the reading place holds
+
+**Status:** accepted. Extends ADR-093, ADR-110, ADR-156, ADR-295, ADR-297 and ADR-310.
+
+### Context
+
+A review of T3 Code's fixes against rein found a few ways left to lose words or a place. The replies a
+thread held were one list in storage, read and written back with every change: a read that failed once
+looked like an empty list, and the next write erased the others. A message refused after the person had
+gone on typing was in neither the box nor the thread. Its reason was only in a toast. An answered question
+left nothing in the conversation. And a text column that got another width moved the reader inside a long
+turn, because every place rein keeps is a row, and a turn is one row.
+
+### Decision
+
+- **Each held reply has a record of its own,** so keeping one never reads another. The old list is still
+  read, and written only after it was read whole. What this build does not know in it stays. A reply that is
+  over with while the list cannot be changed leaves a mark, so that it cannot come back and go twice. A read
+  the browser refuses is tried again for half a minute, and a write it refuses is said once. The limit of 20
+  kept replies is gone: it deleted words nobody had sent. The limit on how many wait at once stays.
+- **A refusal asks the box, not the caller.** That somebody waits for the answer says nothing about what the
+  box holds. If the draft, its files and its chips are all still there, the box keeps them. If not, the
+  message stays in the thread as Not sent. There is always one copy, and nothing is sent again by itself.
+- **The reason stays with the words,** by the draft or on the row, in memory only. A send without a box (a
+  side chat, an app in the thread) neither sets nor clears the reason by the draft.
+- **A message in the transcript is sent.** Its item carries the id it was sent with, on its own computer and
+  thread, so the wait for the answer ends there, and what the answer says later changes nothing. Equal words
+  prove nothing. A steer still waits for its answer: it can be in the transcript while the computer does not
+  know whether the agent read it. A message that goes to the queue waits too, since a queue row does not say
+  which send it came from.
+- **An answered question keeps its answer as it was read,** labels and typed words, in its place in the turn.
+  The raw answer names suggestions by opaque ids and is not kept. The saved copy goes through the same
+  redaction as the question. Nothing of a permission or a withdrawn question is kept.
+- **What Find opens is not the person's choice.** It is not remembered, and closing a row closes it under the
+  match until the next step.
+- **One region reads the thread out,** from the log. Virtual rows cannot: they are not there while the reader
+  is further back, and are inserted again on the way. The stream is `aria-live="off"`, so nothing is read twice.
+- **The line is held by the block at the top of the view.** It is noted after a scroll and set again when the
+  column's width changes, by its share when the block starts above the view, and by its row when the block was
+  drawn anew. Any move of the reader's own ends that.
+
+### Consequences
+
+A build from before this one does not show replies this one kept. They come back with the next update.
+
+Questions answered before the update show once their thread is read again in full, not from the saved copy.
+
+A computer restored from a backup that then wrote past what this device had read still looks continuous. Only
+the daemon can tell: it has to say which run of it a cursor came from.
+
 ## ADR-317: Edits, shortcuts and searches outside the thread act on what the person has in front of them
 
 **Status:** accepted. Extends ADR-114, ADR-298, ADR-299 and ADR-310.

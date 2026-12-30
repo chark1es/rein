@@ -181,8 +181,14 @@
     "noOutput": "No output yet.",
     "noOutputDone": "No output."
   },
+  "announce": {
+    "finished": "The agent finished.",
+    "step": "Running {{tool}}"
+  },
   "approval": {
     "label": "Approval request",
+    "answered": "Answered",
+    "noAnswer": "No answer",
     "theHost": "the host",
     "agent": "Agent",
     "fromSubagent": "Asked by subagent “{{name}}”",
@@ -694,6 +700,7 @@
     "label": "Find in thread",
     "placeholder": "Find in thread",
     "count": "{{current}} of {{total}}",
+    "said": "Match {{current}} of {{total}}",
     "none": "No matches",
     "previous": "Previous match",
     "next": "Next match",
