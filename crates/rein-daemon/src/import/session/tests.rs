@@ -1447,6 +1447,42 @@ async fn one_folder_search_budget_serves_both_harnesses_newest_first() {
 }
 
 #[tokio::test]
+async fn a_spent_folder_search_never_selects_an_older_conversation() {
+    let f = Fixture::new().await;
+    let other = f.claude_in(&f.home.join("gone"), "other", Some("other"), "Other", 10);
+    let body = std::fs::read_to_string(&other).unwrap();
+    let visit = serde_json::json!({"type":"progress","cwd":f.home.join("data")});
+    let tail = format!("{visit}\n");
+    std::fs::write(&other, format!("{body}{}{tail}", "{}\n".repeat(198))).unwrap();
+    written(&other, 10);
+
+    let latest = f.codex(Some("latest"), "Latest", 20);
+    let body = std::fs::read_to_string(&latest).unwrap();
+    let setup = "{\"type\":\"turn_context\"}\n".repeat(205);
+    std::fs::write(&latest, format!("{setup}{body}")).unwrap();
+    written(&latest, 20);
+    f.claude("older", Some("older"), "Older", 30);
+
+    // The unrelated transcript can spend the last byte finding its
+    // folder. Reading setup in the next file must still reach its prompt.
+    let mut lookup = f.import.lookup().await.unwrap();
+    lookup.search_spent = FOLDER_SEARCH_BYTES - tail.len() as u64;
+    let found = lookup.find(&f.key(), None, &f.caller).unwrap();
+    assert_eq!(found.session.session_id.as_deref(), Some("latest"));
+
+    // Cut the unrelated search short. It could belong to this project,
+    // so only an explicit, different id is safe to continue.
+    lookup.cache = cache::HeadCache::default();
+    lookup.search_spent += 1;
+    let error = lookup.find(&f.key(), None, &f.caller).unwrap_err();
+    assert_eq!(error.code, ProtoErrorCode::Conflict);
+    assert!(error.message.contains("newer"));
+    let found = lookup.find(&f.key(), Some("latest"), &f.caller).unwrap();
+    assert_eq!(found.session.session_id.as_deref(), Some("latest"));
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_partial_folder_search_returns_the_original_preview() {
     let f = Fixture::new().await;
     let old = f.home.join("gone");

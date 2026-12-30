@@ -23128,6 +23128,9 @@ folder searches beyond the first 200 lines. Start with the newest files.
 On exhaustion use the original preview without caching it. On the next scan
 give the interrupted file a full allowance, or move on if it already used
 one by itself. Keep examining previews in order so newer copies still win.
+For a single import, read through setup that names no folder even after
+the search allowance runs out. Stop if an unfinished search could still
+match the requested conversation.
 Cache completed previews until a missing folder returns, the chosen folder
 disappears or the transcript changes. Allow one minute for the picker or a
 batch start to respond. Run at most two full scans at a time on dedicated

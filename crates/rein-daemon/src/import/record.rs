@@ -65,11 +65,14 @@ impl RecordBudget {
         &mut self,
         records: &mut RecordReader<io::Take<impl BufRead>>,
         budget: &super::Budget,
-        found_folder: bool,
-        complete: bool,
+        folder: &super::HeadFolder,
+        visible: bool,
+        named: bool,
     ) -> Result<Option<T>, super::SkipReason> {
-        if found_folder {
-            return self.next_bounded(records, complete);
+        // A single import still needs to read through setup before
+        // charging for a search beyond a missing working directory.
+        if folder.usable.is_some() || (budget.lookup && !visible && folder.missing.is_empty()) {
+            return self.next_bounded(records, visible && named);
         }
         if self.lines < 200 {
             let record = self.next_bounded(records, true)?;
