@@ -1709,6 +1709,11 @@ impl Session {
                     legacy_owner: false,
                 },
             );
+            // The old task's remove_viewer_if must leave its replacement
+            // alone. Close its paste here, before the new viewer can type.
+            if previous.is_some() {
+                self.input.abort_paste(id);
+            }
             // Attaching a legacy client must not take the reply role away from
             // an owner that is still attached: a viewer may attach while an
             // answer is in flight. The role moves only when its owner is gone
@@ -4843,6 +4848,16 @@ mod tests {
         send(2, b"!", 0).expect("typing");
         session.remove_viewer(1);
         wait_for_bytes(&written, b"\x1b[200~ABC\x1b[201~keyXY\x1b[200~D\x1b[201~!").await;
+        send(2, b"\x1b[200~E", 50).expect("begin before reattach");
+        let (replacement, _rx) = viewer();
+        session.add_viewer(2, 80, 24, true, replacement);
+        assert!(send(2, b"stale", 54).is_err());
+        send(2, b"?", 0).expect("new viewer typing");
+        wait_for_bytes(
+            &written,
+            b"\x1b[200~ABC\x1b[201~keyXY\x1b[200~D\x1b[201~!\x1b[200~E\x1b[201~?",
+        )
+        .await;
     }
 
     #[test]
