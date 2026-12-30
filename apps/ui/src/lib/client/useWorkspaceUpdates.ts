@@ -1,8 +1,14 @@
 import { useEffect } from "react";
 
 import { useLatest } from "@/hooks/use-latest";
-import { clientFor, getClient, onClientChange, onMachineReady } from "@/lib/store/appStore";
-import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
+import {
+  clientFor,
+  frontMachine,
+  getClient,
+  onClientChange,
+  onMachineReady,
+} from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 
 import { onWorkspaceUpdate, type WorkspaceUpdate } from "./workspaceUpdates";
 
@@ -39,8 +45,7 @@ export function useWorkspaceUpdates(
     bind();
     const offClient = onClientChange(bind);
     const offReady = onMachineReady((key) => {
-      if (machine !== null && key !== machine) return;
-      if (machine === null && key !== LOCAL_MACHINE) return;
+      if (key !== (machine ?? frontMachine())) return;
       bind();
       if (current()?.workspaceUpdatesSupported) latest.current.onMissed();
     });
