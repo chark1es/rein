@@ -14,9 +14,11 @@ const repo: ForgeRepoRef = {
 /** The module as an app that was just opened has it, over the same storage. */
 async function openApp() {
   vi.resetModules();
-  const { draftPlace, SENT_WAIT_MS, useCommentDrafts } = await import("./commentDrafts");
+  const { draftPlace, forgetAccountDrafts, SENT_WAIT_MS, useCommentDrafts } = await import(
+    "./commentDrafts"
+  );
   const box = renderHook(() => useCommentDrafts(draftPlace("acct_1", "pull", repo, 7))).result;
-  return { box, SENT_WAIT_MS };
+  return { box, forgetAccountDrafts, SENT_WAIT_MS };
 }
 
 beforeEach(() => {
@@ -63,5 +65,16 @@ describe("words on their way to a forge", () => {
     act(() => void vi.advanceTimersByTime(SENT_WAIT_MS));
     expect(later.box.current.read("PRRT_1")).toBe(left);
     expect(later.box.current.read()).toBe("");
+  });
+
+  it("do not come back for an account that was removed meanwhile", async () => {
+    const { box, forgetAccountDrafts } = await openApp();
+    let settle: (posted: boolean) => void = () => undefined;
+    act(() => {
+      settle = box.current.send("First");
+    });
+    act(() => forgetAccountDrafts("acct_1"));
+    act(() => settle(false));
+    expect(box.current.read()).toBe("");
   });
 });

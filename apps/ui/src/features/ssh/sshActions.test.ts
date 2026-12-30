@@ -157,6 +157,7 @@ vi.mock("@/features/remote/connect", () => ({
   base64UrlToHex: (value: string) => `hex(${value})`,
 }));
 
+import { recordEdit, stepEdit } from "@/features/composer/draftUndo";
 import { type SshShell, setSshShellForTests } from "@/lib/platform/sshShell";
 import { adoptAdded, pairAgain, removeSshComputer, waitForSshHello } from "./sshActions";
 import {
@@ -508,7 +509,10 @@ describe("removing an SSH computer (ADR-142)", () => {
     const second = await handshake(ID);
     await pairing;
     fake.clientOf(KEY).request.mockClear();
+    const draft = { key: "draft", host: "h", computer: KEY };
+    recordEdit(draft, { text: "a secret", caret: 0 }, { text: "", caret: 0 });
     await removeSshComputer(ID);
+    expect(stepEdit(draft, "", "undo")).toBeNull();
     expect(fake.clientOf(KEY).request.mock.calls.map(([body]) => body)).toEqual([
       { type: "revoke_direct_device", key: first },
       { type: "revoke_direct_device", key: second },

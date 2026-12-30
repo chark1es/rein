@@ -228,6 +228,7 @@ fn github_row(decision: Value, verdicts: &[&str], rollup: Value) -> Value {
         "baseRefName": "main",
         "reviewDecision": decision,
         "latestOpinionatedReviews": {
+            "pageInfo":{"hasNextPage":false},
             "nodes": verdicts.iter().map(|state| json!({"state": state})).collect::<Vec<_>>()
         },
         "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}
@@ -357,6 +358,7 @@ async fn github_list_survives_a_refused_row_query() {
     assert_eq!(page.prs.len(), 1);
     assert_eq!(page.prs[0].head_branch, "alice/fix");
     assert_eq!(page.prs[0].checks, rein_protocol::ForgeChecksState::Unknown);
+    assert_eq!(page.prs[0].reviews_incomplete, Some(true));
     server.verify().await;
 }
 
@@ -432,6 +434,7 @@ async fn github_detail_does_not_wait_for_slow_reviews() {
         .await
         .unwrap();
     assert_eq!(pr.summary.number, 42);
+    assert_eq!(pr.summary.reviews_incomplete, Some(true));
     assert!(started.elapsed() < std::time::Duration::from_secs(8));
 }
 
@@ -501,6 +504,7 @@ async fn github_detail_keeps_each_reviewers_latest_verdict() {
 
     let pr = client.get_pr(&repo, 42).await.unwrap();
     assert_eq!(pr.reviewers.len(), 1);
+    assert_eq!(pr.summary.reviews_incomplete, None);
     assert_eq!(pr.summary.review, rein_protocol::ForgeReviewState::Approved);
 
     let page = client.list_comments(&repo, 42).await.unwrap();
@@ -1138,6 +1142,7 @@ async fn gitea_detail_reads_dismissed_and_replaced_reviews() {
             ("bob", rein_protocol::ForgeReviewState::Approved),
         ]
     );
+    assert_eq!(pr.summary.reviews_incomplete, None);
     assert_eq!(pr.summary.review, rein_protocol::ForgeReviewState::Approved);
 }
 
@@ -1473,4 +1478,44 @@ fn gitea_pr_detail() -> Value {
     value["created_at"] = json!("2024-05-01T09:00:00Z");
     value["merge_commit_sha"] = Value::Null;
     value
+}
+
+#[tokio::test]
+async fn a_partial_review_history_keeps_changes_requested_but_cannot_approve() {
+    let server = MockServer::start().await;
+    let pull = "/api/v3/repos/acme/widget/pulls/42";
+    Mock::given(method("GET"))
+        .and(path(pull))
+        .respond_with(json_body(github_pr_detail()))
+        .mount(&server)
+        .await;
+    let link = format!("<{}{pull}/reviews?page=2>; rel=\"next\"", server.uri());
+    Mock::given(method("GET"))
+        .and(path(format!("{pull}/reviews")))
+        .and(query_param("per_page", "100"))
+        .respond_with(
+            json_body(json!([
+                {"state":"APPROVED","user":{"login":"amy"}},
+                {"state":"CHANGES_REQUESTED","user":{"login":"pat"}}
+            ]))
+            .insert_header("Link", link.as_str()),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{pull}/reviews")))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let repo = repo(ForgeKind::GitHub, &server.uri());
+    let pr = client.get_pr(&repo, 42).await.unwrap();
+    assert_eq!(pr.summary.reviews_incomplete, Some(true));
+    assert_eq!(
+        pr.summary.review,
+        rein_protocol::ForgeReviewState::ChangesRequested
+    );
+    assert_eq!(pr.reviewers.len(), 1);
+    assert_eq!(pr.reviewers[0].author, "pat");
 }

@@ -1,3 +1,7 @@
+import "@/styles/panels.css";
+import "@/styles/viewParts.css";
+import "@/styles/subagents.css";
+
 import {
   CheckIcon,
   ChevronRightIcon,
@@ -10,14 +14,16 @@ import {
   ScrollTextIcon,
   SquareIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { NativeSubagent, SubagentState, SubagentView, ThreadSummary } from "@/gen";
-import { glyphForAgentState } from "@/lib/agent";
+import { useKeptScroll } from "@/hooks/use-kept-scroll";
+import { glyphForAgentState } from "@/lib/agentGlyph";
 import {
   harnessLabel,
   harnessSeed,
@@ -27,7 +33,7 @@ import {
 } from "@/lib/entities";
 import { formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
-import { useApp } from "@/lib/store/appStore";
+import { frontMachine, useApp } from "@/lib/store/appStore";
 import { modeLabel } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
 
@@ -68,7 +74,7 @@ import {
 } from "./subagentStore";
 
 function stateLabel(view: SubagentView): string {
-  return i18n.t(`thread:subagents.state.${view.state}`);
+  return i18n.t(`threadShell:subagents.state.${view.state}`);
 }
 
 function isTerminal(state: SubagentState): boolean {
@@ -166,7 +172,7 @@ function SubagentNode({
   selected: boolean;
   onSelect: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const view = row.source.kind === "rein" ? row.source.view : null;
   const native = row.source.kind === "native" ? row.source.subagent : null;
   const host = view?.host ?? row.via?.host ?? thread.host;
@@ -205,7 +211,9 @@ function SubagentNode({
           <span className="gl">{rowGlyph(row)}</span>
           <span className="bd">
             <span className="t">
-              <span title={row.title}>{row.title}</span>
+              <span dir="auto" title={row.title}>
+                {row.title}
+              </span>
               <span className="q-faint q-num" style={{ fontSize: 12 }}>
                 {elapsedLabel(row, now)}
               </span>
@@ -300,7 +308,7 @@ function NativeDetails({
   now: number;
   onOpenTranscript: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const [confirming, setConfirming] = useState<string | null>(null);
   const cancelling = useSubagentStore((state) => state.cancelling);
   const stopping = cancelling === (row.via ? row.key : `native:${subagent.task_id}`);
@@ -309,7 +317,7 @@ function NativeDetails({
     <div className="q-insp-sec">
       <h3>{subagent.title}</h3>
       <dl className="q-kv">
-        <dt>{t("subagents.native.status.label")}</dt>
+        <dt>{t("threadShell:subagents.native.status.label")}</dt>
         <dd>
           {rowStatusLabel(row)} · {elapsedLabel(row, now)}
         </dd>
@@ -369,10 +377,10 @@ function NativeDetails({
                   else void stopNativeSubagent(thread.thread_id, subagent.task_id);
                 }}
               >
-                {stopping ? (
-                  <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                ) : null}
-                {t("subagents.native.stop")}
+                <SwapLabel
+                  labels={[t("subagents.native.stop"), t("header.stopping")]}
+                  on={stopping}
+                />
               </button>
             </>
           ) : (
@@ -398,7 +406,7 @@ function NativeDetails({
 }
 
 function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const hosts = useApp((state) => state.hosts);
   const machine = subagentMachine(view, via);
   const launch = view.launch;
@@ -519,10 +527,10 @@ function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
                 disabled={cancelling === stopKey}
                 onClick={cancel}
               >
-                {cancelling === stopKey ? (
-                  <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                ) : null}
-                {t("subagents.details.cancel")}
+                <SwapLabel
+                  labels={[t("subagents.details.cancel"), t("header.stopping")]}
+                  on={cancelling === stopKey}
+                />
               </button>
             </>
           ) : (
@@ -547,7 +555,7 @@ function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
  * new turn.
  */
 export function FollowUp({ view }: { view: SubagentView }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const send = async () => {
@@ -588,10 +596,7 @@ export function FollowUp({ view }: { view: SubagentView }) {
       />
       <div style={{ display: "flex", justifyContent: "flex-end" }}>
         <button type="submit" className="q-btn secondary" disabled={!text.trim() || sending}>
-          {sending ? (
-            <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-          ) : null}
-          {t("subagents.followUp.send")}
+          <SwapLabel labels={[t("subagents.followUp.send"), t("stream.sending")]} on={sending} />
         </button>
       </div>
     </form>
@@ -599,7 +604,7 @@ export function FollowUp({ view }: { view: SubagentView }) {
 }
 
 function SubagentSkeleton() {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   return (
     <LoadingState label={t("subagents.loading")} bodyClassName="q-tree">
       {[0, 1, 2].map((row) => (
@@ -640,7 +645,7 @@ function pickSelected(
  * (ADR-155). Live ones on top, finished ones folded under a count.
  */
 export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["thread", "threadShell", "common"]);
   const threadHostName = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
   const { rows, active, finished, waiting, total } = useSubagentRows(thread.thread_id);
   const loading = useSubagentLoading(thread.thread_id);
@@ -653,6 +658,10 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
   // The row whose transcript fills the tab, T3 Code's side thread (ADR-156).
   const [reading, setReading] = useState<string | null>(null);
   const now = useNow(active.length > 0);
+  const machine = useApp(frontMachine);
+  const body = useRef<HTMLDivElement>(null);
+  // The list's place; a transcript shown in its stead scrolls by itself.
+  useKeptScroll(body, reading ? null : JSON.stringify(["subagents", machine, thread.thread_id]));
 
   const listRead = useSubagentStore((state) => state.byThread[thread.thread_id]?.loaded ?? false);
   useEffect(() => {
@@ -714,7 +723,7 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
           {t("subagents.delegate")}
         </button>
       </div>
-      <div className="q-rp-body q-scroll">
+      <div ref={body} className="q-rp-body q-scroll">
         {readingRow?.source.kind === "native" ? (
           <NativeTranscript
             thread={thread}
@@ -755,7 +764,9 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
                 </span>
                 <div className="bd">
                   <div className="t">
-                    <span title={thread.title}>{thread.title}</span>
+                    <span dir="auto" title={thread.title}>
+                      {thread.title}
+                    </span>
                     <span className="q-faint q-num" style={{ fontSize: 12 }}>
                       {t("subagents.parent")}
                     </span>

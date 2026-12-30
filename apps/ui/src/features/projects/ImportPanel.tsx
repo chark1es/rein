@@ -9,6 +9,7 @@ import { ArrowDownToLineIcon, CheckIcon, FolderGit2Icon, FolderIcon } from "luci
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { MachineKey } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
@@ -87,11 +88,10 @@ export function ImportPanel({ machine }: { machine: MachineKey }) {
           aria-pressed={reviewAll}
           onClick={() => setReviewAll(!reviewAll)}
         >
-          {reviewAll
-            ? t("import.recommendedOnly")
-            : hiddenRecommended > 0
-              ? t("import.reviewAll")
-              : t("import.reviewingAll")}
+          <SwapLabel
+            labels={[t("import.reviewingAll"), t("import.reviewAll"), t("import.recommendedOnly")]}
+            on={reviewAll ? 2 : hiddenRecommended > 0}
+          />
         </button>
       </div>
 

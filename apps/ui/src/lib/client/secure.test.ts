@@ -696,6 +696,7 @@ function start(options: Parameters<typeof createSecureTransportFactory>[0]) {
   const frames: CloseFrame[] = [];
   const errors: Array<{ kind: string }> = [];
   let opened = 0;
+  let slept = 0;
   const transport = createSecureTransportFactory(options)({
     url: "ws://daemon.test:47800/secure",
     token: null,
@@ -708,8 +709,11 @@ function start(options: Parameters<typeof createSecureTransportFactory>[0]) {
     onMessage: () => undefined,
     onClose: (frame) => frames.push(frame),
     onError: (error) => errors.push(error),
+    onSlept: () => {
+      slept += 1;
+    },
   });
-  return { transport, frames, errors, opened: () => opened };
+  return { transport, frames, errors, opened: () => opened, slept: () => slept };
 }
 
 function remote(
@@ -1114,6 +1118,40 @@ describe("secure transport on resume (ADR-113)", () => {
     });
   });
 
+  it("says the device slept when the wall clock jumped between two ticks in view (ADR-297)", async () => {
+    await withSockets(async () => {
+      let visibility: DocumentVisibilityState = "visible";
+      vi.stubGlobal("document", {
+        get visibilityState() {
+          return visibility;
+        },
+      });
+      try {
+        const { transport, slept } = await established("test.slept");
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(slept()).toBe(0);
+
+        // The lid was shut for a minute: no timer ran meanwhile.
+        vi.setSystemTime(Date.now() + 60_000);
+        await vi.advanceTimersByTimeAsync(HIDDEN_TICK_MS);
+        expect(slept()).toBe(1);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(slept()).toBe(1);
+
+        // A hidden page's timers are held back by the browser, asleep or not.
+        visibility = "hidden";
+        await vi.advanceTimersByTimeAsync(HIDDEN_TICK_MS * 2);
+        vi.setSystemTime(Date.now() + 60_000);
+        await vi.advanceTimersByTimeAsync(HIDDEN_TICK_MS * 2);
+        expect(slept()).toBe(1);
+        transport.close();
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
   it("ticks the core fast only while frames move, slower when quiet or hidden", async () => {
     await withSockets(async () => {
       let visibility: DocumentVisibilityState = "visible";
@@ -1240,7 +1278,10 @@ describe("secure transport on resume (ADR-113)", () => {
               JSON.stringify({
                 state: "online",
                 active: relay,
-                candidates: [{ ...lan, state: "ready" }, { ...relay, state: "active" }],
+                candidates: [
+                  { ...lan, state: "ready" },
+                  { ...relay, state: "active" },
+                ],
               }),
             );
           }
@@ -1556,6 +1597,34 @@ describe("secure transport on resume (ADR-113)", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+});
+
+describe("secure transport when the daemon refuses the device", () => {
+  // 4401 and 4403 stop the client; anything else is tried again (ADR-297).
+  it.each([
+    // The daemon's answer to too many opens at once, among others: tried again.
+    ["handshake failed", 1011],
+    // The engine's words for a reason it does not know, such as `Busy` (7).
+    ["peer rejected the path", 1011],
+    ["device is not paired", 4401],
+    ["device was revoked", 4403],
+    // Its word for a session it ended: the next handshake says why.
+    ["the daemon closed the session (0)", 1011],
+  ])("closes %s with %i", async (reason, code) => {
+    await withSockets(async () => {
+      const { frames } = start({
+        remote: remote(
+          [{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }],
+          `test.refused-${reason}`,
+        ),
+      });
+      await waitFor(() => cores.length === 1);
+      ((cores[0] as FakeCore).callbacks.closed as (reason: string) => void)(reason);
+      await flush();
+      expect(frames).toHaveLength(1);
+      expect(frames[0]?.code).toBe(code);
     });
   });
 });
@@ -2111,6 +2180,30 @@ describe("secure transport and the stored ticket", () => {
       start(options);
       await waitFor(() => cores.length === 2);
       expect(cores[1]?.config.resumeToken).toBe("44".repeat(32));
+    });
+  });
+
+  it("keeps no ticket once its account left this device (ADR-297)", async () => {
+    await withSockets(async () => {
+      let signedIn = true;
+      start({
+        remote: {
+          ...remote([{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }], "test.left"),
+          keepTicket: () => signedIn,
+        },
+      });
+      await waitFor(() => cores.length === 1);
+      const ticket = (cores[0] as FakeCore).callbacks.ticket as (token: string) => void;
+      ticket("55".repeat(32));
+      await flush();
+      expect(secrets.store.get("test.left")).toContain("55".repeat(32));
+
+      // Signed out in another tab, which took the ticket; the session goes on here.
+      signedIn = false;
+      secrets.store.delete("test.left");
+      ticket("66".repeat(32));
+      await flush();
+      expect(secrets.store.has("test.left")).toBe(false);
     });
   });
 

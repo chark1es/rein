@@ -5,23 +5,39 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { Attachment } from "@/gen";
 import { getClient, pushToast } from "@/lib/store/appStore";
+import { deviceImageOf } from "@/lib/store/cache/threadCache";
 import { cn } from "@/lib/utils";
 import { saveBlob } from "./download";
 import { attachmentKey } from "./keys";
 import { LazyImageViewer } from "./LazyMedia";
 import { formatBytes } from "./upload";
-import { useBlobUrl } from "./use-blob";
+import { useBlobUrl, useDeviceImage } from "./use-blob";
 
 function isImage(mime: string): boolean {
   return mime.startsWith("image/");
 }
 
 /**
- * An attachment shown from the saved copy: its name and size only. There is
- * nothing to fetch or download until the thread reloads from the computer.
+ * An attachment shown from the saved copy: an image this device kept, else its
+ * name and size. There is nothing to fetch or download until the thread
+ * reloads from the computer.
  */
 function SavedAttachment({ attachment }: { attachment: Attachment }) {
   const { t } = useTranslation("thread");
+  const url = useDeviceImage(deviceImageOf(attachment));
+  if (url) {
+    return (
+      <div className="relative aspect-[4/3] min-h-24 w-full overflow-hidden rounded-lg border border-line bg-bg-side">
+        <img src={url} alt={attachment.name} className="size-full object-cover" />
+        <span
+          className="absolute inset-x-0 bottom-0 truncate border-t border-line bg-bg-raised px-2 py-1 text-start text-small text-fg"
+          aria-hidden
+        >
+          {attachment.name}
+        </span>
+      </div>
+    );
+  }
   return (
     <div className="flex min-h-12 w-full items-center gap-2 rounded-lg border border-line bg-bg-sunk px-3 py-2">
       <FileTextIcon className="size-4 shrink-0 text-fg-3" aria-hidden />
@@ -64,7 +80,7 @@ function DownloadButton({ attachment, className }: { attachment: Attachment; cla
         onClick={() => void download()}
         aria-label={t("attachments.download", { name: attachment.name })}
         className={cn(
-          "flex size-11 shrink-0 items-center justify-center rounded-md text-fg-3 transition-colors duration-micro hover:bg-bg hover:text-fg focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-60 sm:size-7",
+          "flex size-11 shrink-0 items-center justify-center rounded-md text-fg-3 transition-colors duration-micro hover:bg-bg hover:text-fg focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-(--disabled-opacity) sm:size-7",
           className,
         )}
         disabled={busy}
@@ -93,30 +109,31 @@ function Thumbnail({ attachment, onOpen }: { attachment: Attachment; onOpen: () 
   }
 
   return (
-    <button
-      type="button"
-      onClick={onOpen}
-      aria-label={t("attachments.open", { name: attachment.name })}
-      title={`${attachment.name} · ${formatBytes(attachment.size)}`}
-      className="group relative aspect-[4/3] min-h-24 w-full overflow-hidden rounded-lg border border-line bg-bg-side focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
-    >
-      {loading || !url ? (
-        // The image's own frame, filled after the shared 180 ms wait.
-        <span className="q-skel-wait absolute inset-0" aria-hidden>
-          <Skeleton shape="block" className="size-full rounded-none" />
+    <Tip lazy label={`${attachment.name} · ${formatBytes(attachment.size)}`}>
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-label={t("attachments.open", { name: attachment.name })}
+        className="group relative aspect-[4/3] min-h-24 w-full overflow-hidden rounded-lg border border-line bg-bg-side focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
+      >
+        {loading || !url ? (
+          // The image's own frame, filled after the shared 180 ms wait.
+          <span className="q-skel-wait absolute inset-0" aria-hidden>
+            <Skeleton shape="block" className="size-full rounded-none" />
+          </span>
+        ) : (
+          <img
+            src={url}
+            alt={attachment.name}
+            loading="lazy"
+            className="size-full object-cover transition-transform duration-popup ease-enter group-hover:scale-[1.015]"
+          />
+        )}
+        <span className="absolute inset-x-0 bottom-0 truncate border-t border-line bg-bg-raised px-2 py-1 text-start text-small text-fg">
+          {attachment.name}
         </span>
-      ) : (
-        <img
-          src={url}
-          alt={attachment.name}
-          loading="lazy"
-          className="size-full object-cover transition-transform duration-popup ease-enter group-hover:scale-[1.015]"
-        />
-      )}
-      <span className="absolute inset-x-0 bottom-0 truncate border-t border-line bg-bg-raised px-2 py-1 text-start text-small text-fg">
-        {attachment.name}
-      </span>
-    </button>
+      </button>
+    </Tip>
   );
 }
 

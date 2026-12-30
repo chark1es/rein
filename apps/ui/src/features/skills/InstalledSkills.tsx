@@ -2,11 +2,12 @@ import { ChevronRightIcon } from "lucide-react";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { TruncatedText } from "@/components/ui/tooltip";
+import { TruncatedText } from "@/components/ui/tips";
 import type { SkillSummary } from "@/gen";
 import { formatList } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -232,7 +233,10 @@ export function InstalledSkills({
           </h2>
           {count || report || isPhone ? (
             <Button variant="ghost" disabled={busy} onClick={clear}>
-              {count || report ? t("skills.bulk.clear") : t("common:cancel")}
+              <SwapLabel
+                labels={[t("common:cancel"), t("skills.bulk.clear")]}
+                on={Boolean(count || report)}
+              />
             </Button>
           ) : null}
           {count ? (

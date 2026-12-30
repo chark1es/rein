@@ -128,7 +128,7 @@ describe("Labs → Agent browser access", () => {
     client.stop();
   });
 
-  it("offers scripts only once browsing is on, and follows them too", async () => {
+  it("lets scripts be turned on only once browsing is, and follows them too", async () => {
     const computer = new BrowserDaemon({ agentAccess: false });
     const client: ReinClient = computer.client();
     client.start();
@@ -136,18 +136,20 @@ describe("Labs → Agent browser access", () => {
     render(<BrowserAgentSetting />);
     const scripts = () => screen.queryByRole("switch", { name: "Agents can run JavaScript" });
     await vi.waitFor(() => expect(theSwitch().hasAttribute("data-disabled")).toBe(false));
-    expect(scripts()).toBeNull();
+    // In its place from the start, so nothing under it moves, and not usable yet.
+    expect(scripts()?.hasAttribute("data-disabled")).toBe(true);
     await act(async () => {
       fireEvent.click(theSwitch());
     });
     // Off until asked for.
-    await vi.waitFor(() => expect(scripts()?.getAttribute("aria-checked")).toBe("false"));
+    await vi.waitFor(() => expect(scripts()?.hasAttribute("data-disabled")).toBe(false));
+    expect(scripts()?.getAttribute("aria-checked")).toBe("false");
     await act(async () => {
       fireEvent.click(scripts() as HTMLElement);
     });
     await vi.waitFor(() => expect(scripts()?.getAttribute("aria-checked")).toBe("true"));
     expect(computer.scripts).toBe(true);
-    // Taken back on another device, then gone with browsing itself.
+    // Taken back on another device, then off with browsing itself.
     await act(async () => {
       computer.setScripts(false);
     });
@@ -155,7 +157,7 @@ describe("Labs → Agent browser access", () => {
     await act(async () => {
       computer.setAccess(false);
     });
-    expect(scripts()).toBeNull();
+    expect(scripts()?.hasAttribute("data-disabled")).toBe(true);
     client.stop();
   });
 

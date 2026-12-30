@@ -85,7 +85,7 @@ function useBackend(): void {
 }
 
 beforeAll(async () => {
-  await ensureNamespaces(["workflows", "settings"]);
+  await ensureNamespaces(["workflows", "settings", "thread"]);
 });
 
 beforeEach(() => {

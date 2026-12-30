@@ -74,7 +74,11 @@ describe("SecretCard (ADR-151)", () => {
     expect(screen.getByRole("button", { name: "Open example.com" })).toBeTruthy();
 
     const save = screen.getByRole("button", { name: "Save securely" }) as HTMLButtonElement;
-    expect(save.disabled).toBe(true);
+    // It says what is missing, and a press sends nothing.
+    expect(save.getAttribute("aria-disabled")).toBe("true");
+    expect(save.getAttribute("aria-description")).toBeTruthy();
+    fireEvent.click(save);
+    expect(sent.requests).toHaveLength(0);
     // Built at runtime; never a credential-shaped literal.
     const value = ["tok", "Zq".repeat(10)].join("-");
     fireEvent.change(input, { target: { value } });
@@ -119,9 +123,9 @@ describe("SecretCard (ADR-151)", () => {
     expect(screen.queryByRole("button", { name: /^Open / })).toBeNull();
     fireEvent.change(email, { target: { value: "me@example.com" } });
     const save = screen.getByRole("button", { name: "Save securely" }) as HTMLButtonElement;
-    expect(save.disabled).toBe(true);
+    expect(save.getAttribute("aria-disabled")).toBe("true");
     fireEvent.change(password, { target: { value: "  " } });
-    expect(save.disabled).toBe(true);
+    expect(save.getAttribute("aria-disabled")).toBe("true");
   });
 
   it("declines, and shows the daemon's refusal in the card", async () => {
@@ -171,7 +175,7 @@ describe("SecretCard (ADR-151)", () => {
     expect(first.value).toBe("");
     expect(second.value).toBe("");
     const save = screen.getByRole("button", { name: "Save securely" }) as HTMLButtonElement;
-    expect(save.disabled).toBe(true);
+    expect(save.getAttribute("aria-disabled")).toBe("true");
     fireEvent.change(first, { target: { value: "first-value" } });
     fireEvent.change(second, { target: { value: "second-value" } });
     fireEvent.click(save);

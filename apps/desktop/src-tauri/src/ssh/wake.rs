@@ -1,7 +1,4 @@
-//! Noticing that this computer woke from sleep, so every SSH forward that is
-//! up gets checked at once (`Forward::reconnect`), not only when the view
-//! asks: the view offers Reconnect only while a forward waits, and a tunnel
-//! whose `ssh` survived the sleep can look up with nothing behind it.
+//! A single sleep watcher for the app's pages and any SSH forwards.
 //!
 //! The signal is the wall clock jumping: a thread pauses for [`TICK`] at a
 //! time, and when the wall clock says far more than that passed, the computer
@@ -9,13 +6,13 @@
 //! threads while suspended and move the wall clock on when they resume, so
 //! one watcher, with no system API, works on every desktop rein runs on, and
 //! fires within one tick of the resume. A wall clock set forward by hand or
-//! by time sync reads as a wake too; that costs one health check per forward
-//! and keeps every forward that still answers.
+//! by time sync reads as a wake too; the pages check their connections
+//! and every live forward gets a health check.
 
 use std::time::{Duration, SystemTime};
 
 /// How long the watcher pauses between looks at the clock.
-pub const TICK: Duration = Duration::from_secs(5);
+pub const TICK: Duration = Duration::from_secs(1);
 
 /// How much longer than a tick the wall clock must have moved to count as a
 /// sleep: well past any scheduling delay on a busy computer, and well short
@@ -35,7 +32,7 @@ pub fn watch(
     tick: Duration,
     mut now: impl FnMut() -> SystemTime,
     mut pause: impl FnMut(Duration) -> bool,
-    mut woke: impl FnMut(),
+    mut woke: impl FnMut(Duration),
 ) {
     let mut last = now();
     loop {
@@ -43,17 +40,19 @@ pub fn watch(
             return;
         }
         let current = now();
-        if slept(tick, current.duration_since(last).ok()) {
-            woke();
+        if let Ok(elapsed) = current.duration_since(last)
+            && slept(tick, Some(elapsed))
+        {
+            woke(elapsed - tick);
         }
         last = current;
     }
 }
 
 /// Starts the watcher for the life of the app; `woke` runs after each sleep.
-pub fn spawn(woke: impl FnMut() + Send + 'static) -> std::io::Result<()> {
+pub fn spawn(woke: impl FnMut(Duration) + Send + 'static) -> std::io::Result<()> {
     std::thread::Builder::new()
-        .name("rein-ssh-wake".to_owned())
+        .name("rein-wake".to_owned())
         .spawn(move || {
             watch(
                 TICK,
@@ -86,8 +85,8 @@ mod tests {
     }
 
     /// Runs [`watch`] over wall-clock readings `at` (seconds), one per
-    /// tick; returns after which readings `woke` ran.
-    fn wakes(at: &[u64]) -> Vec<usize> {
+    /// tick; returns the estimated number of seconds asleep.
+    fn wakes(at: &[u64]) -> Vec<u64> {
         let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let reading = Cell::new(0);
         let woken = std::cell::RefCell::new(Vec::new());
@@ -99,16 +98,16 @@ mod tests {
                 start + Duration::from_secs(at[index])
             },
             |_| reading.get() >= at.len(),
-            || woken.borrow_mut().push(reading.get() - 1),
+            |elapsed| woken.borrow_mut().push(elapsed.as_secs()),
         );
         woken.into_inner()
     }
 
     #[test]
     fn the_watcher_fires_once_per_sleep() {
-        // Ticks of 5 s, an hour asleep after the third, a clock set back
-        // after the fifth, then a short nap.
-        assert_eq!(wakes(&[0, 5, 10, 3610, 3615, 3000, 3005, 3030]), [3, 7]);
-        assert!(wakes(&[0, 5, 10, 15]).is_empty());
+        assert_eq!(TICK, Duration::from_secs(1));
+        // An hour asleep, a clock set back, then a short nap.
+        assert_eq!(wakes(&[0, 1, 2, 3603, 3604, 3000, 3001, 3027]), [3600, 25]);
+        assert!(wakes(&[0, 1, 2, 13]).is_empty());
     }
 }

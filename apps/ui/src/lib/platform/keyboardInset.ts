@@ -28,6 +28,16 @@ export const KEYBOARD_CHANGE_EVENT = "rein-keyboard-change";
 
 /** Less than this is a browser bar moving, not a keyboard or its toolbar. */
 const MIN_COVERED = 40;
+
+/** Only sent by shells trialling docked keyboard motion (ADR-304). */
+const KEYBOARD_WILL_CHANGE = "rein-keyboard-will-change";
+const CURVES = ["ease-in-out", "ease-in", "ease-out", "linear"];
+type Prediction = {
+  inset: number;
+  dock: HTMLElement;
+  duration: number;
+  easing: string;
+};
 /**
  * Less than this over the keyboard has no room for more than the box typed in.
  * A phone's layout stacks more over it: a wrapped title, larger controls.
@@ -211,6 +221,16 @@ export function bootKeyboardInset(): () => void {
   let touching = false;
   let panUndos = 0;
   let frame: number | null = null;
+  let prediction: Prediction | null = null;
+  let settle: number | undefined;
+  let slides: Animation[] = [];
+
+  const cancelMotion = () => {
+    prediction = null;
+    window.clearTimeout(settle);
+    for (const slide of slides) slide.cancel();
+    slides = [];
+  };
 
   const apply = (next: KeyboardState) => {
     if (next.inset === state.inset && next.open === state.open) return;
@@ -250,6 +270,16 @@ export function bootKeyboardInset(): () => void {
     // The window's own size, without a keyboard: the last one seen while
     // nothing was being typed in. A focus change alone never lowers it, since
     // the keyboard can still be up then.
+    if (
+      prediction &&
+      (width !== rest.width ||
+        Math.abs(viewport.scale - 1) > 0.01 ||
+        !prediction.dock.isConnected ||
+        (focused && !prediction.dock.contains(focused)) ||
+        (!focused && prediction.inset > 0))
+    ) {
+      cancelMotion();
+    }
     if (width !== rest.width) {
       // Turned while the keyboard keeps the Android app's window short: the
       // sides have swapped, so the full height is what the width was.
@@ -262,7 +292,7 @@ export function bootKeyboardInset(): () => void {
     } else if ((resized && !focused) || height > rest.height) rest = { width, height };
     resized = false;
 
-    const next = keyboardState(
+    const measured = keyboardState(
       {
         editing: focused !== null,
         height,
@@ -271,6 +301,11 @@ export function bootKeyboardInset(): () => void {
       },
       state,
     );
+    // WebKit can report the old or an intermediate viewport until the
+    // keyboard settles. During the slide the dock has its final layout.
+    const motion = prediction;
+    const next = motion ? { inset: motion.inset, open: motion.inset > 0 } : measured;
+    const delta = next.inset - state.inset;
     const needed = width <= PHONE_MAX_WIDTH ? TIGHT_ROOM_PHONE : TIGHT_ROOM;
     const tight = next.open && height - next.inset < needed && !focused?.closest(POPUP);
     root.toggleAttribute("data-keyboard-tight", tight);
@@ -284,10 +319,48 @@ export function bootKeyboardInset(): () => void {
     if (focused && up && (left < room || focused !== field)) revealField(focused, left);
     room = left;
     field = focused;
+    if (motion && delta !== 0) {
+      const stream = motion.dock.parentElement?.querySelector<HTMLElement>(":scope > .q-stream");
+      for (const element of [motion.dock, stream]) {
+        if (!element) continue;
+        slides.push(
+          element.animate(
+            [{ transform: `translateY(${delta}px)` }, { transform: "translateY(0)" }],
+            { duration: motion.duration, easing: motion.easing },
+          ),
+        );
+      }
+    }
   };
 
   const schedule = () => {
     frame ??= requestAnimationFrame(update);
+  };
+  const onWillChange = (event: Event) => {
+    cancelMotion();
+    schedule();
+    const detail = (event as CustomEvent).detail;
+    if (!detail || touching || Math.abs(viewport.scale - 1) > 0.01) return;
+    const { height, durationMs, curve } = detail;
+    if (!Number.isFinite(durationMs) || durationMs <= 0 || durationMs > 1000) return;
+    if (!Number.isFinite(height) || height >= window.innerHeight) return;
+    if (height !== 0 && height <= KEYBOARD_THRESHOLD) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const focused = focusedField(document);
+    const dock = (focused ?? (height === 0 ? field : null))?.closest<HTMLElement>(".q-dock");
+    if (!dock?.isConnected || typeof dock.animate !== "function") return;
+    prediction = {
+      inset: height,
+      dock,
+      duration: Math.min(200, durationMs),
+      easing: (Number.isInteger(curve) && CURVES[curve]) || "ease-in-out",
+    };
+    // Even if a dismissal was cancelled or WebKit sent no final event,
+    // return to the ordinary viewport measurement.
+    settle = window.setTimeout(() => {
+      cancelMotion();
+      schedule();
+    }, durationMs + 50);
   };
   const onResize = () => {
     resized = true;
@@ -295,6 +368,10 @@ export function bootKeyboardInset(): () => void {
   };
   const onTouchStart = () => {
     touching = true;
+    if (prediction) {
+      cancelMotion();
+      schedule();
+    }
   };
   const onTouchEnd = (event: TouchEvent) => {
     if (event.touches.length > 0) return;
@@ -306,6 +383,7 @@ export function bootKeyboardInset(): () => void {
   viewport.addEventListener("resize", schedule);
   viewport.addEventListener("scroll", schedule);
   window.addEventListener("resize", onResize);
+  window.addEventListener(KEYBOARD_WILL_CHANGE, onWillChange);
   document.addEventListener("focusin", schedule);
   document.addEventListener("focusout", schedule);
   document.addEventListener("touchstart", onTouchStart, passive);
@@ -315,6 +393,8 @@ export function bootKeyboardInset(): () => void {
     viewport.removeEventListener("resize", schedule);
     viewport.removeEventListener("scroll", schedule);
     window.removeEventListener("resize", onResize);
+    window.removeEventListener(KEYBOARD_WILL_CHANGE, onWillChange);
+    cancelMotion();
     document.removeEventListener("focusin", schedule);
     document.removeEventListener("focusout", schedule);
     document.removeEventListener("touchstart", onTouchStart, passive);

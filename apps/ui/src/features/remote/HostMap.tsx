@@ -1,8 +1,9 @@
+import { SwapLabel } from "@/components/common/SwapLabel";
+import { Tip } from "@/components/ui/tooltip";
 import "./hostMap.css";
 import {
   ChevronDownIcon,
   CircleArrowUpIcon,
-  LoaderIcon,
   MonitorIcon,
   PencilIcon,
   SmartphoneIcon,
@@ -204,7 +205,9 @@ function ThreadsFact({ threads, up }: { threads: readonly ThreadSummary[]; up: b
         return (
           <li key={thread.thread_id}>
             <button type="button" onClick={() => openThread(thread.thread_id)}>
-              <span className="ttl">{thread.title}</span>
+              <span className="ttl" dir="auto">
+                {thread.title}
+              </span>
               <span className={cn("sts", status.tone)}>
                 {t(`sidebar:row.status.${status.key}`, { rate: status.rate, what: status.what })}
               </span>
@@ -220,7 +223,10 @@ function ThreadsFact({ threads, up }: { threads: readonly ThreadSummary[]; up: b
             aria-expanded={expanded}
             onClick={() => setExpanded(!expanded)}
           >
-            {expanded ? t("hosts.map.showLess") : t("hosts.map.moreThreads", { count: more })}
+            <SwapLabel
+              labels={[t("hosts.map.moreThreads", { count: more }), t("hosts.map.showLess")]}
+              on={expanded}
+            />
             <ChevronDownIcon size={13} aria-hidden />
           </button>
         </li>
@@ -285,15 +291,16 @@ function HostPanel({
           {node.name}
         </h3>
         {inside || (node.key === null && machineId === null) ? null : (
-          <button
-            type="button"
-            className="q-ibtn q-host-rename"
-            aria-label={t("hosts.rename.button", { name: node.name })}
-            title={t("hosts.rename.button", { name: node.name })}
-            onClick={onRename}
-          >
-            <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          </button>
+          <Tip label={t("hosts.rename.button", { name: node.name })}>
+            <button
+              type="button"
+              className="q-ibtn q-host-rename"
+              aria-label={t("hosts.rename.button", { name: node.name })}
+              onClick={onRename}
+            >
+              <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            </button>
+          </Tip>
         )}
         {switchHost ? (
           <span className="on">
@@ -643,10 +650,10 @@ export function HostMap({
                         disabled={busy !== null}
                         onClick={() => node.machine && void activateMachine(node.machine.id)}
                       >
-                        {node.machine.id === connectingId ? (
-                          <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                        ) : null}
-                        {t("hosts.connect")}
+                        <SwapLabel
+                          labels={[t("hosts.connect"), t("hosts.connecting")]}
+                          on={node.machine.id === connectingId}
+                        />
                       </button>
                     ) : null}
                   </div>

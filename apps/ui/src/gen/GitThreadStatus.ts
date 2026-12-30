@@ -10,6 +10,10 @@ import type { MissingWorktree } from "./MissingWorktree";
  */
 export type GitThreadStatus = { 
 /**
+ * The full commit at confirmation, empty on an unborn branch. Absent on older peers.
+ */
+head_commit?: string, 
+/**
  * Checked-out branch; `None` for a detached `HEAD`.
  */
 branch: string | null, 

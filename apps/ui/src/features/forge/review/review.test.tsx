@@ -105,7 +105,13 @@ function Row({ shown, revision }: { shown: ForgeFileDiff; revision: string }) {
   const viewed = useViewedFiles(KEY, revision);
   return (
     <>
-      <FileViewed file={shown} viewed={viewed} />
+      <FileViewed
+        file={shown}
+        state={viewed.state(shown)}
+        folded={viewed.folded(shown)}
+        onSet={viewed.set}
+        onOpen={viewed.setOpen}
+      />
       {viewed.folded(shown) ? null : <p>the diff</p>}
     </>
   );

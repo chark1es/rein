@@ -759,10 +759,12 @@ impl TransportEngine {
                 // A losing ticketless dial, or a refusal of a ticket already
                 // rotated by a sibling Welcome, affects only that path. A
                 // stale snapshot can be retried if the engine has advanced
-                // since Open. Otherwise abandon the incompatible session.
+                // since Open. Busy says nothing about the ticket's validity:
+                // keep it and retry this path with the usual backoff.
                 let current = self.ticket.map(|t| t.token);
                 let refused_current = self.paths.get(&path).is_some_and(|p| {
-                    p.open_token.is_some()
+                    parsed != Some(RejectReason::Busy)
+                        && p.open_token.is_some()
                         && p.open_token == current
                         && (parsed != Some(RejectReason::PositionMismatch)
                             || p.open_positions == self.session.resume_state())
@@ -1190,7 +1192,8 @@ impl TransportEngine {
                     && let Some(runtime) = self.paths.get_mut(&path)
                     && runtime.spec.kind == TransportPathKind::Relay
                     && let Some((_, sent)) = runtime.pending_ping
-                    && now_ms.saturating_sub(sent) >= self.config.path_timeout_for(runtime.spec.kind)
+                    && now_ms.saturating_sub(sent)
+                        >= self.config.path_timeout_for(runtime.spec.kind)
                 {
                     runtime.pending_ping = None;
                 }
@@ -1221,7 +1224,11 @@ impl TransportEngine {
                 if let Some(flight) = &mut self.relay_flight {
                     let advanced = incoming.ack > self.session.peer_ack();
                     if self.active == Some(path) || advanced {
-                        let bits = if self.active == Some(path) { incoming.ack_bits } else { 0 };
+                        let bits = if self.active == Some(path) {
+                            incoming.ack_bits
+                        } else {
+                            0
+                        };
                         flight.on_ack(incoming.ack, bits, now_ms, advanced);
                     }
                 }
@@ -1400,7 +1407,9 @@ impl TransportEngine {
             return batch;
         }
         if all {
-            let relay = self.active.and_then(|id| self.paths.get(&id))
+            let relay = self
+                .active
+                .and_then(|id| self.paths.get(&id))
                 .is_some_and(|path| path.spec.kind == TransportPathKind::Relay);
             self.session.begin_client_replay(relay);
         }
@@ -1412,7 +1421,8 @@ impl TransportEngine {
         if let Some(flight) = &self.relay_flight {
             return flight.next_deadline(&self.session, self.config.ack_delay_ms);
         }
-        self.session.next_deadline(self.config.rto_ms, self.config.ack_delay_ms)
+        self.session
+            .next_deadline(self.config.rto_ms, self.config.ack_delay_ms)
     }
 
     fn flush(&mut self, now_ms: u64, all: bool, effects: &mut Vec<Effect>) {
@@ -1587,13 +1597,12 @@ impl TransportEngine {
             // has arrived. At 64 kbit/s a full record takes over 8 s
             // (11 s with base64). Keep the early ping and explicit wake
             // deadline, but give a queued Pong time to follow that record.
-            let silence_limit = if self.native_relay_pacing
-                && runtime.spec.kind == TransportPathKind::Relay
-            {
-                path_limit.max(15_000)
-            } else {
-                path_limit
-            };
+            let silence_limit =
+                if self.native_relay_pacing && runtime.spec.kind == TransportPathKind::Relay {
+                    path_limit.max(15_000)
+                } else {
+                    path_limit
+                };
             let heard = runtime
                 .last_packet_ms
                 .max(runtime.active_since_ms)
@@ -1898,7 +1907,9 @@ impl TransportEngine {
         self.active = Some(path);
         #[cfg(feature = "native")]
         {
-            self.relay_flight = self.paths.get(&path)
+            self.relay_flight = self
+                .paths
+                .get(&path)
                 .filter(|p| self.native_relay_pacing && p.spec.kind == TransportPathKind::Relay)
                 .map(|p| Box::new(crate::server_session::Retransmit::native_relay(p.rtt_ms)));
         }
@@ -2230,7 +2241,10 @@ mod tests {
         engine.seed_path_rtt(relay, 1_500);
         engine.enable_native_relay_pacing();
         engine.switch_to(relay, 0, &mut Vec::new(), "test");
-        engine.session.enqueue(AppFrame::binary(vec![7; 128 * 1024]), 0).unwrap();
+        engine
+            .session
+            .enqueue(AppFrame::binary(vec![7; 128 * 1024]), 0)
+            .unwrap();
         let mut now = 0;
         let mut bytes = 0;
         while engine.session.unacked_records() > 0 {
@@ -2308,6 +2322,42 @@ mod tests {
         responder
             .read(&packet.body)
             .expect("a resumed handshake message 1 must be readable as plain IK");
+    }
+
+    #[test]
+    fn busy_and_an_unknown_refusal_keep_distinct_retryable_reasons() {
+        // A pre-Busy engine takes the unknown-byte branch for byte 7.
+        // A newer engine must also understand the old daemon's byte 3.
+        for (code, expected) in [
+            (7, "daemon is busy"),
+            (255, "peer rejected the path"),
+            (3, "handshake failed"),
+        ] {
+            let session = [4; SESSION_ID_LEN];
+            let mut engine = TransportEngine::new(EngineConfig::new(
+                session,
+                DeviceIdentity::generate().unwrap(),
+                DeviceIdentity::generate().unwrap().public().noise_public,
+            ))
+            .unwrap();
+            let path = engine.add_path(PathSpec {
+                kind: TransportPathKind::Direct,
+                endpoint: "127.0.0.1:1".into(),
+            });
+            engine.on_path_open(path, 0).unwrap();
+            let packet = Packet {
+                kind: PacketKind::Reject,
+                session_id: session,
+                body: vec![code],
+            }
+            .encode();
+            let effects = engine.on_packet(path, &packet, 1).unwrap();
+            assert!(
+                effects.iter().any(
+                    |effect| matches!(effect, Effect::Closed { reason } if reason == expected)
+                )
+            );
+        }
     }
 
     #[test]
@@ -2573,7 +2623,9 @@ mod tests {
 
         // A fully grown browser upload on a fast direct path.
         for _ in 0..16 {
-            engine.send(AppFrame::binary(vec![7; 32 * 1024 + 16]), 35).unwrap();
+            engine
+                .send(AppFrame::binary(vec![7; 32 * 1024 + 16]), 35)
+                .unwrap();
         }
         let fragments = engine.session.unacked_records() as u64;
         assert_eq!(fragments, 16);

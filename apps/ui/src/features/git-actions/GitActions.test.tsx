@@ -982,12 +982,33 @@ describe("a thread left while git works or asks (ADR-260)", () => {
     expect(new Set(threadsWrittenTo())).toEqual(new Set(["th_1"]));
   });
 
+  it("stays one button, as wide as its longest words, through a chain", async () => {
+    daemon();
+    const release = hold("git_commit");
+    render(<Header summary={THREAD} />);
+    const button = await screen.findByRole("button", { name: "Commit, push & PR" });
+    const words = () => {
+      const all = [...button.querySelectorAll<HTMLElement>(".q-swap-i")];
+      return all.map((node) => node.dataset.text ?? node.textContent).sort();
+    };
+    const resting = words();
+    expect(resting).toEqual(expect.arrayContaining(["View PR", "Creating branch…"]));
+    button.focus();
+    fireEvent.click(button);
+    await screen.findByText("Committing…");
+    // The same element with the same words: no jump, and the focus stays.
+    expect(document.activeElement).toBe(button);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(words()).toEqual(resting);
+    await release();
+  });
+
   it("asks for the message on its own thread, not on the one shown by then", async () => {
     daemon({ message: "" });
     const release = hold("generate_git_commit_message");
     const view = render(<Header summary={THREAD} />);
     fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
-    await screen.findByText("Writing commit message…");
+    await screen.findByText("Writing message…");
     view.rerender(<Header summary={OTHER} />);
     await release();
 

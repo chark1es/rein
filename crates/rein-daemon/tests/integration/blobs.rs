@@ -264,6 +264,8 @@ impl Client {
                 | ServerFrame::HarnessModelsEvent { .. }
                 | ServerFrame::HostUpdateEvent { .. }
                 | ServerFrame::HostUpdateAvailable { .. }
+                | ServerFrame::FolderBadges { .. }
+                | ServerFrame::GitStatusChanged { .. }
                 | ServerFrame::HostLoadChanged { .. }
                 | ServerFrame::MachineAppearance { .. }
                 | ServerFrame::HomeWidgetsChanged { .. }

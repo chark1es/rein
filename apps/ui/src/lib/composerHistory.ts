@@ -1,5 +1,6 @@
 import { isGoalPromptItem } from "@/features/goals/goalItems";
 import type { ThreadSummary } from "@/gen";
+import { trimMessage } from "@/lib/messageText";
 import type { ThreadLog } from "@/lib/store/projection";
 
 /**
@@ -12,7 +13,7 @@ export function sentPrompts(log: ThreadLog | undefined | null): string[] {
   if (!log) return [];
   const prompts: string[] = [];
   const add = (text: string) => {
-    const prompt = text.trim();
+    const prompt = trimMessage(text);
     if (prompt.length === 0) return;
     if (prompts[prompts.length - 1] === prompt) return;
     prompts.push(prompt);
@@ -71,6 +72,25 @@ export function stepPromptHistory(input: {
   const text = prompts[index];
   if (text === undefined) return null;
   return { index, draft: state.draft, text };
+}
+
+/**
+ * Where `index` of the prompts `before` is in `now`: older messages loaded
+ * meanwhile stand before them, and new ones after.
+ */
+export function movedPromptIndex(
+  before: readonly string[],
+  now: readonly string[],
+  index: number,
+): number {
+  if (index < 0) return index;
+  for (let shift = 0; index + shift < now.length; shift += 1) {
+    const same = before.every(
+      (prompt, at) => at + shift >= now.length || prompt === now[at + shift],
+    );
+    if (same) return index + shift;
+  }
+  return Math.min(index, now.length - 1);
 }
 
 /**

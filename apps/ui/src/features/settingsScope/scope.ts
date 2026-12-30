@@ -9,15 +9,22 @@
  *
  * A computer chosen here that disconnects, or is switched off, reads as not
  * reachable: the scope never quietly widens to another computer or to All.
+ * A link that only blinks is neither: for `SCOPE_GRACE_MS` nothing is said, and
+ * what was opened for a computer stays, with what was typed in it, for as long
+ * as the computer is connected during this visit (ADR-297).
  * Under All, a computer seen during this visit that has since gone (switched
  * off on Hosts, say) stays named as one a change does not reach.
  */
 
-import { useMemo, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useReducer, useSyncExternalStore } from "react";
 
 import { machineName } from "@/hooks/use-inbox-input";
+import { linkDownAt } from "@/lib/client/linkDown";
 import { type AppState, connectedMachines, getState, sliceFor, useApp } from "@/lib/store/appStore";
 import { type MachineKey, machineIdOf } from "@/lib/store/machines";
+
+/** How long a computer may be reconnecting before a page says it is not reached. */
+export const SCOPE_GRACE_MS = 10_000;
 
 export type SettingsScope = { kind: "all" } | { kind: "computer"; key: MachineKey; name: string };
 
@@ -31,6 +38,10 @@ export type ScopeComputer = {
   online: boolean;
   /** The computer in front, which the rest of the app uses. */
   front: boolean;
+  /** Not online, but connecting or back in a moment: nothing says it is gone. */
+  waiting?: boolean;
+  /** Not online now, but it was during this visit: what it had open stays. */
+  kept?: boolean;
 };
 
 export type ResolvedSettingsScope = {
@@ -40,8 +51,13 @@ export type ResolvedSettingsScope = {
    * this Settings visit that has since gone (not online).
    */
   computers: ScopeComputer[];
-  /** Where reads and writes go: the online computers in scope. */
+  /**
+   * Where reads and writes go: the computers in scope that are online, or were
+   * a moment ago. A write names one that does not answer.
+   */
   targets: ScopeComputer[];
+  /** Computers in scope whose own section is shown: the targets, and any kept. */
+  mounted: ScopeComputer[];
   /** Computers in scope that are not reached now; they keep their own values. */
   skipped: ScopeComputer[];
   /**
@@ -85,7 +101,7 @@ export function resetSettingsScope(): void {
 }
 
 /** Computers seen during this Settings visit, by key. */
-const known = new Map<MachineKey, { name: string; seed: string }>();
+const known = new Map<MachineKey, { name: string; seed: string; online: boolean }>();
 let visiting = false;
 
 /**
@@ -105,16 +121,20 @@ export function beginSettingsVisit(): () => void {
  */
 function withKnownComputers(computers: ScopeComputer[]): ScopeComputer[] {
   if (!visiting) return computers;
-  for (const computer of computers) {
-    known.set(computer.key, { name: computer.name, seed: computer.seed });
-  }
-  const gone: ScopeComputer[] = [];
-  for (const [key, info] of known) {
+  const shown = computers.map((computer) => {
+    const online = computer.online || known.get(computer.key)?.online === true;
+    known.set(computer.key, { name: computer.name, seed: computer.seed, online });
+    return online && !computer.online ? { ...computer, kept: true } : computer;
+  });
+  for (const [key, { name, seed }] of known) {
+    // Gone altogether: its section goes with it, and another connection to it
+    // starts afresh.
     if (!computers.some((computer) => computer.key === key)) {
-      gone.push({ key, ...info, online: false, front: false });
+      known.set(key, { name, seed, online: false });
+      shown.push({ key, name, seed, online: false, front: false });
     }
   }
-  return gone.length === 0 ? computers : [...computers, ...gone];
+  return shown;
 }
 
 export function useSettingsScopeChoice(): SettingsScope {
@@ -142,60 +162,73 @@ export function scopeComputers(state: AppState): ScopeComputer[] {
 /**
  * Resolves the chosen scope against the computers connected now. All
  * computers targets every online one and names the rest; one computer
- * targets only it, and only while it is reachable.
+ * targets only it, and only while it is reachable or its page is still open.
  */
 export function resolveSettingsScope(
   scope: SettingsScope,
   computers: readonly ScopeComputer[],
 ): ResolvedSettingsScope {
   if (scope.kind === "all") {
-    const targets = computers.filter((computer) => computer.online);
+    const targets = computers.filter(
+      (computer) => computer.online || (computer.waiting && computer.kept),
+    );
     return {
       scope,
       computers: [...computers],
       targets,
-      skipped: computers.filter((computer) => !computer.online),
+      mounted: computers.filter((computer) => computer.online || computer.kept),
+      skipped: computers.filter((computer) => !computer.online && !computer.waiting),
       representative: targets.find((computer) => computer.front) ?? targets[0] ?? null,
       unreachable: null,
     };
   }
   const chosen = computers.find((computer) => computer.key === scope.key);
-  if (!chosen?.online) {
-    return {
-      scope,
-      computers: [...computers],
-      targets: [],
-      skipped: [],
-      representative: null,
-      unreachable: { key: scope.key, name: chosen?.name ?? scope.name },
-    };
-  }
+  const open = chosen?.online || chosen?.kept ? [chosen] : [];
   return {
     scope,
     computers: [...computers],
-    targets: [chosen],
+    targets: open,
+    mounted: open,
     skipped: [],
-    representative: chosen,
-    unreachable: null,
+    representative: open[0] ?? null,
+    unreachable:
+      chosen?.online || chosen?.waiting
+        ? null
+        : { key: scope.key, name: chosen?.name ?? scope.name },
   };
 }
 
-/** One string per connected computer's name and reach, so a selector stays stable. */
+/**
+ * One string per connected computer's name and reach, so a selector stays
+ * stable. The reach is when it counts as not reached; empty while it is online.
+ */
 function computersSignature(state: AppState): string {
   return scopeComputers(state)
-    .map(
-      (computer) =>
-        `${computer.key}\u0001${computer.name}\u0001${computer.seed}\u0001${computer.online ? 1 : 0}`,
+    .map(({ key, name, seed }) =>
+      [key, name, seed, linkDownAt(sliceFor(key, state)?.connection, SCOPE_GRACE_MS) ?? ""].join(
+        "\u0001",
+      ),
     )
     .join("\u0000");
 }
 
-function parseSignature(signature: string, focus: MachineKey | null): ScopeComputer[] {
-  if (signature === "") return [];
-  return signature.split("\u0000").map((entry) => {
-    const [key = "", name = "", seed = "", online = "0"] = entry.split("\u0001");
-    return { key, name, seed, online: online === "1", front: key === focus };
+/** The computers of a signature, and when the next one stops being waited for. */
+function parseSignature(
+  signature: string,
+  focus: MachineKey | null,
+): { computers: ScopeComputer[]; next: number | null } {
+  if (signature === "") return { computers: [], next: null };
+  const now = Date.now();
+  let next: number | null = null;
+  const computers = signature.split("\u0000").map((entry) => {
+    const [key = "", name = "", seed = "", downAt = ""] = entry.split("\u0001");
+    const computer = { key, name, seed, online: downAt === "", front: key === focus };
+    const at = Number(downAt);
+    if (computer.online || at <= now) return computer;
+    if (Number.isFinite(at)) next = Math.min(next ?? at, at);
+    return { ...computer, waiting: true };
   });
+  return { computers, next };
 }
 
 /** The scope this Settings page edits, resolved against the connected computers. */
@@ -203,8 +236,19 @@ export function useResolvedSettingsScope(): ResolvedSettingsScope {
   const scope = useSettingsScopeChoice();
   const signature = useApp(computersSignature);
   const focus = useApp((state) => state.focus);
+  const [waited, endWait] = useReducer((count: number) => count + 1, 0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a wait that ended reads the clock again
+  const { computers, next } = useMemo(
+    () => parseSignature(signature, focus),
+    [signature, focus, waited],
+  );
+  useEffect(() => {
+    if (next === null) return;
+    const timer = setTimeout(endWait, Math.max(0, next - Date.now()));
+    return () => clearTimeout(timer);
+  }, [next]);
   return useMemo(
-    () => resolveSettingsScope(scope, withKnownComputers(parseSignature(signature, focus))),
-    [scope, signature, focus],
+    () => resolveSettingsScope(scope, withKnownComputers(computers)),
+    [scope, computers],
   );
 }

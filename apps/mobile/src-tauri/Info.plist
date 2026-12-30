@@ -18,6 +18,11 @@
 -->
 <plist version="1.0">
 <dict>
+    <key>UILaunchScreen</key>
+    <dict>
+        <key>UIColorName</key>
+        <string>ReinGround</string>
+    </dict>
     <!-- The pairing screen scans the QR code a computer shows; frames stay on the phone. -->
     <key>NSCameraUsageDescription</key>
     <string>rein uses the camera to scan the pairing code your computer shows.</string>

@@ -256,6 +256,7 @@ query($owner: String!, $repo: String!, $number: Int!, $thread: ID!) {
         validate_repo(repo)?;
         let expected = full_sha(&merge.expected_head)?;
         self.check_mergeable(repo, number, &expected).await?;
+        self.require_reviews(repo, number).await?;
         let method = match merge.method {
             Some(method) => method,
             None => self.only_merge_method(repo).await?,

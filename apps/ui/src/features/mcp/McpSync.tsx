@@ -10,6 +10,7 @@
  * confirmed the other. Secret values never reach the app: a server whose
  * values have not arrived says it is waiting for them, and on what.
  */
+
 import {
   CloudOffIcon,
   KeyRoundIcon,
@@ -19,13 +20,15 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import { attachedToLocalDaemon } from "@/features/remote/computerSignIn";
 import type { McpServerView, McpSyncConflict, McpSyncHold, McpSyncMachine } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { readBootConfig } from "@/lib/client/config";
-import { formatList, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatList, i18n } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { transportSummary } from "./labels";
@@ -164,7 +167,10 @@ function ConfirmMachine({ machine, local }: { machine: McpSyncMachine; local: bo
               disabled={busy}
               onClick={() => void confirmMcpMachine(machine.device_id, machine.fingerprint, true)}
             >
-              {accept ? t("mcp.sync.confirmAccept") : t("mcp.sync.confirmSend")}
+              <SwapLabel
+                labels={[t("mcp.sync.confirmSend"), t("mcp.sync.confirmAccept")]}
+                on={accept}
+              />
             </Button>
           </div>
         ) : (
@@ -381,7 +387,7 @@ function ConflictRow({ conflict }: { conflict: McpSyncConflict }) {
             }
             onClick={() => setRenaming(!renaming)}
           >
-            {renaming ? t("common:cancel") : t("mcp.sync.keepBothTrigger")}
+            <SwapLabel labels={[t("mcp.sync.keepBothTrigger"), t("common:cancel")]} on={renaming} />
           </Button>
         </div>
         {renaming ? (

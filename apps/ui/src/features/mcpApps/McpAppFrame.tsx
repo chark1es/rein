@@ -26,7 +26,8 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-
+import { SwapLabel } from "@/components/common/SwapLabel";
+import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import {
   hasPreviewOrigin,
   MCP_APP_LOADER_PATH,
@@ -53,7 +54,6 @@ import {
   readAppResource,
 } from "./api";
 import {
-  APP_DEFAULT_HEIGHT,
   APP_MAX_HEIGHT,
   type AppBridge,
   type AppHostContext,
@@ -63,6 +63,7 @@ import {
 } from "./bridge";
 import { APP_SANDBOX, appAllowAttribute, buildAppDocument, newDocumentProof } from "./document";
 import { attachAppDocumentLink } from "./documentLink";
+import { appHeight, appHeightAt, rememberAppHeight } from "./heights";
 import { pageTitle } from "./page";
 
 type AskRequest =
@@ -116,6 +117,9 @@ export function formatArguments(args: Record<string, unknown>): string {
   return JSON.stringify(args, null, 2);
 }
 
+/** How long an app has to say its height before it is shown at the default one. */
+const SIZE_WAIT_MS = 1500;
+
 export default function McpAppFrame({
   threadId,
   toolCall,
@@ -130,7 +134,11 @@ export default function McpAppFrame({
   const target = useMemo<AppTarget>(() => ({ threadId, toolCallId }), [threadId, toolCallId]);
   const theme = resolvedTheme(useApp((state) => state.ui.theme));
   const [state, setState] = useState<FrameState>({ kind: "loading" });
-  const [height, setHeight] = useState(APP_DEFAULT_HEIGHT);
+  const [height, setHeight] = useState(() => appHeight(threadId, toolCallId));
+  // Whether that height is the app's own at this width. Until it is, or for
+  // SIZE_WAIT_MS, a placeholder stands over the app: nobody sees it cut off, or
+  // drawn once at a guessed height and again at its own.
+  const [sized, setSized] = useState(false);
   const [ask, setAsk] = useState<Ask | null>(null);
   const [attempt, setAttempt] = useState(0);
   const frame = useRef<HTMLIFrameElement | null>(null);
@@ -320,7 +328,11 @@ export default function McpAppFrame({
         const sent = await sendMessage(threadId, text);
         if (sent === "failed") throw new AppRefusal("the message was not sent");
       },
-      onSize: setHeight,
+      onSize: (next) => {
+        rememberAppHeight(target.threadId, target.toolCallId, next, live.current.width);
+        setHeight(next);
+        setSized(true);
+      },
     });
     bridge.current = appBridge;
     const halt = () => {
@@ -350,6 +362,23 @@ export default function McpAppFrame({
       bridge.current = null;
     };
   }, [state, threadId, target, hostContext, confirm]);
+
+  // The place's width is known once it is laid out, still before the first paint.
+  useLayoutEffect(() => {
+    const width = Math.round(box.current?.getBoundingClientRect().width ?? 0);
+    live.current.width = width;
+    const kept = appHeightAt(threadId, toolCallId, width);
+    if (kept === null) return;
+    setHeight(kept);
+    setSized(true);
+  }, [threadId, toolCallId]);
+  // An app need not say how tall it is.
+  const waiting = state.kind === "ready" && !sized;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => setSized(true), SIZE_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [waiting]);
 
   // Theme and width changes reach the app as host-context changes.
   // biome-ignore lint/correctness/useExhaustiveDependencies: a theme change is what the app must hear about
@@ -382,9 +411,11 @@ export default function McpAppFrame({
   let body: ReactNode;
   if (state.kind === "loading") {
     body = (
-      <p className="q-mcp-app-note">
-        {title === null ? t("mcpApp.loading", { server }) : t("page.loading", { title })}
-      </p>
+      <LoadingState
+        label={title === null ? t("mcpApp.loading", { server }) : t("page.loading", { title })}
+      >
+        <Skeleton shape="block" width="100%" height={height} style={{ borderRadius: 10 }} />
+      </LoadingState>
     );
   } else if (state.kind === "failed") {
     const error = state.error;
@@ -401,7 +432,8 @@ export default function McpAppFrame({
             ? t("mcpApp.failed", { server })
             : t("page.failed", { title });
     body = (
-      <div className="q-mcp-app-note" role="alert">
+      // Retry goes back through loading: its place stays as tall throughout.
+      <div className="q-mcp-app-note" role="alert" style={{ minHeight: height }}>
         <span>{text}</span>
         {error instanceof AppRequestError && error.kind === "refused" ? (
           <span className="q-mcp-app-detail">{error.message}</span>
@@ -413,7 +445,7 @@ export default function McpAppFrame({
     );
   } else if (state.kind === "stopped") {
     body = (
-      <div className="q-mcp-app-note">
+      <div className="q-mcp-app-note" style={{ minHeight: height }}>
         <span>
           {title === null ? t("mcpApp.stopped", { server }) : t("page.stopped", { title })}
         </span>
@@ -450,17 +482,25 @@ export default function McpAppFrame({
     );
   } else {
     body = (
-      <iframe
-        key={loader ? `loader-${attempt}` : `frame-${attempt}`}
-        ref={frame}
-        className="q-mcp-app-frame"
-        title={title === null ? t("mcpApp.title", { server }) : t("page.title", { title })}
-        sandbox={APP_SANDBOX}
-        allow={appAllowAttribute(state.doc.permissions) || undefined}
-        referrerPolicy="no-referrer"
-        style={{ height, colorScheme: theme }}
-        {...(state.url ? { src: state.url } : loader ? { src: loader } : { srcDoc: state.srcdoc })}
-      />
+      <div className="q-mcp-app-stage">
+        {waiting ? <Skeleton shape="block" className="q-mcp-app-wait" /> : null}
+        <iframe
+          key={loader ? `loader-${attempt}` : `frame-${attempt}`}
+          ref={frame}
+          className="q-mcp-app-frame"
+          data-waiting={waiting || undefined}
+          title={title === null ? t("mcpApp.title", { server }) : t("page.title", { title })}
+          sandbox={APP_SANDBOX}
+          allow={appAllowAttribute(state.doc.permissions) || undefined}
+          referrerPolicy="no-referrer"
+          style={{ height, colorScheme: theme }}
+          {...(state.url
+            ? { src: state.url }
+            : loader
+              ? { src: loader }
+              : { srcDoc: state.srcdoc })}
+        />
+      </div>
     );
   }
 
@@ -526,7 +566,7 @@ export function AskBar({ ask, server }: { ask: Ask; server: string }) {
             className="q-mcp-app-ask-more"
             onClick={() => setExpanded((v) => !v)}
           >
-            {expanded ? t("mcpApp.showLess") : t("mcpApp.showAll")}
+            <SwapLabel labels={[t("mcpApp.showAll"), t("mcpApp.showLess")]} on={expanded} />
           </button>
         ) : null}
       </div>

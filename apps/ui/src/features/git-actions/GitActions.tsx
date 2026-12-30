@@ -5,10 +5,11 @@ import {
   ExternalLinkIcon,
   GitCommitHorizontalIcon,
   GitPullRequestIcon,
-  Loader2Icon,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { BusyIcon } from "@/components/common/BusyIcon";
+import { SwapLabel } from "@/components/common/SwapLabel";
 
 import {
   CreatePullRequestDialog,
@@ -16,12 +17,13 @@ import {
   GitDefaultBranchConfirmDialog,
 } from "@/components/shell/lazyDialogs";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
-import { CollapsedLabelTip, Tip } from "@/components/ui/tooltip";
+import { CollapsedLabelTip } from "@/components/ui/tips";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
 import { notifyThreadLinks } from "@/features/forge/threadLinks";
 import { useMissingWorktree } from "@/features/worktrees/missingWorktree";
 import type { GitThreadStatus, ThreadSummary } from "@/gen";
 import { useFormDraft } from "@/hooks/use-form-draft";
+import { setBounded } from "@/lib/boundedMap";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { navigate, openThread, pushToast, useApp } from "@/lib/store/appStore";
 import { stableThreadId } from "@/lib/store/machines";
@@ -73,6 +75,34 @@ import { findOpenPullRequest, useGitRepoState } from "./useGitRepoState";
 /** A chain and the status and forge answer it was decided from. */
 type Pinned = { action: GitChainAction; status: GitThreadStatus; forge: ForgeContext };
 
+/** Every action and step the button can name; it is as wide as the longest. */
+const ACTIONS = [
+  "commit",
+  "commitPush",
+  "commitPushPr",
+  "push",
+  "pushPr",
+  "createPr",
+  "viewPr",
+  "pull",
+] as const satisfies readonly QuickLabel[];
+const STEPS = [
+  "generating_message",
+  "committing",
+  "pushing",
+  "pulling",
+  "creating_branch",
+  "generating_pr",
+  "opening_pr",
+  "checking_pr",
+] as const;
+
+/**
+ * Threads whose folder turned out to be no repository: their header draws no
+ * button that would go away again once the status is read.
+ */
+const notRepositories = new Map<string, true>();
+
 /** A failure stays up long enough to read what finished and what did not. */
 const FAILURE_TOAST_MS = 15_000;
 
@@ -113,6 +143,8 @@ function quickIcon(label: QuickLabel): ReactNode {
  * instead. A clean branch behind its remote offers a fast-forward pull.
  *
  * `showButton` is off on the phone, where the thread menu opens the panel.
+ * `paused` keeps the button in its place, but does nothing, while an approval
+ * waits for its answer.
  */
 export function GitActions(props: GitActionsProps) {
   // Everything it holds (a question, a chain's panel, a pull request being
@@ -123,6 +155,7 @@ export function GitActions(props: GitActionsProps) {
 type GitActionsProps = {
   summary: ThreadSummary;
   showButton: boolean;
+  paused?: boolean;
   panelOpen: boolean;
   onPanelOpenChange: (open: boolean) => void;
   git?: GitActionsApi;
@@ -132,6 +165,7 @@ type GitActionsProps = {
 function ThreadGitActions({
   summary,
   showButton,
+  paused = false,
   panelOpen,
   onPanelOpenChange,
   git: gitOverride,
@@ -158,6 +192,12 @@ function ThreadGitActions({
     forge: forgeApi,
   });
   const { status, statusError, forge, refresh, look } = repoState;
+
+  const notRepository = !status && isNotARepository(statusError);
+  useEffect(() => {
+    if (notRepository) setBounded(notRepositories, thread, true, 200);
+    else if (status) notRepositories.delete(thread);
+  }, [notRepository, status, thread]);
 
   const step = useGitStep(thread);
   const phase = step ?? null;
@@ -539,7 +579,7 @@ function ThreadGitActions({
   };
 
   const onQuick = () => {
-    if (phase !== null) return;
+    if (phase !== null || paused) return;
     if (quick.kind === "run") void runChain(quick.action);
     else if (quick.kind === "view_pr") void openExternalUrl(quick.url);
     else if (quick.kind === "pull") pull();
@@ -567,31 +607,37 @@ function ThreadGitActions({
     }
   };
 
+  const mainLabel = phase !== null ? t(`gitButton.phase.${phase}`) : actionText(quick.label);
+  /** Why pressing it does nothing now, for its tooltip; null while it works. */
+  const idleReason =
+    phase !== null ? null : paused ? t("gitButton.hint.approval") : hintText(quick);
+
   const button = showButton ? (
     <fieldset
       className={cn("q-git-split", phase !== null && "busy")}
       aria-label={t("gitButton.group")}
     >
-      {phase !== null ? (
-        <button type="button" className="q-btn q-git-part main" disabled aria-live="polite">
-          <Loader2Icon className="q-icon s14 animate-spin" strokeWidth={1.5} aria-hidden />
-          <span className="q-clabel">{t(`gitButton.phase.${phase}`)}</span>
+      {/* One button for every state: it keeps its place, its width and the
+          keyboard focus while a chain runs through its steps. */}
+      <CollapsedLabelTip label={mainLabel} reason={idleReason}>
+        <button
+          type="button"
+          className={cn("q-btn q-git-part main", idleReason && "off")}
+          aria-disabled={phase !== null || idleReason !== null || undefined}
+          aria-live={phase !== null ? "polite" : undefined}
+          onClick={onQuick}
+        >
+          {phase !== null ? <BusyIcon /> : quickIcon(quick.label)}
+          <SwapLabel
+            className="q-clabel"
+            labels={[
+              mainLabel,
+              ...ACTIONS.map((label) => actionText(label)),
+              ...STEPS.map((name) => t(`gitButton.phase.${name}`)),
+            ]}
+          />
         </button>
-      ) : quick.kind === "hint" ? (
-        <Tip label={hintText(quick)} type="description">
-          <button type="button" className="q-btn q-git-part main off" aria-disabled="true">
-            {quickIcon(quick.label)}
-            <span className="q-clabel">{actionText(quick.label)}</span>
-          </button>
-        </Tip>
-      ) : (
-        <CollapsedLabelTip label={actionText(quick.label)}>
-          <button type="button" className="q-btn q-git-part main" onClick={onQuick}>
-            {quickIcon(quick.label)}
-            <span className="q-clabel">{actionText(quick.label)}</span>
-          </button>
-        </CollapsedLabelTip>
-      )}
+      </CollapsedLabelTip>
       <Menu
         onOpenChange={(open) => {
           // The menu is where a person looks for the PR, and for what the
@@ -602,7 +648,7 @@ function ThreadGitActions({
         <MenuTrigger
           className="q-btn q-git-part menu"
           aria-label={t("gitButton.options")}
-          disabled={phase !== null}
+          disabled={phase !== null || paused}
         >
           <ChevronDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         </MenuTrigger>
@@ -661,7 +707,10 @@ function ThreadGitActions({
       ? confirmTarget.ahead
       : 0;
 
-  if ((!status && isNotARepository(statusError)) || status?.missing_worktree) return null;
+  const unread = !status && statusError === null;
+  if (notRepository || (unread && notRepositories.has(thread)) || status?.missing_worktree) {
+    return null;
+  }
 
   return (
     <>

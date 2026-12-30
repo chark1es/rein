@@ -116,6 +116,25 @@ function errorKind(error: ProtoError | null): string | null {
   return error ? (clientSource(error)?.kind ?? null) : null;
 }
 
+/**
+ * Whether the computer refuses this device now: "not paired", "revoked" or a
+ * refused hello alike. A computer switched off for the account closes with the
+ * same code and says so by its kind; nothing about this device changed then.
+ * Nor is a browser that was never paired refused: there is no computer yet.
+ * It says nothing about what is kept of the computer: `keptDataAccess` does.
+ */
+export function deviceRefused(
+  link: Pick<ConnectionSnapshot, "status" | "error"> | undefined,
+): boolean {
+  const code = link?.status === "offline" ? link.error?.code : undefined;
+  const kind = errorKind(link?.error ?? null);
+  return (
+    (code === "unauthorized" || code === "forbidden") &&
+    kind !== "relayHostDisabled" &&
+    kind !== "notPaired"
+  );
+}
+
 /** The typed relay reason a transport error carries, if any. */
 function errorReason(error: ProtoError | null): string | null {
   const reason = error ? clientSource(error)?.params?.reason : undefined;

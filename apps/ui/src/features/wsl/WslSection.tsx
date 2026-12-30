@@ -9,12 +9,15 @@
  *
  * Nothing is installed into any WSL distribution until the person clicks.
  */
-import { LoaderCircleIcon, RotateCwIcon } from "lucide-react";
+
+import { RotateCwIcon } from "lucide-react";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { BusyIcon } from "@/components/common/BusyIcon";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Switch } from "@/components/ui/switch";
 import type { DistroInstallState, WslDistroStatus } from "@/lib/platform/wslShell";
 import { cn } from "@/lib/utils";
@@ -104,7 +107,7 @@ function DistroRow({
       </div>
       <div className="ctl">
         {installing ? (
-          <LoaderCircleIcon className="q-icon s14 q-spin q-muted" strokeWidth={1.5} aria-hidden />
+          <BusyIcon className="s14 q-muted" />
         ) : distro.state === "not_installed" ? (
           <button
             type="button"
@@ -198,10 +201,10 @@ export function WslSection() {
               disabled={busy || anyInstalling}
               onClick={() => void installAllWsl()}
             >
-              {anyInstalling ? (
-                <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-              ) : null}
-              {t("wsl.installAll")}
+              <SwapLabel
+                labels={[t("wsl.installAll"), t("wsl.status.installing")]}
+                on={anyInstalling}
+              />
             </button>
           ) : snapshot.available && hasUpdates ? (
             <button

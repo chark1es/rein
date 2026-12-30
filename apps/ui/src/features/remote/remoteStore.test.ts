@@ -54,6 +54,7 @@ import {
   pickMachine,
   refresh,
   refreshActiveAddresses,
+  refreshMachines,
   rejectPairingSas,
   remoteStore,
   removeMachineFromAccount,
@@ -246,6 +247,48 @@ describe("QR pairing", () => {
     );
     expect(host.toasts.some((toast) => toast.title?.includes("Paired with"))).toBe(false);
   });
+});
+
+describe("an account answer asked for before the claim (ADR-297)", () => {
+  it.each(["refresh", "refreshMachines"] as const)(
+    "never says the new computer is not linked (%s)",
+    async (read) => {
+      const client = fakeClient();
+      setConnectClient(client as never);
+      // The account is read while the person types the code of a computer it
+      // does not know yet.
+      remoteStore.setState({ ...remoteStore.getState(), machines: [], linkedSupported: true });
+      const early = Promise.withResolvers<{ supported: boolean; machines: MachineSummary[] }>();
+      client.machines.mockResolvedValueOnce([]);
+      client.linkedMachines.mockReturnValueOnce(early.promise);
+      const reading = read === "refresh" ? refresh() : refreshMachines();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await pairByCode("ABCD-EFGH")).toBe(false);
+
+      const lost: string[] = [];
+      const confirmation = confirmPairingSas();
+      const stop = remoteStore.subscribe(() => {
+        const state = getRemoteState();
+        for (const list of ["machines", "linkedMachines"] as const) {
+          if (!state[list].some((machine) => machine.id === MACHINE.id)) lost.push(list);
+        }
+      });
+      try {
+        // Approved; the read that follows is slow, and the early answer lands first.
+        const after = Promise.withResolvers<{ supported: boolean; machines: MachineSummary[] }>();
+        client.linkedMachines.mockReturnValueOnce(after.promise);
+        handshake(MACHINE.id);
+        await vi.advanceTimersByTimeAsync(2_000);
+        early.resolve({ supported: true, machines: [] });
+        expect(await reading).toBe(true);
+        after.resolve({ supported: true, machines: [MACHINE] });
+        expect(await confirmation).toBe(true);
+      } finally {
+        stop();
+      }
+      expect(lost).toEqual([]);
+    },
+  );
 });
 
 describe("the wait for the host's approval", () => {

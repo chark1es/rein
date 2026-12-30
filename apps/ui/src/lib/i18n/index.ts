@@ -5,14 +5,14 @@ import { initReactI18next } from "react-i18next";
 import enCommon from "./locales/en/common.json";
 import enShell from "./locales/en/shell.json";
 import enSidebar from "./locales/en/sidebar.json";
-import enThread from "./locales/en/thread.json";
+import enThreadShell from "./locales/en/threadShell.json";
 
 /**
  * UI translations.
  *
  * English is the source language, so a missing key in any other language falls
  * back to the English text, never to the raw key. Only the four startup
- * namespaces (`common`, `shell`, `sidebar`, `thread`) ship in the startup
+ * namespaces (`common`, `shell`, `sidebar`, `threadShell`) ship in the startup
  * bundle; every other English namespace and every non-English catalogue loads
  * on demand when its screen opens or when the person picks that language.
  *
@@ -48,14 +48,19 @@ export const NAMESPACES = [
   "ssh",
   "sync",
   "thread",
+  "threadShell",
   "usage",
   "welcome",
   "workflows",
 ] as const;
 export type Namespace = (typeof NAMESPACES)[number];
 
-/** Namespaces bundled at startup for first paint (shell, sidebar, thread frame). */
-export const STARTUP_NAMESPACES = ["common", "shell", "sidebar", "thread"] as const;
+/**
+ * Namespaces bundled at startup for first paint. `threadShell` is what is said
+ * about a thread without its view: states, refusals, approvals, the frame of a
+ * thread on its way. The rest of the view's texts are in `thread` and load with it.
+ */
+export const STARTUP_NAMESPACES = ["common", "shell", "sidebar", "threadShell"] as const;
 export type StartupNamespace = (typeof STARTUP_NAMESPACES)[number];
 
 export const DEFAULT_LOCALE: Locale = "en";
@@ -76,7 +81,7 @@ export const englishResources = {
   common: enCommon,
   shell: enShell,
   sidebar: enSidebar,
-  thread: enThread,
+  threadShell: enThreadShell,
 } as const;
 
 const STORAGE_KEY = "rein.locale";
@@ -91,7 +96,7 @@ const catalogueLoaders = import.meta.glob<{ default: ResourceLanguage[string] }>
   "!./locales/en/common.json",
   "!./locales/en/shell.json",
   "!./locales/en/sidebar.json",
-  "!./locales/en/thread.json",
+  "!./locales/en/threadShell.json",
 ]);
 
 /**
@@ -393,40 +398,60 @@ export function formatNumber(value: number, options?: Intl.NumberFormatOptions):
   return numberFormat(activeLocale(), options).format(value);
 }
 
+/** How long the device's time zone is taken as read; reading it builds a formatter. */
+const ZONE_FOR_MS = 60_000;
+let zone = { name: "", offset: 0, readAt: Number.NEGATIVE_INFINITY };
+
+/** The device's time zone now: it can change while the app is open. */
+function deviceZone(): string {
+  const now = Date.now();
+  const offset = new Date(now).getTimezoneOffset();
+  const age = now - zone.readAt;
+  if (age < 0 || age > ZONE_FOR_MS || offset !== zone.offset) {
+    zone = { name: new Intl.DateTimeFormat().resolvedOptions().timeZone, offset, readAt: now };
+  }
+  return zone.name;
+}
+
+/**
+ * Date formatters by language, time zone and options, for the same reason as
+ * {@link numberFormats}. A formatter keeps the zone it was built in, so the
+ * device's own is in the key: after a flight, times read in the new one.
+ */
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+
+function dateFormat(locale: Locale, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const key = `${locale}\u0000${deviceZone()}\u0000${JSON.stringify(options)}`;
+  let format = dateFormats.get(key);
+  if (!format) {
+    format = new Intl.DateTimeFormat(locale, options);
+    dateFormats.set(key, format);
+  }
+  return format;
+}
+
+const relativeFormats = new Map<string, Intl.RelativeTimeFormat>();
+
+export function relativeFormat(
+  locale: Locale,
+  options: Intl.RelativeTimeFormatOptions,
+): Intl.RelativeTimeFormat {
+  const key = `${locale}\u0000${JSON.stringify(options)}`;
+  let format = relativeFormats.get(key);
+  if (!format) {
+    format = new Intl.RelativeTimeFormat(locale, options);
+    relativeFormats.set(key, format);
+  }
+  return format;
+}
+
 export function formatDateTime(
   value: Date | number | string,
   options: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" },
 ): string {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  return new Intl.DateTimeFormat(activeLocale(), options).format(date);
-}
-
-const RELATIVE_STEPS: Array<[Intl.RelativeTimeFormatUnit, number]> = [
-  ["second", 60],
-  ["minute", 60],
-  ["hour", 24],
-  ["day", 7],
-  ["week", 4.34524],
-  ["month", 12],
-  ["year", Number.POSITIVE_INFINITY],
-];
-
-/** "3 minutes ago" / "in 2 hours", in the active language. */
-export function formatRelativeTime(
-  value: Date | number | string,
-  now: number = Date.now(),
-  options: Intl.RelativeTimeFormatOptions = { numeric: "auto" },
-): string {
-  const time = value instanceof Date ? value.getTime() : new Date(value).getTime();
-  if (Number.isNaN(time)) return "";
-  let delta = (time - now) / 1000;
-  const format = new Intl.RelativeTimeFormat(activeLocale(), options);
-  for (const [unit, size] of RELATIVE_STEPS) {
-    if (Math.abs(delta) < size) return format.format(Math.round(delta), unit);
-    delta /= size;
-  }
-  return format.format(Math.round(delta), "year");
+  return dateFormat(activeLocale(), options).format(date);
 }
 
 const AGE_STEPS: Array<[number, "minute" | "hour" | "day"]> = [
@@ -454,103 +479,10 @@ export function formatAge(value: Date | number | string, now: number = Date.now(
       });
     }
   }
-  return new Intl.RelativeTimeFormat(activeLocale(), { numeric: "auto" }).format(0, "second");
-}
-
-/**
- * A length of time as hours, minutes and seconds in the active language
- * ("2 hr 30 min" / "2小时30分钟"). The largest two non-zero units are shown.
- */
-export function formatDuration(ms: number): string {
-  const total = Number.isFinite(ms) && ms > 0 ? Math.round(ms / 1000) : 0;
-  const parts: Array<[number, "hour" | "minute" | "second"]> = [
-    [Math.floor(total / 3600), "hour"],
-    [Math.floor((total % 3600) / 60), "minute"],
-    [total % 60, "second"],
-  ];
-  const shown = parts.filter(([amount]) => amount > 0).slice(0, 2);
-  const picked = shown.length ? shown : [[0, "second"] as const];
-  // Intl's short units put a space before each Japanese unit and none after
-  // it ("6 時間30 分"); Japanese takes its unit words from CLOCK_UNITS instead.
-  if (activeLocale() === "ja") {
-    return picked.map(([amount, unit]) => formatClockUnit(amount, unit)).join("");
-  }
-  const units = picked.map(([amount, unit]) =>
-    formatNumber(amount, { style: "unit", unit, unitDisplay: "short" }),
-  );
-  return new Intl.ListFormat(activeLocale(), { style: "narrow", type: "unit" }).format(units);
+  return relativeFormat(activeLocale(), { numeric: "auto" }).format(0, "second");
 }
 
 export type ClockUnit = "millisecond" | "second" | "minute" | "hour" | "day";
-
-/**
- * How Chinese and Japanese write a clock figure's units: the unit word sits
- * right after the number, with no space on either side ("2分05秒",
- * "1時間30分"). Intl's narrow units fall back to Latin letters in Japanese
- * ("2m05s") and its short units add a space before each unit ("2 分05 秒"),
- * so these languages take their units from here. Every other language uses
- * Intl's narrow units ("2m 05s", "2min 05s"). A setting in code, not in the
- * catalogue, so a translated value can never change how the code reads it.
- */
-const CLOCK_UNITS: Partial<Record<Locale, Record<ClockUnit, string>>> = {
-  "zh-CN": { millisecond: "毫秒", second: "秒", minute: "分", hour: "小时", day: "天" },
-  ja: { millisecond: "ミリ秒", second: "秒", minute: "分", hour: "時間", day: "日" },
-};
-
-/**
- * One amount of a clock unit in the active language: "450ms", "1.7s" in
- * English, "450毫秒" in Chinese, "1.7秒" in Japanese.
- */
-export function formatClockUnit(
-  value: number,
-  unit: ClockUnit,
-  options: Intl.NumberFormatOptions = {},
-): string {
-  const words = CLOCK_UNITS[activeLocale()];
-  if (words) return `${formatNumber(value, options)}${words[unit]}`;
-  return formatNumber(value, { ...options, style: "unit", unit, unitDisplay: "narrow" });
-}
-
-/**
- * A length of time for a ticking figure or a table cell, as at most two units
- * with the second padded so the width holds: "9s", "2m 05s", "1h 30m" in
- * English, "2分05秒" and "1小时30分" in Chinese, "1時間30分" in Japanese.
- */
-export function formatClock(seconds: number): string {
-  const total = Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds) : 0;
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const rest = total % 60;
-  const pad = { minimumIntegerDigits: 2 };
-  const pair = (major: string, minor: string) =>
-    CLOCK_UNITS[activeLocale()] ? `${major}${minor}` : formatList([major, minor], "unit", "narrow");
-  if (hours > 0) {
-    return pair(formatClockUnit(hours, "hour"), formatClockUnit(minutes, "minute", pad));
-  }
-  if (minutes > 0) {
-    return pair(formatClockUnit(minutes, "minute"), formatClockUnit(rest, "second", pad));
-  }
-  return formatClockUnit(rest, "second");
-}
-
-/**
- * How long until a far-off moment, coarse enough for a clock that ticks every
- * half minute: whole minutes under an hour ("14m"), hours and minutes under a
- * day ("2h 14m"), then days and hours ("4d 6h", "4天6小时", "4日6時間").
- */
-export function formatCountdown(seconds: number): string {
-  const total = Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : 0;
-  if (total < 3600) return formatClockUnit(Math.max(1, Math.ceil(total / 60)), "minute");
-  if (total < 86_400) return formatClock(total);
-  const days = Math.floor(total / 86_400);
-  const hours = Math.floor((total % 86_400) / 3600);
-  const major = formatClockUnit(days, "day");
-  if (hours === 0) return major;
-  const minor = formatClockUnit(hours, "hour");
-  return CLOCK_UNITS[activeLocale()]
-    ? `${major}${minor}`
-    : formatList([major, minor], "unit", "narrow");
-}
 
 /**
  * A list joined the way the active language joins one ("a, b and c").

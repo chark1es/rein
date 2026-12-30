@@ -527,6 +527,9 @@ struct PendingOpen {
     mode: OpenMode,
     previous: Option<[u8; TOKEN_LEN]>,
     ticket: ResumeTicket,
+    /// Only a ticketless first flight that has yet to prove its channel
+    /// may give up a place. Smaller numbers arrived earlier.
+    evictable_order: Option<u64>,
     waiters: usize,
 }
 
@@ -597,6 +600,7 @@ pub struct SecureService {
     sessions: Mutex<HashMap<SessionId, Arc<SessionEndpoint>>>,
     /// Bounded table of in-flight new engines awaiting proof.
     pending: Mutex<HashMap<SessionId, PendingOpen>>,
+    next_reservation: std::sync::atomic::AtomicU64,
     next_path: AtomicU32,
     started: Instant,
     /// Timer wake-ups across every path task, for diagnostics and tests.
@@ -621,6 +625,7 @@ impl SecureService {
             psk_consumed_hook: RwLock::new(None),
             sessions: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            next_reservation: std::sync::atomic::AtomicU64::new(0),
             next_path: AtomicU32::new(1),
             started: Instant::now(),
             timer_wakes: std::sync::atomic::AtomicU64::new(0),
@@ -636,6 +641,7 @@ impl SecureService {
         device: [u8; KEY_LEN],
         mode: OpenMode,
         previous: Option<[u8; TOKEN_LEN]>,
+        proven: bool,
         pending: &mut HashMap<SessionId, PendingOpen>,
     ) -> Result<Reservation, RejectReason> {
         let ticket = if let Some(entry) = pending.get_mut(&session_id) {
@@ -643,15 +649,31 @@ impl SecureService {
                 return Err(RejectReason::BadHandshake);
             }
             entry.waiters += 1;
+            if proven {
+                entry.evictable_order = None;
+            }
             entry.ticket
         } else {
-            if pending.values().filter(|p| p.device == device).count()
-                >= self.options.max_detached_per_device.max(1)
-            {
-                return Err(RejectReason::BadHandshake);
-            }
+            let own = pending.values().filter(|p| p.device == device);
+            let evict = if own.clone().count() >= self.options.max_detached_per_device.max(1) {
+                // Message 1 alone can never push out a real dial. At capacity
+                // answer it with the two-round-trip handshake instead.
+                if !proven {
+                    return Err(RejectReason::Busy);
+                }
+                let (_, id) = own
+                    .filter_map(|p| Some((p.evictable_order?, p.ticket.session_id)))
+                    .min_by_key(|(order, _)| *order)
+                    .ok_or(RejectReason::Busy)?;
+                Some(id)
+            } else {
+                None
+            };
             let mut token = [0; TOKEN_LEN];
             getrandom::fill(&mut token).map_err(|_| RejectReason::BadHandshake)?;
+            if let Some(id) = evict {
+                pending.remove(&id);
+            }
             let ticket = ResumeTicket { session_id, token };
             pending.insert(
                 session_id,
@@ -660,6 +682,8 @@ impl SecureService {
                     mode,
                     previous,
                     ticket,
+                    evictable_order: (!proven && previous.is_none())
+                        .then(|| self.next_reservation.fetch_add(1, Ordering::Relaxed)),
                     waiters: 1,
                 },
             );
@@ -736,6 +760,29 @@ impl SecureService {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .revoke(key);
+        self.close_device_sessions(key);
+    }
+
+    /// Ends a grant and its sessions without reporting an explicit removal.
+    pub fn unpair(&self, key: [u8; KEY_LEN]) {
+        let mut policy = self.policy.write().unwrap_or_else(|e| e.into_inner());
+        if !policy.is_allowed(&key) && !policy.is_revoked(&key) {
+            return;
+        }
+        policy.unpair(key);
+        drop(policy);
+        self.close_device_sessions(key);
+    }
+
+    /// Whether a person removed this device since its last pairing.
+    pub fn is_revoked(&self, key: &[u8; KEY_LEN]) -> bool {
+        self.policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_revoked(key)
+    }
+
+    fn close_device_sessions(&self, key: [u8; KEY_LEN]) {
         self.persist_allowlist();
         let mut sessions = self
             .sessions
@@ -1050,12 +1097,10 @@ impl SecureService {
             self.options.handshake_timeout
         };
         let deadline = Instant::now() + initial_wait;
-        let prepared = tokio::time::timeout_at(
-            deadline,
-            self.prepare_open(link, origin, initial_packet),
-        )
-        .await
-        .map_err(|_| SecureError::Link("handshake timed out".into()))??;
+        let prepared =
+            tokio::time::timeout_at(deadline, self.prepare_open(link, origin, initial_packet))
+                .await
+                .map_err(|_| SecureError::Link("handshake timed out".into()))??;
 
         // Only a known device on a relay can reach this longer wait. A
         // Welcome behind a sibling's replay can take most of the browser's
@@ -1131,25 +1176,40 @@ impl SecureService {
             None
         };
 
-        let mut legacy_mark = None;
-        let (token, recv_next, send_next, mode, one_rtt, open_inflates) = match piggybacked_open {
-            Some(Control::Open {
-                token,
-                recv_next,
-                send_next,
-                mode,
-            }) => {
-                // Re-read the policy afresh: a revoke that landed during the
-                // handshake must not be missed.
-                if let Err(reason) = self.policy_snapshot().authorize(&device, false) {
-                    let _ = reject(&mut *link, session_id, reason).await;
-                    return Err(SecureError::Rejected(reason));
-                }
-                (token, recv_next, send_next, mode, true, None)
+        // At capacity, ask for proof using the same empty handshake
+        // response as an older daemon. A replay cannot answer it. Recheck
+        // the table under the sessions lock when the encrypted Open arrives.
+        let quick = if let Some(Control::Open {
+            token,
+            recv_next,
+            send_next,
+            mode,
+        }) = piggybacked_open
+        {
+            if let Err(reason) = self.policy_snapshot().authorize(&device, false) {
+                let _ = reject(&mut *link, session_id, reason).await;
+                return Err(SecureError::Rejected(reason));
             }
-            _ => {
-                // 2.7.0 client or `IKpsk2` pairing: finish the handshake with
-                // an empty message 2 payload, then read the encrypted `Open`.
+            match self.plan_open(
+                session_id,
+                device,
+                token,
+                (recv_next, send_next),
+                mode,
+                false,
+            ) {
+                Err(RejectReason::Busy) => None,
+                planned => Some((mode, planned)),
+            }
+        } else {
+            None
+        };
+
+        let mut legacy_mark = None;
+        let (mode, planned, one_rtt, open_inflates) = match quick {
+            Some((mode, planned)) => (mode, planned, true, None),
+            None => {
+                // 2.7.0 client, IKpsk2 pairing, or proof before reservation.
                 // Read before the answer leaves: the client takes its
                 // positions only after it arrives.
                 legacy_mark = self.legacy_mark(&session_id, &device);
@@ -1222,18 +1282,18 @@ impl SecureService {
                         return Err(SecureError::Rejected(reason));
                     }
                 }
-                (
+                let planned = self.plan_open(
+                    session_id,
+                    device,
                     token,
-                    recv_next,
-                    send_next,
+                    (recv_next, send_next),
                     mode,
-                    false,
-                    Some(record.inflates),
-                )
+                    true,
+                );
+                (mode, planned, false, Some(record.inflates))
             }
         };
 
-        let planned = self.plan_open(session_id, device, token, recv_next, send_next, mode);
         let (mut plan, welcome, ack, bits) = match planned {
             Ok(plan) => plan,
             Err(reason) => {
@@ -1279,9 +1339,9 @@ impl SecureService {
         session_id: SessionId,
         device: [u8; KEY_LEN],
         presented: Option<[u8; TOKEN_LEN]>,
-        recv_next: u64,
-        send_next: u64,
+        (recv_next, send_next): (u64, u64),
         mode: OpenMode,
+        proven: bool,
     ) -> Result<(OpenPlan, Control, u64, u32), RejectReason> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         self.evict_stale(&mut sessions, self.now_ms());
@@ -1290,12 +1350,14 @@ impl SecureService {
         // either proof can win, including when the first socket was lost.
         use subtle::ConstantTimeEq as _;
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let (mode, previous) = match (mode, presented, pending.get(&session_id)) {
+        let (mode, previous) = match (mode, presented, pending.get_mut(&session_id)) {
             (OpenMode::Continuing(id), Some(token), Some(entry))
                 if entry.device == device
                     && entry.mode == OpenMode::Fresh(id)
                     && bool::from(entry.ticket.token.ct_eq(&token)) =>
             {
+                // A sibling presented the newly issued ticket.
+                entry.evictable_order = None;
                 (entry.mode, entry.previous)
             }
             _ => (mode, presented),
@@ -1325,7 +1387,7 @@ impl SecureService {
         // Rotate on takeover. Even a delayed Fresh from the previous engine
         // can then neither reclaim the session nor reset the new window.
         let reservation = replace
-            .then(|| self.reserve(session_id, device, mode, previous, &mut pending))
+            .then(|| self.reserve(session_id, device, mode, previous, proven, &mut pending))
             .transpose()?;
         let ticket = match &reservation {
             Some(r) => r.ticket,
@@ -3373,6 +3435,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn too_many_pending_opens_is_busy_until_a_reservation_drops() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let key = device.public().noise_public;
+        let reserve = |id, ticket, proven| {
+            service.reserve(
+                [id; SESSION_ID_LEN],
+                key,
+                OpenMode::Legacy,
+                ticket,
+                proven,
+                &mut service.pending.lock().unwrap(),
+            )
+        };
+        let mut held: Vec<_> = (0..service.options().max_detached_per_device)
+            .map(|id| {
+                if id == 0 {
+                    reserve(0, Some([7; TOKEN_LEN]), false).unwrap()
+                } else {
+                    reserve(id as u8, None, true).unwrap()
+                }
+            })
+            .collect();
+        assert!(matches!(reserve(99, None, true), Err(RejectReason::Busy)));
+        held.pop();
+        assert!(reserve(99, None, true).is_ok());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_detached_cap_applies_when_a_path_detaches() {
         let device = DeviceIdentity::generate().unwrap();
@@ -3767,11 +3858,12 @@ mod tests {
                 }
                 let mut delivered = 0;
                 while delivered < 240 {
-                    let packet = tokio::time::timeout(Duration::from_millis(200), client_link.recv_packet())
-                        .await
-                        .expect("the stream must not wait for a retransmit")
-                        .unwrap()
-                        .unwrap();
+                    let packet =
+                        tokio::time::timeout(Duration::from_millis(200), client_link.recv_packet())
+                            .await
+                            .expect("the stream must not wait for a retransmit")
+                            .unwrap()
+                            .unwrap();
                     for effect in engine.on_packet(path, &packet, 50).unwrap() {
                         match effect {
                             Effect::Frame(frame) => {
@@ -4832,6 +4924,90 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn restart_while_daemon_streams() {
             restart(false).await;
+        }
+
+        /// Open until the server has replied, but leave the proof unsent.
+        async fn hold_first_flight(
+            service: &Arc<SecureService>,
+            mut config: EngineConfig,
+            id: u8,
+        ) -> Dial {
+            config.session_id = [id; SESSION_ID_LEN];
+            let mut engine = TransportEngine::new(config).unwrap();
+            let path = candidate(&mut engine, TransportPathKind::Direct);
+            let mut dial = Dial::open(
+                service,
+                path,
+                engine.prepare_upgrade_handshake(path, 0).unwrap(),
+            );
+            let _reply = dial.read().await;
+            dial
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_proven_open_displaces_only_the_oldest_unproved_ticketless_reservation() {
+            let (service, config) = setup();
+            let cap = service.options().max_detached_per_device;
+            let mut parked = Vec::new();
+            for i in 0..cap {
+                parked.push(hold_first_flight(&service, config.clone(), i as u8).await);
+            }
+            let mut engine = TransportEngine::new(config).unwrap();
+            let path = candidate(&mut engine, TransportPathKind::Direct);
+            let mut real = Dial::open(
+                &service,
+                path,
+                engine.prepare_upgrade_handshake(path, 0).unwrap(),
+            );
+            let reply = real.read().await;
+            let open = engine.on_packet(path, &reply, 1).unwrap();
+            assert!(engine.ticket().is_none(), "must prove the channel first");
+            assert_eq!(service.pending.lock().unwrap().len(), cap);
+            real.forward(open);
+            let AcceptOutcome::New(handle) = (&mut real.accept).await.unwrap().unwrap() else {
+                panic!("the proven dial should get a place");
+            };
+            let welcome = real.read().await;
+            engine.on_packet(path, &welcome, 2).unwrap();
+            assert_eq!(engine.ticket(), Some(handle.ticket));
+            let pending = service.pending.lock().unwrap();
+            assert_eq!(pending.len(), cap - 1);
+            assert!(!pending.contains_key(&[0; SESSION_ID_LEN]));
+            assert!(pending.contains_key(&[1; SESSION_ID_LEN]));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn repeated_first_packets_cannot_displace_a_real_dial_waiting_for_proof() {
+            let (service, config) = setup();
+            let mut engine = TransportEngine::new(config.clone()).unwrap();
+            let path = candidate(&mut engine, TransportPathKind::Direct);
+            let mut real = Dial::open(
+                &service,
+                path,
+                engine.prepare_upgrade_handshake(path, 0).unwrap(),
+            );
+            let reply = real.read().await;
+            let mut parked = Vec::new();
+            for i in 1..service.options().max_detached_per_device {
+                parked.push(hold_first_flight(&service, config.clone(), i as u8).await);
+            }
+            let mut other = config;
+            other.session_id = [33; SESSION_ID_LEN];
+            let mut other = TransportEngine::new(other).unwrap();
+            let id = candidate(&mut other, TransportPathKind::Direct);
+            let first = other.prepare_upgrade_handshake(id, 0).unwrap();
+            for _ in 0..2 {
+                let mut dial = Dial::open(&service, id, first.clone());
+                let _reply = dial.read().await;
+                parked.push(dial);
+                assert!(service.pending.lock().unwrap().contains_key(&ID));
+            }
+            assert_eq!(service.session_count(), 0);
+            real.forward(engine.on_packet(path, &reply, 1).unwrap());
+            assert!(matches!(
+                real.accept.await.unwrap().unwrap(),
+                AcceptOutcome::New(_)
+            ));
         }
 
         #[tokio::test(start_paused = true)]

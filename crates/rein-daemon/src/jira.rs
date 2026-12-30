@@ -118,6 +118,18 @@ impl JiraService {
         Ok(account)
     }
 
+    // Keep removal, reconnection and a project switch outside the send.
+    pub(crate) fn with_current<T>(
+        &self,
+        account: &JiraAccount,
+        project: Option<&JiraProjectBinding>,
+        send: impl FnOnce(bool) -> T,
+    ) -> T {
+        let accounts = self.accounts.read().unwrap_or_else(|e| e.into_inner());
+        let mappings = self.bindings.read().unwrap_or_else(|e| e.into_inner());
+        send(accounts.contains(account) && project.is_none_or(|p| mappings.contains(p)))
+    }
+
     /// Forgets a connection, its token and every binding that used it.
     pub fn remove(&self, account_id: &str) -> Result<()> {
         {
@@ -367,7 +379,7 @@ impl JiraService {
         Ok(())
     }
 
-    fn binding(&self, project_id: &str) -> Result<JiraProjectBinding> {
+    pub(crate) fn binding(&self, project_id: &str) -> Result<JiraProjectBinding> {
         self.bindings()
             .into_iter()
             .find(|binding| binding.project_id == project_id)
@@ -584,6 +596,10 @@ mod tests {
         let server = MockServer::start().await;
         let data = tempfile::tempdir().unwrap();
         let (service, account) = bound(&server, data.path()).await;
+        let generation = service.list_accounts().remove(0);
+        assert!(service.with_current(&generation, None, |current| current));
+        service.accounts.write().unwrap()[0].created_at += chrono::Duration::seconds(1);
+        assert!(!service.with_current(&generation, None, |current| current));
         let site = "https://acme.atlassian.net";
         for named in [None, Some(account.as_str())] {
             let found = service.account_for_site(named, site).unwrap();

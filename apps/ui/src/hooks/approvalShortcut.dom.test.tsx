@@ -1,0 +1,285 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+const answerApproval = vi.hoisted(() => vi.fn(async () => true));
+vi.mock("@/lib/answerApproval", async (original) => ({
+  ...(await original<typeof import("@/lib/answerApproval")>()),
+  answerApproval,
+}));
+// It asks the computer for its snooze options once the connection is up.
+vi.mock("@/features/threads/lifecycleSettings", async (original) => ({
+  ...(await original<typeof import("@/features/threads/lifecycleSettings")>()),
+  useLifecycleSettingsLoader: () => undefined,
+}));
+// The answer fields load lazily in the app; here they are there at once.
+vi.mock("@/components/thread/lazyAnswers", async () => ({
+  ...(await import("@/components/thread/ApprovalAnswer")),
+}));
+
+import { ApprovalCard } from "@/components/thread/ApprovalCard";
+import { focusOnOpen } from "@/features/composer/autofocus";
+import { closeThreadFind, openThreadFind } from "@/features/threadFind/store";
+import type { HostSummary, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
+import { approvalDrafts } from "@/lib/sideDrafts";
+import { getState, store } from "@/lib/store/appStore";
+import { type ApprovalItem, createThreadLog, type ThreadLog } from "@/lib/store/projection";
+import { installPopupStubs } from "@/test/popups";
+import { useKeyboardShortcuts } from "./use-keyboard-shortcuts";
+
+await ensureNamespaces(["thread"]);
+
+const initial = getState();
+const approve = { key: "Enter", code: "Enter", ctrlKey: true };
+const deny = { key: "Backspace", code: "Backspace", ctrlKey: true };
+
+const item = (approvalKind: ApprovalItem["approvalKind"]): ApprovalItem => ({
+  kind: "approval",
+  itemId: "i",
+  approvalId: "ap",
+  approvalKind,
+  prompt: "rm -rf build",
+  options: [],
+});
+
+/** Opens t1 with `approval` waiting in it, or with none. */
+function seed(approval: ApprovalItem | null, log: Partial<ThreadLog> = {}): void {
+  const turn = {
+    id: "turn",
+    startedAt: "",
+    status: "running" as const,
+    usage: null,
+    changes: null,
+  };
+  act(() =>
+    store.setState({
+      ...getState(),
+      connection: { ...getState().connection, status: "online" },
+      hosts: { host: { host_id: "host", name: "atlas", online: true } as HostSummary },
+      threads: {
+        t1: {
+          thread_id: "t1",
+          host: "host",
+          harness: "claude_code",
+          title: "T",
+          workspace_path: "/w",
+          waits: [],
+        } as unknown as ThreadSummary,
+      },
+      logs: {
+        t1: {
+          ...createThreadLog(),
+          loaded: true,
+          turns: [{ ...turn, items: approval ? [approval] : [] }],
+          ...log,
+        },
+      },
+      ui: {
+        ...getState().ui,
+        route: { kind: "thread", threadId: "t1" },
+        newThreadOpen: false,
+        paletteOpen: false,
+        shortcutsOpen: false,
+      },
+    }),
+  );
+}
+const setUi = (ui: Partial<ReturnType<typeof getState>["ui"]>) =>
+  act(() => store.setState({ ...getState(), ui: { ...getState().ui, ...ui } }));
+
+/** The open thread's card and message box, and what may be on the page beside them. */
+function Page({ box = "one" }: { box?: string }) {
+  useKeyboardShortcuts();
+  return (
+    <main>
+      <ApprovalCard threadId="t1" />
+      <fieldset data-composer-thread="t1">
+        <textarea key={box} aria-label="message" />
+        <button type="button">Remove chip</button>
+      </fieldset>
+      <input aria-label="find" />
+      {/* biome-ignore lint/a11y/useSemanticElements: the code editor's field is a div, as this one */}
+      <div role="textbox" tabIndex={0} aria-label="editor" />
+      <div className="terminal-surface">
+        <button type="button" aria-label="shell" />
+      </div>
+    </main>
+  );
+}
+const message = () => screen.getByLabelText<HTMLTextAreaElement>("message");
+
+/** Presses a chord wherever the focus is, as a keyboard does. */
+const press = (chord: typeof approve) =>
+  fireEvent.keyDown(document.activeElement ?? document.body, chord);
+
+beforeAll(installPopupStubs);
+beforeEach(() => answerApproval.mockClear());
+afterEach(() => {
+  cleanup();
+  closeThreadFind();
+  approvalDrafts.write(["host", "t1", "ap"], null);
+  store.setState(initial);
+  document.body.innerHTML = "";
+  vi.unstubAllGlobals();
+});
+
+describe("the approve and deny shortcuts", () => {
+  it("answer the approval on screen, from nowhere or from a button", () => {
+    seed(item("command"));
+    render(<Page />);
+    press(approve);
+    expect(answerApproval).toHaveBeenLastCalledWith("t1", "ap", "approve");
+    screen.getByRole("button", { name: "Remove chip" }).focus();
+    press(deny);
+    expect(answerApproval).toHaveBeenLastCalledWith("t1", "ap", "deny");
+    expect(answerApproval).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["message", "find", "editor", "shell"])(
+    "never act from a field (%s), empty as it is",
+    (label) => {
+      seed(item("command"));
+      render(<Page />);
+      screen.getByLabelText(label).focus();
+      press(approve);
+      press(deny);
+      expect(answerApproval).not.toHaveBeenCalled();
+    },
+  );
+
+  it("never act from an empty box that was typed in before its pane was drawn again", () => {
+    seed(item("command"));
+    const view = render(<Page box="before" />);
+    fireEvent.change(message(), { target: { value: "words" } });
+    fireEvent.change(message(), { target: { value: "" } });
+    // The right panel is maximized and restored: a new box, with no past.
+    view.rerender(<Page box="after" />);
+    message().focus();
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+  });
+
+  it("never act under a draft, whatever in it has the focus", () => {
+    seed(item("command"));
+    render(<Page />);
+    setUi({ newThreadOpen: true });
+    screen.getByRole("button", { name: "Remove chip" }).focus();
+    press(approve);
+    press(deny);
+    expect(answerApproval).not.toHaveBeenCalled();
+  });
+
+  it("neither deny a plan nor send its feedback from the find bar", () => {
+    seed(item("plan"));
+    render(<Page />);
+    const feedback = screen.getByRole("textbox", { name: "What should change? (optional)" });
+    fireEvent.change(feedback, { target: { value: "shorter" } });
+    act(() => openThreadFind("t1"));
+    screen.getByLabelText("find").focus();
+    // Not taken either: the browser deletes the word.
+    expect(press(deny)).toBe(true);
+    // Nor with the focus out of the bar while it is open.
+    act(() => (document.activeElement as HTMLElement).blur());
+    press(deny);
+    expect(answerApproval).not.toHaveBeenCalled();
+    act(() => closeThreadFind());
+    press(deny);
+    expect(answerApproval).toHaveBeenCalledTimes(1);
+  });
+
+  it("leave a plan's feedback its own key", () => {
+    seed(item("plan"));
+    render(<Page />);
+    const feedback = screen.getByRole("textbox", { name: "What should change? (optional)" });
+    feedback.focus();
+    fireEvent.change(feedback, { target: { value: "shorter" } });
+    press(deny);
+    expect(answerApproval).not.toHaveBeenCalled();
+    press({ key: "Enter", code: "Enter", ctrlKey: true });
+    expect(answerApproval).toHaveBeenCalledExactlyOnceWith("t1", "ap", "deny", "shorter");
+  });
+
+  it.each([
+    ['<div role="dialog" aria-modal="true"></div>'],
+    ['<div role="dialog" data-open></div>'],
+    ['<div role="menu" data-open></div>'],
+    ['<div role="listbox" data-open></div>'],
+  ])("never act under an open layer: %s", (layer) => {
+    seed(item("command"));
+    render(<Page />);
+    document.body.insertAdjacentHTML("beforeend", layer);
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Partial<ThreadLog>]>([
+    ["is being answered", { approvals: { ap: { status: "sending" } } }],
+    ["was answered", { approvals: { ap: { status: "resolved" } } }],
+    ["is a saved copy", { cached: true }],
+  ])("never act on a card that %s", (_, log) => {
+    seed(item("command"), log);
+    render(<Page />);
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+  });
+
+  it("never act on a card that is not on screen, or cannot be answered now", () => {
+    seed(item("command"));
+    const view = render(<Page />);
+    view.container.querySelector("main")?.setAttribute("inert", "");
+    press(approve);
+    view.container.querySelector("main")?.removeAttribute("inert");
+    act(() =>
+      store.setState({
+        ...getState(),
+        connection: { ...getState().connection, status: "offline" },
+      }),
+    );
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+  });
+});
+
+describe("Escape in the message box", () => {
+  it("hands the keyboard to an approval that waits", () => {
+    seed(item("command"));
+    render(<Page />);
+    message().focus();
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+    fireEvent.keyDown(message(), { key: "Escape" });
+    expect(document.activeElement).toBe(document.body);
+    press(approve);
+    expect(answerApproval).toHaveBeenCalledTimes(1);
+  });
+
+  it("changes nothing with no approval waiting, nor in a field that is not the thread's", () => {
+    seed(null);
+    render(<Page />);
+    message().focus();
+    fireEvent.keyDown(message(), { key: "Escape" });
+    expect(document.activeElement).toBe(message());
+    seed(item("command"));
+    screen.getByLabelText("find").focus();
+    fireEvent.keyDown(screen.getByLabelText("find"), { key: "Escape" });
+    expect(document.activeElement).toBe(screen.getByLabelText("find"));
+  });
+});
+
+it("answers from a thread that was only opened, whose caret rein put in the box", () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(pointer: fine)",
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  }));
+  seed(null);
+  render(<Page />);
+  fireEvent.pointerDown(document.body);
+  focusOnOpen(message);
+  expect(document.activeElement).toBe(message());
+  seed(item("command"));
+  expect(document.activeElement).toBe(document.body);
+  press(approve);
+  expect(answerApproval).toHaveBeenCalledExactlyOnceWith("t1", "ap", "approve");
+});

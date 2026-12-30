@@ -67,6 +67,10 @@ impl GitChangeSet {
 /// The state of a thread workspace as `git` reports it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct GitThreadStatus {
+    /// The full commit at confirmation, empty on an unborn branch. Absent on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub head_commit: Option<String>,
     /// Checked-out branch; `None` for a detached `HEAD`.
     pub branch: Option<String>,
     /// Upstream branch (`origin/main`), when the branch has one.
@@ -223,6 +227,10 @@ pub struct GitSettings {
 /// own case.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct GitTarget {
+    /// The full commit at confirmation, empty on an unborn branch. Absent on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub head_commit: Option<String>,
     /// The branch that must be checked out.
     pub branch: String,
     /// The remote a push must go to; `None` when the chain does not push, so
@@ -362,6 +370,10 @@ pub struct GitPushResult {
     #[serde(rename = "upstream")]
     #[ts(rename = "upstream")]
     pub remote_branch: String,
+    /// The push landed but its status could not be refreshed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub status_unavailable: bool,
     /// Fresh status after the push.
     pub status: GitThreadStatus,
 }

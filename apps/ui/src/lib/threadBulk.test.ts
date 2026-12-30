@@ -62,6 +62,22 @@ describe("rangeSelection", () => {
     expect(keys(twice)).toEqual(["b", "c", "d", "e"]);
   });
 
+  it("takes back what a Shift-click too far added, and nothing else", () => {
+    const picked = toggleSelection(toggleSelection(NO_SELECTION, "e"), "b");
+    const tooFar = rangeSelection(picked, "d", order);
+    expect(keys(tooFar)).toEqual(["b", "c", "d", "e"]);
+    expect(keys(rangeSelection(tooFar, "c", order))).toEqual(["b", "c", "e"]);
+    // To the other side of the anchor: none of the first range is left.
+    expect(keys(rangeSelection(tooFar, "a", order))).toEqual(["a", "b", "e"]);
+  });
+
+  it("keeps an earlier range once another row became the anchor", () => {
+    const first = rangeSelection(toggleSelection(NO_SELECTION, "a"), "b", order);
+    const second = rangeSelection(toggleSelection(first, "d"), "e", order);
+    expect(keys(second)).toEqual(["a", "b", "d", "e"]);
+    expect(keys(rangeSelection(second, "d", order))).toEqual(["a", "b", "d"]);
+  });
+
   it("starts from the open thread when nothing is picked", () => {
     expect(keys(rangeSelection(NO_SELECTION, "c", order, "a"))).toEqual(["a", "b", "c"]);
   });
@@ -214,6 +230,25 @@ describe("runPerComputer", () => {
     expect(started).toEqual(["a:1", "b:1", "b:2", "a:2"]);
     release("a:2");
     expect((await done).done).toEqual(["a:1", "b:1", "a:2", "b:2"]);
+  });
+
+  it("keeps no more than the given number of requests waiting on one computer", async () => {
+    const { started, run, release } = gate();
+    const ids = ["a:1", "a:2", "a:3", "a:4", "a:5", "a:6", "b:1"];
+    const done = runPerComputer(ids, machineOf, run, 4);
+    await flush();
+    expect(started).toEqual(["a:1", "a:2", "a:3", "a:4", "b:1"]);
+    // Whichever answers first makes room for the next one, in order.
+    release("a:3");
+    await flush();
+    expect(started.slice(5)).toEqual(["a:5"]);
+    release("a:1", { ok: false, message: "refused" });
+    await flush();
+    expect(started.slice(6)).toEqual(["a:6"]);
+    for (const id of ids) release(id);
+    const outcome = await done;
+    expect(outcome.done).toEqual(["a:2", "a:3", "a:4", "a:5", "a:6", "b:1"]);
+    expect(outcome.failed.map((failure) => failure.id)).toEqual(["a:1"]);
   });
 
   it("keeps going after a failure and reports each one with its computer", async () => {

@@ -513,6 +513,7 @@ const SWITCH_ON: u64 = 1;
 /// The index over the journal database (see the module docs).
 pub struct ThreadRecall {
     pool: SqlitePool,
+    reader: SqlitePool,
     /// The switch as one value, so a check and a change of it are one atomic
     /// step: the low bit says indexing and searching are on (the Labs switch,
     /// with the tables made); the rest counts switch changes, bumped by every
@@ -537,8 +538,13 @@ impl ThreadRecall {
     /// The index over `pool` (the journal's), off until [`Self::start`] or
     /// [`Self::enable`].
     pub fn new(pool: SqlitePool) -> Arc<Self> {
+        Self::with_reader(pool.clone(), pool)
+    }
+
+    pub(crate) fn with_reader(pool: SqlitePool, reader: SqlitePool) -> Arc<Self> {
         Arc::new(Self {
             pool,
+            reader,
             switch: AtomicU64::new(0),
             write: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashSet::new()),
@@ -810,7 +816,7 @@ impl ThreadRecall {
             )
             .bind(&cursor)
             .bind(BACKFILL_PAGE)
-            .fetch_all(&self.pool)
+            .fetch_all(&self.reader)
             .await?;
             if threads.is_empty() {
                 return self.set_meta("backfill", "done").await;
@@ -852,7 +858,7 @@ impl ThreadRecall {
             let _write = self.write.lock().await;
             // Read and masked before the transaction: the journal's one
             // writer waits only for the index rows themselves.
-            let batch = read_batch(&self.pool, thread_id, redactor.as_deref()).await?;
+            let batch = read_batch(&self.reader, thread_id, redactor.as_deref()).await?;
             if !self.is_on() {
                 return Ok(false);
             }
@@ -916,13 +922,13 @@ impl ThreadRecall {
 
     /// How many entries of `thread_id` are indexed.
     pub async fn indexed_entries(&self, thread_id: &ThreadId) -> Result<u64, sqlx::Error> {
-        let Some(slot) = slot_of(&self.pool, thread_id).await? else {
+        let Some(slot) = slot_of(&self.reader, thread_id).await? else {
             return Ok(0);
         };
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM daemon_recall_rows WHERE slot = ?")
                 .bind(slot)
-                .fetch_one(&self.pool)
+                .fetch_one(&self.reader)
                 .await?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
@@ -962,7 +968,7 @@ impl ThreadRecall {
         let want = want.max(1);
         let mut hits: Vec<RawHit> = Vec::new();
         for thread_id in threads {
-            let Some(slot) = slot_of(&self.pool, thread_id).await? else {
+            let Some(slot) = slot_of(&self.reader, thread_id).await? else {
                 continue;
             };
             // This thread's entries already taken, by turn and item.
@@ -1035,7 +1041,7 @@ impl ThreadRecall {
         if let Some(kind) = kind {
             statement = statement.bind(kind.as_str());
         }
-        let mut rows = statement.fetch(&self.pool);
+        let mut rows = statement.fetch(&self.reader);
         let mut hits = Vec::new();
         while hits.len() < want {
             let Some(row) = rows.try_next().await? else {
@@ -1075,7 +1081,7 @@ impl ThreadRecall {
         let json: Option<String> =
             sqlx::query_scalar("SELECT event_json FROM daemon_wire_events WHERE seq = ?")
                 .bind(i64::try_from(seq).unwrap_or(i64::MAX))
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.reader)
                 .await?;
         let redactor = self.redactor();
         Ok(json

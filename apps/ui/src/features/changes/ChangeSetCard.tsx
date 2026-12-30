@@ -1,11 +1,20 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { FileDiff } from "@/components/panel/FileDiff";
 import { Tip } from "@/components/ui/tooltip";
-import { againstFor, loadFileDiff, requestChangesTurn, totalLines } from "@/features/changes/store";
-import type { FsDiff, ThreadSummary } from "@/gen";
-import { getClient, openInIde } from "@/lib/store/appStore";
-import type { StreamTurn } from "@/lib/store/projection";
+import { recallTurnDiff, rememberTurnDiff, turnDiffKey } from "@/features/changes/diffCache";
+import {
+  againstFor,
+  type ChangesThread,
+  loadFileDiff,
+  requestChangesTurn,
+  shownAsNew,
+  totalLines,
+} from "@/features/changes/store";
+import type { FsDiff } from "@/gen";
+import { frontMachine, getClient, getState, openInIde, useApp } from "@/lib/store/appStore";
+import { latestRealTurn, type StreamTurn } from "@/lib/store/projection";
 
 function splitPath(path: string): { directory: string; name: string } {
   const index = path.lastIndexOf("/");
@@ -14,12 +23,16 @@ function splitPath(path: string): { directory: string; name: string } {
     : { directory: path.slice(0, index + 1), name: path.slice(index + 1) };
 }
 
+/** Files the card names before "Show all": a turn can touch hundreds. */
+export const CARD_FILES = 20;
+
 /**
  * The one bordered block in the stream.
  *
  * The daemon attaches the per-turn change set to `TurnCompleted`; this card
  * only fetches the first file's diff so the first hunk can sit inline without
- * loading every file's patch into the stream.
+ * loading every file's patch into the stream. The stream unmounts rows that
+ * scroll away, so that diff comes from the shared cache when it was read before.
  */
 export function ChangeSetCard({
   turn,
@@ -27,28 +40,49 @@ export function ChangeSetCard({
 }: {
   turn: StreamTurn;
   /** Only what the diff request names: a new summary object refetches nothing. */
-  summary: Pick<ThreadSummary, "thread_id" | "host" | "workspace_path">;
+  summary: ChangesThread;
 }) {
   const { t } = useTranslation("thread");
   const changes = turn.changes;
   const first = changes?.files[0];
-  const [diff, setDiff] = useState<FsDiff | null>(null);
+  const machine = useApp(frontMachine);
+  const key = changes && first ? turnDiffKey(machine, summary, changes.turn_id, first) : null;
+  // `diff: null` is a read that failed, which is not the same as none yet.
+  const [read, setRead] = useState<{ key: string; diff: FsDiff | null } | null>(() => {
+    const kept = key ? recallTurnDiff(key) : null;
+    return key && kept ? { key, diff: kept.diff } : null;
+  });
+  const [allFiles, setAllFiles] = useState(false);
 
+  // The key names everything the request does, so new objects saying the same
+  // read nothing again.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the key stands for the rest.
   useEffect(() => {
-    if (!first || !changes) return;
+    if (!key || !first || !changes) return;
+    const known = recallTurnDiff(key);
+    if (known) {
+      setRead((current) => (current?.key === key ? current : { key, diff: known.diff }));
+      if (!known.passing) return;
+    }
     let cancelled = false;
+    // A later turn may be changing the file right now.
+    const working = () =>
+      latestRealTurn(getState().logs[summary.thread_id]?.turns)?.status === "running";
+    const began = working();
     const against = againstFor("agent", summary, changes.turn_id);
     loadFileDiff((request) => getClient().request(request), summary, first.path, against)
-      .then((next) => {
-        if (!cancelled) setDiff(next);
-      })
-      .catch(() => {
-        if (!cancelled) setDiff(null);
+      .catch(() => null)
+      .then((diff) => {
+        if (diff) rememberTurnDiff(key, diff, began || working());
+        // A failed read takes nothing away that is on screen.
+        if (!cancelled)
+          setRead((current) => (!diff && current?.key === key ? current : { key, diff }));
       });
     return () => {
       cancelled = true;
     };
-  }, [changes, first, summary]);
+  }, [key]);
+  const landed = read !== null && read.key === key;
 
   if (!changes || changes.files.length === 0) return null;
   const totals = totalLines(changes.files);
@@ -56,7 +90,7 @@ export function ChangeSetCard({
     window.dispatchEvent(
       new CustomEvent("rein:open-panel", { detail: { tab: "changes", turnId: changes.turn_id } }),
     );
-    requestChangesTurn(changes.turn_id);
+    requestChangesTurn(machine, summary.thread_id, changes.turn_id);
   };
 
   return (
@@ -73,7 +107,7 @@ export function ChangeSetCard({
           </button>
         </Tip>
       </div>
-      {changes.files.map((file) => {
+      {(allFiles ? changes.files : changes.files.slice(0, CARD_FILES)).map((file) => {
         const { directory, name } = splitPath(file.path);
         return (
           <div className="q-ch-file" key={file.path}>
@@ -88,6 +122,24 @@ export function ChangeSetCard({
           </div>
         );
       })}
+      {changes.files.length > CARD_FILES ? (
+        <div className="q-ch-file">
+          <button
+            type="button"
+            className="q-btn ghost q-inline-start"
+            aria-expanded={allFiles}
+            onClick={() => setAllFiles((open) => !open)}
+          >
+            <SwapLabel
+              labels={[
+                t("changes.card.showAll", { count: changes.files.length }),
+                t("changes.card.showLess"),
+              ]}
+              on={allFiles}
+            />
+          </button>
+        </div>
+      ) : null}
       {first ? (
         <div className="q-ch-diffhead q-mono" title={first.path}>
           {first.path}
@@ -96,13 +148,14 @@ export function ChangeSetCard({
       {first ? (
         <FileDiff
           path={first.path}
-          diff={diff}
+          diff={landed ? read.diff : null}
           added={first.added}
           removed={first.removed}
-          loading={diff === null}
+          created={shownAsNew(first)}
+          loading={!landed}
           compact
           bare
-          onOpen={() => openInIde(first.path)}
+          onOpen={openInIde}
         />
       ) : null}
       {changes.note ? (

@@ -86,62 +86,14 @@
     "open": "開く"
   },
   "mcp": {
-    "saveFailed": "{{name}} を保存できませんでした。",
-    "nothingChanged": "このマシンでは何も変更されていません。",
-    "removeFailed": "{{name}} を削除できませんでした。",
-    "stillConfigured": "サーバーは設定されたままです。",
-    "turnOnFailed": "{{name}} をオンにできませんでした。",
-    "turnOffFailed": "{{name}} をオフにできませんでした。",
-    "switchBack": "スイッチは元に戻りました。デーモンは古い設定のままです。",
-    "importFailed": "インポートを適用できませんでした。",
-    "resolveFailed": "{{name}} の競合を解決できませんでした。",
-    "conflictOpen": "競合はまだ解決されていません。",
-    "shareFailed": "{{name}} を共有できませんでした。",
-    "stillLocal": "サーバーはローカル専用のままです。",
-    "unshareFailed": "{{name}} の共有を解除できませんでした。",
-    "stillReachable": "そのマシンからはまだサーバーにアクセスできます。",
-    "toolsFailed": "{{name}} のツールを一覧表示できませんでした。",
-    "stillStarting": "サーバーがまだ起動中の可能性があります。",
-    "callFailed": "{{tool}} を呼び出せませんでした。",
-    "checkServer": "サーバーの状態と引数を確認してください。",
+    "later": "あとで",
+    "approvalArrived": "共有ツールの承認: {{machine}} が {{tool}} の実行を求めています",
+    "approvalsAway_other": "ツールの承認待ちが {{count, number}} 件",
     "approvalsFailed": "共有ツールの承認を読み込めませんでした。",
     "answerFailed": "その承認に応答できませんでした。",
-    "callBlocked": "呼び出しはブロックされたままです。",
-    "syncResolveFailed": "競合を解決できませんでした",
-    "syncConfirmFailed": "コンピューターを確認できませんでした"
+    "callBlocked": "呼び出しはブロックされたままです。"
   },
   "skills": {
-    "addFailed": "そのスキルを追加できませんでした。",
-    "checkSkillFile": "SKILL.md が存在し、パスが読み取れることを確認してください。",
-    "updateFailed": "スキルを更新できませんでした。",
-    "unchanged": "現在のバージョンは変わっていません。",
-    "removeFailed": "スキルを削除できませんでした。",
-    "stillRegistered": "まだレジストリに残っています。",
-    "enableFailed": "{{harness}} で {{skill}} を有効にできませんでした。",
-    "disableFailed": "{{harness}} で {{skill}} を無効にできませんでした。",
-    "enableFailedUnnamed": "{{harness}} でスキルを有効にできませんでした。",
-    "disableFailedUnnamed": "{{harness}} でスキルを無効にできませんでした。",
-    "switchBack": "スイッチは元に戻りました。",
-    "scanFailed": "harness のスキルディレクトリをスキャンできませんでした。",
-    "checkDirectories": "harness のディレクトリが読み取れることを確認してください。",
-    "importFailed": "それらのスキルをインポートできませんでした。",
-    "rescan": "再スキャンして、もう一度お試しください。",
-    "resolveFailed": "{{name}} の競合を解決できませんでした。",
-    "stillOpen": "まだ解決されていません。",
-    "compareFailed": "それらのバージョンを比較できませんでした。",
-    "pickVersions": "レジストリに残っているバージョンを 2 つ選んでください。",
-    "restoreKept_other": "{{count, number}} 件のスキルは移動したままです",
-    "restoreKeptBody": "同じ名前のフォルダーがすでにあります。「移動したスキル」から元に戻すか削除してください。",
-    "manageFailed": "スキル管理をオンにできませんでした。",
-    "unmanageFailed": "スキル管理をオフにできませんでした。",
-    "disabledFailed": {
-      "restore": "{{name}} を元に戻せませんでした。",
-      "import": "{{name}} を取り込めませんでした。",
-      "delete": "{{name}} を削除できませんでした。"
-    },
-    "turnOnFailed": "{{name}} をオンにできませんでした。",
-    "turnOffFailed": "{{name}} をオフにできませんでした。",
-    "duplicateFailed": "重複している {{name}} を修正できませんでした。",
     "folderKept": "{{name}} は「移動したスキル」にあります",
     "folderKeptBody": "{{path}} に別のフォルダーがあるため、rein が移動したフォルダーを戻せませんでした。その場所が空いたら元に戻すか、削除してください。"
   },
@@ -554,6 +506,7 @@
       "unsupportedVersionUnnamed": "コンピューターの rein のバージョンはこのアプリでは使えません"
     },
     "offlineSince": "{{time}} から",
+    "threadsHidden": "スレッドは非表示になっています",
     "savedThreads": "保存済みのスレッドを表示中",
     "savedThreadsAt": "{{time}} 時点のスレッドを表示中",
     "savedFrom": "{{time}} に保存したスレッドを表示中",
@@ -610,6 +563,7 @@
       "hostDisabled1": "設定 → ホストとデバイス で {{name}} をオンに戻してください。",
       "signedOut1": "このデバイスで rein-connect にもう一度サインインしてください。スレッドはそのまま残ります。",
       "authExpired1": "設定 → ホストとデバイス から、このデバイスを {{name}} ともう一度ペアリングしてください。",
+      "authExpired2": "それまでは、このデバイスに保存された {{name}} の内容は表示されません。rein は自動で {{name}} に再接続を試み、このデバイスが受け付けられるとすべて表示します。7 日たつと保存済みのスレッドと画像は削除されますが、あなたが書いた内容は残ります。",
       "approvalPending1": "コードの確認が表示されている {{name}} で、このデバイスを許可してください。",
       "unsupportedVersion1": "{{name}} とこのデバイスの rein を更新し、同じバージョンにしてください。"
     },
@@ -724,6 +678,10 @@
   },
   "composerToasts": {
     "steerFallback": "エージェントがステアを拒否したため、キューの先頭に追加しました",
+    "steerOver": {
+      "title": "ステア先のターンは終了しました。",
+      "description": "メッセージはスレッドに「未送信」として残ります。再試行すると新しいメッセージとして送信されます。"
+    },
     "unrecorded": {
       "title": "配信されましたが、このスレッドに記録できませんでした。",
       "description": "{{host}} はメッセージを受け取りましたが、トランスクリプトの行がありません。",
@@ -739,6 +697,10 @@
       "titleAnyHost": "ホストに返信を送信できませんでした。",
       "description": "{{message}} 下書きはコンポーザーに残っています。",
       "kept": "{{message}} スレッドに「未送信」として残るので、再試行できます。"
+    },
+    "memoryOnly": {
+      "title": "このデバイスには未送信の返信を保存できません。",
+      "description": "返信は rein を開いている間だけ接続を待ちます。"
     },
     "notSent": {
       "title": "返信が送信されませんでした。",
@@ -868,5 +830,21 @@
     "choose": "プロジェクトを選ぶ",
     "leftOut_other": "共有した {{count, number}} 件を追加できませんでした",
     "leftOutBody": "rein が一度に受け取れるのは、画像、テキストファイル、PDF、圧縮ファイルを合わせて {{max}} 件まで、1 件あたり {{size}} までです。"
+  },
+  "hiddenComputer": {
+    "hidden": "受け付けられるまで、スレッドは表示されません。",
+    "deleted": "保存済みのスレッドは 7 日後に削除されました。",
+    "left": "{{name}} はアカウントから外れています",
+    "leftKept": "このコンピューター宛てに書いて送信していない内容は、最長 30 日間ここに残ります。",
+    "leftBody": "{{name}} には届いていません。必要なものはコピーしてください。破棄するか {{name}} がアカウントに戻るまで、最長 30 日間ここに残ります。",
+    "unsent_other": "未送信 {{count, number}} 件",
+    "title": "{{name}} に未送信",
+    "body": "{{name}} には届いていません。必要なものはコピーしてください。破棄するか、{{name}} がこのデバイスを再び受け付けるまで、ここに残ります。",
+    "empty": "ここにはもう何もありません。",
+    "reply": "返信",
+    "draft": "下書き",
+    "edit": "未保存の編集",
+    "comment": "レビューコメント",
+    "discard": "破棄"
   }
 }

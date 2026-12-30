@@ -1,3 +1,4 @@
+import { isImeKey } from "@/lib/softwareKeyboard";
 import "./projectConfig.css";
 
 import { ChevronRightIcon, FolderIcon } from "lucide-react";
@@ -34,13 +35,31 @@ import {
   worktreeCommandsPending,
 } from "./store";
 
-/** Replaces the project's overrides on its computer. */
+/** What was edited; a field set to `undefined` inherits again. */
+type OverridesPatch = {
+  [K in keyof ProjectConfigOverrides]?: ProjectConfigOverrides[K] | undefined;
+};
+
+/**
+ * Changes the project's overrides on its computer. The daemon takes them only
+ * whole, so they are read once more first: what another device set since, and
+ * settings this version does not know, go back as they are.
+ */
 export async function saveProjectOverrides(
-  view: ProjectConfigView,
-  overrides: ProjectConfigOverrides,
+  view: Pick<ProjectConfigView, "host" | "path">,
+  patch: OverridesPatch,
   client: ReinClient = getClient(),
 ): Promise<boolean> {
   try {
+    const now = await client.request({
+      type: "get_project_config",
+      host: view.host,
+      path: view.path,
+    });
+    const overrides = { ...now.view.overrides, ...patch } as ProjectConfigOverrides;
+    for (const field of Object.keys(patch) as (keyof ProjectConfigOverrides)[]) {
+      if (!patch[field]) delete overrides[field];
+    }
     const reply = await client.request({
       type: "set_project_config_overrides",
       host: view.host,
@@ -185,18 +204,10 @@ function ProjectGroup({
   ];
 
   /** Saves one override; an empty value inherits again. */
-  const save = async (patch: {
-    base_branch?: string;
-    submodules?: WorktreeSubmodules | "inherit";
-  }) => {
+  const save = async (patch: OverridesPatch) => {
     if (!view) return;
-    const branch = "base_branch" in patch ? patch.base_branch : view.overrides.base_branch;
-    const mode = "submodules" in patch ? patch.submodules : view.overrides.submodules;
-    const overrides: ProjectConfigOverrides = {};
-    if (branch) overrides.base_branch = branch;
-    if (mode && mode !== "inherit") overrides.submodules = mode;
     setSaving(true);
-    await saveProjectOverrides(view, overrides, client);
+    await saveProjectOverrides(view, patch, client);
     setSaving(false);
   };
 
@@ -307,7 +318,7 @@ function ProjectGroup({
                       disabled={saving}
                       onChange={(event) => setBranch(event.target.value)}
                       onKeyDown={(event) => {
-                        if (event.key === "Enter" && branchDirty) {
+                        if (event.key === "Enter" && !isImeKey(event) && branchDirty) {
                           void save({ base_branch: branch.trim() });
                         }
                       }}
@@ -338,7 +349,9 @@ function ProjectGroup({
                       value={view.overrides.submodules ?? "inherit"}
                       options={submoduleOptions}
                       disabled={saving}
-                      onChange={(value) => void save({ submodules: value })}
+                      onChange={(value) =>
+                        void save({ submodules: value === "inherit" ? undefined : value })
+                      }
                     />
                   </div>
                 </div>

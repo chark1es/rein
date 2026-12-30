@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn, ThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 
@@ -17,6 +18,8 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import { closeThreadFind, openThreadFind } from "./store";
 import { ThreadFindBar } from "./ThreadFindBar";
+
+await ensureNamespaces(["thread"]);
 
 beforeAll(() => installPopupStubs());
 
@@ -83,6 +86,18 @@ describe("Find in a thread read from its newest turns (ADR-229)", () => {
     mount();
     act(() => openThreadFind("th", "the first prompt"));
     expect(mock.loadEarlierUntil).not.toHaveBeenCalled();
+  });
+
+  it("says that nothing was found only once the start is reached", () => {
+    mock.log = { earlier: 40, loaded: true };
+    const root = document.createElement("div");
+    const bar = () => <ThreadFindBar threadId="th" turns={[...newest]} root={root} />;
+    const view = render(bar());
+    act(() => openThreadFind("th", "the first prompt"));
+    expect(screen.getByRole("status").textContent).toBe("");
+    mock.log = { loaded: true };
+    view.rerender(bar());
+    expect(screen.getByRole("status").textContent).toBe("No matches");
   });
 
   it("waits while an older page is already being read", () => {

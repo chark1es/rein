@@ -12,12 +12,15 @@
 
 import { type FormEvent, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapText } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { heldProps, LoadingAnnouncement } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import type { DeviceHostConfig, ProtoError } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords } from "@/lib/client/errors";
+import { useApp } from "@/lib/store/appStore";
 import { DeviceProviders } from "./DeviceProviders";
 import {
   addDeviceHost,
@@ -42,8 +45,14 @@ export function DevicesLabsGroup() {
     setSaving(false);
   };
 
-  if (enabled === null) return null;
+  // Its hello says whether the computer has devices: one that never does shows
+  // nothing, and until then the group stands here, off.
+  const greeted = useApp((state) => state.connection.status === "online");
+  if (enabled === null && greeted) return null;
+  const on = enabled === true;
   const canEdit = editable === true && switches !== null;
+  // Until the read says otherwise the forms stand in their final shape, empty.
+  const reading = on && editable === null && !readError;
   const agentTools = switches?.agent_tools ?? false;
   const shown = error ?? (switches === null ? readError : null);
   return (
@@ -55,10 +64,10 @@ export function DevicesLabsGroup() {
         </div>
         <div className="ctl">
           <Switch
-            checked={enabled}
+            checked={on}
             aria-label={t("labs.devicesSwitch")}
             disabled={saving || !canEdit}
-            onCheckedChange={() => void save({ enabled: !enabled })}
+            onCheckedChange={() => void save({ enabled: !on })}
           />
         </div>
       </div>
@@ -69,9 +78,9 @@ export function DevicesLabsGroup() {
         </div>
         <div className="ctl">
           <Switch
-            checked={enabled && agentTools}
+            checked={on && agentTools}
             aria-label={t("labs.deviceAgents")}
-            disabled={saving || !canEdit || !enabled}
+            disabled={saving || !canEdit || !on}
             onCheckedChange={() => void save({ agent_tools: !agentTools })}
           />
         </div>
@@ -82,11 +91,19 @@ export function DevicesLabsGroup() {
         </p>
       ) : null}
       <p className="q-field-note">
-        {editable === false ? t("labs.devicesNotAdmin") : t("labs.devicesOffNote")}
+        <SwapText
+          texts={[t("labs.devicesOffNote"), t("labs.devicesNotAdmin")]}
+          on={editable === false}
+        />
       </p>
-      {enabled && editable && hosts ? <DeviceHosts client={client} hosts={hosts} /> : null}
-      {enabled && editable && providers ? (
-        <DeviceProviders client={client} providers={providers} />
+      {reading ? <LoadingAnnouncement label={t("common:loading")} /> : null}
+      {reading || (on && editable) ? (
+        <div className="contents" {...heldProps(reading)}>
+          {reading || hosts ? <DeviceHosts client={client} hosts={hosts ?? []} /> : null}
+          {reading || providers ? (
+            <DeviceProviders client={client} providers={providers ?? []} />
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

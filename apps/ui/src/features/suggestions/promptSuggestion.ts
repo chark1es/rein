@@ -155,9 +155,9 @@ export function suggestionKeyAction(event: {
  * How tall a textarea must be to show its whole placeholder, in pixels.
  *
  * The browser sizes a textarea by its value, so an empty box is one line high
- * however long its placeholder. A suggestion is the placeholder, so the box
- * grows to show all of it, as it would for the same words typed. Measured on
- * an off-screen copy with the same width and text styles.
+ * however long its placeholder. The phone's box grows to show all of why it
+ * can't send now, as it would for the same words typed. Measured on an
+ * off-screen copy with the same width and text styles.
  */
 export function placeholderHeight(element: HTMLTextAreaElement): number {
   if (!element.placeholder || typeof document === "undefined") return 0;
@@ -171,7 +171,7 @@ export function placeholderHeight(element: HTMLTextAreaElement): number {
 /**
  * How wide the textarea's placeholder is on one line, without padding, in
  * pixels: what the phone composer's layout rule (ADR-165) compares with its
- * one-row slot while a suggestion is offered in an empty box.
+ * one-row slot while an empty box says why it can't send.
  */
 export function placeholderWidth(element: HTMLTextAreaElement): number {
   if (!element.placeholder || typeof document === "undefined") return 0;
@@ -184,42 +184,6 @@ export function placeholderWidth(element: HTMLTextAreaElement): number {
   const width = probe.scrollWidth;
   probe.remove();
   return width;
-}
-
-/**
- * `text` cut to fit `lines` lines of `element`, ending in an ellipsis when it
- * had to be cut.
- *
- * The phone shows a suggestion as the box's placeholder, and a placeholder
- * cannot be line-clamped in CSS; a long one would otherwise grow the box to
- * five lines. The whole text is still what Use suggestion fills in.
- */
-export function clampToLines(element: HTMLTextAreaElement, text: string, lines: number): string {
-  if (typeof document === "undefined") return text;
-  const probe = measuringCopy(element);
-  const style = window.getComputedStyle(element);
-  const lineHeight =
-    Number.parseFloat(style.lineHeight) || Number.parseFloat(style.fontSize) * 1.4 || 0;
-  const extra =
-    (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
-  const fits = (candidate: string) => {
-    probe.value = candidate;
-    return probe.scrollHeight <= lines * lineHeight + extra + 1;
-  };
-  let result = text;
-  if (lineHeight > 0 && !fits(text)) {
-    // The longest prefix that fits with its ellipsis.
-    let low = 0;
-    let high = text.length;
-    while (low < high) {
-      const middle = Math.ceil((low + high) / 2);
-      if (fits(`${text.slice(0, middle).trimEnd()}\u2026`)) low = middle;
-      else high = middle - 1;
-    }
-    result = `${text.slice(0, low).trimEnd()}\u2026`;
-  }
-  probe.remove();
-  return result;
 }
 
 /** An off-screen textarea with `element`'s width and text styles. */

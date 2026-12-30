@@ -1,37 +1,12 @@
 {
-  "glyph": {
-    "queued": "Queued",
-    "scheduled": "Auto-resume scheduled",
-    "unreachable": "Host unreachable",
-    "thinking": "Thinking",
-    "searching": "Searching",
-    "reading": "Reading",
-    "editing": "Editing",
-    "runningTool": "Running tool",
-    "runningNamed": "Running {{tool}}",
-    "needsApproval": "Needs approval",
-    "limited": "Limited",
-    "limitedNeedsYou": "Limited · needs you",
-    "failed": "Failed",
-    "done": "Done",
-    "doneUnread": "Done · unread",
-    "idle": "Idle",
-    "idlePinned": "Idle · pinned",
-    "settled": "Settled",
-    "lastSeenRunning": "Last seen running",
-    "waiting": "Waiting"
-  },
   "header": {
     "view": "View",
     "switchView": "Switch view",
-    "thread": "Thread",
     "toggleTerminal": "Toggle terminal",
     "terminal": "Terminal",
     "rightPanel": "Right panel",
     "doneAge": "Done · {{when}}",
     "actions": "Thread actions",
-    "back": "Back to inbox",
-    "inbox": "Inbox",
     "panels": "Changes and subagents",
     "stop": "Stop",
     "stopping": "Stopping…",
@@ -49,12 +24,9 @@
     "waitingOn": "Waiting · {{what}}"
   },
   "pane": {
-    "loading": "Loading thread",
     "waitingFor": "Waiting for {{harness}} on {{host}}…",
     "waitingNote": "The thread exists on the daemon. Nothing has streamed yet; the first token will replace this outline.",
     "loadFailed": "This thread couldn’t be loaded",
-    "drawFailed": "This thread couldn’t be shown",
-    "drawFailedBody": "Something went wrong drawing it on this device. The thread itself is fine on its host.",
     "stillActive": "{{message}} The run may still be active on its host.",
     "notFound": "It may have been settled, or the daemon restarted. The run may still be active on its host.",
     "nothingLost": "The run may still be active there; nothing on this device was lost.",
@@ -62,14 +34,10 @@
     "unreachable": "{{host}} is unreachable from this device.",
     "readingAsOf": "The turn may still be running there. You’re reading the stream as of {{time}}.",
     "stale": "The stream may be stale.",
-    "details": "Details",
-    "thread": "Thread",
-    "error": "Error",
     "host": "Host",
     "lastSeen": "Last seen",
     "status": "Status",
     "lastEvent": "Last event",
-    "copyDiagnostics": "Copy diagnostics",
     "emptyTitle": "Nothing has streamed yet",
     "emptyFinished": "The thread is finished on {{host}}. Reply below to start the next turn.",
     "emptyIdle": "The thread is idle on {{host}}. Reply below to start the next turn."
@@ -105,21 +73,6 @@
     "contextRecovered": "Started a fresh session with recent history: the context was full",
     "switched": "Switched from {{from}} to {{to}}",
     "retryable": "The turn can be retried from the composer.",
-    "errors": {
-      "contextTooLarge": "Your message and attachments are too large. Shorten the message, remove attachments, or choose a model with a larger context window.",
-      "contextApproval": "The context is full. Answer or dismiss the pending request before trying again.",
-      "contextBusy": "The context is full. Let background work finish or stop it before trying again.",
-      "routedWithoutModel": "This harness now routes through {{profile}}; choose one of its models.",
-      "routedWithoutModelHint": "Pick a model from the thread's model picker, then send again.",
-      "cronsEnded_one": "The agent's session ended, and the scheduled job (CronCreate or /loop) it kept stopped with it.",
-      "cronsEnded_other": "The agent's session ended, and the {{count, number}} scheduled jobs (CronCreate or /loop) it kept stopped with it.",
-      "cronsEndedCeiling_one": "The agent's idle session was ended after {{hours, number}} hours, and the scheduled job (CronCreate or /loop) it kept stopped with it.",
-      "cronsEndedCeiling_other": "The agent's idle session was ended after {{hours, number}} hours, and the {{count, number}} scheduled jobs (CronCreate or /loop) it kept stopped with it.",
-      "cronsEndedHint": "They lived only in that session. Ask the agent to schedule them again if you still need them.",
-      "harnessUpdating": "{{harness}} is being updated on this computer. This turn starts once the update finishes.",
-      "harnessUpdateTooLong": "The {{harness}} update on this computer is still running, so this turn did not start.",
-      "harnessUpdateTooLongHint": "Send the message again once the update finishes."
-    },
     "failed": "The turn failed. Nothing after this ran.",
     "interrupted": "The turn was interrupted. Nothing after this ran.",
     "paused": "Stream paused at {{time}} · will catch up on reconnect",
@@ -147,17 +100,22 @@
       "turn": "Goal · turn {{turn}} of {{cap}}",
       "cleared": "Goal cleared",
       "other": "Goal"
+    },
+    "errors": {
+      "contextTooLarge": "Your message and attachments are too large. Shorten the message, remove attachments, or choose a model with a larger context window.",
+      "contextApproval": "The context is full. Answer or dismiss the pending request before trying again.",
+      "contextBusy": "The context is full. Let background work finish or stop it before trying again.",
+      "routedWithoutModel": "This harness now routes through {{profile}}; choose one of its models.",
+      "routedWithoutModelHint": "Pick a model from the thread's model picker, then send again.",
+      "cronsEnded_one": "The agent's session ended, and the scheduled job (CronCreate or /loop) it kept stopped with it.",
+      "cronsEnded_other": "The agent's session ended, and the {{count, number}} scheduled jobs (CronCreate or /loop) it kept stopped with it.",
+      "cronsEndedCeiling_one": "The agent's idle session was ended after {{hours, number}} hours, and the scheduled job (CronCreate or /loop) it kept stopped with it.",
+      "cronsEndedCeiling_other": "The agent's idle session was ended after {{hours, number}} hours, and the {{count, number}} scheduled jobs (CronCreate or /loop) it kept stopped with it.",
+      "cronsEndedHint": "They lived only in that session. Ask the agent to schedule them again if you still need them.",
+      "harnessUpdating": "{{harness}} is being updated on this computer. This turn starts once the update finishes.",
+      "harnessUpdateTooLong": "The {{harness}} update on this computer is still running, so this turn did not start.",
+      "harnessUpdateTooLongHint": "Send the message again once the update finishes."
     }
-  },
-  "rewind": {
-    "notLoaded": "The thread is not loaded yet.",
-    "unsupported": "{{harness}} cannot drop turns from its own history.",
-    "unsupportedUnnamed": "This agent cannot drop turns from its own history.",
-    "approval": "Answer the pending approval first.",
-    "delivery": "A message may have reached the agent. Resend or discard it first.",
-    "queued": "A message is waiting to run. Let it finish first.",
-    "running": "Wait for the current turn to finish, or stop it first.",
-    "resume": "Cancel the automatic resume first."
   },
   "tool": {
     "status": {
@@ -166,12 +124,6 @@
       "failed": "failed",
       "denied": "denied"
     },
-    "passed": "{{passed, number}} passed",
-    "passedFailed": "{{passed, number}} passed · {{failed, number}} failed",
-    "files_one": "{{count, number}} file",
-    "files_other": "{{count, number}} files",
-    "matches_one": "{{count, number}} match",
-    "matches_other": "{{count, number}} matches",
     "calls_one": "{{count, number}} tool call",
     "calls_other": "{{count, number}} tool calls",
     "failedCount": "{{count, number}} failed",
@@ -181,47 +133,9 @@
     "noOutput": "No output yet.",
     "noOutputDone": "No output."
   },
-  "approval": {
-    "label": "Approval request",
-    "theHost": "the host",
-    "agent": "Agent",
-    "fromSubagent": "Asked by subagent “{{name}}”",
-    "fromSubagentUnnamed": "Asked by a subagent",
-    "fromSubagentOn": "Asked by subagent “{{name}}” on {{computer}}",
-    "fromSubagentUnnamedOn": "Asked by a subagent on {{computer}}",
-    "wants": {
-      "command": "{{harness}} on {{host}} wants to run a command",
-      "file_change": "{{harness}} on {{host}} wants to change a file",
-      "permission": "{{harness}} on {{host}} wants to use a permission",
-      "plan": "{{harness}} on {{host}} finished a plan for you to review",
-      "question": "{{harness}} on {{host}} has a question for you",
-      "commandShort": "{{harness}} on {{host}} wants to run"
-    },
-    "more_one": "+{{count, number}} more",
-    "more_other": "+{{count, number}} more",
-    "now": "now",
-    "reconnect": "Reconnect to approve or deny. Nothing runs until you do.",
-    "mayNotHaveSent": "Your answer may not have been sent. This card clears if it arrived; answer again if it stays.",
-    "deny": "Deny",
-    "approve": "Approve",
-    "approving": "Approving…",
-    "ownAnswer": "Or answer in your own words",
-    "typeAnswer": "Type your answer",
-    "answerTo": "Answer to: {{question}}",
-    "planFeedback": "What should change? (optional)",
-    "skip": "Skip",
-    "keepPlanning": "Keep planning",
-    "sendAnswer": "Send answer",
-    "approvePlan": "Approve plan",
-    "phone": {
-      "details": "Details",
-      "review": "Review",
-      "runCommandOn": "Run a command on {{host}}",
-      "reviewRequestOn": "Review a request on {{host}}",
-      "folder": "Folder",
-      "asked": "Asked"
-    },
-    "plainForm": "The full form didn’t load. You can still answer here."
+  "announce": {
+    "finished": "The agent finished.",
+    "step": "Running {{tool}}"
   },
   "guest": {
     "requests": "Guest requests",
@@ -246,8 +160,6 @@
     "loading": "Loading {{name}}…",
     "previewFailed": "{{message}} Check the connection, or download the original.",
     "loadFailed": "The file could not be loaded.",
-    "cancelled": "The download was cancelled.",
-    "stalled": "The daemon stopped sending the file.",
     "notSavedOffline": "Not saved offline",
     "viewerHint": "Pinch or double-tap to zoom. Swipe sideways for the other images, or down to close.",
     "position": "{{index, number}} of {{count, number}}",
@@ -305,17 +217,13 @@
     "ownModel": "the model it picks"
   },
   "panel": {
-    "label": "Thread panel",
     "tabs": "Panel",
     "changes": "Changes",
     "files": "Files",
-    "preview": "Preview",
-    "browser": "Browser",
     "previewHint": "Preview an HTML file",
     "subagents": "Subagents",
     "needsYou": "needs you",
     "close": "Close panel",
-    "resize": "Resize panel",
     "sideChat": "Side chat",
     "maximize": "Maximize panel",
     "restore": "Restore panel",
@@ -375,7 +283,10 @@
       "changed_one": "{{count, number}} file changed",
       "changed_other": "{{count, number}} files changed",
       "review": "Review",
-      "openPanel": "Open in the Changes panel"
+      "openPanel": "Open in the Changes panel",
+      "showAll_one": "Show {{count, number}} file",
+      "showAll_other": "Show all {{count, number}} files",
+      "showLess": "Show less"
     },
     "diff": {
       "open": "Open {{name}} in the IDE",
@@ -405,16 +316,6 @@
     }
   },
   "subagents": {
-    "state": {
-      "starting": "Starting",
-      "running": "Running",
-      "awaiting_approval": "Needs approval",
-      "scheduled": "Scheduled",
-      "completed": "Done",
-      "failed": "Failed",
-      "cancelled": "Cancelled",
-      "budget_exceeded": "Budget exceeded"
-    },
     "tokens": "{{tokens}} tokens",
     "turnOf": "turn {{turn, number}} of {{cap, number}}",
     "waitingOnYou": "waiting on you",
@@ -435,16 +336,6 @@
     "finished_one": "Finished · {{count, number}}",
     "finished_other": "Finished · {{count, number}}",
     "native": {
-      "status": {
-        "label": "Status",
-        "starting": "Starting",
-        "running": "Running",
-        "waiting": "Needs approval",
-        "scheduled": "Scheduled",
-        "completed": "Done",
-        "failed": "Failed",
-        "stopped": "Stopped"
-      },
       "toolUses_one": "{{count, number}} tool call",
       "toolUses_other": "{{count, number}} tool calls",
       "background": "in the background",
@@ -535,23 +426,15 @@
       "placeholder": "What should it do next?",
       "send": "Send follow-up",
       "native": "{{harness}} runs its own subagents inside the thread; to ask for more, message the thread."
-    },
-    "remote": {
-      "unreachable": "Can't reach {{name}}"
     }
   },
   "terminal": {
-    "panel": "Terminal panel",
-    "back": "Back to thread",
-    "thread": "Thread",
     "title": "Terminal",
     "tabs": "Terminals",
     "new": "New terminal",
     "chooseShell": "Choose a shell",
     "controlsHint": "{{shortcut}} moves focus here from the terminal",
     "reachControls": "<kbd/> to reach terminal controls",
-    "reachControlsText": "{{shortcut}} to reach terminal controls",
-    "setControls": "Shift+Tab to reach terminal controls · set a shortcut in Settings → Shortcuts",
     "defaultShell": "Default shell",
     "defaultHint": "Default",
     "tabTip": "{{title}} on {{host}}",
@@ -594,20 +477,6 @@
     "pasteFailed": "Can’t read the clipboard",
     "pasteFailedHint": "Allow rein to use it, or paste from your keyboard’s own clipboard."
   },
-  "wait": {
-    "pullRequest": "#{{number}}",
-    "subagents_one": "{{count, number}} subagent",
-    "subagents_other": "{{count, number}} subagents",
-    "task": {
-      "command": "background command",
-      "monitor": "monitor",
-      "agent": "background agent",
-      "other": "background work"
-    },
-    "wakeup": "wakes {{time}}",
-    "more": "{{what}} +{{count, number}}",
-    "title": "Waiting on {{what}}"
-  },
   "toolCallModes": {
     "all": "Show all",
     "allHint": "Every tool call, folded under one line per run. Open a run to see its calls.",
@@ -633,7 +502,6 @@
     "noFinishedTurn": "A side chat starts from a finished turn. Ask once the first reply is done.",
     "lead": "Ask about this thread without adding to it. The side chat sees the conversation so far and runs on the same agent; the thread keeps working.",
     "ask": "Ask",
-    "askTitle": "Ask a side question",
     "placeholder": "What do you want to know?",
     "addToChat": "Add to chat",
     "followUp": "Reply in the side chat",
@@ -665,15 +533,9 @@
     "unseen": "rein could not look through all of it; a worktree of another repository inside would be lost with it."
   },
   "worktreeSetup": {
-    "menu": "Run setup…",
-    "held": "Not run: this code is from a fork",
-    "running": "Running setup…",
-    "title": "Run this fork’s setup?",
     "about": "Thread: {{title}}.",
     "body": "This code comes from somebody else’s fork. Its checkout hook, its submodules and the setup in its rein.json run on this computer, now and each time this worktree is checked out again. Its Git LFS files are fetched, and from then on git runs its hooks and filters here. The project’s agent configuration becomes active too: its settings, hooks, permission rules, plugins and MCP servers can run commands without asking. Actions that run when a thread settles do too.",
-    "run": "Run setup",
-    "done": "The fork’s setup ran",
-    "failed": "Couldn’t run the setup"
+    "run": "Run setup"
   },
   "message": {
     "copy": "Copy message",
@@ -691,6 +553,7 @@
     "label": "Find in thread",
     "placeholder": "Find in thread",
     "count": "{{current}} of {{total}}",
+    "said": "Match {{current}} of {{total}}",
     "none": "No matches",
     "previous": "Previous match",
     "next": "Next match",
@@ -726,7 +589,6 @@
       "inThreads_other": "In {{count, number}} threads"
     },
     "reviewDialog": {
-      "title": "Review rein.json",
       "description": "These commands run on {{computer}} with your account. Approve them to run them from the actions menu, and on their own where marked.",
       "loading": "Reading rein.json",
       "gone": "This folder has no rein.json.",
@@ -763,19 +625,6 @@
       "duplicate_action": "name already used",
       "too_many_actions": "more than 50 actions"
     }
-  },
-  "attachmentsBlocked": {
-    "uploading": "Wait for the attachments to finish uploading.",
-    "failed": "Retry or remove the failed attachment.",
-    "tooMany_one": "A message can carry {{max}} attachments. Remove {{count, number}} before sending.",
-    "tooMany_other": "A message can carry {{max}} attachments. Remove {{count, number}} before sending.",
-    "removeFailed": "Remove the attachment that could not be attached.",
-    "checking": "Checking the attachments are still on the computer…"
-  },
-  "attachmentsLeftOut": {
-    "title_one": "{{count, number}} file was not attached",
-    "title_other": "{{count, number}} files were not attached",
-    "description": "A message can carry {{max}} attachments. Remove one to add more."
   },
   "compaction": {
     "running": "Compacting the conversation…",

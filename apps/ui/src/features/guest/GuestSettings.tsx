@@ -119,8 +119,6 @@ export function GuestSettingsForm() {
       <LabsSection title={t("labs.automation")}>
         <WorkflowsLabsGroup />
         <BrowserAgentSetting />
-        <ServerBrowserSettings />
-        <DevicesLabsGroup />
         <div className="q-lab">
           <div className="q-field">
             <div className="lab">
@@ -170,6 +168,9 @@ export function GuestSettingsForm() {
             <p className="q-field-note">{t("managed.by", { organization: forkPrsManagedBy })}</p>
           ) : null}
         </div>
+        {/* Last, since what is set up in them makes them longer once it is read. */}
+        <ServerBrowserSettings />
+        <DevicesLabsGroup />
       </LabsSection>
       <LabsSection title={t("labs.sharing")}>
         <div className="q-lab">

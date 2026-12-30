@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { Fragment, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import type { ConnectionAction, ConnectionProblem } from "@/lib/client/connectionStatus";
 import { getClient, navigate } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -128,7 +129,7 @@ export function ConnectionDetails({
       </dl>
       <div className="q-conn-foot">
         <button type="button" className="q-btn ghost q-offline-action" onClick={copy}>
-          {copied ? t("connection.copied") : t("connection.copy")}
+          <SwapLabel labels={[t("connection.copy"), t("connection.copied")]} on={copied} />
         </button>
       </div>
     </section>

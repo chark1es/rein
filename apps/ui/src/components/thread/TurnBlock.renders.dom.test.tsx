@@ -6,7 +6,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 const request = vi.hoisted(() =>
   vi.fn(async () => ({ type: "error", code: "internal", message: "none", hint: null })),

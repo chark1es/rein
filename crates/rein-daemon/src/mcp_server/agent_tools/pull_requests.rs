@@ -791,6 +791,11 @@ fn overview(pr: &ForgePullRequest, body_offset: usize, body_weight: usize) -> Va
         "merged_at": summary.merged_at,
         "body": body.text,
     });
+    if summary.reviews_incomplete == Some(true) {
+        value["reviews_incomplete"] = json!(true);
+        value["review"] = json!("unknown");
+        value["review_notice"] = json!("Some reviews were unavailable. Read again before merging.");
+    }
     if let Some(shown) = more_labels {
         value["labels_omitted"] = json!(pr.labels.len() - shown);
     }
@@ -1889,7 +1894,7 @@ impl AgentToolsProvider {
                 number: record.number,
             })
             .collect();
-        let remotes = match self.forge.detect_repo(&meta.workspace_path) {
+        let remotes = match self.forge.detect_repo_async(&meta.workspace_path).await {
             Ok(remotes) => remotes,
             // A workspace without a readable repository still has its links.
             Err(_) if !linked.is_empty() => Vec::new(),
@@ -1904,57 +1909,57 @@ impl AgentToolsProvider {
         let account = target.account.as_deref();
         let (repo, number) = (&target.repo, target.number);
 
-        let pr = self
-            .forge
-            .get_pr_quiet(account, repo, number)
-            .await
-            .map_err(forge_error)?;
-        let discussion = async {
-            if !parts.discussion {
-                return None;
-            }
-            let page = self.forge.list_comments_quiet(account, repo, number).await;
-            Some(page.map_err(forge_message))
-        };
-        let checks = async {
-            if !parts.checks {
-                return None;
-            }
-            let checks = self.forge.list_checks_quiet(account, repo, number).await;
-            Some(checks.map_err(forge_message))
-        };
-        let changes = async {
-            let page = match &request.path {
-                Some(path) => self.pr_file(target, path).await,
-                None if parts.changes || parts.diff => {
-                    let per_page = if parts.diff {
-                        PATCHES_PER_PAGE
-                    } else {
-                        FILES_PER_PAGE
-                    };
-                    self.forge
-                        .get_diff(account, repo, number, request.files_page, Some(per_page))
-                        .await
+        let (pr, (discussion, checks, changes, commits)) = rein_forge::pr_snapshot(async {
+            let pr = self
+                .forge
+                .get_pr_quiet(account, repo, number)
+                .await
+                .map_err(forge_error)?;
+            let discussion = async {
+                if !parts.discussion {
+                    return None;
                 }
-                None => return None,
+                let page = self.forge.list_comments_quiet(account, repo, number).await;
+                Some(page.map_err(forge_message))
             };
-            Some(page.map_err(forge_message))
-        };
-        let commits = async {
-            if !parts.commits {
-                return None;
-            }
-            let list = self.forge.list_commits(account, repo, number).await;
-            Some(list.map_err(forge_message))
-        };
-        let (discussion, checks, changes, commits) =
-            tokio::join!(discussion, checks, changes, commits);
+            let checks = async {
+                if !parts.checks {
+                    return None;
+                }
+                let checks = self.forge.list_checks_quiet(account, repo, number).await;
+                Some(checks.map_err(forge_message))
+            };
+            let changes = async {
+                let page = match &request.path {
+                    Some(path) => self.pr_file(target, path).await,
+                    None if parts.changes || parts.diff => {
+                        let per_page = if parts.diff {
+                            PATCHES_PER_PAGE
+                        } else {
+                            FILES_PER_PAGE
+                        };
+                        self.forge
+                            .get_diff(account, repo, number, request.files_page, Some(per_page))
+                            .await
+                    }
+                    None => return None,
+                };
+                Some(page.map_err(forge_message))
+            };
+            let commits = async {
+                if !parts.commits {
+                    return None;
+                }
+                let list = self.forge.list_commits(account, repo, number).await;
+                Some(list.map_err(forge_message))
+            };
+            Ok::<_, ToolError>((pr, tokio::join!(discussion, checks, changes, commits)))
+        })
+        .await?;
 
         // The parts are separate requests. If a push landed between them they
         // describe two commits, and nobody may approve or merge from that.
-        let after = self
-            .forge
-            .get_pr_quiet(account, repo, number)
+        let after = rein_forge::pr_snapshot(self.forge.get_pr_quiet(account, repo, number))
             .await
             .map_err(forge_error)?;
         let head_changed = after.summary.head_sha != pr.summary.head_sha;

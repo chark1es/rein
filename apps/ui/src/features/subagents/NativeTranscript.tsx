@@ -94,7 +94,9 @@ export function NativeTranscript({
         </Tip>
       </div>
       <div className="q-sub-tx-title">
-        <h3 title={row.title}>{row.title}</h3>
+        <h3 dir="auto" title={row.title}>
+          {row.title}
+        </h3>
         <span className="q-faint q-num">
           {[rowStatusLabel(row), row.model, elapsedLabel(row, now)].filter(Boolean).join(" · ")}
         </span>

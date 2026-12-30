@@ -963,6 +963,10 @@ pub enum ClientRequest {
         workspace: String,
         /// Workspace-relative directory path.
         path: String,
+        /// Request later badges for this listing with hello.workspace_updates.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        listing_id: Option<String>,
     },
     /// Read one file as text, with encoding detection and an etag.
     FsRead {
@@ -2531,6 +2535,10 @@ pub enum ClientRequest {
     GitStatus {
         /// Thread whose workspace is read.
         thread_id: ThreadId,
+        /// Receive invalidations with hello.workspace_updates.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        updates: bool,
     },
     /// Stage what was asked and commit it.
     ///

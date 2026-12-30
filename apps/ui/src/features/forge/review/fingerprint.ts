@@ -1,11 +1,7 @@
 import { blake3Hex } from "@/features/attachments/blake3";
-import type { ForgeFileDiff, ForgePrSummary, ForgeRepoRef } from "@/gen";
+import type { ForgeFileDiff, ForgePrSummary } from "@/gen";
 
-/** Names one pull request in this device's storage, on every computer alike. */
-export function prKey(repo: ForgeRepoRef, number: number): string {
-  const base = repo.base_url.replace(/\/+$/, "").toLowerCase();
-  return `${repo.forge}:${base}/${repo.owner}/${repo.repo}#${number}`;
-}
+export { prKey } from "./key";
 
 /**
  * What a file with no complete patch is remembered against. A forge that does

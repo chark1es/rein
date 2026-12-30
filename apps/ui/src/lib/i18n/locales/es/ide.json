@@ -21,6 +21,7 @@
     "pickAnother": "Elegir otro archivo",
     "deletedOnDisk": "Este archivo se eliminó en el disco.",
     "changedOnDisk": "Este archivo cambió en el disco mientras lo editabas.",
+    "otherBranch": "Empezaste esta edición en {{from}}. La carpeta está ahora en {{to}}.",
     "reload": "Recargar",
     "keepMine": "Mantener mi versión",
     "reloadKept": "Se conservó tu texto más reciente en {{path}}",
@@ -233,7 +234,9 @@
     "added_one": "{{count, number}} comentario de revisión añadido al borrador",
     "added_many": "{{count, number}} comentarios de revisión añadidos al borrador",
     "added_other": "{{count, number}} comentarios de revisión añadidos al borrador",
-    "addedBody": "Se envían cuando pulses Enviar en el compositor."
+    "addedBody": "Se envían cuando pulses Enviar en el compositor.",
+    "sentElsewhere": "Ya se enviaron desde otra ventana",
+    "sentElsewhereBody": "Estos comentarios están en el borrador de esa ventana o se eliminaron allí."
   },
   "workspace": {
     "filter": "Filtrar {{name}}",

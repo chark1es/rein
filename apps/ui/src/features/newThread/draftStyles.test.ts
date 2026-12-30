@@ -1,14 +1,13 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
+import { quietCss } from "@/test/sheets";
+
 /**
  * The draft composer's layout rules (ADR-139) that a DOM test cannot see:
  * jsdom does no layout, so these read the stylesheet.
  */
-const quiet = readFileSync(new URL("../../styles/quiet.css", import.meta.url), "utf8").replace(
-  /\/\*[\s\S]*?\*\//g,
-  "",
-);
+const quiet = quietCss().replace(/\/\*[\s\S]*?\*\//g, "");
 
 /** The declarations of the first rule for `selector`. */
 function rule(selector: string): string {

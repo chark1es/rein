@@ -233,7 +233,7 @@ const report: AccountLimitsReport = {
 };
 
 beforeAll(async () => {
-  await ensureNamespaces(["usage"]);
+  await ensureNamespaces(["usage", "thread"]);
   Element.prototype.hasPointerCapture ??= () => false;
   Element.prototype.scrollIntoView ??= () => undefined;
   Object.defineProperty(window, "matchMedia", {

@@ -102,6 +102,7 @@ vi.mock("@tanstack/react-virtual", () => ({
     getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index })),
     getTotalSize: () => count * 160,
     measureElement: () => undefined,
+    containerRef: () => undefined,
     scrollToOffset: () => undefined,
     scrollOffset: 0,
     getVirtualItemForOffset: () => undefined,
@@ -115,7 +116,7 @@ vi.mock("@tanstack/react-virtual", () => ({
 
 import { ThreadStream } from "./ThreadStream";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 describe("ThreadStream queue rows", () => {
   afterEach(() => cleanup());

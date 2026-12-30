@@ -3,8 +3,10 @@
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { usePanelChanges } from "./usePanelChanges";
+
+await ensureNamespaces(["thread"]);
 
 const mock = vi.hoisted(() => ({
   state: {
@@ -29,6 +31,7 @@ vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   frontMachine: () => "A",
   machineRef: () => ({ machine: "A", client: { request: vi.fn() } }),
+  onConnectionReady: () => () => undefined,
   pushToast: vi.fn(),
 }));
 
@@ -40,6 +43,8 @@ vi.mock("@/features/changes/store", () => ({
   loadTurnChanges: vi.fn(async () => ({ turn_id: "turn_b", files: [] })),
   revertFiles: vi.fn(),
   revertFile: vi.fn(),
+  takeChangesTurn: () => null,
+  waitingChangesTurn: () => null,
 }));
 
 describe("usePanelChanges", () => {

@@ -31,6 +31,7 @@ use sqlx::{Row, SqlitePool};
 use crate::issue_links::IssueLinkRecord;
 use crate::pr_links::{PrLinkEnd, PrLinkOutcome, PrLinkRecord, StoredPrWatch};
 
+mod headers;
 mod upkeep;
 
 /// The answer a send under a client message id got, kept with the append
@@ -174,6 +175,21 @@ pub struct ProviderTurnRecord {
     /// that never saw it.
     #[serde(default)]
     pub provider_session: Option<String>,
+}
+
+/// An explicit change to the provider boundaries in this write (ADR-300).
+/// A live thread and a row read from disk always carry `Unchanged`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ProviderTurns {
+    /// Leave the durable boundaries alone, even on a cold row cache.
+    #[default]
+    Unchanged,
+    /// One provider accepted a prompt.
+    Accepted(TurnId, ProviderTurnRecord),
+    /// A rewind or a context handoff discarded these turns.
+    Remove(Vec<TurnId>),
+    /// Import or repair a complete set, including an empty one.
+    Replace(BTreeMap<String, ProviderTurnRecord>),
 }
 
 /// How full a thread's context was at its latest usable reading.
@@ -328,8 +344,8 @@ pub struct ThreadMeta {
     /// Kept apart from `checkout`, so that a record that is missing or cannot
     /// be read counts as a stranger's code ([`Self::has_foreign_code`]).
     pub on_pull_request: bool,
-    /// The provider ids of each delivered prompt, keyed by the thread's turn.
-    pub provider_turns: std::collections::BTreeMap<String, ProviderTurnRecord>,
+    /// Boundary edits staged on a copy for one atomic write.
+    pub provider_turns: ProviderTurns,
 
     /// The switch this thread's durable row last committed to.
     ///
@@ -1332,8 +1348,8 @@ fn followed_rows_sql() -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "(json_extract(event_json, '$.type') NOT IN ({types})
-          OR json_extract(event_json, '$.thread_id') IN (SELECT value FROM json_each(?)))"
+        "(kind NOT IN ({types})
+          OR COALESCE(other_thread, thread_id) IN (SELECT value FROM json_each(?)))"
     )
 }
 
@@ -1500,6 +1516,24 @@ pub(crate) fn running_compactions<'a>(events: impl IntoIterator<Item = &'a Event
         .collect()
 }
 
+/// The live prompt named by an edit and the distinct turns it would cut.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RewindCut {
+    pub(crate) target: crate::rewind::LivePrompt,
+    pub(crate) removed: Vec<TurnId>,
+}
+
+/// Which turns need their complete transcript for a journal read.
+#[derive(Clone, Copy)]
+pub enum TurnRead<'a> {
+    /// Every turn and item.
+    All,
+    /// A fork needs every item through this turn, including late updates.
+    Through(&'a TurnId),
+    /// Turn order, user prompts and evidence of completion, for tip checks and Continue.
+    Outline,
+}
+
 /// Durable log of domain and projected events.
 #[async_trait]
 pub trait Journal: Send + Sync {
@@ -1512,8 +1546,32 @@ pub trait Journal: Send + Sync {
         Ok(())
     }
 
+    /// Convert one batch of older events. True while there are more.
+    async fn backfill_event_headers(&self) -> Result<bool, JournalError> {
+        Ok(false)
+    }
+
+    /// Build the receipt expiry index on an older populated file during upkeep.
+    async fn ensure_receipt_index(&self) -> Result<(), JournalError> {
+        Ok(())
+    }
+
+    /// Read-only connection pool, shared with the writer in memory.
+    fn sql_reader(&self) -> Option<&SqlitePool> {
+        self.sql_pool()
+    }
+
     /// All thread metadata, oldest first.
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError>;
+
+    /// The boundary for exactly this turn. Never borrow a later turn's id.
+    async fn provider_turn(
+        &self,
+        _thread_id: &ThreadId,
+        _turn_id: &TurnId,
+    ) -> Result<Option<ProviderTurnRecord>, JournalError> {
+        Ok(None)
+    }
 
     /// Provider transcripts already owned by rein, including retired sessions
     /// when the journal keeps their history.
@@ -1676,6 +1734,14 @@ pub trait Journal: Send + Sync {
     /// Read while the append lock is held, this is the boundary between the
     /// subscribe replay and live events.
     async fn head(&self) -> Result<u64, JournalError>;
+
+    /// Reserve a reader before taking the append lane. Poll the returned
+    /// future only under the lane so the query sees all preceding commits.
+    async fn reserve_head(
+        &self,
+    ) -> Result<futures::future::BoxFuture<'_, Result<u64, JournalError>>, JournalError> {
+        Ok(self.head())
+    }
 
     /// How many projected events lie in `(after, through]`, and their stored
     /// size in bytes, counting at most `max_events + 1` of them.
@@ -2005,6 +2071,44 @@ pub trait Journal: Send + Sync {
         thread_id: &ThreadId,
     ) -> Result<Vec<JournaledTurn>, JournalError>;
 
+    /// For a fork or tip check. Only the requested prefix has complete
+    /// items. Every turn keeps its place and forkability.
+    async fn read_turns_for(
+        &self,
+        thread_id: &ThreadId,
+        _read: TurnRead<'_>,
+    ) -> Result<Vec<JournaledTurn>, JournalError> {
+        self.read_journaled_turns(thread_id).await
+    }
+
+    /// Locate an editable prompt and the turns after it. Non-SQL journals
+    /// use the complete replay as the reference fold.
+    async fn rewind_cut(
+        &self,
+        thread_id: &ThreadId,
+        item: &str,
+    ) -> Result<Option<RewindCut>, JournalError> {
+        let events = self.read_wire_since(thread_id, 0).await?;
+        let prompts = crate::rewind::live_prompts(&events);
+        Ok(prompts
+            .iter()
+            .position(|prompt| prompt.item_id == item)
+            .map(|index| RewindCut {
+                target: prompts[index].clone(),
+                removed: crate::rewind::removed_turns(&prompts, index),
+            }))
+    }
+
+    /// Whether an edit removed the prompt for a missing fork target.
+    async fn prompt_was_removed(
+        &self,
+        thread_id: &ThreadId,
+        turn: &TurnId,
+    ) -> Result<bool, JournalError> {
+        let events = self.read_wire_since(thread_id, 0).await?;
+        Ok(crate::rewind::removed_turn_ids(&events).contains(turn))
+    }
+
     /// Records the provider's own id for one turn.
     ///
     /// A native fork that can copy through a named turn names this id, so the
@@ -2192,6 +2296,12 @@ pub trait Journal: Send + Sync {
     /// it missed.
     async fn compact_summaries(&self, _through: u64, _limit: usize) -> Result<u64, JournalError> {
         Ok(0)
+    }
+
+    /// Build the index under the maintenance gate, then release the gate
+    /// before the first batch of discovery reads.
+    async fn prepare_delta_compaction(&self) -> Result<(), JournalError> {
+        Ok(())
     }
 
     /// Folds the streamed text of finished replies (ADR-229).
@@ -2523,7 +2633,7 @@ pub struct SqliteJournal {
     /// reconnecting client's catch-up never queues behind a commit. The same
     /// pool as `pool` for an in-memory journal.
     reader: SqlitePool,
-    /// A fingerprint of each thread row (and its provider turns) as this
+    /// A fingerprint of each thread row as this
     /// journal last committed it (ADR-124), shared by every clone of this
     /// journal.
     ///
@@ -2766,6 +2876,8 @@ impl SqliteJournal {
         .execute(&self.pool)
         .await?;
 
+        self.ensure_headers().await?;
+
         // Each thread's lifecycle log folded up to `through_seq` (ADR-263), so
         // a start does not replay every tool call ever made. Only a shortcut:
         // `mark` ties it to the fold's rules and to the event it ends at, and
@@ -2919,6 +3031,16 @@ impl SqliteJournal {
         )
         .execute(&self.pool)
         .await?;
+
+        // Index an empty store now. Upkeep handles existing receipts so
+        // upgrading a busy machine never sorts a day's sends at startup.
+        if sqlx::query_scalar::<_, i64>("SELECT 1 FROM daemon_send_receipts LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await?
+            .is_none()
+        {
+            self.ensure_receipt_index().await?;
+        }
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS daemon_steer_items (
@@ -3744,41 +3866,19 @@ pub(crate) fn fingerprint(value: &impl std::hash::Hash) -> [u8; 16] {
     print
 }
 
-/// What the row cache keeps per thread (ADR-124): the row's fingerprint and
-/// one per provider turn, instead of a copy of the whole metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RowPrint {
-    row: [u8; 16],
-    turns: BTreeMap<String, [u8; 16]>,
-}
+/// Provider boundaries have their own keys. Only the thread row is cached.
+type RowPrint = [u8; 16];
 
-/// One thread row ready to write: its values, its provider turns as stored,
-/// and the fingerprint the cache compares.
 struct RowPlan {
     values: ThreadRowValues,
-    turns: Vec<(String, String)>,
     print: RowPrint,
 }
 
 impl RowPlan {
     fn of(meta: &ThreadMeta) -> Result<Self, JournalError> {
         let values = ThreadRowValues::of(meta)?;
-        let mut turns = Vec::with_capacity(meta.provider_turns.len());
-        let mut prints = BTreeMap::new();
-        for (turn_id, record) in &meta.provider_turns {
-            let json = serde_json::to_string(record)?;
-            prints.insert(turn_id.clone(), fingerprint(&json));
-            turns.push((turn_id.clone(), json));
-        }
-        let print = RowPrint {
-            row: fingerprint(&values),
-            turns: prints,
-        };
-        Ok(Self {
-            values,
-            turns,
-            print,
-        })
+        let print = fingerprint(&values);
+        Ok(Self { values, print })
     }
 }
 
@@ -3806,65 +3906,62 @@ enum RowOutcome {
 /// Writes the planned row unless `previous`, the cached fingerprint, says the
 /// disk already holds it.
 ///
-/// Returns whether the row's own columns were written. The provider turns
-/// are written as a difference from the cached fingerprints; with none
-/// cached they are replaced whole, which also moves an older daemon's JSON
-/// map into its table.
+/// The first write moves an older daemon's inline map in the same
+/// transaction, before clearing the column. The keyed rows win on overlap.
 async fn write_thread_row_on(
     conn: &mut sqlx::SqliteConnection,
     previous: Option<&RowPrint>,
-    thread_id: &ThreadId,
+    meta: &ThreadMeta,
     plan: &RowPlan,
 ) -> Result<bool, JournalError> {
-    if previous == Some(&plan.print) {
-        return Ok(false);
+    let thread_id = &meta.thread_id;
+    let row_changed = previous != Some(&plan.print);
+    if previous.is_none() && !matches!(meta.provider_turns, ProviderTurns::Replace(_)) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO daemon_provider_turns (thread_id, turn_id, record_json)
+             SELECT t.thread_id, j.key, j.value
+             FROM daemon_threads t, json_each(
+                 CASE WHEN json_valid(t.provider_turns_json) THEN t.provider_turns_json END
+             ) j
+             WHERE t.thread_id = ? AND j.type = 'object' AND typeof(j.key) = 'text'",
+        )
+        .bind(thread_id.as_str())
+        .execute(&mut *conn)
+        .await?;
     }
-    let row_changed = previous.is_none_or(|previous| previous.row != plan.print.row);
     if row_changed {
         plan.values.write_on(conn).await?;
     }
-    write_provider_turns_on(
-        conn,
-        thread_id,
-        previous.map(|previous| &previous.turns),
-        plan,
-    )
-    .await?;
-    Ok(row_changed)
-}
-
-/// Brings a thread's provider-turn rows from `previous` to the plan's.
-async fn write_provider_turns_on(
-    conn: &mut sqlx::SqliteConnection,
-    thread_id: &ThreadId,
-    previous: Option<&BTreeMap<String, [u8; 16]>>,
-    plan: &RowPlan,
-) -> Result<(), JournalError> {
-    let Some(previous) = previous else {
-        sqlx::query("DELETE FROM daemon_provider_turns WHERE thread_id = ?")
-            .bind(thread_id.as_str())
-            .execute(&mut *conn)
+    match &meta.provider_turns {
+        ProviderTurns::Unchanged => {}
+        ProviderTurns::Accepted(turn_id, record) => {
+            insert_provider_turn_on(
+                conn,
+                thread_id,
+                turn_id.as_str(),
+                &serde_json::to_string(record)?,
+            )
             .await?;
-        for (turn_id, json) in &plan.turns {
-            insert_provider_turn_on(conn, thread_id, turn_id, json).await?;
         }
-        return Ok(());
-    };
-    for (turn_id, json) in &plan.turns {
-        if previous.get(turn_id) != plan.print.turns.get(turn_id) {
-            insert_provider_turn_on(conn, thread_id, turn_id, json).await?;
-        }
-    }
-    for turn_id in previous.keys() {
-        if !plan.print.turns.contains_key(turn_id) {
-            sqlx::query("DELETE FROM daemon_provider_turns WHERE thread_id = ? AND turn_id = ?")
+        ProviderTurns::Remove(turns) => {
+            sqlx::query("DELETE FROM daemon_provider_turns WHERE thread_id = ? AND turn_id IN (SELECT value FROM json_each(?))")
                 .bind(thread_id.as_str())
-                .bind(turn_id)
+                .bind(serde_json::to_string(turns)?)
                 .execute(&mut *conn)
                 .await?;
         }
+        ProviderTurns::Replace(turns) => {
+            sqlx::query("DELETE FROM daemon_provider_turns WHERE thread_id = ?")
+                .bind(thread_id.as_str())
+                .execute(&mut *conn)
+                .await?;
+            for (turn_id, record) in turns {
+                insert_provider_turn_on(conn, thread_id, turn_id, &serde_json::to_string(record)?)
+                    .await?;
+            }
+        }
     }
-    Ok(())
+    Ok(row_changed)
 }
 
 async fn insert_provider_turn_on(
@@ -3900,6 +3997,13 @@ fn stored_event_json(event: &Event) -> Result<String, serde_json::Error> {
         }
         _ => serde_json::to_string(event),
     }
+}
+
+async fn read_head(reader: &mut sqlx::SqliteConnection) -> Result<u64, JournalError> {
+    let head: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM daemon_wire_events")
+        .fetch_one(reader)
+        .await?;
+    Ok(head.unwrap_or(0) as u64)
 }
 
 /// Inserts wire events on any connection and returns their global sequences.
@@ -3987,10 +4091,15 @@ fn fold_subagent(turns: &mut [JournaledTurn], view: &rein_protocol::SubagentView
 
 /// The index of `turn_id` in `turns`, appending an empty turn when this event
 /// is the first one the journal holds for it.
-fn turn_index(turns: &mut Vec<JournaledTurn>, turn_id: &rein_protocol::TurnId) -> usize {
-    match turns.iter().position(|turn| &turn.turn_id == turn_id) {
-        Some(index) => index,
+fn turn_index(
+    positions: &mut HashMap<TurnId, usize>,
+    turns: &mut Vec<JournaledTurn>,
+    turn_id: &rein_protocol::TurnId,
+) -> usize {
+    match positions.get(turn_id) {
+        Some(index) => *index,
         None => {
+            positions.insert(turn_id.clone(), turns.len());
             turns.push(JournaledTurn {
                 turn_id: turn_id.clone(),
                 started_at: None,
@@ -4014,12 +4123,7 @@ fn turn_index(turns: &mut Vec<JournaledTurn>, turn_id: &rein_protocol::TurnId) -
 /// Where [`Journal::compact_deltas`] stopped, in `daemon_journal_meta`.
 const DELTAS_COMPACTED_THROUGH: &str = "deltas_compacted_through";
 
-/// One batch of [`Journal::compact_deltas`] inside the caller's transaction.
-async fn compact_deltas_on(
-    conn: &mut sqlx::SqliteConnection,
-    through: u64,
-    limit: usize,
-) -> Result<DeltaCompaction, JournalError> {
+async fn delta_cursor(conn: &mut sqlx::SqliteConnection) -> Result<i64, JournalError> {
     let after: i64 =
         sqlx::query_scalar::<_, String>("SELECT value FROM daemon_journal_meta WHERE key = ?")
             .bind(DELTAS_COMPACTED_THROUGH)
@@ -4027,10 +4131,17 @@ async fn compact_deltas_on(
             .await?
             .and_then(|value| value.parse().ok())
             .unwrap_or(0);
-    let through = i64::try_from(through).unwrap_or(i64::MAX);
-    if after >= through {
-        return Ok(DeltaCompaction::default());
-    }
+    Ok(after)
+}
+
+/// A completed message never changes. Only another compactor moving the
+/// cursor can invalidate this discovery before the write.
+async fn completed_messages(
+    conn: &mut sqlx::SqliteConnection,
+    after: i64,
+    through: i64,
+    limit: usize,
+) -> Result<Vec<sqlx::sqlite::SqliteRow>, JournalError> {
     // The completed messages walk their own partial index (ADR-110) in
     // sequence order, so a pass reads only finished messages, never the
     // deltas between them.
@@ -4051,6 +4162,15 @@ async fn compact_deltas_on(
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
     .fetch_all(&mut *conn)
     .await?;
+    Ok(completed)
+}
+
+async fn compact_deltas_on(
+    conn: &mut sqlx::SqliteConnection,
+    after: i64,
+    completed: Vec<sqlx::sqlite::SqliteRow>,
+    limit: usize,
+) -> Result<DeltaCompaction, JournalError> {
     let mut done = DeltaCompaction::default();
     let mut last = after;
     for row in completed {
@@ -4131,6 +4251,16 @@ const REPLACED_SUMMARIES: &str = "SELECT old.seq FROM daemon_wire_events AS old
 
 #[async_trait]
 impl Journal for SqliteJournal {
+    async fn backfill_event_headers(&self) -> Result<bool, JournalError> {
+        self.backfill_headers().await
+    }
+
+    async fn ensure_receipt_index(&self) -> Result<(), JournalError> {
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_daemon_receipts_expiry ON daemon_send_receipts(recorded_at)")
+            .execute(&self.pool).await?;
+        Ok(())
+    }
+
     async fn compact_summaries(&self, through: u64, limit: usize) -> Result<u64, JournalError> {
         self.ensure_summary_index().await?;
         let removed = sqlx::query(&format!(
@@ -4160,11 +4290,8 @@ impl Journal for SqliteJournal {
         // far back as its tail reaches. Only the tags are parsed.
         loop {
             let rows = sqlx::query(
-                "SELECT seq,
-                        json_extract(event_json, '$.type') AS kind,
-                        json_extract(event_json, '$.turn_id') AS turn_id,
-                        json_extract(event_json, '$.before_item_id') AS rewound
-                   FROM daemon_wire_events
+                "SELECT seq, kind, turn_id, rewound
+                   FROM daemon_wire_with_headers
                   WHERE thread_id = ?1 AND seq > ?2 AND seq < ?3
                   ORDER BY seq DESC
                   LIMIT ?4",
@@ -4290,23 +4417,43 @@ impl Journal for SqliteJournal {
         limit: usize,
     ) -> Result<DeltaCompaction, JournalError> {
         self.ensure_delta_index().await?;
-        // One write transaction per batch: the cursor moves with the rows it
-        // covers, so a crash or a second daemon never skips or repeats a
-        // stretch. `BEGIN IMMEDIATE` takes the write lock up front instead of
-        // upgrading a read, which `busy_timeout` cannot wait out.
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        match compact_deltas_on(&mut conn, through, limit).await {
-            Ok(done) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
-                WriteCounts::add(&self.counts.pruned_wire_events, done.removed);
-                Ok(done)
+        let through = i64::try_from(through).unwrap_or(i64::MAX);
+        loop {
+            let (after, completed) = {
+                let mut reader = self.reader.acquire().await?;
+                let after = delta_cursor(&mut reader).await?;
+                if after >= through || limit == 0 {
+                    return Ok(DeltaCompaction::default());
+                }
+                (
+                    after,
+                    completed_messages(&mut reader, after, through, limit).await?,
+                )
+            };
+            if completed.is_empty() {
+                return Ok(DeltaCompaction::default());
             }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(error)
+            // Release the reader before taking the writer, even in memory
+            // where they share one connection. On cancellation sqlx rolls
+            // back the deletes together with the cursor.
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            if delta_cursor(&mut tx).await? != after {
+                tx.rollback().await?;
+                continue;
             }
+            let done = compact_deltas_on(&mut tx, after, completed, limit).await?;
+            tx.commit().await?;
+            WriteCounts::add(&self.counts.pruned_wire_events, done.removed);
+            return Ok(done);
         }
+    }
+
+    async fn prepare_delta_compaction(&self) -> Result<(), JournalError> {
+        self.ensure_delta_index().await
+    }
+
+    fn sql_reader(&self) -> Option<&SqlitePool> {
+        Some(&self.reader)
     }
 
     fn sql_pool(&self) -> Option<&SqlitePool> {
@@ -4372,8 +4519,7 @@ impl Journal for SqliteJournal {
         let previous = written.remove(&meta.thread_id);
         let result = async {
             let mut tx = self.pool.begin().await?;
-            let row =
-                write_thread_row_on(&mut tx, previous.as_ref(), &meta.thread_id, &plan).await?;
+            let row = write_thread_row_on(&mut tx, previous.as_ref(), meta, &plan).await?;
             tx.commit().await?;
             Ok::<_, JournalError>(row)
         }
@@ -4402,7 +4548,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -4500,10 +4646,7 @@ impl Journal for SqliteJournal {
                 worktree_identity: row
                     .try_get::<Option<String>, _>("worktree_identity_json")?
                     .and_then(|json| serde_json::from_str(&json).ok()),
-                provider_turns: row
-                    .try_get::<Option<String>, _>("provider_turns_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
+                provider_turns: Default::default(),
                 forked_from: row
                     .try_get::<Option<String>, _>("forked_json")?
                     .and_then(|json| serde_json::from_str(&json).ok()),
@@ -4569,38 +4712,34 @@ impl Journal for SqliteJournal {
                 on_pull_request: row.try_get::<i64, _>("on_pull_request")? != 0 && !left,
             });
         }
-        // The table's rows are the current ones; an older daemon's map in the
-        // row only fills in turns the table does not have yet.
-        let turns =
-            sqlx::query("SELECT thread_id, turn_id, record_json FROM daemon_provider_turns")
-                .fetch_all(&self.pool)
-                .await?;
-        if !turns.is_empty() {
-            let index: HashMap<String, usize> = metas
-                .iter()
-                .enumerate()
-                .map(|(position, meta)| (meta.thread_id.as_str().to_owned(), position))
-                .collect();
-            for row in turns {
-                let thread_id: String = row.try_get("thread_id")?;
-                let Some(&position) = index.get(&thread_id) else {
-                    continue;
-                };
-                let turn_id: String = row.try_get("turn_id")?;
-                let record_json: String = row.try_get("record_json")?;
-                match serde_json::from_str(&record_json) {
-                    Ok(record) => {
-                        metas[position].provider_turns.insert(turn_id, record);
-                    }
-                    Err(error) => tracing::warn!(
-                        %error,
-                        thread_id,
-                        "a provider turn could not be read; its turn rewinds by handoff"
-                    ),
-                }
-            }
-        }
         Ok(metas)
+    }
+
+    async fn provider_turn(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<Option<ProviderTurnRecord>, JournalError> {
+        // One snapshot even if the first write is moving an inline map.
+        let json: Option<String> = sqlx::query_scalar(
+            "SELECT record_json FROM daemon_provider_turns WHERE thread_id = ?1 AND turn_id = ?2
+             UNION ALL
+             SELECT j.value FROM daemon_threads t, json_each(
+                 CASE WHEN json_valid(t.provider_turns_json) THEN t.provider_turns_json END
+             ) j
+             WHERE t.thread_id = ?1 AND j.key = ?2 AND j.type = 'object' LIMIT 1",
+        )
+        .bind(thread_id.as_str())
+        .bind(turn_id.as_str())
+        .fetch_optional(&self.reader)
+        .await?;
+        Ok(json.and_then(|json| match serde_json::from_str(&json) {
+            Ok(record) => Some(record),
+            Err(error) => {
+                tracing::warn!(%error, %thread_id, "unreadable provider boundary, using handoff");
+                None
+            }
+        }))
     }
 
     async fn append(
@@ -4938,10 +5077,20 @@ impl Journal for SqliteJournal {
     }
 
     async fn head(&self) -> Result<u64, JournalError> {
-        let head: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM daemon_wire_events")
-            .fetch_one(&self.reader)
-            .await?;
-        Ok(head.unwrap_or(0) as u64)
+        let mut reader = self.reader.acquire().await?;
+        read_head(&mut reader).await
+    }
+
+    async fn reserve_head(
+        &self,
+    ) -> Result<futures::future::BoxFuture<'_, Result<u64, JournalError>>, JournalError> {
+        // In-memory tests share the writer's sole connection. Never take
+        // that connection before the lane, which would invert lock order.
+        if self.reader.options().get_max_connections() == 1 {
+            return Ok(self.head());
+        }
+        let mut reader = self.reader.acquire().await?;
+        Ok(Box::pin(async move { read_head(&mut reader).await }))
     }
 
     async fn global_gap(
@@ -4959,9 +5108,9 @@ impl Journal for SqliteJournal {
                 "SELECT COUNT(*) AS scanned,
                         COALESCE(SUM(CASE WHEN followed THEN 1 ELSE 0 END), 0) AS events,
                         COALESCE(SUM(CASE WHEN followed THEN size ELSE 0 END), 0) AS bytes
-                   FROM (SELECT LENGTH(CAST(event_json AS BLOB)) AS size,
+                   FROM (SELECT octet_length(event_json) AS size,
                                 {} AS followed
-                           FROM daemon_wire_events
+                           FROM daemon_wire_with_headers
                           WHERE seq > ? AND seq <= ?
                           ORDER BY seq ASC
                           LIMIT ?)",
@@ -4987,7 +5136,7 @@ impl Journal for SqliteJournal {
         // past the cap, so the scan is bounded whatever the gap.
         let row = sqlx::query(
             "SELECT COUNT(*) AS events, COALESCE(SUM(size), 0) AS bytes
-               FROM (SELECT LENGTH(CAST(event_json AS BLOB)) AS size
+               FROM (SELECT octet_length(event_json) AS size
                        FROM daemon_wire_events
                       WHERE seq > ? AND seq <= ?
                       ORDER BY seq ASC
@@ -5028,7 +5177,7 @@ impl Journal for SqliteJournal {
             }
             Some(followed) => {
                 let sql = format!(
-                    "SELECT seq, thread_id, event_json FROM daemon_wire_events
+                    "SELECT seq, thread_id, event_json FROM daemon_wire_with_headers
                       WHERE seq > ? AND seq <= ? AND {}
                       ORDER BY seq ASC LIMIT ?",
                     followed_rows_sql()
@@ -5212,16 +5361,36 @@ impl Journal for SqliteJournal {
         &self,
         thread_id: &ThreadId,
     ) -> Result<Vec<JournaledTurn>, JournalError> {
+        self.read_turns_for(thread_id, TurnRead::All).await
+    }
+
+    async fn rewind_cut(
+        &self,
+        thread_id: &ThreadId,
+        item: &str,
+    ) -> Result<Option<RewindCut>, JournalError> {
+        Ok(self.prompt_history(thread_id, Some(item)).await?.0)
+    }
+
+    async fn prompt_was_removed(
+        &self,
+        thread_id: &ThreadId,
+        turn: &TurnId,
+    ) -> Result<bool, JournalError> {
+        Ok(self.prompt_history(thread_id, None).await?.1.contains(turn))
+    }
+
+    async fn read_turns_for(
+        &self,
+        thread_id: &ThreadId,
+        read: TurnRead<'_>,
+    ) -> Result<Vec<JournaledTurn>, JournalError> {
         #[cfg(test)]
-        self.whole_reads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let rows = sqlx::query(
-            "SELECT seq, event_json, recorded_at FROM daemon_wire_events
-             WHERE thread_id = ? ORDER BY seq ASC",
-        )
-        .bind(thread_id.as_str())
-        .fetch_all(&self.reader)
-        .await?;
+        if matches!(read, TurnRead::All) {
+            self.whole_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let rows = self.turn_rows(thread_id, read).await?;
         let native_rows = sqlx::query(
             "SELECT turn_id, native_turn_id FROM daemon_turn_native_ids WHERE thread_id = ?",
         )
@@ -5238,6 +5407,9 @@ impl Journal for SqliteJournal {
                 .collect();
 
         let mut turns: Vec<JournaledTurn> = Vec::new();
+        let mut positions = HashMap::new();
+        let mut running = std::collections::BTreeSet::new();
+        let mut prompt_positions = HashMap::new();
         // The turn whose `TurnStarted` has no `TurnCompleted` yet. A queued
         // prompt is journaled under its own turn id while an earlier turn runs,
         // so a row that names only the thread belongs to this turn, not to the
@@ -5248,7 +5420,7 @@ impl Journal for SqliteJournal {
         // one is given to the next turn that starts and has no prompt of its
         // own; a turn that already has its own prompt keeps it, and the held
         // prompt never became a turn.
-        let mut held_prompts: Vec<(u64, JournaledItem)> = Vec::new();
+        let mut held_prompts = std::collections::VecDeque::<(u64, JournaledItem)>::new();
         // Set once a held prompt could not be recovered. It is a message the
         // source showed and no turn owns, so every turn from here on is an
         // ambiguous fork point: copying one would drop a row the source had.
@@ -5265,7 +5437,16 @@ impl Journal for SqliteJournal {
         for row in rows {
             let seq: i64 = row.try_get("seq")?;
             let seq = u64::try_from(seq).unwrap_or(0);
-            let event_json: String = row.try_get("event_json")?;
+            let Some(event_json) = row.try_get::<Option<String>, _>("event_json")? else {
+                // A detail outside the prefix can be the first row naming
+                // a turn. It still establishes order and copied history.
+                let turn_id = TurnId::new(row.try_get::<String, _>("turn_id")?);
+                if !removed_turns.contains(&turn_id) {
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
+                    turns[index].copied |= row.try_get::<bool, _>("copied")?;
+                }
+                continue;
+            };
             let recorded_at: String = row.try_get("recorded_at")?;
             let recorded_at = DateTime::parse_from_rfc3339(&recorded_at)
                 .map(|value| value.with_timezone(&Utc))
@@ -5281,7 +5462,10 @@ impl Journal for SqliteJournal {
                         continue;
                     }
                     let previous_open = open_turn;
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
+                    if turns[index].status.is_none() {
+                        running.insert(index);
+                    }
                     turns[index].started_at = Some(started_at);
                     turns[index].started_seq = Some(seq);
                     // An older journal wrote a queued prompt under the turn it
@@ -5296,7 +5480,17 @@ impl Journal for SqliteJournal {
                         if has_own_prompt {
                             lost_prompt = true;
                         } else {
-                            let (prompt_seq, prompt) = held_prompts.remove(0);
+                            let (prompt_seq, prompt) =
+                                held_prompts.pop_front().expect("held prompt");
+                            if let JournaledItem::Item {
+                                item: Item::Message { item_id, .. },
+                                ..
+                            } = &prompt
+                            {
+                                prompt_positions
+                                    .entry(item_id.clone())
+                                    .or_insert((index, prompt_seq));
+                            }
                             turns[index].insert_item(0, prompt_seq, prompt);
                         }
                     }
@@ -5311,7 +5505,7 @@ impl Journal for SqliteJournal {
                     if removed_turns.contains(&turn_id) {
                         continue;
                     }
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
                     // An explicit authoring time marks a copied record: a live
                     // turn's items carry none and fall back to the journal's.
                     if at.is_some() {
@@ -5336,7 +5530,7 @@ impl Journal for SqliteJournal {
                         && open_turn == Some(index)
                         && turns[index].items.iter().any(is_user_prompt)
                     {
-                        held_prompts.push((seq, JournaledItem::Item { item, at }));
+                        held_prompts.push_back((seq, JournaledItem::Item { item, at }));
                         continue;
                     }
                     // The daemon finishes a streamed reply with one item that
@@ -5368,6 +5562,16 @@ impl Journal for SqliteJournal {
                         }
                         continue;
                     }
+                    if let Item::Message {
+                        item_id,
+                        role: rein_protocol::MessageRole::User,
+                        ..
+                    } = &item
+                    {
+                        prompt_positions
+                            .entry(item_id.clone())
+                            .or_insert((index, seq));
+                    }
                     turns[index].push_item(seq, JournaledItem::Item { item, at });
                 }
                 Event::MessageDelta {
@@ -5379,7 +5583,7 @@ impl Journal for SqliteJournal {
                     if removed_turns.contains(&turn_id) {
                         continue;
                     }
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
                     if let Some((turn, position)) = streaming.get(&item_id) {
                         if let JournaledItem::Item {
                             item: Item::Message { text: current, .. },
@@ -5411,7 +5615,7 @@ impl Journal for SqliteJournal {
                     if removed_turns.contains(&turn_id) {
                         continue;
                     }
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
                     turns[index].push_item(seq, JournaledItem::ToolCall { tool_call });
                 }
                 Event::Plan {
@@ -5420,7 +5624,7 @@ impl Journal for SqliteJournal {
                     if removed_turns.contains(&turn_id) {
                         continue;
                     }
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
                     match turns[index]
                         .items
                         .iter_mut()
@@ -5499,15 +5703,14 @@ impl Journal for SqliteJournal {
                     if removed_turns.contains(&turn_id) {
                         continue;
                     }
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
                     turns[index].status = Some(status);
                     turns[index].usage = Some(usage);
                     turns[index].changes = changes;
                     turns[index].completed_seq = Some(seq);
+                    running.remove(&index);
                     if open_turn == Some(index) {
-                        open_turn = turns
-                            .iter()
-                            .rposition(|turn| turn.started_at.is_some() && turn.status.is_none());
+                        open_turn = running.last().copied();
                     }
                 }
                 Event::ThreadRewound { before_item_id, .. } => {
@@ -5515,40 +5718,38 @@ impl Journal for SqliteJournal {
                     // prompt and everything after it left the conversation. A
                     // fork must never copy them back, so they leave this reader
                     // too, and any later row that still names one is ignored.
-                    let named = |item: &JournaledItem| {
-                        matches!(
-                            item,
-                            JournaledItem::Item {
-                                item: Item::Message {
-                                    item_id,
-                                    role: rein_protocol::MessageRole::User,
-                                    ..
-                                },
-                                ..
-                            } if item_id.as_str() == before_item_id.as_str()
-                        )
-                    };
-                    let Some(cut) = turns.iter().position(|turn| turn.items.iter().any(named))
-                    else {
+                    let Some(&(cut, cut_seq)) = prompt_positions.get(&before_item_id) else {
                         continue;
                     };
-                    let cut_seq = turns[cut]
-                        .items
-                        .iter()
-                        .position(named)
-                        .and_then(|position| turns[cut].item_seqs.get(position).copied());
+                    drop(running.split_off(&cut));
                     for turn in turns.drain(cut..) {
+                        positions.remove(&turn.turn_id);
+                        for item in turn.items {
+                            if let JournaledItem::Item {
+                                item:
+                                    Item::Message {
+                                        item_id,
+                                        role: rein_protocol::MessageRole::User,
+                                        ..
+                                    },
+                                ..
+                            } = item
+                                && prompt_positions
+                                    .get(&item_id)
+                                    .is_some_and(|(index, _)| *index >= cut)
+                            {
+                                prompt_positions.remove(&item_id);
+                            }
+                        }
                         removed_turns.insert(turn.turn_id);
                     }
                     // A prompt an older journal held without a turn of its own
                     // stays held when it was shown before the cut item, and
                     // leaves with the cut when it was shown after it.
-                    held_prompts.retain(|(seq, _)| cut_seq.is_some_and(|cut_seq| *seq < cut_seq));
+                    held_prompts.retain(|(seq, _)| *seq < cut_seq);
                     // Streamed text still refers to turn indexes the cut dropped.
                     streaming.retain(|_, (turn, _)| *turn < cut);
-                    open_turn = turns
-                        .iter()
-                        .rposition(|turn| turn.started_at.is_some() && turn.status.is_none());
+                    open_turn = running.last().copied();
                 }
                 _ => {}
             }
@@ -5810,7 +6011,7 @@ impl Journal for SqliteJournal {
              ORDER BY linked_at ASC, rowid ASC",
         )
         .bind(thread_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter().map(pr_link_from_row).collect()
     }
@@ -5832,7 +6033,7 @@ impl Journal for SqliteJournal {
         .bind(&repo.owner)
         .bind(&repo.repo)
         .bind(i64::from(number))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter().map(pr_link_from_row).collect()
     }
@@ -5844,7 +6045,7 @@ impl Journal for SqliteJournal {
              FROM daemon_pr_links
              ORDER BY linked_at DESC, rowid DESC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter().map(pr_link_from_row).collect()
     }
@@ -5939,7 +6140,7 @@ impl Journal for SqliteJournal {
                     client_id, family, ceiling, watched_at, told
              FROM daemon_pr_watches ORDER BY watched_at ASC, rowid ASC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter().map(pr_watch_from_row).collect()
     }
@@ -6002,7 +6203,7 @@ impl Journal for SqliteJournal {
              ORDER BY linked_at ASC, rowid ASC",
         )
         .bind(thread_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter().map(issue_link_from_row).collect()
     }
@@ -6308,7 +6509,7 @@ impl SqliteJournal {
             tx.rollback().await?;
             return Ok(None);
         }
-        let row = write_thread_row_on(&mut tx, previous, &meta.thread_id, plan).await?;
+        let row = write_thread_row_on(&mut tx, previous, meta, plan).await?;
         if !domain.is_empty() {
             SqliteEventStore::append_in(&mut tx, &meta.thread_id, domain).await?;
         }
@@ -6384,8 +6585,8 @@ impl SqliteJournal {
         // page's end moves past it) but costs nothing against either limit
         // and its text is not selected. A page only stops once it holds one
         // event it keeps, so the first kept event always fits, as before.
-        // `CASE` is evaluated lazily: an ordinary page never parses a row, and
-        // a row too large to be a summary is never loaded just to be tested.
+        // Both CASE and COALESCE are lazy. Only an older, unconverted
+        // row small enough to be a summary needs its body for this test.
         let rows = sqlx::query(
             "WITH RECURSIVE page(seq, used, n, stopped, skipped) AS (
                  SELECT first.seq,
@@ -6396,7 +6597,11 @@ impl SqliteJournal {
                    FROM (SELECT seq, event_json,
                                 CASE WHEN NOT ?5 THEN 0
                                      WHEN octet_length(event_json) > 65536 THEN 0
-                                     ELSE json_extract(event_json, '$.type') = 'thread_upserted'
+                                     ELSE COALESCE(
+                                         (SELECT kind FROM daemon_event_headers
+                                           WHERE seq = daemon_wire_events.seq),
+                                         json_extract(event_json, '$.type')
+                                     ) = 'thread_upserted'
                                 END AS skip
                            FROM daemon_wire_events
                           WHERE thread_id = ?1
@@ -6417,7 +6622,11 @@ impl SqliteJournal {
                    JOIN (SELECT seq, event_json,
                                 CASE WHEN NOT ?5 THEN 0
                                      WHEN octet_length(event_json) > 65536 THEN 0
-                                     ELSE json_extract(event_json, '$.type') = 'thread_upserted'
+                                     ELSE COALESCE(
+                                         (SELECT kind FROM daemon_event_headers
+                                           WHERE seq = daemon_wire_events.seq),
+                                         json_extract(event_json, '$.type')
+                                     ) = 'thread_upserted'
                                 END AS skip
                            FROM daemon_wire_events
                           WHERE thread_id = ?1) AS next
@@ -6479,6 +6688,7 @@ impl SqliteJournal {
             && pending_item.is_none()
             && steer_items.is_empty()
             && receipt.is_none()
+            && matches!(meta.provider_turns, ProviderTurns::Unchanged)
             && written.get(&meta.thread_id) == Some(&plan.print)
         {
             return Ok(Vec::new());
@@ -6525,7 +6735,7 @@ impl SqliteJournal {
         receipt: Option<&SendReceipt>,
     ) -> Result<(Vec<u64>, bool), JournalError> {
         let mut tx = self.pool.begin().await?;
-        let row = write_thread_row_on(&mut tx, previous, &meta.thread_id, plan).await?;
+        let row = write_thread_row_on(&mut tx, previous, meta, plan).await?;
         if !domain.is_empty() {
             SqliteEventStore::append_in(&mut tx, &meta.thread_id, domain).await?;
         }
@@ -7209,13 +7419,39 @@ pub fn thread_meta_json(meta: &ThreadMeta) -> serde_json::Value {
         "worktree_identity": meta.worktree_identity,
         "checkout": meta.checkout,
         "on_pull_request": meta.on_pull_request,
-        "provider_turns": meta.provider_turns,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn expiry_seeks_by_time_after_upkeep_on_an_old_file() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        sqlx::query("DROP INDEX idx_daemon_receipts_expiry")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        sqlx::query("WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 100000)
+            INSERT INTO daemon_send_receipts (thread_id, client_message_id, turn_id, seq, unrecorded, recorded_at)
+            SELECT 'thread', n, 'turn', n, 0, ? FROM ids")
+            .bind(receipt_time(Utc::now())).execute(&journal.pool).await.unwrap();
+        let reopened = SqliteJournal::from_store(journal.store.clone())
+            .await
+            .unwrap();
+        let plan = || async {
+            sqlx::query("EXPLAIN QUERY PLAN DELETE FROM daemon_send_receipts WHERE recorded_at < ?")
+                .bind(receipt_time(Utc::now() - SEND_RECEIPT_TTL))
+                .fetch_one(&reopened.pool)
+                .await
+                .unwrap()
+                .get::<String, _>("detail")
+        };
+        assert!(!plan().await.contains("idx_daemon_receipts_expiry"));
+        reopened.ensure_receipt_index().await.unwrap();
+        assert!(plan().await.contains("idx_daemon_receipts_expiry"));
+    }
 
     /// A send receipt answers for a day on the daemon's clock, then expires
     /// (ADR-093). The time is the one the caller passes, never the wall clock.
@@ -7495,10 +7731,10 @@ mod tests {
         let journal = SqliteJournal::connect(&path).await.unwrap();
         let mut one = meta("th_turns");
         for turn in ["t1", "t2", "t3"] {
-            one.provider_turns.insert(turn.into(), boundary(turn));
+            one.provider_turns = ProviderTurns::Accepted(TurnId::new(turn), boundary(turn));
             journal.upsert_thread(&one).await.unwrap();
         }
-        one.provider_turns.remove("t2");
+        one.provider_turns = ProviderTurns::Remove(vec![TurnId::new("t2")]);
         journal.upsert_thread(&one).await.unwrap();
         assert_eq!(stored_row_turns(&journal, "th_turns").await, None);
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM daemon_provider_turns")
@@ -7510,7 +7746,125 @@ mod tests {
 
         let reopened = SqliteJournal::connect(&path).await.unwrap();
         let listed = reopened.list_threads().await.unwrap();
-        assert_eq!(listed[0].provider_turns, one.provider_turns);
+        assert_eq!(listed[0].provider_turns, ProviderTurns::Unchanged);
+        for turn in ["t1", "t2", "t3"] {
+            assert_eq!(
+                reopened
+                    .provider_turn(&one.thread_id, &TurnId::new(turn))
+                    .await
+                    .unwrap(),
+                (turn != "t2").then(|| boundary(turn))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_appends_leave_old_boundaries_alone_and_a_cut_rolls_back_or_commits_with_its_event()
+     {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let one = meta("th_turns");
+        journal.upsert_thread(&one).await.unwrap();
+        sqlx::query(
+            "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 10000)
+             INSERT INTO daemon_provider_turns SELECT 'th_turns', 't'||n, ? FROM ids",
+        )
+        .bind(serde_json::to_string(&boundary("old")).unwrap())
+        .execute(&journal.pool)
+        .await
+        .unwrap();
+        let journal = SqliteJournal::from_store(journal.store.clone())
+            .await
+            .unwrap();
+        let loaded = journal.list_threads().await.unwrap().remove(0);
+        assert_eq!(loaded.provider_turns, ProviderTurns::Unchanged);
+        for operation in ["INSERT", "UPDATE", "DELETE"] {
+            sqlx::query(&format!(
+                "CREATE TRIGGER forbid_{operation} BEFORE {operation} ON daemon_provider_turns
+                 BEGIN SELECT RAISE(ABORT, 'rewrote a boundary'); END"
+            ))
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        }
+        journal
+            .append_sent(&loaded, &[], &[delta("th_turns", "first")], "prompt")
+            .await
+            .unwrap();
+        journal
+            .append(&loaded, &[], &[delta("th_turns", "next")])
+            .await
+            .unwrap();
+        journal
+            .append(&meta("neighbor"), &[], &[delta("neighbor", "hello")])
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER forbid_DELETE")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        let turn = TurnId::new("t5000");
+        let mut cut = loaded.clone();
+        cut.provider_turns = ProviderTurns::Remove(vec![turn.clone()]);
+        let event = Event::ThreadRewound {
+            thread_id: one.thread_id.clone(),
+            before_item_id: "prompt".into(),
+            files_restored: false,
+            restore_id: None,
+            at: Utc::now(),
+        };
+        sqlx::query(
+            "CREATE TRIGGER refuse_cut BEFORE INSERT ON daemon_wire_events
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&journal.pool)
+        .await
+        .unwrap();
+        assert!(
+            journal
+                .append(&cut, &[], std::slice::from_ref(&event))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            journal.provider_turn(&one.thread_id, &turn).await.unwrap(),
+            Some(boundary("old"))
+        );
+        sqlx::query("DROP TRIGGER refuse_cut")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+
+        let pause = std::sync::Arc::new(CommitPause::default());
+        *journal.after_commit.lock().unwrap() = Some(pause.clone());
+        let writer = {
+            let journal = journal.clone();
+            tokio::spawn(async move { journal.append(&cut, &[], &[event]).await })
+        };
+        pause.committed.notified().await;
+        writer.abort();
+        let _ = writer.await;
+        journal.append(&loaded, &[], &[]).await.unwrap();
+        assert_eq!(
+            journal.provider_turn(&one.thread_id, &turn).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            journal
+                .provider_turn(&one.thread_id, &TurnId::new("t4999"))
+                .await
+                .unwrap(),
+            Some(boundary("old"))
+        );
+        assert!(matches!(
+            journal
+                .read_wire_since(&one.thread_id, 0)
+                .await
+                .unwrap()
+                .last()
+                .unwrap()
+                .event,
+            Event::ThreadRewound { .. }
+        ));
     }
 
     /// An older daemon kept the map in the row. It still reads, and the
@@ -7518,12 +7872,11 @@ mod tests {
     #[tokio::test]
     async fn an_older_rows_provider_turns_move_to_their_table_on_the_next_write() {
         let journal = SqliteJournal::in_memory().await.unwrap();
-        let mut one = meta("th_legacy_turns");
+        let one = meta("th_legacy_turns");
         journal.upsert_thread(&one).await.unwrap();
-        one.provider_turns.insert("t1".into(), boundary("t1"));
-        one.provider_turns.insert("t2".into(), boundary("t2"));
+        let legacy = BTreeMap::from([("t1", boundary("t1")), ("t2", boundary("t2"))]);
         sqlx::query("UPDATE daemon_threads SET provider_turns_json = ? WHERE thread_id = ?")
-            .bind(serde_json::to_string(&one.provider_turns).unwrap())
+            .bind(serde_json::to_string(&legacy).unwrap())
             .bind("th_legacy_turns")
             .execute(&journal.pool)
             .await
@@ -7534,16 +7887,60 @@ mod tests {
             .await
             .unwrap();
         let mut loaded = restarted.list_threads().await.unwrap().remove(0);
-        assert_eq!(loaded.provider_turns, one.provider_turns);
-        loaded.provider_turns.insert("t3".into(), boundary("t3"));
+        assert_eq!(
+            restarted
+                .provider_turn(&one.thread_id, &TurnId::new("t1"))
+                .await
+                .unwrap(),
+            Some(boundary("t1"))
+        );
+        loaded.provider_turns = ProviderTurns::Accepted(TurnId::new("t3"), boundary("t3"));
         restarted.upsert_thread(&loaded).await.unwrap();
         assert_eq!(stored_row_turns(&restarted, "th_legacy_turns").await, None);
         let again = SqliteJournal::from_store(journal.store.clone())
             .await
             .unwrap();
+        for turn in ["t1", "t2", "t3"] {
+            assert_eq!(
+                again
+                    .provider_turn(&one.thread_id, &TurnId::new(turn))
+                    .await
+                    .unwrap(),
+                Some(boundary(turn))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_inline_map_cannot_name_a_boundary_or_block_a_send() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let one = meta("legacy");
+        journal.upsert_thread(&one).await.unwrap();
+        sqlx::query("UPDATE daemon_threads SET provider_turns_json = '{'")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        let restarted = SqliteJournal::from_store(journal.store.clone())
+            .await
+            .unwrap();
+        let turn = TurnId::new("t1");
         assert_eq!(
-            again.list_threads().await.unwrap()[0].provider_turns,
-            loaded.provider_turns
+            restarted
+                .provider_turn(&one.thread_id, &turn)
+                .await
+                .unwrap(),
+            None
+        );
+        restarted
+            .append_sent(&one, &[], &[delta("legacy", "text")], "item")
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted
+                .provider_turn(&one.thread_id, &turn)
+                .await
+                .unwrap(),
+            None
         );
     }
 
@@ -7746,6 +8143,119 @@ mod tests {
         events
     }
 
+    #[tokio::test]
+    async fn narrow_fork_and_edit_reads_match_replay_across_steers_cuts_and_late_updates() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_prefix");
+        let row = meta("th_prefix");
+        let first = long_turn(&thread, 0, 4, "first");
+        journal.append(&row, &[], &first[..2]).await.unwrap();
+        let steer = Event::ItemCompleted {
+            thread_id: thread.clone(),
+            turn_id: TurnId::new("turn_0"),
+            item: Item::Message {
+                role: rein_protocol::MessageRole::User,
+                item_id: "steer".into(),
+                text: "one more thing".into(),
+                attachments: vec![],
+            },
+            at: None,
+        };
+        journal
+            .append_steer(&row, &[], &[steer], "steer")
+            .await
+            .unwrap();
+        let mut rest = first[2..].to_vec();
+        for turn in 1..=40 {
+            rest.extend(long_turn(&thread, turn, 4, &format!("reply_{turn}")));
+        }
+        rest.push(Event::ThreadRewound {
+            thread_id: thread.clone(),
+            before_item_id: "prompt_2".into(),
+            files_restored: false,
+            restore_id: None,
+            at: Utc::now(),
+        });
+        rest.extend(long_turn(&thread, 41, 4, "last"));
+        for turn in [0, 2] {
+            let mut update = long_turn(&thread, turn, 2, "unused")
+                .into_iter()
+                .find(|e| matches!(e, Event::ToolCall { .. }))
+                .unwrap();
+            if let Event::ToolCall { tool_call, .. } = &mut update {
+                tool_call.output = Some("late update".into());
+            }
+            rest.push(update);
+        }
+        journal.append(&row, &[], &rest).await.unwrap();
+        let full = journal.read_journaled_turns(&thread).await.unwrap();
+        assert_eq!(full.len(), 3);
+        assert_eq!(full[0].steers, ["steer"]);
+        let events = journal.read_wire_since(&thread, 0).await.unwrap();
+        let prompts = crate::rewind::live_prompts(&events);
+        let reads = journal.whole_thread_reads();
+        for mixed in [false, true] {
+            if mixed {
+                sqlx::query("DELETE FROM daemon_event_headers WHERE seq % 2 = 0")
+                    .execute(&journal.pool)
+                    .await
+                    .unwrap();
+            }
+            let through = TurnRead::Through(&full[0].turn_id);
+            let prefix = journal.read_turns_for(&thread, through).await.unwrap();
+            assert_eq!(prefix[..1], full[..1]);
+            assert_eq!(prefix.len(), full.len());
+            let rows = journal.turn_rows(&thread, through).await.unwrap();
+            assert!(
+                rows.iter()
+                    .filter(|row| row
+                        .try_get::<Option<String>, _>("event_json")
+                        .unwrap()
+                        .is_none())
+                    .count()
+                    >= 40 * 4
+            );
+            let outline = journal
+                .read_turns_for(&thread, TurnRead::Outline)
+                .await
+                .unwrap();
+            assert_eq!(outline.len(), full.len());
+            for (turn, expected) in outline.iter().zip(&full) {
+                assert_eq!(turn.turn_id, expected.turn_id);
+                assert_eq!(turn.forkable(), expected.forkable());
+            }
+            for (i, prompt) in prompts.iter().enumerate() {
+                let cut = journal
+                    .rewind_cut(&thread, &prompt.item_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&cut.target, prompt);
+                assert_eq!(cut.removed, crate::rewind::removed_turns(&prompts, i));
+            }
+            assert!(
+                journal
+                    .rewind_cut(&thread, "prompt_2")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                journal
+                    .prompt_was_removed(&thread, &TurnId::new("turn_2"))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !journal
+                    .prompt_was_removed(&thread, &full[0].turn_id)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(journal.whole_thread_reads(), reads);
+    }
+
     /// The streamed deltas of `item_id` in `turn` the journal still holds.
     async fn deltas_left(
         journal: &SqliteJournal,
@@ -7774,6 +8284,79 @@ mod tests {
                 return removed;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_recall_and_links_can_read_while_the_writer_is_held() {
+        use crate::thread_recall::{Query, ThreadRecall};
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = SqliteJournal::connect(dir.path().join("readers.db"))
+            .await
+            .unwrap();
+        let thread = ThreadId::new("th_read");
+        let seqs = journal
+            .append_wire(&thread, &long_turn(&thread, 1, 5, "answer"))
+            .await
+            .unwrap();
+        let recall =
+            ThreadRecall::with_reader(journal.pool.clone(), journal.sql_reader().unwrap().clone());
+        recall.enable().await.unwrap();
+        recall.catch_up(&thread, 2).await.unwrap();
+        journal.prepare_delta_compaction().await.unwrap();
+        let _held = journal.hold_writer().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert!(journal.all_pr_links().await.unwrap().is_empty());
+            assert!(recall.entry_at(seqs[0]).await.unwrap().is_some());
+            assert!(
+                !recall
+                    .search(&[thread], &Query::parse("question").unwrap(), None, 1)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let mut reader = journal.reader.acquire().await.unwrap();
+            assert_eq!(
+                completed_messages(&mut reader, 0, i64::MAX, 10)
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
+        })
+        .await
+        .expect("a read queued on the writer");
+        recall.disable();
+    }
+
+    #[tokio::test]
+    async fn delta_deletes_and_cursor_roll_back_together_and_compactors_share_the_walk() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_compete");
+        journal
+            .append_wire(&thread, &long_turn(&thread, 1, 7, "answer"))
+            .await
+            .unwrap();
+        journal.prepare_delta_compaction().await.unwrap();
+        {
+            let mut tx = journal.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let rows = completed_messages(&mut tx, 0, i64::MAX, 10).await.unwrap();
+            assert_eq!(
+                compact_deltas_on(&mut tx, 0, rows, 10)
+                    .await
+                    .unwrap()
+                    .removed,
+                6
+            );
+            // Dropped like a cancelled task, before commit.
+        }
+        assert_eq!(deltas_left(&journal, &thread, "turn_1", "answer").await, 7);
+        let (left, right) = tokio::join!(
+            compact_all_deltas(&journal, u64::MAX, 1),
+            compact_all_deltas(&journal, u64::MAX, 1),
+        );
+        assert_eq!(left + right, 6);
+        assert_eq!(deltas_left(&journal, &thread, "turn_1", "answer").await, 1);
     }
 
     /// A settled reply keeps one delta and its completed text; the rebuilt
@@ -8083,6 +8666,38 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // An upgrade with half its rows still unconverted. Both the
+        // fallback and a completed backfill must find the same cut.
+        let original = journal.tail_cut(&thread, 0, None, 3, None).await.unwrap();
+        sqlx::query("DELETE FROM daemon_event_headers WHERE seq % 2 = 0")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM daemon_journal_meta WHERE key = 'headers_remaining'")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        journal.ensure_headers().await.unwrap();
+        let missing = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM daemon_wire_events e
+                LEFT JOIN daemon_event_headers h ON h.seq = e.seq WHERE h.seq IS NULL",
+            )
+            .fetch_one(&journal.pool)
+            .await
+            .unwrap()
+        };
+        assert!(missing().await > 0, "opening didn't backfill");
+        assert_eq!(
+            original,
+            journal.tail_cut(&thread, 0, None, 3, None).await.unwrap()
+        );
+        while journal.backfill_event_headers().await.unwrap() {}
+        assert_eq!(missing().await, 0);
+        assert_eq!(
+            original,
+            journal.tail_cut(&thread, 0, None, 3, None).await.unwrap()
+        );
         let whole = journal.read_wire_since(&thread, 0).await.unwrap();
         let turns_of = |events: &[WireEvent]| -> Vec<String> {
             let mut turns: Vec<String> = Vec::new();
@@ -8496,7 +9111,7 @@ mod tests {
         };
         for index in 0..5 {
             journal
-                .append_wire(&one, &[event(&format!("one {index}"), &one)])
+                .append_wire(&one, &[event(&format!("一 💬 {index}"), &one)])
                 .await
                 .unwrap();
             journal
@@ -8562,7 +9177,7 @@ mod tests {
             thread_id: thread.clone(),
             turn_id: turn.clone(),
             item_id: "item".into(),
-            text: "token".into(),
+            text: "字 💬".into(),
         };
         let completed = |thread: &ThreadId| Event::ItemCompleted {
             thread_id: thread.clone(),
@@ -10465,6 +11080,30 @@ mod tests {
             .unwrap();
 
         sqlite_largest_allocation(true);
+        // Both the backward scan and the lookahead visit the big row.
+        // Neither may read its payload to decide where the page ends.
+        assert_eq!(
+            journal
+                .tail_cut(&thread_id, 0, None, 1, None)
+                .await
+                .unwrap(),
+            None
+        );
+        let followed = HashSet::from([thread_id.clone()]);
+        let gap = journal
+            .global_gap(
+                0,
+                2,
+                10,
+                Some(FollowedThreads {
+                    threads: &followed,
+                    max_scanned: 10,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gap.events, 2);
+        assert!(gap.bytes > BIG as u64);
         let rows = journal
             .page_rows(&thread_id, 0, 4096, 256 * 1024, false)
             .await

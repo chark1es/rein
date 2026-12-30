@@ -4,6 +4,7 @@ import { ScrollTextIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import type { EffectiveInstructions, ThreadSummary } from "@/gen";
 import { settingsPath } from "@/lib/settings";
@@ -52,7 +53,7 @@ function Chip({ view, pending }: { view: EffectiveInstructions; pending: boolean
     <Popover>
       <PopoverTrigger className={cn("q-ins-ind", pending && "pending")} aria-label={label}>
         <ScrollTextIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        <span className="lbl">{pending ? t("thread.pending") : t("thread.label")}</span>
+        <SwapLabel className="lbl" labels={[t("thread.label"), t("thread.pending")]} on={pending} />
       </PopoverTrigger>
       <PopoverContent side="top" align="end" className="q-ins-pop">
         <span className="ttl">{label}</span>
@@ -66,7 +67,7 @@ function Chip({ view, pending }: { view: EffectiveInstructions; pending: boolean
             aria-expanded={showSent}
             onClick={() => setShowSent(!showSent)}
           >
-            {showSent ? t("thread.hide") : t("thread.view")}
+            <SwapLabel labels={[t("thread.view"), t("thread.hide")]} on={showSent} />
           </button>
           <button
             type="button"

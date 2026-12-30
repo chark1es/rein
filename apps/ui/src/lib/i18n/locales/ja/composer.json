@@ -137,6 +137,7 @@
     "model": "モデル",
     "permissions": "権限",
     "permissionMode": "権限モード",
+    "changingTo": "{{mode}}に変更中…",
     "agentManagesMode": "{{mode}} · モードはエージェント自身が管理します。",
     "effort": "推論の強度",
     "speed": "速度",
@@ -208,6 +209,7 @@
       "textPlaceholder": "ラベルを入力して Enter",
       "surface": "{{name}} の描画領域",
       "saveFailed": "描き込みを保存できませんでした。もう一度試すか、キャンセルしてください。",
+      "unreadable": "この画像はここで開けないため、描き込めません。キャンセルすると、そのまま添付されます。",
       "tooLarge": "描き込んだ画像は {{size}} になり、上限の {{limit}} を超えるため保存しませんでした。描き込みはそのまま残っています。キャンセルすると元の画像のままです。"
     }
   },

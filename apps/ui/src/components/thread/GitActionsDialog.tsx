@@ -1,3 +1,6 @@
+import "@/styles/viewParts.css";
+import "@/styles/projectDialogs.css";
+
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -10,6 +13,7 @@ import {
 } from "lucide-react";
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -49,6 +53,7 @@ import { loadForgeContext } from "@/features/git-actions/useGitRepoState";
 import type { ForgeRepoRef, GitThreadStatus, ThreadSummary } from "@/gen";
 import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
 import { openExternalUrl } from "@/lib/platform/openExternal";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -397,60 +402,45 @@ export function GitActionsDialog({
             </DialogDescription>
           </DialogHeader>
           <DialogBody>
-            {loading && status === null ? (
-              <LoadingState label={t("git.reading")} bodyClassName="q-git-status">
-                <div className="q-git-meta">
-                  <Skeleton width={52} height={9} style={{ marginBlock: 4 }} />
-                  <Skeleton width={52} height={9} />
-                </div>
-                <div className="q-git-changes">
-                  {["38%", "54%", "30%"].map((width) => (
-                    <div key={width} className="q-git-changes-row">
-                      <Skeleton width={72} height={10} style={{ marginBlock: 3 }} />
-                      <Skeleton width={width} height={9} />
-                    </div>
-                  ))}
-                </div>
-              </LoadingState>
-            ) : null}
-
-            {status ? (
-              <div className="q-git-status">
-                <div className="q-git-meta">
-                  {status.operation ? (
-                    <span className="q-badge">
-                      {t("git.operation", { operation: status.operation.replace("_", "-") })}
+            {/* One box in every state, as tall before the answer as after it, so the
+                message and the buttons under it never move. The files scroll in it. */}
+            <div className="q-git-status">
+              <div className="q-git-meta">
+                {status?.operation ? (
+                  <span className="q-badge">
+                    {t("git.operation", { operation: status.operation.replace("_", "-") })}
+                  </span>
+                ) : null}
+                {status?.upstream ? (
+                  <>
+                    <span className="q-mono">
+                      <ArrowUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                      {t("git.ahead", { count: status.ahead })}
                     </span>
-                  ) : null}
-                  {status.upstream ? (
-                    <>
-                      <span className="q-mono">
-                        <ArrowUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                        {t("git.ahead", { count: status.ahead })}
-                      </span>
-                      <span className="q-mono">
-                        <ArrowDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                        {t("git.behind", { count: status.behind })}
-                      </span>
-                    </>
-                  ) : null}
-                  <span className="grow" />
-                  <Tip label={t("common:refresh")}>
-                    <button
-                      type="button"
-                      className="q-ibtn"
-                      aria-label={t("git.refresh")}
-                      onClick={() => void refresh()}
-                      disabled={loading}
-                    >
-                      <RefreshCwIcon
-                        className={cn("q-icon s14", loading && "animate-spin")}
-                        strokeWidth={1.5}
-                        aria-hidden
-                      />
-                    </button>
-                  </Tip>
-                </div>
+                    <span className="q-mono">
+                      <ArrowDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                      {t("git.behind", { count: status.behind })}
+                    </span>
+                  </>
+                ) : null}
+                <span className="grow" />
+                <Tip label={t("common:refresh")}>
+                  <button
+                    type="button"
+                    className="q-ibtn"
+                    aria-label={t("git.refresh")}
+                    onClick={() => void refresh()}
+                    disabled={loading}
+                  >
+                    <RefreshCwIcon
+                      className={cn("q-icon s14", loading && "q-spin")}
+                      strokeWidth={1.5}
+                      aria-hidden
+                    />
+                  </button>
+                </Tip>
+              </div>
+              {status ? (
                 <div className="q-git-changes">
                   <ChangeSet
                     label={t("git.staged")}
@@ -474,20 +464,29 @@ export function GitActionsDialog({
                     choice={choice(includeUnstaged)}
                   />
                 </div>
-                {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
-                {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
-                {unchosen !== null ? (
-                  <p className="q-git-note" role="status">
-                    {t("git.unchosen", { path: unchosen })}
-                  </p>
-                ) : null}
-                {selection && selection.whole.length > 0 ? (
-                  <p className="q-git-note">
-                    {t("git.takesWhole", { count: selection.whole.length })}
-                  </p>
-                ) : null}
-              </div>
-            ) : null}
+              ) : loading ? (
+                <LoadingState label={t("git.reading")} bodyClassName="q-git-changes">
+                  {["38%", "54%", "30%"].map((width) => (
+                    <div key={width} className="q-git-changes-row">
+                      <Skeleton width={72} height={10} style={{ marginBlock: 3 }} />
+                      <Skeleton width={width} height={9} />
+                    </div>
+                  ))}
+                </LoadingState>
+              ) : null}
+              {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
+              {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
+              {unchosen !== null ? (
+                <p className="q-git-note" role="status">
+                  {t("git.unchosen", { path: unchosen })}
+                </p>
+              ) : null}
+              {selection && selection.whole.length > 0 ? (
+                <p className="q-git-note">
+                  {t("git.takesWhole", { count: selection.whole.length })}
+                </p>
+              ) : null}
+            </div>
 
             <div className="q-field q-field-block">
               <div className="t q-git-label">
@@ -499,7 +498,7 @@ export function GitActionsDialog({
                   disabled={generating || loading || busy !== null || unchosen !== null}
                 >
                   <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                  {generating ? t("git.generating") : t("git.generate")}
+                  <SwapLabel labels={[t("git.generate"), t("git.generating")]} on={generating} />
                 </button>
               </div>
               <textarea
@@ -511,7 +510,11 @@ export function GitActionsDialog({
                 aria-label={t("git.commitMessage")}
                 onChange={(event) => editCommitDraft(threadId, { message: event.target.value })}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                  if (
+                    event.key === "Enter" &&
+                    !isImeKey(event) &&
+                    (event.metaKey || event.ctrlKey)
+                  ) {
                     event.preventDefault();
                     if (!canCommit) return;
                     if (chain) runChain();
@@ -568,7 +571,7 @@ export function GitActionsDialog({
             </Button>
             <span className="grow" />
             <Button variant="secondary" onClick={() => void push()} disabled={!canPush}>
-              {busy === "push" ? t("git.pushing") : t("git.push")}
+              <SwapLabel labels={[t("git.push"), t("git.pushing")]} on={busy === "push"} />
             </Button>
             {chain ? (
               <Button onClick={runChain} disabled={!canCommit}>
@@ -582,11 +585,17 @@ export function GitActionsDialog({
                   onClick={() => void commitAndPush()}
                   disabled={!canCommit}
                 >
-                  {busy === "both" ? t("git.committingAndPushing") : t("git.commitAndPush")}
+                  <SwapLabel
+                    labels={[t("git.commitAndPush"), t("git.committingAndPushing")]}
+                    on={busy === "both"}
+                  />
                 </Button>
                 <Button onClick={() => void commit()} disabled={!canCommit}>
                   <GitCommitHorizontalIcon className="q-icon s14" aria-hidden />
-                  {busy === "commit" ? t("git.committing") : t("git.commit")}
+                  <SwapLabel
+                    labels={[t("git.commit"), t("git.committing")]}
+                    on={busy === "commit"}
+                  />
                 </Button>
               </>
             )}
@@ -884,7 +893,7 @@ export function CreatePullRequestDialog({
                 disabled={generating || busy}
               >
                 <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                {generating ? t("git.generating") : t("git.generate")}
+                <SwapLabel labels={[t("git.generate"), t("git.generating")]} on={generating} />
               </button>
             </div>
             <input
@@ -955,7 +964,7 @@ export function CreatePullRequestDialog({
             onClick={() => void create()}
             disabled={running || !repo || !title.trim() || !base.trim()}
           >
-            {busy ? t("pullRequest.opening") : t("pullRequest.open")}
+            <SwapLabel labels={[t("pullRequest.open"), t("pullRequest.opening")]} on={busy} />
           </Button>
         </DialogFooter>
       </DialogContent>

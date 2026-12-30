@@ -545,6 +545,8 @@
       "enabledHint": "Una tarea en pausa conserva su historial y su URL.",
       "enabledLabel": "Tarea activada",
       "fixFields": "Corrige los campos marcados para guardar.",
+      "conflict": "También cambió en otro lugar desde que abriste esto: {{parts}}. Guarda de nuevo para sustituirlo por tu versión.",
+      "savedBefore": "Guardado. Lo que cambiaste después aún no está guardado.",
       "save": "Guardar tarea"
     },
     "webhook": {

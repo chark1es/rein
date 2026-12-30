@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { formatSize } from "@/features/hostLoad/hostLoadStore";
 import { useResolvedSettingsScope } from "@/features/settingsScope/scope";
 import type { ClientRequest, JournalSpace } from "@/gen";
@@ -126,9 +127,10 @@ export function HistorySpaceSettings() {
                   disabled={space.reclaiming}
                   onClick={() => void ask(computer.key, "reclaim_journal_space")}
                 >
-                  {space.reclaiming
-                    ? t("threads.storage.reclaiming")
-                    : t("threads.storage.reclaim")}
+                  <SwapLabel
+                    labels={[t("threads.storage.reclaim"), t("threads.storage.reclaiming")]}
+                    on={space.reclaiming}
+                  />
                 </button>
               </div>
             ) : null}

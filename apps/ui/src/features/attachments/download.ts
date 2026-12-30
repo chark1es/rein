@@ -158,7 +158,7 @@ function join(parts: Parts): Uint8Array {
 }
 
 function cancelled(): Error {
-  return new Error(i18n.t("thread:attachments.cancelled"));
+  return new Error(i18n.t("threadShell:attachments.cancelled"));
 }
 
 /** The connection a download was on is gone, worded as the client words it. */
@@ -255,7 +255,8 @@ function collect(
       finish();
     };
     const abort = () => settle(() => reject(cancelled()));
-    const stalled = () => settle(() => reject(new Error(i18n.t("thread:attachments.stalled"))));
+    const stalled = () =>
+      settle(() => reject(new Error(i18n.t("threadShell:attachments.stalled"))));
     const quiet = () => {
       // A stream may be waiting for its first turn, or for the next
       // rotation of active streams. Remember the longest rotation even
@@ -328,7 +329,10 @@ function collect(
       if (activity.last !== null) {
         // Leave room for jitter, up to one idle period per active stream.
         const gap = now - activity.last;
-        activity.recordMs = Math.min(DOWNLOAD_IDLE_TIMEOUT_MS, Math.max(activity.recordMs, gap * 1.5));
+        activity.recordMs = Math.min(
+          DOWNLOAD_IDLE_TIMEOUT_MS,
+          Math.max(activity.recordMs, gap * 1.5),
+        );
       }
       activity.last = now;
       rotation = rotationIntervals(activity);

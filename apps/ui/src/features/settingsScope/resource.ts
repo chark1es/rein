@@ -577,9 +577,13 @@ export function useScopedSettings<T extends object>(
   );
 
   // Every writable computer is read again when the page opens and whenever
-  // the set of reachable ones changes (a reconnect brings one back).
+  // the set of reachable ones changes (a reconnect brings one back). One that
+  // is reconnecting keeps the value it has until then.
   useEffect(() => {
-    refresh(resource, writable);
+    refresh(
+      resource,
+      writable.filter((computer) => computer.online),
+    );
   }, [writable, resource]);
 
   const candidates = writable.filter((computer) => !fieldless.includes(computer));
@@ -645,6 +649,11 @@ export function useComputerSetting<T extends object>(
   error: ProtoError | null;
   /** A read is on its way. */
   loading: boolean;
+  /**
+   * Nothing is known yet, and an answer or a refusal is coming: from the first
+   * render, before the read has started, and never after a read that failed.
+   */
+  waiting: boolean;
   saving: boolean;
   save: (change: ScopedChange<T>) => Promise<boolean>;
   /** Reads the computer's value again (Try again). */
@@ -672,6 +681,7 @@ export function useComputerSetting<T extends object>(
     value: shownValue(entry),
     error: entry.error,
     loading: entry.loading,
+    waiting: ready && entry.base === null && entry.error === null,
     saving: entry.pending.length > 0,
     save: (change) => saveScoped(resource, [computer], change, field),
     reload: () => void loadScoped(resource, computer.key),

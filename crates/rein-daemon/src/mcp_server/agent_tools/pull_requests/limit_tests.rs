@@ -51,6 +51,7 @@ fn widget(base_url: &str) -> ForgeRepoRef {
 fn pull(body: String) -> ForgePullRequest {
     ForgePullRequest {
         summary: ForgePrSummary {
+            reviews_incomplete: None,
             repo: widget("https://github.com"),
             number: 42,
             title: "Fix the widget".into(),
