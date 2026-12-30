@@ -4171,6 +4171,21 @@ describe("follow-up behaviour and queued messages", () => {
       expect(stashed()).toEqual([]);
     });
 
+    it("leaves a prompt recalled here in the box when it is closed there", () => {
+      writeThreadDraft(HOST, THREAD, "");
+      mock.state.logs[THREAD] = log(["earlier prompt"]);
+      render(showQueued({}, two()));
+      const input = editNewest("typed here");
+      window.dispatchEvent(new Event("blur"));
+      input.setSelectionRange(0, 0);
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      runAnimationFrames();
+      there(null);
+      expect(input.value).toBe("earlier prompt");
+      expect(readThreadDraft(HOST, THREAD)).toBe("earlier prompt");
+      writeThreadDraft(HOST, THREAD, "");
+    });
+
     it("is closed here once it was saved or given up there", () => {
       writeThreadDraft(HOST, THREAD, "the draft");
       render(showQueued({}, two()));
@@ -4303,6 +4318,35 @@ describe("follow-up behaviour and queued messages", () => {
     flushDrafts();
     expect(readThreadDraft(HOST, THREAD)).toBe("");
   });
+
+  it.each([
+    ["starts", () => undefined, "earlier prompt", ["changed"]],
+    [
+      "is saved",
+      () => fireEvent.click(screen.getByRole("button", { name: "Save" })),
+      "earlier prompt",
+      [],
+    ],
+  ])(
+    "keeps a prompt recalled over a changed edit when the message %s",
+    async (_what, first, shown, stashes) => {
+      writeThreadDraft(HOST, THREAD, "");
+      mock.state.logs[THREAD] = log(["earlier prompt"]);
+      const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+      const input = editNewest("changed");
+      first();
+      input.setSelectionRange(0, 0);
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      runAnimationFrames();
+      expect(input.value).toBe("earlier prompt");
+      await settleSends();
+      view.rerender(showQueued({}, []));
+      expect(input.value).toBe(shown);
+      expect(readThreadDraft(HOST, THREAD)).toBe(shown);
+      expect(stashed()).toEqual(stashes);
+      writeThreadDraft(HOST, THREAD, "");
+    },
+  );
 
   it("restores the draft when the message is removed mid-edit", () => {
     const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));

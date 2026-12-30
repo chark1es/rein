@@ -1463,10 +1463,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * stashed when there is one. True when they are the draft now.
    */
   const handBack = useCallback(
-    (words: string): boolean => {
+    (words: string, title = t("edit.stashed")): boolean => {
       if (!words.trim()) return false;
       if (isSlotOccupied(draftSlot)) {
-        stashEdit(words, t("edit.stashed"));
+        stashEdit(words, title);
         return false;
       }
       writeThreadDraft(summary.host, summary.thread_id, words);
@@ -1492,6 +1492,23 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     queuedEdits.write([summary.host, summary.thread_id, editing.messageId], null);
     showDraft();
   }, [editing, summary.host, summary.thread_id, showDraft]);
+
+  /**
+   * Hands back a prompt recalled into the box of the open edit, which is about to close by
+   * itself. No edit holds it: recalled and not typed in, it is on screen alone. `said` is
+   * what the message says, where that is known.
+   */
+  const handBackRecall = useCallback(
+    (said?: string) => {
+      const words = ref.current?.value ?? "";
+      const own = ownEdit.current;
+      if (!editing || box.history.current.index < 0 || words === own?.text) return;
+      const { messageId, originalText } = editing;
+      const edit = { ...(own ?? { messageId, originalText }), text: words };
+      if (!isSaidBy(edit, said)) handBack(words, t("stash.stashed"));
+    },
+    [editing, handBack, box.history, t],
+  );
 
   const saveEdit = async () => {
     // Both Saves (the edit bar's and Send's slot) come here; an emptied
@@ -1578,6 +1595,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ownEdit.current = queuedEdits.read([summary.host, summary.thread_id, messageId]);
       return;
     }
+    handBackRecall();
     endEdit();
     requestAnimationFrame(autosize);
   });
@@ -1590,8 +1608,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const { messageId } = editing;
     const there = queuedEdits.read([summary.host, summary.thread_id, messageId]);
     if (there === ownEdit.current) return;
-    if (!there) endEdit();
-    else {
+    if (!there) {
+      handBackRecall();
+      endEdit();
+    } else {
       const { originalText, revision } = there;
       ownEdit.current = there;
       setEditing({ threadId: editing.threadId, messageId, originalText, revision });
@@ -1633,6 +1653,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const stops = [...gone].map((id) =>
       whenSaid(summary.thread_id, queuedEdits.read([...place, id])?.sent, (said) => {
         const left = queuedEdits.take([...place, id]);
+        // First, so that what is in the box stays there.
+        if (id === open) handBackRecall(said);
         const isDraft = left !== null && !isSaidBy(left, said) && handBack(left.text);
         if (id === open) endEdit();
         else if (isDraft && editedId === null) showDraft();
@@ -1647,6 +1669,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     editedId,
     endEdit,
     handBack,
+    handBackRecall,
     showDraft,
     summary.host,
     summary.thread_id,

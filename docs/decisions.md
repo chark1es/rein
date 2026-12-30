@@ -23310,6 +23310,7 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   the transcript once it started. So a Save whose answer was lost is noted with the edit. Words the message does not
   say, also the ones from before typed again, are handed back, by one window: as the draft, or in the stash beside
   one. Where nothing tells what the message said, as when it was removed, they are handed back too.
+  A prompt recalled over the edit is on screen alone, so it is handed back as well, and stays in the box.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
   `answerApproval`, which notes the words the answer carried. Once the approval is resolved the
   others are handed back. A lost reply decides nothing, so until then they stay on the card. A plan's
