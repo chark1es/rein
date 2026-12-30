@@ -810,6 +810,80 @@ fn commit_input_for_named_paths_includes_edits_that_were_not_staged() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn edge_spaces_name_distinct_files_through_status_and_commit() {
+    let repo = Repo::new();
+    let names = [" leading.txt", "leading.txt", "leading.txt "];
+    for name in names {
+        repo.write(name, "content\n");
+    }
+    for (i, name) in names.iter().enumerate() {
+        let status = status_blocking(repo.path()).unwrap();
+        assert_eq!(status.untracked.paths, names[i..]);
+        commit_blocking(
+            repo.path(),
+            "space",
+            true,
+            Some(&[status.untracked.paths[0].clone()]),
+        )
+        .unwrap();
+        let actual = repo.try_git(&[
+            "diff-tree",
+            "--no-commit-id",
+            "-r",
+            "--name-only",
+            "-z",
+            "HEAD",
+        ]);
+        assert_eq!(actual.stdout, format!("{name}\0").as_bytes());
+        assert!(
+            repo.try_git(&["diff", "--cached", "--name-only", "-z"])
+                .stdout
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn strip_cleanup_never_discards_an_entered_message_line() {
+    let repo = Repo::new();
+    repo.git(&["config", "commit.cleanup", "strip"]);
+    let mut cases = vec![
+        (None, "#123"),
+        (None, "#123 fix\n\nBody"),
+        (None, "Title\n\n#456"),
+        (Some(":"), ":bug: fix"),
+        (Some("auto"), "#789"),
+    ];
+    if git_version(repo.path()) >= Some((2, 45, 0)) {
+        cases.push((Some(";;"), ";; custom"));
+    }
+    for (i, (prefix, message)) in cases.into_iter().enumerate() {
+        if let Some(prefix) = prefix {
+            let key = if prefix == ";;" {
+                "core.commentString"
+            } else {
+                "core.commentChar"
+            };
+            repo.git(&["config", key, prefix]);
+        }
+        repo.write("a.txt", &format!("version {i}\n"));
+        let paths = ["a.txt".to_owned()];
+        commit_blocking(
+            repo.path(),
+            message,
+            true,
+            (i % 2 == 1).then_some(paths.as_slice()),
+        )
+        .unwrap();
+        assert_eq!(repo.git(&["log", "-1", "--format=%B"]), message);
+        assert!(!strips_user_lines(repo.path(), "plain", &CommitBudget::start()).unwrap());
+    }
+    repo.git(&["config", "commit.cleanup", "verbatim"]);
+    assert!(!strips_user_lines(repo.path(), "#123", &CommitBudget::start()).unwrap());
+}
+
 #[test]
 fn paths_outside_the_workspace_and_option_shaped_names_are_refused() {
     let repo = Repo::new();
@@ -821,6 +895,7 @@ fn paths_outside_the_workspace_and_option_shaped_names_are_refused() {
         "-p",
         ":(top)a.txt",
         "a\0b",
+        #[cfg(not(unix))]
         " a.txt",
     ] {
         let error = commit_blocking(repo.path(), "message", true, Some(&[path.to_owned()]))

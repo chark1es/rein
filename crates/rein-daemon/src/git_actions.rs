@@ -2301,6 +2301,9 @@ fn stage_and_commit(
     // The message is always the value of `-m`, and `--` ends the option list.
     // `--only` records these paths and leaves other staged work staged.
     let mut args = vec!["--literal-pathspecs", "commit"];
+    if strips_user_lines(workspace, message, budget)? {
+        args.push("--cleanup=whitespace");
+    }
     let mut input = None;
     // On a git too old to read paths from its input, a selection too long for
     // one command line is committed as the whole index: the route was only
@@ -4171,6 +4174,33 @@ fn push_pr_checked(
     Ok((true, head, writer))
 }
 
+// Ask the installed Git to interpret its own commentChar/commentString
+// precedence. Whitespace cleanup and blank-line folding cannot change the
+// number of nonblank lines, so only a removed comment needs an override.
+fn strips_user_lines(
+    workspace: &Path,
+    message: &str,
+    budget: &CommitBudget,
+) -> Result<bool, GitActionError> {
+    let cleanup = optional_answer(
+        workspace,
+        &["config", "--get", "commit.cleanup"],
+        budget.read()?,
+    )
+    .map_err(|_| GitActionError::Git("Could not read commit cleanup settings.".into()))?;
+    if cleanup.as_deref() != Some("strip") {
+        return Ok(false);
+    }
+    let mut command = git::command(workspace);
+    command.args(["stripspace", "--strip-comments"]);
+    let output =
+        git::run_raw_command_with_input(&mut command, Some(message.as_bytes()), budget.read()?)
+            .map_err(|e| budget.read_error(e))?;
+    let stripped = git::into_text(output).map_err(GitActionError::Git)?;
+    let lines = |text: &str| text.lines().filter(|line| !line.trim().is_empty()).count();
+    Ok(lines(&stripped) < lines(message))
+}
+
 /// Validates one commit message.
 fn validate_message(message: &str) -> Result<&str, GitActionError> {
     let trimmed = message.trim();
@@ -4542,13 +4572,16 @@ fn validate_paths(workspace: &Path, paths: &[String]) -> Result<Vec<String>, Git
 
 /// One path: relative, inside the workspace, never option- or magic-shaped.
 fn validate_path(workspace: &Path, path: &str) -> Result<String, GitActionError> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
+    if path.is_empty() {
         return Err(GitActionError::InvalidRequest(
             "a path cannot be empty".into(),
         ));
     }
-    if path.trim() != path {
+    #[cfg(not(unix))]
+    if path
+        .split(['/', '\\'])
+        .any(|part| part.trim() != part || part.ends_with('.'))
+    {
         return Err(GitActionError::InvalidRequest(format!(
             "path {path:?} has leading or trailing whitespace"
         )));
