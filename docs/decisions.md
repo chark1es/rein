@@ -23198,8 +23198,9 @@ gives itself. That is made from the host's name. Two computers named alike had o
   each owner (`keptComputers.ts`). The first of them that is seen names the owner, and it stays that name. So the
   owner is known before a computer answers, and a new journal changes nothing.
 - **A new way in to a computer that is known shares its owner when it has the same daemon key**, so a phone that uses
-  the pairing at home and the account elsewhere has one set of drafts. That holds where one record has the key. Two
-  entries of the account's list are always two computers, also with one key, and neither takes over a pairing then.
+  the pairing at home and the account elsewhere has one set of drafts. That holds only when one computer can have the
+  key, by the account's whole list and not by what was reached from here. While the list, or a key in it, is not known,
+  nothing is shared. Two entries of the list are always two computers, also with one key.
   A way in that has an owner of its own keeps it.
 - **A daemon at a plain address has nothing pinned.** There its journal tells it apart, for that address alone. One
   that names no journal gets a random name with each hello, which nothing else ever gets. From the next hello on
@@ -23208,13 +23209,20 @@ gives itself. That is made from the host's name. Two computers named alike had o
   next thread, the box asks once which computer it is on, when it opens. What was pressed there stays that one's.
 - **Nothing an older build kept moves by itself.** It is offered where it is, under **n unsent**, by the name it was
   kept for. A box that opens with nothing in it takes over what was kept for it, whole and in one step: words, files,
-  chips, stash and start. Every copy is written before the first old entry goes. If the app dies in between, the box
-  has nothing but copies, and the next opening does it again. Without room for all of it, all of it stays.
+  chips, stash and start. Once every copy is written, a record names the old entries that are over with
+  (`rein.kept.over.*`), and only then they go. If the app dies before the record, the box has nothing but copies, and
+  the next opening does it again. After it, the next start removes what is left. Without room for all, all stays.
 - **A box only takes over what is certainly its own.** A thread says so by its id. For the next thread in a folder,
   only one computer that this device knows may have the name: connected, on the account, or known from before. Until
   the account has listed its computers, nobody can say, and the box opens empty. The next time it opens, it looks again.
+  If two connected computers have a thread, as a restored copy has the same ids, its old words are not certain either.
+- **After a sign-out, old words from before it can be another person's.** They are neither offered nor taken over for a
+  computer of an account, also not for one of the same name in the next account. A pairing, and a computer that this
+  one added or is, belong to the device, whoever is signed in. Words written after the sign-out are as before, and the
+  computers of the account that left do not count for them.
 - **A file only leaves for the computer its draft is for.** That is asked right where it is sent, as another computer
-  of the same name can be in front before the box on screen has changed.
+  of the same name can be in front before the box on screen has changed. An upload asks before each request, as a plain
+  address can come back with another daemon. The file then waits for its own computer.
 - **Another pairing in a computer's place deletes none of the person's words.** Unsaved edits and review comments
   are offered like those of a computer that left the account. What came from the computer goes with its threads.
 
@@ -23226,8 +23234,9 @@ it or takes it over like any other.
 
 ### Consequences
 
-- If nobody has the name and somebody signed out on this device since, the old words are not offered. They could be
-  another person's. They stay unseen, as before, and go after 30 days.
+- Old words from before a sign-out that are not offered stay unseen, also when the same person signs in again. Drafts
+  with their files, answers and forms go after 30 days. Stashed prompts and chips have no such limit and stay stored.
+  Chips alone do not say when they were written, and count as from before.
 - Only text can be offered. The files of an old draft stay with it until a box takes it over, or go when it is
   discarded.
 - **An earlier draft moved everything at once, in the background, into boxes that could be open.** That needed a journal
