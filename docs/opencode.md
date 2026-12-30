@@ -57,6 +57,8 @@ a turn's end, a permission question or reply text. rein handles that like this:
   checks whether OpenCode is still running the session and looks up the saved result. After
   three failed status checks it reports the uncertainty instead of claiming success.
   While rein retrieves a missing reply after the execution ends, it declines new steers.
+  If OpenCode took a pending steer and finished another execution while disconnected,
+  rein recovers its receipt, answer, tool results and outcome from history.
   A Stop that overtakes a steer is repeated when OpenCode answers the write.
   Until OpenCode confirms cancellation, an unanswered steer stays marked **May have been
   delivered**. Resuming the queue never sends it a second time.

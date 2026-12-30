@@ -842,24 +842,20 @@ impl StreamContext {
                 &[("order", "desc"), ("limit", &HISTORY_PAGE.to_string())],
             )
             .await?;
-        let mut messages = history["data"]
+        let messages = history["data"]
             .as_array()
-            .ok_or("the message list had no data")?
-            .iter()
-            .filter(|m| matches!(m["type"].as_str(), Some("idle" | "user" | "assistant")));
+            .ok_or("the message list had no data")?;
         // A newer prompt or reply may already be running without its SSE
         // start. Never attach that execution's receipts to the held end.
-        if !messages
-            .next()
-            .is_some_and(|m| m["type"] == "idle" && m["outcome"] == "succeeded")
-        {
+        let Some(index) = messages
+            .iter()
+            .position(|m| matches!(m["type"].as_str(), Some("idle" | "user" | "assistant")))
+        else {
+            return Ok(Vec::new());
+        };
+        if messages[index]["type"] != "idle" {
             return Ok(Vec::new());
         }
-        let delivered = messages
-            .take_while(|m| m["type"] != "idle")
-            .filter(|m| m["type"] == "user")
-            .filter_map(|m| m["id"].as_str().map(str::to_owned))
-            .collect();
         if self.active_sessions().await?.contains(session) {
             return Ok(Vec::new());
         }
@@ -867,7 +863,7 @@ impl StreamContext {
         if parser.held_inbox().as_ref() != Some(&snapshot) {
             return Ok(Vec::new());
         }
-        Ok(parser.admission.settle_idle(&delivered))
+        Ok(parser.settle_inbox_history(&messages[index..]))
     }
 
     /// The newest execution end in a session's history, when it is no older
@@ -1273,6 +1269,103 @@ mod tests {
         .await
         .expect("the changed rules are written");
         assert!(fake.count("/api/event") >= 2);
+    }
+
+    #[tokio::test]
+    async fn a_steer_delivered_and_finished_while_disconnected_recovers_its_own_run() {
+        for (outcome, status) in [
+            ("succeeded", TurnStatus::Completed),
+            ("failed", TurnStatus::Failed),
+            ("interrupted", TurnStatus::Interrupted),
+        ] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_send(100);
+            parser.admission.begin("steer".into(), "tag".into());
+            assert!(
+                parser
+                    .push_value(&own("session.execution.succeeded"))
+                    .is_empty()
+            );
+            assert!(parser.held_inbox().is_some());
+            let mut end = idle(outcome, 500);
+            end["error"] = json!({"message":"run failed"});
+            let history = vec![
+                end,
+                json!({"type":"assistant","id":"reply","content":[
+                    {"type":"text","text":"new answer"},
+                    {"type":"tool","id":"t","name":"bash","state":{
+                        "status":"completed","metadata":{"output":"new result"}
+                    }}
+                ]}),
+                json!({"type":"user","id":"steer"}),
+                json!({"type":"idle","id":"previous","outcome":"succeeded"}),
+                json!({"type":"assistant","content":[{"type":"text","text":"old answer"}]}),
+            ];
+            let fake = fake(Arc::new(move |path, _| match path {
+                "/api/session/active" => Reply::Json(200, json!({"data":{}})),
+                "/api/session/ses_own/message" => page(history.clone()),
+                _ => page(vec![]),
+            }))
+            .await;
+            let (tx, _rx) = mpsc::channel(1);
+            let ctx = StreamContext {
+                http: reqwest::Client::new(),
+                base_url: fake.url.clone(),
+                password: "pw".into(),
+                parser: Arc::new(Mutex::new(parser)),
+                subagents: Arc::default(),
+                rules: Arc::new(SessionRules::new(
+                    reqwest::Client::new(),
+                    fake.url,
+                    "pw".into(),
+                    "/work".into(),
+                    tx.downgrade(),
+                )),
+                timing: timing(),
+            };
+            let events = reconcile_now(&ctx).await.unwrap();
+            assert!(
+                matches!(events.as_slice(), [
+                    HarnessEvent::SteerReceipt { steer_id, accepted: true },
+                    HarnessEvent::TextDelta { text },
+                    HarnessEvent::ToolCall { tool_call }, ..
+                ] if steer_id == "tag" && text == "new answer"
+                    && tool_call.output.as_deref() == Some("new result")),
+                "{events:?}"
+            );
+            assert_eq!(ended(&events), [status]);
+            assert_eq!(errors(&events).len(), usize::from(outcome == "failed"));
+            let parser = lock(&ctx.parser);
+            assert!(parser.turn_ended());
+            assert!(parser.held_inbox().is_none());
+        }
+    }
+
+    #[test]
+    fn a_missing_receipt_for_the_held_execution_does_not_replay_its_reply() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        parser.admission.begin("steer".into(), "tag".into());
+        let messages = [
+            idle("succeeded", 500),
+            json!({"type":"assistant","id":"reply","content":[{"type":"text","text":"once"}]}),
+            json!({"type":"user","id":"steer"}),
+        ];
+        let end = history_end(&messages, None).unwrap();
+        let events = parser.settle_from_history(&parser.turn_probe().unwrap(), &end);
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::TextDelta { .. }]
+        ));
+        assert!(matches!(
+            parser.settle_inbox_history(&messages).as_slice(),
+            [
+                HarnessEvent::SteerReceipt { accepted: true, .. },
+                HarnessEvent::TurnCompleted { .. }
+            ]
+        ));
     }
 
     /// t3code #39134: the end OpenCode sent while the stream was down is

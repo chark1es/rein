@@ -733,6 +733,58 @@ impl OpenCodeParser {
         })
     }
 
+    /// The inbox is empty and the session stayed idle through the read.
+    /// A missing receipt can belong to the held execution itself, or to a
+    /// whole later execution whose delivery, reply and end we all missed.
+    pub(super) fn settle_inbox_history(&mut self, messages: &[Value]) -> Vec<HarnessEvent> {
+        let idle = &messages[0];
+        let segment = messages[1..].iter().take_while(|m| m["type"] != "idle");
+        let delivered: HashSet<_> = segment
+            .clone()
+            .filter(|m| m["type"] == "user")
+            .filter_map(|m| m["id"].as_str())
+            .filter(|id| self.admission.is_pending(id))
+            .map(str::to_owned)
+            .collect();
+        let already_seen = idle["executionID"]
+            .as_str()
+            .into_iter()
+            .chain(idle["id"].as_str())
+            .chain(segment.filter_map(|m| m["id"].as_str()))
+            .any(|id| self.retired.contains(id));
+        if delivered.is_empty() || already_seen {
+            return if idle["outcome"] == "succeeded" {
+                self.admission.settle_idle(&delivered)
+            } else {
+                Vec::new()
+            };
+        }
+
+        // Like a live delivery, carry the held usage into the new result.
+        // Only the matching writes get receipts. The others remain uncertain.
+        let Some(end) = super::stream::history_end(messages, None) else {
+            return Vec::new();
+        };
+        let receipts = self
+            .admission
+            .pending_ids()
+            .filter(|id| delivered.contains(*id))
+            .map(|id| (id.to_owned(), true))
+            .collect();
+        let mut events = Vec::new();
+        self.admission.observe(receipts, &mut events);
+        self.reset_turn();
+        self.open_turn(event_ms(Some(end.created_ms)));
+        self.messages.extend(delivered);
+        self.execution = idle["executionID"].as_str().map(str::to_owned);
+        let probe = self.turn_probe().expect("just opened");
+        events.extend(self.settle_from_history(&probe, &end));
+        if self.admission.holds() {
+            events.extend(self.admission.settle_idle(&HashSet::new()));
+        }
+        events
+    }
+
     /// A fresh idle needs a prompt read. For a still-running execution
     /// double the delay between checks, up to sixteen settle intervals.
     pub(super) fn take_reconcile_request(&mut self) -> Option<u32> {
