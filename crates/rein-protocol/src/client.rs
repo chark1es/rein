@@ -1615,6 +1615,11 @@ pub enum ClientRequest {
         device_id: DeviceId,
         /// `true` admits the device, `false` revokes it.
         confirm: bool,
+        /// The confirmation that was on screen. The decision is refused with
+        /// `conflict` once the device is pending with another key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        confirmation_id: Option<String>,
     },
     /// Read the daemon's network-access setting and its dial addresses.
     ///
@@ -5315,6 +5320,7 @@ mod tests {
                 ClientRequest::ConfirmPairing {
                     device_id: DeviceId::new("dev_1"),
                     confirm: true,
+                    confirmation_id: None,
                 },
                 Admin,
             ),

@@ -1767,24 +1767,63 @@ async fn a_pending_device_is_admitted_only_after_the_host_confirms() {
     devices
         .insert_scoped("dev_admin", admin_key, PairScope::ALL.to_vec())
         .expect("persist");
-    devices
-        .provision_scoped("dev_phone", phone_key, vec![PairScope::View])
-        .expect("persist");
+    let daemon_key = service.public_identity().noise_public;
+    let old_identity = device_identity();
+    let old = old_identity.public().noise_public;
+    let announce = |key| {
+        devices
+            .provision_scoped("dev_phone", key, vec![PairScope::View])
+            .expect("persist");
+        devices.note_confirmation("dev_phone", "Phone", &key, &daemon_key);
+    };
+    announce(old);
     let daemon = boot_with(Arc::clone(&service), Arc::clone(&devices)).await;
 
-    expect_rejected(&daemon, phone_identity.clone(), [0u8; TOKEN_LEN]).await;
-    assert!(
-        !service.is_allowed(&phone_key),
-        "a pending key was admitted"
-    );
+    expect_rejected(&daemon, old_identity, [0u8; TOKEN_LEN]).await;
+    assert!(!service.is_allowed(&old), "a pending key was admitted");
 
     let mut admin = SecureClient::connect(&daemon, admin_identity, None).await;
     admin.hello().await;
+    let decide = |confirm, confirmation_id| ClientRequest::ConfirmPairing {
+        device_id: DeviceId::new("dev_phone"),
+        confirm,
+        confirmation_id,
+    };
+    let refused = admin.request(decide(true, None)).await.unwrap_err();
+    assert_eq!(refused.code, rein_protocol::ProtoErrorCode::Conflict);
+    let ResponseBody::PairingConfirmations { confirmations } = admin
+        .request(ClientRequest::PairingConfirmations)
+        .await
+        .unwrap()
+    else {
+        panic!("missing confirmations")
+    };
+    let shown = confirmations[0].confirmation_id.clone().unwrap();
+    announce(phone_key);
+    devices.note_confirmation("dev_phone", "Late", &old, &daemon_key);
+    for decision in [
+        decide(true, None),
+        decide(true, Some(shown.clone())),
+        decide(false, Some(shown.clone())),
+    ] {
+        let refused = admin.request(decision).await.unwrap_err();
+        assert_eq!(refused.code, rein_protocol::ProtoErrorCode::Conflict);
+        assert!(devices.is_pending(&phone_key));
+        assert!(!service.is_allowed(&phone_key));
+    }
+    let ResponseBody::PairingConfirmations { confirmations } = admin
+        .request(ClientRequest::PairingConfirmations)
+        .await
+        .unwrap()
+    else {
+        panic!("missing replacement")
+    };
+    assert_ne!(confirmations[0].confirmation_id.as_ref(), Some(&shown));
+    // An explicit stale id still wins over the newly read card.
+    let refused = admin.request(decide(true, Some(shown))).await.unwrap_err();
+    assert_eq!(refused.code, rein_protocol::ProtoErrorCode::Conflict);
     match admin
-        .request(ClientRequest::ConfirmPairing {
-            device_id: DeviceId::new("dev_phone"),
-            confirm: true,
-        })
+        .request(decide(true, None))
         .await
         .expect("confirm the pairing")
     {
@@ -1833,6 +1872,7 @@ async fn a_view_only_device_cannot_confirm_a_pending_pairing() {
         .request(ClientRequest::ConfirmPairing {
             device_id: DeviceId::new("dev_phone"),
             confirm: true,
+            confirmation_id: None,
         })
         .await
         .expect_err("a view-only device must not confirm a pairing");

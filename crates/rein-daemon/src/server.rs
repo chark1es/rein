@@ -1798,6 +1798,8 @@ impl TunnelAck {
 struct Connection {
     state: AppState,
     hello_done: bool,
+    // Last cards returned on this connection, for apps predating confirmation_id.
+    pairing_cards: HashMap<String, String>,
     topics: Arc<RwLock<Vec<Topic>>>,
     ready: Arc<AtomicBool>,
     last_seq: Arc<AtomicU64>,
@@ -2402,6 +2404,7 @@ async fn handle_socket<S, E>(
     let connection = Connection {
         state,
         hello_done: false,
+        pairing_cards: HashMap::new(),
         topics,
         ready,
         last_seq,
@@ -3331,18 +3334,40 @@ impl Connection {
                         })
                     }
                 }
-                ClientRequest::PairingConfirmations => Ok(ResponseBody::PairingConfirmations {
-                    confirmations: self.state.devices.pending_confirmations(),
-                }),
-                ClientRequest::ConfirmPairing { device_id, confirm } => {
+                ClientRequest::PairingConfirmations => {
+                    let confirmations = self.state.devices.pending_confirmations();
+                    self.pairing_cards = confirmations
+                        .iter()
+                        .filter_map(|card| {
+                            Some((card.device_id.clone(), card.confirmation_id.clone()?))
+                        })
+                        .collect();
+                    Ok(ResponseBody::PairingConfirmations { confirmations })
+                }
+                ClientRequest::ConfirmPairing {
+                    device_id,
+                    confirm,
+                    confirmation_id,
+                } => {
                     let before = self
                         .state
                         .devices
                         .grants_before(self.state.devices.key_for_device(device_id.as_str()));
-                    let (decided, persisted) = self
-                        .state
-                        .devices
-                        .decide_pending(device_id.as_str(), confirm);
+                    let expected = match (confirmation_id.as_deref(), confirm) {
+                        (None, true) => self
+                            .pairing_cards
+                            .get(device_id.as_str())
+                            .map(String::as_str),
+                        (id, _) => id,
+                    };
+                    let (decided, persisted) = match self.state.devices.decide_pending(
+                        device_id.as_str(),
+                        confirm,
+                        expected,
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => return Some(refused(timer, id, error)),
+                    };
                     let result = match decided {
                         Some((key, true)) => {
                             if let Some(service) = &self.state.secure {
@@ -7946,6 +7971,7 @@ mod tests {
         let connection = Connection {
             state: state.clone(),
             hello_done: true,
+            pairing_cards: Default::default(),
             topics: Arc::new(RwLock::new(vec![Topic::All])),
             ready: Arc::new(AtomicBool::new(true)),
             last_seq: Arc::new(AtomicU64::new(0)),

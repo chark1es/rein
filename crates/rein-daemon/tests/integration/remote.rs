@@ -773,6 +773,7 @@ impl HostClient {
             .request(ClientRequest::ConfirmPairing {
                 device_id: DeviceId::new(device_id),
                 confirm,
+                confirmation_id: None,
             })
             .await
         {

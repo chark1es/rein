@@ -25,4 +25,8 @@ sas: string,
 /**
  * When the daemon first saw the device.
  */
-paired_at: string, };
+paired_at: string, 
+/**
+ * Names this device with the key its digits were made from. Opaque.
+ */
+confirmation_id?: string, };
