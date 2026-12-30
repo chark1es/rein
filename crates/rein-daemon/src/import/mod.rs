@@ -85,39 +85,63 @@ impl Candidate {
     }
 }
 
-/// Oldest attempt first. An unchanged failure moves to the back on
-/// every retry. Revisions absent from this list take priority.
+/// Only an ordering hint. A collision can delay a retry, never suppress a
+/// file or establish identity. Keep a small fixed-size value per attempt.
+fn revision(candidate: &Candidate) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    candidate.hash(&mut hash);
+    hash.finish()
+}
+
 #[derive(Clone, Default)]
-struct RetryOrder(VecDeque<Candidate>);
+struct RetryOrder(VecDeque<u64>);
 
 impl RetryOrder {
-    fn defer(&mut self, candidate: Candidate) {
+    fn defer(&mut self, candidate: &Candidate) {
+        let id = revision(candidate);
+        if let Some(index) = self.0.iter().position(|old| *old == id) {
+            self.0.remove(index);
+        }
         if self.0.len() == MAX_DEFERRED {
             self.0.pop_front();
         }
-        self.0.push_back(candidate);
+        self.0.push_back(id);
     }
 
-    fn order(&self, candidates: &mut [Candidate]) {
+    fn full(&self) -> bool {
+        self.0.len() == MAX_DEFERRED
+    }
+
+    fn order<T>(&self, candidates: &mut [T], file: impl Fn(&T) -> &Candidate) {
         if self.0.is_empty() {
             return;
         }
-        // Later occurrences replace earlier attempts at the same revision.
-        let last: HashMap<_, _> = self
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, file)| (file, i))
-            .collect();
-        // If even the retry history fills up, continue after the last
-        // attempt instead of letting evicted newer files start over.
+        let last: HashMap<_, _> = self.0.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         if last.len() == MAX_DEFERRED
             && let Some(last) = self.0.back()
-            && let Some(index) = candidates.iter().position(|candidate| candidate == last)
+            && let Some(index) = candidates.iter().position(|c| revision(file(c)) == *last)
         {
             candidates.rotate_left(index + 1);
         }
-        candidates.sort_by_cached_key(|file| last.get(file).copied());
+        candidates.sort_by_cached_key(|c| last.get(&revision(file(c))).copied());
+    }
+}
+
+/// Keep progress independently for each project still on disk.
+type RetryHistory = HashMap<String, RetryOrder>;
+
+/// Sort known revisions before opening any files so a full Claude folder
+/// can still stop early. A project whose history filled needs to rotate
+/// within its own files, after discovery has identified them.
+fn order_retries(history: &RetryHistory, candidates: &mut [Candidate]) {
+    let last: HashMap<_, _> = history
+        .values()
+        .filter(|order| !order.full())
+        .flat_map(|order| order.0.iter().enumerate().map(|(i, id)| (*id, i)))
+        .collect();
+    if !last.is_empty() {
+        candidates.sort_by_cached_key(|file| last.get(&revision(file)).copied());
     }
 }
 
@@ -705,6 +729,28 @@ enum Admission {
 }
 
 impl Group {
+    fn offer(&mut self, size: u64, warnings: &mut Vec<String>) -> bool {
+        match self.admit(size) {
+            Admission::Accepted => return true,
+            Admission::TooMany if !self.limited_count => {
+                self.limited_count = true;
+                warnings.push(format!(
+                    "{} has more than {MAX_CONVERSATIONS_PER_PROJECT} conversations; only one batch is offered.",
+                    self.name
+                ));
+            }
+            Admission::TooLarge if !self.limited_bytes => {
+                self.limited_bytes = true;
+                warnings.push(format!(
+                    "{} holds more than 4 GiB of transcripts; only one batch is offered.",
+                    self.name
+                ));
+            }
+            _ => {}
+        }
+        false
+    }
+
     /// Counts one not-yet-imported transcript against the per-project limits.
     fn admit(&mut self, size: u64) -> Admission {
         if self.attempts >= MAX_CONVERSATIONS_PER_PROJECT {
@@ -747,7 +793,7 @@ pub struct ImportService {
 }
 
 struct ImportState {
-    retry_last: Arc<RetryOrder>,
+    retry_last: Arc<RetryHistory>,
     progress: Option<ImportProgress>,
     running: bool,
 }
@@ -933,6 +979,7 @@ impl ImportService {
         }
         let outcome = self.scan_outcome().await;
         let wanted: HashSet<&str> = project_keys.iter().map(String::as_str).collect();
+        let available: HashSet<_> = outcome.groups.keys().cloned().collect();
         let selected: Vec<Group> = outcome
             .groups
             .into_values()
@@ -965,6 +1012,7 @@ impl ImportService {
                     "Wait for it to finish, then start another.",
                 ));
             }
+            Arc::make_mut(&mut state.retry_last).retain(|key, _| available.contains(key));
             state.running = true;
             state.progress = Some(progress.clone());
         }
@@ -1030,6 +1078,7 @@ impl ImportRunner {
             progress.current_project = Some(group.name.clone());
             self.publish(&progress).await;
             let mut remaining = MAX_PROJECT_BYTES;
+            let mut failed = false;
             for file in group.files {
                 if file.already_imported {
                     progress.conversations_done += 1;
@@ -1049,7 +1098,11 @@ impl ImportRunner {
                 if !matches!(result, Ok(Imported::Created))
                     && (remaining > 0 || before == MAX_PROJECT_BYTES)
                 {
-                    Arc::make_mut(&mut retry_last).defer(file.candidate);
+                    failed = true;
+                    Arc::make_mut(&mut retry_last)
+                        .entry(group.key.clone())
+                        .or_default()
+                        .defer(&file.candidate);
                 }
                 progress.conversations_done += 1;
                 match result {
@@ -1079,6 +1132,9 @@ impl ImportRunner {
                     }
                 }
                 self.publish(&progress).await;
+            }
+            if !failed && !group.limited_count && !group.limited_bytes {
+                Arc::make_mut(&mut retry_last).remove(&group.key);
             }
             progress.projects_done += 1;
             self.publish(&progress).await;
@@ -1296,7 +1352,7 @@ fn canonical(path: &str) -> PathBuf {
 #[derive(Default)]
 pub(crate) struct ImportedSources {
     /// Ordering hints only. A changed file regains its normal priority.
-    retry_last: Arc<RetryOrder>,
+    retry_last: Arc<RetryHistory>,
     /// Every claimed source key.
     keys: HashSet<String>,
     /// Every claim stored for each transcript path, oldest first.
@@ -1425,7 +1481,7 @@ fn scan_blocking(
 ) -> ScanOutcome {
     let mut warnings = Vec::new();
     let mut candidates = discover_all(claude_home, codex_home, &mut warnings, &heads.cancel);
-    imported.retry_last.order(&mut candidates);
+    order_retries(&imported.retry_last, &mut candidates);
     let codex_names = Arc::new(names::CodexNames::new(codex_home));
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     // Claude keeps one folder per working directory, so once a project's quota
@@ -1508,36 +1564,19 @@ fn scan_blocking(
         group.last_active = group.last_active.max(candidate.mtime);
         // A source this daemon already imported costs nothing to read, so it
         // neither uses the quota nor hides an older conversation behind it.
-        if !already_imported {
-            match group.admit(candidate.size) {
-                Admission::Accepted => {}
-                Admission::TooMany => {
-                    if !group.limited_count {
-                        group.limited_count = true;
-                        warnings.push(format!(
-                            "{} has more than {MAX_CONVERSATIONS_PER_PROJECT} conversations; only one batch is offered.",
-                            group.name
-                        ));
-                    }
-                    if let Some(folder) = folder {
-                        full_folders.insert(folder, group_key.clone());
-                    }
-                    continue;
-                }
-                Admission::TooLarge => {
-                    if !group.limited_bytes {
-                        group.limited_bytes = true;
-                        warnings.push(format!(
-                            "{} holds more than 4 GiB of transcripts; older conversations were not scanned.",
-                            group.name
-                        ));
-                    }
-                    if let Some(folder) = folder {
-                        full_folders.insert(folder, group_key.clone());
-                    }
-                    continue;
-                }
+        // A retry needs this project's own order before its quota is
+        // spent. Only retain the candidate metadata, never the head text.
+        if !already_imported
+            && !imported
+                .retry_last
+                .get(&group_key)
+                .is_some_and(RetryOrder::full)
+            && !group.offer(candidate.size, &mut warnings)
+        {
+            if let Some(folder) = folder {
+                full_folders.insert(folder, group_key.clone());
             }
+            continue;
         }
         group.files.push(ConversationFile {
             already_imported,
@@ -1546,6 +1585,18 @@ fn scan_blocking(
             candidate,
             project,
         });
+    }
+    for (key, history) in imported.retry_last.iter() {
+        if history.full()
+            && let Some(group) = groups.get_mut(key)
+        {
+            let mut files = std::mem::take(&mut group.files);
+            history.order(&mut files, |file| &file.candidate);
+            files.retain(|file| {
+                file.already_imported || group.offer(file.candidate.size, &mut warnings)
+            });
+            group.files = files;
+        }
     }
     let now = Utc::now();
     let recent = chrono::TimeDelta::days(RECOMMENDED_AGE_DAYS);
@@ -1972,16 +2023,16 @@ mod tests {
             let mut tried = HashSet::new();
             for _ in 0..count.div_ceil(batch) {
                 let mut scan = candidates.clone();
-                attempts.order(&mut scan);
+                attempts.order(&mut scan, |file| file);
                 for file in scan.into_iter().take(batch) {
                     tried.insert(file.path.clone());
-                    attempts.defer(file);
+                    attempts.defer(&file);
                 }
             }
             assert_eq!(tried.len(), count);
             assert!(attempts.0.len() <= MAX_DEFERRED);
             let mut scan = candidates.clone();
-            attempts.order(&mut scan);
+            attempts.order(&mut scan, |file| file);
             // The next retry starts with the least recently tried file.
             assert_eq!(scan[0], candidates[batch * count.div_ceil(batch) % count]);
         }

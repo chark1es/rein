@@ -170,11 +170,12 @@ impl Fixture {
 
     /// Imports the whole project the way the person does.
     async fn import_project(&self) {
+        self.import_projects(vec![self.key()]).await;
+    }
+
+    async fn import_projects(&self, keys: Vec<String>) {
         let mut events = self.import.subscribe();
-        self.import
-            .start(vec![self.key()], None)
-            .await
-            .expect("start");
+        self.import.start(keys, None).await.expect("start");
         loop {
             match events.recv().await {
                 Ok(event) if !event.progress.running => break,
@@ -484,6 +485,52 @@ async fn command_only_files_leave_room_for_older_requests_and_are_rechecked() {
     assert_eq!(fixture.import.scan().await.projects[0].importable, 1);
     fixture.import_project().await;
     assert_eq!(fixture.threads().await, 2);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn other_projects_cannot_evict_a_projects_place_in_the_retry_order() {
+    let fixture = Fixture::new().await;
+    fixture.claude("old", Some("old"), "Oldest", 300);
+    let root = fixture.home.join(".claude/projects");
+    let elsewhere = fixture.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let mut keys = vec![fixture.key()];
+    // Fill the former shared history with failures in other projects.
+    let batches = MAX_DEFERRED / MAX_CONVERSATIONS_PER_PROJECT as usize;
+    for n in 0..=batches {
+        let (folder, workspace) = if n == 0 {
+            (root.join("api"), fixture.workspace.clone())
+        } else {
+            let workspace = fixture.home.join(format!("other-{n}"));
+            std::fs::create_dir_all(&workspace).unwrap();
+            keys.push(format!("path:{}", workspace.display()));
+            (root.join(format!("other-{n}")), workspace)
+        };
+        for index in 0..MAX_CONVERSATIONS_PER_PROJECT {
+            let id = format!("failed-{n}-{index}");
+            write(
+                &folder.join(format!("{id}.jsonl")),
+                &[
+                    serde_json::json!({"type":"user","sessionId":id,"cwd":workspace,"message":{"content":"Help"}}),
+                    serde_json::json!({"type":"progress","cwd":elsewhere}),
+                ],
+                50,
+            );
+        }
+    }
+    fixture.import_projects(keys).await;
+    assert_eq!(fixture.threads().await, 0);
+    for n in 1..=batches {
+        std::fs::remove_dir_all(root.join(format!("other-{n}"))).unwrap();
+    }
+    let scan = fixture.import.scan_outcome().await;
+    assert!(
+        scan.groups[&fixture.key()].files[0]
+            .candidate
+            .path
+            .ends_with("old.jsonl")
+    );
     fixture.manager.shutdown().await;
 }
 
