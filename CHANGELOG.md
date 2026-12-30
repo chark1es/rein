@@ -76,7 +76,7 @@ All notable changes to rein are recorded here. The format follows
   answer is lost, it says that it could not confirm the push or commit, not that it failed.
 - **Work goes to its own computer.** A waiting reply, a start or a draft goes only to the computer it was
   written for, and is sent once, also with two windows open or after an update. After a restored backup rein
-  asks first. Signing out clears what was kept for the account.
+  asks first in most cases. Signing out clears the account's saved threads, images and unsaved edits.
 - **Pull request watches** tell an agent of each check, review and merge once, also after a restart, and
   wait for workflows that GitHub still has in line.
 - **Scheduled tasks** survive restarts without running twice. A one-time task that could not start is tried
@@ -129,7 +129,7 @@ All notable changes to rein are recorded here. The format follows
 - Dictation set to stay on this computer never goes to an outside service because a model is missing.
 - Questions that Codex marks as secret are no longer asked in the conversation.
 - After a double click or a held button, Approve, Start and Discard act only on what you pressed them for.
-- With several accounts, an issue is changed only as the account its project uses now.
+- With several accounts on a code host, an issue is changed only as the account its project uses now.
 - When you lose access to a repository, its issues and pull requests disappear from the page.
 - File rewind works on drives with fixed permissions, and keeps edits made meanwhile.
 
