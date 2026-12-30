@@ -8967,6 +8967,10 @@ function persistHeld(
   if (stored) {
     entry.stored = entry.known = true;
     entry.marked = inFlight !== undefined;
+  } else if (inFlight && entry.known) {
+    // Its own copy can say it all the same, where only an older build's list does not.
+    const now = copyOf(entry);
+    if (now !== "over" && now !== "unread" && now.maybeSent) entry.marked = true;
   }
   if (stored || memoryOnlySaid) return stored;
   memoryOnlySaid = true;

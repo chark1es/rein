@@ -501,6 +501,28 @@ describe("a daemon that takes a repeat as a second message", () => {
     await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
   });
 
+  it("gets no reply by itself that an older build's list would still send, and gets it on Retry", async () => {
+    keep();
+    const list = `${HELD}host.t_1`;
+    localStorage.setItem(list, `[${localStorage.getItem(`${list}.c_1`)}]`);
+    const page = await openWindow();
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key === list) throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+    page.connect("jrn_a");
+    // It never left, and its own copy says so again.
+    await vi.waitFor(() => expect(page.rows()).toMatchObject([{ unsent: true, uncertain: false }]));
+    expect(page.sent()).toEqual([]);
+    page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
+  });
+
   it("gets a reply whose copy could be marked in a storage that is full", async () => {
     keep();
     fake.daemon.answer = () => new Promise(() => undefined);
