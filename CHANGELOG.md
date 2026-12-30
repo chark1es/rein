@@ -5,6 +5,17 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Your unsaved work stays.** Unsaved edits in the IDE and review comments you have not sent, on
+  local changes and on pull requests, survive a reload or restart. rein never overwrites a file that
+  changed meanwhile, and says when an edit was begun on another branch. Work that looks like it holds a
+  secret is not stored.
+- **Words for a computer you lost.** If a computer refuses this device or leaves your account, you can
+  copy or discard what you wrote for it, from a notice after the thread list.
+- **Answered questions** stay in the conversation, with your answer.
+- `⌘G` / `Ctrl+G` steps through Find.
+
 ### Changed
 
 - **A more organized Settings.** Settings, MCP servers and Skills put each section in one soft panel,
@@ -26,6 +37,38 @@ All notable changes to rein are recorded here. The format follows
 - **Conversations use less data on slow connections.** The app skips reading ahead in the
   inbox and requests six recent turns when opening a long thread. Scroll back or tap
   “Show earlier messages” for more. The conversation on screen gets priority on reconnect.
+- **Thread actions show at once.** Settle, pin, snooze, rename, archive and group changes show the
+  moment you press, and reach the computer in that order. If it refuses, the thread goes back and rein
+  says why. A new permission mode shows as on its way until the computer confirms it.
+- **Nothing moves by itself.** Buttons keep their width, lists keep room for their scrollbar, dialogs
+  and Settings keep their place while they fill in, and a thread no longer jumps when a reply ends or
+  your message is confirmed. Notices float instead of pushing the page down.
+- **Every computer at launch.** All your computers and their saved threads show as soon as rein
+  opens, also offline, with the images you looked at. Short connection drops no longer change the open
+  thread, the message box or approvals.
+- **Changes and Files keep up.** The Changes tab keeps its diffs and your place while an agent works,
+  and the Files tab shows files as agents create and delete them. Rewritten files keep the lines that
+  survived visible in the diff.
+- **Pull requests and Issues** open with your last list, filter and place, and refresh behind them.
+  Merge, Approve, Reply and Re-run act only on what the page has really read, and on the account that
+  was on screen when you pressed. Coming back to a pull request, Merge and Approve wait until its diff
+  has been read again.
+- **Approve and Deny by keyboard** never act while you are in a text field. Press `Esc` first.
+- **Open a thread and type.** On a desktop the caret is already in the message box, and sending takes
+  you to your message. `↑` recalls prompts from the whole thread, and `@` finds names with spaces and
+  accents.
+- **Reading place.** Lists, tabs and threads come back where you left them, also when a panel changes
+  the width of the text. Next and Previous thread bring the row into view.
+- **Less work for long threads.** Sending, streaming replies, opening a long conversation and forking
+  no longer go through everything that came before.
+- **Starting rein.** The desktop app uses your saved shell environment and refreshes it behind. Phones
+  follow the system's light or dark look from the start, with subtle haptics where the system has them
+  on.
+- A computer that refuses this device has its threads hidden, not deleted. They come back when it
+  accepts the device again, or are removed after 7 days.
+- Every icon button shows rein's own tip, also to say why it is off.
+- Android: rein stops redialling while put away, unless a reply, new thread or upload is waiting.
+- Screen readers hear replies, approvals and the end of a turn while you read further back.
 
 ### Fixed
 
@@ -33,6 +76,31 @@ All notable changes to rein are recorded here. The format follows
 - Starting the app no longer replaces the account client while the first relay connection is opening.
 - Large attachments now fit the secure connection's frame limit. Smaller upload chunks on slow
   links help replies keep moving while files are being sent.
+- Keyboard focus never lands by itself on a button that approves, sends, merges, deletes or reverts.
+- What you write or attach while a message is being sent stays for the next one. Dictated words go to
+  the text they were spoken for, and undo works after you leave a thread and come back.
+- Replies waiting to be sent are no longer lost when the browser fails to read its storage once.
+- Forking a conversation, asking a side question or pressing Continue after an edit no longer brings
+  back the messages you took back.
+- If Stop's hold on automatic work cannot be saved, rein says so and tries again.
+- Holding a shortcut no longer repeats it, and shortcuts no longer reach the thread behind a dialog,
+  menu or draft. Typing with AltGr never triggers one.
+- Confirming a Japanese or Chinese word with Enter no longer submits, comments or navigates.
+- Opening a thread no longer starts a hidden shell. Scrolling back during a reply works with the
+  scrollbar.
+- Unsaved edits in Settings survive a dropped connection, and threads on other computers stay live
+  after one.
+- Signing out or removing a computer in one tab also counts for other open tabs. A tab left open for a
+  long time keeps a renewed sign-in.
+- Saving a scheduled task no longer switches it back on after you paused it elsewhere. Changing one
+  project setting keeps those set on another device.
+- Settings → Access says when outside agents could not be read, instead of loading forever.
+- Command output that redraws a line with tabs shows its final state. Terminal links open the right
+  file in folders with spaces.
+- Snoozing is right when the clocks change, and browser alerts go away once you open the thread on
+  another device.
+- The web app recovers when its code fails to load.
+- Linux opens even when a link-registration helper hangs, and Back on Android 8 to 11 keeps the inbox.
 
 ## 2.10.0 — 2026-12-28
 
