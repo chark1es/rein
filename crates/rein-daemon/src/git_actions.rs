@@ -679,6 +679,7 @@ pub(crate) fn check_target(
         )));
     }
     if let Some(remote) = &expect.push_remote {
+        validate_remote(remote)?;
         let now = push_remote(workspace, &expect.branch).ok();
         if now.as_deref() != Some(remote.as_str()) {
             return Err(GitActionError::Conflict(format!(
@@ -2881,10 +2882,11 @@ fn choose_remote(
     ] {
         if let Some(remote) = value {
             if remotes.contains(&remote) {
+                validate_remote(&remote)?;
                 return Ok(remote);
             }
             return Err(GitActionError::InvalidRequest(format!(
-                "{key} is {remote}, which is not a remote of this workspace; rein pushes only to a named remote"
+                "{key} must name a remote of this workspace"
             )));
         }
     }
@@ -2906,10 +2908,9 @@ fn choose_remote(
         0 => Err(GitActionError::InvalidRequest(
             "the workspace has no git remote to push to".into(),
         )),
-        _ => Err(GitActionError::InvalidRequest(format!(
-            "the workspace has several remotes and none is origin; rein will not guess which to push to ({})",
-            remotes.join(", ")
-        ))),
+        _ => Err(GitActionError::InvalidRequest(
+            "the workspace has several remotes and none is origin. Choose a push remote in Git configuration.".into()
+        )),
     }
 }
 
@@ -2938,7 +2939,7 @@ fn refuse_mirror(workspace: &Path, remote: &str) -> Result<(), GitActionError> {
 /// instead of being read as unset.
 fn raw_config(workspace: &Path, key: &str) -> Result<Option<String>, GitActionError> {
     optional_answer(workspace, &["config", "--get", key], STATUS_TIMEOUT)
-        .map_err(GitActionError::Git)
+        .map_err(|_| GitActionError::Git("Git could not read the push settings.".into()))
 }
 
 /// Whether a push to `remote` should set the branch's upstream.
@@ -4167,10 +4168,14 @@ fn validate_branch(branch: &str) -> Result<(), GitActionError> {
 
 /// Validates one remote name before it is passed to git as an argument.
 fn validate_remote(remote: &str) -> Result<(), GitActionError> {
-    if remote.is_empty() || remote.starts_with('-') || remote.chars().any(char::is_control) {
-        return Err(GitActionError::InvalidRequest(format!(
-            "{remote:?} is not a git remote rein will push to"
-        )));
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.contains(':')
+        || remote.chars().any(char::is_control)
+    {
+        return Err(GitActionError::InvalidRequest(
+            "Choose a named Git remote.".into(),
+        ));
     }
     Ok(())
 }

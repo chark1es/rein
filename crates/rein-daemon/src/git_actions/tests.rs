@@ -1125,6 +1125,18 @@ async fn a_fork_layout_pushes_to_origin_not_the_upstream_remote() {
     assert_eq!(push_remote(repo.path(), "main").expect("remote"), "origin");
 }
 
+#[test]
+fn a_configured_address_instead_of_a_remote_is_never_echoed() {
+    for key in ["branch.main.pushRemote", "remote.pushDefault"] {
+        let (repo, _bare) = repo_with_remote();
+        repo.git(&["config", key, "https://sensitive:private@host/repo"]);
+        let error = push_blocking(repo.path(), true).unwrap_err().to_string();
+        assert!(error.contains(key));
+        assert!(!error.contains("sensitive"));
+        assert!(!error.contains("private"));
+    }
+}
+
 /// An explicit `pushRemote = .` (git's "this repository") is refused rather
 /// than read as unset and pushed to `origin`.
 #[tokio::test]
@@ -1135,7 +1147,9 @@ async fn an_explicit_push_remote_that_is_not_a_remote_is_refused() {
     repo.git(&["config", "branch.main.pushRemote", "."]);
     let error = push_remote(repo.path(), "main").expect_err("refused");
     assert!(
-        error.to_string().contains("branch.main.pushRemote is ."),
+        error
+            .to_string()
+            .contains("branch.main.pushRemote must name"),
         "{error}"
     );
     assert!(push_blocking(repo.path(), true).is_err());
