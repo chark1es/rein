@@ -251,6 +251,26 @@ export function collectUpdateTargets(
 }
 
 /**
+ * The machines whose version is on its way: asked now, or not asked yet, which
+ * they are as soon as the page has drawn. Nothing is said of them that their
+ * answer would take back a moment later, moving what stands below (ADR-299).
+ */
+export function aboutToAnswer(
+  skipped: ReadonlyArray<SkippedMachine>,
+  probing: Readonly<Record<string, unknown>>,
+  probed: Readonly<Record<string, unknown>>,
+): Set<string> {
+  return new Set(
+    skipped
+      .filter(
+        ({ machineId, reason }) =>
+          reason === "loading" && (machineId in probing || !(machineId in probed)),
+      )
+      .map(({ machineId }) => machineId),
+  );
+}
+
+/**
  * Why one machine cannot be updated from here now to its target (this app's
  * `target` or the newer release the machine offers), or `null` when it can.
  */
