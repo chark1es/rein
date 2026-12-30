@@ -582,6 +582,9 @@ pub struct RelayHub {
     /// Holds `/relay` upgrades just after they are counted, for tests.
     #[cfg(test)]
     auth_gate: std::sync::Mutex<Option<AuthGate>>,
+    /// Holds a replacement after eviction, before the credential re-check.
+    #[cfg(test)]
+    recheck_hold: std::sync::Mutex<Option<PublicationHold>>,
     /// Skips the credential re-check after registering, for unit tests that
     /// serve sockets without a database.
     #[cfg(test)]
@@ -678,6 +681,8 @@ impl Default for RelayHub {
             open_authorisations: Arc::new(tokio::sync::Semaphore::new(DEFAULT_OPEN_AUTHORISATIONS)),
             #[cfg(test)]
             auth_gate: std::sync::Mutex::default(),
+            #[cfg(test)]
+            recheck_hold: std::sync::Mutex::default(),
             #[cfg(test)]
             assume_credentials_live: std::sync::atomic::AtomicBool::new(false),
         }
@@ -2613,6 +2618,14 @@ where
         .relay
         .watch_credential(connection, authed.session.family_id);
     state.relay.registration_checkpoint().await;
+    // Take the device's lock before evicting the old daemon. Its final
+    // offline check must see either our publication or our failed re-check,
+    // even when its writer drains before the database answers us.
+    let presence = if is_daemon {
+        Some(state.relay.presence_guard(device.id).await)
+    } else {
+        None
+    };
     let generation = state
         .relay
         .register(Peer {
@@ -2639,8 +2652,17 @@ where
     // socket was registered, so read it again now that the socket is
     // reachable (ADR-127): either that disconnect saw this socket, or it ran
     // after the commit this read sees.
+    #[cfg(test)]
+    {
+        let hold = state.relay.recheck_hold.lock().unwrap().take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+    }
     if !credential_still_live(&state, device.id, authed.session.id).await {
         let closed = state.relay.unregister(device.id, connection).await;
+        drop(presence);
         state
             .relay
             .close_partners(connection, closed.sessions)
@@ -2666,12 +2688,8 @@ where
     let _ = log_tx.try_send(RelayLogOp::TouchDevice(device.id));
     let mut work = SocketWork::new(&authed, log_tx);
     let mut publication = None;
-    if is_daemon {
-        // The presence write is serialized per device and checks the
-        // connection's generation, so a socket a reconnect already replaced
-        // cannot publish "online" after the replacement's own write. Such a
-        // socket's writer has already ended, so the loop below stops at once.
-        let _presence = state.relay.presence_guard(device.id).await;
+    if let Some(_presence) = presence {
+        // An explicit disconnect may have removed us during the re-check.
         if state.relay.owns_presence(device.id, generation).await {
             publication = Some(state.relay.publish_online(device.id, generation));
             let _ = state
@@ -5630,6 +5648,44 @@ mod tests {
             elapsed >= Duration::from_secs(85) && elapsed < Duration::from_secs(86),
             "the deadline did not restart at the pong: {elapsed:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_stays_online_until_its_replacement_finishes_the_recheck() {
+        for succeeds in [true, false] {
+            let state = inert_state();
+            let daemon = authed("daemon");
+            let (watcher, mut rx) = peer(Uuid::now_v7(), daemon.user.id, None, 16);
+            state.relay.register(watcher).await;
+            let (_old, mut old_task) = spawn_peer(&state, daemon.clone());
+            assert!(next_presence(&mut rx).await.online);
+
+            let hold = PublicationHold::default();
+            *state.relay.recheck_hold.lock().unwrap() = Some(hold.clone());
+            let (new, new_task) = spawn_peer(&state, daemon);
+            hold.reached.notified().await;
+            // Long enough for the released writer and its log to drain.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), &mut old_task)
+                    .await
+                    .is_err()
+            );
+            assert!(rx.try_recv().is_err(), "offline during the re-check");
+
+            state
+                .relay
+                .assume_credentials_live
+                .store(succeeds, Ordering::Relaxed);
+            hold.release.notify_one();
+            assert_eq!(next_presence(&mut rx).await.online, succeeds);
+            old_task.await.unwrap();
+            if succeeds {
+                drop(new);
+                assert!(!next_presence(&mut rx).await.online);
+            }
+            new_task.await.unwrap();
+            assert!(rx.try_recv().is_err(), "duplicate presence update");
+        }
     }
 
     #[tokio::test(start_paused = true)]
