@@ -127,6 +127,7 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
+import { frontOwner } from "@/lib/store/pageOwner";
 import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
 import { HiddenComputers } from "./HiddenComputers";
@@ -1045,12 +1046,15 @@ function SettingsSidebar() {
   useHarnessVersions();
   const harnessUpdates = useHarnesses(harnessUpdateCount);
   // The Tools group shows counts for both halves, so read them once the daemon
-  // has reported its host rather than leaving a misleading zero.
+  // has reported its host rather than leaving a misleading zero. Two computers can
+  // have the same host name.
+  const owner = useApp(() => frontOwner());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each computer has its own lists.
   useEffect(() => {
     if (!daemonHost) return;
     void loadMcpServers();
     void loadSkills();
-  }, [daemonHost]);
+  }, [daemonHost, owner]);
   const library = route.kind === "placeholder" && route.surface === "library";
   // The route decides which half of Tools is open; selection only picks a server.
   const skillsActive =

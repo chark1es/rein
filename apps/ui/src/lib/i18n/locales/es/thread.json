@@ -321,6 +321,7 @@
       "close": "Cerrar cambios y subagentes"
     },
     "cannotRevert": {
+      "unread": "El diff de este archivo no se cargó, así que Revertir no puede mostrar qué descartaría. Espera hasta que el diff esté aquí.",
       "tooLarge": "Este archivo es demasiado grande para mostrarlo, así que Revertir no puede decirte qué descartaría. Restáuralo con git o en un editor.",
       "moved": "El diff que se muestra aquí y esta lista son de versiones distintas del archivo. Revertir espera a que ambos muestren la misma.",
       "update": "Actualiza rein en este ordenador para revertir archivos desde aquí.",

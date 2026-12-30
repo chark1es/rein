@@ -122,6 +122,14 @@ describe("Changes Revert buttons", () => {
     expect(held?.getAttribute("aria-description")).toContain("too large to show");
   });
 
+  it("says of a file whose diff did not load that this is why", async () => {
+    const changes = panel([modified], undefined, [modified.path]);
+    await render({ ...changes, diffs: { [modified.path]: null } });
+    const held = revertButton("edited.ts");
+    expect(held?.getAttribute("aria-disabled")).toBe("true");
+    expect(held?.getAttribute("aria-description")).toContain("did not load");
+  });
+
   it("turns off Revert all while every file waits for its new diff", async () => {
     await render(panel([modified], undefined, [modified.path]));
     expect(revertAll()?.disabled).toBe(true);

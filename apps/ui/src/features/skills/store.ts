@@ -22,6 +22,7 @@ import { HARNESS_LABELS } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { frontMachine, getState, pushToast } from "@/lib/store/appStore";
+import { frontOwner } from "@/lib/store/pageOwner";
 import {
   askedHost,
   beginBulkChange,
@@ -536,10 +537,12 @@ export async function previewSkillImport(
  */
 export async function commitSkillImport(
   candidateIds: string[],
-  options: { manage?: boolean } = {},
+  /** `owner`: whose folders the preview was of (`frontOwner`). No other computer gets this. */
+  options: { manage?: boolean; owner?: string } = {},
 ): Promise<boolean> {
   const host = askedHost();
   if (!host || candidateIds.length === 0) return false;
+  if (options.owner !== undefined && options.owner !== frontOwner()) return false;
   const { set, tell } = here(host);
   try {
     await send({
@@ -597,9 +600,12 @@ export async function previewManagedSkills(): Promise<SkillManagedPreview | null
 export async function setSkillsManaged(input: {
   enabled: boolean;
   choices?: SkillManagedChoice[];
+  /** Whose folders the choices are about, as in {@link commitSkillImport}. */
+  owner?: string;
 }): Promise<boolean> {
   const host = askedHost();
   if (!host) return false;
+  if (input.owner !== undefined && input.owner !== frontOwner()) return false;
   const { set, tell } = here(host);
   try {
     const response = await send({

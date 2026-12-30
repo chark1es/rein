@@ -308,6 +308,7 @@
       "close": "Close changes and subagents"
     },
     "cannotRevert": {
+      "unread": "This file’s diff did not load, so Revert can’t show what it would discard. It waits until the diff is here.",
       "tooLarge": "This file is too large to show, so Revert can’t tell you what it would discard. Restore it with git or in an editor.",
       "moved": "The diff shown here and this list are of different versions of the file. Revert waits until both show the same one.",
       "update": "Update rein on this computer to revert files from here.",

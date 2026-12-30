@@ -22088,12 +22088,13 @@ That accident was also the only thing that kept the tab current.
    shown, so a file that moved since is refused. That is not enough while an older diff is still on screen:
    the list's new etag would be accepted, and edits nobody was shown would be gone. So Revert goes by one rule
    (`showsListed`), wherever the diff came from: the version it was made from has to be the listed one. A diff
-   that names none is shown and not reverted by. With an older daemon the version it was asked for stands in. While
-   they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
+   that names none is shown and not reverted by. With an older daemon the version it was asked for stands in, for a
+   diff that was read here and not for one kept from before. While they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
    and "Revert all" leaves it out and counts it. A file over the read limit is never shown: its one readable
    side would look like the whole change. The panel says so and draws no line, and Revert leaves the file as it
-   is, from the IDE as well. A first load, or a reload after a revert, still switches Revert off until it lands.
-5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
+   is, from the IDE as well and also one the turn created. A first load, or a reload after a revert, still switches Revert off until it lands.
+5. **A diff is read when it nears the view**, within one panel height, still four at a time over all that was asked
+   for: who scrolls on fast waits for a free place, and the newest go first. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
    IDE (`diffPages.ts`).
 6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes
@@ -23674,7 +23675,9 @@ deletes reads it again and decides.
   goes to the one that was asked. The panes of a thread are mounted anew for another computer: what is typed, open or
   being recorded there never goes along. A notice remembers the computer it is about, from the moment its news came, and
   its buttons act there or say that it is not connected. The review of a `rein.json` keeps the connection it was
-  opened for: approving, withdrawing and running go there, whichever computer is in front by then. `ownedState.sweep.test.ts` refuses new keys of a bare thread, host or folder.
+  opened for: approving, withdrawing and running go there, whichever computer is in front by then. It closes when
+  another computer answers on that connection. An import of skills, or a choice of folders to manage, is only for the
+  computer that was scanned; for another one in front the dialog scans again. `ownedState.sweep.test.ts` refuses new keys of a bare thread, host or folder.
 - **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
   start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
   written over is put back first, and its copy goes only once all of it is there.

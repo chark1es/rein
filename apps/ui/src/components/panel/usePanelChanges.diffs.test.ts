@@ -573,9 +573,12 @@ it("reads the files that neared the view last before those that wait since longe
   act(() => result.current.showNear(paths.slice(0, 6)));
   await waitFor(() => expect(diffRequests()).toEqual(paths.slice(0, 4)));
   act(() => result.current.showNear(["g.ts"]));
-  await waitFor(() => expect(diffRequests()).toEqual([...paths.slice(0, 4), "g.ts"]));
+  await settle();
+  // Four are open however often the view moves, and g.ts is first in line.
+  expect(diffRequests()).toEqual(paths.slice(0, 4));
   await act(async () => answer());
   await waitFor(() => expect(Object.keys(result.current.diffs)).toHaveLength(7));
+  expect(diffRequests()).toEqual([...paths.slice(0, 4), "g.ts", "e.ts", "f.ts"]);
 });
 
 describe("Revert with a daemon that names the version of a diff", () => {
@@ -597,14 +600,32 @@ describe("Revert with a daemon that names the version of a diff", () => {
     const { result } = renderHook(() => usePanelChanges(thread, "all"));
     await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n"));
     await waitFor(() => expect(result.current.diffsLoading).toBe(false));
-    expect([...result.current.moved]).toEqual(["b.ts"]);
+    // The other two could not be read, so nothing of them was shown either.
+    await waitFor(() => expect([...result.current.moved]).toEqual(["a.ts", "b.ts", "c.ts"]));
     expect(result.current.planRevert("b.ts")).toBeNull();
-    expect(result.current.planRevert()?.files.map(({ path }) => path)).toEqual(["a.ts", "c.ts"]);
+    expect(result.current.planRevert()).toBeNull();
     // The daemon answers with the version that is listed: that one may be reverted.
     mock.fail = null;
     act(() => {
       for (const listener of mock.ready) listener();
     });
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 1\n"));
+    expect(result.current.planRevert("b.ts")?.files[0]?.after_etag).toBe("1");
+    await waitFor(() => expect(result.current.planRevert()?.files).toHaveLength(3));
+  });
+
+  it("does not revert by a kept diff of an older daemon before the file is read again", async () => {
+    // It says nothing of its version, and was read while the file was another one.
+    cached({});
+    let answer: () => void = () => undefined;
+    mock.hold = new Promise((resolve) => {
+      answer = resolve;
+    });
+    const { result } = renderHook(() => usePanelChanges(thread, "all"));
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n"));
+    expect([...result.current.moved]).toEqual(["b.ts"]);
+    expect(result.current.planRevert("b.ts")).toBeNull();
+    await act(async () => answer());
     await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 1\n"));
     expect(result.current.planRevert("b.ts")?.files[0]?.after_etag).toBe("1");
   });
