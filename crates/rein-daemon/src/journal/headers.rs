@@ -82,6 +82,11 @@ impl SqliteJournal {
         ))
         .execute(&self.pool)
         .await?;
+        // An early build deleted the header on repair. Left installed,
+        // it could run after the new trigger and erase its replacement.
+        sqlx::query("DROP TRIGGER IF EXISTS daemon_header_invalidate")
+            .execute(&self.pool)
+            .await?;
         let projection = NAMES
             .into_iter()
             .zip(fields("e."))
@@ -336,6 +341,23 @@ impl SqliteJournal {
 mod tests {
     use super::*;
     use crate::journal::Journal;
+
+    #[tokio::test]
+    async fn upgrading_replaces_the_old_header_invalidation_trigger() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        sqlx::query("CREATE TRIGGER daemon_header_invalidate AFTER UPDATE OF event_json, thread_id ON daemon_wire_events
+             BEGIN DELETE FROM daemon_event_headers WHERE seq = OLD.seq; END")
+            .execute(&journal.pool).await.unwrap();
+        journal.ensure_headers().await.unwrap();
+        let triggers: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_schema WHERE type = 'trigger'
+               AND name IN ('daemon_header_invalidate', 'daemon_header_update')",
+        )
+        .fetch_all(&journal.reader)
+        .await
+        .unwrap();
+        assert_eq!(triggers, ["daemon_header_update"]);
+    }
 
     #[tokio::test]
     async fn a_repair_wins_over_a_backfill_that_already_read_the_old_event() {
