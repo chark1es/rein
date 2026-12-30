@@ -13,7 +13,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { SwapLabel } from "@/components/common/SwapLabel";
 
 import { foldMcpApproval, useMcpApprovalCards } from "@/features/mcp/approvals";
-import { respondMcpApproval } from "@/features/mcp/store";
+import { respondMcpApproval } from "@/features/mcp/inventory";
 import type { McpShareApproval } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { formatRelativeTime } from "@/lib/i18n";

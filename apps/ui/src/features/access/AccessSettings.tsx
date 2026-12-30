@@ -266,12 +266,11 @@ function ToolsSetting() {
                     {HARNESS_LABELS[harness]}
                   </div>
                   <div className="s">
-                    {/* Its line stands empty while the answer is out, or not one. */}
-                    {held || mixed
-                      ? "\u00a0"
-                      : enabled
-                        ? t("access.toolsOn")
-                        : t("access.toolsOff")}
+                    {/* Its room stands empty while the answer is out, or not one. */}
+                    <SwapText
+                      texts={[t("access.toolsOff"), t("access.toolsOn")]}
+                      on={held || mixed ? null : enabled}
+                    />
                   </div>
                 </div>
                 <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
@@ -563,7 +562,7 @@ function ComputerOutsideAgents({ part }: { part: SettingsComputer }) {
         // Off is the default: the room of the line that says so.
         <div className="q-faint" aria-busy="true">
           <LoadingAnnouncement label={t("access.readingSetting")} />
-          <SwapText texts={["", t("access.inLabs")]} on={0} />
+          <SwapText texts={[t("access.inLabs")]} on={null} />
         </div>
       )}
 

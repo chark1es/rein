@@ -21,7 +21,6 @@ import {
   remoteDescriptor,
   writeActiveRemote,
 } from "@/features/remote/active";
-import { forgetSavedMachine } from "@/features/remote/savedMachines";
 import { leftAloneList } from "@/features/rewind/left-alone";
 import { type CarriedDraft, copyDraft } from "@/features/threads/draftGroupDrop";
 import { getThreadSettings } from "@/features/threads/settings";
@@ -64,7 +63,7 @@ import {
   withAvailableVersion,
 } from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
-import { deviceRefused, deviceRevoked } from "@/lib/client/connectionStatus";
+import { deviceRefused } from "@/lib/client/connectionStatus";
 import { clientProto, clientSource, toProtoError } from "@/lib/client/errors";
 import { setFrameFront, setFrameMachine } from "@/lib/client/frames";
 import { relayLink, reportedSlow, SLOW_RTT_MS } from "@/lib/client/linkPace";
@@ -143,8 +142,8 @@ import {
 } from "@/lib/threadUndo";
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
 import {
+  forgetLongRefused,
   forgetSavedHost,
-  forgetSavedTarget,
   noteLiveIdentity,
   replaceSavedThreads,
   savedThreads,
@@ -193,6 +192,18 @@ import {
   type ThreadLog,
   withoutDeliveredPending,
 } from "./projection";
+import {
+  announceExpiry,
+  endRefusals,
+  expiredTargets,
+  keptDataAccess,
+  nextExpiry,
+  noteAccepted,
+  noteRefusal,
+  onRefusalsChange,
+  refusalOf,
+  setKeptDataTarget,
+} from "./refusals";
 import { forgetStreamPlaces } from "./streamPlaces";
 import { mergeThreadList } from "./threadList";
 import { inTurn } from "./threadTurns";
@@ -2697,6 +2708,8 @@ export function startConnection(): void {
   if (typeof window !== "undefined" && !windowHooked) {
     windowHooked = true;
     window.addEventListener("popstate", () => asOneFrontMove(showEntry));
+    window.addEventListener("online", retryRefused);
+    document.addEventListener("visibilitychange", retryRefused);
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     media.addEventListener("change", () => {
       if (getState().ui.theme === "system") applyTheme("system");
@@ -2707,6 +2720,7 @@ export function startConnection(): void {
   applyAppearance();
   applyTerminalTheme();
   installCacheSaving();
+  sweepRefused();
   // Saved threads render while the socket opens; their cursor lets the first
   // subscribe ask only for the gap since they were saved.
   cacheTargetKey = needsComputer(readBootConfig()) ? null : cacheTarget();
@@ -3167,6 +3181,7 @@ function wireClient(app: ReinClient): void {
       if (connection.status === "online" && key !== undefined) leaveSleepingFront(key);
       if (key !== undefined && deviceRefused(connection) && !refusedBefore) {
         hideRefusedBackground(key, app);
+        noteRefusedBy(key);
       }
       return;
     }
@@ -3176,7 +3191,10 @@ function wireClient(app: ReinClient): void {
     // subscriptions when the link slows, retaining opened and pinned logs.
     if (app === client && warmOnly.length > 0 && limitThreadReads(connection)) trimWarm(0);
     // The daemon refuses this device: nothing of it is shown any more.
-    if (deviceRefused(connection)) hideRefusedHost(app);
+    if (deviceRefused(connection)) {
+      hideRefusedHost(app);
+      noteRefusedBy(frontKey());
+    }
   });
 
   // Each computer's load warnings (ADR-140), kept by computer.
@@ -3253,6 +3271,8 @@ function wireClient(app: ReinClient): void {
     // connection already answered, and its list is already here. Its load
     // too: the replayed hello's would undo a newer push (ADR-140).
     if (replayingReady) return;
+    // It accepts this device: what was hidden of it may be used from here on.
+    noteAccepted(app === client ? frontKey() : (clientKeys.get(app) ?? LOCAL_MACHINE));
     noteHostLoad(app, machineOfClient(app), info.hostLoad ?? null);
     if (app !== client) {
       backgroundReady(app, info);
@@ -3838,7 +3858,7 @@ function showSavedOf(key: MachineKey, app: ReinClient, target: string, found: Sa
     return;
   }
   // It refused this device while the list was read.
-  if (deviceRefused(getState().elsewhere[key]?.connection)) return;
+  if (keptDataAccess(key) !== "use") return;
   const info = background.get(key)?.ready;
   // Its hello named another journal since: those rows are not its own (ADR-094).
   if (info && hostKeyFor(info.journalId ?? null, info.daemonMachineId) !== found.hostKey) return;
@@ -3869,13 +3889,18 @@ function showSavedOf(key: MachineKey, app: ReinClient, target: string, found: Sa
  * front would still reach it, and outlive Remove.
  */
 function cacheFor(key: MachineKey | null): ThreadCache | null {
-  return sshIdOf(key) !== null ? null : savedThreads();
+  if (sshIdOf(key) !== null || keptDataAccess(key ?? LOCAL_MACHINE) !== "use") return null;
+  return savedThreads();
 }
 
 /** The saved-threads store for the connection in front (see {@link cacheFor}). */
 function frontCache(): ThreadCache | null {
-  const key = client ? (clientKeys.get(client) ?? getState().focus) : getState().focus;
-  return cacheFor(key);
+  return cacheFor(frontKey());
+}
+
+/** The computer the client in front belongs to. */
+function frontKey(): MachineKey {
+  return (client && clientKeys.get(client)) ?? getState().focus ?? LOCAL_MACHINE;
 }
 
 /**
@@ -3884,6 +3909,7 @@ function frontCache(): ThreadCache | null {
  * whatever an older build saved (ADR-142).
  */
 export async function forgetSavedThreadsOf(key: MachineKey): Promise<void> {
+  endRefusals((target) => target === key);
   const info = key === getState().focus ? frontReady : background.get(key)?.ready;
   if (!info) return;
   const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
@@ -3909,6 +3935,7 @@ function imageHostOf(app: object): string | null {
 }
 
 setImageHost(imageHostOf);
+setKeptDataTarget((key) => cacheTargetFor(key) ?? key);
 
 /** Where a computer's threads are saved on this device (ADR-094). */
 function cacheTargetFor(key: MachineKey): string | null {
@@ -4739,7 +4766,7 @@ async function showSavedThreads(
  */
 function showSavedInFront(app: ReinClient, target: string, saved: SavedHost): boolean {
   if (app !== client || liveHostKey !== null || cacheTargetKey !== target) return false;
-  if (deviceRefused(getState().connection)) return false;
+  if (keptDataAccess(frontKey()) !== "use") return false;
   // Already there since before the first render.
   if (viewHostKey !== saved.hostKey || getState().savedData?.savedAt !== saved.savedAt) {
     putSavedInFront(saved);
@@ -4911,22 +4938,84 @@ async function showSavedHost(hostKey: string): Promise<void> {
 }
 
 /**
- * Takes a computer in the background that refuses this device off the screen:
- * its rows and its place in the next launch's list go. It stays listed, saying
- * why it cannot be reached, and what the person wrote for it stays on its
- * rows. What is saved of it goes only when it said this device was revoked;
- * any other refusal may pass, and its saved copy is there again then (ADR-297).
+ * Records that a computer refuses this device (ADR-297). From here on nothing
+ * kept of it is shown, used or changed (`keptDataAccess`, asked by `cacheFor`),
+ * and nothing is deleted, until it accepts this device again or the wait is up.
+ */
+function noteRefusedBy(key: MachineKey): void {
+  const slice = sliceFor(key);
+  const host = slice?.localHostId ?? null;
+  const name = getState().machines[key]?.name ?? (host ? slice?.hosts[host]?.name : null) ?? "";
+  noteRefusal(key, { name, host });
+  sweepRefused();
+  if (sshIdOf(key) === null) retryRefusedLater();
+}
+
+/** One this tab is connected to accepts this device, whatever another tab was told. */
+function endRefusalsOfConnected(): void {
+  for (const key of connectedMachines()) {
+    if (sliceFor(key)?.connection.status === "online" && refusalOf(key)) noteAccepted(key);
+  }
+}
+onRefusalsChange(endRefusalsOfConnected);
+
+let sweepTimer: ReturnType<typeof setTimeout> | null = null;
+/** The longest a due deletion waits for the clock to be looked at again. */
+const SWEEP_AT_MOST_MS = 6 * 60 * 60_000;
+
+/** Deletes what has been hidden for 7 days, and comes back for what is not due yet. */
+function sweepRefused(): void {
+  if (sweepTimer !== null) clearTimeout(sweepTimer);
+  sweepTimer = null;
+  if (expiredTargets().length > 0) {
+    void forgetLongRefused();
+    announceExpiry();
+  }
+  const due = nextExpiry();
+  if (due === null) return;
+  const wait = Math.min(Math.max(due - Date.now(), 1_000), SWEEP_AT_MOST_MS);
+  sweepTimer = setTimeout(sweepRefused, wait);
+}
+
+/** The first and the longest wait before a computer that refuses is asked again. */
+const REFUSED_RETRY_MS = { first: 30_000, most: 10 * 60_000 };
+let refusedRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Asks computers that refuse this device again, ever less often: a refusal can
+ * be faked or pass, and what is hidden comes back by itself once one accepts.
+ * Not while the app is out of view; coming back asks at once. A computer added
+ * over SSH waits for Pair again, as before (ADR-142).
+ */
+function retryRefusedLater(): void {
+  if (refusedRetryTimer !== null) return;
+  const since = Math.max(0, ...connectedMachines().map((key) => refusalOf(key)?.since ?? 0));
+  const wait = Math.min(
+    Math.max(Date.now() - since, REFUSED_RETRY_MS.first),
+    REFUSED_RETRY_MS.most,
+  );
+  refusedRetryTimer = setTimeout(retryRefused, wait);
+}
+
+function retryRefused(): void {
+  if (refusedRetryTimer !== null) clearTimeout(refusedRetryTimer);
+  refusedRetryTimer = null;
+  if (appAway || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
+  for (const key of connectedMachines()) {
+    if (sshIdOf(key) === null && deviceRefused(sliceFor(key)?.connection)) {
+      clientFor(key)?.reconnectNow();
+    }
+  }
+}
+
+/**
+ * Takes a computer in the background that refuses this device off the screen.
+ * It stays listed, saying why it cannot be reached, and what the person wrote
+ * for it stays on its rows, out of sight with their threads.
  */
 function hideRefusedBackground(key: MachineKey, app: ReinClient): void {
   const entry = background.get(key);
   if (entry?.client !== app) return;
-  const { target, hostKey } = saveScopeOf(key);
-  const host = hostKey ?? getState().elsewhere[key]?.savedData?.hostKey ?? null;
-  if (deviceRevoked(getState().elsewhere[key]?.connection)) {
-    if (target !== null) void forgetSavedTarget(target);
-    if (host !== null) void forgetSavedHost(host);
-  }
-  forgetSavedMachineOf(key);
   Object.assign(entry, {
     ready: null,
     listed: false,
@@ -4942,21 +5031,9 @@ function hideRefusedBackground(key: MachineKey, app: ReinClient): void {
   });
 }
 
-/** A computer that refused this device is not dialed at the next launch before the account is read. */
-function forgetSavedMachineOf(key: MachineKey | undefined): void {
-  const machine = key === undefined ? null : machineIdOf(key);
-  if (machine !== null) forgetSavedMachine(machine);
-}
-
 /** The same for the computer in front. */
 function hideRefusedHost(app: ReinClient): void {
   if (app !== client) return;
-  forgetSavedMachineOf(clientKeys.get(app));
-  if (deviceRevoked(getState().connection)) {
-    const hostKey = shownHostKey();
-    if (cacheTargetKey !== null) void forgetSavedTarget(cacheTargetKey);
-    if (hostKey !== null) void forgetSavedHost(hostKey);
-  }
   dropShownView();
   resetCacheSession();
   const state = getState();
@@ -8752,6 +8829,33 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     held: true,
   });
   return true;
+}
+
+/** A reply that did not reach its computer, for offering its words elsewhere. */
+export type UndeliveredReply = { id: string; text: string; at: string };
+
+/** What the person sent to `computer` and it has not taken, oldest first. */
+export function undeliveredReplies(computer: MachineKey): UndeliveredReply[] {
+  return heldFor(computer)
+    .sort((a, b) => a.since - b.since)
+    .map(({ localId, text, at }) => ({ id: localId, text, at }));
+}
+
+/** Throws away one of {@link undeliveredReplies}: the person asked. */
+export function discardUndeliveredReply(computer: MachineKey, id: string): void {
+  const entry = heldFor(computer).find((each) => each.localId === id);
+  if (!entry) return;
+  dequeue(entry);
+  unsent.delete(id);
+  release(entry);
+  patchPending(entry.machine, entry.threadId, id, null);
+}
+
+function heldFor(computer: MachineKey): OutboxEntry[] {
+  const key = computer === getState().focus ? null : computer;
+  return [...outbox, ...unsent.values()].filter(
+    ({ held, machine }) => held && (machine === computer || (key === null && machine === null)),
+  );
 }
 
 /** Removes a Not sent message the person no longer wants (ADR-093). */

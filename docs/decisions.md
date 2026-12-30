@@ -4056,6 +4056,9 @@ commits…", "Checking providers…"). The owner asked for skeletons and a clean
   in the hosts menu), and the reasons in a disabled button's tooltip ("Detecting
   harnesses…", "Reading git status…"), which explain the button rather than stand in for
   content.
+- **A settings group whose rows are known waits as itself** (ADR-299): its real words from the start, and
+  only the values cleared, since bars of a guessed height moved what stood under them. The rest of this
+  record holds for it: `aria-busy`, no loading sentence, and the same hidden status beside it.
 - **A placeholder only stands in for what is not known yet.** A value already chosen or a list
   already on screen stays visible, disabled while it refreshes (the IDE's base-branch and
   commit chips keep their choice through a reload; a chosen commit with no list is named by
@@ -22219,11 +22222,21 @@ state and back, and at launch showed one computer out of several.
   withdraws its trust: this device is no longer linked, or the key it publishes was never compared. An answer
   asked for before a pairing was claimed judges nothing and is asked for again. Saved copies of every computer
   are kept current, and forgetting one computer never stops the saves of another.
-- **Only a final answer deletes.** A computer that refuses this device is no longer shown: its rows and its
-  launch entry go, in front or behind. Its saved threads and images go only when it says "device was revoked"
-  (close 4403). "Not paired" stops the dial and keeps them, since a daemon also says it while a pairing code is
-  open or before it knows every device. "Handshake failed" is a failed connection and is tried again: the daemon
-  answers it when several opens of one device are pending at once, and the two cannot be told apart.
+- **A refusal hides, it never deletes.** A refusal is sent before the connection is encrypted, so anyone on the
+  way can fake "device was revoked", and daemons also send it for a loss of access that passes. Any refusal
+  ("revoked", "not paired", a refused hello) takes the computer's threads, images and kept work off the screen at
+  once, stops their use and says why. `keptDataAccess(computer)` (`lib/store/refusals.ts`) is the one place that
+  decides what may be done with anything kept per computer: `use`, `hide` or `delete`. "Handshake failed", `Busy`
+  and any reason this engine does not know are failed connections: tried again, with no other meaning.
+- **What deletes is authenticated, or the person's.** That is the account's own answer over TLS that the
+  computer or this device is gone, a sign-out, and Remove here. The third way is time: 7 days from the first
+  refusal without one connection the computer accepts. One such connection ends the record, and what was hidden
+  is back by itself. rein asks a computer that refuses again, after 30 s at first and at most every 10 minutes
+  while the app is in view, and when the app or the network comes back. One added over SSH waits for Pair again.
+- **Undelivered words outlive both.** Held replies, drafts and typed answers for such a computer are never
+  deleted by a refusal or the 7 days, and do not expire meanwhile. Replies and drafts can be copied or discarded
+  from the notice after the thread list. A held reply older than a week is never sent by itself: it comes back as
+  Not sent, and is dropped after 30 days, as a draft is.
 - **An app put away does not dial.** On Android a drop is left alone until the app is back, unless a reply, a
   start or an upload waits for that computer.
 - **A late tick means the device slept.** The transport compares the wall clock with the time each tick was
@@ -22283,7 +22296,8 @@ about to press.
 - **A settings page waits as itself.** A generic skeleton is never quite the height of what it stands for.
   So rows every computer has are drawn with a new computer's values and held (`HeldGroup`): words clear,
   controls as bars, out of reach of the pointer, the keyboard and a screen reader. A sentence that changes
-  takes the room of its longest form (`SwapText`). What only some computers have stands last, or is there
+  takes the room of its longest form (`SwapText`), also while it is unknown which form is true, so the
+  room is right in every language, at every width and with a larger font. What only some computers have stands last, or is there
   from the start and off. A read that failed says so with another try; it never leaves a skeleton up.
 - **A lazy screen loads from state, not by suspending.** React keeps a Suspense fallback on screen for at
   least 300 ms, so a screen whose code came at once still stood on its skeleton.

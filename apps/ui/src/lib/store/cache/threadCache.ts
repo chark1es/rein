@@ -701,14 +701,25 @@ export class ThreadCache {
    */
   keepMachines(
     keep: ReadonlySet<string>,
+    onGone?: (hostKeys: ReadonlySet<string>) => void,
+  ): Promise<void> {
+    return this.leaveTargets(
+      (target) => target.startsWith("machine:") && !keep.has(target.slice("machine:".length)),
+      onGone,
+    );
+  }
+
+  /**
+   * Forgets what was reached through the targets `leaves` picks, asked when
+   * the deletion runs. A host another target still points at stays.
+   */
+  leaveTargets(
+    leaves: (target: string) => boolean,
     onGone: (hostKeys: ReadonlySet<string>) => void = () => undefined,
   ): Promise<void> {
     return this.serial(async () => {
       const pointers = await this.targets();
-      const leaving = pointers.filter(
-        (pointer) =>
-          pointer.key.startsWith("machine:") && !keep.has(pointer.key.slice("machine:".length)),
-      );
+      const leaving = pointers.filter((pointer) => leaves(pointer.key));
       const leavingKeys = new Set(leaving.map((pointer) => pointer.key));
       const stillPointed = new Set(
         pointers

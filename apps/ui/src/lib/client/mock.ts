@@ -5808,6 +5808,9 @@ class MockDaemon {
       case "list_worktrees":
         this.ok(frame.id, { type: "worktrees", worktrees: this.worktrees });
         return;
+      case "list_schedules":
+        this.ok(frame.id, { type: "schedules", tasks: [] });
+        return;
       case "get_worktree_settings":
         this.ok(frame.id, { type: "worktree_settings", settings: this.worktreeSettings });
         return;

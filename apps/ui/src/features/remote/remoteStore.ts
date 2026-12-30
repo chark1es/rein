@@ -7,7 +7,6 @@
  */
 
 import { useSyncExternalStore } from "react";
-import { clearBlobCache } from "@/features/attachments/blobCache";
 import {
   DEMO_CONNECT_URL,
   enterDemoMode,
@@ -19,8 +18,7 @@ import {
 import {
   deregisterDeviceAlertsOnSignOut,
   forgetDeviceAlertsOfDeletedAccount,
-} from "@/features/notifications/devicePush";
-import { dropFailedRecording } from "@/features/voice/dictationStore";
+} from "@/features/notifications/pushRegistration";
 import type {
   ConnectDevice,
   ConnectDeviceKind,
@@ -95,6 +93,7 @@ import {
 } from "@/lib/store/cache/instance";
 import { onComputerNamed } from "@/lib/store/computerNamed";
 import { LOCAL_MACHINE, machineIdOf as machineIdOfKey, machineKeyFor } from "@/lib/store/machines";
+import { runAccountTeardowns } from "./accountTeardown";
 import {
   type ActiveRemote,
   clearActiveRemote,
@@ -1212,7 +1211,7 @@ export async function refresh(): Promise<boolean> {
     // one of them, or a sign-out). Writing this answer now would put a
     // signed-out store back to signed in with no credentials behind it.
     if (currentConnectClient() !== client) return false;
-    if (read.seq <= lastClaimRead) return refresh();
+    if (read.seq <= lastClaimRead) return againAfterClaim(refresh);
     if (read.seq <= lastRemovalRead) return true;
     const device =
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
@@ -1238,7 +1237,7 @@ export async function refresh(): Promise<boolean> {
     }
     const [machines, linked] = await rest;
     if (currentConnectClient() !== client) return false;
-    if (read.seq <= lastClaimRead) return refresh();
+    if (read.seq <= lastClaimRead) return againAfterClaim(refresh);
     if (read.seq <= lastRemovalRead) return true;
     const fresh = machineReadIsFresh(read);
     if (fresh) {
@@ -1323,6 +1322,16 @@ let lastClaimRead = 0;
 /** Computers claimed since the start, as the claim answered them. */
 const claimedMachines = new Map<string, MachineSummary>();
 let switchChanges = 0;
+
+/**
+ * Asks again for an answer a claim outdated. Whoever waited for the first one
+ * is not kept waiting for this: it is the newer pairing's, and an older code
+ * check that ends here must not hang on it.
+ */
+function againAfterClaim(read: () => Promise<boolean>): boolean {
+  void read();
+  return true;
+}
 
 function noteClaim(machine: MachineSummary): void {
   lastClaimRead = machineReadsStarted;
@@ -1599,7 +1608,7 @@ export async function refreshMachines(): Promise<boolean> {
       client.linkedMachines().catch(() => null as LinkedMachines | null),
     ]);
     if (currentConnectClient() !== client) return false;
-    if (read.seq <= lastClaimRead) return refreshMachines();
+    if (read.seq <= lastClaimRead) return againAfterClaim(refreshMachines);
     // A newer read or a switch flipped here since this one started already
     // says more; this answer would only take it back.
     if (!machineReadIsFresh(read)) return true;
@@ -2148,18 +2157,7 @@ export async function signOut(): Promise<void> {
   await clearCredentials();
 }
 
-/** What else ends with the account on this device (side sessions, ADR-138). */
-const accountTeardowns = new Set<() => void>();
-
-/**
- * Runs `teardown` whenever this device leaves the account (sign-out or
- * account deletion), before the app reconnects. Features loaded later
- * register here, so nothing of the account keeps running in them.
- */
-export function onAccountTeardown(teardown: () => void): () => void {
-  accountTeardowns.add(teardown);
-  return () => accountTeardowns.delete(teardown);
-}
+export { onAccountTeardown } from "./accountTeardown";
 
 /**
  * Forgets the connect session, the active machine and every machine's resume
@@ -2168,22 +2166,12 @@ export function onAccountTeardown(teardown: () => void): () => void {
 function endLocalSession(): void {
   // Side sessions and their queued work go first, whether or not a page
   // shows them: none may outlive the account's credentials.
-  for (const teardown of [...accountTeardowns]) {
-    try {
-      teardown();
-    } catch {
-      // One feature's cleanup never keeps the person signed in.
-    }
-  }
+  runAccountTeardowns();
   // Saved threads belong to the account: none stay readable after leaving it,
   // whether by signing out or by deleting the account (ADR-094).
   void forgetSavedThreads();
-  // Images downloaded for the account go with it too, and so do the file
-  // bytes kept with drafts; the drafts keep their references.
-  clearBlobCache();
+  // Drafts keep their references, but forget the file bytes.
   forgetSpareBytes();
-  // A recording kept for dictation's Try again was said in this account.
-  dropFailedRecording();
   forgetMachineSessions(knownMachineIds());
   clearTicketMachines();
   claimedMachines.clear();

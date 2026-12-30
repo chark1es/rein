@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   HELD_REPLY_MAX_AGE_MS,
+  HELD_REPLY_RESEND_MS,
   type HeldReply,
   MAX_HELD_PER_THREAD,
   readAllHeldReplies,
@@ -8,6 +9,7 @@ import {
   saveHeldReply,
   setHeldReplyStorageForTests,
 } from "./heldReplies";
+import { endRefusals, noteRefusal } from "./refusals";
 
 function memoryStorage() {
   const values = new Map<string, string>();
@@ -64,6 +66,26 @@ describe("held replies (ADR-093)", () => {
     expect(replies.map((held) => [held.clientMessageId, held.status])).toEqual([
       ["a", "uncertain"],
     ]);
+  });
+
+  it("sends none older than a week by itself, and drops none of a computer that refuses this device", () => {
+    setHeldReplyStorageForTests(memoryStorage());
+    saveHeldReply("host_a", "th", { ...reply("mine", 0), machine: "machine:m_a" });
+    saveHeldReply("host_b", "th", { ...reply("other", 0), machine: "machine:m_b" });
+    const states = (now: number) =>
+      readAllHeldReplies(now).flatMap((thread) =>
+        thread.replies.map((held) => [held.clientMessageId, held.status]),
+      );
+    expect(states(HELD_REPLY_RESEND_MS)).toEqual([
+      ["mine", "gaveUp"],
+      ["other", "gaveUp"],
+    ]);
+    noteRefusal("machine:m_a", { name: "a", host: null });
+    try {
+      expect(states(HELD_REPLY_MAX_AGE_MS + 1)).toEqual([["mine", "gaveUp"]]);
+    } finally {
+      endRefusals(() => true);
+    }
   });
 
   it("keeps a rewritten reply in its place, so the order stays the order written", () => {

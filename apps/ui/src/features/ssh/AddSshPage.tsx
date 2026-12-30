@@ -1,3 +1,5 @@
+import "@/styles/ssh.css";
+
 import {
   AlertCircleIcon,
   CheckIcon,

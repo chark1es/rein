@@ -308,8 +308,10 @@ command and permission approvals, messages still being sent and guest messages a
 Beside it, each device keeps the names, network addresses and public keys of the computers on your
 account that it connects to, so they are listed before rein-connect answers.
 The copy never leaves the device. It is deleted when you sign out or delete your account, when you
-remove, replace or leave a computer or pairing, when a computer revokes the device, and after 30
-days unused.
+remove, replace or leave a computer or pairing, when your account says the computer is gone, and
+after 30 days unused. When a computer refuses the device, its copy is hidden at once and deleted
+after 7 days, unless the computer accepts the device again before that. Replies and drafts you wrote
+for it are kept until you discard them or it accepts the device again.
 
 ## Retention and deletion
 

@@ -2,6 +2,7 @@
 
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runAccountTeardowns } from "@/features/remote/accountTeardown";
 import type { ReinClient } from "@/lib/client/client";
 import { ensureNamespaces } from "@/lib/i18n";
 import { memoryBackend } from "@/lib/store/cache/backend";
@@ -146,6 +147,17 @@ describe("useBlobUrl with the session cache", () => {
     const again = render(<Image id="a" />);
     expect(again.getByTestId("image-a").textContent).toBe("shown");
     expect(requests()).toBe(1);
+  });
+
+  it("forgets a downloaded image synchronously when the account ends", async () => {
+    const view = render(<Image id="a" />);
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    act(() => daemon.finishAll());
+    await waitFor(() => expect(blobCacheStats().entries).toBe(1));
+    view.unmount();
+
+    runAccountTeardowns();
+    expect(blobCacheStats().entries).toBe(0);
   });
 
   it("shares one download between two images of the same blob", async () => {

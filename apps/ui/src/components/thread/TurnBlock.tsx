@@ -1,3 +1,5 @@
+import "@/styles/threadDetails.css";
+
 import type { TFunction } from "i18next";
 import {
   CheckIcon,

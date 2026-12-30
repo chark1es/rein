@@ -49,7 +49,6 @@ import {
   createMockComputerClient,
   readBootConfig,
 } from "@/lib/client/config";
-import { deviceRefused } from "@/lib/client/connectionStatus";
 import { machineEnabled } from "@/lib/host-switch";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import {
@@ -394,10 +393,6 @@ export function syncMachines(): void {
       owner,
       wanted.flatMap((machine) => {
         const descriptor = remoteDescriptorFor(machine.id);
-        // One that refused this device is not dialed again before the account is read.
-        const key = machineKeyFor(machine.id);
-        const now = getState();
-        if (deviceRefused((key === now.focus ? now : now.elsewhere[key])?.connection)) return [];
         return descriptor ? [{ descriptor, accountTrusted: machine.account_trusted === true }] : [];
       }),
     );

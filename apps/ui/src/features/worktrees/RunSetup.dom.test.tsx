@@ -41,7 +41,8 @@ vi.mock("@/components/ui/menu", () => ({
 }));
 
 import { noteWorktreeStatus } from "./missingWorktree";
-import { RunSetupDialog, RunSetupItem } from "./RunSetup";
+import { RunSetupDialog } from "./RunSetup";
+import { RunSetupItem } from "./RunSetupItem";
 import { useSetupAsked } from "./worktreeSetup";
 
 const status = (setup_held?: boolean) => ({ setup_held }) as unknown as GitThreadStatus;
