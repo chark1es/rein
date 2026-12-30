@@ -173,6 +173,51 @@ describe("work kept on this device", () => {
     expect(await one.loadSavedImage(image)).toBeNull();
   });
 
+  it("stays when its computer is added again while the images of the removed one still go", async () => {
+    const one = await openPage();
+    await one.reachSaved("machine:m_1", "journal:a")?.();
+    const old = await one.reach("journal:a", "machine:m_1");
+    one.kept.write(old, ["a"], "from before");
+    await one.kept.flush();
+    const threads = one.savedThreads();
+    if (!threads) throw new Error("no saved threads");
+    // Another window, in which the person adds it again and types.
+    const two = await openPage();
+    let owner: Awaited<ReturnType<typeof two.reach>> | null = null;
+    threads.onForgotten = async () => {
+      owner = await two.reach("journal:a", "machine:m_1");
+      two.kept.write(owner, ["b"], "typed since");
+      await two.kept.flush();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    };
+    await one.forgetSavedTarget("machine:m_1");
+    expect(stored()).toEqual(["typed since"]);
+    // And it can go on there.
+    if (!owner) throw new Error("never added again");
+    two.kept.write(owner, ["b"], "typed since, and more");
+    await two.kept.flush();
+    expect(stored()).toEqual(["typed since, and more"]);
+  });
+
+  it("is handed on without taking what another window wrote for the same entry", async () => {
+    const one = await openPage();
+    const two = await openPage();
+    const mine = await one.reach("journal:a");
+    const theirs = await two.reach("journal:a");
+    one.kept.write(mine, ["a"], "first window");
+    await one.kept.flush();
+    // Its own words cannot be stored beside those; it may still send them.
+    two.kept.write(theirs, ["a"], "second window");
+    expect(await two.kept.claim(theirs, [["a"]])).toEqual(["mine"]);
+    two.kept.remove(theirs, ["a"]);
+    await two.kept.flush();
+    expect(stored()).toEqual(["first window"]);
+    // With nothing of its own, what it shows is only older.
+    expect(await two.kept.claim(theirs, [["a"]])).toEqual(["changed"]);
+    expect(await one.kept.claim(mine, [["a"]])).toEqual(["mine"]);
+    expect(await two.kept.claim(theirs, [["a"]])).toEqual(["gone"]);
+  });
+
   it("goes with a daemon known only by its journal, once the person removed it", async () => {
     const page = await openPage();
     const owner = await page.reach("journal:a");

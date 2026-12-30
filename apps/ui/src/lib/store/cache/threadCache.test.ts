@@ -860,6 +860,29 @@ describe("ThreadCache", () => {
       expect(await here.saveHost("machine:m_1", saved, again)).toBe(true);
     });
 
+    it("does not count an old question about the account, read again after a sign-out", async () => {
+      const idb = fakeIndexedDb();
+      const open = () => indexedDbBackend(idb.factory) ?? memoryBackend();
+      const there = new ThreadCache(open());
+      const backend = open();
+      let refuses = true;
+      const here = new ThreadCache({
+        ...backend,
+        get: async (store, key) => {
+          if (refuses) throw new Error("blocked");
+          return (await backend.get(store, key)) as never;
+        },
+      });
+      const asked = here.account();
+      await expect(asked()).rejects.toThrow();
+      await there.clearAll();
+      await there.saveHost("machine:m_1", saved);
+      refuses = false;
+      // The old account's list, without the next one's computer.
+      await here.keepMachines(new Set(), asked);
+      expect(await there.loadTarget("machine:m_1")).not.toBeNull();
+    });
+
     it("leaves no thread behind that two tabs saved at once", async () => {
       const idb = fakeIndexedDb();
       const open = () => new ThreadCache(indexedDbBackend(idb.factory) ?? memoryBackend());
