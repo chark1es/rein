@@ -37,6 +37,7 @@ struct TestDaemon {
     mcp: SessionMcp,
     settings: rein_harness::SessionSettings,
     schedules: Arc<rein_daemon::schedules::ScheduleService>,
+    pr_links: Arc<rein_daemon::pr_links::PrLinkService>,
     memory: Arc<rein_daemon::memory::MemoryService>,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<anyhow::Result<()>>,
@@ -101,6 +102,7 @@ async fn boot_with_outside(
         rate_limit,
         extra_bind,
         outside_enabled,
+        None,
     )
     .await
 }
@@ -111,6 +113,7 @@ async fn boot_on(
     rate_limit: Option<usize>,
     extra_bind: Option<std::net::SocketAddr>,
     outside_enabled: bool,
+    pr_source: Option<Arc<dyn rein_daemon::pr_links::PrSource>>,
 ) -> TestDaemon {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = Config {
@@ -132,17 +135,19 @@ async fn boot_on(
     };
     let (fake, mcp) = fake.with_mcp_injection();
     let (fake, settings) = fake.with_session_settings();
-    let daemon = DaemonBuilder::new(config)
+    let mut builder = DaemonBuilder::new(config)
         .without_title_agents()
         .with_harness(Arc::new(fake))
-        .with_lifecycle(options)
-        .build()
-        .await
-        .expect("build daemon");
+        .with_lifecycle(options);
+    if let Some(source) = pr_source {
+        builder = builder.with_pr_source(source);
+    }
+    let daemon = builder.build().await.expect("build daemon");
     let manager = daemon.manager();
     let subagents = daemon.subagents();
     let mcp_service = daemon.mcp();
     let schedules = daemon.schedules();
+    let pr_links = daemon.pr_links();
     let memory = daemon.memory();
     let bound: BoundDaemon = daemon.bind().await.expect("bind daemon");
     let addr = bound.local_addr();
@@ -182,6 +187,7 @@ async fn boot_on(
         mcp,
         settings,
         schedules,
+        pr_links,
         memory,
         shutdown: Some(shutdown),
         task,
@@ -3941,8 +3947,24 @@ async fn a_supervised_start_thread_caps_the_first_turn_and_its_resume() {
 /// A PR watch keeps the outside grant and its ceiling.
 mod watch_grant {
     use super::*;
-    use rein_daemon::pr_links::{PrSource, PrSourceError, ThreadWakeSink};
+    use rein_daemon::pr_links::{PrSource, PrSourceError};
     use rein_mcp::provider::ToolProvider;
+
+    // The manager validates wakes against the daemon's own watch registry
+    // and commits their receipts in its journal. Only the forge is scripted.
+    async fn boot_watch(fake: FakeHarness) -> (TestDaemon, Arc<WatchSource>) {
+        let source = Arc::new(WatchSource::default());
+        let daemon = boot_on(
+            "127.0.0.1:0".parse().expect("bind"),
+            fake,
+            None,
+            None,
+            true,
+            Some(source.clone()),
+        )
+        .await;
+        (daemon, source)
+    }
 
     #[derive(Default)]
     struct WatchSource {
@@ -4107,7 +4129,7 @@ mod watch_grant {
     async fn a_wake_after_revocation_starts_nothing_and_a_live_grant_is_capped() {
         let (fake, start) = FakeHarness::new().with_start_gate();
         let (fake, sends) = fake.with_send_count();
-        let daemon = boot_with(fake, None, None).await;
+        let (daemon, source) = boot_watch(fake).await;
         let settings = daemon.settings.clone();
         let client = http();
         let redirect = "http://localhost:1455/callback";
@@ -4150,22 +4172,9 @@ mod watch_grant {
 
         // The first turn is still active (its session start is held), so this
         // is the tool call the agent makes inside the grant's turn.
-        let source = Arc::new(WatchSource::default());
-        let links = rein_daemon::pr_links::PrLinkService::new(
-            Arc::new(
-                rein_daemon::journal::SqliteJournal::in_memory()
-                    .await
-                    .expect("journal"),
-            ),
-            source.clone(),
-            Arc::new(ThreadWakeSink::new(
-                Arc::clone(&daemon.manager),
-                daemon.outside.store(),
-            )),
-        );
         let provider = rein_daemon::mcp_server::AgentToolsProvider::new(
             Arc::clone(&daemon.manager),
-            Arc::clone(&links),
+            Arc::clone(&daemon.pr_links),
             rein_daemon::forge::ForgeService::open(daemon.data_dir()).expect("forge"),
             Arc::new(rein_daemon::mcp_server::AgentToolSettingsStore::open(
                 daemon.data_dir(),
@@ -4216,7 +4225,7 @@ mod watch_grant {
             .await
             .expect("raise the mode");
         source.bump();
-        links.poll_once().await;
+        daemon.pr_links.poll_once().await;
         wait_for_started(&settings, 2).await;
         assert_eq!(
             started_modes(&settings).last().copied(),
@@ -4234,7 +4243,7 @@ mod watch_grant {
             .revoke_client(&client_id)
             .expect("revoke");
         source.bump();
-        links.poll_once().await;
+        daemon.pr_links.poll_once().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             sends.get(),
@@ -4263,7 +4272,7 @@ mod watch_grant {
     async fn a_watch_outlives_its_access_token_and_ends_with_its_family() {
         let (fake, start) = FakeHarness::new().with_start_gate();
         let (fake, sends) = fake.with_send_count();
-        let daemon = boot_with(fake, None, None).await;
+        let (daemon, source) = boot_watch(fake).await;
         let settings = daemon.settings.clone();
         let client = http();
         let redirect = "http://localhost:1455/callback";
@@ -4315,22 +4324,9 @@ mod watch_grant {
                 .expect("thread id"),
         );
 
-        let source = Arc::new(WatchSource::default());
-        let links = rein_daemon::pr_links::PrLinkService::new(
-            Arc::new(
-                rein_daemon::journal::SqliteJournal::in_memory()
-                    .await
-                    .expect("journal"),
-            ),
-            source.clone(),
-            Arc::new(ThreadWakeSink::new(
-                Arc::clone(&daemon.manager),
-                daemon.outside.store(),
-            )),
-        );
         let provider = rein_daemon::mcp_server::AgentToolsProvider::new(
             Arc::clone(&daemon.manager),
-            Arc::clone(&links),
+            Arc::clone(&daemon.pr_links),
             rein_daemon::forge::ForgeService::open(daemon.data_dir()).expect("forge"),
             Arc::new(rein_daemon::mcp_server::AgentToolSettingsStore::open(
                 daemon.data_dir(),
@@ -4387,7 +4383,7 @@ mod watch_grant {
             .await
             .expect("raise the mode");
         source.bump();
-        links.poll_once().await;
+        daemon.pr_links.poll_once().await;
         wait_for_started(&settings, 2).await;
         assert_eq!(
             started_modes(&settings).last().copied(),
@@ -4406,7 +4402,7 @@ mod watch_grant {
             .revoke_token(&first_token)
             .expect("revoke the first family");
         source.bump();
-        links.poll_once().await;
+        daemon.pr_links.poll_once().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             sends.get(),
@@ -4625,6 +4621,7 @@ async fn a_wildcard_primary_bind_serves_mcp_to_loopback_only() {
         None,
         None,
         false,
+        None,
     )
     .await;
     assert!(

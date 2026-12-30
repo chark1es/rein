@@ -601,3 +601,133 @@ async fn gitea_commits_are_reversed_to_oldest_first() {
     );
     assert_eq!(commits.commits[1].sha.len(), 40);
 }
+
+const TEST_MERGE: &str = "2222222222222222222222222222222222222222";
+
+async fn test_merge_server(rollup: Value, conclusion: &str, moves: bool) -> MockServer {
+    let server = github_server(ok(GH_PROTECTION), ok(GH_RULES)).await;
+    let mut pr = fixture(GH_PR);
+    pr["merge_commit_sha"] = json!(TEST_MERGE);
+    let base = pr["base"]["sha"].clone();
+    let mut later = pr.clone();
+    if moves {
+        later["base"]["sha"] = json!(PUSHED);
+    }
+    moving(&server, r"/pulls/42$", pr, later).await;
+    Mock::given(method("POST")).and(path("/api/graphql")).respond_with(
+        ResponseTemplate::new(200).set_body_json(json!({"data":{"repository":{"pullRequest":{
+            "headRefOid":HEAD, "baseRefOid":base,
+            "potentialMergeCommit":{"oid":TEST_MERGE,"parents":{"nodes":[{"oid":base},{"oid":HEAD}]},"statusCheckRollup":rollup}
+        }}}}))).mount(&server).await;
+    for (endpoint, body) in [
+        (
+            "check-runs",
+            json!({"total_count":2,"check_runs":[
+                {"name":"build","status":"completed","conclusion":"success"},
+                {"name":"test","status":"completed","conclusion":conclusion,"check_suite":{"id":99}}
+            ]}),
+        ),
+        ("status", json!({"total_count":0,"statuses":[]})),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/api/v3/repos/acme/widget/commits/{TEST_MERGE}/{endpoint}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+#[tokio::test]
+async fn github_uses_only_the_checked_test_merge_but_keeps_the_pr_head() {
+    for (rollup, conclusion, count, failed) in [
+        (json!({"state":"SUCCESS"}), "success", 2, 0),
+        (json!({"state":"FAILURE"}), "failure", 2, 1),
+        (
+            Value::Null,
+            "success",
+            fixture(GH_RUNS)["total_count"].as_u64().unwrap() as u32,
+            2,
+        ),
+    ] {
+        let server = test_merge_server(rollup, conclusion, false).await;
+        let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+        let checks = client
+            .list_checks(&repo(ForgeKind::GitHub, &server.uri()), 42)
+            .await
+            .unwrap();
+        assert_eq!(checks.head_sha, HEAD);
+        assert_eq!((checks.total, checks.failed), (count, failed));
+    }
+}
+
+#[tokio::test]
+async fn github_reruns_only_the_selected_suite_and_refuses_a_changed_base() {
+    for moves in [true, false] {
+        let server = test_merge_server(json!({"state":"FAILURE"}), "failure", moves).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v3/repos/acme/widget/check-suites/99/rerequest"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(u64::from(!moves))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+        let result = client
+            .rerun_failed_checks_at(&repo(ForgeKind::GitHub, &server.uri()), 42, HEAD)
+            .await;
+        assert_eq!(result.is_ok(), !moves, "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn closed_pr_ignores_the_final_merge_and_partial_test_merge_fails_closed() {
+    let server = github_server(ok(GH_PROTECTION), ok(GH_RULES)).await;
+    let mut closed = fixture(GH_PR);
+    closed["state"] = json!("closed");
+    closed["merge_commit_sha"] = json!(TEST_MERGE);
+    moving(&server, r"/pulls/42$", closed.clone(), closed).await;
+    let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+    let checks = client
+        .list_checks(&repo(ForgeKind::GitHub, &server.uri()), 42)
+        .await
+        .unwrap();
+    assert_eq!(checks.failed, 2);
+    assert_eq!(writes(&server).await, 0);
+
+    let server = test_merge_server(json!({"state":"SUCCESS"}), "success", false).await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/v3/repos/acme/widget/commits/{TEST_MERGE}/check-runs"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"total_count":2,"check_runs":[]})),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+    assert!(
+        client
+            .list_checks(&repo(ForgeKind::GitHub, &server.uri()), 42)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_merge_rollup_appearing_while_paging_invalidates_the_head_result() {
+    let server = test_merge_server(json!({"state":"FAILURE"}), "failure", false).await;
+    let base = fixture(GH_PR)["base"]["sha"].clone();
+    Mock::given(method("POST")).and(path("/api/graphql")).respond_with(
+        ResponseTemplate::new(200).set_body_json(json!({"data":{"repository":{"pullRequest":{
+            "headRefOid":HEAD, "baseRefOid":base,
+            "potentialMergeCommit":{"oid":TEST_MERGE,"parents":{"nodes":[{"oid":base},{"oid":HEAD}]},"statusCheckRollup":null}
+        }}}}))).with_priority(1).up_to_n_times(1).mount(&server).await;
+    let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+    let read = client
+        .list_checks(&repo(ForgeKind::GitHub, &server.uri()), 42)
+        .await;
+    assert!(matches!(read, Err(ForgeError::Conflict(_))), "{read:?}");
+}

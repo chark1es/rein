@@ -193,8 +193,11 @@ works; your threads stay readable on every device meanwhile. It needs free disk 
 copies of what the file holds.
 
 **Awake while agents work.** A computer does not go to sleep on its own while an agent works on it:
-a turn runs, or an agent it started in the background does. It may sleep again a minute after the
-last one stops, and while agents only wait for your answer, for a usage limit to reset or for a
+a turn runs, an agent it started in the background works, or a watched pull request has CI queued
+or running. Expected checks, reviews and approval waits do not keep it awake. After four minutes
+without a change in running or queued jobs, a build stops counting. Even with progress it counts
+for at most five minutes on battery or an unknown power source and thirty minutes when plugged in
+(ADR-312). The computer may sleep again a minute after the last one stops, and while agents only wait for your answer, for a usage limit to reset or for a
 scheduled time. The screen still turns off and locks. Closing a laptop's lid still puts it to
 sleep. The switch is Settings → Threads → Sleep, on by default and separate for each computer
 (ADR-262). On Linux rein asks systemd-logind, so choosing Suspend yourself while an agent works may

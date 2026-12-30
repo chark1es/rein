@@ -166,6 +166,7 @@ pub struct DaemonBuilder {
     catalog: Option<Arc<dyn HarnessCatalog>>,
     extra_harnesses: Vec<Arc<dyn Harness>>,
     journal: Option<Arc<dyn Journal>>,
+    pr_source: Option<Arc<dyn crate::pr_links::PrSource>>,
     options: ThreadManagerOptions,
     /// Only serve records the agents it starts and ends the ones a crashed
     /// predecessor left running (ADR-202); tests share one process.
@@ -221,6 +222,7 @@ impl DaemonBuilder {
             catalog: None,
             extra_harnesses: Vec::new(),
             journal: None,
+            pr_source: None,
             options: ThreadManagerOptions::default(),
             agent_ledger: false,
             secure: None,
@@ -373,6 +375,12 @@ impl DaemonBuilder {
     /// Replaces durable storage (tests use the in-memory SQLite journal).
     pub fn with_journal(mut self, journal: Arc<dyn Journal>) -> Self {
         self.journal = Some(journal);
+        self
+    }
+
+    /// Supply scripted forge reads while keeping the daemon's own watch registry and journal.
+    pub fn with_pr_source(mut self, source: Arc<dyn crate::pr_links::PrSource>) -> Self {
+        self.pr_source = Some(source);
         self
     }
 
@@ -833,7 +841,9 @@ impl DaemonBuilder {
         );
         let pr_links = crate::pr_links::PrLinkService::new(
             Arc::clone(&journal),
-            Arc::new(crate::pr_links::ForgePrSource::new(Arc::clone(&forge))),
+            self.pr_source.unwrap_or_else(|| {
+                Arc::new(crate::pr_links::ForgePrSource::new(Arc::clone(&forge)))
+            }),
             Arc::new(crate::pr_links::ThreadWakeSink::new(
                 Arc::clone(&manager),
                 Arc::clone(&oauth),
@@ -843,7 +853,6 @@ impl DaemonBuilder {
         // the poll loop starts, so a restart neither drops them nor loses the
         // grants they were created under.
         pr_links.restore_watches().await;
-        pr_links.start();
         // Settling stops a thread's watches, and the auto-settle sweep reads
         // its links (a watch holds settlement; "keep threads with a pull
         // request" holds any linked thread).
@@ -851,6 +860,9 @@ impl DaemonBuilder {
         manager.set_link_facts_source(
             Arc::clone(&pr_links) as Arc<dyn crate::threads::LinkFactsSource>
         );
+        // The first tick can send queued news immediately. Install the
+        // watch and account checks before starting it.
+        pr_links.start();
         let app_appearance = crate::app_appearance::AppAppearanceService::new();
         let home_widgets = Arc::new(crate::home_widgets::HomeWidgetStore::open(
             &self.config.data_dir,
@@ -1834,6 +1846,11 @@ impl Daemon {
         Arc::clone(&self.meter)
     }
 
+    /// Pull request links and watches (tests and diagnostics).
+    pub fn pr_links(&self) -> Arc<crate::pr_links::PrLinkService> {
+        Arc::clone(&self.pr_links)
+    }
+
     /// Scheduled tasks (tests and diagnostics).
     pub fn schedules(&self) -> Arc<ScheduleService> {
         Arc::clone(&self.schedules)
@@ -2151,7 +2168,11 @@ impl Daemon {
         // Aborting the task at shutdown releases it.
         if let Some(inhibitor) = crate::keep_awake::system_inhibitor().filter(|_| !cfg!(test)) {
             remote_tasks.push(tokio::spawn(crate::keep_awake::run(
-                Arc::new(AgentWork(Arc::clone(&self.manager))),
+                Arc::new(AgentWork {
+                    manager: Arc::clone(&self.manager),
+                    watches: Arc::clone(&self.pr_links),
+                    power: Default::default(),
+                }),
                 inhibitor,
             )));
         }
@@ -3234,17 +3255,23 @@ impl crate::host_load::AgentSource for ManagerAgents {
     }
 }
 
-/// The thread manager as what this computer is kept awake for (ADR-262).
-struct AgentWork(Arc<ThreadManager>);
+/// Work that needs this computer to stay awake (ADR-262, ADR-312).
+struct AgentWork {
+    manager: Arc<ThreadManager>,
+    watches: Arc<crate::pr_links::PrLinkService>,
+    power: crate::keep_awake::Power,
+}
 
 #[async_trait::async_trait]
 impl crate::keep_awake::Work for AgentWork {
     async fn enabled(&self) -> bool {
-        self.0.thread_lifecycle_settings().await.keeps_awake()
+        self.manager.thread_lifecycle_settings().await.keeps_awake()
     }
 
     async fn working(&self) -> bool {
-        self.0.agents_working().await
+        self.manager.agents_working().await
+            || self.watches.running_ci(true)
+            || (self.watches.running_ci(false) && self.power.plugged_in().await)
     }
 }
 
@@ -3632,6 +3659,7 @@ mod tests {
         journal.upsert_thread(&older).await.expect("row");
         journal
             .replace_pr_watches(&[StoredPrWatch {
+                dispatch: None,
                 thread_id: thread_id.clone(),
                 account_id: "acct_1".into(),
                 repo: pull_request.clone(),

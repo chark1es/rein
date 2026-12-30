@@ -1120,6 +1120,7 @@ async fn clocked_manager(host: &HostId) -> (ThreadManager, Arc<ManualClock>) {
 
 fn queued_row(text: &str, automatic: bool) -> crate::journal::StoredQueuedMessage {
     crate::journal::StoredQueuedMessage {
+        pr_news: Vec::new(),
         message: QueuedMessage {
             message_id: QueuedMessageId::new_uuid_v7(),
             text: text.into(),

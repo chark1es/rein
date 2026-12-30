@@ -23573,6 +23573,61 @@ it or takes it over like any other.
 - **Which folders are closed in the sidebar, and their own order, still go by host name and path.** That is how the
   list looks, not words, and a name shared by two computers only folds a folder on both.
 
+## ADR-312: Pull request watches follow the checked commit through delivery
+
+**Status** Accepted. Extends ADR-056, ADR-262, ADR-301 and ADR-302.
+
+### Context
+
+GitHub can test the proposed merge while reporting different checks for the
+head. A workflow can also wait for a runner before there is a job to list.
+Meanwhile a thread can stop watching, change accounts or receive a push
+while a message waits behind the person's work.
+
+### Decision
+
+Use GitHub's checked test merge when its parents match the PR and it has a
+rollup. Keep the head as the PR identity. Resolve the target again after
+paging checks, since the first rollup can appear without a push. Recheck
+the pairing before each suite request. A watch also uses its existing
+Actions read to count unfinished runs without jobs. Drop those temporary
+rows when the runs disappear. Only the advisory pass needs that evidence. A missing
+activity page preserves the watcher's comment history. Terminal detail
+suffices on its own. A recent pending observation can bridge an unread start
+only for the same account, PR and head.
+
+Combine ready messages for one thread under the same grant family, client and
+ceiling. Wait at most 200 ms for other reads. Poll independent PRs while a
+delivery waits, including on the next tick. Apply a throttle to all watches
+of that account before releasing its read lock.
+
+Stage the previous baseline, the latest activity and a dispatch identifier
+before sending. The same SQLite transaction that accepts a turn or queue
+row consumes that identifier and advances every participating watch. On
+rollback the previous baseline remains for a retry. A committed receipt
+also takes precedence over any earlier snapshot still being written. Save
+the identifiers of reported approvals across a restart. A queued final
+notice gets a separate receipt until the queue releases it. Older daemons
+never see these receipts as live watches.
+
+Before delivery check each part under the thread lock against its watch
+and account, including the account creation time for final notices. Check
+CI against the latest observed head, base, checked commit and revision of
+the jobs and approvals. A push leaves remarks in the queue. A person's edit
+removes the automatic guards.
+
+With Keep Awake enabled, a watched build counts as work for four minutes
+after its jobs last changed. Cap one continuous build at thirty minutes
+on mains power or five minutes on battery or an unknown supply. Completion
+and unwatch release it sooner. ADR-262's one-minute grace still applies.
+
+### Consequences
+
+A token without Actions access can miss an advisory pass. An unread test
+merge prevents a confident check result. A laptop may run longer on battery
+during CI. No client protocol changes are required. Older queue rows lack
+watch identity and retain their previous delivery behaviour.
+
 ## ADR-313: A scheduled prompt and its receipt reach disk together
 
 A task's clock cannot tell whether a message arrived. SQLite records a launch

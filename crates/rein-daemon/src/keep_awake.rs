@@ -34,6 +34,81 @@ const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 /// A lock that lasted this long worked: the next failure is a new one.
 const SETTLED: Duration = Duration::from_secs(30);
 
+/// Only queried for CI past the battery allowance. An unknown supply
+/// gets the short budget. No helper runs on the five-second tick.
+#[derive(Default)]
+pub(crate) struct Power(tokio::sync::Mutex<Option<(Instant, bool)>>);
+
+impl Power {
+    pub(crate) async fn plugged_in(&self) -> bool {
+        let mut sample = self.0.lock().await;
+        if let Some((at, mains)) = *sample
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return mains;
+        }
+        let mains = tokio::time::timeout(Duration::from_secs(2), mains_power())
+            .await
+            .unwrap_or(false);
+        *sample = Some((Instant::now(), mains));
+        mains
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn mains_power() -> bool {
+    tokio::task::spawn_blocking(|| {
+        let Ok(supplies) = std::fs::read_dir("/sys/class/power_supply") else {
+            return false;
+        };
+        for supply in supplies.flatten() {
+            let path = supply.path();
+            if std::fs::read_to_string(path.join("type"))
+                .is_ok_and(|kind| matches!(kind.trim(), "Mains" | "USB" | "USB_C" | "USB_PD"))
+                && std::fs::read_to_string(path.join("online"))
+                    .is_ok_and(|online| online.trim() == "1")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+async fn mains_power() -> bool {
+    tokio::process::Command::new("/usr/bin/pmset")
+        .args(["-g", "batt"])
+        .env("LC_ALL", "C")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("AC Power"))
+        })
+}
+
+#[cfg(windows)]
+async fn mains_power() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status = std::mem::MaybeUninit::<SYSTEM_POWER_STATUS>::uninit();
+    // SAFETY: the API initializes this caller-owned buffer on success.
+    unsafe {
+        GetSystemPowerStatus(status.as_mut_ptr()) != 0 && status.assume_init().ACLineStatus == 1
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+async fn mains_power() -> bool {
+    false
+}
+
 /// What the computer is kept awake for.
 #[async_trait::async_trait]
 pub(crate) trait Work: Send + Sync {
