@@ -3330,6 +3330,7 @@ impl Connection {
                             diff_etags: Some(true),
                             search_details: true,
                             long_push: true,
+                            pinned_writes: Some(true),
                             idempotent_actions: true,
                             subagent_launch: true,
                             pr_actions: true,
@@ -7459,7 +7460,14 @@ mod tests {
                 },
             );
             match socket.reply(1).await {
-                Ok(ResponseBody::Hello { ping, .. }) => assert!(ping, "the hello offers ping"),
+                Ok(ResponseBody::Hello {
+                    ping,
+                    pinned_writes,
+                    ..
+                }) => {
+                    assert!(ping, "the hello offers ping");
+                    assert_eq!(pinned_writes, Some(true));
+                }
                 other => panic!("expected the hello, got {other:?}"),
             }
             socket

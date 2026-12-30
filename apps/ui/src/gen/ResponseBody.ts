@@ -683,6 +683,11 @@ search_details?: boolean,
  */
 long_push?: boolean, 
 /**
+ * Checks git `expect`, `clear_worktrees.seen` and `forge_rerun_checks.expected_head` before it writes. Absent
+ * from an older daemon, which ignores them.
+ */
+pinned_writes?: boolean, 
+/**
  * A thread action, a Stop or an approval answer may be sent again
  * after a dropped connection (ADR-210): the daemon runs a request
  * wrapped in `once` at most once per action id and answers later
