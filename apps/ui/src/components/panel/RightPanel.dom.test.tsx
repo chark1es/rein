@@ -48,10 +48,12 @@ afterEach(() => {
   near.length = 0;
 });
 
-it("counts what the IDE's editor and diff show as shown", () => {
+it("counts a file as shown once the IDE has it on screen, not when it is chosen", () => {
   render(<RightPanel thread={thread} ide />);
-  expect(near).toEqual([]);
   act(() => setIdeActivePath("a.ts"));
+  expect(near).toEqual([]);
+  act(() => setIdeActivePath("a.ts", "a.ts"));
+  // A diff needs no tab of its own.
   act(() => setIdeActivePath("a.ts", "b.ts"));
-  expect(near).toEqual([["a.ts"], ["a.ts", "b.ts"]]);
+  expect(near).toEqual([["a.ts"], ["b.ts"]]);
 });

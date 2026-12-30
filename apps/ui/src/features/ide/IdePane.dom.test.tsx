@@ -33,6 +33,7 @@ const mock = vi.hoisted(() => {
       pendingIdePath: null as string | null,
       pendingIdeLine: null as number | null,
       ideActivePath: null as string | null,
+      ideShownPath: null as string | null,
       layout: { terminalOpen: false, panelOpen: false, view: "ide", sidebarOpen: true },
     },
   };
@@ -198,8 +199,9 @@ vi.mock("@/lib/store/appStore", async () => {
       mock.toasts.push(toast.title);
       if (toast.action) mock.toastActions.push(toast.action.onClick);
     },
-    setIdeActivePath: (path: string | null) => {
+    setIdeActivePath: (path: string | null, shownPath: string | null = null) => {
       mock.state.ui.ideActivePath = path;
+      mock.state.ui.ideShownPath = shownPath;
     },
     setPanelTab: () => undefined,
     setView: () => undefined,
@@ -663,6 +665,46 @@ describe("the new-device card's room", () => {
     cleanup();
     expect(root.hasAttribute("data-ide-bar")).toBe(false);
     expect(root.hasAttribute("data-ide-tabs")).toBe(false);
+  });
+});
+
+describe("which file the IDE says is on screen", () => {
+  const { ui } = mock.state;
+  /** Opens b.ts once a.ts is on screen, with the read of b.ts held by `promise`. */
+  async function chooseHeld(promise: Promise<void>) {
+    render(<IdePane />);
+    await waitFor(() => expect(ui.ideShownPath).toBe("a.ts"));
+    mock.hold = { type: "fs_read", promise };
+    act(() => {
+      ui.pendingIdePath = "b.ts";
+      mock.notify();
+    });
+    await waitFor(() => expect(ui.ideActivePath).toBe("b.ts"));
+  }
+
+  it("names it once its text is there, not while it loads", async () => {
+    let answer: () => void = () => undefined;
+    await chooseHeld(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    expect(ui.ideShownPath).toBeNull();
+    await act(async () => answer());
+    await waitFor(() => expect(ui.ideShownPath).toBe("b.ts"));
+  });
+
+  it("names none when the file could not be read", async () => {
+    let refuse: () => void = () => undefined;
+    await chooseHeld(
+      new Promise((_resolve, reject) => {
+        refuse = () => reject(new Error("no access"));
+      }),
+    );
+    await act(async () => refuse());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy());
+    expect(ui.ideActivePath).toBe("b.ts");
+    expect(ui.ideShownPath).toBeNull();
   });
 });
 

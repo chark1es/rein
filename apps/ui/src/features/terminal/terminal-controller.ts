@@ -667,11 +667,16 @@ export class TerminalController {
     return null;
   }
 
-  /** An answer to the program is no typing. */
+  /**
+   * Only typing behind a paste makes it an older one. What the terminal reports by itself
+   * (the focus, the pointer, an answer to a query) begins with Escape. So do the arrows
+   * and other keys without a character, which then do not count either: the safe side.
+   */
   private noteSent(item: InputItem): void {
-    if (item.seq) return;
-    this.pasteIsLast = isPaste(item);
-    if (this.pasteIsLast) this.pasteSentAt = Date.now();
+    if (isPaste(item)) {
+      this.pasteIsLast = true;
+      this.pasteSentAt = Date.now();
+    } else if (!item.seq && item.bytes[0] !== 0x1b) this.pasteIsLast = false;
   }
 
   private finishPaste(accepted: boolean): void {
