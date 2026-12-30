@@ -251,7 +251,10 @@ function findColors() {
 }
 
 export class TerminalController {
-  readonly clipboard = new TerminalClipboard((text) => this.paste(text));
+  readonly clipboard = new TerminalClipboard(
+    (text) => this.paste(text),
+    () => this.reservePaste(),
+  );
   private client: ReinClient | null = null;
   private term: Terminal | null = null;
   private fitAddon: FitAddon | null = null;
@@ -301,6 +304,7 @@ export class TerminalController {
   /** Release a refused paste before sending another key. */
   private pasteAbort: number | null = null;
   private pasting = false;
+  private reading: InputItem[] | null = null;
   private confirmation: {
     seq: number;
     held: InputItem[];
@@ -458,7 +462,10 @@ export class TerminalController {
    * the identity is the same for every viewer that parsed the starting chunk.
    */
   send(data: string, reply: TerminalQueryReply | null = null): void {
-    if (data === "\x03" && !reply) this.clipboard.cancel();
+    if (data === "\x03" && !reply) {
+      if (this.reading) this.clipboard.cancel();
+      this.finishPaste(false);
+    }
     if (!this.client || this.streamId === 0) return;
     const seq =
       reply === null
@@ -525,6 +532,27 @@ export class TerminalController {
     this.enqueueInput(bytes, 0);
   }
 
+  /** Hold keys from the gesture, even while the browser decides who will paste. */
+  private reservePaste(): (text: string | null) => void {
+    const held: InputItem[] = [];
+    this.reading = held;
+    return (text) => {
+      // Collect xterm's synchronous, bracketed input before releasing any
+      // keys. A refused paste produces no item, so discard its keys too.
+      const paste: InputItem[] = [];
+      this.reading = paste;
+      try {
+        if (text) this.paste(text);
+      } finally {
+        this.reading = null;
+      }
+      if (text === null || (text && !paste.length)) return;
+      const queue = this.confirmation?.held ?? this.input;
+      queue.push(...paste, ...held);
+      this.pumpInput();
+    };
+  }
+
   /** Queues input behind anything still going out, and sends what it can. */
   private enqueueInput(bytes: Uint8Array, seq: number): void {
     if (bytes.length === 0) return;
@@ -549,8 +577,9 @@ export class TerminalController {
     }
     const chunks = splitUtf8(bytes, INPUT_CHUNK_BYTES);
     const item = { bytes, chunks, seq, sent: 0, paste: 0, started: 0, pasted: this.pasting };
-    if (!seq && this.confirmation) {
-      this.confirmation.held.push(item);
+    const held = this.reading ?? this.confirmation?.held;
+    if (!seq && held) {
+      held.push(item);
       return;
     }
     this.input.push(item);
@@ -636,6 +665,7 @@ export class TerminalController {
     clearTimeout(pending.timer);
     this.confirmation = null;
     if (!accepted) {
+      if (this.reading) this.clipboard.cancel();
       pushToast({ title: i18n.t("thread:terminal.pasteUnconfirmed") });
       return;
     }
@@ -681,6 +711,7 @@ export class TerminalController {
 
   /** Never send the rest of a refused paste or a queued Enter behind it. */
   private dropInput(): void {
+    if (this.reading) this.clipboard.cancel();
     this.cancelInputRetry();
     const first = this.input[0];
     this.input = [];

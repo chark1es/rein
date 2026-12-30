@@ -22829,22 +22829,28 @@ cannot show a completed question the program is still waiting on.
   viewer again at the writer, releasing both locks before the write.
 - With `hello.terminal_paste_ack`, use 10 for a single frame or 12 for the last. The daemon
   returns `PtyPasteResult` (kind 12) on that stream and sequence, with one byte, 1 for accepted
-  into the queue or 0 for refused. Only this viewer's following typing waits. Drop it on refusal,
-  loss of the viewer or 20 seconds without confirmation. Older daemons receive the previous
+  into the queue or 0 for refused. Only this viewer's following typing waits, from the gesture
+  through the clipboard read and confirmation. An empty clipboard releases it. Drop it on
+  cancellation, ten seconds without a clipboard result, refusal, loss of the viewer or 20 seconds
+  without confirmation. Ctrl+C discards held typing and interrupts without waiting for either
+  result. It cannot retract bytes already sent. Older daemons receive the previous
   format, at most one unmarked frame if they cannot assemble parts.
 - Remove control characters except tabs and line breaks before xterm adds brackets. Repeat the
   check on the assembled bytes in the daemon, keeping only an outer bracket pair. Older apps
   mark no frames, so the daemon can recognize bracketed pastes but cannot distinguish plain
   text from keyboard input. A closing marker on a full unmarked frame is ambiguous. Refuse
-  that transfer, including any tail up to a closing marker in a short frame.
+  that transfer. A continuation must fill another frame or finish with a closing marker.
+  Let ordinary keys resume immediately, still refusing text with embedded line breaks.
 - The existing VT scan remembers up to 256 completed queries and at most 64 KiB of query bytes.
   It counts answers from the chunk that began the query and takes cursor positions when asked.
   On a gap the daemon can answer cursor and device requests through the same writer and answer
   record as raw replies. It puts viewer-specific reads after the restored state, before the
-  unfinished tail. It translates their snapshot ordinals back to the original ones. With an
+  unfinished tail. It translates their snapshot ordinals back to the original ones. With a
   viewer that cannot name its replies, the single-owner rule still applies. Match each reply
   to one delivered question or palette slot for that viewer, then use the shared answer record
-  to suppress duplicates even after the owner leaves.
+  to suppress duplicates even after the owner leaves. Keep one alternative answer of at most
+  4 KiB per terminal. On ownership change, wake the writer to recheck that viewer, its grant and
+  the answer record before writing the alternative.
 
 ### Consequences
 

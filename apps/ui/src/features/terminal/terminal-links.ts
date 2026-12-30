@@ -44,10 +44,11 @@ export type FileMention = {
 
 /**
  * Consume a whole quoted path (even when it turns out not to link) or a
- * whole bare word. A suffix inside a path with spaces is never a candidate.
+ * whole bare word, keeping apostrophes with the preceding letter.
+ * A suffix inside a path with spaces is never a candidate.
  */
 export function fileTokens(text: string) {
-  return text.matchAll(/"[^"]*"|'[^']*'|`[^`]*`|[^\s"'`<>|]+/g);
+  return text.matchAll(/"[^"]*"|'[^']*'|`[^`]*`|(?:[^\s"'`<>|]|(?<=[\p{L}\p{N}_])')+/gu);
 }
 
 // Search for the *delimiter*, never a greedy path at each possible start.

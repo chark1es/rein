@@ -1370,6 +1370,52 @@ impl Session {
         None
     }
 
+    /// Keep one small alternative to a legacy owner's unanswered query.
+    /// Hold the viewer table through parking so detach either wakes this
+    /// reply or happens first and ordinary arbitration can write it now.
+    fn defer_legacy_reply(
+        &self,
+        id: ViewerId,
+        viewer: &Arc<Viewer>,
+        position: u64,
+        ordinal: u64,
+        data: &[u8],
+    ) -> bool {
+        let viewers = lock(&self.viewers);
+        if !viewers
+            .iter()
+            .any(|(other, entry)| *other != id && entry.legacy_owner)
+        {
+            return false;
+        }
+        if data.len() <= 4096
+            && position != 0
+            && position <= viewer.sent_through()
+            && viewers
+                .get(&id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.viewer, viewer))
+        {
+            let answers = lock(&self.answers);
+            let mut input = lock(&self.input.state);
+            if input.closed.is_none()
+                && !answers.is_answered(position, ordinal)
+                && input
+                    .fallback
+                    .as_ref()
+                    .is_none_or(|prior| answers.is_answered(prior.position, prior.ordinal))
+            {
+                input.fallback = Some(ReplyFallback {
+                    id,
+                    owner: Arc::downgrade(viewer),
+                    position,
+                    ordinal,
+                    data: data.to_vec(),
+                });
+            }
+        }
+        true
+    }
+
     /// Writes one queued input on the writer thread.
     ///
     /// Detach drops waiting viewer frames. Only a failed write is an
@@ -1424,6 +1470,11 @@ impl Session {
                 } else {
                     reply
                 };
+                if let QueryReply::At { position, ordinal } = reply
+                    && self.defer_legacy_reply(id, &viewer, position, ordinal, data)
+                {
+                    return Ok(());
+                }
                 match write_from_viewer(
                     writer,
                     &self.viewers,
@@ -1771,19 +1822,20 @@ impl Session {
                     legacy_owner: false,
                 },
             );
-            // The old task's remove_viewer_if must leave its replacement
-            // alone. Close its paste here, before the new viewer can type.
-            if previous.is_some() {
-                self.input.abort_paste(id);
-            }
             // Attaching a legacy client must not take the reply role away from
             // an owner that is still attached: a viewer may attach while an
             // answer is in flight. The role moves only when its owner is gone
             // (including a replaced viewer) or legacy mode ends.
             let owner_replaced = previous.as_ref().is_some_and(|entry| entry.legacy_owner);
             let any_legacy = viewers.values().any(|entry| !entry.reply_positions);
-            if owner_replaced || !any_legacy {
+            let handoff = owner_replaced || !any_legacy;
+            if handoff {
                 clear_legacy_owners(&mut viewers);
+            }
+            // The old task's remove_viewer_if must leave its replacement
+            // alone. Close its paste here, before the new viewer can type.
+            if previous.is_some() {
+                self.input.detach_viewer(id, handoff);
             }
             previous
         };
@@ -1825,16 +1877,17 @@ impl Session {
             // when the last legacy client does; a legacy viewer attaching or
             // detaching elsewhere must not move it while a query is in flight.
             let removed = viewers.remove(&id);
-            self.input.abort_paste(id);
             if viewers.is_empty() {
                 *lock(&self.unviewed_since) = Some(Instant::now());
             }
             if let Some(entry) = &removed {
                 let owner_gone = entry.legacy_owner;
                 let legacy_gone = !viewers.values().any(|entry| !entry.reply_positions);
-                if owner_gone || legacy_gone {
+                let handoff = owner_gone || legacy_gone;
+                if handoff {
                     clear_legacy_owners(&mut viewers);
                 }
+                self.input.detach_viewer(id, handoff);
             }
             removed
         };
@@ -2514,7 +2567,7 @@ fn write_from_viewer(
     writer.write_all(data).map_err(ViewerInputError::Io)?;
     writer.flush().map_err(ViewerInputError::Io)?;
     if let Some(accepted) = accepted {
-        commit_reply(viewers, answers, accepted);
+        commit_reply(viewers, answers, viewer, accepted);
     }
     Ok(true)
 }
@@ -2551,15 +2604,21 @@ struct AcceptedReply {
 fn commit_reply(
     viewers: &Mutex<HashMap<ViewerId, ViewerEntry>>,
     answers: &Mutex<AnsweredQueries>,
+    viewer: &Arc<Viewer>,
     accepted: AcceptedReply,
 ) {
     if let Some((position, ordinal)) = accepted.answer {
         lock(answers).accept(position, ordinal);
     }
-    if accepted.legacy_owner
-        && let Some(entry) = lock(viewers).get_mut(&accepted.viewer)
-    {
-        entry.legacy_owner = true;
+    if accepted.legacy_owner {
+        // A replacement that attached during the write did not answer.
+        let mut viewers = lock(viewers);
+        if viewers.values().any(|entry| !entry.reply_positions)
+            && let Some(entry) = viewers.get_mut(&accepted.viewer)
+            && Arc::ptr_eq(&entry.viewer, viewer)
+        {
+            entry.legacy_owner = true;
+        }
     }
 }
 
@@ -3005,12 +3064,24 @@ struct Paste {
     deadline: Instant,
 }
 
+/// One already matched answer held separately from the input budget.
+/// Never match a legacy answer to a second query on handoff.
+struct ReplyFallback {
+    id: ViewerId,
+    owner: Weak<Viewer>,
+    position: u64,
+    ordinal: u64,
+    data: Vec<u8>,
+}
+
 #[derive(Default)]
 struct InputState {
     items: VecDeque<QueuedInput>,
+    fallback: Option<ReplyFallback>,
     expiry_running: bool,
     /// Length of a possible closing marker at the end of an older
-    /// viewer's last frame. Keep no clipboard text after a refusal.
+    /// viewer's last frame. A full match is an ambiguous end at a
+    /// frame boundary. Keep no clipboard text after a refusal.
     legacy: HashMap<ViewerId, usize>,
     /// Bytes queued or being written.
     bytes: usize,
@@ -3202,17 +3273,30 @@ impl InputQueue {
         {
             // Older clients cut at 32 KiB, backing up by up to three
             // UTF-8 bytes. An apparent end there could be clipboard text.
-            // Reject the entire transfer and drain to an unambiguous end.
+            // Refuse the transfer but remember that it may already be over.
+            const SHORTEST_FULL_FRAME: usize = 32768 - 3;
             if (state.legacy.contains_key(&id) || item.data.starts_with(PASTE_START))
-                && (32765..=32768).contains(&item.data.len())
+                && (SHORTEST_FULL_FRAME..=32768).contains(&item.data.len())
                 && item.data.ends_with(PASTE_END)
             {
                 if let Some(index) = state.pending_paste(id) {
                     state.discard(index);
                     self.ready.notify_one();
                 }
-                state.legacy.insert(id, 0);
+                state.legacy.insert(id, PASTE_END.len());
                 return Err(ViewerInputError::Backpressure);
+            }
+            // After a complete marker a real continuation must fill a
+            // frame or end in another marker. Let ordinary keys through,
+            // but still refuse a command with embedded line breaks.
+            if state.legacy.get(&id) == Some(&PASTE_END.len())
+                && item.data.len() < SHORTEST_FULL_FRAME
+                && !item.data.ends_with(PASTE_END)
+            {
+                if item.data.len() > 1 && item.data.iter().any(|&b| matches!(b, b'\r' | b'\n')) {
+                    return Err(ViewerInputError::Backpressure);
+                }
+                state.legacy.remove(&id);
             }
             if let Some(part) = state.legacy_part(id, &item.data) {
                 let result = state.paste(id, owner.clone(), 0, part, &item.data, Instant::now());
@@ -3266,8 +3350,31 @@ impl InputQueue {
         result
     }
 
-    fn abort_paste(&self, viewer: ViewerId) {
+    fn detach_viewer(&self, viewer: ViewerId, handoff: bool) {
         let mut state = lock(&self.state);
+        if state
+            .fallback
+            .as_ref()
+            .is_some_and(|reply| reply.id == viewer)
+        {
+            state.fallback = None;
+        } else if handoff && let Some(reply) = state.fallback.take() {
+            // Wake even an idle writer. It checks the original attachment,
+            // grant and shared answer record again before writing.
+            state.bytes += reply.data.len();
+            state.items.push_front(QueuedInput::Frame(InputItem {
+                source: InputSource::Viewer {
+                    id: reply.id,
+                    owner: reply.owner,
+                    reply: QueryReply::At {
+                        position: reply.position,
+                        ordinal: reply.ordinal,
+                    },
+                },
+                data: reply.data,
+            }));
+            self.ready.notify_one();
+        }
         state.legacy.remove(&viewer);
         if let Some(index) = state.pending_paste(viewer) {
             state.discard(index);
@@ -3322,6 +3429,7 @@ impl InputQueue {
         let mut state = lock(&self.state);
         state.closed.get_or_insert_with(|| reason.to_owned());
         state.items.clear();
+        state.fallback = None;
         state.bytes = 0;
         drop(state);
         self.ready.notify_all();
@@ -5380,6 +5488,32 @@ mod tests {
     }
 
     #[test]
+    fn a_full_legacy_end_does_not_consume_the_next_key() {
+        for bytes in 32765..=32768 {
+            for key in [b"k".as_slice(), b"\r", b"\x1b[A", "試".as_bytes()] {
+                let queue = InputQueue::default();
+                let send = |data: &[u8]| {
+                    queue.push(InputItem {
+                        source: InputSource::Viewer {
+                            id: 1,
+                            owner: Weak::new(),
+                            reply: QueryReply::No,
+                        },
+                        data: data.to_vec(),
+                    })
+                };
+                send(&[PASTE_START, &vec![b'x'; 32768 - PASTE_START.len()]].concat()).unwrap();
+                let last = [&vec![b'x'; bytes - PASTE_END.len()][..], PASTE_END].concat();
+                assert!(send(&last).is_err());
+                assert_eq!(queue.queued_bytes(), 0);
+                send(key).unwrap();
+                assert_eq!(queue.next().unwrap().data, key);
+                assert!(lock(&queue.state).legacy.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn an_embedded_end_at_a_legacy_frame_boundary_refuses_the_whole_transfer() {
         let queue = InputQueue::default();
         let send = |data: &[u8]| {
@@ -5393,6 +5527,8 @@ mod tests {
             })
         };
         let frame = [PASTE_START, &vec![b'x'; 32756], PASTE_END].concat();
+        assert!(send(&frame).is_err());
+        assert!(send(b"\rcommand\r\x1b[201~").is_err());
         assert!(send(&frame).is_err());
         assert!(send(b"\rcommand\r").is_err());
         assert!(send(PASTE_END).is_err());
@@ -5615,6 +5751,62 @@ mod tests {
             .unwrap();
         session.write_viewer_input(2, b"?", QueryReply::No).unwrap();
         wait_for_bytes(&written, b"\x1b[1;1R\x1b]4;2;rgb:0/0/0\x1b\\!\x1b[1;2Rred?").await;
+    }
+
+    #[test]
+    fn an_early_answer_survives_a_legacy_owner_leaving_without_more_output() {
+        for positioned in [true, false] {
+            for outcome in ["detach", "replace", "answered", "stale"] {
+                let session = output_session();
+                let written = Arc::new(Mutex::new(Vec::new()));
+                let writer = recording_writer(&written);
+                for id in [1, 2] {
+                    session.add_viewer(id, 80, 24, id == 2 && positioned, attached_viewer(1).0);
+                }
+                let _ = session.capture_for_attach();
+                session.push_output(b"\x1b[6nx\x1b[6n");
+                // Drive the writer synchronously so the second answer is
+                // already processed before the owner goes away.
+                let drain = || {
+                    while !lock(&session.input.state).items.is_empty() {
+                        let item = session.input.next().unwrap();
+                        let bytes = item.data.len();
+                        session.write_queued(&writer, item).unwrap();
+                        session.input.done(bytes);
+                    }
+                };
+                let send = |id, ordinal, data: &[u8]| {
+                    let reply = if id == 2 && positioned {
+                        at(1, ordinal)
+                    } else {
+                        QueryReply::Unpositioned
+                    };
+                    session.write_viewer_input(id, data, reply).unwrap();
+                    drain();
+                };
+                send(1, 0, b"\x1b[1;1R");
+                send(2, 0, b"\x1b[1;1R");
+                send(2, 1, b"\x1b[1;2R");
+                assert_eq!(&*lock(&written), b"\x1b[1;1R");
+                if outcome == "answered" {
+                    send(1, 1, b"\x1b[1;2R");
+                }
+                if outcome == "stale" {
+                    session.add_viewer(2, 80, 24, positioned, attached_viewer(1).0);
+                }
+                if outcome == "replace" {
+                    session.add_viewer(1, 80, 24, false, attached_viewer(1).0);
+                } else {
+                    session.remove_viewer(1);
+                }
+                drain();
+                if outcome == "stale" {
+                    assert_eq!(&*lock(&written), b"\x1b[1;1R");
+                } else {
+                    assert_eq!(&*lock(&written), b"\x1b[1;1R\x1b[1;2R");
+                }
+            }
+        }
     }
 
     #[tokio::test]
