@@ -3020,6 +3020,44 @@ fn status_with_repo(repo: &Repo) -> GitThreadStatus {
 }
 
 #[test]
+fn naming_a_status_reuses_the_pinned_remote_with_labs_off() {
+    let repo = Repo::new();
+    let url = "https://github.com/acme/parent.git";
+    repo.git(&["remote", "add", "origin", url]);
+    let mut hosts = rein_forge::ForgeHosts::empty();
+    hosts.insert(
+        "github.com",
+        rein_protocol::ForgeKind::GitHub,
+        "https://github.com",
+    );
+    let naming = RepoNaming {
+        hosts,
+        fork_prs: false,
+        branch_prefix: "rein/".into(),
+    };
+    let check = |split| {
+        let mut status = status_blocking(repo.path()).expect("status");
+        let before = git::spawns_under(repo.path());
+        name_repo(repo.path(), &mut status, Some(&naming));
+        assert_eq!(git::spawns_under(repo.path()), before);
+        assert_eq!(status.push_target.unwrap().fetches_elsewhere, split);
+    };
+    // A write returns its status outside the passive read memo.
+    check(false);
+    repo.git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        "https://github.com/alice/fork.git",
+    ]);
+    check(true);
+    // Passive status also has the configured URL, even after an insteadOf rewrite.
+    repo.git(&["config", "url.file:///mirror.insteadOf", url]);
+    with_read_memo(|| check(true));
+}
+
+#[test]
 fn a_remote_that_fetches_the_parent_and_pushes_to_a_fork_names_the_fork() {
     let repo = Repo::new();
     repo.git(&[

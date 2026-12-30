@@ -4724,9 +4724,9 @@ it on the main project from `alice:feature` into `acme/parent:main`.
   fixes and apply either way. Three council rounds left races specific to split remotes; those
   are the follow-ups below, and fixing them is the condition for leaving Labs.
 - **Compare repositories, not transports.** Different HTTPS and SSH URLs for the same
-  repository, an unknown host or a mirror path do not establish a split. If Git cannot
-  read the fetch URL, fork routing still treats the counts as unknown, but the daemon
-  omits `fetches_elsewhere` until it can identify both repositories.
+  repository, an unknown host or a mirror path do not establish a split. Status uses
+  the addresses it already pinned. When a rewrite hides the forge, the passive
+  status read gets the configured fetch URL with the branch settings.
 
 Follow-ups before it leaves Labs:
 
