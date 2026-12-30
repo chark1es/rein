@@ -71,11 +71,14 @@ export function rememberSearch(query: string): void {
   if (next.join("\u0000") !== readSearchHistory().join("\u0000")) writeSearchHistory(next);
 }
 
-/** Forgets them all: they are the person's words, and go with the account. */
+/**
+ * Forgets them all: they are the person's words, and go with the account. Not the
+ * stored ones once another window signed out: those are the next account's.
+ */
 export function clearSearchHistory(): void {
   historyCache = null;
   try {
-    window.localStorage.removeItem(HISTORY_KEY);
+    if (!signedOutElsewhere()) window.localStorage.removeItem(HISTORY_KEY);
   } catch {
     // Storage that refuses this refused to keep them, too.
     historyCache = NONE;

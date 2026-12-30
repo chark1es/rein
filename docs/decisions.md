@@ -22233,7 +22233,8 @@ state and back, and at launch showed one computer out of several.
 - **A refusal hides, it never deletes.** A refusal is sent before the connection is encrypted, so anyone on the
   way can fake "device was revoked", and daemons also send it for a loss of access that passes. Any refusal
   ("revoked", "not paired", a refused hello) takes the computer's threads, images and kept work off the screen at
-  once, stops their use and says why. `keptDataAccess(computer)` (`lib/store/refusals.ts`) is the one place that
+  once, stops their use and says why. What it sent and is not on screen yet goes as well: an event that waits for its
+  frame, a list or a queue answered at that moment, and whatever comes later on that connection. `keptDataAccess(computer)` (`lib/store/refusals.ts`) is the one place that
   decides what may be done with anything kept per computer: `use`, `hide` or `delete`. "Handshake failed", `Busy`
   and any reason this engine does not know are failed connections: tried again, with no other meaning.
 - **What deletes is authenticated, or the person's.** That is the account's own answer over TLS that the
@@ -22257,7 +22258,8 @@ state and back, and at launch showed one computer out of several.
   generation, and every write checks that generation inside its own transaction, so neither a tab left open nor
   a write already under way puts anything back. A computer removed here ends its own writes the same way
   (ADR-309). A mark in `localStorage` tells the other tabs, which then keep
-  no thread, image or resume ticket until they are loaded again. This device lists the computers it keeps a
+  no thread, image, resume ticket or computer of the account until they are loaded again: such a tab goes on
+  with a copy of its own, and neither writes nor clears what the next account stores. This device lists the computers it keeps a
   ticket for, because a keychain cannot be listed and a switched-off computer is in no other list.
 - **A computer restored from a backup is read from the start.** Its journal ends below what this device has
   read, so reads under way end, and no cursor or row from before counts.
@@ -22294,7 +22296,7 @@ the loaded pages and the scroll position. Turning a phone started the page again
   account, or the list or a pull request is answered with `unauthorized`, `forbidden` or `not_found`. A refusal
   clears everything of that repository and account, whichever of the two reads it was, and what was asked for before
   it lands nowhere. A refused comment, check, commit or diff read clears that part only: a token can lack the scope
-  for one of them.
+  for one of them. A refused later page counts as a refused first one, in both pages: what was read before it goes too.
 - **Every part has a stamp, and one function decides** (`features/forge/reads.ts`). The header, the account's actions,
   the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
   account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a
@@ -22313,7 +22315,10 @@ the loaded pages and the scroll position. Turning a phone started the page again
   fails for one that is not on the list, or goes round the press. Viewed marks and drafted line comments change only this
   device, so they are asked about when they are drawn and not again.
 - **A diff counts only for a commit that was known when it was asked for.** The answer does not name one. The page asks
-  with the row's commit and base at once, and again if the pull request then names another commit or base. Files of
+  with the row's commit and base at once, and again if the pull request then names another commit or base. The row does
+  not know the base commit: those files count for the one named by the pull request read beside them, and are read again
+  for any other, as a base branch can move under a head that stays. A base commit nobody named is never the same as one
+  that was named. Files of
   another commit or base stay on screen meanwhile, so the page does not jump, but nothing is decided over them. If
   their replacement cannot be read, they go.
 - **Only a press reads ahead.** `ForgeGetPr` puts the pull request on the daemon's checks poll for 30 minutes, and no
@@ -23132,7 +23137,8 @@ page one.
   then. A draft hides the thread under it from thread commands. What counts as open is decided once,
   in `hooks/approvalShortcut.ts`, and `runCommand` asks for every caller, the browser pane included.
 - **A refresh is as deep as what it replaces.** Lists and comments are read again to the page they had,
-  a page on its way included. A page asked for before the refresh is not added to it. The last file
+  a page on its way included. A page asked for before the refresh is not added to it, also when the new list is
+  shorter: it may hold an issue that left. The last file
   matches stay, out of reach, until the new search has its first.
 - **All pages of a read come from the client the first came from.** An account, a repository and a cursor
   mean nothing to another computer, and one can be in front before the page has drawn it. The reading
@@ -23185,7 +23191,8 @@ them also found the same faults in forms the source checks could not see.
 - **An embedded app is not seen before its height is known,** for at most 1.5 s, since an app need not say one. It
   is transparent rather than hidden: it has to be laid out to measure itself. It is inert until then, so the
   keyboard does not reach what nobody can see. Its height is kept per
-  width, up to four. At a width it was never shown at, its place starts from the last height.
+  width, up to four. At a width it was never shown at, its place starts from the last height. A width that changes
+  before the app is there counts the same: the height kept for the new one, or a wait for the app's own.
 - **A tip can live only while it shows** (`Tip lazy`), so a row of a long list costs one more component and no more
   elements. A screen reader hears it as `aria-description`, unless it repeats the name.
 - **A button held back is `HeldButton`:** `aria-disabled`, with its reason as the tip. Send stays natively
@@ -23385,6 +23392,13 @@ deletes reads it again and decides.
   hello named. The record of the computer in use, which all tabs share, only says where a new tab starts.
 - **The account's list of computers counts for the account that was asked.** The question notes the generation of
   each database, and pruning compares it inside its own transaction.
+- **An account that ends takes only what is its own.** All windows share one storage. When another one signed the
+  device out before, what is stored belongs to whoever signed in since: a window whose session ends after that lets go
+  of what it holds in memory, and neither clears nor replaces the saved session, tickets, threads, edits, computers,
+  searches, files of drafts or alerts, nor does it make a new device key. One function forgets what is stored
+  (`forgetAccountHere`), and the teardowns that features register end what is in memory alone. A sign-in over another
+  account's session, without a sign-out, ends that account here first, so its window can tell. A window signed out
+  this way stays so until it is loaded again or somebody signs in there.
 - **A switched-off computer is disconnected, and its threads and unsent work stay.** Only Remove on this device
   deletes them.
 - **A waiting reply carries the pinned key and the journal it was written for.** Anywhere else it stays as Not

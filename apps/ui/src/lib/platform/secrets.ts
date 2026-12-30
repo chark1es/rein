@@ -201,6 +201,16 @@ export function forgetSecret(key: string): void {
   void erase(key);
 }
 
+/**
+ * Drops what this page holds of `key`, a write of it still on its way included,
+ * and leaves the stored one: another window's sign-in may own that by now.
+ */
+export function letGoOfSecret(key: string): void {
+  if (hostedLeavesAlone(key)) return;
+  nextGeneration(key);
+  memory.delete(key);
+}
+
 /** Reads one secret, or `null` when it was never stored. */
 export async function getSecret(key: string): Promise<string | null> {
   await prepareSecrets();

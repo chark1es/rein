@@ -5,6 +5,7 @@
  */
 import { currentConnectClient } from "@/features/remote/session";
 import { nativeSetPushEnabled } from "@/lib/platform/push";
+import { signedOutElsewhere } from "@/lib/store/cache/instance";
 
 export const ENABLED_KEY = "rein.push.deviceAlerts";
 const DEREGISTER_PENDING_KEY = "rein.push.deregisterPending";
@@ -112,8 +113,10 @@ export function rememberLastRegistration(record: LastRegistration | null): void 
  * the next account signed in here. The native flag still goes off at once.
  */
 export function forgetDeviceAlertsOfDeletedAccount(): void {
-  void nativeSetPushEnabled(false);
   lastRegistered = false;
+  // Another window signed out before: this phone's alerts are the next account's.
+  if (signedOutElsewhere()) return;
+  void nativeSetPushEnabled(false);
   rememberLastRegistration(null);
   rememberDeregistrationPending(false);
   rememberRemovedWhileDenied(false);
@@ -130,10 +133,12 @@ export function forgetDeviceAlertsOfDeletedAccount(): void {
  * recorded and retried at the next signed-in launch.
  */
 export function deregisterDeviceAlertsOnSignOut(): void {
+  lastRegistered = false;
+  // The window that signed out before did this, and what is set since is the next account's.
+  if (signedOutElsewhere()) return;
   // The local switch is this device's preference for the next sign-in; the
   // native flag is "signed in and switched on", so it can never stay on here.
   void nativeSetPushEnabled(false);
-  lastRegistered = false;
   rememberLastRegistration(null);
   rememberRemovedWhileDenied(false);
   if (!devicePushEnabled()) return;

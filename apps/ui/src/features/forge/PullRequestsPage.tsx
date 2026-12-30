@@ -122,8 +122,8 @@ import {
   type ReadSource,
   type ReadStamp,
   remembered,
-  sameCode,
   sameCommit,
+  sameDiff,
   sameSource,
   unknownHead,
 } from "@/features/forge/reads";
@@ -1930,6 +1930,12 @@ function PrDetail({
   const heard = useRef(new Set<string>());
   /** Counts the reads of the pull request, so an older one never replaces a newer answer. */
   const detailRead = useRef(0);
+  /**
+   * What the changed files were last asked for. From the row alone the base commit
+   * is not known: `beside` is the read of the pull request that was on its way
+   * then, and the base it names is the one those files are of.
+   */
+  const diffAsked = useRef<{ nonce: number; of: ReadStamp; beside: number | null } | null>(null);
   /** What the header's action on its way was sent with; the slot holds one at a time. */
   const lifecycleFrom = useRef<ReadStamp | null>(null);
   const reviewWhy = useId();
@@ -2099,6 +2105,12 @@ function PrDetail({
         const pinned = takeHead.current ? undefined : shown.current?.value?.summary.head_sha;
         takeHead.current = false;
         const value = pinned === undefined ? detail : atHead(detail, pinned);
+        const early = diffAsked.current;
+        if (early?.beside === read) {
+          const { base_sha: baseSha } = detail;
+          diffAsked.current = { ...early, of: { ...early.of, baseSha }, beside: null };
+          setChange((now) => (now.read ? { ...now, read: { ...now.read, baseSha } } : now));
+        }
         setHeader({
           value,
           read: {
@@ -2235,8 +2247,6 @@ function PrDetail({
   /** Counts the reads of the changed files, so a page asked for before a refresh is dropped. */
   const diffRead = useRef(0);
   const shownDiff = useLatest(change);
-  /** What the changed files were last asked for. */
-  const diffAsked = useRef<{ nonce: number; of: ReadStamp } | null>(null);
   useEffect(() => {
     void codeKey;
     const of = codeNow.current;
@@ -2251,14 +2261,17 @@ function PrDetail({
       asked.nonce === diffNonce &&
       asked.of.round === from.round &&
       sameSource(asked.of, from) &&
-      sameCode(asked.of, from)
+      sameDiff(asked.of, from)
     ) {
       return;
     }
-    diffAsked.current = { nonce: diffNonce, of: from };
+    const beside = shown.current === null ? detailRead.current : null;
+    diffAsked.current = { nonce: diffNonce, of: from, beside };
     diffRead.current += 1;
     const read = diffRead.current;
     const current = () => read === diffRead.current && lands(from);
+    // The pull request may have named the base commit meanwhile.
+    const asOf = () => diffAsked.current?.of ?? from;
     // As many pages as are on screen, so a refresh leaves nobody at the top.
     const depth = shownDiff.current.value?.page.page ?? 1;
     // One computer for all of them, whichever is in front by the next one.
@@ -2282,9 +2295,10 @@ function PrDetail({
           last = next;
         } while (last.has_more && last.page < depth);
         const page = last;
+        const of = asOf();
         setChange((before) => ({
           value: { page, files: sameFiles(before.value?.files ?? NO_FILES, files) },
-          read: from,
+          read: of,
         }));
         setDiffError(null);
       } catch (cause) {
@@ -2292,7 +2306,7 @@ function PrDetail({
         // Files stay only while they are known to be this commit's: from another
         // one, another base or an earlier visit they would pass for it.
         const { read: had } = shownDiff.current;
-        if (mayNotRead(cause) || !had || !sameSource(had, from) || !sameCode(had, from)) {
+        if (mayNotRead(cause) || !had || !sameSource(had, from) || !sameDiff(had, asOf())) {
           setChange(NOTHING);
         } else {
           // They are, so what is decided over them does not wait for a Retry.
@@ -2486,7 +2500,7 @@ function PrDetail({
 
   // What another visit starts with: what this client and account read, and
   // nothing else. A state nobody could confirm is not kept.
-  const agrees = change.read && header.read && sameCode(change.read, header.read);
+  const agrees = change.read && header.read && sameDiff(change.read, header.read);
   useEffect(() => {
     const read = header.read;
     const by = live();
@@ -2777,7 +2791,7 @@ function PrDetail({
   /** The forge has other commits than the files on screen, so a page of the diff would be theirs. */
   const behind = () => {
     const { header: at, diff: files } = asIs.current.reads;
-    return isBehind(asIs.current.reads, live()) || !at || !files || !sameCode(files, at);
+    return isBehind(asIs.current.reads, live()) || !at || !files || !sameDiff(files, at);
   };
   const loadMoreDiff = async () => {
     if (!diffPage?.has_more || diffLoading || diffReading || behind()) return;
@@ -2797,12 +2811,20 @@ function PrDetail({
           : before,
       );
     } catch (cause) {
-      if (read !== diffRead.current) return;
-      pushToast({
-        title: t("toast.diffMoreFailed"),
-        description: errorMessage(cause),
-        variant: "error",
-      });
+      const gone = mayNotRead(cause);
+      if (gone) store.current?.forgetDiff(place);
+      if (read !== diffRead.current || (of && !lands(of))) return;
+      if (gone) {
+        // As when the first page is refused: the pages before it do not stay either.
+        setChange(NOTHING);
+        setDiffError(errorMessage(cause));
+      } else {
+        pushToast({
+          title: t("toast.diffMoreFailed"),
+          description: errorMessage(cause),
+          variant: "error",
+        });
+      }
     }
     setDiffLoading(false);
   };

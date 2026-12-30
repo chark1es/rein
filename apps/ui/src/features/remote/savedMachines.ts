@@ -12,9 +12,12 @@
  * device's list of compared codes with that same key. The first real read then
  * decides as it always did.
  *
- * It goes at sign-out, and a computer's entry with the computer.
+ * It goes at sign-out, and a computer's entry with the computer. The record is
+ * shared by every tab, so one left open across another's sign-out neither reads,
+ * writes nor clears it: what is there by now is the next account's.
  */
 
+import { signedOutElsewhere } from "@/lib/store/cache/instance";
 import { type ActiveRemote, readActiveRemote } from "./active";
 import { machineAdmittedNow } from "./switchGate";
 import { isVerified, type VerifiedMachines } from "./verified";
@@ -94,6 +97,7 @@ function read(): SavedRecord | null {
 
 /** Replaces the record with what the account read just decided. */
 export function saveMachines(owner: SavedMachinesOwner, machines: SavedMachine[]): void {
+  if (signedOutElsewhere()) return;
   if (machines.length === 0) {
     clearSavedMachines();
     return;
@@ -111,6 +115,7 @@ export function savedMachines(
   owner: SavedMachinesOwner,
   checks: { removed: ReadonlySet<string>; verified: VerifiedMachines | null },
 ): SavedMachine[] {
+  if (signedOutElsewhere()) return [];
   const record = read();
   if (!record) return [];
   if (
@@ -152,6 +157,7 @@ export function forgetSavedMachine(machineId: string): void {
 
 /** Forgets all of them (sign-out, another account). */
 export function clearSavedMachines(): void {
+  if (signedOutElsewhere()) return;
   try {
     storage()?.removeItem(KEY);
   } catch {

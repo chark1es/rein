@@ -80,6 +80,17 @@ describe("what may be done with what was read", () => {
     expect(
       mayAct("decide", all({ header: stamp({ baseSha: A }), diff: stamp({ baseSha: B }) }), now),
     ).toBe(false);
+    // A base commit nobody named is not the one the header names, nor the other way round.
+    for (const [header, diff] of [
+      [A, null],
+      [null, A],
+    ] as const) {
+      const reads = all({ header: stamp({ baseSha: header }), diff: stamp({ baseSha: diff }) });
+      expect(mayAct("decide", reads, now)).toBe(false);
+    }
+    expect(
+      mayAct("decide", all({ header: stamp({ baseSha: A }), diff: stamp({ baseSha: A }) }), now),
+    ).toBe(true);
     // A diff that did not load is not on screen, so it shows nothing wrong.
     const { diff: _diff, ...without } = all();
     expect(mayAct("decide", without, now)).toBe(true);

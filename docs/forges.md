@@ -470,7 +470,9 @@ asks the tracker (`is:issue`, `search=`, `q=`, WIQL `CONTAINS`), and **Load
 more** reads the next page. A page that fails leaves its continuation alone,
 so **Load more** can try the same page again; hiding a project or changing an
 account starts a new listing, and a page that arrives late for the old one is
-dropped instead of adding rows from a project that is no longer shown. The
+dropped instead of adding rows from a project that is no longer shown. So is one
+asked for before the list was read again, and a page that is refused takes the
+tracker's rows before it along. The
 listing is identified by its accounts and its Linear teams or Jira projects, so
 switching an account cannot page the old account's rows. A
 project whose repository no connected account serves is named in the page
@@ -1289,7 +1291,7 @@ The page draws what it knows while it reads ([ADR-298](decisions.md)):
   blank until it is known. A connection that resumes the same session reads nothing.
 - **When the page moves to newer commits**, the earlier files stay until the new diff arrives. Until then
   nothing can be merged, reviewed, commented on by line or marked as viewed. The same holds from the moment the list or
-  an event names a newer commit. [When each comes back](#when-a-held-action-comes-back) is listed below.
+  an event names a newer commit, and while a base branch that moved has its files read again. [When each comes back](#when-a-held-action-comes-back) is listed below.
 - **Closing a pull request** returns to the list with every page from **Load more** and its place, and reads
   as many pages again.
 - **Workspace remotes** are read four at a time. The first repository in order is chosen as soon as it is

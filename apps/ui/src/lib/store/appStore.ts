@@ -2612,6 +2612,24 @@ let foldingFor: MachineKey | null = null;
  */
 const staleTails: ThreadId[] = [];
 
+/** Drops what `app` sent and is not folded yet: its computer is about to be hidden (ADR-297). */
+function dropQueuedOf(app: ReinClient): void {
+  const kept = eventQueue.filter((queued) => (queued.app ?? client) !== app);
+  if (kept.length < eventQueue.length) eventQueue.splice(0, eventQueue.length, ...kept);
+}
+
+/**
+ * Whether `app`'s computer refuses this device now. Everything it sent that
+ * lands late (an event, a list, a queue) asks this first, or what the refusal
+ * took off the screen would be back on it.
+ */
+function refusesNow(app: ReinClient): boolean {
+  const state = getState();
+  if (app === client) return deviceRefused(state.connection);
+  const key = clientKeys.get(app);
+  return key !== undefined && deviceRefused(state.elsewhere[key]?.connection);
+}
+
 function enqueueEvent(envelope: EventEnvelope, app: ReinClient | null = null): void {
   eventQueue.push({ envelope, app });
   scheduleFlush(envelope.replayed === true);
@@ -3258,6 +3276,8 @@ function wireClient(app: ReinClient): void {
 
   app.onStatus((connection) => {
     if (connection.status === "offline") prefetchedLists.delete(app);
+    // Before anybody hears of the refusal: a store listener may fold the queue.
+    if (deviceRefused(connection)) dropQueuedOf(app);
     // An unreachable computer's load is not shown and offers no Stop while
     // it retries; what an offline one said is stale (ADR-140).
     noteHostLoadConnection(app, connection.status === "online");
@@ -3342,6 +3362,7 @@ function wireClient(app: ReinClient): void {
   app.onMachineAppearance((appearance) => noteMachineColor(app, appearance.color));
 
   app.onEvent((envelope) => {
+    if (refusesNow(app)) return;
     enqueueEvent(envelope, app);
     const key = clientKeys.get(app);
     // The computer was renamed, from any device (ADR-141).
@@ -3818,7 +3839,7 @@ async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
         type: "list_threads",
         filter: defaultListThreadsFilter(),
       }));
-    if (response.type !== "threads") return;
+    if (response.type !== "threads" || refusesNow(app)) return;
     // Opened meanwhile: the list is still the one this computer waits for.
     if (app === client) applyFrontList(response, scope.hostKey, forBoot);
     else applyBackgroundList(app, response, forBoot);
@@ -4402,6 +4423,8 @@ export function threadTarget(
 
 /** Writes a summary a reply carried on its own computer's list. */
 export function upsertThreadOn(key: MachineKey | null, summary: ThreadSummary): void {
+  // The reply came, and then the computer refused this device (ADR-297).
+  if (deviceRefused(sliceFor(key)?.connection)) return;
   patchMachine(key, (slice) => ({
     threads: { ...slice.threads, [summary.thread_id]: summary },
   }));
@@ -5609,7 +5632,7 @@ export async function loadThreads(): Promise<void> {
         type: "list_threads",
         filter: defaultListThreadsFilter(),
       }));
-    if (response.type !== "threads") return;
+    if (response.type !== "threads" || refusesNow(target)) return;
     // The connection in front changed during the read: the list is the
     // computer it was asked of, never the one in front now. A computer moved
     // to the back takes it into its own copy; one replaced or removed drops it.
@@ -9804,7 +9827,7 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
         thread_id: threadId,
         offset,
       });
-      if (response.type !== "thread_queue") return;
+      if (response.type !== "thread_queue" || refusesNow(app)) return;
       page = response;
     } catch {
       // The next summary with a newer revision retries this; a toast for a

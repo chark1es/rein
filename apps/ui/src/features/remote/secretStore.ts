@@ -12,6 +12,7 @@ import {
   deleteSecret as deletePlatformSecret,
   getSecret as getPlatformSecret,
   getSecretStrict as getPlatformSecretStrict,
+  letGoOfSecret as letGoOfPlatformSecret,
   readSecretFresh as readPlatformSecretFresh,
   setSecret as setPlatformSecret,
 } from "@/lib/platform/secrets";
@@ -42,6 +43,11 @@ export const CREDENTIALS_SECRET = `${PREFIX}credentials`;
 /** Stores one connect secret. */
 export function setSecret(key: string, value: string): Promise<void> {
   return setPlatformSecret(PREFIX + key, value);
+}
+
+/** Drops this page's copy of one connect secret, and leaves the stored one. */
+export function letGoOfSecret(key: string): void {
+  letGoOfPlatformSecret(PREFIX + key);
 }
 
 /** Removes one connect secret; a missing entry is not an error. */

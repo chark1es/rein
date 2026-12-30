@@ -9,6 +9,7 @@ import type {
   JiraIssue,
   ResponseBody,
 } from "@/gen";
+import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 
 import { forgetIssueEdits } from "./issueEdits";
@@ -85,13 +86,23 @@ function issue(serviceDesk: boolean, overrides: Partial<JiraIssue> = {}): JiraIs
 
 function show(
   shown: JiraIssue,
-  options: { fail?: string; readOnly?: boolean; host?: string; answered?: Promise<void> } = {},
+  options: {
+    fail?: string;
+    readOnly?: boolean;
+    host?: string;
+    answered?: Promise<void>;
+    /** Access is withdrawn after the first page of comments. */
+    refuseMore?: boolean;
+  } = {},
 ) {
   const requests: ClientRequest[] = [];
   const api = new JiraApi(async (request): Promise<ResponseBody> => {
     requests.push(request);
     switch (request.type) {
       case "jira_get_issue":
+        if (options.refuseMore && request.comments_after !== null) {
+          throw new ReinRequestError(protoError("forbidden", "no access to the issue"));
+        }
         return { type: "jira_issue", issue: shown, read_only: options.readOnly ?? false };
       case "jira_update_issue":
         return {
@@ -150,6 +161,17 @@ afterEach(() => {
   cleanup();
   forgetIssueEdits("jira_1");
   toast.mockReset();
+});
+
+it("keeps nothing of an issue whose next comments are refused", async () => {
+  show(issue(false, { comments_next_cursor: "1" }), { refuseMore: true });
+  await screen.findByText("Help!");
+  fireEvent.click(screen.getByRole("button", { name: "Load more comments" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("no access to the issue");
+  expect(screen.queryByText("Help!")).toBeNull();
+  expect(screen.queryByText("It burns.")).toBeNull();
+  // It is said once, in the issue's place.
+  expect(toast).not.toHaveBeenCalled();
 });
 
 describe("Jira Service Management comments", () => {

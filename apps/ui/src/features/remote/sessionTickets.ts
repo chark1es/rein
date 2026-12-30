@@ -50,11 +50,11 @@ export function ticketMachineIds(): string[] {
   return [...new Set([...read(), ...named])];
 }
 
-/** Their tickets are forgotten. */
+/** Their tickets are forgotten. The stored list is the next account's once another tab signed out. */
 export function clearTicketMachines(): void {
   named.clear();
   try {
-    storage()?.removeItem(KEY);
+    if (!signedOutElsewhere()) storage()?.removeItem(KEY);
   } catch {
     // Nothing was stored either.
   }

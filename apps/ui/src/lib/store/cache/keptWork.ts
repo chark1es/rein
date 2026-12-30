@@ -404,6 +404,14 @@ export function workAccount(): Pass {
   });
 }
 
+/** The part of {@link forgetAllWork} that is this page's own: what it holds in memory. */
+export function leaveAllWork(): void {
+  tellForgotten(
+    () => true,
+    (owner) => owner.target.startsWith("machine:"),
+  );
+}
+
 /**
  * Leaving the account forgets all of it, and refuses what other tabs still
  * write. A page keeps in memory what it holds of its own daemon or a direct
@@ -412,10 +420,7 @@ export function workAccount(): Pass {
  */
 export async function forgetAllWork(): Promise<void> {
   const at = Date.now();
-  tellForgotten(
-    () => true,
-    (owner) => owner.target.startsWith("machine:"),
-  );
+  leaveAllWork();
   await inTurn(({ fence }) => fence.reset(at, ({ key }) => key.startsWith(CLAIMED))).catch(
     () => undefined,
   );

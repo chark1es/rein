@@ -19,6 +19,7 @@
  */
 import type { MachineSummary } from "@/gen";
 import { machineEnabled } from "@/lib/host-switch";
+import { signedOutElsewhere } from "@/lib/store/cache/instance";
 
 const OFF_KEY = "rein.remote.switched-off";
 
@@ -46,6 +47,8 @@ function readCache(): Set<string> {
 }
 
 function writeCache(off: ReadonlySet<string>): void {
+  // Another tab signed this device out: the stored answer is the next account's.
+  if (signedOutElsewhere()) return;
   try {
     if (off.size === 0) storage()?.removeItem(OFF_KEY);
     else storage()?.setItem(OFF_KEY, JSON.stringify([...off]));

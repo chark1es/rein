@@ -41,6 +41,7 @@ import { eachLimited, REMOTE_READS } from "@/features/forge/eachLimited";
 import { mayNotRead } from "@/features/forge/pageMemory";
 import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import { accountsForRepo, forgeLabel } from "@/features/forge/store";
+import { sameRepo } from "@/features/git-actions/logic";
 import { useProjects } from "@/features/projects/store";
 import type {
   ForgeAccount,
@@ -228,9 +229,23 @@ async function readPages(
       rows = mergeRows(rows, next.rows);
     }
   } catch (cause) {
+    // Access is gone, so it is for the pages before it, too.
+    if (mayNotRead(cause)) {
+      return { source: { ...source, hasMore: false }, rows: [], error: issueError(cause) };
+    }
     return { source, rows, error: issueError(cause) };
   }
   return { ...from, source, rows };
+}
+
+/** Whether `source` is where `row` was read. */
+function isFrom(source: Source, { scope }: IssueRow): boolean {
+  if (scope.tracker === "forge") {
+    return source.kind === "forge" && sameRepo(source.repo, scope.repo);
+  }
+  return scope.tracker === "linear"
+    ? source.kind === "linear" && source.teamId === scope.team_id
+    : source.kind === "jira" && source.jiraProjectId === scope.jira_project_id;
 }
 
 function sortRows(rows: IssueRow[]): IssueRow[] {
@@ -433,6 +448,10 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   // Bumped whenever the query changes, so a page that arrives late for a
   // superseded search or filter is discarded instead of spliced in.
   const queryToken = useRef(0);
+  // Counts the reads that landed. A refresh of the same query replaces the
+  // rows too, and a page that followed on from the earlier ones may hold an
+  // issue that left the list since.
+  const listings = useRef(0);
   // The generation the rendered groups belong to, in state so the Load more
   // buttons disable as soon as a listing is superseded.
   const [generation, setGeneration] = useState(0);
@@ -757,6 +776,8 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       if (superseded()) return;
       if (results.some((result) => result.error !== null) && interrupted()) return;
       const byAccount = new Map<string, Group>();
+      listings.current += 1;
+      const listing = listings.current;
       for (const result of results) {
         const kind = result.source.kind;
         const key = trackerKey(kind, result.source.accountId);
@@ -782,6 +803,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
             error: null,
             sources: [],
             generation: token,
+            listing,
             capabilities:
               kind === "jira" && jira
                 ? jira.capabilities
@@ -879,20 +901,27 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       const active = group.sources.filter((source) => source.hasMore);
       if (active.length === 0) return;
       setGroups((current) =>
-        current.map((item) => (item.key === group.key ? { ...item, loading: true } : item)),
+        current.map((item) =>
+          item.key === group.key && item.listing === group.listing
+            ? { ...item, loading: true }
+            : item,
+        ),
       );
       const additions = await Promise.all(
         active.map(async (source) => {
           try {
             const next = await readNextPage(apis, source, filter, search || null);
-            return { ...next, error: null as string | null };
+            return { ...next, error: null as string | null, gone: false };
           } catch (cause) {
+            const gone = mayNotRead(cause);
             return {
               rows: [] as IssueRow[],
               // A failed page is temporary: the source keeps its continuation
-              // so Load more can try the same page again.
-              source,
+              // so Load more can try the same page again. A refused one is
+              // not, and takes the pages before it along.
+              source: gone ? { ...source, hasMore: false } : source,
               error: issueError(cause),
+              gone,
             };
           }
         }),
@@ -903,8 +932,10 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       const cut = additions.some((addition) => addition.error !== null) && interrupted();
       setGroups((current) =>
         current.map((item) => {
-          if (item.key !== group.key) return item;
-          // A refresh meanwhile may have read these pages too, and newer.
+          // A refresh meanwhile went as deep as this page if the tracker still
+          // has it. If it stopped before, the page is of a list that is gone.
+          if (item.key !== group.key || item.listing !== group.listing) return item;
+          // A second press may have read the same pages.
           const news = additions.filter((addition) => {
             const known = item.sources.find(
               (each) => sourceKey(each) === sourceKey(addition.source),
@@ -914,7 +945,11 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
               ? addition.source.page > known.page
               : addition.source.page === known.page;
           });
-          const rows = news.reduce((all, addition) => mergeRows(all, addition.rows), item.rows);
+          const gone = news.filter((addition) => addition.gone);
+          const rows = news.reduce(
+            (all, addition) => mergeRows(all, addition.rows),
+            item.rows.filter((row) => !gone.some(({ source }) => isFrom(source, row))),
+          );
           const errors = news
             .map((addition) => addition.error)
             .filter((message): message is string => Boolean(message));
@@ -1676,6 +1711,15 @@ function IssueDetail({
   const edits = useIssueEdits({ host, row, tracker: saved, editable });
   const { savedElsewhere } = edits;
 
+  /** Not to be read any more, so neither from an earlier visit. */
+  const forgetIssue = useCallback(() => {
+    memory.details.delete(detailKey);
+    setForge(null);
+    setLinear(null);
+    setComments([]);
+    setCommentsCursor(null);
+    setLinearCommentsCursor(null);
+  }, [memory, detailKey]);
   useEffect(() => {
     void again;
     void savedElsewhere;
@@ -1693,10 +1737,7 @@ function IssueDetail({
       if (cancelled) return;
       interrupted();
       if (mayNotRead(cause)) {
-        // Not to be read any more, so neither from an earlier visit.
-        memory.details.delete(detailKey);
-        setForge(null);
-        setLinear(null);
+        forgetIssue();
       }
       setError(issueError(cause));
       setLoading(false);
@@ -1753,8 +1794,7 @@ function IssueDetail({
     savedElsewhere,
     retries,
     interrupted,
-    memory,
-    detailKey,
+    forgetIssue,
     pages,
     reader,
   ]);
@@ -1850,7 +1890,15 @@ function IssueDetail({
   const readMoreComments = async (action: () => Promise<void>) => {
     setMoreComments(true);
     try {
-      await run(action);
+      await run(() =>
+        action().catch((cause: unknown) => {
+          if (!mayNotRead(cause)) throw cause;
+          // As when the issue itself is refused: nothing read before stays.
+          forgetIssue();
+          setAnswers(false);
+          setError(issueError(cause));
+        }),
+      );
     } finally {
       setMoreComments(false);
     }

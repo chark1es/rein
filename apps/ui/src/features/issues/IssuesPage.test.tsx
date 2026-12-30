@@ -1250,6 +1250,23 @@ describe("the Issues page", () => {
     ).toBe(true);
   });
 
+  it("keeps nothing of an issue whose next comments are refused", async () => {
+    resetTracker({ commentsCursor: "2" });
+    await openIssue();
+    await screen.findByText("Reproduced.");
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_list_issue_comments") {
+        throw new ReinRequestError(protoError("forbidden", "no access to the issue"));
+      }
+      return mock.defaultRequest(request);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Load more comments" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("no access to the issue");
+    expect(screen.queryByText("Reproduced.")).toBeNull();
+    expect(screen.queryByText("The list flashes.")).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+
   it("keeps the loaded comments through the read after a refused edit, and when it fails", async () => {
     resetTracker({ commentsCursor: "2" });
     await openIssue();
@@ -1706,6 +1723,22 @@ describe("issue paging", () => {
     expect(await screen.findByText("Stale page row")).toBeTruthy();
   });
 
+  it("takes a repository's rows away when its next page is refused", async () => {
+    resetTracker({ hasMore: { widget: true } });
+    render(<IssuesPage />);
+    await screen.findByText("#12");
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_list_issues") {
+        throw new ReinRequestError(protoError("not_found", "no such repository"));
+      }
+      return mock.defaultRequest(request);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("no such repository")).toBeTruthy();
+    expect(screen.queryByText("#12")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  });
+
   describe("behind an issue that is changed", () => {
     /** Three pages of one row each, and what was read of them. */
     function threePages() {
@@ -1774,6 +1807,39 @@ describe("issue paging", () => {
       await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 4, 1, 2, 3, 4]));
       expect(await screen.findAllByText("Row 4")).toHaveLength(1);
       await waitFor(() => expect(screen.queryByRole("button", { name: "Load more" })).toBeNull());
+    });
+
+    it("adds no page of the list before to a shorter one that replaced it", async () => {
+      await openWithPages();
+      let release = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let closed = false;
+      const pages = mock.request.getMockImplementation();
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        if (request.type !== "forge_list_issues" || !pages) return mock.defaultRequest(request);
+        // The page is asked for while its issue is open, and answers after the refresh.
+        const late = !closed && request.page === 4;
+        const answer = await pages(request);
+        if (late) await gate;
+        return closed && !late && answer.type === "forge_issues"
+          ? { ...answer, has_more: false }
+          : answer;
+      });
+      more();
+      await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 4]));
+      closed = true;
+      rename("Another title");
+      await waitFor(() => expect(screen.queryByText("Row 3")).toBeNull());
+      expect(pagesRead()).toEqual([1, 2, 3, 4, 1]);
+      release();
+      await act(async () => {
+        await gate;
+      });
+      await act(async () => undefined);
+      expect(screen.queryByText("Row 4")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
     });
 
     it("reads no tracker again for a link", async () => {

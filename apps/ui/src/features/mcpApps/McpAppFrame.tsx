@@ -153,7 +153,12 @@ export default function McpAppFrame({
     width: 0,
     ask: null as Ask | null,
     tool: null as Record<string, unknown> | null,
+    /** Its document is there: the app itself is on screen, or about to be. */
+    ready: false,
+    /** This document said how tall it is, so a change of width is its to answer. */
+    said: false,
   });
+  live.current.ready = state.kind === "ready";
   live.current.theme = theme;
   live.current.ask = ask;
 
@@ -169,6 +174,7 @@ export default function McpAppFrame({
     loading.current = controller;
     const { signal } = controller;
     let prepared: string | null = null;
+    live.current.said = false;
     setState({ kind: "loading" });
     void (async () => {
       const capabilities = await previewCapabilities();
@@ -330,6 +336,7 @@ export default function McpAppFrame({
         if (sent === "failed") throw new AppRefusal("the message was not sent");
       },
       onSize: (next) => {
+        live.current.said = true;
         rememberAppHeight(target.threadId, target.toolCallId, next, live.current.width);
         setHeight(next);
         setSized(true);
@@ -364,15 +371,26 @@ export default function McpAppFrame({
     };
   }, [state, threadId, target, hostContext, confirm]);
 
+  /** Lays the place out for `width`, as long as the app has not said its height itself. */
+  const placeAt = useCallback(
+    (width: number) => {
+      live.current.width = width;
+      if (live.current.said) return;
+      const kept = appHeightAt(threadId, toolCallId, width);
+      if (kept !== null) {
+        setHeight(kept);
+        setSized(true);
+      } else if (!live.current.ready) {
+        // The height there is belongs to another width. An app already in view stays so.
+        setSized(false);
+      }
+    },
+    [threadId, toolCallId],
+  );
   // The place's width is known once it is laid out, still before the first paint.
   useLayoutEffect(() => {
-    const width = Math.round(box.current?.getBoundingClientRect().width ?? 0);
-    live.current.width = width;
-    const kept = appHeightAt(threadId, toolCallId, width);
-    if (kept === null) return;
-    setHeight(kept);
-    setSized(true);
-  }, [threadId, toolCallId]);
+    placeAt(Math.round(box.current?.getBoundingClientRect().width ?? 0));
+  }, [placeAt]);
   // An app need not say how tall it is.
   const waiting = state.kind === "ready" && !sized;
   useEffect(() => {
@@ -392,12 +410,12 @@ export default function McpAppFrame({
     const observer = new ResizeObserver(([entry]) => {
       const width = Math.round(entry?.contentRect.width ?? 0);
       if (width === live.current.width) return;
-      live.current.width = width;
+      placeAt(width);
       bridge.current?.contextChanged();
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [placeAt]);
 
   const page = pageTitle(app);
   const title = page === null ? null : page || t("page.untitled");

@@ -161,6 +161,30 @@ describe("computers at a launch the account has not answered yet", () => {
     expect(app.release.mock.calls).toEqual([["machine:atlas"]]);
   });
 
+  it("puts no computer back once another tab signed out, nor clears the next account's", () => {
+    readAccount(["atlas"]);
+    const key = "rein.remote.computers";
+    // The other tab signs out; this one still has the account's list.
+    window.localStorage.removeItem(key);
+    window.localStorage.setItem("rein.saved.forgotten", "elsewhere");
+    readAccount(["atlas", "orion"]);
+    expect(window.localStorage.getItem(key)).toBeNull();
+
+    // Somebody else signs in there, and this tab still acts for the first one.
+    const theirs = JSON.stringify({
+      userId: "u_2",
+      deviceId: "d_2",
+      connectUrl: "https://connect.example",
+      machines: [{ descriptor: descriptor("private"), accountTrusted: true }],
+    });
+    window.localStorage.setItem(key, theirs);
+    readAccount([]);
+    relaunch();
+    syncMachines();
+    expect(window.localStorage.getItem(key)).toBe(theirs);
+    expect(kept()).toEqual([]);
+  });
+
   it("decides nothing from a machine list read without the account's devices", () => {
     readAccount(["atlas", "orion"]);
     relaunch();

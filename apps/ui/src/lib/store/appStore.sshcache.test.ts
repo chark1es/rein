@@ -436,6 +436,85 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     },
   );
 
+  describe.each([
+    ["in the background", "laptop", "host_laptop", () => store.getState().elsewhere[LAPTOP]],
+    ["in front", "local", "host_desk", () => store.getState()],
+  ] as const)("what a computer %s sent around its refusal (ADR-297)", (_where, name, on, shown) => {
+    const refused = async () => {
+      const { clientProto } = await import("@/lib/client/errors");
+      const error = clientProto("unauthorized", "unauthorized");
+      return () => {
+        for (const listener of clientNamed(name).handlers.status) {
+          listener({ ...online(), status: "offline", error });
+        }
+      };
+    };
+
+    it("stays away when it waits for its frame as the refusal comes", async () => {
+      const refuseIt = await refused();
+      upsert(name, 9, thread("t_late", on, "Private"));
+      expect(store.queuedEventCountForTests()).toBe(1);
+      refuseIt();
+      expect(store.queuedEventCountForTests()).toBe(0);
+      // Asked again before the frame: the state alone would let the event through.
+      for (const listener of clientNamed(name).handlers.status) {
+        listener({ ...online(), status: "connecting" });
+      }
+      store.flushEvents();
+      expect(shown()?.threads).toEqual({});
+    });
+
+    it("stays away when it comes after the refusal, whoever listens", async () => {
+      const refuseIt = await refused();
+      const heard = vi.fn();
+      const stop = store.onAnyMachineEvent(heard);
+      refuseIt();
+      upsert(name, 9, thread("t_late", on, "Private"));
+      store.flushEvents();
+      stop();
+      expect(shown()?.threads).toEqual({});
+      expect(heard).not.toHaveBeenCalled();
+    });
+
+    it("leaves what another computer sent in the queue", async () => {
+      const refuseIt = await refused();
+      upsert("box", 9, thread("t_box", "host_box", "Of the box"));
+      upsert(name, 9, thread("t_late", on, "Private"));
+      refuseIt();
+      store.flushEvents();
+      expect(store.getState().elsewhere[BOX]?.threads.t_box?.title).toBe("Of the box");
+      expect(shown()?.threads).toEqual({});
+    });
+
+    it("stays away when a list or a queue is answered as the refusal comes", async () => {
+      const refuseIt = await refused();
+      const app = clientNamed(name);
+      const answers: Array<() => void> = [];
+      app.request = ((body: Body) =>
+        new Promise((resolve) => {
+          answers.push(() =>
+            resolve(
+              body.type === "list_threads"
+                ? { type: "threads", threads: [thread("t_late", on, "Private")] }
+                : { type: "thread_queue", queued: [], total: 0, next_offset: 0, revision: 9 },
+            ),
+          );
+        })) as never;
+      const key = name === "local" ? "local" : LAPTOP;
+      const { scopedThreadId } = await import("./machines");
+      const reads = [
+        store.retryThreadList(key),
+        store.loadThreadQueue(name === "local" ? "t_1" : scopedThreadId(key, "t_2")),
+      ];
+      expect(answers).toHaveLength(2);
+      for (const answer of answers) answer();
+      refuseIt();
+      await Promise.all(reads);
+      expect(shown()?.threads).toEqual({});
+      expect(shown()?.queues).toEqual({});
+    });
+  });
+
   it("keeps everything of a computer that says it revoked this device, out of sight, for 7 days", async () => {
     const { saveImage, loadSavedImage, replaceSavedImages, savedImageHost } = await import(
       "./cache/instance"
