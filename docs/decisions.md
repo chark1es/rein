@@ -23049,10 +23049,13 @@ conversation. Keep the existing line, retained text and message limits.
 Charge decoded bytes, including rewind history, to the 4 GiB project budget.
 Check each predecessor's session id and declared base again when reading
 its prefix. If an inherited working folder is gone, keep its messages with
-a warning when the current checkout can be verified. Discovery looks beyond a
-missing initial folder, even when the transcript itself is unchanged. Outside
-Git, keep the first usable folder as the project when visiting its descendants.
-A nested Git checkout is still a different project.
+a warning when the current checkout can be verified. Discovery looks for a
+replacement for a missing initial folder within the first 200 lines. Cache
+the preview until a missing folder returns, the chosen folder disappears or
+the transcript changes. Outside Git, keep the first usable folder as the
+project when visiting its descendants.
+A nested Git checkout is still a different project. Check the Downloads
+exclusion before treating any visit as a subfolder of the project.
 
 Use the host's optional `zstd` through the daemon's supervised process tree.
 Pass the open file on stdin and limit the decoder window and lifetime.
@@ -24193,8 +24196,11 @@ may remove its own marked Git metadata only in the initial unborn layout with no
 refs, logs or index, and an empty folder it created. Leave unmarked older partial
 clones and any folder with other entries for manual inspection. Compare remotes
 as the project list does (including non-default ports and case-sensitive paths).
-File URLs refer to distinct directories even when only a `.git` suffix differs.
-Recheck Files access after waits and before creating, initializing or registering a project.
+For local file URLs accept an optional `.git` suffix unless the two paths
+name different directories or the comparison fails.
+Keep the new folder's handle across Git initialization and verify it again
+at registration. Recheck Files access after waits and before creating,
+initializing or registering a project.
 
 Registry changes keep their arrival order. Clone cancellation has reserved capacity
 and can pass a waiting project list. Read up to four remote names concurrently,
