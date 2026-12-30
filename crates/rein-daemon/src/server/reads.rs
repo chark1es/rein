@@ -124,6 +124,7 @@ pub(super) enum Kind {
     Forge,
     Tools,
     History,
+    Recovery,
 }
 
 pub(super) struct Job<'a> {
@@ -159,6 +160,7 @@ impl<'a> Job<'a> {
                 before_seq: Some(_),
                 ..
             } => (Kind::History, None),
+            RetryDamagedThread { .. } => (Kind::Recovery, None),
             _ if handlers::forge::independent_read(body) => (Kind::Forge, None),
             _ => return None,
         };
@@ -373,6 +375,7 @@ pub(super) struct Gate {
     state: AppState,
     origin: SessionOrigin,
     scope: rein_protocol::PairScope,
+    recovery: bool,
     thread: Option<rein_protocol::ThreadId>,
     generation: watch::Receiver<()>,
     tx: ReplySender,
@@ -411,6 +414,7 @@ impl Gate {
             state: conn.state.clone(),
             origin: conn.origin.clone(),
             scope: body.required_scope(),
+            recovery: matches!(body, RetryDamagedThread { .. }),
             thread,
             generation: conn.reads.generation.subscribe(),
             tx: conn.replies(),
@@ -432,6 +436,14 @@ impl Gate {
             ));
         }
         crate::remote::authorize_scope(&self.state.devices, &self.origin, self.scope)?;
+        // The ordinary scope can survive a downgrade from full access.
+        // This runs again after reserving space for the answer.
+        if self.recovery && !crate::remote::may_recover_threads(&self.state.devices, &self.origin) {
+            return Err(ProtoError::plain(
+                ProtoErrorCode::Forbidden,
+                "Thread recovery requires full access to this computer.",
+            ));
+        }
         self.account.publish(&self.state, |result| result)
     }
 
@@ -660,6 +672,17 @@ impl Connection {
                         state.mcp.handle(request).await
                     }
                     Kind::Forge => handlers::forge::read(&state, viewer, current, body).await,
+                    Kind::Recovery => {
+                        let ClientRequest::RetryDamagedThread { thread_id } = body else {
+                            unreachable!()
+                        };
+                        state
+                            .manager
+                            .retry_damaged_thread(&thread_id)
+                            .await
+                            .map(|()| ResponseBody::Ack)
+                            .map_err(crate::threads::ManagerError::into_proto)
+                    }
                     Kind::History => {
                         let ClientRequest::GetThread {
                             ref thread_id,
@@ -843,4 +866,15 @@ mod tests {
         drop(held);
         drop(wait.await);
     }
+}
+
+#[test]
+fn a_recovery_retry_does_not_join_the_ordered_connection_queue() {
+    let request = ClientRequest::RetryDamagedThread {
+        thread_id: rein_protocol::ThreadId::new("held"),
+    };
+    assert!(matches!(
+        Job::of(&request).map(|job| job.kind),
+        Some(Kind::Recovery)
+    ));
 }
