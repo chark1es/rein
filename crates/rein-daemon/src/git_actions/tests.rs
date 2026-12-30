@@ -3551,6 +3551,47 @@ mod lock_retry_unix {
     }
 
     #[test]
+    fn a_concurrent_partial_add_during_preview_stops_the_real_add() {
+        let repo = Repo::new();
+        repo.write("a.txt", "all\n");
+        install_hook(&repo, "pre-commit", "exit 1");
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("git");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ngit \"$@\" || exit $?\ncase \" $* \" in *' add '*) if test -n \"$GIT_INDEX_FILE\"; then unset GIT_INDEX_FILE; cd '{}' || exit 1; echo partial > a.txt; git add a.txt; echo all > a.txt; fi;; esac\n",
+                repo.path().display()
+            ),
+        );
+        let error = with_git(fake, || {
+            commit_blocking(repo.path(), "Rejected", true, None)
+        })
+        .unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+        assert_eq!(repo.git(&["show", ":a.txt"]), "partial");
+        assert_eq!(repo.read("a.txt"), "all\n");
+    }
+
+    #[test]
+    fn commits_without_rejecting_hooks_only_add_once() {
+        let repo = Repo::new();
+        repo.write("a.txt", "change");
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("git");
+        let calls = tmp.path().join("calls");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ncase \" $* \" in *' add '*) echo add >> '{}';; esac\nexec git \"$@\"\n",
+                calls.display()
+            ),
+        );
+        with_git(fake, || commit_blocking(repo.path(), "Once", true, None)).unwrap();
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "add\n");
+    }
+
+    #[test]
     fn a_switch_after_staging_stops_the_initial_commit_without_a_lock_retry() {
         let repo = Repo::new();
         repo.git(&["branch", "other"]);
@@ -4261,6 +4302,7 @@ fn staging_that_lands_before_reins_own_is_kept() {
         porcelain(&repo)
     };
 
+    backup.before_add();
     backup.preview_add(repo.path(), &["add", "-A"], None, limit);
     repo.git(&["add", "-A"]);
     backup.staged();
@@ -4273,6 +4315,7 @@ fn staging_that_lands_before_reins_own_is_kept() {
 
     // Between two of rein's runs it can no longer be told apart.
     let mut backup = git::IndexBackup::take(repo.path(), limit).expect("backup");
+    backup.before_add();
     backup.preview_add(repo.path(), &["add", "a.txt"], None, limit);
     repo.git(&["add", "a.txt"]);
     backup.staged();
@@ -4299,6 +4342,7 @@ fn predicting_an_add_never_repeats_a_clean_filter() {
     let limit = Duration::from_secs(10);
     let mut backup = git::IndexBackup::take(repo.path(), limit).unwrap();
     let args = ["add", "-A", "--", "."];
+    backup.before_add();
     backup.preview_add(repo.path(), &args, None, limit);
     assert!(!repo.path().join(".git/count").exists());
     repo.git(&args);
@@ -4410,6 +4454,7 @@ fn rollback_rechecks_the_checkout_after_taking_the_lock() {
     let limit = Duration::from_secs(30);
     let mut backup = git::IndexBackup::take(repo.path(), limit).unwrap();
     repo.write("a.txt", "staged\n");
+    backup.before_add();
     backup.preview_add(repo.path(), &["add", "a.txt"], None, limit);
     repo.git(&["add", "a.txt"]);
     backup.staged();

@@ -2317,9 +2317,13 @@ fn stage_and_commit(
                 check()?;
                 crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
                 if let Some(backup) = backup.as_mut() {
-                    backup.preview_add(workspace, run, input.as_deref(), budget.read()?);
+                    backup.prepare_add(workspace, run, input.as_deref(), budget.read()?);
                 }
-                check()
+                check()?;
+                if backup.as_ref().is_some_and(|backup| !backup.unchanged()) {
+                    return Err(GitActionError::Conflict("The index changed during staging preparation. Review the new staged changes before trying again.".into()));
+                }
+                Ok(())
             };
             prepare()?;
             git_write_input(

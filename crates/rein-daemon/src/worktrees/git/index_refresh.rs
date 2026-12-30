@@ -796,6 +796,77 @@ impl IndexBackup {
         }
     }
 
+    /// Only a hook that can reject a commit justifies hashing the
+    /// worktree twice. Resolve hooks through Git, including core.hooksPath
+    /// relative to the worktree root, and allow configured hooks too.
+    fn can_reject(dir: &Path, limit: Duration) -> bool {
+        let start = Instant::now();
+        let mut settings = command(dir);
+        settings.args(["config", "--get-regexp", r"^hook\..*\.command$"]);
+        if !matches!(run_raw_command(&mut settings,limit), Ok((status,_,_)) if status.code()==Some(1))
+        {
+            return true;
+        }
+        let Some(root) = super::toplevel_within(dir, limit.saturating_sub(start.elapsed())) else {
+            return true;
+        };
+        let mut lookup = command(&root);
+        lookup.args(["rev-parse", "--path-format=absolute", "--git-path", "hooks"]);
+        let Ok((status, out, _)) =
+            run_raw_command(&mut lookup, limit.saturating_sub(start.elapsed()))
+        else {
+            return true;
+        };
+        let Ok(hooks) = path_output(out) else {
+            return true;
+        };
+        !status.success()
+            || !hooks.is_absolute()
+            || ["pre-commit", "prepare-commit-msg", "commit-msg"]
+                .iter()
+                .any(|name| match std::fs::metadata(hooks.join(name)) {
+                    Ok(meta) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            meta.permissions().mode() & 0o111 != 0
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            meta.is_file()
+                        }
+                    }
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                })
+    }
+
+    pub(crate) fn prepare_add(
+        &mut self,
+        dir: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+        limit: Duration,
+    ) {
+        let start = Instant::now();
+        self.before_add();
+        if Self::can_reject(dir, limit) {
+            self.preview_add(dir, args, input, limit.saturating_sub(start.elapsed()));
+        } else {
+            self.expected = None;
+        }
+    }
+
+    /// Immediately before the real add, also on a lock retry. An index
+    /// installed during the preview may contain a new selection of hunks.
+    pub(crate) fn unchanged(&self) -> bool {
+        !self.shared
+            && match self.staged.as_ref().or(self.before.as_ref()) {
+                Some(baseline) => Stamp::of(&baseline.0)
+                    .is_ok_and(|stamp| Stamp::of(&self.index).ok() == Some(stamp)),
+                None => matches!(self.index.try_exists(), Ok(false)),
+            }
+    }
+
     /// A post-index-change hook can stage work of its own before add
     /// returns. Predict each batch from the previous hook-free batch.
     /// A filter can be expensive or have side effects. Make it required
@@ -808,7 +879,6 @@ impl IndexBackup {
         input: Option<&[u8]>,
         limit: Duration,
     ) {
-        self.before_add();
         let predict = || -> Option<KeptIndex> {
             let copy = match &self.staged {
                 Some(_) => KeptIndex::of(&self.expected.as_ref()?.0)?,
@@ -864,11 +934,6 @@ impl IndexBackup {
             result.ok()?.0.success().then_some(copy)
         };
         self.expected = predict();
-        self.shared |= match self.staged.as_ref().or(self.before.as_ref()) {
-            Some(baseline) => !Stamp::of(&baseline.0)
-                .is_ok_and(|stamp| Stamp::of(&self.index).ok() == Some(stamp)),
-            None => !matches!(self.index.try_exists(), Ok(false)),
-        };
     }
 
     /// Called right after each `add` that succeeded.
