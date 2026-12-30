@@ -30,6 +30,7 @@ import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { frontMachine, openInIde, setView, useApp } from "@/lib/store/appStore";
+import { ownedKey, pageOwner } from "@/lib/store/pageOwner";
 import { FileDiff } from "./FileDiff";
 import type { PanelChanges } from "./usePanelChanges";
 
@@ -61,6 +62,8 @@ export function ChangesSection({
   const body = useRef<HTMLDivElement>(null);
   const machine = useApp(frontMachine);
   useKeptScroll(body, JSON.stringify(["changes", machine, thread.thread_id, ide]));
+  const owner = useApp((state) => pageOwner(frontMachine(state)));
+  const comparison = ownedKey(owner, thread.thread_id, turnId, mode);
   const { showNear } = changes;
   useEffect(() => {
     const root = body.current;
@@ -276,6 +279,7 @@ export function ChangesSection({
                     file.path in diffs ? false : changes.near.has(file.path) ? true : "later"
                   }
                   onOpen={openInIde}
+                  comparison={comparison}
                 />
               ))
             )}

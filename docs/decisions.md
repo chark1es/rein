@@ -22081,7 +22081,9 @@ That accident was also the only thing that kept the tab current.
 7. **The Files tab watches its workspace while it is on screen.** A change reads the open folder it is in,
    300 ms apart at the least and three folders at a time; a closed folder is forgotten and read when it
    opens. The last six workspaces' trees are kept in memory, shown at once and read again behind.
-8. **What is kept in memory belongs to a computer**, not to its machine key, and goes with it (ADR-321).
+8. **How far a long diff was opened is kept beside the place in the list**, for that comparison and file.
+   With the first page alone, a place further down could not be reached again.
+9. **What is kept in memory belongs to a computer**, not to its machine key, and goes with it (ADR-321).
 
 ### Consequences
 

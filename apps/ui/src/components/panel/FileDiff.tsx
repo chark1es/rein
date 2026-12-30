@@ -8,6 +8,8 @@ import { diffBaseline, diffSummary } from "@/features/ide/diffNotes";
 import { firstLines, LINE_PAGE } from "@/features/ide/diffPages";
 import { renderTokens, useDiffTokens } from "@/features/ide/highlight";
 import type { FsDiff } from "@/gen";
+import { setBounded } from "@/lib/boundedMap";
+import { dropWithOwner, isRetired } from "@/lib/store/pageOwner";
 import { cn } from "@/lib/utils";
 
 function firstHunk(rows: DiffRow[]): DiffRow[] {
@@ -48,6 +50,20 @@ function DiffSkeleton({ label, lines, later }: { label: string; lines: number; l
 }
 
 /**
+ * How many pages of a long diff were opened, by comparison and file, for as long as
+ * the app runs. The place in the stream is kept as well (`use-kept-scroll.ts`), and
+ * could not be reached again with only the first page there.
+ */
+const opened = new Map<string, number>();
+const OPENED_MAX = 200;
+dropWithOwner(opened);
+
+/** Forgets how far every diff was opened; tests share this module. */
+export function forgetOpenedDiffs(): void {
+  opened.clear();
+}
+
+/**
  * One file in the right panel's diff stream. Memoised: another file's diff
  * landing, or the thread's state changing, does not draw this one again.
  */
@@ -61,6 +77,7 @@ export const FileDiff = memo(function FileDiff({
   created = false,
   compact = false,
   bare = false,
+  comparison = null,
 }: {
   path: string;
   diff: FsDiff | null;
@@ -79,6 +96,11 @@ export const FileDiff = memo(function FileDiff({
   compact?: boolean;
   /** The phone sheet labels the file itself, so skip the sticky header. */
   bare?: boolean;
+  /**
+   * What is compared, as an `ownedKey`, where how far a long diff was opened is
+   * kept for the next visit.
+   */
+  comparison?: string | null;
 }) {
   const { t } = useTranslation(["thread", "ide"]);
   const tokens = useDiffTokens(path, diff?.before ?? null, diff?.after ?? null);
@@ -107,7 +129,15 @@ export const FileDiff = memo(function FileDiff({
       row,
     }));
   }, [diff, flat, compact]);
-  const [pages, setPages] = useState(1);
+  const place = comparison === null ? null : `${comparison}\n${path}`;
+  const pagesOf = () => (place === null ? undefined : opened.get(place)) ?? 1;
+  const [shown, setShown] = useState(() => ({ place, pages: pagesOf() }));
+  // Another comparison of the same file was opened as far as it was.
+  const pages = shown.place === place ? shown.pages : pagesOf();
+  const showMore = () => {
+    setShown({ place, pages: pages + 1 });
+    if (place !== null && !isRetired(place)) setBounded(opened, place, pages + 1, OPENED_MAX);
+  };
   const page = useMemo(
     () => firstLines(rows, ({ row }) => row.kind === "hunk", pages * LINE_PAGE),
     [rows, pages],
@@ -116,7 +146,7 @@ export const FileDiff = memo(function FileDiff({
   const expected = Math.min(
     changed === 0 ? 0 : changed + (created ? 0 : CONTEXT_LINES),
     // The preview is five rows, its hunk header among them.
-    compact ? 4 : LINE_PAGE,
+    compact ? 4 : pages * LINE_PAGE,
   );
   const split = path.lastIndexOf("/");
   const directory = split >= 0 ? path.slice(0, split + 1) : "";
@@ -186,11 +216,7 @@ export const FileDiff = memo(function FileDiff({
           )}
           {page.hidden > 0 ? (
             <div className="q-diff-more">
-              <button
-                type="button"
-                className="q-btn ghost"
-                onClick={() => setPages((count) => count + 1)}
-              >
+              <button type="button" className="q-btn ghost" onClick={showMore}>
                 {t("ide:diff.showMore", { count: page.hidden })}
               </button>
             </div>
