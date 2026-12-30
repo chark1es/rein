@@ -23898,7 +23898,9 @@ rollback the previous baseline remains for a retry. A committed receipt
 also takes precedence over any earlier snapshot still being written. Save
 the identifiers of reported approvals across a restart. A queued final
 notice gets a separate receipt until the queue releases it. Older daemons
-never see these receipts as live watches.
+never see these receipts as live watches. Relinking under another account
+retires the previous account's watches and final receipts in the link
+transaction. Restore only rows owned by the linked account.
 
 Before delivery check each part under the thread lock against its watch
 and account, including the account creation time for final notices. Check

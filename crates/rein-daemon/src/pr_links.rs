@@ -1365,8 +1365,7 @@ impl PrLinkService {
             .find(|row| row.repo == *repo && row.number == number)
             .and_then(|row| row.outcome);
         let order = self.link_order.lock().await;
-        self.journal.upsert_pr_link(&record).await?;
-        self.retire_other_accounts(&record).await?;
+        self.store_link(&record).await?;
         // The read just made is the truth about how the PR ended: a PR linked
         // after it merged is recorded as such (and so never settles the
         // thread), and a re-link of a reopened PR clears an old close.
@@ -1398,8 +1397,7 @@ impl PrLinkService {
             outcome: None,
         };
         let order = self.link_order.lock().await;
-        self.journal.upsert_pr_link(&record).await?;
-        self.retire_other_accounts(&record).await?;
+        self.store_link(&record).await?;
         drop(order);
         self.publish_thread(thread_id, None, None).await;
         Ok(())
@@ -1423,31 +1421,29 @@ impl PrLinkService {
         self.link_known(thread_id, &account_id, repo, number).await
     }
 
-    async fn retire_other_accounts(&self, record: &PrLinkRecord) -> Result<(), PrLinkError> {
-        let changed = {
-            let mut watches = self.lock_watches();
-            let before = watches.finished.len();
-            watches.finished.retain(|row| {
-                row.thread_id != record.thread_id
-                    || row.repo != record.repo
-                    || row.number != record.number
-                    || row.account_id == record.account_id
-            });
-            let mut removed = before != watches.finished.len();
-            watches.prs.retain(|key, pr| {
-                if key.repo == record.repo
-                    && key.number == record.number
-                    && key.account_id != record.account_id
-                {
-                    removed |= pr.watchers.remove(record.thread_id.as_str()).is_some();
-                }
-                !pr.watchers.is_empty()
-            });
-            removed
+    /// Under link_order. No snapshot taken before the account changed
+    /// may put its old watch or a queued final receipt back afterwards.
+    async fn store_link(&self, record: &PrLinkRecord) -> Result<(), PrLinkError> {
+        let _persist = self.persist.lock().await;
+        self.journal.upsert_pr_link(record).await?;
+        let mut watches = self.lock_watches();
+        let keep = |row: &StoredPrWatch| {
+            row.thread_id != record.thread_id
+                || row.repo != record.repo
+                || row.number != record.number
+                || row.account_id == record.account_id
         };
-        if changed {
-            self.save_watches().await?;
-        }
+        watches.finished.retain(keep);
+        watches.quarantined.retain(keep);
+        watches.prs.retain(|key, pr| {
+            if key.repo == record.repo
+                && key.number == record.number
+                && key.account_id != record.account_id
+            {
+                pr.watchers.remove(record.thread_id.as_str());
+            }
+            !pr.watchers.is_empty()
+        });
         Ok(())
     }
 
