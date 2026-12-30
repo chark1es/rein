@@ -7252,11 +7252,13 @@ export async function pinThread(threadId: ThreadId): Promise<boolean> {
  * notice for each.
  */
 async function actTogether(
-  threadIds: readonly ThreadId[],
+  given: readonly ThreadId[],
   start: (id: ThreadId, how: SendHow) => { sent: Promise<Answer>; undo?: UndoEntry },
   plan: (id: ThreadId) => PatchPlan,
   { collect = false, atOnce = BULK_AT_ONCE }: { collect?: boolean; atOnce?: number } = {},
 ): Promise<{ outcome: BulkOutcome; undos: UndoEntry[] }> {
+  // Once each: a second start would hold the thread's line at a gate nobody opens.
+  const threadIds = [...new Set(given)];
   const undos: UndoEntry[] = [];
   const started = new Map(
     threadIds.map((id) => {

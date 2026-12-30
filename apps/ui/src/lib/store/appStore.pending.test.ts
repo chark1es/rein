@@ -76,6 +76,7 @@ import {
   store,
   summaryOf,
   unpinThread,
+  unpinThreads,
   unsettleThread,
   visitThread,
 } from "./appStore";
@@ -446,6 +447,18 @@ describe("a bulk action", () => {
     void runBulkThreadAction("pin", ["a", "b"]);
     expect(section("pinned")).toEqual(["a", "b", "top"]);
   });
+});
+
+it("asks once for a thread named twice, and leaves its line open", async () => {
+  seed([row("a", { pinned: true, pinned_at: "2026-01-01T00:00:00.000Z" })]);
+  const done = unpinThreads(["a", "a"]);
+  await flush();
+  expect(kinds()).toEqual(["unpin_thread"]);
+  waiting().shift()?.answer();
+  expect(await done).toEqual(new Set(["a"]));
+  void settleThread("a");
+  await flush();
+  expect(kinds()).toEqual(["settle_thread"]);
 });
 
 describe("settle and next", () => {
