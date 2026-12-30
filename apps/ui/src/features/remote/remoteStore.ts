@@ -1313,7 +1313,9 @@ export async function refresh(): Promise<boolean> {
     if (isRefreshRefused(error)) {
       // rein-connect refused the refresh token for good: this session is
       // over, and only a new sign-in helps. Anything else (no network, a
-      // 5xx) keeps it, so a start without a network stays signed in.
+      // 5xx) keeps it, so a start without a network stays signed in. The phone's
+      // alerts are the ended account's, as at a sign-out.
+      deregisterDeviceAlertsOnSignOut();
       endLocalSession();
       await clearCredentials();
       patch({ error: { kind: "sessionEnded" } });
