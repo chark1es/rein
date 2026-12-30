@@ -1704,10 +1704,8 @@ struct Inner {
     /// must never mirror.
     #[cfg(test)]
     stop_pause: std::sync::Mutex<Option<Arc<StopPause>>>,
-    /// Pauses a force stop just before it saves the history handoff.
-    ///
-    /// Test-only: the turn being stopped can end in this window, and the
-    /// settlement can promote the next one.
+    /// Pauses a force stop after saving the handoff, or the watchdog
+    /// after it restores the handoff for a session it could not kill.
     #[cfg(test)]
     handoff_pause: std::sync::Mutex<Option<Arc<ForkPublishPause>>>,
 }
@@ -15749,10 +15747,7 @@ impl ThreadManager {
             };
             // Keep the record until the handoff is durable. A Stop, edit
             // or shutdown can save a newer row as soon as we let go.
-            let owed = record.owe_history_after_retiring();
-            if owed {
-                self.inner.save_history_handoff(&record).await;
-            }
+            let owed = self.inner.save_history_handoff(&mut record).await;
             (generation, running, dispatch, owed)
         };
         #[cfg(test)]
@@ -30502,9 +30497,7 @@ impl Inner {
         mut record: record_lock::RecordGuard<'_>,
         generation: u64,
     ) {
-        if record.owe_history_after_retiring() {
-            self.save_history_handoff(&record).await;
-        }
+        self.save_history_handoff(&mut record).await;
         let retired = record.retire_idle_session(generation);
         if record.force_stopping == Some(generation) {
             record.force_stopping = None;
@@ -30520,12 +30513,17 @@ impl Inner {
         }
     }
 
-    /// Saves a thread's meta after a force stop set its history handoff, so
-    /// a daemon restart still owes it, before any turn can clear it again.
-    async fn save_history_handoff(&self, record: &ThreadRecord) {
+    /// Arm and save a new handoff before releasing the thread to a Stop,
+    /// edit or restart. Only the caller that armed it may take it back if
+    /// the agent keeps running.
+    async fn save_history_handoff(&self, record: &mut record_lock::RecordGuard<'_>) -> bool {
+        if !record.owe_history_after_retiring() {
+            return false;
+        }
         if let Err(error) = self.journal.upsert_thread(&record.meta).await {
             tracing::warn!(thread_id = %record.meta.thread_id, %error, "force stop: could not save the history handoff");
         }
+        true
     }
 
     /// Takes back the handoff a force stop armed for a kill that did not
@@ -31147,7 +31145,7 @@ impl Inner {
         }
     }
 
-    /// Waits before a force stop's handoff save when a test installed a gate.
+    /// Waits after a handoff save when a test installed a gate.
     #[cfg(test)]
     async fn pause_handoff_save(&self) {
         let pause = self
@@ -37605,6 +37603,62 @@ mod tests {
                 manager.shutdown().await;
             }
         }
+    }
+
+    /// When Force Stop cannot kill an agent, the watchdog still has to
+    /// retire it. The person's Stop during that second handoff must stick.
+    #[tokio::test]
+    async fn a_watchdog_handoff_after_a_refused_force_stop_preserves_the_persons_stop() {
+        let (fake, gate) = FakeHarness::new()
+            .with_ignored_interrupt()
+            .with_later_completion_gate();
+        let killer = Arc::new(FakeKiller::default());
+        let (manager, thread, mut events, _workspace) =
+            unresumable_acp_thread(fake, &killer, Duration::from_millis(100)).await;
+        let turn = manager
+            .send_message(&thread, "stalled".into(), vec![])
+            .await
+            .unwrap()
+            .turn_id;
+        wait_for_running_turn(&mut events).await;
+        manager
+            .send_message(&thread, "waiting".into(), vec![])
+            .await
+            .unwrap();
+        let handle = manager.inner.handle(&thread).await.unwrap();
+        handle.lock().await.active.as_mut().unwrap().stalled = Some("silent".into());
+
+        // The initial stop arms a handoff, then takes it back because
+        // there is no process it may signal.
+        let first = Arc::new(ForkPublishPause::default());
+        *manager.inner.handoff_pause.lock().unwrap() = Some(first.clone());
+        manager.inner.end_stalled_turn(thread.clone(), turn.clone());
+        tokio::time::timeout(Duration::from_secs(5), first.appended.notified())
+            .await
+            .unwrap();
+        let watchdog = Arc::new(ForkPublishPause::default());
+        *manager.inner.handoff_pause.lock().unwrap() = Some(watchdog.clone());
+        first.resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), watchdog.appended.notified())
+            .await
+            .unwrap();
+
+        // The watchdog has restored the handoff and still owns the
+        // record. Queue a Stop ahead of the stalled turn's settlement.
+        assert!(handle.try_lock().is_err());
+        assert!(thread_row(&manager, &thread).await.handoff_pending);
+        let stop = manager.interrupt(&thread);
+        tokio::pin!(stop);
+        assert!(futures::poll!(&mut stop).is_pending());
+        watchdog.resume.notify_one();
+        stop.await.unwrap();
+        assert_eq!(settled_turn(&mut events, &turn).await, TurnStatus::Failed);
+        let row = thread_row(&manager, &thread).await;
+        assert!(row.handoff_pending && row.restart.queue_held && row.restart.stopped_at.is_some());
+        assert_eq!(row.queued.len(), 1);
+        assert!(handle.lock().await.live_session().is_none());
+        gate.release();
+        manager.shutdown().await;
     }
 
     /// A force stop picks its turn before it saves the history handoff. If
