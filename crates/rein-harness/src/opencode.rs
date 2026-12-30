@@ -2890,7 +2890,7 @@ mod tests {
                 let mut parser = lock(&parser);
                 parser.reconnected().unwrap();
                 parser.push_value(&json!({
-                    "type":"session.text.delta","data":{"assistantMessageID":"a","delta":"held"}
+                    "type":"session.text.ended","data":{"assistantMessageID":"a","text":"held"}
                 }));
                 (status, json!({}))
             })

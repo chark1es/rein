@@ -881,12 +881,14 @@ impl OpenCodeParser {
             return Vec::new();
         };
         let mut events = Vec::new();
-        if delivered.is_some() || !blocks.is_empty() {
-            events.extend(self.flush_resumed_text());
-        }
         for block in blocks {
+            events.extend(self.flush_resumed_text());
             self.messages.insert(block.message.clone());
             self.reply.push(block);
+        }
+        // Without a delivery the last block can still be in progress.
+        // Keep its tail in resumed until a full copy can fill the gap.
+        if delivered.is_some() || self.reply.last().is_some_and(|block| block.ended) {
             events.extend(self.flush_resumed_text());
         }
         self.may_have_missed_start = false;
@@ -2552,6 +2554,10 @@ mod tests {
         let cancel = |id: &str| json!({"type":"session.inbox.cancelled","data":{"inboxID":id}});
         let delta = |id: &str, text: &str| json!({"type":"session.text.delta","data":{"assistantMessageID":id,"delta":text}});
         parser.push_value(&delta("a", "held"));
+        let complete = json!({
+            "type":"session.text.ended","data":{"assistantMessageID":"a","text":"held"}
+        });
+        parser.push_value(&complete);
         assert!(matches!(
             parser.push_value(&cancel("one")).as_slice(),
             [HarnessEvent::SteerReceipt {
@@ -2567,10 +2573,7 @@ mod tests {
         assert_eq!(parser.prompt_id.as_deref(), Some("original"));
         assert_eq!(parser.turn_probe(), Some(gap));
         assert!(parser.messages.contains("a"));
-        let tail = parser.push_value(&json!({
-            "type":"session.text.ended","data":{"assistantMessageID":"a","text":"held tail"}
-        }));
-        assert!(matches!(tail.as_slice(), [HarnessEvent::TextDelta { text }] if text == " tail"));
+        assert!(parser.push_value(&complete).is_empty());
         let next = parser.push_value(&delta("b", "live"));
         assert!(matches!(next.as_slice(), [HarnessEvent::TextDelta { text }] if text == "live"));
     }
