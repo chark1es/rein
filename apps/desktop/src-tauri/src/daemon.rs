@@ -149,15 +149,39 @@ struct LateAnswer {
     changed: bool,
 }
 
-/// fnm puts a different symlink on PATH in each shell. Keep the actual
-/// answer for launches, but compare the other folders in search order.
-fn stable_path(path: &str) -> impl Iterator<Item = &str> {
-    path.split(':').filter(|entry| {
+#[derive(PartialEq, Eq)]
+enum PathEntry<'a> {
+    Directory(&'a str),
+    Fnm,
+}
+
+/// fnm gives each shell a new symlink. Its name can change without
+/// changing where Node appears in the search order. A dangling link
+/// contributes nothing. Keep the actual paths for launches.
+fn stable_path(path: &str) -> impl Iterator<Item = PathEntry<'_>> {
+    path.split(':').filter_map(|entry| {
         let mut parts = entry.trim_end_matches('/').rsplit('/');
-        !(parts.next() == Some("bin")
+        if parts.next() == Some("bin")
             && parts.next().is_some_and(|id| !id.is_empty())
-            && parts.next() == Some("fnm_multishells"))
+            && parts.next() == Some("fnm_multishells")
+        {
+            std::path::Path::new(entry)
+                .is_dir()
+                .then_some(PathEntry::Fnm)
+        } else {
+            Some(PathEntry::Directory(entry))
+        }
     })
+}
+
+fn agent_socket_exists(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket())
+    }
+    #[cfg(not(unix))]
+    std::path::Path::new(path).exists()
 }
 
 fn login_env_changed(used: &[(String, String)], fresh: &[(String, String)]) -> bool {
@@ -181,9 +205,13 @@ fn login_env_changed(used: &[(String, String)], fresh: &[(String, String)]) -> b
             return true;
         }
     }
+    // Keep an existing agent. A new name that has no socket cannot
+    // repair a missing one and may change on every shell invocation.
     let socket = value(used, "SSH_AUTH_SOCK");
-    socket != value(fresh, "SSH_AUTH_SOCK")
-        && !socket.is_some_and(|path| std::path::Path::new(path).exists())
+    let replacement = value(fresh, "SSH_AUTH_SOCK");
+    socket != replacement
+        && !socket.is_some_and(agent_socket_exists)
+        && replacement.is_none_or(agent_socket_exists)
 }
 
 /// AppImage mount points are private to one run. Clean older saved answers
@@ -2146,17 +2174,23 @@ mod tests {
         assert!(lock(&login.refresh).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_new_fnm_shell_keeps_the_daemon_and_saves_the_new_path() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("login-env");
-        let old = "/run/fnm_multishells/123/bin:/rein-test/bin";
-        let new = "/run/fnm_multishells/456/bin:/rein-test/bin";
-        login_session(&file, vec![Ok(old)]);
-        let (first, late, _) = login_session(&file, vec![Ok(new)]);
+        let shell_path = |id| {
+            let bin = dir.path().join(format!("fnm_multishells/{id}/bin"));
+            std::fs::create_dir_all(&bin).unwrap();
+            format!("{}:/rein-test/bin", bin.display())
+        };
+        let old = shell_path(123);
+        let new = shell_path(456);
+        login_session(&file, vec![Ok(&old)]);
+        let (first, late, _) = login_session(&file, vec![Ok(&new)]);
         let late = late.unwrap();
         assert!(!late.changed);
-        assert!(path_of(&late.vars).starts_with(new));
+        assert!(path_of(&late.vars).starts_with(&new));
         let login = LoginEnv::default();
         let mut child = SidecarEnv {
             received: first,
@@ -2165,8 +2199,43 @@ mod tests {
         *lock(&login.refresh) = Some(late.vars);
         assert!(!child.needs_restart(&login, true));
         let (saved, late, _) = login_session(&file, vec![Ok("/new/tool:/rein-test/bin")]);
-        assert!(path_of(&saved).starts_with(new));
+        assert!(path_of(&saved).starts_with(&new));
         assert!(late.unwrap().changed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adding_moving_losing_or_repairing_fnm_changes_the_search_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("login-env");
+        let root = dir.path().join("fnm_multishells");
+        let bin = root.join("123/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), root.join("456")).unwrap();
+        let plain = "/rein-test/bin";
+        let working = format!("{}:{plain}", bin.display());
+        let moved = format!("{plain}:{}", bin.display());
+        let dead = format!("{}/456/bin:{plain}", root.display());
+        for (old, new, changed) in [
+            (plain, working.as_str(), true),
+            (working.as_str(), moved.as_str(), true),
+            (working.as_str(), plain, true),
+            (dead.as_str(), working.as_str(), true),
+            (working.as_str(), dead.as_str(), true),
+            (dead.as_str(), plain, false),
+        ] {
+            login_session(&file, vec![Ok(old)]);
+            let (received, late, _) = login_session(&file, vec![Ok(new)]);
+            let late = late.unwrap();
+            assert_eq!(late.changed, changed, "{old} -> {new}");
+            let login = LoginEnv::default();
+            *lock(&login.refresh) = Some(late.vars);
+            let mut child = SidecarEnv {
+                received,
+                ready: true,
+            };
+            assert_eq!(child.needs_restart(&login, true), changed, "{old} -> {new}");
+        }
     }
 
     #[cfg(unix)]
@@ -2176,14 +2245,21 @@ mod tests {
         let path = dir.path().join("old");
         let _agent = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let old = vec![("SSH_AUTH_SOCK".into(), path.to_str().unwrap().to_owned())];
-        let mut new = vec![("SSH_AUTH_SOCK".into(), "/new/agent".into())];
+        let next = dir.path().join("new");
+        let _next_agent = std::os::unix::net::UnixListener::bind(&next).unwrap();
+        let mut new = vec![("SSH_AUTH_SOCK".into(), next.to_str().unwrap().to_owned())];
         assert!(!login_env_changed(&old, &new));
         new.push(("SSL_CERT_FILE".into(), "/new/ca".into()));
         assert!(login_env_changed(&old, &new));
         new.pop();
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(&path).unwrap();
         assert!(login_env_changed(&old, &new));
         assert!(login_env_changed(&[], &new));
+        std::fs::write(&path, b"").unwrap();
+        assert!(login_env_changed(&old, &new), "the old path is now a file");
+        std::fs::remove_file(next).unwrap();
+        assert!(!login_env_changed(&old, &new));
+        assert!(!login_env_changed(&[], &new));
     }
 
     #[test]
