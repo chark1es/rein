@@ -425,7 +425,7 @@ impl Connection {
                                 since_seq,
                                 before_seq,
                                 tail_turns,
-                                limit.map(|_| (THREAD_PAGE_EVENTS, THREAD_PAGE_BYTES)),
+                                Some((THREAD_PAGE_EVENTS, THREAD_PAGE_BYTES)),
                                 skip_summaries,
                             )
                             .await;

@@ -9336,6 +9336,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn earlier_pages_on_loopback_continue_from_the_last_returned_event() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let mut since_seq = state.manager.journal_head().await.unwrap();
+        state
+            .manager
+            .append_wire_only(&thread_id, filler(&thread_id, 6, THREAD_PAGE_BYTES / 2))
+            .await
+            .unwrap();
+        let before = state.manager.journal_head().await.unwrap() + 1;
+        let (mut connection, mut rx) = replay_connection(&state, 8);
+        assert!(connection.frame_limit().is_none());
+        let mut pages = 0;
+        loop {
+            let body = ClientRequest::GetThread {
+                thread_id: thread_id.clone(),
+                since_seq,
+                before_seq: Some(before),
+                tail_turns: None,
+                skip_summaries: false,
+            };
+            let frame = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
+            assert!(connection.handle_frame(&frame).await.is_none());
+            let Some(Outbound::Reply { text, .. }) = within("history page", rx.recv()).await else {
+                panic!("no page")
+            };
+            let ServerFrame::Response {
+                result:
+                    Ok(ResponseBody::Thread {
+                        events,
+                        more,
+                        next_seq,
+                        ..
+                    }),
+                ..
+            } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("bad page")
+            };
+            assert!(next_seq > since_seq);
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.seq > since_seq && event.seq <= next_seq)
+            );
+            pages += 1;
+            since_seq = next_seq;
+            if !more {
+                break;
+            }
+        }
+        assert!(pages > 1);
+        assert_eq!(since_seq, before - 1);
+    }
+
+    #[tokio::test]
     async fn a_gap_heavier_than_the_byte_cap_asks_for_a_snapshot() {
         let (_data, state, thread_id) = replay_fixture().await;
         let size = 1024 * 1024;
