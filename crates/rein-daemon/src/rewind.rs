@@ -478,6 +478,10 @@ impl RestoreRecord {
 #[derive(Debug, Serialize, Deserialize)]
 struct RestoreRecordEntry {
     path: String,
+    /// One random name for each direction, durable before either write.
+    /// A UUID cannot redirect cleanup to another directory.
+    #[serde(default)]
+    stage: Option<uuid::Uuid>,
     backup: BackupRecord,
     /// A legacy journal proves only the original state. Never overwrite
     /// something else on the assumption that this restore wrote it.
@@ -795,7 +799,14 @@ fn apply_op(prepared: &PreparedRestore, index: usize, changed: &mut bool) -> Res
             return Ok(());
         }
     };
-    replace(&op.absolute, replacement, original, changed)
+    replace(
+        &op.absolute,
+        entry.stage,
+        false,
+        replacement,
+        original,
+        changed,
+    )
 }
 
 /// Removes the restore journal after the cut committed.
@@ -975,6 +986,10 @@ pub(crate) fn recover_while_open(
                 pending.workspace().display()
             ));
         }
+        for entry in &pending.record.entries {
+            check()?;
+            clean_stages(&pending.record, entry)?;
+        }
         rollback_record(store, &pending.record, &check)?;
     }
     check()?;
@@ -1045,6 +1060,7 @@ fn write_record(
         };
         entries.push(RestoreRecordEntry {
             path: ops[index].path.clone(),
+            stage: Some(uuid::Uuid::now_v7()),
             applied: Some(applied),
             backup,
         });
@@ -1184,6 +1200,8 @@ fn rollback_record(
                 let mode = mode.unwrap_or(if *executable { 0o755 } else { 0o644 });
                 replace(
                     &absolute,
+                    entry.stage,
+                    true,
                     Replacement::File(&bytes, mode),
                     still_applied,
                     &mut false,
@@ -1193,6 +1211,8 @@ fn rollback_record(
             BackupRecord::Symlink { target } => {
                 replace(
                     &absolute,
+                    entry.stage,
+                    true,
                     Replacement::Link(Path::new(target)),
                     still_applied,
                     &mut false,
@@ -1385,8 +1405,7 @@ fn restored_mode(_: Option<u32>, _: bool) -> u32 {
 fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(path)
         .map_err(|error| format!("could not write {}: {error}", path.display()))?;
     file.write_all(bytes)
@@ -1399,10 +1418,52 @@ enum Replacement<'a> {
     Link(&'a Path),
 }
 
+fn stage_path(path: &Path, id: uuid::Uuid, rollback: bool) -> PathBuf {
+    let direction = if rollback { "rollback" } else { "apply" };
+    path.with_file_name(format!(".rein-restore-{id}-{direction}.tmp"))
+}
+
+/// Never glob a checkout for temporary files. Only the exact journaled
+/// sibling with the recorded contents or symlink target can be ours.
+fn clean_stages(record: &RestoreRecord, entry: &RestoreRecordEntry) -> Result<(), String> {
+    let Some(id) = entry.stage else {
+        return Ok(());
+    };
+    let target = record
+        .base()
+        .join(normalize_relative(&entry.path).map_err(|error| error.to_string())?);
+    for rollback in [false, true] {
+        let staged = stage_path(&target, id, rollback);
+        if staged == target {
+            return Err("invalid staging name in restore journal".into());
+        }
+        preflight_recorded_target(Path::new(&record.workspace), &staged, &entry.path)?;
+        if staged
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        // A person's change to the staged file is never cleanup authority.
+        if matches!(
+            (
+                rollback,
+                rollback_path(record.base(), staged.clone(), entry)
+            ),
+            (true, Ok(None)) | (false, Ok(Some(_)))
+        ) {
+            remove_file_durable(&staged)?;
+        }
+    }
+    Ok(())
+}
+
 /// Both directions of a restore must leave either the original or applied
 /// state at the journaled path, even during a failed write or a power loss.
 fn replace(
     path: &Path,
+    stage: Option<uuid::Uuid>,
+    rollback: bool,
     replacement: Replacement<'_>,
     still_needed: impl FnOnce() -> Result<bool, String>,
     changed: &mut bool,
@@ -1411,7 +1472,7 @@ fn replace(
         .parent()
         .ok_or_else(|| format!("{} has no parent folder", path.display()))?;
     create_dir_all_durable(parent)?;
-    let staged = parent.join(format!(".rein-restore-{}.tmp", uuid::Uuid::now_v7()));
+    let staged = stage_path(path, stage.unwrap_or_else(uuid::Uuid::now_v7), rollback);
     // Only clean up an entry we created. A collision must never remove
     // somebody else's file, or allow us to write through their link.
     let ready = match replacement {
@@ -1593,6 +1654,8 @@ fn rollback(prepared: &PreparedRestore, count: usize) -> Result<(), String> {
             Ok(Some(_)) => match backup {
                 Backup::File { bytes, mode } => replace(
                     path,
+                    entry.stage,
+                    true,
                     Replacement::File(bytes, *mode),
                     still_applied,
                     &mut false,
@@ -1602,9 +1665,14 @@ fn rollback(prepared: &PreparedRestore, count: usize) -> Result<(), String> {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     Err(error) => Err(format!("could not inspect {}: {error}", path.display())),
                 },
-                Backup::Symlink(target) => {
-                    replace(path, Replacement::Link(target), still_applied, &mut false)
-                }
+                Backup::Symlink(target) => replace(
+                    path,
+                    entry.stage,
+                    true,
+                    Replacement::Link(target),
+                    still_applied,
+                    &mut false,
+                ),
             },
         };
         if let Err(error) = restored
@@ -2433,6 +2501,31 @@ mod tests {
             vec![restore_id],
             "the journal is kept until its rollback is on disk"
         );
+    }
+
+    #[test]
+    fn recovery_cleans_only_the_recorded_staging_files_in_either_direction() {
+        for rollback in [false, true] {
+            let fixture = Fixture::new(&[("a.txt", "before")]);
+            fixture.checkpoint("turn_1");
+            write(&fixture.repo, "a.txt", "after");
+            let prepared = fixture.prepare(&["turn_1"]).unwrap();
+            if rollback {
+                apply_restore(&prepared).unwrap();
+            }
+            let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+            let path = fixture.repo.join("a.txt");
+            let id = pending.record.entries[0].stage.unwrap();
+            let abandoned = stage_path(&path, id, rollback);
+            fs::copy(&path, &abandoned).unwrap();
+            fs::write(&abandoned, if rollback { "after" } else { "before" }).unwrap();
+            let edited = stage_path(&path, id, !rollback);
+            fs::write(&edited, "unrelated edit").unwrap();
+            recover_restore(&fixture.store, &pending, false).unwrap();
+            assert!(!abandoned.exists());
+            assert_eq!(fs::read_to_string(edited).unwrap(), "unrelated edit");
+            assert_eq!(read(&fixture.repo, "a.txt"), "after");
+        }
     }
 
     #[test]

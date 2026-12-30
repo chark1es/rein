@@ -354,7 +354,15 @@ impl SnapshotStore {
         let mut report = PruneReport::default();
         let dir = self.restores_dir();
         let journals = fs::read_dir(&dir)
-            .map(|mut entries| entries.next().is_some())
+            .map(|mut entries| {
+                entries.any(|entry| {
+                    // Match rewind::pending_journals. An unreadable inventory
+                    // remains a hold, unlike a temporary or retired journal.
+                    entry.map_or(true, |entry| {
+                        entry.path().extension().is_some_and(|ext| ext == "json")
+                    })
+                })
+            })
             .unwrap_or_else(|error| {
                 // A dangling link can point at an unavailable inventory.
                 // Only a missing directory means there is nothing to keep.
@@ -2081,6 +2089,10 @@ mod tests {
             fs::remove_file(store.restores_dir()).unwrap();
         }
 
+        fs::create_dir_all(store.restores_dir()).unwrap();
+        for name in ["r1.th_1.json.tmp", "r2.th_1.json.aside", ".DS_Store"] {
+            fs::write(store.restores_dir().join(name), "{}").unwrap();
+        }
         // Past the age cap the turn goes. Its blob was written just now, so
         // the grace keeps it for a later prune.
         let report = store.prune(
