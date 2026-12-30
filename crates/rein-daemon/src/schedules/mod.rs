@@ -708,6 +708,7 @@ impl ScheduleService {
             .cloned()
             .ok_or_else(|| ScheduleServiceError::NotFound(task_id.clone()))?;
         task.enabled = enabled;
+        task.once_retry = task.once_retry.map(|(due, _)| (due, 0));
         task.updated_at = revision(task.updated_at, now);
         if enabled && !task.schedule.is_webhook() {
             if task.once_consumed && matches!(task.schedule, ScheduleSpec::Once { .. }) {
@@ -715,7 +716,10 @@ impl ScheduleService {
                     "This once task has already run and cannot run again.".into(),
                 ));
             }
-            task.next_run_at = self.advance(&task, now)?;
+            task.next_run_at = match task.once_retry {
+                Some((due, _)) => Some(due),
+                None => self.advance(&task, now)?,
+            };
             if task.next_run_at.is_none() && matches!(task.schedule, ScheduleSpec::Once { .. }) {
                 return Err(ScheduleServiceError::Invalid(
                     "This once task has already passed its date and cannot run again.".into(),
@@ -2544,6 +2548,17 @@ impl ScheduleService {
             retry_revision =
                 dispatch::refund_failed(self.inner.journal.as_ref(), &mut candidate, key).await?;
             if retry_revision.is_some() {
+                // Once the next wait would be an hour, ask the person to
+                // resume explicitly. Only count failures to start a prompt.
+                if candidate.enabled
+                    && candidate.once_retry.is_some_and(|(_, count)| {
+                        backoff_for(count).num_seconds() >= RETRY_CAP_SECS
+                    })
+                {
+                    candidate.enabled = false;
+                    candidate.next_run_at = None;
+                    candidate.updated_at = revision(candidate.updated_at, self.inner.clock.now());
+                }
                 refunded = Some(candidate);
             }
         }
@@ -2775,13 +2790,17 @@ impl ScheduleService {
             .filter(|slot| once_slot.as_deref() == Some(slot.as_str()));
         let once_consumed = once_consumed_slot.is_some();
         let schedule_is_webhook = draft.schedule.is_webhook();
+        let same_once = existing.filter(|task| {
+            once_slot.is_some() && task.schedule == draft.schedule && task.timezone == timezone
+        });
+        let once_retry = same_once
+            .and_then(|task| task.once_retry)
+            .map(|(due, _)| (due, 0));
         let computed_next = if schedule_is_webhook || once_consumed {
             None
-        } else if let Some(due) = existing
-            .filter(|task| {
-                once_slot.is_some() && task.schedule == draft.schedule && task.timezone == timezone
-            })
+        } else if let Some(due) = same_once
             .and_then(|task| task.next_run_at)
+            .or_else(|| once_retry.map(|(due, _)| due))
         {
             // Editing a failed prompt must not invalidate its original
             // reservation just because that instant is now in the past.
@@ -2826,6 +2845,7 @@ impl ScheduleService {
             webhook_path,
             once_consumed,
             once_consumed_slot,
+            once_retry,
             next_run_at,
             last_run: existing.and_then(|task| task.last_run.clone()),
             created_at,

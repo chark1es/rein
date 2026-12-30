@@ -4013,8 +4013,34 @@ async fn a_paused_wakeup_recovers_its_slot_when_the_failure_is_saved() {
     let paused = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
     assert!(!paused.once_consumed);
     assert!(paused.next_run_at.is_none());
-    let resumed = f.service.set_enabled(&task.task_id, true).await.unwrap();
+    f.clock.advance(chrono::Duration::minutes(20));
+    let restarted = reopen_dispatch(&f).await;
+    let resumed = restarted.set_enabled(&task.task_id, true).await.unwrap();
     assert_eq!(resumed.next_run_at, task.next_run_at);
+}
+
+#[tokio::test]
+async fn a_repeatedly_failed_once_prompt_pauses_before_the_hourly_retry() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let thread = a_finished_thread(&f).await;
+    let task = wakeup_for(&f, &thread, 10).await;
+    f.clock.advance(chrono::Duration::minutes(11));
+    for attempt in 1..=8 {
+        f.manager.fail_next_append("cannot accept this prompt");
+        f.service.run_due_settled().await;
+        let saved = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+        assert_eq!(saved.enabled, attempt < 8);
+        assert!(!saved.once_consumed);
+        f.clock.advance(backoff_for(attempt));
+    }
+    assert!(f.service.next_due().await.is_none());
+    assert!(f.service.wakeups_for(&thread).is_empty());
+    let restarted = reopen_dispatch(&f).await;
+    restarted.run_due_settled().await;
+    assert_eq!(restarted.runs(&task.task_id).await.unwrap().len(), 8);
+    let resumed = restarted.set_enabled(&task.task_id, true).await.unwrap();
+    assert_eq!(resumed.next_run_at, task.next_run_at);
+    assert_eq!(resumed.once_retry, task.next_run_at.map(|due| (due, 0)));
 }
 
 #[tokio::test]
