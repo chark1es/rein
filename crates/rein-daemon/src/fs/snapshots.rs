@@ -364,7 +364,8 @@ impl SnapshotStore {
                     if name.as_encoded_bytes().ends_with(b".json.aside") {
                         // A retired journal can own the last copy of someone's
                         // edits. An unreadable one may name any blob.
-                        complete &= crate::rewind::keep_retired_blobs(&path, &mut referenced);
+                        complete &= entry.file_type().is_ok_and(|kind| kind.is_file())
+                            && crate::rewind::keep_retired_blobs(&path, &mut referenced);
                     }
                     path.extension().is_some_and(|ext| ext == "json")
                 })

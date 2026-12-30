@@ -1482,12 +1482,14 @@ fn clean_stages(record: &RestoreRecord, entry: &RestoreRecordEntry) -> Result<bo
     let target = record
         .base()
         .join(normalize_relative(&entry.path).map_err(|error| error.to_string())?);
+    // Check the shared parents using the destination. An unrelated
+    // directory occupying a staging name is just another collision.
+    preflight_recorded_target(Path::new(&record.workspace), &target, &entry.path)?;
     for rollback in [false, true] {
         let staged = stage_path(&target, id, rollback);
         if staged == target {
             return Err("invalid staging name in restore journal".into());
         }
-        preflight_recorded_target(Path::new(&record.workspace), &staged, &entry.path)?;
         if staged
             .symlink_metadata()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -2611,6 +2613,22 @@ mod tests {
         assert!(error.contains("verify the mode"), "{error}");
         assert_eq!(read(&fixture.repo, "a.txt"), "after");
         assert!(!prepared.unresolved());
+    }
+
+    #[test]
+    fn a_folder_occupying_a_stage_name_is_left_alone() {
+        let fixture = Fixture::new(&[("a.txt", "before")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        apply_restore(&prepared).unwrap();
+        let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        let id = pending.record.entries[0].stage.unwrap();
+        let occupied = stage_path(&fixture.repo.join("a.txt"), id, true);
+        fs::create_dir(&occupied).unwrap();
+        recover_restore(&fixture.store, &pending, false).unwrap();
+        assert!(occupied.is_dir());
+        assert_eq!(read(&fixture.repo, "a.txt"), "after");
     }
 
     #[test]
