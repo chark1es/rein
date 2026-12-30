@@ -8985,6 +8985,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linked_reads_recheck_accounts_before_publishing() {
+        let (_data, mut state, thread_id) = replay_fixture().await;
+        let (_server, _dir, forge, _repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let (conn, _rx) = replay_connection(&state, 4);
+        let gates = [
+            ClientRequest::ListThreadPullRequests {
+                thread_id: thread_id.clone(),
+            },
+            ClientRequest::ListThreadIssues { thread_id },
+        ]
+        .map(|request| reads::Gate::new(&conn, &request).unwrap());
+        for gate in &gates {
+            gate.ready().await.unwrap();
+        }
+        state.forge.remove_account("acct_pr").unwrap();
+        for gate in &gates {
+            assert!(gate.ready().await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn push_and_open_pr_keep_the_grant_but_lose_the_reply_on_disconnect() {
         let (_data, mut state, thread_id) = replay_fixture().await;
         let (_server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;

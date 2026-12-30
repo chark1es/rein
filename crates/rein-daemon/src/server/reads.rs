@@ -512,6 +512,8 @@ impl Gate {
             | GenerateGitCommitMessage { thread_id, .. }
             | GeneratePullRequestText { thread_id, .. }
             | ForgeOpenPr { thread_id, .. }
+            | ListThreadPullRequests { thread_id }
+            | ListThreadIssues { thread_id }
             | GetThread { thread_id, .. }
             | FsTurnChanges { thread_id, .. }
             | FsDiff {
@@ -1319,4 +1321,21 @@ fn a_recovery_retry_does_not_join_the_ordered_connection_queue() {
         Job::of(&request).map(|job| job.kind),
         Some(Kind::Recovery)
     ));
+}
+
+#[test]
+fn linked_lists_use_the_bounded_forge_readers() {
+    let thread_id = rein_protocol::ThreadId::new("linked");
+    for request in [
+        ClientRequest::ListThreadPullRequests {
+            thread_id: thread_id.clone(),
+        },
+        ClientRequest::ListThreadIssues { thread_id },
+    ] {
+        assert!(matches!(
+            Job::of(&request).map(|job| job.kind),
+            Some(Kind::Forge)
+        ));
+        assert!(!durable_write(&request));
+    }
 }
