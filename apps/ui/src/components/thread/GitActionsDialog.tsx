@@ -401,60 +401,45 @@ export function GitActionsDialog({
             </DialogDescription>
           </DialogHeader>
           <DialogBody>
-            {loading && status === null ? (
-              <LoadingState label={t("git.reading")} bodyClassName="q-git-status">
-                <div className="q-git-meta">
-                  <Skeleton width={52} height={9} style={{ marginBlock: 4 }} />
-                  <Skeleton width={52} height={9} />
-                </div>
-                <div className="q-git-changes">
-                  {["38%", "54%", "30%"].map((width) => (
-                    <div key={width} className="q-git-changes-row">
-                      <Skeleton width={72} height={10} style={{ marginBlock: 3 }} />
-                      <Skeleton width={width} height={9} />
-                    </div>
-                  ))}
-                </div>
-              </LoadingState>
-            ) : null}
-
-            {status ? (
-              <div className="q-git-status">
-                <div className="q-git-meta">
-                  {status.operation ? (
-                    <span className="q-badge">
-                      {t("git.operation", { operation: status.operation.replace("_", "-") })}
+            {/* One box in every state, as tall before the answer as after it, so the
+                message and the buttons under it never move. The files scroll in it. */}
+            <div className="q-git-status">
+              <div className="q-git-meta">
+                {status?.operation ? (
+                  <span className="q-badge">
+                    {t("git.operation", { operation: status.operation.replace("_", "-") })}
+                  </span>
+                ) : null}
+                {status?.upstream ? (
+                  <>
+                    <span className="q-mono">
+                      <ArrowUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                      {t("git.ahead", { count: status.ahead })}
                     </span>
-                  ) : null}
-                  {status.upstream ? (
-                    <>
-                      <span className="q-mono">
-                        <ArrowUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                        {t("git.ahead", { count: status.ahead })}
-                      </span>
-                      <span className="q-mono">
-                        <ArrowDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                        {t("git.behind", { count: status.behind })}
-                      </span>
-                    </>
-                  ) : null}
-                  <span className="grow" />
-                  <Tip label={t("common:refresh")}>
-                    <button
-                      type="button"
-                      className="q-ibtn"
-                      aria-label={t("git.refresh")}
-                      onClick={() => void refresh()}
-                      disabled={loading}
-                    >
-                      <RefreshCwIcon
-                        className={cn("q-icon s14", loading && "q-spin")}
-                        strokeWidth={1.5}
-                        aria-hidden
-                      />
-                    </button>
-                  </Tip>
-                </div>
+                    <span className="q-mono">
+                      <ArrowDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                      {t("git.behind", { count: status.behind })}
+                    </span>
+                  </>
+                ) : null}
+                <span className="grow" />
+                <Tip label={t("common:refresh")}>
+                  <button
+                    type="button"
+                    className="q-ibtn"
+                    aria-label={t("git.refresh")}
+                    onClick={() => void refresh()}
+                    disabled={loading}
+                  >
+                    <RefreshCwIcon
+                      className={cn("q-icon s14", loading && "q-spin")}
+                      strokeWidth={1.5}
+                      aria-hidden
+                    />
+                  </button>
+                </Tip>
+              </div>
+              {status ? (
                 <div className="q-git-changes">
                   <ChangeSet
                     label={t("git.staged")}
@@ -478,20 +463,29 @@ export function GitActionsDialog({
                     choice={choice(includeUnstaged)}
                   />
                 </div>
-                {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
-                {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
-                {unchosen !== null ? (
-                  <p className="q-git-note" role="status">
-                    {t("git.unchosen", { path: unchosen })}
-                  </p>
-                ) : null}
-                {selection && selection.whole.length > 0 ? (
-                  <p className="q-git-note">
-                    {t("git.takesWhole", { count: selection.whole.length })}
-                  </p>
-                ) : null}
-              </div>
-            ) : null}
+              ) : loading ? (
+                <LoadingState label={t("git.reading")} bodyClassName="q-git-changes">
+                  {["38%", "54%", "30%"].map((width) => (
+                    <div key={width} className="q-git-changes-row">
+                      <Skeleton width={72} height={10} style={{ marginBlock: 3 }} />
+                      <Skeleton width={width} height={9} />
+                    </div>
+                  ))}
+                </LoadingState>
+              ) : null}
+              {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
+              {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
+              {unchosen !== null ? (
+                <p className="q-git-note" role="status">
+                  {t("git.unchosen", { path: unchosen })}
+                </p>
+              ) : null}
+              {selection && selection.whole.length > 0 ? (
+                <p className="q-git-note">
+                  {t("git.takesWhole", { count: selection.whole.length })}
+                </p>
+              ) : null}
+            </div>
 
             <div className="q-field q-field-block">
               <div className="t q-git-label">
