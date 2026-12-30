@@ -93,6 +93,7 @@ pub(super) struct ReservedRun {
     // None means an older or unreadable identity. Some(None) is a run
     // known to have no local idempotency key.
     pub request: Option<Option<String>>,
+    pub alternate_request: Option<String>,
 }
 
 impl StoredRecord {
@@ -114,16 +115,17 @@ pub struct SubagentStore {
     pool: SqlitePool,
 }
 
+fn local_request(record: &StoredRecord) -> Option<&str> {
+    record
+        .view
+        .launch
+        .request_id
+        .as_deref()
+        .filter(|_| record.origin.is_none())
+}
+
 fn request_json(record: &StoredRecord) -> String {
-    serde_json::to_string(
-        &record
-            .view
-            .launch
-            .request_id
-            .as_deref()
-            .filter(|_| record.origin.is_none()),
-    )
-    .expect("optional string")
+    serde_json::to_string(&local_request(record)).expect("optional string")
 }
 
 impl SubagentStore {
@@ -259,14 +261,25 @@ impl SubagentStore {
             let child = row.try_get::<Option<&str>, _>("child_thread_id").ok();
             let json = row.try_get::<&str, _>("record_json").ok();
             let record = json.and_then(|json| serde_json::from_str::<StoredRecord>(json).ok());
+            // Only SQL NULL predates the independent key. JSON null is
+            // affirmative evidence that there was no local request id.
+            let stored = row.try_get::<Option<&str>, _>("request_json");
+            let legacy = matches!(stored, Ok(None));
+            let request = stored
+                .ok()
+                .flatten()
+                .and_then(|encoded| serde_json::from_str::<Option<String>>(encoded).ok());
             match record {
                 Some(record)
-                    if Some(record.view.subagent_id.as_str()) == id
+                    if (legacy
+                        || request.as_ref().map(|r| r.as_deref())
+                            == Some(local_request(&record)))
+                        && Some(record.view.subagent_id.as_str()) == id
                         && Some(record.view.parent_thread_id.as_str()) == parent
                         && Some(record.view.child_thread_id.as_ref().map(ThreadId::as_str))
                             == child =>
                 {
-                    if matches!(row.try_get::<Option<&str>, _>("request_json"), Ok(None)) {
+                    if legacy {
                         sqlx::query("UPDATE daemon_subagents SET request_json=? WHERE subagent_id=? AND request_json IS NULL AND record_json=?")
                             .bind(request_json(&record)).bind(id).bind(json).execute(&self.pool).await?;
                     }
@@ -277,11 +290,12 @@ impl SubagentStore {
                     // hold only. It never authorises a launch or a repair write.
                     let view = record.as_ref().map(|record| &record.view);
                     tracing::warn!(?id, "reserving an unreadable subagent record");
-                    reserved.push(ReservedRun {
-                        request: row
-                            .try_get::<&str, _>("request_json")
-                            .ok()
-                            .and_then(|encoded| serde_json::from_str(encoded).ok()),
+                    let held = ReservedRun {
+                        alternate_request: record
+                            .as_ref()
+                            .and_then(local_request)
+                            .map(str::to_owned),
+                        request,
                         id: id
                             .or_else(|| view.map(|v| v.subagent_id.as_str()))
                             .map(str::to_owned),
@@ -291,7 +305,22 @@ impl SubagentStore {
                         child: child
                             .map(|id| id.map(ThreadId::new))
                             .unwrap_or_else(|| view.and_then(|v| v.child_thread_id.clone())),
-                    });
+                    };
+                    // Either copy could identify the real child and owner.
+                    if let Some(view) = view
+                        && (held.id.as_deref() != Some(view.subagent_id.as_str())
+                            || held.parent.as_ref() != Some(&view.parent_thread_id)
+                            || held.child != view.child_thread_id)
+                    {
+                        reserved.push(ReservedRun {
+                            id: Some(view.subagent_id.as_str().to_owned()),
+                            parent: Some(view.parent_thread_id.clone()),
+                            child: view.child_thread_id.clone(),
+                            request: held.request.clone(),
+                            alternate_request: held.alternate_request.clone(),
+                        });
+                    }
+                    reserved.push(held);
                 }
             }
         }
@@ -446,6 +475,22 @@ mod tests {
             store.upsert(&loaded[0]).await.unwrap();
         }
         store.remove("sa_2").await.unwrap();
+        for bad in [r#""different""#, "null", "{"] {
+            sqlx::query("UPDATE daemon_subagents SET request_json=?")
+                .bind(bad)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            let mut held = Vec::new();
+            assert!(store.restore(&mut held).await.unwrap().is_empty());
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].alternate_request.as_deref(), Some("repeat"));
+            assert_eq!(
+                held[0].request,
+                serde_json::from_str::<Option<String>>(bad).ok()
+            );
+        }
+        store.upsert(&loaded[0]).await.unwrap();
         // A decodable record is just as dangerous when its view names
         // another child: terminal peer cleanup would discard that prompt.
         for parent_changed in [true, false] {
@@ -462,10 +507,12 @@ mod tests {
                 .unwrap();
             let mut held = Vec::new();
             assert!(store.restore(&mut held).await.unwrap().is_empty());
-            assert_eq!(held.len(), 1);
-            assert_eq!(held[0].id.as_deref(), Some(view.subagent_id.as_str()));
-            assert_eq!(held[0].parent.as_ref(), Some(&view.parent_thread_id));
-            assert_eq!(held[0].child, view.child_thread_id);
+            assert_eq!(held.len(), 2);
+            assert_eq!(held[0].parent.as_ref(), Some(&other.view.parent_thread_id));
+            assert_eq!(held[0].child, other.view.child_thread_id);
+            assert_eq!(held[1].id.as_deref(), Some(view.subagent_id.as_str()));
+            assert_eq!(held[1].parent.as_ref(), Some(&view.parent_thread_id));
+            assert_eq!(held[1].child, view.child_thread_id);
         }
         sqlx::query("UPDATE daemon_subagents SET record_json='{'")
             .execute(&store.pool)

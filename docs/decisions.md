@@ -22713,6 +22713,8 @@ twice or overwrite the only copy of a prompt. Failing the whole start leaves eve
 
 Keep unreadable recovery rows in place. Reserve their thread and start IDs but create no live
 handle. A move receipt for such a destination leaves the sender waiting for confirmation.
+An unreadable thread ID gets a temporary hold for its readable start and workspace.
+Never guess the original ID or use the temporary key to start work.
 A damaged lifecycle snapshot still falls back to replay. A log that cannot be replayed isolates
 its thread before recovery writes anything. A failed database query still fails startup.
 
@@ -22726,6 +22728,8 @@ their snapshots even while one thread needs repair.
 Read supervisor ownership before releasing parked prompts, restoring PR watches or taking
 the snapshot protection list. Store the request ID separately from each supervisor record.
 An unreadable older record with no independent key blocks keyed retries by its parent.
+If the independent identities disagree with the saved delegation, hold both sets
+of identities until repair. Only a missing legacy column value permits backfill.
 PR watch replacement preserves unreadable rows. A failed initial read cannot authorize
 a replacement of existing watches. Report an unknown count when a watch cannot be decoded.
 An explicit stop or unlink deletes the exact key in the same transaction as the snapshot.

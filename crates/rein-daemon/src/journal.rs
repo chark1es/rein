@@ -5439,8 +5439,19 @@ impl Journal for SqliteJournal {
 
         let mut metas = Vec::with_capacity(rows.len());
         for row in rows {
-            let thread_id: String = row.try_get("thread_id")?;
-            match decode_thread(&row, &thread_id) {
+            let thread_id = match row.try_get::<Option<&str>, _>("thread_id") {
+                Ok(Some(id)) if !id.is_empty() => id,
+                Ok(_) | Err(sqlx::Error::ColumnDecode { .. }) => {
+                    // This key names only a hold for this boot. Never turn a
+                    // lossy decoding into the identity of a different thread.
+                    let id = ThreadId::new_uuid_v7();
+                    tracing::error!(%id, "unreadable thread id, reserving start and workspace");
+                    damaged.push(QuarantinedThread::read(id, &row));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            match decode_thread(&row, thread_id) {
                 Ok(meta) => metas.push(meta),
                 Err(error) if error.is_damaged_row() => {
                     tracing::error!(%thread_id, "thread quarantined during recovery (ADR-302)");
@@ -6836,7 +6847,8 @@ impl Journal for SqliteJournal {
                     json_extract(event_json, '$.item.item_id') AS item_id,
                     json_extract(event_json, '$.item.text') AS text
              FROM daemon_wire_events
-             WHERE json_extract(event_json, '$.type') = 'item_completed'
+             WHERE json_valid(event_json)
+               AND json_extract(event_json, '$.type') = 'item_completed'
                AND json_extract(event_json, '$.item.kind') = 'message'
                AND seq < ?
                AND (? IS NULL OR thread_id IN (SELECT value FROM json_each(?)))
