@@ -95,7 +95,9 @@
     "answerFailed": "その承認に応答できませんでした。",
     "callBlocked": "呼び出しはブロックされたままです。",
     "answerUnclear": "回答が届かなかった可能性があります。",
-    "answerUnclearHint": "リクエストがまだ表示されている場合は、もう一度回答してください。"
+    "answerUnclearHint": "リクエストがまだ表示されている場合は、もう一度回答してください。",
+    "answerOver": "そのリクエストはもう待機していません。",
+    "answerOverHint": "別のデバイスで回答されたか、期限が切れました。"
   },
   "skills": {
     "folderKept": "{{name}} は「移動したスキル」にあります",

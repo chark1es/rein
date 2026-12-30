@@ -95,7 +95,9 @@
     "answerFailed": "无法答复该审批。",
     "callBlocked": "该调用仍被阻止。",
     "answerUnclear": "你的回答可能没有送达。",
-    "answerUnclearHint": "如果该请求还在这里，请再回答一次。"
+    "answerUnclearHint": "如果该请求还在这里，请再回答一次。",
+    "answerOver": "该请求已不再等待。",
+    "answerOverHint": "它已在另一台设备上得到答复，或者已过期。"
   },
   "skills": {
     "folderKept": "{{name}} 在“已移到一旁”中",

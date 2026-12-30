@@ -15,7 +15,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { SwapLabel } from "@/components/common/SwapLabel";
 
 import { foldMcpApproval, useMcpApprovalCards } from "@/features/mcp/approvals";
-import { respondMcpApproval } from "@/features/mcp/inventory";
+import { hubNow, respondMcpApproval } from "@/features/mcp/inventory";
 import type { McpShareApproval } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { usePress } from "@/hooks/use-press";
@@ -50,7 +50,7 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
   const connection = useApp((state) => state.connection.status);
   const [sending, setSending] = useState(false);
   const { t } = useTranslation(["library", "common", "shell"]);
-  const now = useNow(10_000);
+  const now = hubNow(useNow(10_000));
 
   const machineName = hosts[first.machine]?.name ?? first.machine;
   const blocked = connection !== "online" || sending;

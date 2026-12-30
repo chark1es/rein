@@ -97,7 +97,9 @@
     "answerFailed": "Couldn't answer that approval.",
     "callBlocked": "The call stays blocked.",
     "answerUnclear": "Your answer may not have arrived.",
-    "answerUnclearHint": "If the request is still here, answer it again."
+    "answerUnclearHint": "If the request is still here, answer it again.",
+    "answerOver": "That request is no longer waiting.",
+    "answerOverHint": "It was answered on another device, or it ran out."
   },
   "skills": {
     "folderKept": "{{name}} is under Moved aside",
