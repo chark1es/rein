@@ -89,6 +89,7 @@ import {
 } from "@/features/threads/groups";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import type { ThreadSummary } from "@/gen";
+import { approvalOnScreen } from "@/hooks/approvalShortcut";
 import { useMessageSearch } from "@/hooks/use-message-search";
 import { isTurnRunning } from "@/lib/agent";
 import { glyphForThread } from "@/lib/agentGlyph";
@@ -118,6 +119,7 @@ import {
   openNewThread,
   openShortcuts,
   openThread,
+  pendingApprovalKind,
   setPanelTab,
   setThreadAutoSettle,
   snoozeThread,
@@ -302,10 +304,31 @@ export function CommandPalette() {
   const sidebarOpen = useWhileOpen((state) => state.ui.layout.sidebarOpen);
   const panelOpen = useWhileOpen((state) => state.ui.layout.panelOpen);
   const terminalOpen = useWhileOpen((state) => state.ui.layout.terminalOpen);
-  const approvalId = useWhileOpen((state) =>
+  const answerableId = useWhileOpen((state) =>
     state.ui.route.kind === "thread"
       ? answerableApprovalIn(state.logs[state.ui.route.threadId])
       : null,
+  );
+  // Approve and Deny are for the request that was on screen when the palette
+  // opened. Once it is settled they go: the next one was seen by nobody (ADR-322).
+  const [seen, setSeen] = useState<{ open: boolean; approvalId: string | null }>({
+    open: false,
+    approvalId: null,
+  });
+  if (seen.open !== open) {
+    setSeen({
+      open,
+      approvalId:
+        open && route.kind === "thread" ? approvalOnScreen(route.threadId) : seen.approvalId,
+    });
+  }
+  const approvalId = answerableId === seen.approvalId ? answerableId : null;
+  // A question is answered in its own fields (ADR-156).
+  const isQuestion = useWhileOpen(
+    (state) =>
+      approvalId !== null &&
+      state.ui.route.kind === "thread" &&
+      pendingApprovalKind(state.logs[state.ui.route.threadId], approvalId) === "question",
   );
   const { t } = useTranslation("commands");
   const { t: sidebarT } = useTranslation("sidebar");
@@ -454,15 +477,19 @@ export function CommandPalette() {
       rows: [
         ...(approvalId
           ? [
-              paletteRow({
-                key: "approve",
-                row: named("approval.approve"),
-                synonyms: "approve pending action go",
-                icon: <ShieldCheckIcon aria-hidden />,
-                command: "approval.approve",
-                onSelect: () =>
-                  close(() => void answerApproval(current.thread_id, approvalId, "approve")),
-              }),
+              ...(isQuestion
+                ? []
+                : [
+                    paletteRow({
+                      key: "approve",
+                      row: named("approval.approve"),
+                      synonyms: "approve pending action go",
+                      icon: <ShieldCheckIcon aria-hidden />,
+                      command: "approval.approve",
+                      onSelect: () =>
+                        close(() => void answerApproval(current.thread_id, approvalId, "approve")),
+                    }),
+                  ]),
               paletteRow({
                 key: "deny",
                 row: named("approval.deny"),
