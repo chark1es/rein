@@ -22446,6 +22446,8 @@ Record the provider's acceptance before saving its rewind boundary. If the bound
 fails, retry that write while the attempt owns the turn. Continue can then tell that the
 provider already has the prompt. Stop can finish from a completion waiting on this write,
 even if the provider has retired the turn and will never send another completion.
+A session that rejects saved history loses its right to record a boundary or clear a handoff.
+Keep the thread locked through the fallback write, even when the replacement uses the same provider.
 
 Compare summary inputs, including time-dependent fields, against the last published summary
 before copying the model catalogue and other large fields. Update that snapshot only after
