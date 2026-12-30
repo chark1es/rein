@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { LazyModalOverlay, unreadableDialog } from "@/components/shell/lazyDialogs";
@@ -6,10 +6,12 @@ import {
   closeUnreadable,
   openUnreadable,
   setUnreadableRoom,
+  unreadableListsRead,
   useUnreadableLine,
   useUnreadableView,
 } from "@/features/threads/unreadable";
 import { observeResize } from "@/lib/observeResize";
+import { useApp } from "@/lib/store/appStore";
 
 /*
  * "1 conversation could not be read" (ADR-302). The number comes with a computer's
@@ -65,11 +67,54 @@ function Room({ count }: { count: number }) {
   );
 }
 
-/** The line at the end of the list. `isListed`: the list is there, not its skeleton. */
-export function UnreadableEnd({ isListed }: { isListed: boolean }) {
+/**
+ * The line at the end of the list. `isListed`: the list is there, not its skeleton.
+ * A skeleton that waits for another computer alone does not hold the line back.
+ */
+function useEndLine(isListed: boolean): number {
   const count = useUnreadableLine();
   const { hasRoom } = useUnreadableView();
-  return isListed && count > 0 && !hasRoom ? <Line count={count} /> : null;
+  const isRead = useApp(unreadableListsRead);
+  return (isListed || isRead) && !hasRoom ? count : 0;
+}
+
+/** On the phone, in the room beside New thread, which is there with or without it. */
+export function UnreadableInGap({ isListed }: { isListed: boolean }) {
+  const count = useEndLine(isListed);
+  return count > 0 ? <Line count={count} /> : null;
+}
+
+/** In the sidebar, straight in the scroller of the list. */
+export function UnreadableEnd({ isListed }: { isListed: boolean }) {
+  const count = useEndLine(isListed);
+  const isShown = count > 0;
+  const room = useRef<HTMLDivElement | null>(null);
+  const [isKept, setKept] = useState(isShown);
+  if (isShown && !isKept) setKept(true);
+  // Scrolled to the end, the list would jump down by the line's height as it goes.
+  // Its room stays until the list is scrolled far enough up to do without.
+  useLayoutEffect(() => {
+    const element = room.current;
+    const scroller = element?.parentElement;
+    if (isShown || !isKept || !element || !scroller) return;
+    const look = () => {
+      const end = scroller.scrollHeight - element.offsetHeight - scroller.clientHeight;
+      if (scroller.scrollTop <= Math.max(0, end)) setKept(false);
+    };
+    look();
+    scroller.addEventListener("scroll", look, { passive: true });
+    const stop = observeResize(scroller, look);
+    return () => {
+      scroller.removeEventListener("scroll", look);
+      stop();
+    };
+  }, [isShown, isKept]);
+  if (!isShown && !isKept) return null;
+  return (
+    <div ref={room} className="q-unreadable-end">
+      {isShown ? <Line count={count} /> : null}
+    </div>
+  );
 }
 
 /** The dialog the line opens. It goes with the list it was opened from. */

@@ -59,7 +59,8 @@ under its name. Two things can be done with each:
 
 - **Export** saves what can be read as one JSON file, on a phone through the share sheet. It says how
   many rows could not be read, and the file lists their numbers under `unreadable_rows`. Closing the list or
-  losing the connection ends an export, and no file is saved.
+  losing the connection ends an export, and no file is saved. The phone apps take files up to 50 MiB: a
+  larger conversation is exported in rein on the computer itself.
 - **Try again** reads the conversation once more, for example after the file was repaired. If that works,
   it is back in the thread list and can be read at once. It works normally after the next start of rein
   on that computer: until then nothing in it runs or is sent. If it does not work, nothing changes.

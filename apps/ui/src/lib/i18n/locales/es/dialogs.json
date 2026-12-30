@@ -931,6 +931,8 @@
     "still": "Sigue sin poder leerse. No se cambió nada y se conserva.",
     "readable": "Ya se puede leer de nuevo. Funcionará con normalidad tras el próximo inicio de rein.",
     "readableOn": "Ya se puede leer de nuevo. Funcionará con normalidad tras el próximo inicio de rein en {{name}}.",
-    "open": "Abrir"
+    "open": "Abrir",
+    "tooLarge": "Supera los {{limit}} que este teléfono puede guardar. Abre rein en {{name}} y expórtala allí.",
+    "missing": "Esta conversación ya no está en el equipo. Puede que se haya restaurado una copia de seguridad."
   }
 }

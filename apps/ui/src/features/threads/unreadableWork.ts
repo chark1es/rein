@@ -8,7 +8,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { clientSource, errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { shareFile, shareRoute } from "@/lib/platform/share";
+import { SHARE_FILE_MAX, shareFile, shareRoute } from "@/lib/platform/share";
 import { clientFor, retryThreadList } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 
@@ -28,6 +28,14 @@ export async function listDamaged(app: ReinClient): Promise<DamagedThread[]> {
 
 /** Why an export ended before its file was whole. */
 export type Stopped = "closed" | "connection";
+
+/** The file would be more than this device can take. */
+export class TooLarge extends Error {}
+
+/** The most bytes an export may have here: the phone apps' share sheet has a limit. */
+export function exportLimit(): number {
+  return shareRoute() === "native" ? SHARE_FILE_MAX : Number.POSITIVE_INFINITY;
+}
 
 /** The rows a page left out: the daemon names them in its note, as `[12, 13]`. */
 export function rowsLeftOut(note: string): number[] {
@@ -62,14 +70,24 @@ function fileName(thread: DamagedThread): string {
 
 /**
  * Reads every page of a conversation into one JSON file. The pages are turned to
- * text as they come, so a long conversation is never held twice.
+ * text as they come, so a long conversation is never held twice, and none is asked
+ * for once the file has more than `maxBytes`.
  */
 export async function readExport(
   app: Pick<ReinClient, "request">,
   thread: DamagedThread,
   signal: AbortSignal,
+  maxBytes = Number.POSITIVE_INFINITY,
 ): Promise<{ file: File; leftOut: number }> {
-  const parts: string[] = [`{\n"conversation": ${JSON.stringify(thread)},\n"events": [`];
+  const parts: string[] = [];
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  const add = (text: string) => {
+    if (Number.isFinite(maxBytes)) bytes += encoder.encode(text).byteLength;
+    if (bytes > maxBytes) throw new TooLarge();
+    parts.push(text);
+  };
+  add(`{\n"conversation": ${JSON.stringify(thread)},\n"events": [`);
   const leftOut: number[] = [];
   let after = 0;
   let first = true;
@@ -84,7 +102,8 @@ export async function readExport(
     );
     const rows = page.events.map((event: SeqEvent) => JSON.stringify(event)).join(",\n");
     if (rows) {
-      parts.push(first ? "\n" : ",\n", rows);
+      add(first ? "\n" : ",\n");
+      add(rows);
       first = false;
     }
     leftOut.push(...rowsLeftOut(page.note));
@@ -93,20 +112,27 @@ export async function readExport(
     if (page.next_seq <= after) throw new Error(i18n.t("dialogs:unreadable.exportStuck"));
     after = page.next_seq;
   }
-  parts.push(`\n],\n"unreadable_rows": ${JSON.stringify(leftOut)}\n}\n`);
+  add(`\n],\n"unreadable_rows": ${JSON.stringify(leftOut)}\n}\n`);
   return {
     file: new File(parts, fileName(thread), { type: "application/json" }),
     leftOut: leftOut.length,
   };
 }
 
-/** Hands the file to this device: a download, or the share sheet in the phone apps. */
-export async function handOver(file: File): Promise<"saved" | "cancelled" | "failed"> {
+/**
+ * Hands the file to this device: a download, or the share sheet in the phone apps.
+ * Not once `signal` is given up: it is a private file, and nobody waits for it.
+ */
+export async function handOver(
+  file: File,
+  signal: AbortSignal,
+): Promise<"saved" | "cancelled" | "failed"> {
+  if (signal.aborted) return "cancelled";
   if (shareRoute() !== "native") {
     saveFile(file, file.name);
     return "saved";
   }
-  const shared = await shareFile(file);
+  const shared = await shareFile(file, signal);
   return shared === "shared" ? "saved" : shared;
 }
 
@@ -134,19 +160,46 @@ export async function tryAgain(machine: MachineKey | null, id: ThreadId): Promis
   } catch (error) {
     const proto = toProtoError(error);
     if (proto.code === "conflict" && proto.message === STILL_UNREADABLE) return { to: "still" };
-    // Not waiting any more: another device was first.
-    const isDone = proto.code === "not_found" || (clientSource(proto) && (await isGone(app, id)));
-    if (!isDone) return { to: "unknown", why: whyNot(error) };
+    // No answer came, or it is not waiting any more: another device may have been first.
+    if (proto.code !== "not_found" && !clientSource(proto)) {
+      return { to: "unknown", why: whyNot(error) };
+    }
+    const now = await whereIs(app, id);
+    if (now === "missing") {
+      await retryThreadList(machine);
+      return { to: "unknown", why: i18n.t("dialogs:unreadable.missing") };
+    }
+    if (now !== "readable") return { to: "unknown", why: whyNot(error) };
   }
   await retryThreadList(machine);
   return { to: "readable" };
 }
 
-/** No answer came, but the computer may have done it: its list knows. */
-async function isGone(app: ReinClient, id: ThreadId): Promise<boolean> {
+/**
+ * Where a conversation is now. Not being among the unreadable ones says little: the
+ * computer may have gone back to a backup that never had it. Only the conversation
+ * itself says that it can be read, also a subagent's, which no thread list has.
+ */
+async function whereIs(
+  app: ReinClient,
+  id: ThreadId,
+): Promise<"readable" | "damaged" | "missing" | "unsure"> {
   try {
-    return !(await listDamaged(app)).some((thread) => thread.thread_id === id);
+    await app.request({
+      type: "get_thread",
+      thread_id: id,
+      since_seq: 0,
+      tail_turns: 1,
+      skip_summaries: true,
+    });
+    return "readable";
+  } catch (error) {
+    if (toProtoError(error).code !== "not_found") return "unsure";
+  }
+  try {
+    const isListed = (await listDamaged(app)).some((thread) => thread.thread_id === id);
+    return isListed ? "damaged" : "missing";
   } catch {
-    return false;
+    return "unsure";
   }
 }

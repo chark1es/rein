@@ -1,5 +1,5 @@
 import { CircleAlertIcon, CircleCheckIcon } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { EmptyState } from "@/components/common/EmptyState";
@@ -17,9 +17,10 @@ import { HeldButton } from "@/components/ui/tips";
 import type { DamagedThread } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import { usePress } from "@/hooks/use-press";
+import { focusPlace } from "@/lib/focus";
 import { absoluteDateTime, tildePath } from "@/lib/format";
 import { projectName } from "@/lib/grouping";
-import { formatList } from "@/lib/i18n";
+import { formatList, formatNumber } from "@/lib/i18n";
 import { formatRelativeTime } from "@/lib/i18n/durations";
 import {
   clientFor,
@@ -33,10 +34,13 @@ import {
 import { LOCAL_MACHINE, type MachineKey, scopedThreadId } from "@/lib/store/machines";
 import { unreadableComputers } from "./unreadable";
 import {
+  exportLimit,
   handOver,
   listDamaged,
   readExport,
   type Stopped,
+  TooLarge,
+  type Tried,
   tryAgain,
   whyNot,
 } from "./unreadableWork";
@@ -77,7 +81,7 @@ function Computers({ open, onClose }: { open: boolean; onClose: () => void }) {
   const shown = seen.filter((machine) => telling.includes(machine));
   if (shown.length === 0) {
     return seen.length > 0 ? (
-      <EmptyState title={t("unreadable.hidden")} description={t("unreadable.hiddenBody")} />
+      <Hidden />
     ) : (
       <EmptyState
         icon={CircleCheckIcon}
@@ -95,6 +99,21 @@ function Computers({ open, onClose }: { open: boolean; onClose: () => void }) {
       onClose={onClose}
     />
   ));
+}
+
+/** In place of what this device could see; a focus that was in there stays in the dialog. */
+function Hidden() {
+  const { t } = useTranslation("dialogs");
+  const place = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const active = document.activeElement;
+    if (!active || active === document.body) focusPlace(place.current);
+  }, []);
+  return (
+    <div ref={place}>
+      <EmptyState title={t("unreadable.hidden")} description={t("unreadable.hiddenBody")} />
+    </div>
+  );
 }
 
 function Computer({
@@ -121,8 +140,22 @@ function Computer({
   const [failure, setFailure] = useState<string | null>(null);
   const [isReading, setReading] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  // Tried here, and readable or not answered yet: its row stays to say how it went.
-  const tried = useRef(new Set<string>());
+  const boot = useApp((state) => sliceFor(machine, state)?.daemonBootId ?? null);
+  // Tried here, and readable or not answered yet: its row stays to say how it went, for as
+  // long as that run of the daemon lasts. The next one read every conversation itself.
+  const tried = useRef(new Map<string, string | null>());
+  const section = useRef<HTMLElement | null>(null);
+  /** The row to put the focus on, once the one that had it is gone; null for none left. */
+  const moveTo = useRef<{ row: string | null } | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the rows that are left are drawn.
+  useLayoutEffect(() => {
+    const move = moveTo.current;
+    moveTo.current = null;
+    if (!move || !section.current) return;
+    const rows = [...section.current.querySelectorAll<HTMLElement>("li[data-thread]")];
+    // The row, never one of its buttons: Enter would act on another conversation.
+    focusPlace(rows.find((row) => row.dataset.thread === move.row) ?? section.current);
+  }, [threads]);
 
   // Read again when the computer is back and when it has another number of them.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` asks for another read.
@@ -138,12 +171,15 @@ function Computer({
           setFailure(null);
           // Another device repaired one: its row and the new number are in the thread list.
           if (now.length !== count) void retryThreadList(machine);
+          const stays = (id: string) =>
+            now.some((thread) => thread.thread_id === id) ||
+            (tried.current.has(id) && tried.current.get(id) === boot);
+          moveTo.current = nextRow(section.current, stays);
           // In the order they stood in, so no row moves under the pointer.
           setThreads((before) => [
-            ...(before ?? []).flatMap((old) => {
-              const same = now.find((thread) => thread.thread_id === old.thread_id);
-              return same ? [same] : tried.current.has(old.thread_id) ? [old] : [];
-            }),
+            ...(before ?? [])
+              .filter((old) => stays(old.thread_id))
+              .map((old) => now.find((thread) => thread.thread_id === old.thread_id) ?? old),
             ...now.filter((thread) => !before?.some((old) => old.thread_id === thread.thread_id)),
           ]);
         },
@@ -157,11 +193,12 @@ function Computer({
     return () => {
       isCurrent = false;
     };
-  }, [open, isOnline, count, attempt, machine]);
+  }, [open, isOnline, count, boot, attempt, machine]);
 
   const isEmpty = threads?.length === 0;
   return (
     <section
+      ref={section}
       className="flex flex-col gap-3"
       {...(isNamed ? { "aria-labelledby": heading } : { "aria-label": t("unreadable.list") })}
     >
@@ -181,10 +218,11 @@ function Computer({
               computer={name}
               isNamed={isNamed}
               isOnline={isOnline}
+              boot={boot}
               open={open}
               onClose={onClose}
               onTry={(isKept) => {
-                if (isKept) tried.current.add(thread.thread_id);
+                if (isKept) tried.current.set(thread.thread_id, boot);
                 else tried.current.delete(thread.thread_id);
               }}
             />
@@ -229,6 +267,23 @@ function Computer({
   );
 }
 
+/**
+ * Where the focus goes when it is on a row that does not stay: to the next one that
+ * does, or else the one before. Null when it is not on such a row.
+ */
+function nextRow(
+  section: HTMLElement | null,
+  stays: (id: string) => boolean,
+): { row: string | null } | null {
+  const rows = [...(section?.querySelectorAll<HTMLElement>("li[data-thread]") ?? [])];
+  const at = rows.findIndex((row) => row.contains(document.activeElement));
+  const has = (row: HTMLElement) => stays(row.dataset.thread ?? "");
+  const own = rows[at];
+  if (!own || has(own)) return null;
+  const next = rows.slice(at + 1).find(has) ?? rows.slice(0, at).reverse().find(has);
+  return { row: next?.dataset.thread ?? null };
+}
+
 function Waiting({ count }: { count: number }) {
   const { t } = useTranslation("dialogs");
   return (
@@ -264,6 +319,7 @@ function Conversation({
   computer,
   isNamed,
   isOnline,
+  boot,
   open,
   onClose,
   onTry,
@@ -273,6 +329,8 @@ function Conversation({
   computer: string;
   isNamed: boolean;
   isOnline: boolean;
+  /** The run of the daemon. What it answered is over with it. */
+  boot: string | null;
   open: boolean;
   onClose: () => void;
   /** Tried again: keep the row (`true`), or let it go once it is not listed. */
@@ -283,8 +341,10 @@ function Conversation({
   const title = useId();
   const press = usePress();
   const [doing, setDoing] = useState<"export" | "retry" | null>(null);
-  const [said, setSaid] = useState<string | null>(null);
-  const [isReadable, setReadable] = useState(false);
+  const [exported, setExported] = useState<string | null>(null);
+  const [answer, setAnswer] = useState<{ boot: string | null; tried: Tried } | null>(null);
+  const tried = answer?.boot === boot ? answer.tried : null;
+  const isReadable = tried?.to === "readable";
   const isListed = useApp((state) => thread.thread_id in (sliceFor(machine, state)?.threads ?? {}));
 
   const exporting = useRef<AbortController | null>(null);
@@ -305,13 +365,16 @@ function Conversation({
     exporting.current = stopper;
     const unwatch = app.onSessionEnd(() => stopper.abort("connection" satisfies Stopped));
     setDoing("export");
-    setSaid(null);
+    setExported(null);
+    setAnswer(null);
     try {
-      const { file, leftOut } = await readExport(app, thread, stopper.signal);
-      const end = await handOver(file);
-      if (end === "failed") setSaid(t("unreadable.notSaved"));
+      const { file, leftOut } = await readExport(app, thread, stopper.signal, exportLimit());
+      // It has everything now: only closing, or losing access, still ends it.
+      unwatch();
+      const end = await handOver(file, stopper.signal);
+      if (end === "failed") setExported(t("unreadable.notSaved"));
       else if (end === "saved") {
-        setSaid(
+        setExported(
           leftOut > 0
             ? t("unreadable.exportedWithout", { count: leftOut })
             : t("unreadable.exported"),
@@ -319,8 +382,17 @@ function Conversation({
       }
     } catch (error) {
       const why = stopper.signal.reason as Stopped | undefined;
-      if (why === "connection") setSaid(t("unreadable.exportLost", { name: computer }));
-      else if (why !== "closed") setSaid(t("unreadable.exportFailed", { why: whyNot(error) }));
+      if (why === "closed") return;
+      setExported(
+        why === "connection"
+          ? t("unreadable.exportLost", { name: computer })
+          : error instanceof TooLarge
+            ? t("unreadable.tooLarge", {
+                limit: `${formatNumber(exportLimit() / 1024 / 1024)} MiB`,
+                name: computer,
+              })
+            : t("unreadable.exportFailed", { why: whyNot(error) }),
+      );
     } finally {
       unwatch();
       setDoing(null);
@@ -330,18 +402,13 @@ function Conversation({
   const retry = async () => {
     if (doing !== null) return;
     setDoing("retry");
-    setSaid(null);
+    setExported(null);
+    setAnswer(null);
     onTry(true);
     const result = await tryAgain(machine, thread.thread_id);
-    onTry(result.to === "readable");
-    setReadable(result.to === "readable");
-    setSaid(
-      result.to === "readable"
-        ? readable
-        : result.to === "still"
-          ? t("unreadable.still")
-          : result.why,
-    );
+    if (result.to !== "readable") onTry(false);
+    // For the run it was asked of: after a restart meanwhile, the list is right.
+    setAnswer({ boot, tried: result });
     setDoing(null);
   };
 
@@ -370,6 +437,15 @@ function Conversation({
     : t("unreadable.isOffline", { name: computer });
   // The room of what it can say is there from the start, so no row moves with an answer.
   const answers = [readable, t("unreadable.still"), t("unreadable.exportedWithout", { count: 1 })];
+  const said =
+    exported ??
+    (tried === null
+      ? null
+      : tried.to === "readable"
+        ? readable
+        : tried.to === "still"
+          ? t("unreadable.still")
+          : tried.why);
   const folder = thread.workspace_path ?? thread.project_path;
   const button = (what: "export" | "retry", run: () => Promise<void>) => (
     <HeldButton
@@ -383,6 +459,7 @@ function Conversation({
   );
   return (
     <li
+      data-thread={thread.thread_id}
       aria-labelledby={title}
       className="flex flex-col gap-2 rounded-lg border border-line p-3 text-sm"
     >

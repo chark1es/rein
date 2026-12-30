@@ -4770,6 +4770,9 @@ button.q-upd-notes {
   max-height: 34px;
   overflow: hidden;
 }
+.q-unreadable-end {
+  height: 28px;
+}
 /* On the phone, in the room beside New thread. */
 .q-ph-fab-gap > .q-unreadable {
   width: calc(100% - 88px);

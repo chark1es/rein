@@ -12,7 +12,7 @@ import { SavedDrafts } from "@/components/inbox/SavedDrafts";
 import { ThreadRows, ThreadSections } from "@/components/inbox/ThreadSections";
 import { HiddenComputers } from "@/components/shell/HiddenComputers";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
-import { UnreadableDialogHost, UnreadableEnd } from "@/components/shell/UnreadableThreads";
+import { UnreadableDialogHost, UnreadableInGap } from "@/components/shell/UnreadableThreads";
 import { LoadingState } from "@/components/ui/skeleton";
 import { PhoneLoadGate } from "@/features/hostLoad/LoadGate";
 import { useGroupColors, useGroupPlace } from "@/features/projects/SidebarProjects";
@@ -180,7 +180,7 @@ export function PhoneInbox() {
           )}
           <HiddenComputers />
           <div className={noComputer ? "h-4" : "q-ph-fab-gap"}>
-            <UnreadableEnd isListed={!isWaiting} />
+            <UnreadableInGap isListed={!isWaiting} />
           </div>
         </div>
         <UnreadableDialogHost />

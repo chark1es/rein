@@ -450,8 +450,20 @@ sweepOrSkip("layout shifts", { concurrent: true, timeout: LONGEST_MS }, () => {
           await count(1200);
           expect(await places(page, held)).toEqual(before);
           expect((await places(page, ".q-unreadable"))[0]).toBe(line);
+          // Read to the end, where the list would jump down as the line goes.
+          const list = page.locator(".q-side-list, .q-ph-body").first();
+          await list.evaluate((node) => {
+            node.scrollTop = node.scrollHeight;
+          });
+          const atEnd = await places(page, held);
           await count(0);
           expect(await page.locator(".q-unreadable").count()).toBe(0);
+          expect(await places(page, held)).toEqual(atEnd);
+          await list.evaluate(async (node) => {
+            node.scrollTop = 0;
+            await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+          });
+          expect(await page.locator(".q-unreadable-end").count()).toBe(0);
           expect(await places(page, held)).toEqual(before);
         },
         { viewport },

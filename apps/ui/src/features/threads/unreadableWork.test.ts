@@ -7,14 +7,16 @@ import { ensureNamespaces } from "@/lib/i18n";
 const fake = vi.hoisted(() => ({
   request: vi.fn(),
   retryThreadList: vi.fn(async () => undefined),
+  saveFile: vi.fn(),
 }));
+vi.mock("@/features/attachments/download", () => ({ saveFile: fake.saveFile }));
 vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   clientFor: () => ({ request: fake.request }),
   retryThreadList: fake.retryThreadList,
 }));
 
-import { readExport, rowsLeftOut, tryAgain } from "./unreadableWork";
+import { handOver, readExport, rowsLeftOut, TooLarge, tryAgain } from "./unreadableWork";
 
 const thread: DamagedThread = {
   thread_id: "t_1",
@@ -98,6 +100,36 @@ describe("exporting a conversation that could not be read (ADR-302)", () => {
   });
 });
 
+describe("an export this device cannot take, or nobody waits for", () => {
+  it("stops at the limit while the pages come in", async () => {
+    fake.request.mockImplementation(async (body: { after_seq: number }) =>
+      page([body.after_seq + 1], body.after_seq + 1, true),
+    );
+    const { signal } = new AbortController();
+    await expect(readExport(app, thread, signal, 250)).rejects.toBeInstanceOf(TooLarge);
+    const asked = fake.request.mock.calls.length;
+    expect(asked).toBeGreaterThan(1);
+    expect(asked).toBeLessThan(10);
+  });
+
+  it("counts bytes, not letters", async () => {
+    const wide = { ...thread, title: "会".repeat(200) };
+    fake.request.mockResolvedValue(page([1], 1, false));
+    const { signal } = new AbortController();
+    await expect(readExport(app, wide, signal, 600)).rejects.toBeInstanceOf(TooLarge);
+    expect(fake.request).not.toHaveBeenCalled();
+  });
+
+  it("does not hand over a whole file once it was given up", async () => {
+    const stopper = new AbortController();
+    const file = new File(["{}"], "chat.json");
+    expect(await handOver(file, stopper.signal)).toBe("saved");
+    stopper.abort("closed");
+    expect(await handOver(file, stopper.signal)).toBe("cancelled");
+    expect(fake.saveFile).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("trying a conversation again", () => {
   it("reads the thread list once it can be read, so it is there at once", async () => {
     fake.request.mockResolvedValueOnce({ type: "ack" });
@@ -122,20 +154,42 @@ describe("trying a conversation again", () => {
   });
 
   it("takes one that another device repaired first for readable", async () => {
-    fake.request.mockRejectedValueOnce(refusal("not_found", "Not awaiting recovery."));
+    fake.request
+      .mockRejectedValueOnce(refusal("not_found", "Not awaiting recovery."))
+      .mockResolvedValueOnce({ type: "thread" });
     expect(await tryAgain("local", "t_1")).toEqual({ to: "readable" });
     expect(fake.retryThreadList).toHaveBeenCalled();
   });
 
-  it("asks the computer's list when no answer came", async () => {
+  it("believes only the conversation itself when no answer came", async () => {
     const lost = () => new ReinRequestError(clientProto("internal", "unreadable"));
-    fake.request
-      .mockRejectedValueOnce(lost())
-      .mockResolvedValueOnce({ type: "damaged_threads", threads: [] });
+    const gone = () => refusal("not_found", "No such thread.");
+    fake.request.mockRejectedValueOnce(lost()).mockResolvedValueOnce({ type: "thread" });
     expect(await tryAgain("local", "t_1")).toEqual({ to: "readable" });
+    expect(fake.request.mock.calls.at(-1)?.[0]).toMatchObject({
+      type: "get_thread",
+      thread_id: "t_1",
+    });
+
+    // Still set apart.
     fake.request
       .mockRejectedValueOnce(lost())
+      .mockRejectedValueOnce(gone())
       .mockResolvedValueOnce({ type: "damaged_threads", threads: [thread] });
+    expect(await tryAgain("local", "t_1")).toMatchObject({ to: "unknown" });
+
+    // A backup was put back: not among the unreadable ones, and not there either.
+    fake.request
+      .mockRejectedValueOnce(lost())
+      .mockRejectedValueOnce(gone())
+      .mockResolvedValueOnce({ type: "damaged_threads", threads: [] });
+    expect(await tryAgain("local", "t_1")).toEqual({
+      to: "unknown",
+      why: "This conversation is not on the computer any more. It may have gone back to a backup.",
+    });
+
+    // Nothing answers: nothing is claimed.
+    fake.request.mockRejectedValue(lost());
     expect(await tryAgain("local", "t_1")).toMatchObject({ to: "unknown" });
   });
 });

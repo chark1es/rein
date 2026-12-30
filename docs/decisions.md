@@ -22647,12 +22647,16 @@ One line per app, not per computer, says how many conversations could not be rea
 with a part for each computer. The number comes with the hello and with every thread list, so late.
 Under the sidebar's list, where other late notices are, it would push up the folded sections, which stand
 at the list's bottom. So it takes the free room above them, and when the threads fill that, it stands past the
-end of the list, where only the scrolled length grows. The phone's inbox has it in the room every list
+end of the list, where only the scrolled length grows. When it goes, its room there stays until the list is
+scrolled up far enough to do without it. The phone's inbox has it in the room every list
 keeps beside New thread. The line keeps its height for any number and any language.
 
 No event says that another device repaired one. The dialog reads its list when it opens, when the
-computer is back and when the number changes, and reads the thread list again if the two disagree. A **Try
-again** without an answer is not repeated: the list of damaged conversations tells whether it worked.
+computer is back and when the number changes, and reads the thread list again if the two disagree. A warm
+resume (ADR-114) keeps a list only while the number is the same. A **Try again** without an answer is not
+repeated: it worked only if the conversation itself can be read. Not being among the damaged ones is no
+proof, since the computer may have gone back to a backup without it. Its result holds for that run of the
+daemon, as the next start reads every conversation again.
 The export counts the rows left out from the sequences that a page's `note` names in brackets, as the
 protocol has no field for them. A change of that note's form needs one in the interface.
 

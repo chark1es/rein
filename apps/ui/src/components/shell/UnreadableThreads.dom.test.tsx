@@ -174,6 +174,44 @@ describe("the line for conversations that could not be read (ADR-302)", () => {
   });
 });
 
+describe("the line at the end of the list", () => {
+  it("does not wait for another computer's list", () => {
+    connect(2, 1);
+    render(<UnreadableEnd isListed={false} />);
+    // Neither list was read: the skeleton stands for both.
+    expect(line()).toBeNull();
+    act(() => connect(2, 0));
+    act(() => store.setState({ ...getState(), lastSyncAt: 1 }));
+    // Studio is away and never said anything; the one that has some did.
+    expect(line()).not.toBeNull();
+    // It has some too, and its list is still on its way.
+    act(() => connect(2, 1));
+    act(() => store.setState({ ...getState(), lastSyncAt: 1 }));
+    expect(line()).toBeNull();
+  });
+
+  it("leaves its room to a list that is scrolled to the end", () => {
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(28);
+    connect(1);
+    const { container } = render(<UnreadableEnd isListed />);
+    const sizes = { scrollHeight: 528, clientHeight: 200, scrollTop: 328 };
+    for (const [name, value] of Object.entries(sizes)) {
+      Object.defineProperty(container, name, { value, writable: true, configurable: true });
+    }
+    const room = () => container.querySelector(".q-unreadable-end");
+    act(() => connect(0));
+    expect(line()).toBeNull();
+    expect(room()).not.toBeNull();
+    // A little up: without the room the list would still jump.
+    container.scrollTop = 310;
+    fireEvent.scroll(container);
+    expect(room()).not.toBeNull();
+    container.scrollTop = 300;
+    fireEvent.scroll(container);
+    expect(room()).toBeNull();
+  });
+});
+
 describe("the dialog", () => {
   it("says what each one is, why it cannot be read, and what waits with it", async () => {
     connect(2);
@@ -255,6 +293,59 @@ describe("the dialog", () => {
       const button = within(item).getByRole("button", { name });
       expect(button.getAttribute("aria-disabled")).not.toBe("true");
     }
+  });
+
+  it("forgets how it went once the daemon started again", async () => {
+    connect(1);
+    const desk = computer("local", [saved("t_1")]);
+    act(() => store.setState({ ...getState(), daemonBootId: "first" }));
+    show();
+    await openIt();
+    const item = await row("Conversation t_1");
+    fireEvent.click(within(item).getByRole("button", { name: "Try again" }));
+    const promise = /works normally after the next start/;
+    await within(item).findByText(promise);
+    // It started, and could not read this one: it waits again, with both actions.
+    desk.damaged = [saved("t_1")];
+    act(() => store.setState({ ...getState(), daemonBootId: "second", damagedThreads: 1 }));
+    await waitFor(() =>
+      expect(within(item).getByRole("button", { name: "Try again" })).toBeTruthy(),
+    );
+    expect(within(item).queryByText(promise)).toBeNull();
+  });
+
+  it("lets a repaired row go once the daemon read it at its start", async () => {
+    connect(1);
+    computer("local", [saved("t_1")]);
+    act(() => store.setState({ ...getState(), daemonBootId: "first" }));
+    show();
+    await openIt();
+    const item = await row("Conversation t_1");
+    fireEvent.click(within(item).getByRole("button", { name: "Try again" }));
+    await within(item).findByText(/works normally after the next start/);
+    act(() => store.setState({ ...getState(), daemonBootId: "second" }));
+    expect(await screen.findByText("Every conversation can be read")).toBeTruthy();
+    expect(screen.queryByText("Conversation t_1")).toBeNull();
+  });
+
+  it("puts the focus on the next row, not on a button, when its own is repaired elsewhere", async () => {
+    connect(2);
+    const desk = computer("local", [saved("t_1"), saved("t_2")]);
+    show();
+    await openIt();
+    const first = await row("Conversation t_1");
+    const second = await row("Conversation t_2");
+    act(() => within(first).getByRole("button", { name: "Try again" }).focus());
+    desk.damaged = [saved("t_2")];
+    act(() => store.setState({ ...getState(), damagedThreads: 1 }));
+    await waitFor(() => expect(first.isConnected).toBe(false));
+    expect(document.activeElement).toBe(second);
+    // The last one goes too: the focus stays in the dialog.
+    act(() => within(second).getByRole("button", { name: "Export" }).focus());
+    desk.damaged = [];
+    act(() => store.setState({ ...getState(), damagedThreads: 0 }));
+    await waitFor(() => expect(second.isConnected).toBe(false));
+    expect(document.activeElement).toBe(screen.getByRole("region", { name: "Conversations" }));
   });
 
   it("says that nothing is left when another device repaired the last one", async () => {

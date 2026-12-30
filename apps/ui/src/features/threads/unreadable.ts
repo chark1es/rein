@@ -22,6 +22,12 @@ export function unreadableComputers(state: AppState): {
   return { telling, having: telling.filter((key) => (count(key) ?? 0) > 0) };
 }
 
+/** Whether every computer that has some sent its thread list; what others still load says nothing. */
+export function unreadableListsRead(state: AppState): boolean {
+  const { having } = unreadableComputers(state);
+  return having.length > 0 && having.every((key) => sliceFor(key, state)?.lastSyncAt != null);
+}
+
 /** How many there are on every connected computer together. */
 export function unreadableCount(state: AppState): number {
   return computers(state).reduce(
