@@ -66,6 +66,11 @@ export function signedOutElsewhere(): boolean {
   return mark !== null && mark !== knownMark;
 }
 
+/** The last sign-out this tab knows of: what it keeps for the account is kept under it. */
+export function accountMark(): string | null {
+  return knownMark;
+}
+
 /**
  * A hello named the daemon a computer's connection reached. Returns the pass its
  * saves need; null when nothing may be saved: there is no store, or another tab
