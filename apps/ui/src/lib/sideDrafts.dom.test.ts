@@ -71,6 +71,38 @@ describe("side drafts", () => {
     expect(one.take(["h", "t"])).toBeNull();
   });
 
+  it("are read as they are stored now where that is asked for, which tells of the change", () => {
+    const [one, two] = [store(), store()];
+    const told = vi.fn();
+    two.onElsewhere(told);
+    one.write(["h", "t"], "typed");
+    one.flush();
+    expect(two.read(["h", "t"])).toBe("typed");
+    expect(two.readNow(["h", "t"])).toBe("typed");
+    expect(told).not.toHaveBeenCalled();
+    one.write(["h", "t"], "typed, and more");
+    one.flush();
+    expect(two.read(["h", "t"])).toBe("typed");
+    expect(two.readNow(["h", "t"])).toBe("typed, and more");
+    expect(told).toHaveBeenCalledTimes(1);
+    one.write(["h", "t"], null);
+    expect(two.readNow(["h", "t"])).toBeNull();
+  });
+
+  it("give way to words typed elsewhere since, where they were only written again", () => {
+    let at = 0;
+    const clock = () => ++at;
+    const [one, two] = [store(clock), store(clock)];
+    one.write(["h", "t"], "typed");
+    one.flush();
+    expect(two.read(["h", "t"])).toBe("typed");
+    one.write(["h", "t"], "typed, and more");
+    two.write(["h", "t"], "typed", true);
+    two.flush();
+    one.flush();
+    expect(two.readNow(["h", "t"])).toBe("typed, and more");
+  });
+
   it("are not given up by the window that has not stored its words when another takes them", () => {
     const [one, two] = [store(), store()];
     one.write(["h", "t"], "typed");

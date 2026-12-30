@@ -287,10 +287,11 @@ function keepEdit(
   { originalText, revision }: EditBase,
   text: string,
   sent?: QueuedEdit["sent"],
+  isSameWords = false,
 ): QueuedEdit {
   const base = { messageId, originalText, ...(revision === undefined ? {} : { revision }) };
   const edit = { ...base, text, ...(sent ? { sent } : {}) };
-  queuedEdits.write(place, edit);
+  queuedEdits.write(place, edit, isSameWords);
   return edit;
 }
 
@@ -1564,9 +1565,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       keepEditAside(text);
       return;
     }
-    const kept = queuedEdits.read(place);
-    // Refused, or without an answer; or given up meanwhile.
-    if (answer === false || !kept) return;
+    if (answer === false) return;
+    // Another window can have typed on in it meanwhile, unheard here: those words are not
+    // what was saved. What the answer changes is only what the words replace.
+    const kept = queuedEdits.readNow(place);
+    // Given up meanwhile.
+    if (!kept) return;
     const row =
       answer === true
         ? sliceFor(ownMachine)?.queues[summary.thread_id]?.queued.find(
@@ -1582,7 +1586,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         revision: answer.revision,
         isChanged: true,
       };
-      keepEdit(place, messageId, theirs, kept.text);
+      keepEdit(place, messageId, theirs, kept.text, undefined, true);
       tellEditAnswer(trayKey, messageId, theirs);
     } else if (kept.text === text) {
       queuedEdits.write(place, null);
@@ -1595,7 +1599,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         originalText: text,
         revision: isOwn ? row?.revision : base.revision,
       };
-      keepEdit(place, messageId, saved, kept.text);
+      keepEdit(place, messageId, saved, kept.text, undefined, true);
       tellEditAnswer(trayKey, messageId, saved);
     }
   };
