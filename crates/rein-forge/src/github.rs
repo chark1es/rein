@@ -1437,6 +1437,16 @@ impl Forge for GitHubClient {
     }
 
     async fn list_checks(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeChecks> {
+        self.checked_commit(repo, number)
+            .await
+            .map(|(checks, _)| checks)
+    }
+
+    async fn checked_commit(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<(ForgeChecks, String)> {
         validate_repo(repo)?;
         let snapshot = self.snapshot(repo, number);
         let pr = snapshot
@@ -1486,9 +1496,15 @@ impl Forge for GitHubClient {
         if pr["merge_commit_sha"].is_string()
             && matches!(pr_state(pr), ForgePrState::Open | ForgePrState::Draft)
         {
-            self.verify_check_target(repo, number, pr).await?;
+            let fresh = self.verify_check_target(repo, number, pr).await?;
+            // The first rollup can arrive without either SHA changing.
+            if self.check_target(repo, number, &fresh).await? != target {
+                return Err(ForgeError::Conflict(
+                    "the commit running CI changed while paging checks".into(),
+                ));
+            }
         }
-        Ok(finish_checks(repo, number, sha, checks))
+        Ok((finish_checks(repo, number, sha, checks), target))
     }
 
     async fn watch_signals(&self, repo: &ForgeRepoRef, number: u32) -> Result<PrWatchSignals> {

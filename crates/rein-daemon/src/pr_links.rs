@@ -396,6 +396,18 @@ pub trait PrSource: Send + Sync {
         number: u32,
     ) -> Result<ForgeChecks, PrSourceError>;
 
+    /// Checks and the exact commit they describe, from the same read.
+    async fn checked_commit(
+        &self,
+        account: &str,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<(ForgeChecks, String), PrSourceError> {
+        let checks = self.list_checks(account, repo, number).await?;
+        let target = checks.head_sha.clone();
+        Ok((checks, target))
+    }
+
     /// Reads held approvals, whether the branch is behind, and removal from a
     /// merge queue. A source that cannot tell keeps the default, which knows
     /// nothing.
@@ -1137,6 +1149,7 @@ impl PrLinkService {
                         generation,
                         instance: row.watched_at,
                         latest_head: seen.latest_head.take(),
+                        latest_ci: seen.latest_ci.take(),
                         held: seen.baseline.is_some() || seen.pending_head.is_some(),
                         seen,
                         grant: row.grant,
@@ -1212,6 +1225,7 @@ impl PrLinkService {
                             told: {
                                 let mut stored = watch.owed().cloned().unwrap_or_default();
                                 stored.latest_head.clone_from(&watch.latest_head);
+                                stored.latest_ci.clone_from(&watch.latest_ci);
                                 serde_json::to_string(&stored).ok()
                             },
                         })
@@ -2197,6 +2211,8 @@ impl PrLinkService {
             ForgePrState::Merged | ForgePrState::Closed
         ) {
             return Ok(Some(PrSnapshot {
+                ci: None,
+                synthetic: 0,
                 checks: rein_forge::finish_checks(
                     repo,
                     number,
@@ -2224,7 +2240,7 @@ impl PrLinkService {
             }
             Err(error) => return Err(error),
         };
-        let mut checks = self.source.list_checks(account_id, repo, number).await?;
+        let (mut checks, checked) = self.source.checked_commit(account_id, repo, number).await?;
         if !same_head(head, Some(&checks.head_sha)) {
             return Ok(None);
         }
@@ -2253,8 +2269,13 @@ impl PrLinkService {
         {
             return Ok(None);
         }
+        let jobs = checks.checks.len();
         include_workflows(&mut checks, &signals.workflows);
+        let synthetic = checks.checks.len() - jobs;
+        let ci = Some(CiRevision::new(checked, pr.base_sha, &checks, &signals));
         Ok(Some(PrSnapshot {
+            ci,
+            synthetic,
             summary: pr.summary,
             mergeable: pr.mergeable,
             checks,
@@ -2571,13 +2592,19 @@ impl PrLinkService {
                 else {
                     return false;
                 };
-                news.push(PrNews {
-                    key: row.lease.1.clone(),
-                    instance: watch.instance,
-                    head: watch.latest_head.clone(),
-                    terminal: row.wake.ends_watch,
-                    text: row.wake.message.clone(),
-                });
+                for (kind, text) in &row.wake.parts {
+                    news.push(PrNews {
+                        key: row.lease.1.clone(),
+                        instance: watch.instance,
+                        head: watch.latest_head.clone(),
+                        terminal: row.wake.ends_watch,
+                        ci: (*kind == NewsKind::Ci)
+                            .then(|| watch.latest_ci.clone())
+                            .flatten(),
+                        remark: *kind == NewsKind::Remark,
+                        text: text.clone(),
+                    });
+                }
                 true
             });
             if batch.is_empty() {
@@ -2814,12 +2841,12 @@ impl PrLinkService {
                 watch.delivering = Some((watch.generation, watch.seen.clone()));
                 Some(Wake {
                     thread_id: ThreadId::new(thread.clone()),
-                    message: format!(
+                    parts: vec![(NewsKind::Pull,format!(
                         "Stopped watching PR #{} in {}: {message}. {} To watch it again, call watch_pull_request once it can be read.",
                         key.number,
                         key.repo.full_name(),
                         key.repo.pr_web_url(key.number),
-                    ),
+                    ))],
                     ends_watch: true,
                     generation: watch.generation,
                     grant: watch.grant.clone(),
@@ -2902,6 +2929,55 @@ impl<'a> PollQueue<'a> {
 
 const FINAL_NOTICE: &str = r#"{"queued_final_notice":true}"#;
 
+/// Stable across polls that differ only in retrieval time or result ordering.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CiRevision {
+    checked: String,
+    base: Option<String>,
+    revision: String,
+}
+
+impl CiRevision {
+    fn new(
+        checked: String,
+        base: Option<String>,
+        checks: &ForgeChecks,
+        signals: &PrWatchSignals,
+    ) -> Self {
+        let mut rows: Vec<_> = checks
+            .checks
+            .iter()
+            .map(|job| {
+                serde_json::to_string(&(
+                    &job.name,
+                    job.status,
+                    job.required,
+                    job.expected,
+                    job.started_at,
+                    job.completed_at,
+                    &job.details_url,
+                ))
+                .expect("check fields serialize")
+            })
+            .collect();
+        rows.sort_unstable();
+        let mut holds: Vec<_> = signals
+            .approvals
+            .iter()
+            .flatten()
+            .map(|hold| (&hold.run_id, &hold.environment))
+            .collect();
+        holds.sort_unstable();
+        let bytes =
+            serde_json::to_vec(&(checks.state, rows, holds)).expect("check revision serializes");
+        Self {
+            checked,
+            base,
+            revision: blake3::hash(&bytes).to_hex().to_string(),
+        }
+    }
+}
+
 /// One portion of an automatic message. This stays in the journal, never
 /// in the client queue or the transcript. Editing the row clears the guards.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2909,6 +2985,10 @@ pub struct PrNews {
     key: PrKey,
     pub(crate) instance: DateTime<Utc>,
     head: Option<String>,
+    #[serde(default)]
+    ci: Option<CiRevision>,
+    #[serde(default)]
+    remark: bool,
     terminal: bool,
     pub(crate) text: String,
 }
@@ -2971,6 +3051,7 @@ struct WatchedPr {
 struct ThreadWatch {
     instance: DateTime<Utc>,
     latest_head: Option<String>,
+    latest_ci: Option<CiRevision>,
     /// Fresh evidence only. Never restored or inferred from what the agent was told.
     ci_until: Option<Instant>,
     /// What this watcher knows, and so what is not news to it.
@@ -2995,6 +3076,7 @@ struct ThreadWatch {
 impl ThreadWatch {
     fn note_ci(&mut self, snapshot: &PrSnapshot) {
         self.latest_head.clone_from(&snapshot.summary.head_sha);
+        self.latest_ci.clone_from(&snapshot.ci);
         let running = !is_over(snapshot)
             && snapshot
                 .checks
@@ -3020,7 +3102,7 @@ impl ThreadWatch {
         before.summary.state = ForgePrState::Open;
         before.checks =
             rein_forge::finish_checks(&before.summary.repo, before.summary.number, head, vec![]);
-        self.seen = Seen::starting_at(before, true, now);
+        self.seen = Seen::starting_at(before, false, now);
     }
 
     /// Applies the read of a watch request, and says whether the agent still
@@ -3088,6 +3170,8 @@ impl ThreadWatch {
 /// was not delivered puts all of it back.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Seen {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_ci: Option<CiRevision>,
     /// Stored independently of a held baseline so stale queued work stays
     /// stale across restart even when the agent was busy during a push.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3122,6 +3206,7 @@ impl Seen {
     /// what its memory holds.
     fn knowing(snapshot: PrSnapshot) -> Self {
         Self {
+            latest_ci: None,
             latest_head: None,
             pending_head: None,
             held_activity: None,
@@ -3186,9 +3271,16 @@ impl Drop for ReadyWake<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewsKind {
+    Ci,
+    Remark,
+    Pull,
+}
+
 struct Wake {
     thread_id: ThreadId,
-    message: String,
+    parts: Vec<(NewsKind, String)>,
     ends_watch: bool,
     /// The watcher's generation when this wake was computed. Delivery spans a
     /// whole `send_message`, and a re-watch in that window creates a watcher
@@ -3290,8 +3382,24 @@ impl WatchedPr {
                 && !has_reported_checks(&next.checks)
                 && has_reported_checks(&baseline.checks)
             {
-                next.checks = baseline.checks.clone();
-                failure_seen = watch.seen.failure_seen;
+                if baseline.synthetic == 0 {
+                    next.checks = baseline.checks.clone();
+                    failure_seen = watch.seen.failure_seen;
+                } else {
+                    let mut jobs = baseline.checks.checks.clone();
+                    jobs.truncate(jobs.len().saturating_sub(baseline.synthetic));
+                    if jobs.iter().any(|check| check.expected != Some(true)) {
+                        next.checks = rein_forge::finish_checks(
+                            &next.summary.repo,
+                            next.summary.number,
+                            next.checks.head_sha.clone(),
+                            jobs,
+                        );
+                        // Remember identities, but an empty read cannot announce a pass.
+                        next.checks.state = ForgeChecksState::Unknown;
+                        failure_seen = watch.seen.failure_seen;
+                    }
+                }
             }
             // Every push to the base branch makes the forge work the merge
             // out again, and until then it cannot say. That takes back
@@ -3318,10 +3426,21 @@ impl WatchedPr {
             } else {
                 0
             };
-            let message = (!events.is_empty()).then(|| wake_message(&events, &next));
+            let mut parts = Vec::new();
+            for kind in [NewsKind::Pull, NewsKind::Ci, NewsKind::Remark] {
+                let selected: Vec<_> = events
+                    .iter()
+                    .filter(|event| event.kind() == kind)
+                    .cloned()
+                    .collect();
+                if !selected.is_empty() {
+                    parts.push((kind, wake_message(&selected, &next)));
+                }
+            }
             let previous = std::mem::replace(
                 &mut watch.seen,
                 Seen {
+                    latest_ci: None,
                     latest_head: None,
                     pending_head: None,
                     held_activity: None,
@@ -3331,7 +3450,7 @@ impl WatchedPr {
                     comment_only_wakes,
                 },
             );
-            let Some(message) = message else {
+            if parts.is_empty() {
                 if terminal {
                     // Already merged or closed when this watcher last looked:
                     // nothing more can happen, so the watch ends quietly.
@@ -3345,7 +3464,7 @@ impl WatchedPr {
             watch.delivering = Some((watch.generation, previous));
             wakes.push(Wake {
                 thread_id: ThreadId::new(thread.clone()),
-                message,
+                parts,
                 ends_watch: terminal || comment_only_wakes >= MAX_COMMENT_ONLY_WAKES,
                 generation: watch.generation,
                 grant: watch.grant.clone(),
@@ -3374,6 +3493,11 @@ fn is_over(snapshot: &PrSnapshot) -> bool {
 /// The state a watch compares against.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PrSnapshot {
+    #[serde(default)]
+    ci: Option<CiRevision>,
+    /// Appended workflow rows, never reports that survive a later empty list.
+    #[serde(default)]
+    synthetic: usize,
     summary: ForgePrSummary,
     mergeable: ForgeMergeable,
     checks: ForgeChecks,
@@ -3459,6 +3583,18 @@ enum WatchEvent {
 }
 
 impl WatchEvent {
+    fn kind(&self) -> NewsKind {
+        match self {
+            Self::CheckFailed { .. }
+            | Self::ChecksPassed { .. }
+            | Self::ChecksFinishedAfterFailure { .. }
+            | Self::AwaitingApproval { .. }
+            | Self::NoChecks { .. } => NewsKind::Ci,
+            event if event.is_comment_only() => NewsKind::Remark,
+            _ => NewsKind::Pull,
+        }
+    }
+
     fn is_comment_only(&self) -> bool {
         matches!(
             self,
@@ -4008,6 +4144,18 @@ impl PrSource for ForgePrSource {
             .map_err(PrSourceError::from)
     }
 
+    async fn checked_commit(
+        &self,
+        account: &str,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<(ForgeChecks, String), PrSourceError> {
+        self.forge
+            .checked_commit_quiet(account, repo, number)
+            .await
+            .map_err(PrSourceError::from)
+    }
+
     async fn watch_signals(
         &self,
         account_id: &str,
@@ -4054,11 +4202,10 @@ impl crate::threads::SettleHook for PrLinkService {
 #[async_trait]
 impl crate::threads::LinkFactsSource for PrLinkService {
     fn current_news(&self, thread: &ThreadId, part: &PrNews) -> bool {
-        if !part.terminal
-            && self
-                .source
-                .read_permission(&part.key.account_id, &part.key.repo)
-                .is_err()
+        if self
+            .source
+            .read_permission(&part.key.account_id, &part.key.repo)
+            .is_err()
         {
             return false;
         }
@@ -4068,7 +4215,13 @@ impl crate::threads::LinkFactsSource for PrLinkService {
             .get(&part.key)
             .and_then(|pr| pr.watchers.get(thread.as_str()))
         {
-            return watch.instance == part.instance && watch.latest_head == part.head;
+            return watch.instance == part.instance
+                && (part.remark
+                    || (watch.latest_head == part.head
+                        && part
+                            .ci
+                            .as_ref()
+                            .is_none_or(|ci| watch.latest_ci.as_ref() == Some(ci))));
         }
         part.terminal
             && watches.finished.iter().any(|row| {
@@ -4310,6 +4463,7 @@ pub(crate) mod tests {
     }
 
     struct MockState {
+        removed: bool,
         pr: ForgePullRequest,
         checks: ForgeChecks,
         comments: ForgeCommentPage,
@@ -4346,6 +4500,7 @@ pub(crate) mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 state: Mutex::new(MockState {
+                    removed: false,
                     pr: detail(ForgePrState::Open, "sha-1", ForgeMergeable::Mergeable),
                     checks: checks(
                         "sha-1",
@@ -4449,6 +4604,17 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl PrSource for MockSource {
+        fn read_permission(
+            &self,
+            _: &str,
+            _: &ForgeRepoRef,
+        ) -> Result<Option<crate::server::Permission>, PrSourceError> {
+            if self.state().removed {
+                return Err(PrSourceError::Permanent("account removed".into()));
+            }
+            Ok(None)
+        }
+
         fn recent_pending(&self, _: &str, _: &ForgeRepoRef, _: u32) -> Option<String> {
             self.state().pending_head.clone()
         }
@@ -8099,6 +8265,8 @@ pub(crate) mod tests {
                 instance: watch.instance,
                 head: watch.latest_head.clone(),
                 terminal: false,
+                ci: watch.latest_ci.clone(),
+                remark: false,
                 text: "failed".into(),
             }
         };
@@ -8107,9 +8275,42 @@ pub(crate) mod tests {
         sink.add(&id);
         restored.restore_watches().await;
         assert!(restored.current_news(&id, &part));
+        let remark = PrNews {
+            ci: None,
+            remark: true,
+            ..part.clone()
+        };
+        source.set(|s| s.pr.base_sha = Some("moved-base".into()));
+        restored.poll_once().await;
+        assert!(!restored.current_news(&id, &part));
+        assert!(restored.current_news(&id, &remark));
+        source.set(|s| s.pr.base_sha = Some("base".into()));
+        set_checks(
+            &source,
+            "sha-1",
+            vec![check(
+                "build",
+                ForgeCheckStatus::Failure,
+                Some(true),
+                Some(3),
+            )],
+        );
+        restored.poll_once().await;
+        assert!(!restored.current_news(&id, &part));
+        assert!(restored.current_news(&id, &remark));
+        source.set(|s| s.removed = true);
+        assert!(!restored.current_news(
+            &id,
+            &PrNews {
+                terminal: true,
+                ..remark.clone()
+            }
+        ));
+        source.set(|s| s.removed = false);
         set_checks(&source, "sha-2", vec![]);
         restored.poll_once().await;
         assert!(!restored.current_news(&id, &part));
+        assert!(restored.current_news(&id, &remark));
         set_checks(&source, "sha-1", vec![]);
         restored.watch(&id, &repo(), 7).await.unwrap();
         assert!(!restored.current_news(&id, &part));

@@ -715,3 +715,19 @@ async fn closed_pr_ignores_the_final_merge_and_partial_test_merge_fails_closed()
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_merge_rollup_appearing_while_paging_invalidates_the_head_result() {
+    let server = test_merge_server(json!({"state":"FAILURE"}), "failure", false).await;
+    let base = fixture(GH_PR)["base"]["sha"].clone();
+    Mock::given(method("POST")).and(path("/api/graphql")).respond_with(
+        ResponseTemplate::new(200).set_body_json(json!({"data":{"repository":{"pullRequest":{
+            "headRefOid":HEAD, "baseRefOid":base,
+            "potentialMergeCommit":{"oid":TEST_MERGE,"parents":{"nodes":[{"oid":base},{"oid":HEAD}]},"statusCheckRollup":null}
+        }}}}))).with_priority(1).up_to_n_times(1).mount(&server).await;
+    let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+    let read = client
+        .list_checks(&repo(ForgeKind::GitHub, &server.uri()), 42)
+        .await;
+    assert!(matches!(read, Err(ForgeError::Conflict(_))), "{read:?}");
+}

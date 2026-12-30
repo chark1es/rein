@@ -162,6 +162,17 @@ pub trait Forge: Send + Sync {
     /// Fetches the head commit's checks.
     async fn list_checks(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeChecks>;
 
+    /// The checked tree can be the proposed merge instead of the head.
+    async fn checked_commit(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<(ForgeChecks, String)> {
+        let checks = self.list_checks(repo, number).await?;
+        let target = checks.head_sha.clone();
+        Ok((checks, target))
+    }
+
     /// Reads what only a pull-request watch reports: held approvals, a branch
     /// that is behind, and removal from a merge queue.
     ///

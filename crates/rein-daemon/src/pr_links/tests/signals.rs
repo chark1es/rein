@@ -286,6 +286,8 @@ async fn what_the_answer_to_a_watch_says_is_not_told_again() {
 #[test]
 fn a_baseline_stored_without_a_memory_is_read() {
     let mut told = PrSnapshot {
+        ci: None,
+        synthetic: 0,
         summary: summary(ForgePrState::Open, "sha-1"),
         mergeable: ForgeMergeable::Mergeable,
         checks: checks("sha-1", Vec::new()),
@@ -985,4 +987,56 @@ async fn a_changed_base_or_a_late_close_cannot_announce_a_pass() {
         assert_eq!(source.get_pr_calls(), MAX_HEAD_READS as usize);
         assert!(messages(&sink).is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_pending_start_does_not_swallow_an_approval() {
+    let (service, source, sink) = watching(|state| {
+        state.pending_head = Some("sha-1".into());
+        state.error = Some(PrSourceError::Transient("down".into()));
+    })
+    .await;
+    source.set(|state| {
+        state.error = None;
+        state.signals.approvals = Some(vec![held("7", None)]);
+    });
+    service.poll_once().await;
+    service.poll_once().await;
+    assert_eq!(messages(&sink).len(), 1);
+    assert!(messages(&sink)[0].contains("/actions/runs/7"));
+}
+
+#[tokio::test]
+async fn a_cancelled_workflow_without_jobs_leaves_no_pending_row() {
+    use rein_forge::{WorkflowRun, WorkflowRuns};
+    let (service, source, _) = watching(|state| {
+        state.checks = checks("sha-1", vec![]);
+        state.signals.workflows = WorkflowRuns::Unfinished(vec![WorkflowRun {
+            id: "123".into(),
+            name: "ci".into(),
+            url: None,
+        }]);
+    })
+    .await;
+    source.set(|state| state.signals.workflows = WorkflowRuns::Unfinished(vec![]));
+    service.poll_once().await;
+    assert_eq!(
+        service
+            .lock_watches()
+            .prs
+            .values()
+            .next()
+            .unwrap()
+            .watchers
+            .values()
+            .next()
+            .unwrap()
+            .seen
+            .baseline
+            .as_ref()
+            .unwrap()
+            .checks
+            .pending,
+        0
+    );
 }

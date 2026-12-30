@@ -1643,6 +1643,19 @@ impl ForgeService {
         Ok(checks)
     }
 
+    pub(crate) async fn checked_commit_quiet(
+        &self,
+        account: &str,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<(ForgeChecks, String), ForgeServiceError> {
+        self.with_client(Some(account), repo, |client| async move {
+            client.checked_commit(repo, number).await
+        })
+        .await
+        .map(|(_, read)| read)
+    }
+
     /// Reads what only a pull-request watch reports (held approvals, a branch
     /// that is behind, removal from a merge queue), without enrolling the PR
     /// in the checks poller.
