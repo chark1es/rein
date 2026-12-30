@@ -574,7 +574,23 @@ thread_id: ThreadId,
 /**
  * The cut-short turn, as `restart_interrupted` named it.
  */
-turn_id: TurnId, } | { "type": "set_thread_continue_after_restart", 
+turn_id: TurnId, } | { "type": "answer_interrupted_question", 
+/**
+ * Thread to continue.
+ */
+thread_id: ThreadId, 
+/**
+ * The interrupted turn.
+ */
+turn_id: TurnId, 
+/**
+ * Its question.
+ */
+approval_id: string, 
+/**
+ * Picks and text per question, in order. An empty list dismisses.
+ */
+answers: Array<[Array<string>, string]>, } | { "type": "set_thread_continue_after_restart", 
 /**
  * Thread to change.
  */
@@ -884,7 +900,11 @@ query: string,
 /**
  * Result cap; the daemon clamps it.
  */
-limit: number, } | { "type": "fs_download", 
+limit: number, 
+/**
+ * Accept partial or previous results during a scan with search_details.
+ */
+progressive?: boolean, } | { "type": "fs_download", 
 /**
  * Host that owns the filesystem.
  */
@@ -1108,7 +1128,19 @@ host: HostId,
 /**
  * Canonical workspace root.
  */
-workspace: string, } | { "type": "mcp_list" } | { "type": "mcp_upsert", 
+workspace: string, 
+/**
+ * Case-insensitive substring for a branch page with search_details.
+ */
+query?: string, 
+/**
+ * Maximum names on a page, clamped to 1 through 200.
+ */
+limit?: number, 
+/**
+ * Continuation for the same workspace, ref snapshot and query.
+ */
+cursor?: string, } | { "type": "mcp_list" } | { "type": "mcp_upsert", 
 /**
  * Full configuration, including any new secret values.
  */
@@ -1581,7 +1613,11 @@ task_id: ScheduleTaskId,
 /**
  * New fields.
  */
-task: ScheduleDraft, } | { "type": "delete_schedule", 
+task: ScheduleDraft, 
+/**
+ * With hello.schedule_revision, the updated_at used to prepare this edit.
+ */
+expected_updated_at?: string, } | { "type": "delete_schedule", 
 /**
  * Task to delete.
  */
@@ -3158,7 +3194,15 @@ path: string,
 /**
  * The new overrides; `None` fields inherit.
  */
-overrides: ProjectConfigOverrides, } | { "type": "get_project_config_defaults", 
+overrides: ProjectConfigOverrides, 
+/**
+ * With hello.project_override_fields, only change these keys. Omitted values inherit.
+ */
+fields?: Array<string>, 
+/**
+ * Compare just the selected fields with what the editor read.
+ */
+expected_overrides?: ProjectConfigOverrides, } | { "type": "get_project_config_defaults", 
 /**
  * Host to ask.
  */

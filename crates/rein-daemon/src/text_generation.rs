@@ -1140,13 +1140,11 @@ impl TextGenerationService {
         let mut response = tokio::time::timeout(timeout, request.send())
             .await
             .map_err(|_| TextGenerationError::Timeout)?
-            .map_err(|error| {
-                provider_error(key, format!("could not reach the provider: {error}"))
-            })?;
+            .map_err(|error| request_error(key, "could not reach the provider", error))?;
         let status = response.status();
         let (bytes, truncated) = read_response_capped(&mut response, OUTPUT_MAX_BYTES)
             .await
-            .map_err(|error| provider_error(key, format!("read the provider reply: {error}")))?;
+            .map_err(|error| request_error(key, "read the provider reply", error))?;
         let body = String::from_utf8_lossy(&bytes).into_owned();
         if !status.is_success() {
             // Redact before truncating: a cut can never leave a key fragment.
@@ -1973,6 +1971,14 @@ pub fn redact_secrets(text: &str, key: Option<&str>) -> String {
         redacted = redacted.replace(&form, "[redacted]");
     }
     redacted
+}
+
+fn request_error(key: Option<&str>, context: &str, error: reqwest::Error) -> TextGenerationError {
+    if error.is_timeout() {
+        TextGenerationError::Timeout
+    } else {
+        provider_error(key, format!("{context}: {error}"))
+    }
 }
 
 fn provider_error(key: Option<&str>, message: impl Into<String>) -> TextGenerationError {
@@ -3201,6 +3207,44 @@ mod tests {
         ] {
             assert!(removed.iter().any(|key| key == name), "{name}: {removed:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_timeout_after_the_provider_headers_is_retryable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let generator = stored(&format!("http://{}/v1", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 80\r\n\r\n{")
+                .await
+                .unwrap();
+            socket
+        });
+        let (_dir, service) = service();
+        let result = service
+            .call_generator(
+                &generator,
+                None,
+                "instruction",
+                "prompt",
+                64,
+                Duration::from_secs(1),
+            )
+            .await;
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("generator connected")
+                .unwrap(),
+        );
+        assert!(
+            matches!(result, Err(TextGenerationError::Timeout)),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]

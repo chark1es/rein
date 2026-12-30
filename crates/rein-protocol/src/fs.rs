@@ -331,6 +331,14 @@ pub struct FsBranchList {
     pub branches: Vec<String>,
     /// The base a `Base { base: None }` request resolves to, when one exists.
     pub default_base: Option<String>,
+    /// Checked-out branch, even when outside the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub current: Option<String>,
+    /// Continue this filtered snapshot, absent at the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_cursor: Option<String>,
 }
 
 /// Both sides of one file diff.

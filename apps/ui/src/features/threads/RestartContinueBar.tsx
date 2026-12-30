@@ -2,8 +2,20 @@ import { RotateCcwIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { SwapLabel } from "@/components/common/SwapLabel";
+import { QuestionFields } from "@/components/thread/lazyAnswers";
+import { useQuestionDraft } from "@/components/thread/questionDraft";
 import type { ThreadSummary } from "@/gen";
-import { continueThread, restartContinueSupported, useApp } from "@/lib/store/appStore";
+import { usePress } from "@/hooks/use-press";
+import { approvalDrafts } from "@/lib/sideDrafts";
+import {
+  answerInterruptedQuestion,
+  continueThread,
+  restartContinueSupported,
+  threadTarget,
+  useApp,
+} from "@/lib/store/appStore";
+import { useLinkDown } from "@/lib/store/linkDown";
+import type { ApprovalItem } from "@/lib/store/projection";
 
 /**
  * The strip above the composer while a turn a restart of rein cut short waits
@@ -17,7 +29,35 @@ export function RestartContinueBar({ summary }: { summary: ThreadSummary }) {
   const supported = useApp((state) => restartContinueSupported(state));
   const continuing = useApp((state) => state.pendingActions[summary.thread_id] === "continue");
   const interrupted = summary.restart_interrupted;
+  const question = useApp((state) => {
+    if (
+      !interrupted?.question_id ||
+      !threadTarget(summary.thread_id, state).client?.restartQuestions
+    )
+      return;
+    const turn = state.logs[summary.thread_id]?.turns.find((row) => row.id === interrupted.turn_id);
+    return turn?.items.find(
+      (item): item is ApprovalItem =>
+        item.kind === "approval" &&
+        item.approvalKind === "question" &&
+        item.approvalId === interrupted.question_id,
+    );
+  });
   if (!supported || !interrupted || summary.active_turn_id) return null;
+  // The summary can arrive before the interrupted question's transcript.
+  // Generic Continue would consume the question without displaying it.
+  if (interrupted.question_id && !question) return null;
+  if (question) {
+    return (
+      <InterruptedQuestion
+        key={question.approvalId}
+        summary={summary}
+        turnId={interrupted.turn_id}
+        approval={question}
+        pending={continuing}
+      />
+    );
+  }
   return (
     <div className="q-resume-bar q-restart-bar" role="status" aria-live="polite">
       <RotateCcwIcon className="q-icon s14 q-restart-ic" strokeWidth={1.75} aria-hidden />
@@ -38,5 +78,76 @@ export function RestartContinueBar({ summary }: { summary: ThreadSummary }) {
         </button>
       </div>
     </div>
+  );
+}
+
+function InterruptedQuestion({
+  summary,
+  turnId,
+  approval,
+  pending,
+}: {
+  summary: ThreadSummary;
+  turnId: string;
+  approval: ApprovalItem;
+  pending: boolean;
+}) {
+  const { t } = useTranslation("thread");
+  const threadId = summary.thread_id;
+  const draft = useQuestionDraft(approval, threadId);
+  const press = usePress();
+  const offline = useLinkDown();
+  const cached = useApp((state) => state.logs[threadId]?.cached);
+  const blocked = pending || offline || !!cached;
+  const about = JSON.stringify([threadId, turnId, approval.approvalId, draft.answers, blocked]);
+  const submit = async (dismiss: boolean) => {
+    if (blocked || (!dismiss && !draft.complete)) return;
+    const answers: Array<[string[], string]> = dismiss
+      ? []
+      : draft.answers.map(({ picked, text }) => [picked, text]);
+    const sent = await answerInterruptedQuestion(threadId, turnId, approval.approvalId, answers);
+    if (!sent || dismiss) return;
+    // Any words hidden under a single selection still go back to the composer.
+    const key = [summary.host, threadId, approval.approvalId];
+    const saved = approvalDrafts.read(key);
+    if (saved) {
+      approvalDrafts.write(key, {
+        ...saved,
+        left: true,
+        carried: { answers: answers.map(([, text]) => text.trim()), feedback: "" },
+      });
+    }
+  };
+  return (
+    <section className="q-ask q-restart-question" aria-label={t("restart.question")}>
+      <div className="q-ask-h">
+        <span className="t">{t("restart.question")}</span>
+      </div>
+      <QuestionFields
+        draft={{ ...draft, oneTap: false }}
+        disabled={blocked}
+        about={about}
+        onSend={() => void submit(false)}
+      />
+      <div className="q-ask-f">
+        <span className="grow" />
+        <button
+          type="button"
+          className="q-btn secondary"
+          disabled={blocked}
+          {...press.button(about, { onClick: () => void submit(true) })}
+        >
+          {t("restart.dismiss")}
+        </button>
+        <button
+          type="button"
+          className="q-btn primary"
+          disabled={blocked || !draft.complete}
+          {...press.button(about, { onClick: () => void submit(false) })}
+        >
+          {t("restart.sendAnswer")}
+        </button>
+      </div>
+    </section>
   );
 }

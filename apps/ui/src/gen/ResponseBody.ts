@@ -589,6 +589,18 @@ journal_space?: boolean,
  */
 schedule_filters?: boolean, 
 /**
+ * Schedule edits can require the last observed updated_at.
+ */
+schedule_revision?: boolean, 
+/**
+ * A question interrupted by a restart can be answered by message.
+ */
+restart_questions?: boolean, 
+/**
+ * Project override writes can name and compare individual fields.
+ */
+project_override_fields?: boolean, 
+/**
  * The daemon answers [`crate::ClientRequest::Ping`] ahead of
  * running requests (ADR-204). An older daemon omits it, and a
  * client keeps probing with `list_hosts`.
@@ -627,6 +639,10 @@ terminal_paste_ack?: boolean,
  * The client can request folder badges and Git invalidations separately.
  */
 workspace_updates?: boolean, 
+/**
+ * Message identities, progressive file lists and branch pages (ADR-314).
+ */
+search_details?: boolean, 
 /**
  * Push and PR requests can opt into long pre-push hooks.
  */
@@ -977,7 +993,11 @@ paths: Array<string>,
  * More files match than `paths` holds, or the workspace has more
  * files than the daemon looks at.
  */
-truncated: boolean, } | { "type": "fs_download", 
+truncated: boolean, 
+/**
+ * A scan is in progress. Repeat the current query until this clears.
+ */
+scanning?: boolean, } | { "type": "fs_download", 
 /**
  * The file's own name.
  */

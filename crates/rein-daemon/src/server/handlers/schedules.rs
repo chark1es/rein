@@ -40,8 +40,12 @@ pub(super) async fn handle(
             .await
             .map(|task| ResponseBody::ScheduleTask { task })
             .map_err(|error| error.into_proto()),
-        ClientRequest::UpdateSchedule { task_id, task } => service
-            .update(&task_id, task)
+        ClientRequest::UpdateSchedule {
+            task_id,
+            task,
+            expected_updated_at,
+        } => service
+            .update_seen(&task_id, task, expected_updated_at)
             .await
             .map(|task| ResponseBody::ScheduleTask { task })
             .map_err(|error| error.into_proto()),

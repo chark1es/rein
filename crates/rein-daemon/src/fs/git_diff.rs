@@ -1323,36 +1323,103 @@ pub fn commits(workspace: &Path, requested: Option<&str>) -> Result<FsDiffCommit
 
 /// Local and remote-tracking branch names, plus the default base when one resolves.
 pub fn branches(workspace: &Path) -> Result<rein_protocol::FsBranchList, FsError> {
+    branch_list(workspace, false)
+}
+
+pub(super) fn branch_list(
+    workspace: &Path,
+    paged: bool,
+) -> Result<rein_protocol::FsBranchList, FsError> {
     let repo = repository_root(workspace)
         .ok_or_else(|| FsError::NotFound("This workspace is not a git repository.".into()))?;
-    let out = run_git(
-        &repo,
-        &[
+    let out = if paged {
+        indexed_refs(&repo, 8 * 1024 * 1024)?
+    } else {
+        run_git(
+            &repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )?
+    };
+    let current = if paged {
+        run_git_ok(&repo, &["symbolic-ref", "--quiet", "HEAD"])
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|name| crate::worktrees::git::branch_of_ref(&name))
+            .filter(|name| valid_base_name(name))
+    } else {
+        None
+    };
+    Ok(rein_protocol::FsBranchList {
+        branches: branch_names(&out),
+        default_base: default_base_name(workspace),
+        current,
+        next_cursor: None,
+    })
+}
+
+fn indexed_refs(repo: &Path, bytes: u64) -> Result<Vec<u8>, FsError> {
+    let output = crate::process_tree::limited_output(
+        git_in(repo).args([
             "for-each-ref",
             "--format=%(refname)",
+            "--count=100001",
             "refs/heads",
             "refs/remotes",
-        ],
-    )?;
+        ]),
+        review_timeout(),
+        bytes,
+        git::spawn,
+    )
+    .map_err(|error| {
+        FsError::Io(format!(
+            "Could not list branches within the time and output limits: {error:?}"
+        ))
+    })?;
+    if !output.status.success() {
+        return Err(FsError::Invalid(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    if output.stdout.iter().filter(|b| **b == b'\n').count() > 100_000 {
+        return Err(FsError::TooLarge(
+            "This repository has too many branches to index.".into(),
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn branch_names(out: &[u8]) -> Vec<String> {
     let mut local = BTreeSet::new();
     let mut remote = BTreeSet::new();
-    for line in text_of(&out).lines() {
+    for bytes in out.split(|b| *b == b'\n') {
+        let Ok(line) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let line = line.trim_end_matches('\r');
         if let Some(name) = line.strip_prefix("refs/heads/") {
             if !name.is_empty() {
                 local.insert(name.to_owned());
             }
-        } else if let Some(name) = line.strip_prefix("refs/remotes/") {
-            if !name.is_empty() && !name.ends_with("/HEAD") {
-                remote.insert(name.to_owned());
-            }
+        } else if let Some(name) = line.strip_prefix("refs/remotes/")
+            && !name.is_empty()
+            && !name.ends_with("/HEAD")
+        {
+            remote.insert(name.to_owned());
         }
     }
-    let mut branches: Vec<String> = local.into_iter().collect();
-    branches.extend(remote);
-    Ok(rein_protocol::FsBranchList {
-        branches,
-        default_base: default_base_name(workspace),
-    })
+    remote.retain(|name| !local.contains(name));
+    local.into_iter().chain(remote).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn branches_deduplicate_local_names_and_skip_malformed_refs() {
+    let names=branch_names(b"refs/remotes/origin/topic\nrefs/heads/origin/topic\nrefs/remotes/origin/HEAD\nrefs/heads/bad\xff\nrefs/heads/main\n");
+    assert_eq!(names, ["main", "origin/topic"]);
 }
 
 /// Pin HEAD for both the path lookup and any rename detection. Only an
@@ -1656,6 +1723,15 @@ mod tests {
             run(&["update-ref", &format!("refs/remotes/{remote}/main"), "HEAD"]);
         }
         dir
+    }
+
+    #[test]
+    fn a_branch_index_never_parses_an_over_budget_prefix() {
+        let dir = repo_with_remotes(&["origin"]);
+        let refs = indexed_refs(dir.path(), 1024).unwrap();
+        assert!(refs.len() > 10);
+        assert!(indexed_refs(dir.path(), refs.len() as u64 - 1).is_err());
+        assert_eq!(indexed_refs(dir.path(), refs.len() as u64).unwrap(), refs);
     }
 
     /// `git remote` lists by name, so `fork` comes before `origin`; a branch

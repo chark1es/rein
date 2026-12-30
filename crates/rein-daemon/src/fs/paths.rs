@@ -40,7 +40,7 @@ pub const MAX_RESPONSE_BYTES: usize = DEFAULT_MAX_FRAME_BYTES - FRAME_HEADROOM_B
 pub const MAX_WRITE_BYTES: usize = 8 * 1024 * 1024;
 
 /// A filesystem-service failure, mapped to a protocol error at the server edge.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum FsError {
     /// The path is outside the authorised workspace (or a symlink escapes it).
     #[error("{0}")]

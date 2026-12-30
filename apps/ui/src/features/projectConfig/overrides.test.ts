@@ -9,7 +9,7 @@ import { saveProjectOverrides } from "./ProjectConfigSettings";
 
 const folder = { host: "host_1", path: "/work/api" };
 
-/** A computer that takes the overrides whole, as every daemon so far does. */
+/** An older computer that takes the overrides whole. */
 function computer(overrides: Record<string, unknown>) {
   const at = { overrides };
   const view = () => ({ ...folder, overrides: at.overrides }) as unknown as ProjectConfigView;
@@ -23,6 +23,24 @@ function computer(overrides: Record<string, unknown>) {
 }
 
 describe("one project override", () => {
+  it("names the edited field even when it goes back to inherit", async () => {
+    const before = { base_branch: "review", submodules: "recursive" };
+    let edit: ClientRequest | undefined;
+    const client = {
+      projectOverrideFields: true,
+      request: async (request: ClientRequest) => {
+        if (request.type === "set_project_config_overrides") edit = request;
+        return { type: "project_config", view: { ...folder, overrides: before } };
+      },
+    } as unknown as ReinClient;
+    await saveProjectOverrides(folder, { base_branch: "" }, { base_branch: "review" }, client);
+    expect(edit).toMatchObject({
+      fields: ["base_branch"],
+      expected_overrides: before,
+      overrides: { submodules: "recursive" },
+    });
+  });
+
   it("is saved over what another device set since, in either order", async () => {
     const edits: Partial<ProjectConfigOverrides>[] = [
       { base_branch: "develop" },

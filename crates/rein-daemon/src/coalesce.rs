@@ -82,7 +82,7 @@ impl<V> Default for Slot<V> {
 /// What a request does next, decided under the lock.
 enum Step<V> {
     Answer(V),
-    Wait(watch::Receiver<Option<V>>),
+    Wait(watch::Receiver<Option<V>>, bool),
 }
 
 impl<K, V> Coalescer<K, V>
@@ -154,9 +154,9 @@ where
         let mut lost = 0;
         loop {
             let step = self.step(&key, ticket, &compute);
-            let mut receiver = match step {
+            let (mut receiver, covered) = match step {
                 Step::Answer(value) => return Some(value),
-                Step::Wait(receiver) => receiver,
+                Step::Wait(receiver, covered) => (receiver, covered),
             };
             let finished = async {
                 // A closed channel means the run ended without an answer
@@ -175,6 +175,11 @@ where
                 },
                 None => finished.await,
             };
+            // A concurrent completion may have evicted our slot already.
+            // Tickets covered by this run can always use its own answer.
+            if answered && covered {
+                return receiver.borrow().clone();
+            }
             if !answered {
                 lost += 1;
                 if lost > 1 {
@@ -202,8 +207,8 @@ where
         {
             return Step::Answer(done.value.clone());
         }
-        if let Some((_, receiver)) = &slot.running {
-            return Step::Wait(receiver.clone());
+        if let Some((covers, receiver)) = &slot.running {
+            return Step::Wait(receiver.clone(), ticket < *covers);
         }
         // Start a run covering every ticket handed out so far.
         let covers = slot.next;
@@ -223,6 +228,7 @@ where
             // request starts a fresh one instead of waiting forever.
             let guard = RunGuard {
                 owner: this,
+                finished: false,
                 key,
                 covers,
                 epoch,
@@ -231,7 +237,7 @@ where
             guard.finish(value.clone());
             let _ = sender.send(Some(value));
         });
-        Step::Wait(receiver)
+        Step::Wait(receiver, true)
     }
 
     /// Drops idle keys (no run, oldest answer first) until within capacity.
@@ -285,6 +291,7 @@ where
     V: Clone + Send + Sync + 'static,
 {
     owner: Arc<Coalescer<K, V>>,
+    finished: bool,
     key: K,
     covers: u64,
     epoch: u64,
@@ -295,7 +302,7 @@ where
     K: Clone + Eq + Hash + Send + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    fn finish(self, value: V) {
+    fn finish(mut self, value: V) {
         let mut slots = self.owner.lock();
         if let Some(slot) = slots.get_mut(&self.key) {
             slot.done = Some(Done {
@@ -307,8 +314,10 @@ where
             });
             slot.running = None;
         }
-        // Unlocked before `Drop` runs, which then finds nothing running.
-        drop(slots);
+        // Every other key could have been busy at admission. Trim again
+        // when the value becomes idle, without waiting for another caller.
+        self.owner.evict(&mut slots, &self.key);
+        self.finished = true;
     }
 }
 
@@ -318,6 +327,9 @@ where
     V: Clone + Send + Sync + 'static,
 {
     fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
         if let Some(slot) = self.owner.lock().get_mut(&self.key)
             && slot.running.as_ref().map(|(covers, _)| *covers) == Some(self.covers)
         {
@@ -499,6 +511,34 @@ mod tests {
         assert_eq!(ask().await, 1, "the run's own request gets its answer");
         assert_eq!(ask().await, 2, "an incomplete answer is never reused");
         assert_eq!(ask().await, 2, "a complete one is");
+    }
+
+    #[tokio::test]
+    async fn concurrent_builds_drop_excess_snapshots_as_they_finish() {
+        let cache = Arc::new(Coalescer::new(Duration::from_secs(60), 3));
+        let together = Arc::new(tokio::sync::Barrier::new(8));
+        let runs = counter();
+        let requests = (0..8).map(|key| {
+            let together = together.clone();
+            let runs = runs.clone();
+            cache.get(key, move || {
+                let together = together.clone();
+                let runs = runs.clone();
+                async move {
+                    assert!(
+                        runs.fetch_add(1, Ordering::SeqCst) < 8,
+                        "an evicted answer was recomputed"
+                    );
+                    together.wait().await;
+                    key
+                }
+            })
+        });
+        assert_eq!(
+            futures::future::join_all(requests).await,
+            (0..8).collect::<Vec<_>>()
+        );
+        assert!(cache.len() <= 3);
     }
 
     #[tokio::test]
