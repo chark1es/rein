@@ -72,7 +72,10 @@ cannot resolve a folder.
 Conversations under `~/Downloads` are excluded, including when that folder
 is a symlink or the path has a Windows extended-length prefix. Both project
 and individual imports check the full transcript and skip conversations
-that switch between different checkouts.
+that switch between different checkouts. If a later folder cannot be resolved,
+rein keeps the messages and the last usable folder, then checks that folder
+again before import. A warning means rein could not tell whether the missing
+folder belonged to another checkout. Review the conversation before continuing it.
 
 An imported conversation from a linked worktree keeps the worktree as its
 working folder, because that is where a native resume has to run. It is listed

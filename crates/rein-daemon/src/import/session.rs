@@ -451,7 +451,7 @@ impl ImportService {
     ) -> Result<ImportedSession, ProtoError> {
         let _one_at_a_time = self.single.lock().await;
         let mut remaining = MAX_PROJECT_BYTES;
-        let request = prepare(
+        let (request, warning) = prepare(
             &found.file,
             &self.host,
             &self.home,
@@ -474,7 +474,7 @@ impl ImportService {
         let imported = self.claims().await?;
         if let Some(thread_id) = imported.threads.get(&key) {
             return self
-                .reuse_import(thread_id.clone(), &found.file.project)
+                .reuse_import(thread_id.clone(), &found.file.project, warning)
                 .await;
         }
         if let Some(id) = request.resume_id.as_deref()
@@ -508,7 +508,9 @@ impl ImportService {
             }
         })?;
         if !created {
-            return self.reuse_import(thread_id, &found.file.project).await;
+            return self
+                .reuse_import(thread_id, &found.file.project, warning)
+                .await;
         }
         let mut warnings = Vec::new();
         let project = &found.project;
@@ -524,6 +526,7 @@ impl ImportService {
         if warnings.is_empty() {
             registration::finished(self.journal.as_ref(), &project.path).await;
         }
+        warnings.extend(warning.map(str::to_owned));
         Ok(ImportedSession {
             thread_id,
             created,
@@ -538,6 +541,7 @@ impl ImportService {
         &self,
         thread_id: ThreadId,
         project: &ProjectLocation,
+        warning: Option<&str>,
     ) -> Result<ImportedSession, ProtoError> {
         let meta = self
             .threads
@@ -563,7 +567,7 @@ impl ImportService {
         Ok(ImportedSession {
             thread_id,
             created: false,
-            warnings: Vec::new(),
+            warnings: warning.into_iter().map(str::to_owned).collect(),
         })
     }
 

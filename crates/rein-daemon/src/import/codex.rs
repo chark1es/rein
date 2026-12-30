@@ -468,7 +468,7 @@ fn find_rollout_in(
 struct RolloutParser {
     fallback: DateTime<Utc>,
     budget: RecordBudget,
-    cwd: Option<PathBuf>,
+    cwd: super::WorkingFolder,
     session_id: Option<String>,
     model: Option<String>,
     last_seen: Option<DateTime<Utc>>,
@@ -481,7 +481,7 @@ impl RolloutParser {
         Self {
             fallback,
             budget: RecordBudget::default(),
-            cwd: None,
+            cwd: super::WorkingFolder::default(),
             session_id: None,
             model: None,
             last_seen: None,
@@ -500,7 +500,7 @@ impl RolloutParser {
             self.last_seen = Some(self.last_seen.map_or(at, |seen| seen.max(at)));
         }
         if let Some(value) = record.cwd() {
-            super::observe_cwd(&mut self.cwd, value)?;
+            self.cwd.observe(value)?;
         }
         // A fork rollout repeats `session_meta`; the first id names the
         // conversation, exactly as `peek` and the discovery scan read it. An
@@ -638,7 +638,7 @@ impl RolloutParser {
     fn finish(mut self, path: &Path) -> Result<ParsedConversation, SkipReason> {
         flush_turn(&mut self.history, &mut self.turn);
         let fallback = self.fallback;
-        let Some(cwd) = self.cwd else {
+        let Some(cwd) = self.cwd.current else {
             return Err(SkipReason::NoWorkingDirectory);
         };
         let first_message_at = self.history.first_at();
@@ -663,6 +663,7 @@ impl RolloutParser {
             source: ImportSource::Codex,
             path: path.to_path_buf(),
             cwd,
+            skipped_folder: self.cwd.skipped,
             session_id: self.session_id,
             title,
             model: self.model,

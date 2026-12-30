@@ -240,6 +240,7 @@ pub(crate) struct ParsedConversation {
     pub source: ImportSource,
     pub path: PathBuf,
     pub cwd: PathBuf,
+    skipped_folder: bool,
     pub session_id: Option<String>,
     pub title: String,
     pub model: Option<String>,
@@ -682,20 +683,41 @@ impl ProjectLocation {
     }
 }
 
-/// Check changes as the records stream past so A → B → A cannot hide B.
-/// Moving among subdirectories or linked worktrees of one checkout is fine.
-fn observe_cwd(current: &mut Option<PathBuf>, value: &str) -> Result<(), SkipReason> {
-    let next = Path::new(value);
-    if let Some(previous) = current.as_deref() {
-        if previous == next {
+const FOLDER_WARNING: &str = "A working folder was unavailable. Its messages were kept, but rein could not verify that they belonged to the same project.";
+
+/// Keep the last usable working folder. A removed directory cannot
+/// establish a new project or erase evidence of an earlier checkout.
+#[derive(Default)]
+struct WorkingFolder {
+    current: Option<PathBuf>,
+    skipped: bool,
+    // Adjacent records often repeat the same unavailable path.
+    missing: Option<PathBuf>,
+}
+
+impl WorkingFolder {
+    fn observe(&mut self, value: &str) -> Result<(), SkipReason> {
+        let next = Path::new(value);
+        if self.missing.as_deref() == Some(next) {
             return Ok(());
         }
-        if checkout(previous)?.path != checkout(next)?.path {
-            return Err(SkipReason::DifferentProject);
+        self.missing = None;
+        if let Some(previous) = self.current.as_deref() {
+            if previous == next {
+                return Ok(());
+            }
+            let Ok(folder) = checkout(next) else {
+                self.skipped = true;
+                self.missing = Some(next.to_owned());
+                return Ok(());
+            };
+            if checkout(previous)?.path != folder.path {
+                return Err(SkipReason::DifferentProject);
+            }
         }
+        self.current = Some(next.to_owned());
+        Ok(())
     }
-    *current = Some(next.to_path_buf());
-    Ok(())
 }
 
 /// One accepted transcript in a project group.
@@ -1125,7 +1147,7 @@ impl ImportRunner {
                 // A usable head can hide a bad tail or a late owned id. A
                 // retry still reads at most one batch, but these revisions
                 // no longer fill it ahead of files we have never tried.
-                if !matches!(result, Ok(Imported::Created))
+                if !matches!(result, Ok(Imported::Created(_)))
                     && (remaining > 0 || before == MAX_PROJECT_BYTES)
                 {
                     failed = true;
@@ -1136,7 +1158,12 @@ impl ImportRunner {
                 }
                 progress.conversations_done += 1;
                 match result {
-                    Ok(Imported::Created) => {
+                    Ok(Imported::Created(warning)) => {
+                        if let Some(message) = warning
+                            && reported.insert(message)
+                        {
+                            progress.warnings.push(message.to_owned());
+                        }
                         progress.imported += 1;
                         if !created && !saved {
                             if let Some(warning) =
@@ -1191,7 +1218,8 @@ impl ImportRunner {
         file: &ConversationFile,
         remaining: &mut u64,
     ) -> Result<Imported, ImportFailure> {
-        let Some(request) = prepare(file, &self.host, &self.home, remaining, &self.cache).await?
+        let Some((request, warning)) =
+            prepare(file, &self.host, &self.home, remaining, &self.cache).await?
         else {
             return Ok(Imported::Nothing);
         };
@@ -1205,7 +1233,7 @@ impl ImportRunner {
             })
             .map(|created| {
                 if created {
-                    Imported::Created
+                    Imported::Created(warning)
                 } else {
                     Imported::AlreadyClaimed
                 }
@@ -1247,7 +1275,7 @@ async fn prepare(
     home: &Path,
     remaining: &mut u64,
     cache: &cache::HeadCache,
-) -> Result<Option<NewImportedThread>, ImportFailure> {
+) -> Result<Option<(NewImportedThread, Option<&'static str>)>, ImportFailure> {
     // Parsing streams a whole transcript from disk. It runs off the async
     // runtime, the same way a discovery scan does, so a long conversation
     // cannot hold a worker thread that other requests need.
@@ -1303,25 +1331,29 @@ async fn prepare(
         cache.forget(&file.candidate);
         return Err(ImportFailure::Skipped(SkipReason::DifferentSession));
     }
-    Ok(Some(NewImportedThread {
-        host: host.clone(),
-        harness: file.candidate.source.harness(),
-        workspace_path: parsed.cwd.display().to_string(),
-        project_path,
-        model: parsed.model.unwrap_or_default(),
-        title: if title.trim().is_empty() {
-            "Imported thread".to_owned()
-        } else {
-            title
+    let warning = parsed.skipped_folder.then_some(FOLDER_WARNING);
+    Ok(Some((
+        NewImportedThread {
+            host: host.clone(),
+            harness: file.candidate.source.harness(),
+            workspace_path: parsed.cwd.display().to_string(),
+            project_path,
+            model: parsed.model.unwrap_or_default(),
+            title: if title.trim().is_empty() {
+                "Imported thread".to_owned()
+            } else {
+                title
+            },
+            created_at: parsed.created_at,
+            last_active: parsed.last_active,
+            resume_id: parsed.session_id,
+            source: parsed.source,
+            source_path: parsed.path.display().to_string(),
+            source_key: claim_key,
+            messages,
         },
-        created_at: parsed.created_at,
-        last_active: parsed.last_active,
-        resume_id: parsed.session_id,
-        source: parsed.source,
-        source_path: parsed.path.display().to_string(),
-        source_key: claim_key,
-        messages,
-    }))
+        warning,
+    )))
 }
 
 /// Dropping an async task does not stop its blocking reader. Check the
@@ -1378,7 +1410,7 @@ async fn parse_off_runtime(
 /// What one conversation's import attempt did.
 enum Imported {
     /// A new thread was written.
-    Created,
+    Created(Option<&'static str>),
     /// Another run had already claimed the source.
     AlreadyClaimed,
     /// The transcript has nothing importable.

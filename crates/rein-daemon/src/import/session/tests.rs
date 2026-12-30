@@ -1282,7 +1282,7 @@ async fn a_restart_finishes_the_registration_after_the_import_commit() {
     let path = f.claude_in(&subfolder, "one", Some("one"), "Help", 10);
     let found = f.find(Some("one")).await.unwrap();
     let mut remaining = MAX_PROJECT_BYTES;
-    let request = prepare(
+    let (request, _) = prepare(
         &found.file,
         &f.import.host,
         &f.home,
@@ -1328,4 +1328,54 @@ async fn completed_imports_never_restore_a_removed_project_on_startup() {
         assert!(f.projects.list().await.is_empty());
         f.manager.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn a_removed_subfolder_preserves_the_conversation_and_reports_the_uncertainty() {
+    let f = Fixture::new().await;
+    std::fs::create_dir(f.workspace.join(".git")).unwrap();
+    let sub = f.workspace.join("old");
+    std::fs::create_dir(&sub).unwrap();
+    let path = f.claude("one", Some("one"), "Start", 10);
+    let body = std::fs::read_to_string(&path).unwrap();
+    let middle = serde_json::json!({"cwd":sub,"type":"user","message":{"content":"In old"}});
+    let back = serde_json::json!({"cwd":f.workspace,"type":"progress"});
+    std::fs::write(&path, format!("{body}{middle}\n{back}\n")).unwrap();
+    std::fs::remove_dir(sub).unwrap();
+
+    f.import_project().await;
+    let status = f.import.status().await.unwrap();
+    assert_eq!(status.imported, 1);
+    assert_eq!(status.warnings, [FOLDER_WARNING]);
+    assert_eq!(f.threads().await, 1);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_removed_linked_worktree_does_not_hide_the_last_usable_folder() {
+    let f = Fixture::new().await;
+    let worktree = f.home.join("linked");
+    let git = f.workspace.join(".git/worktrees/linked");
+    std::fs::create_dir_all(&git).unwrap();
+    std::fs::create_dir(&worktree).unwrap();
+    std::fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", git.display()),
+    )
+    .unwrap();
+    std::fs::write(git.join("commondir"), "../..\n").unwrap();
+    assert_eq!(checkout(&worktree).unwrap().path, f.workspace);
+    let path = f.codex(Some("one"), "Start", 10);
+    let body = std::fs::read_to_string(&path).unwrap();
+    let visit = serde_json::json!({"type":"turn_context","payload":{"cwd":worktree}});
+    let back = serde_json::json!({"type":"turn_context","payload":{"cwd":f.workspace}});
+    std::fs::write(&path, format!("{body}{visit}\n{back}\n")).unwrap();
+    std::fs::remove_dir_all(worktree).unwrap();
+    std::fs::remove_dir_all(git).unwrap();
+
+    let done = f.import(Some("one")).await;
+    assert_eq!(done.warnings, [FOLDER_WARNING]);
+    let meta = f.manager.thread_meta(&done.thread_id).await.unwrap();
+    assert_eq!(Path::new(&meta.workspace_path), f.workspace);
+    f.manager.shutdown().await;
 }
