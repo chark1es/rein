@@ -37,9 +37,14 @@ impl StatusMap {
     /// A collapsed folder must still show that something under it changed, so
     /// the badge is the loudest status in the subtree, not a synthetic "dirty".
     pub fn for_directory(&self, rel: &str) -> Option<GitFileStatus> {
+        self.aggregate_directory(rel, || {})
+    }
+
+    fn aggregate_directory(&self, rel: &str, mut visited: impl FnMut()) -> Option<GitFileStatus> {
         let prefix = format!("{}/", rel.trim_end_matches('/'));
         let mut best: Option<GitFileStatus> = None;
         for (path, status) in self.statuses.range(prefix.clone()..) {
+            visited();
             if !path.starts_with(&prefix) {
                 break;
             }
@@ -453,6 +458,25 @@ mod tests {
         assert_eq!(parse_xy('?', '?'), Some(GitFileStatus::Untracked));
         assert_eq!(parse_xy('U', 'U'), Some(GitFileStatus::Conflicted));
         assert_eq!(parse_xy(' ', ' '), None);
+    }
+
+    #[test]
+    fn a_sibling_costs_at_most_one_nonmatching_entry() {
+        let statuses = (0..1000)
+            .map(|index| (format!("folder-{index}/one"), GitFileStatus::Added))
+            .collect();
+        let map = StatusMap {
+            statuses,
+            repo_root: None,
+        };
+        let mut count = 0;
+        for index in 0..1000 {
+            assert_eq!(
+                map.aggregate_directory(&format!("folder-{index}"), || count += 1),
+                Some(GitFileStatus::Added)
+            );
+        }
+        assert!(count <= 2000);
     }
 
     #[test]

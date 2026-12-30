@@ -118,9 +118,8 @@ fn start(head: &Path, updates: Updates) -> Option<Arc<Watch>> {
         loop {
             tokio::select! {
                 biased;
-                _=&mut closed=>break,
-                Some(())=changes.recv()=>{},
-                else=>break,
+                _ = &mut closed => break,
+                change = changes.recv() => if change.is_none() { break; },
             }
             // A checkout may replace HEAD through a sequence of writes and
             // renames. Let them settle and retry a temporarily unreadable HEAD.
