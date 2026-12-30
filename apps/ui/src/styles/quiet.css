@@ -409,6 +409,24 @@ body {
 .q-input.q-mono {
   font-size: 12px;
 }
+/* A text area that grows with its text, over the room of a text it always has. */
+.q-field > .ctl > .q-input-room {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 0%;
+  min-width: 8rem;
+}
+.q-input-room > .q-input {
+  grid-area: 1 / 1;
+  height: auto;
+  min-height: 100%;
+  padding: 8px 10px;
+  line-height: 1.5;
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
 .q-input:focus-visible {
   outline: none;
   box-shadow:

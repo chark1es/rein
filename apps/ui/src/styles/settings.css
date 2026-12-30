@@ -936,3 +936,8 @@
 [data-held] :is(.ctl, .q-snooze-opt) ::placeholder {
   visibility: hidden;
 }
+/* The box itself shows, not its room, and not the prompt that stands in. */
+[data-held] .q-input-room > textarea {
+  visibility: visible;
+  -webkit-text-fill-color: transparent;
+}
