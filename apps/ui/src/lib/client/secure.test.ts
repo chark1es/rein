@@ -2221,11 +2221,15 @@ describe("secure transport and the stored ticket", () => {
       });
       await waitFor(() => FakeSocket.instances.length === 1);
       const core = cores[0] as FakeCore;
-      // The engine counts this close as a silent refusal and ends the session
-      // while `path_closed` is still running.
+      // The first close retries this ticket. The second expires it.
+      core.onPathClosed = () => (core.callbacks.redial as (index: number) => void)(0);
+      (FakeSocket.instances[0] as FakeSocket).onclose?.({ reason: "" });
+      await waitFor(() => FakeSocket.instances.length === 2);
+      expect(frames).toEqual([]);
+      expect(cores).toHaveLength(1);
       core.onPathClosed = () =>
         (core.callbacks.closed as (reason: string) => void)("session expired");
-      (FakeSocket.instances[0] as FakeSocket).onclose?.({ reason: "" });
+      (FakeSocket.instances[1] as FakeSocket).onclose?.({ reason: "" });
       await waitFor(() => cores.length === 2);
       // Not an `allPathsClosed` close: a fresh session in place, no ticket.
       expect(frames).toEqual([]);

@@ -503,7 +503,7 @@ export function NetworkAccessSettings() {
         </div>
       ) : null}
 
-      {devices && (devices.length > 0 || enabled) ? (
+      {devices && (devices.length > 0 || enabled || state.devicesError) ? (
         <>
           <DirectDevicesTable
             devices={devices}

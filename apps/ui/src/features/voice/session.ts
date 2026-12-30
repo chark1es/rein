@@ -129,6 +129,7 @@ export function transientTranscribeError(error: ProtoError): boolean {
       client.kind,
     );
   }
+  if (error.code === "conflict") return true; // The original destination can be restored.
   return ["internal", "rate_limited", "origin_unavailable", "delivery_unclear"].includes(
     error.code,
   );
@@ -198,7 +199,15 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
       .filter(Boolean)
       .join(" ");
 
+  let waitingForAudio = true;
+  const listening = () => {
+    if (!waitingForAudio) return;
+    waitingForAudio = false;
+    out.phase("listening");
+  };
+  recognition.onaudiostart = listening;
   recognition.onresult = (event) => {
+    listening();
     interim = "";
     for (let index = event.resultIndex; index < event.results.length; index += 1) {
       const result = event.results[index];
@@ -206,7 +215,6 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
       if (result.isFinal) finals.push(result[0].transcript);
       else interim += result[0].transcript;
     }
-    out.phase("listening");
   };
   /** The words that came before the failure are never lost with it. */
   const fail = (failure: DictationFailure) => {
@@ -237,19 +245,20 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
   };
   try {
     recognition.start();
-    out.phase("listening");
   } catch {
     queueMicrotask(() => out.fail({ kind: "service" }));
   }
   timer = setTimeout(() => {
     out.cut("limit");
     out.phase("transcribing");
+    waitingForAudio = false;
     recognition.stop();
   }, MAX_RECORDING_MS);
   return {
     finish() {
       if (out.over) return;
       out.phase("transcribing");
+      waitingForAudio = false;
       recognition.stop();
     },
     discard() {
@@ -287,19 +296,85 @@ export function microphoneFailure(error: unknown): DictationFailure {
 }
 
 /** Asks the host to delete a recording nobody will transcribe. */
-function discardOnHost(blob: string): void {
-  void getClient()
-    .request({ type: "discard_recording", blob })
-    .catch(() => undefined);
+function discardOnHost(client: Host, blob: string): void {
+  void client.request({ type: "discard_recording", blob }).catch(() => undefined);
 }
 
 // A failed recording is retried with the same Blob. Neither switching
 // computers nor changing settings can release its local-only restriction.
 const localRecordings = new WeakSet<Blob>();
+const recordingEpochs = new WeakMap<Blob, string>();
 
 function localOnly(): boolean {
   const view = getLocalSpeech().view;
   return Boolean(view?.selected || view?.choice_required);
+}
+
+// A host predating destination-bound recordings can only be checked from
+// this device. Keep the original view with the audio, including which
+// settings this device was allowed to read. A network error is never a
+// successful read, even if both requests happened to fail.
+async function visible<T>(request: Promise<T>): Promise<T | null> {
+  try {
+    return await request;
+  } catch (error) {
+    if (toProtoError(error).code === "forbidden") return null;
+    throw error;
+  }
+}
+
+async function olderSpeechChoice(client: Host) {
+  const [speech, settings, list] = await Promise.all([
+    client.hasSpeechStatus ? visible(readSpeechChoice(client)) : undefined,
+    visible(client.request({ type: "get_dictation_settings" })),
+    visible(client.request({ type: "list_text_generators" })),
+  ]);
+  const view = speech?.view;
+  const id = settings?.settings.generator_id;
+  // With no right to see the selection, compare every visible destination.
+  const endpoints = list?.generators
+    .filter((row) => id === undefined || row.id === id)
+    .map((row) => [row.id, row.base_url]);
+  return {
+    client,
+    local: Boolean(view?.selected || view?.choice_required),
+    choice: JSON.stringify({
+      status: client.hasSpeechStatus,
+      selected: view?.selected,
+      required: view && Boolean(view.choice_required),
+      epoch: view?.speech_epoch,
+      id,
+      endpoints,
+    }),
+  };
+}
+
+type OlderChoice = Awaited<ReturnType<typeof olderSpeechChoice>>;
+const olderRecordings = new WeakMap<Blob, OlderChoice>();
+
+async function stillChosen(
+  client: Host,
+  before: OlderChoice,
+  recording: Blob,
+  out: ReturnType<typeof guard>,
+): Promise<boolean> {
+  try {
+    if (
+      before.client === client &&
+      !client.keepsSpeechLocal &&
+      (!before.local || client.honorsLocalOnly) &&
+      (await olderSpeechChoice(client)).choice === before.choice &&
+      (!localOnly() || before.local)
+    ) {
+      return !out.over;
+    }
+    const { message, hint } = clientProto("conflict", "dictationDestinationChanged");
+    out.fail({ kind: "host", message, hint, recording });
+  } catch (error) {
+    const { message, hint } = toProtoError(error);
+    out.fail({ kind: "host", message, hint: hint ?? null, recording });
+  }
+  return false;
 }
 
 /** Uploads `recording` and asks the host to transcribe it. */
@@ -320,15 +395,17 @@ async function transcribeOnHost(
     return;
   }
   const client = getClient();
-  if (localOnly()) localRecordings.add(recording);
+  const before = olderRecordings.get(recording);
+  if (!before && localOnly()) localRecordings.add(recording);
   const local = localRecordings.has(recording);
+  const epoch = recordingEpochs.get(recording);
   let audio = recording;
+  if (!before && !client.keepsSpeechLocal) {
+    const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
+    out.fail({ kind: "host", message, hint, recording });
+    return;
+  }
   if (local) {
-    if (!client.keepsSpeechLocal) {
-      const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
-      out.fail({ kind: "host", message, hint, recording: null });
-      return;
-    }
     // The host's own speech model reads only WAV.
     try {
       audio = await toSpeechWav(recording);
@@ -343,6 +420,7 @@ async function transcribeOnHost(
       return;
     }
   }
+  if (before && !(await stillChosen(client, before, recording, out))) return;
   const type = audio.type || "audio/webm";
   const extension = ["wav", "mp4", "ogg"].find((candidate) => type.includes(candidate)) ?? "webm";
   const file = new File([audio], `dictation.${extension}`, { type });
@@ -354,7 +432,7 @@ async function transcribeOnHost(
       // Discarded while the upload was finishing: the host has the
       // recording now and nothing will ask it to transcribe, so tell it to
       // delete it rather than leave it for the daily sweep.
-      if (blob) discardOnHost(blob.id);
+      if (blob) discardOnHost(client, blob.id);
       return;
     }
     if (!blob) {
@@ -372,12 +450,18 @@ async function transcribeOnHost(
       });
       return;
     }
+    // A large upload gives another device time to change the destination.
+    if (before && !(await stillChosen(client, before, recording, out))) {
+      discardOnHost(client, blob.id);
+      return;
+    }
     const response = await client.request(
       {
         type: "transcribe_audio",
         blob: blob.id,
         ...(path ? { path } : {}),
         ...(local ? { local_only: true } : {}),
+        ...(epoch ? { speech_epoch: epoch } : {}),
       },
       { timeoutMs: HOST_TRANSCRIBE_TIMEOUT_MS },
     );
@@ -426,9 +510,33 @@ export function retryTranscription(
 /** How long a recorder that failed gets to hand over its last data. */
 export const FINAL_DATA_MS = 2_000;
 
+type Host = ReturnType<typeof getClient>;
+
+function readSpeechChoice(client: Host) {
+  return client.request({ type: "local_speech", request: { type: "status" } });
+}
+
+const prepared = new WeakMap<Host, { until: number; read: ReturnType<typeof readSpeechChoice> }>();
+
+/** Hover and keyboard focus can start the read, never the microphone.
+ * Consume it once, only for the same host. The daemon checks the returned
+ * choice again when it takes the audio, including on every retry.
+ */
+export function prepareHostDictation() {
+  const client = getClient();
+  if (!client.keepsSpeechLocal || (prepared.get(client)?.until ?? 0) > Date.now()) return;
+  const read = readSpeechChoice(client);
+  prepared.set(client, { until: Date.now() + 2000, read });
+  void read.catch(() => {
+    if (prepared.get(client)?.read === read) prepared.delete(client);
+  });
+}
+
 function startHostSession(callbacks: DictationCallbacks, path: string | null): DictationSession {
   const out = guard(callbacks);
-  const local = localOnly();
+  let local = localOnly();
+  let epoch: string | undefined;
+  let before: OlderChoice | undefined;
   let stream: MediaStream | null = null;
   let recorder: MediaRecorder | null = null;
   let uploader: AttachmentUploader | null = null;
@@ -485,7 +593,9 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
 
   const recording = () => {
     const blob = new Blob(chunks, { type: recorder?.mimeType || mimeType || "audio/webm" });
-    if (local || localOnly()) localRecordings.add(blob);
+    if (before) olderRecordings.set(blob, before);
+    if (local || (!before && localOnly())) localRecordings.add(blob);
+    if (epoch) recordingEpochs.set(blob, epoch);
     return blob;
   };
 
@@ -499,6 +609,36 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
   };
 
   void (async () => {
+    const client = getClient();
+    try {
+      if (client.keepsSpeechLocal) {
+        // Consume a recent read once, before opening the microphone.
+        const ready = prepared.get(client);
+        prepared.delete(client);
+        const { view } = await (ready && ready.until > Date.now()
+          ? ready.read
+          : readSpeechChoice(client));
+        local ||= Boolean(view.selected || view.choice_required);
+        epoch = view.speech_epoch;
+      } else {
+        before = await olderSpeechChoice(client);
+        local ||= before.local;
+      }
+      if (before ? local && (!client.honorsLocalOnly || !before.local) : !epoch) {
+        const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
+        out.fail({ kind: "host", message, hint, recording: null });
+        return;
+      }
+    } catch (error) {
+      const { message, hint } = toProtoError(error);
+      out.fail({ kind: "host", message, hint: hint ?? null, recording: null });
+      return;
+    }
+    if (out.over) return;
+    if (stopRequested) {
+      out.text("");
+      return;
+    }
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch (error) {

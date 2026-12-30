@@ -568,6 +568,14 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_speech_guard: bool,
+        /// Whether the daemon checks the speech epoch at audio upload.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        speech_epochs: bool,
+        /// Whether recording epochs also bind the chosen generator and endpoint.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        speech_destinations: bool,
         /// Whether the daemon answers `ProjectFolders` and reads the object
         /// form of `CreateThread.worktree` (ADR-278). An older daemon omits
         /// it (`false`); a client then offers the project's own folder only.

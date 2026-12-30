@@ -70,6 +70,7 @@ import {
 import { placeText } from "./place";
 import {
   askGitQuestion,
+  carryExclusions,
   clearCommitDraft,
   editCommitDraft,
   endGitAction,
@@ -79,6 +80,7 @@ import {
   gitThreadKey,
   noteUnreadPush,
   requestTo,
+  sentCommitDraft,
   setGitStep,
   startGitAction,
   useGitQuestions,
@@ -538,6 +540,7 @@ function ThreadGitActions({
         return;
       }
       if (!startGitAction(thread)) return;
+      const sent = sentCommitDraft(threadId);
       try {
         const outcome = await runGitChain(
           deps,
@@ -555,8 +558,8 @@ function ThreadGitActions({
           (next) => setGitStep(thread, next),
         );
         if (outcome.done.pr || outcome.done.existingPr) notifyThreadLinks(threadId);
-        // The commit took what the panel's draft was for.
-        if (outcome.done.commit) clearCommitDraft(threadId);
+        // The commit took what the panel's draft was for, not what was written since.
+        if (outcome.done.commit) clearCommitDraft(threadId, sent);
         if (outcome.done.push?.status_unavailable) noteUnreadPush(thread);
         const refusal =
           outcome.kind === "failed" && outcome.refused ? await whyRefused(outcome.refused) : null;
@@ -625,6 +628,7 @@ function ThreadGitActions({
     );
     if (!created) return;
     branchName.clear();
+    carryExclusions(threadId, target.branch, created.branch ?? name);
     const to = created.push_target ?? null;
     if ((to?.remote ?? null) !== target.push_remote || (to?.url ?? null) !== target.push_url) {
       const words = (remote: string | null, url: string | null) =>

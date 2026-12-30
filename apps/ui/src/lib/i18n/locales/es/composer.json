@@ -299,6 +299,7 @@
     "start": "Dictar",
     "stop": "Detener y transcribir",
     "transcribing": "Transcribiendo…",
+    "starting": "Iniciando",
     "listening": "Escuchando",
     "escDiscards": "Esc descarta",
     "failed": "No se pudo transcribir",

@@ -783,7 +783,7 @@ pub fn parse_repos(text: &str, hosts: &ForgeHosts) -> Vec<ForgeRemote> {
             continue;
         };
         // `git remote -v` prints both fetch and push; parse each URL once.
-        if !seen.insert(redact_url(url)) {
+        if !seen.insert(url) {
             continue;
         }
         if let Some(detected) = detect_remote(remote, url, hosts) {
@@ -950,14 +950,17 @@ pub(crate) fn percent_decode(segment: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Removes a username or password from a URL before it is stored or logged.
+/// Keep SSH logins because they can choose a different repository. HTTP
+/// user names may be access tokens. No URL keeps passwords or query tokens.
 fn redact_url(value: &str) -> String {
     match Url::parse(value) {
         Ok(mut url) => {
-            if !url.username().is_empty() || url.password().is_some() {
+            let _ = url.set_password(None);
+            if url.scheme() != "ssh" {
                 let _ = url.set_username("");
-                let _ = url.set_password(None);
             }
+            url.set_query(None);
+            url.set_fragment(None);
             url.to_string()
         }
         Err(_) => value.to_owned(),
@@ -1250,6 +1253,23 @@ mod tests {
         let remote = detect("https://user:secret@github.com/owner/repo.git").unwrap();
         assert!(!remote.url.contains("secret"));
         assert!(remote.url.contains("github.com/owner/repo"));
+        assert_eq!(
+            redact_url("ssh://alice:hidden@github.com/~/repo?secret"),
+            "ssh://alice@github.com/~/repo"
+        );
+        assert_eq!(
+            redact_url("alice@github.com:~/repo"),
+            "alice@github.com:~/repo"
+        );
+        assert_eq!(
+            redact_url("https://token@github.com/a/b#secret"),
+            "https://github.com/a/b"
+        );
+        let listed = parse_repos(
+            "origin ssh://alice@github.com/a/b (fetch)\norigin ssh://bob@github.com/a/b (push)",
+            &hosts(),
+        );
+        assert_eq!(listed.len(), 2);
     }
 
     #[test]

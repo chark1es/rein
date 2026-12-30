@@ -405,9 +405,13 @@
       "message": "This computer can't share its agents with this browser yet.",
       "hint": "Update rein on that computer to let its agents use the browser."
     },
+    "dictationDestinationChanged": {
+      "message": "The dictation service or its address changed. The recording was not sent.",
+      "hint": "Restore the original service and address in Settings, then try again."
+    },
     "localSpeechGuardUnsupported": {
       "message": "This host cannot guarantee that recordings stay local.",
-      "hint": "Update rein on the host before using local dictation or removing a model."
+      "hint": "Update rein on the host before using host dictation or removing a model."
     },
     "localSpeechUnsupported": {
       "message": "This computer can't run speech models itself yet.",

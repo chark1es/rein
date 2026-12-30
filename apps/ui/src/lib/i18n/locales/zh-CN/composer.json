@@ -293,6 +293,7 @@
     "start": "语音输入",
     "stop": "停止并转写",
     "transcribing": "正在转写…",
+    "starting": "正在启动",
     "listening": "正在聆听",
     "escDiscards": "按 Esc 放弃",
     "failed": "无法转写",

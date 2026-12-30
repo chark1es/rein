@@ -3172,6 +3172,10 @@ pub enum ClientRequest {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_only: bool,
+        /// The host dictation choice when recording began.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        speech_epoch: Option<String>,
         /// Content address of the uploaded recording.
         blob: AttachmentId,
         /// Folder it was dictated for: its project's preferred spellings go

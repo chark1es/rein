@@ -397,28 +397,27 @@ impl Inner {
             let Ok(handle) = manager.inner.handle(&thread_id).await else {
                 return;
             };
-            let (message, retired, owed) = {
+            let (message, retired) = {
                 let mut record = handle.lock().await;
                 let message = match record.active.as_ref() {
                     Some(active) if active.turn_id == turn_id => active.stalled.clone(),
                     _ => None,
                 };
-                let mut retired = None;
-                let mut owed = None;
-                if refused
+                let retired = if refused
                     && message.is_some()
                     && let Some(generation) = record.live_generation()
                 {
-                    owed = record
-                        .owe_history_after_retiring()
-                        .then(|| record.meta.clone());
-                    retired = record.retire_idle_session(generation);
-                }
-                (message, retired, owed)
+                    // The refused force stop took its handoff back. Save it
+                    // again before detaching, while this record is still ours.
+                    manager.inner.save_history_handoff(&mut record).await;
+                    #[cfg(test)]
+                    manager.inner.pause_handoff_save().await;
+                    record.retire_idle_session(generation)
+                } else {
+                    None
+                };
+                (message, retired)
             };
-            if let Some(meta) = owed {
-                manager.inner.save_history_handoff(&meta).await;
-            }
             if let Some((session, done)) = retired {
                 tracing::warn!(%thread_id, "letting go of a stalled session rein could not stop");
                 manager
