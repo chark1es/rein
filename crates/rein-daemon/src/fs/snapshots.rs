@@ -1225,14 +1225,18 @@ impl SnapshotStore {
             let captured = capture(&git_root, deadline);
             // Files read before this claim predate the prompt: the dispatch
             // sends it only after the claim or after abandoning the capture.
-            let claimed = {
+            let late_epoch = {
                 let mut gate = lock(&worker_gate);
-                let claimed = *gate == Gate::Capturing;
-                if claimed {
-                    *gate = Gate::Recording;
+                match &*gate {
+                    Gate::Capturing => {
+                        *gate = Gate::Recording;
+                        None
+                    }
+                    Gate::Abandoned(epoch) => Some(epoch.clone()),
+                    Gate::Recording => unreachable!("only one checkpoint worker"),
                 }
-                claimed
             };
+            let claimed = late_epoch.is_none();
             let slow = matches!(captured, Err(CaptureError::TooSlow));
             let mut reference = None;
             let outcome = match captured {
@@ -1277,7 +1281,7 @@ impl SnapshotStore {
                 if claimed {
                     lock(&store.slow).0.remove(&workspace);
                 }
-                None
+                late_epoch
             };
             let _ = sender.send(outcome);
             if let Some((written, tree)) = reference {
@@ -1296,9 +1300,13 @@ impl SnapshotStore {
         }
         let abandoned = {
             let mut gate = lock(&gate);
-            let abandoned = *gate == Gate::Capturing;
+            let abandoned = matches!(*gate, Gate::Capturing);
             if abandoned {
-                *gate = Gate::Abandoned;
+                // Transfer the exact timeout generation before the worker
+                // can warm the checkout. A later probe owns a new generation.
+                *gate = Gate::Abandoned(
+                    lock(&self.slow).timed_out(&fallback, std::time::Instant::now()),
+                );
             }
             abandoned
         };
@@ -1306,7 +1314,6 @@ impl SnapshotStore {
             // The capture finished in time and is being written down.
             return CheckpointOutcome::Recording;
         }
-        lock(&self.slow).timed_out(&fallback, std::time::Instant::now());
         let store = self.clone();
         let _ = tokio::task::spawn_blocking(move || {
             store.record_checkpoint_incomplete(&fallback, &thread_id, &turn_id, CAPTURE_TOO_SLOW)
@@ -1575,11 +1582,10 @@ pub enum CheckpointOutcome {
 
 /// Who records a bounded capture's result: the capture while it still may,
 /// or the dispatch once it has given up on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gate {
     Capturing,
     Recording,
-    Abandoned,
+    Abandoned(Arc<()>),
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2339,6 +2345,39 @@ mod tests {
                 .checkpoint_refusal(&thread, &turn)
                 .contains("took longer")
         );
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_warms_after_abandonment_clears_its_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        lock(&store.slow).timed_out(&workspace, std::time::Instant::now());
+        let (release, wait) = std::sync::mpsc::channel();
+        let outcome = store
+            .capture_turn_checkpoint_with(
+                workspace.clone(),
+                ThreadId::new("thread"),
+                TurnId::new("late"),
+                std::time::Duration::ZERO,
+                move |_, _| {
+                    wait.recv().unwrap();
+                    Err(crate::worktrees::git::CaptureError::TooSlow)
+                },
+                |_| true,
+            )
+            .await;
+        assert_eq!(outcome, CheckpointOutcome::TooSlow);
+        assert!(lock(&store.slow).skip(&workspace, std::time::Instant::now()));
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while lock(&store.slow).0.contains_key(&workspace) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the late warm-up released the pause");
     }
 
     #[tokio::test]
