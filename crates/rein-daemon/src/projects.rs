@@ -13,6 +13,7 @@
 
 mod browse;
 mod clone;
+mod reclaim;
 pub mod repo;
 
 use std::collections::BTreeMap;
@@ -48,7 +49,7 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(250);
 /// How long a daemon shutdown waits, for all clones together, for cancelled
 /// clones' folders to go. It runs alongside the rest of the shutdown and must
 /// fit inside the desktop shell's quit budget (3.5 s, `shutdown.rs`); a folder
-/// still there afterwards is left intact for inspection.
+/// left behind can be reclaimed on retry only if it still matches Git’s template.
 pub const SHUTDOWN_CLONE_WAIT: Duration = Duration::from_secs(2);
 /// How long a Cancel request waits before it answers, well inside a client's
 /// request timeout. git is signalled at once; removing a big partial folder
@@ -371,13 +372,15 @@ impl ProjectService {
                 let path = parent.join(&folder);
                 self.refuse_chats_root(&path)?;
                 if path.is_symlink() || path.exists() && !is_empty_dir(&path) {
-                    if self.unfinished_at(&path).is_some() {
+                    let Some(record) = self.unfinished_at(&path) else {
+                        return Err(invalid(
+                            format!("{} already exists", path.display()),
+                            "Choose another folder name, or open the existing folder instead.",
+                        ));
+                    };
+                    if !self.reclaim_leftover(&record, &url).await {
                         return Err(incomplete_checkout(&path));
                     }
-                    return Err(invalid(
-                        format!("{} already exists", path.display()),
-                        "Choose another folder name, or open the existing folder instead.",
-                    ));
                 }
                 self.reserve_destination(&path, None)?;
                 let _reservation = InlineClone(self, path.clone());
@@ -702,6 +705,7 @@ impl ProjectService {
             .collect();
         let leftovers = lock(&self.unfinished).clone();
         let destination = clone_destination(
+            self,
             &parent,
             &url,
             folder.as_deref(),
@@ -1430,6 +1434,10 @@ fn unborn_clone(git: &Path) -> bool {
                     .symlink_metadata()
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             })
+        && git
+            .join("refs")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
         && std::fs::read_dir(git.join("refs")).is_ok_and(|mut entries| {
             entries.all(|entry| {
                 entry.is_ok_and(|entry| {
@@ -1442,6 +1450,10 @@ fn unborn_clone(git: &Path) -> bool {
 /// Only remove Git metadata carrying this clone's marker, never the
 /// checkout recursively. A concurrent chat or a person's files survive.
 fn discard_partial(record: &Unfinished) -> bool {
+    discard_if(record, |_| true)
+}
+
+fn discard_if(record: &Unfinished, verified: impl Fn(&Path) -> bool) -> bool {
     let path = &record.path;
     let git = path.join(".git");
     if check_effect().is_err()
@@ -1450,6 +1462,7 @@ fn discard_partial(record: &Unfinished) -> bool {
         || canonical(path).ok().as_ref() != Some(path)
         || !holds_only_git(path)
         || git.is_symlink()
+        || !verified(&git)
     {
         return false;
     }
@@ -1475,15 +1488,16 @@ fn discard_partial(record: &Unfinished) -> bool {
     };
     let quarantine = temp.keep();
     let moved = quarantine.join("partial");
-    if check_effect().is_err() || std::fs::rename(&git, &moved).is_err() {
+    if check_effect().is_err() || !verified(&git) || std::fs::rename(&git, &moved).is_err() {
         let _ = std::fs::remove_dir(&quarantine);
         return false;
     }
-    if moved.is_symlink()
+    if check_effect().is_err()
+        || moved.is_symlink()
         || same_file::Handle::from_path(&moved).ok().as_ref() != Some(&opened)
         || crate::worktrees::git::read_bounded(&moved.join("config")).as_ref() != Some(&config)
-        || check_effect().is_err()
         || !unborn_clone(&moved)
+        || !verified(&moved)
         || std::fs::remove_dir_all(&moved).is_err()
     {
         return false;
@@ -1548,7 +1562,19 @@ async fn occupant(path: &Path, url: &str, record: Option<&Unfinished>) -> Occupa
     if is_empty_dir(path) {
         return Occupant::Free { existed: true };
     }
-    if !path.join(".git").exists() {
+    let git = path.join(".git");
+    // Never ask Git to interpret a marked clone's config, includes or
+    // linked metadata. The retry compares the URL in the raw bytes.
+    if let Some(record) = record
+        && !record.checked_out
+        && (record.owner.is_empty()
+            || !git.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+            || crate::worktrees::git::read_bounded(&git.join("config"))
+                .is_none_or(|bytes| marker(&bytes).is_some()))
+    {
+        return Occupant::Partial;
+    }
+    if !git.exists() {
         return Occupant::Other;
     }
     let Ok(opened) = same_file::Handle::from_path(path) else {
@@ -1589,10 +1615,10 @@ async fn occupant(path: &Path, url: &str, record: Option<&Unfinished>) -> Occupa
 /// like it moves on to `<repository>-<owner>`, and a typed folder name that
 /// lands on it is refused.
 ///
-/// An incomplete checkout is occupied. Only the original job can clean up
-/// at exit: after an interruption even an unborn repository may have a
-/// person's files under .git, including files with ordinary Git names.
+/// An incomplete checkout is occupied unless the original job is gone
+/// and every entry still matches a fresh clone of the same repository.
 async fn clone_destination(
+    projects: &ProjectService,
     parent: &Path,
     url: &str,
     folder: Option<&str>,
@@ -1641,6 +1667,14 @@ async fn clone_destination(
             Occupant::Free { existed } => return Ok(Destination::Clone { path, existed }),
             Occupant::Same(opened) => return Ok(Destination::Reuse(path, opened)),
             Occupant::Partial => {
+                if let Some(record) = record
+                    && projects.reclaim_leftover(record, url).await
+                {
+                    return Ok(Destination::Clone {
+                        path,
+                        existed: !record.fresh,
+                    });
+                }
                 if explicit {
                     return Err(incomplete_checkout(&path));
                 }
@@ -1878,6 +1912,9 @@ async fn git_at(
     timeout: Duration,
 ) -> Result<(), ProtoError> {
     let mut command = Command::new(crate::worktrees::git::program());
+    for name in crate::worktrees::git::LOCATION_VARS {
+        command.env_remove(name);
+    }
     command
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -2834,6 +2871,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_reclaims_an_untouched_clone_under_its_original_name() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = canonical(home.path()).unwrap();
+        let origin = root.join("src/acme/api");
+        if !origin_repo(&origin) {
+            return;
+        }
+        let url = format!("file://{}", origin.display());
+        let path = root.join("rein/api");
+        half_clone(&path, &url);
+        service(data.path(), home.path()).note_unfinished(Unfinished {
+            checked_out: false,
+            owner: "cln_fixture".into(),
+            path: path.clone(),
+            fresh: true,
+        });
+        let projects = Arc::new(service(data.path(), home.path()));
+        let mut events = projects.subscribe_clones();
+        let started = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(Path::new(&started.path), path);
+        let done = until_ended(&mut events, &started.clone_id).await;
+        assert_eq!(done.state, CloneState::Done, "{:?}", done.error);
+        assert!(path.join("README.md").exists());
+        assert!(projects.unfinished_at(&path).is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_recognizes_the_temporary_head_before_a_remote_answers() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        if !origin_repo(&home.path().join("probe")) {
+            return;
+        }
+        let projects = service(data.path(), home.path());
+        let path = canonical(home.path()).unwrap().join("api");
+        let url = "https://example.invalid/acme/api.git";
+        half_clone(&path, url);
+        let git_dir = path.join(".git");
+        std::fs::remove_dir(git_dir.join("refs/heads")).unwrap();
+        std::fs::remove_dir(git_dir.join("refs/tags")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), b"ref: refs/heads/.invalid\n").unwrap();
+        let config = git_dir.join("config");
+        let bytes = std::fs::read(&config).unwrap();
+        let before_fetch = bytes
+            .strip_suffix(b"\tfetch = +refs/heads/*:refs/remotes/origin/*\n")
+            .unwrap();
+        std::fs::write(config, before_fetch).unwrap();
+        let record = Unfinished {
+            checked_out: false,
+            owner: "cln_fixture".into(),
+            path: path.clone(),
+            fresh: false,
+        };
+        projects.note_unfinished(record.clone());
+        assert!(projects.reclaim_leftover(&record, url).await);
+        assert!(is_empty_dir(&path), "the pre-existing folder stays");
+    }
+
+    #[tokio::test]
+    async fn retry_keeps_extra_files_config_and_modified_templates() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        if !origin_repo(&home.path().join("probe")) {
+            return;
+        }
+        let projects = service(data.path(), home.path());
+        let url = "https://example.invalid/acme/api.git";
+        let path = canonical(home.path()).unwrap().join("api");
+        half_clone(&path, url);
+        let record = Unfinished {
+            checked_out: false,
+            owner: "cln_fixture".into(),
+            path: path.clone(),
+            fresh: true,
+        };
+        projects.note_unfinished(record.clone());
+        assert!(
+            !projects
+                .reclaim_leftover(&record, "https://else.invalid/api.git")
+                .await
+        );
+        for (name, bytes) in [
+            ("notes", "mine"),
+            ("hooks/pre-commit.sample", "my hook"),
+            ("info/exclude", "my exclusions"),
+            ("HEAD", "ref: refs/heads/mine\n"),
+            ("config", "[user]\n\tname = Mine\n"),
+        ] {
+            let file = path.join(".git").join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let original = std::fs::read(&file).ok();
+            let mut changed = original.clone().unwrap_or_default();
+            if name != "config" {
+                changed.clear();
+            }
+            changed.extend_from_slice(bytes.as_bytes());
+            std::fs::write(&file, &changed).unwrap();
+            assert!(!projects.reclaim_leftover(&record, url).await, "{name}");
+            assert_eq!(std::fs::read(&file).unwrap(), changed);
+            if let Some(original) = original {
+                std::fs::write(file, original).unwrap();
+            } else {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            let hooks = path.join(".git/hooks");
+            let outside = home.path().join("outside");
+            std::fs::rename(&hooks, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &hooks).unwrap();
+            assert!(!projects.reclaim_leftover(&record, url).await);
+            assert!(hooks.is_symlink());
+            assert!(outside.is_dir());
+        }
+    }
+
+    #[tokio::test]
     async fn retry_keeps_files_inside_an_interrupted_clones_git_directory() {
         let data = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -3022,6 +3181,7 @@ mod tests {
         assert!(projects.cloning());
 
         let destination = clone_destination(
+            &projects,
             &home.path().join("rein"),
             url,
             None,
@@ -3129,6 +3289,7 @@ mod tests {
         let projects = service(data.path(), home.path());
         let parent = canonical(&real).unwrap();
         let chosen = clone_destination(
+            &projects,
             &parent,
             "https://example.org/acme/chats",
             None,
