@@ -1336,12 +1336,13 @@ async fn discovery_keeps_looking_after_a_deleted_first_folder_even_for_cached_he
         serde_json::json!({"type":"session_meta","payload":{"id":"later","cwd":old}}),
         serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Second"}}),
     ];
-    records.extend((0..210).map(|_| serde_json::json!({"type":"progress"})));
+    // The last line of the preview can still supply the folder.
+    records.extend((0..197).map(|_| serde_json::json!({"type":"progress"})));
     records.push(serde_json::json!({"type":"turn_context","payload":{"cwd":f.workspace}}));
     write(&codex, &records, 20);
     let body = std::fs::read_to_string(&claude).unwrap();
     let visit = serde_json::json!({"type":"progress","cwd":f.workspace});
-    let filler = "{\"type\":\"progress\"}\n".repeat(210);
+    let filler = "{\"type\":\"progress\"}\n".repeat(197);
     std::fs::write(claude, format!("{body}{filler}{visit}\n")).unwrap();
     assert_eq!(
         f.import.scan().await.projects[0].path,
@@ -1352,7 +1353,9 @@ async fn discovery_keeps_looking_after_a_deleted_first_folder_even_for_cached_he
     assert_eq!(scan.projects[0].key, f.key());
     assert_eq!(scan.projects[0].importable, 2);
     assert_eq!(scan.warnings, [FOLDER_WARNING]);
+    let reads = f.import.cache.reads();
     assert_eq!(ids(&f.page(0, 10).await), ["early", "later"]);
+    assert_eq!(f.import.cache.reads(), reads);
     assert_eq!(f.import(Some("later")).await.warnings, [FOLDER_WARNING]);
     let mut events = f.import.subscribe();
     f.import_project().await;
@@ -1365,6 +1368,37 @@ async fn discovery_keeps_looking_after_a_deleted_first_folder_even_for_cached_he
     }
     assert!(saw_import);
     assert_eq!(f.threads().await, 2);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_folders_stop_at_line_200_and_stay_cached_until_one_returns() {
+    let mut f = Fixture::new().await;
+    let later = f.workspace.clone();
+    f.workspace = f.home.join("gone");
+    let second = f.home.join("also-gone");
+    for path in [
+        f.claude("first", None, "First", 10),
+        f.codex(Some("second"), "Second", 20),
+    ] {
+        let body = std::fs::read_to_string(&path).unwrap();
+        let missing = serde_json::json!({"type":"progress","cwd":second});
+        let visit = serde_json::json!({"type":"progress","cwd":later});
+        // Two messages, a second missing path, 197 malformed lines, then
+        // a usable path at line 201 that discovery must never reach.
+        let filler = "bad\n".repeat(197);
+        std::fs::write(path, format!("{body}{missing}\n{filler}{visit}\n")).unwrap();
+    }
+    for _ in 0..2 {
+        assert!(f.import.scan().await.projects.is_empty());
+        assert_eq!(f.import.cache.reads(), 2);
+    }
+    std::fs::create_dir(&second).unwrap();
+    let scan = f.import.scan().await;
+    assert_eq!(scan.projects[0].path, second.display().to_string());
+    assert_eq!(scan.projects[0].importable, 2);
+    std::fs::create_dir(&f.workspace).unwrap();
+    assert_eq!(f.import.scan().await.projects[0].key, f.key());
     f.manager.shutdown().await;
 }
 

@@ -78,8 +78,9 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
     let mut first_prompt: Option<String> = None;
-    while budget.need_head(has_visible) || session_id.is_none() || cwd.usable.is_none() {
-        let Some(record) = budget.next::<TranscriptRecord>(&mut records)? else {
+    loop {
+        let head_only = cwd.unavailable() || (has_visible && session_id.is_some());
+        let Some(record) = budget.next_bounded::<TranscriptRecord>(&mut records, head_only)? else {
             break;
         };
         if let Some(value) = record.cwd() {
@@ -108,10 +109,10 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
             break;
         }
     }
-    let (cwd, first_missing) = cwd.finish()?;
+    let (cwd, missing) = cwd.finish()?;
     Ok(Peek {
         cwd,
-        first_missing,
+        missing,
         named_session: session_id.is_some(),
         session_id,
         has_visible,

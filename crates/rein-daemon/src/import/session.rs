@@ -170,7 +170,7 @@ impl Lookup {
             if located.key != project_key {
                 continue;
             }
-            if located.peek.first_missing.is_some() {
+            if !located.peek.missing.is_empty() {
                 warnings.push(FOLDER_WARNING.to_owned());
             }
             let project = SessionProject {

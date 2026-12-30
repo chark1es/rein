@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use super::{Candidate, Peek, SkipReason};
 
 const MAX_ENTRIES: usize = 4_096;
-const MAX_ENTRY_BYTES: usize = 4_096;
+pub(super) const MAX_ENTRY_BYTES: usize = 4_096;
 
 #[derive(Clone, Default)]
 pub(super) struct HeadCache(Arc<Mutex<Entries>>);
@@ -33,7 +33,10 @@ impl HeadCache {
             entries.previews.get(file).cloned()
         };
         if let Some(head) = cached {
-            if head.cwd.is_dir() {
+            // With no usable folder the first miss doubles as cwd.
+            if !head.missing.iter().any(|path| path.is_dir())
+                && (head.missing.first() == Some(&head.cwd) || head.cwd.is_dir())
+            {
                 return Ok(head);
             }
             self.forget(file);
@@ -46,11 +49,14 @@ impl HeadCache {
         let head = read()?;
         let bytes = file.path.as_os_str().len() * 2
             + head.cwd.as_os_str().len()
+            + head
+                .missing
+                .iter()
+                .map(|p| size_of_val(p) + p.as_os_str().len())
+                .sum::<usize>()
             + head.session_id.as_ref().map_or(0, String::len)
             + head.first_prompt.as_ref().map_or(0, String::len);
-        // A missing first folder can return without the transcript changing.
-        if head.first_missing.is_none()
-            && bytes <= MAX_ENTRY_BYTES
+        if bytes <= MAX_ENTRY_BYTES
             && std::fs::metadata(&file.path).is_ok_and(|meta| {
                 meta.len() == file.size
                     && meta

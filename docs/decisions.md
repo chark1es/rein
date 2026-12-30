@@ -23042,9 +23042,11 @@ conversation. Keep the existing line, retained text and message limits.
 Charge decoded bytes, including rewind history, to the 4 GiB project budget.
 Check each predecessor's session id and declared base again when reading
 its prefix. If an inherited working folder is gone, keep its messages with
-a warning when the current checkout can be verified. Discovery looks beyond a
-missing initial folder, even when the transcript itself is unchanged. Outside
-Git, keep the first usable folder as the project when visiting its descendants.
+a warning when the current checkout can be verified. Discovery looks for a
+replacement for a missing initial folder within the first 200 lines. Cache
+the preview until a missing folder returns, the chosen folder disappears or
+the transcript changes. Outside Git, keep the first usable folder as the
+project when visiting its descendants.
 A nested Git checkout is still a different project.
 
 Use the host's optional `zstd` through the daemon's supervised process tree.

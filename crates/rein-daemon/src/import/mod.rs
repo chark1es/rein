@@ -140,32 +140,38 @@ impl RetryOrder {
 /// Keep progress independently for each project still on disk.
 type RetryHistory = HashMap<String, RetryOrder>;
 
-/// Keep reading within the normal record and byte limits until a folder
-/// can locate the conversation. Keep the first failure for the Downloads
-/// exclusion and for the warning when no usable folder turns up.
+/// Remember missing folders before the first usable one. Any of them can
+/// return without the transcript changing.
 #[derive(Default)]
 struct HeadFolder {
     usable: Option<PathBuf>,
-    missing: Option<PathBuf>,
+    missing: Vec<PathBuf>,
+    missing_bytes: usize,
 }
 
 impl HeadFolder {
     fn observe(&mut self, value: &str) {
         let path = Path::new(value);
-        if self.usable.is_some() || self.missing.as_deref() == Some(path) {
+        if self.usable.is_some() || self.missing.iter().any(|p| p == path) {
             return;
         }
         if path.is_dir() {
             self.usable = Some(path.to_owned());
-        } else if self.missing.is_none() {
-            self.missing = Some(path.to_owned());
+        } else if self.missing_bytes <= cache::MAX_ENTRY_BYTES {
+            // Once too large to cache, don't retain any more paths.
+            self.missing_bytes += size_of::<PathBuf>() + value.len();
+            self.missing.push(path.to_owned());
         }
     }
 
-    fn finish(self) -> Result<(PathBuf, Option<PathBuf>), SkipReason> {
+    fn unavailable(&self) -> bool {
+        self.usable.is_none() && !self.missing.is_empty()
+    }
+
+    fn finish(self) -> Result<(PathBuf, Vec<PathBuf>), SkipReason> {
         let cwd = self
             .usable
-            .or_else(|| self.missing.clone())
+            .or_else(|| self.missing.first().cloned())
             .ok_or(SkipReason::NoWorkingDirectory)?;
         Ok((cwd, self.missing))
     }
@@ -176,7 +182,7 @@ impl HeadFolder {
 pub(crate) struct Peek {
     /// Working directory the conversation ran in.
     pub cwd: PathBuf,
-    first_missing: Option<PathBuf>,
+    missing: Vec<PathBuf>,
     /// Harness-native session id, when the record names one.
     ///
     /// A harness that names a transcript by its file falls back to the file
@@ -1138,7 +1144,6 @@ impl ImportService {
     }
 }
 
-/// The work of one import run.
 /// The source keys of the conversations rein's threads run.
 async fn owned_keys(journal: &dyn Journal) -> HashSet<String> {
     match journal.owned_sessions().await {
@@ -1150,6 +1155,7 @@ async fn owned_keys(journal: &dyn Journal) -> HashSet<String> {
     }
 }
 
+/// The work of one import run.
 struct ImportRunner {
     journal: Arc<dyn Journal>,
     cache: cache::HeadCache,
@@ -1680,7 +1686,7 @@ fn scan_blocking(
         if located.claim.is_none() && imported.owned.contains(&located.head_key) {
             continue;
         }
-        if located.peek.first_missing.is_some() {
+        if !located.peek.missing.is_empty() {
             warnings.push(FOLDER_WARNING.to_owned());
         }
         let already_imported = located.claim.is_some();
@@ -1952,10 +1958,7 @@ fn examine(
     }
     if !peek.has_visible
         || is_under_downloads(&peek.cwd, home)
-        || peek
-            .first_missing
-            .as_deref()
-            .is_some_and(|p| is_under_downloads(p, home))
+        || peek.missing.iter().any(|p| is_under_downloads(p, home))
     {
         return Examined::Hidden;
     }
