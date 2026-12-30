@@ -1215,3 +1215,24 @@ async fn a_cached_head_cannot_claim_another_session_at_the_same_size_and_time() 
     assert_eq!(ids(&f.page(0, 10).await), ["B"]);
     f.manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_grant_revoked_during_discovery_cannot_start_a_batch() {
+    let f = Fixture::new().await;
+    f.claude("one", Some("one"), "Hello", 10);
+    let error = f
+        .import
+        .start_checked(vec![f.key()], None, || {
+            assert_eq!(f.import.cache.reads(), 1);
+            Err(ProtoError::plain(
+                ProtoErrorCode::Forbidden,
+                "grant revoked",
+            ))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ProtoErrorCode::Forbidden);
+    assert!(f.import.status().await.is_none());
+    assert_eq!(f.threads().await, 0);
+    f.manager.shutdown().await;
+}

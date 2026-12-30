@@ -966,6 +966,18 @@ impl ImportService {
         project_keys: Vec<String>,
         submission_id: Option<String>,
     ) -> Result<ImportProgress, ProtoError> {
+        self.start_checked(project_keys, submission_id, || Ok(()))
+            .await
+    }
+
+    /// Recheck a remote caller's grant after discovery, just before the
+    /// run becomes visible and continues independently of its connection.
+    pub(crate) async fn start_checked(
+        &self,
+        project_keys: Vec<String>,
+        submission_id: Option<String>,
+        check: impl FnOnce() -> Result<(), ProtoError>,
+    ) -> Result<ImportProgress, ProtoError> {
         if project_keys.is_empty() {
             return Err(ProtoError::new(
                 ProtoErrorCode::InvalidRequest,
@@ -1018,6 +1030,7 @@ impl ImportService {
                     "Wait for it to finish, then start another.",
                 ));
             }
+            check()?;
             Arc::make_mut(&mut state.retry_last).retain(|key, _| available.contains(key));
             state.running = true;
             state.progress = Some(progress.clone());

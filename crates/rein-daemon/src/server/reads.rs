@@ -121,6 +121,7 @@ pub(super) enum Kind {
     Review,
     Listing,
     Browse,
+    Import,
     Forge,
     Tools,
     History,
@@ -145,6 +146,7 @@ impl<'a> Job<'a> {
             | FsDelete { host, .. }
             | FsRestore { host, .. }
             | FsRename { host, .. } => (Kind::Write, Some(host)),
+            ScanSessionImports { host } | ImportSessions { host, .. } => (Kind::Import, Some(host)),
             BrowseDirectories { host, .. } => (Kind::Browse, Some(host)),
             FsList { host, .. } | FsFindFiles { host, .. } | FsBranches { host, .. } => {
                 (Kind::Listing, Some(host))
@@ -608,6 +610,9 @@ impl Connection {
                 gate.ready().await?;
                 match kind {
                     Kind::Read | Kind::Write => file(&state, &origin, device, limit, body).await,
+                    Kind::Import => {
+                        handlers::import::deferred(&state.import, body, || gate.check()).await
+                    }
                     Kind::Browse => {
                         let ClientRequest::BrowseDirectories { path, .. } = body else {
                             unreachable!()
