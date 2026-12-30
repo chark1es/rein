@@ -855,6 +855,7 @@ export function GitActionsDialog({
                   disabled={
                     generating ||
                     loading ||
+                    status === null ||
                     busy !== null ||
                     newer !== null ||
                     unchosen !== null ||

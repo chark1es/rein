@@ -111,6 +111,7 @@ describe("GitActionsDialog", () => {
     renderActions();
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("detached HEAD");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Generate" }).disabled).toBe(true);
   });
 
   it("Generate fills the message only and never commits", async () => {
