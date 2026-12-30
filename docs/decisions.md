@@ -10936,7 +10936,7 @@ expose this computer to the host).
 
 ## ADR-143: Suggested next prompt comes from the harness's own cached request
 
-**Status:** Accepted
+**Status:** Accepted. Amended by ADR-295 (one line of ghost text, and a pill that floats)
 
 T3 Code shows a predicted next message in the empty composer after a Claude or Codex turn, taken
 with Tab or Right Arrow and dismissed with Escape. People asked for the same in rein.
@@ -13679,6 +13679,7 @@ keep the desktop banner and loading toast.
 
 **Status:** Accepted (2026-12-16). Amends ADR-122 (the phone pass) for the thread composer.
 Amended by ADR-180 (Stop in Send's place on every screen; the header has no Stop).
+Amended by ADR-295 (an offered suggestion no longer expands the row).
 
 **Problem.** "Make the text bar (when texting in a thread) look and function similar to T3 Code."
 The phone's thread composer was a row of loose buttons (attach, microphone, enhance) beside a
@@ -22102,6 +22103,13 @@ header, which the code never did.
   the live line in it. The receipt has a slot of one line whether or not it says anything. Heights
   that belong to the same place in time are the same number in the stylesheet, and a Chromium test
   compares positions.
+- **A suggested prompt takes no room.** It comes by itself a moment after a reply (ADR-143), and on a
+  phone it made the composer 72 px taller. It now stays on the box's one line, with an ellipsis, on a
+  phone and a desktop: this amends ADR-143 (two lines of ghost text, the pill on its own line) and
+  ADR-165 (a suggestion laid out as the words it would become). The phone's **Use suggestion** floats
+  over the last 36 px of the thread, which are empty at its end; under a card or beside a stashed
+  prompt, which has a row already, it stays in the dock. A long suggestion is read in full once it is
+  taken, which sends nothing, or in the box's title on a desktop.
 - **The virtualizer writes positions itself, as `top`.** `directDomUpdates` moves the rows below a
   growing one in the resize observer's own frame. Its default is a 3D transform, which gives each row
   a compositor layer and its text greyscale edges on Windows and Linux, so rein uses `position`.

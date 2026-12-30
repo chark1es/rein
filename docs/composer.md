@@ -47,10 +47,9 @@ ending at a line; the last message stays readable above it.
 
 - **One row** while the text fits on a line, and while the box is empty: **+** (attach), the box,
   the model as its harness's logo, the microphone and **Send**. A placeholder too long for the row
-  ends in an ellipsis rather than making the empty box taller. An offered suggestion counts as the
-  words it would become: a short one keeps the one row, one that wraps brings the two rows. So
-  does the reason the box can't send now (the computer is out of reach and the reply waits to be
-  sent), which is never cut short.
+  ends in an ellipsis rather than making the empty box taller, and so does an offered suggestion
+  (ADR-295). The reason the box can't send now (the computer is out of reach and the reply waits to
+  be sent) is never cut short: one that wraps brings the two rows.
 - **Two rows** once the text wraps: the text takes the whole width on top, up to four lines and
   then it scrolls, and a row of controls sits under it: **+** and **Enhance prompt** on the left;
   the model with its name, the permission mode as its glyph, the microphone and **Send** on the
@@ -230,10 +229,10 @@ Chips are kept with the draft on this device like its text and files, so a reloa
 
 ## Suggested next prompt
 
-After a Claude Code or Codex turn completes, the empty composer shows the message you are likely to send next, where its placeholder would be (T3 Code's **Suggested next prompt**, ADR-143). It is as tall as its words, like the same text typed.
+After a Claude Code or Codex turn completes, the empty composer shows the message you are likely to send next, where its placeholder would be (T3 Code's **Suggested next prompt**, ADR-143). It stays on one line and ends in an ellipsis when it is longer, so its coming moves nothing (ADR-295); a pointer resting on the box shows all of it.
 
 - **Tab** or **→** takes it into the box, with the caret at the end, ready to edit or send. **Esc** dismisses it. These keys act only while the box is empty, focused and showing a suggestion; anything typed, or a modifier held (Shift+Tab still moves focus back), leaves them as they always are. The shortcuts dialog lists them under **While typing**.
-- On a desktop a small **Tab** keycap beside the composer's controls does the same for a pointer. On a phone, where there is no Tab, a small **Use suggestion** pill sits on its own line above the box, and the suggestion in the box stops at two lines with an ellipsis (the pill fills in all of it). Typing a space into the empty box takes it too, as T3 Code mobile does: a leading space has no other use in a reply.
+- On a desktop a small **Tab** keycap beside the composer's controls does the same for a pointer. On a phone, where there is no Tab, a small **Use suggestion** pill floats over the empty end of the thread, just above the box, and fills in all of it. Typing a space into the empty box takes it too, as T3 Code mobile does: a leading space has no other use in a reply.
 - A screen reader hears each suggestion once, politely, after whatever it is reading. On a phone it is told to tap **Use suggestion** or type a space, not to press Tab.
 - Nothing is sent: a suggestion only fills the box.
 - A dismissal is this device's and lasts until rein reloads; the next turn's suggestion shows again.
