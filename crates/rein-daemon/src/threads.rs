@@ -32845,12 +32845,7 @@ impl Inner {
         // Keep each damaged thread and the records it points at. Global
         // cursors still advance past skipped rows so other threads make progress.
         let mut protected = HashSet::new();
-        for row in self
-            .quarantined
-            .get()
-            .into_iter()
-            .flat_map(|held| held.values())
-        {
+        for row in self.damaged_rows() {
             protected.insert(row.id.clone());
             protected.extend(row.parent.iter().flatten().cloned());
             protected.extend(row.references.iter().cloned());
@@ -34611,6 +34606,14 @@ mod tests {
             ThreadMeta::for_tests(id.clone(), host.clone(), HarnessKind::Codex, Utc::now());
         let parent = ThreadId::new("parent");
         meta.parent_thread_id = Some(parent.clone());
+        let source = ThreadId::new("fork-source");
+        meta.forked_from = Some(crate::journal::ForkOrigin {
+            thread_id: source.clone(),
+            turn_id: TurnId::new("turn"),
+            project_path: None,
+            native_fork: false,
+            provider_turn_id: None,
+        });
         journal.upsert_thread(&meta).await.unwrap();
         let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
         manager
@@ -34619,6 +34622,7 @@ mod tests {
         let protected = manager.inner.compaction_holds();
         assert!(protected.contains(&id));
         assert!(protected.contains(&parent));
+        assert!(protected.contains(&source));
         let all = ThreadFilter {
             include_children: true,
             ..Default::default()

@@ -127,6 +127,16 @@ fn reason(row: &crate::journal::QuarantinedThread) -> (&'static str, &'static st
     }
 }
 
+impl super::Inner {
+    pub(super) fn damaged_rows(&self) -> impl Iterator<Item = &crate::journal::QuarantinedThread> {
+        self.quarantined
+            .get()
+            .into_iter()
+            .chain(self.supervisor_only.get())
+            .flat_map(|rows| rows.values())
+    }
+}
+
 impl ThreadManager {
     pub(super) fn recovered(
         &self,
@@ -142,18 +152,13 @@ impl ThreadManager {
         self.recovered().contains_key(id)
     }
 
-    fn damaged_rows(&self) -> impl Iterator<Item = &crate::journal::QuarantinedThread> {
-        self.inner
-            .quarantined
-            .get()
-            .into_iter()
-            .chain(self.inner.supervisor_only.get())
-            .flat_map(|rows| rows.values())
-    }
-
     /// Also those held only because their supervisor's record is damaged.
     pub(super) fn publish_damaged_count(&self, recovered: &HashMap<ThreadId, ThreadHandle>) {
-        let held = self.damaged_rows().count().saturating_sub(recovered.len());
+        let held = self
+            .inner
+            .damaged_rows()
+            .count()
+            .saturating_sub(recovered.len());
         self.inner
             .damaged_count
             .send_replace(u32::try_from(held).unwrap_or(u32::MAX));
@@ -268,7 +273,7 @@ impl ThreadManager {
         .await
         .ok()
         .map(|counts| counts.into_iter().collect::<HashMap<_, _>>());
-        for row in self.damaged_rows() {
+        for row in self.inner.damaged_rows() {
             let id = &row.id;
             if self.recovered().contains_key(id) {
                 continue;
