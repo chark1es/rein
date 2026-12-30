@@ -354,6 +354,10 @@ journal_id?: string,
  */
 client_message_ids?: boolean, 
 /**
+ * Whether summaries report the permission mode of the running turn.
+ */
+turn_runtime_modes?: boolean, 
+/**
  * How another rein can update this machine, and whether this
  * connection may ask (ADR-095). An older daemon omits it: it cannot
  * be updated from elsewhere.

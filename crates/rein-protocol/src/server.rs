@@ -512,6 +512,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         client_message_ids: bool,
+        /// Whether summaries report the permission mode of the running turn.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        turn_runtime_modes: bool,
         /// How another rein can update this machine, and whether this
         /// connection may ask (ADR-095). An older daemon omits it: it cannot
         /// be updated from elsewhere.

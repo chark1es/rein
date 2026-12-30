@@ -2479,6 +2479,9 @@ struct ThreadRecord {
 }
 
 struct ActiveTurn {
+    // While launching, the mode in the spec. Codex also fixes its mode
+    // at turn/start, so a later settings change applies to the next prompt.
+    pinned_mode: Option<RuntimeMode>,
     queue_id: Option<QueuedMessageId>,
     turn_id: TurnId,
     /// The assistant message the provider's text is streaming into now.
@@ -5277,6 +5280,12 @@ impl ThreadRecord {
                 queued_count: self.visible_queue_len(),
                 queue_revision: self.queue_revision,
                 active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
+                turn_runtime_mode: self.active.as_ref().map(|active| {
+                    let mode = active.pinned_mode
+                        .or_else(|| self.session_settings.as_ref().map(|s| s.runtime_mode))
+                        .unwrap_or(self.meta.runtime_mode);
+                    active.dispatch.ceiling().map_or(mode, |ceiling| mode.clamped_to(ceiling))
+                }),
                 provider_retry: self
                     .active
                     .as_ref()
@@ -5825,6 +5834,7 @@ impl ThreadRecord {
             grant,
         ));
         self.active = Some(ActiveTurn {
+            pinned_mode: None,
             queue_id: None,
             turn_id: turn_id.clone(),
             item_id: item_id.clone(),
@@ -18615,6 +18625,18 @@ impl ThreadManager {
                 match result {
                     Ok(()) => {
                         switched = true;
+                        // The prompt claim takes the session lock too. Publish
+                        // the confirmed mode before releasing it, so a Codex
+                        // prompt between here and the settings commit pins
+                        // exactly the policy the adapter sends.
+                        if let Some(mode) = applied_mode {
+                            let mut record = handle.lock().await;
+                            if record.session.is_live(&switched_handle)
+                                && let Some(settings) = record.session_settings.as_mut()
+                            {
+                                settings.runtime_mode = mode;
+                            }
+                        }
                         switched_controls = session.controls();
                         switched_session = Some(switched_handle);
                     }
@@ -23130,6 +23152,7 @@ impl Inner {
                     dispatch.set_prompt_item_id(item_id);
                 }
                 record.active = Some(ActiveTurn {
+                    pinned_mode: None,
                     queue_id: None,
                     turn_id: parked.turn_id.clone(),
                     item_id: assistant_item_id(&parked.turn_id),
@@ -24385,6 +24408,9 @@ impl Inner {
                 .filter(|_| native_fork);
             let mut started_settings = ThreadSettings::of(&record.meta);
             started_settings.runtime_mode = runtime_mode;
+            if let Some(active) = &mut record.active {
+                active.pinned_mode = Some(runtime_mode);
+            }
             started_settings.foreign = foreign;
             // Whether the provider conversation carries a level rein named:
             // a fresh one only when it opens with one; a resumed one keeps
@@ -24816,6 +24842,9 @@ impl Inner {
                 .and_then(|controls| controls.current_model.clone())
                 .or_else(|| Some(started_settings.model.clone()));
             record.session_settings = Some(started_settings);
+            if let Some(active) = &mut record.active {
+                active.pinned_mode = None;
+            }
             if let (Some(agent_id), Some(controls)) =
                 (record.meta.agent_id.clone(), controls.as_ref())
                 && record.meta.harness == HarnessKind::Acp
@@ -26850,6 +26879,12 @@ impl Inner {
         self.apply_history_handoff(&mut record, dispatch, handoff);
         if !dispatch.claim() {
             return DeliveryClaim::Lost;
+        }
+        if record.meta.harness == HarnessKind::Codex {
+            let mode = record.session_settings.as_ref().map(|s| s.runtime_mode);
+            if let Some(active) = &mut record.active {
+                active.pinned_mode = mode;
+            }
         }
         // The session now owns this turn's ceiling and grant. A limit report
         // that names this session belongs to this work, even if the turn has
@@ -61790,6 +61825,10 @@ mod tests {
             .await
             .expect("raise the mode");
         assert_eq!(summary.runtime_mode, RuntimeMode::FullAccess);
+        assert_eq!(
+            summary.turn_runtime_mode,
+            Some(RuntimeMode::ApprovalRequired)
+        );
         assert!(
             !settings.get().iter().any(|change| matches!(
                 change,
@@ -61818,6 +61857,14 @@ mod tests {
         assert_eq!(status, TurnStatus::Completed);
         wait_for_idle(&manager, &created.thread_id).await;
 
+        assert_eq!(
+            manager
+                .thread_summary(&created.thread_id)
+                .await
+                .unwrap()
+                .turn_runtime_mode,
+            None
+        );
         // The person's next turn has no ceiling, so it gets a session that
         // really runs at the mode they chose.
         manager

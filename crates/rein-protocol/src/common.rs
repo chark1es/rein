@@ -1260,6 +1260,10 @@ pub struct ThreadSummary {
     #[serde(default)]
     #[ts(optional)]
     pub active_turn_id: Option<crate::ids::TurnId>,
+    /// Permission mode in force for the running turn, including any ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_runtime_mode: Option<RuntimeMode>,
     /// The running turn's provider is retrying a failed request (ADR-201).
     /// Absent when it is not, and on older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2046,6 +2050,7 @@ mod tests {
             queued_count: 0,
             queue_revision: 0,
             active_turn_id: None,
+            turn_runtime_mode: None,
             provider_retry: None,
             steer: false,
             turn_controls: None,
