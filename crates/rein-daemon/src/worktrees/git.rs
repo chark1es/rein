@@ -1380,7 +1380,7 @@ pub(crate) fn into_text((status, stdout, stderr): RawOutput) -> Result<String, S
 /// Only for runs whose repetition changes nothing a person relies on:
 /// `ls-remote`, a fetch into one remote-tracking ref, and the dry-run push
 /// (`--dry-run --no-verify`: no hook, nothing sent). A real push is never
-/// repeated ([`run_network_once`]).
+/// repeated.
 pub(crate) fn run_network_read(
     dir: &Path,
     args: &[&str],
@@ -1418,6 +1418,7 @@ fn run_network_read_with_ssh(
 /// dropped transfer would resolve its branch again (an agent may have moved
 /// it meanwhile), run the pre-push hook again, and could publish a commit
 /// nobody asked to push; the caller reports the uncertain outcome instead.
+#[cfg(test)]
 pub(crate) fn run_network_once(
     dir: &Path,
     args: &[&str],

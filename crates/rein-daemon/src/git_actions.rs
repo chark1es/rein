@@ -2991,17 +2991,11 @@ fn push_record_flags<'a>(stdout: &'a str, refspec: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The exact push rein runs: one branch, named remote, never forced.
-///
-/// The refspec has no `+`, and it is on the command line, so neither
-/// `push.default` nor `remote.<name>.push` can widen or force it. Porcelain
-/// output is requested so a rejection's record is read from the run itself,
-/// even when git's advice is turned off.
-fn push_args(branch: &str, remote: &str, set_upstream: bool) -> Vec<String> {
+/// Push one checked object, regardless of what the branch names by spawn.
+fn push_args(branch: &str, remote: &str, head: &str) -> Vec<String> {
     let mut args = push_command_args(branch, remote);
-    if set_upstream {
-        args.insert(3, "-u".to_owned());
-    }
+    args.pop();
+    args.push(format!("{head}:refs/heads/{branch}"));
     args
 }
 
@@ -3150,13 +3144,17 @@ fn push_pinned(
     {
         return Err(target_changed());
     }
+    let head = target.head.as_deref().ok_or_else(target_changed)?;
+    let publish = Publish::prepare(workspace, &remote, &destination, Some((&branch, head)))?;
     ensure_commit_target(workspace, &target, &budget, "push")?;
     destination.verify(workspace, &remote)?;
-    run_push(workspace, &push_args(&branch, &remote, set_upstream))?;
+    run_push(publish, &branch, &remote, head, PUSH_TIMEOUT)?;
+    let tracking_failed =
+        set_upstream && !track_after_push(workspace, &branch, &remote, &destination);
     let remote_branch = format!("{remote}/{branch}");
     // The push landed; a status that cannot be read does not undo it.
     let refreshed = status_blocking(workspace);
-    let status_unavailable = refreshed.is_err();
+    let status_unavailable = tracking_failed || refreshed.is_err();
     let status = refreshed.unwrap_or_else(|error| {
         tracing::warn!(%error, "a push landed, but the status after it could not be read");
         let fallback = GitThreadStatus {
@@ -3174,7 +3172,7 @@ fn push_pinned(
             push_target: push_target_blocking(workspace, &branch),
             ..GitThreadStatus::default()
         };
-        status_after_push(fallback, &remote_branch, set_upstream)
+        status_after_push(fallback, &remote_branch, set_upstream && !tracking_failed)
     });
     Ok(GitPushResult {
         status_unavailable,
@@ -3204,18 +3202,40 @@ fn status_after_push(
     status
 }
 
-/// Runs one push and turns an auth or rejected answer into an honest error.
-fn run_push(workspace: &Path, args: &[String]) -> Result<(), GitActionError> {
-    run_push_with(workspace, args, PUSH_TIMEOUT)
+// A raw oid cannot carry -u. Git already updated the tracking ref from the
+// copied fetch rules. Point the branch at that ref only if the original
+// remote still means the same thing. A failed follow-up never retries a push.
+fn track_after_push(workspace: &Path, branch: &str, remote: &str, pin: &RemotePin) -> bool {
+    let upstream = format!("--set-upstream-to=refs/remotes/{remote}/{branch}");
+    let result = pin.verify(workspace, remote).and_then(|()| {
+        if should_set_upstream(workspace, branch, remote, true)? {
+            crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
+            git_text(
+                workspace,
+                &["branch", &upstream, "--", branch],
+                STATUS_TIMEOUT,
+            )?;
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        tracing::warn!("the push landed but the branch upstream could not be set");
+    }
+    result.is_ok()
 }
 
-/// [`run_push`] with the time that step is allowed inside a shared budget.
-fn run_push_with(workspace: &Path, args: &[String], limit: Duration) -> Result<(), GitActionError> {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // Never repeated (ADR-194): a rerun would resolve the branch again, maybe
-    // after an agent moved it, and run the pre-push hook again.
-    let output = git::run_network_once(workspace, &args, limit)
-        .map_err(|error| classify_push_error(&error))?;
+fn run_push(
+    publish: Publish,
+    branch: &str,
+    remote: &str,
+    head: &str,
+    limit: Duration,
+) -> Result<(), GitActionError> {
+    push_result(publish.run(&push_args(branch, remote, head), limit))
+}
+
+fn push_result(output: Result<git::RawOutput, String>) -> Result<(), GitActionError> {
+    let output = output.map_err(|error| classify_push_error(&error))?;
     if let Some(lock) = git::died_on_lock(&output) {
         return Err(locked_error(lock));
     }
@@ -4052,12 +4072,12 @@ fn push_pr_checked(
     // As for every push: never re-point an upstream on another remote, and
     // nothing to do when it already names the pushed branch.
     let set_upstream = should_set_upstream(workspace, branch, remote, true)?;
+    let publish = Publish::prepare(workspace, remote, &destination, Some((branch, &head)))?;
     unchanged()?;
-    run_push_with(
-        workspace,
-        &push_args(branch, remote, set_upstream),
-        pr_push_budget(&deadline),
-    )?;
+    run_push(publish, branch, remote, &head, pr_push_budget(&deadline))?;
+    if set_upstream {
+        track_after_push(workspace, branch, remote, &destination);
+    }
     unchanged()?;
     Ok((true, head, writer))
 }
@@ -4976,6 +4996,8 @@ fn tail(value: &str) -> String {
 }
 
 mod fallback;
+mod publish;
+pub(crate) use publish::Publish;
 
 #[cfg(test)]
 mod tests;

@@ -2234,6 +2234,46 @@ async fn the_probe_runs_no_submodule_hook_but_the_push_still_recurses() {
     );
 }
 
+#[test]
+fn a_prepared_push_keeps_the_confirmed_destination_and_oid_and_runs_the_original_hook() {
+    let (repo, bare) = repo_with_remote();
+    let other = Bare::new();
+    let url = bare.path().to_str().unwrap();
+    repo.git(&["remote", "set-url", "origin", "alias:"]);
+    repo.git(&["config", &format!("url.{url}.pushInsteadOf"), "alias:"]);
+    repo.git(&["config", "core.hooksPath", ".custom"]);
+    write_hook_in(
+        &repo.path().join(".custom"),
+        "pre-push",
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" \"$2\" >hook.txt\ncat >>hook.txt\n",
+    );
+    let head = repo.head();
+    let pin = RemotePin::read(repo.path(), "origin").unwrap();
+    let publish = Publish::prepare(repo.path(), "origin", &pin, Some(("main", &head))).unwrap();
+    // The command has been prepared. Both names change before spawn.
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        other.path().to_str().unwrap(),
+    ]);
+    repo.git(&["commit", "--allow-empty", "-m", "not confirmed"]);
+    run_push(publish, "main", "origin", &head, PUSH_TIMEOUT).unwrap();
+    assert_eq!(bare_head(bare.path(), "main"), head);
+    assert_eq!(repo.git(&["rev-parse", "refs/remotes/origin/main"]), head);
+    assert!(
+        repo.git(&["ls-remote", other.path().to_str().unwrap()])
+            .is_empty()
+    );
+    assert_eq!(
+        repo.read("hook.txt"),
+        format!(
+            "origin\n{url}\nrefs/heads/main {head} refs/heads/main {}\n",
+            "0".repeat(head.len())
+        )
+    );
+}
+
 /// No confirmation can show a second destination.
 #[tokio::test]
 async fn a_second_push_address_stops_the_push_before_either_destination_changes() {
@@ -3263,11 +3303,9 @@ mod lock_retry_unix {
     }
 
     fn push(dir: &Path) -> Result<(), GitActionError> {
-        run_push_with(
-            dir,
-            &push_args("main", "origin", false),
-            Duration::from_secs(20),
-        )
+        let args = push_args("main", "origin", &"a".repeat(40));
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        push_result(git::run_network_once(dir, &args, Duration::from_secs(20)))
     }
 
     /// A push whose transfer broke off is not repeated (a rerun would push

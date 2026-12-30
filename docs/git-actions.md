@@ -447,15 +447,18 @@ A `feature` cut from `upstream/main` (the `gh repo fork` layout) therefore
 pushes to `origin`. An explicit value that is not a remote of the workspace
 (`.`, a URL) is refused rather than guessed around. It always names one
 non-forced refspec,
-`refs/heads/<branch>:refs/heads/<branch>`, so `push.default=matching` cannot move
+`<checked-commit>:refs/heads/<branch>`, so `push.default=matching` cannot move
 other branches and a `remote.<name>.push` beginning with `+` cannot force-update
 anything. A branch that tracks nothing, or tracks a branch on the push remote
 (cut from `origin/main`), gets `<remote>/<branch>` as its upstream, because
 the panel's button always asks for it; a branch that tracks another remote
 (`feature` tracking `upstream/main` in a fork) keeps its upstream, so a push
-never rewrites a tracking someone chose on another remote. The decision to push is a dry run of that
-same push against the named remote, which resolves its `pushurl` and any
-`insteadOf` rewrite exactly as the real push does; it never reads
+never rewrites a tracking someone chose on another remote. Git pushes the checked
+commit to the single resolved address through a temporary remote that exists only
+for that command. The pre-push hook still receives the original remote name, URL
+and branch, including when the hook runs Git LFS. The dry run before opening a
+pull request asks the named remote, including its `pushurl`, `pushInsteadOf` and
+`insteadOf` rules. It never reads
 `<remote>/<branch>` or whatever upstream a branch happens to track (the panel's
 ahead/behind counts still follow the branch's tracking upstream): a branch that
 tracks `origin/main` is still published as `origin/<branch>`. The check is a dry run without hooks or

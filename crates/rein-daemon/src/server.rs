@@ -1545,7 +1545,7 @@ pub(crate) async fn checked_task<T>(
 }
 
 impl Permission {
-    fn new(check: impl Fn() -> Result<(), ProtoError> + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(check: impl Fn() -> Result<(), ProtoError> + Send + Sync + 'static) -> Self {
         Self(Arc::new(check))
     }
 
