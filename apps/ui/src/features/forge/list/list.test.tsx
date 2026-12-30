@@ -256,9 +256,16 @@ describe("closing from the list", () => {
     let still = true;
     let head = HEAD;
     let onLookup = () => {};
+    let gone = false;
     serve();
     const answer = mock.request.getMockImplementation();
     mock.request.mockImplementation(async (request) => {
+      if (request.type === "forge_get_pr" && gone) {
+        return {
+          type: "forge_pr",
+          pr: { summary: pr(1, { state: "closed" }) },
+        } as unknown as ResponseBody;
+      }
       if (request.type !== "forge_get_pr_lifecycle") {
         if (!answer) throw new Error("not served");
         return answer(request);
@@ -266,7 +273,7 @@ describe("closing from the list", () => {
       onLookup();
       return {
         type: "forge_pr_lifecycle",
-        lifecycle: { head_sha: head, actions: ["close"] },
+        lifecycle: { head_sha: head, actions: [gone ? "reopen" : "close"] },
       } as unknown as ResponseBody;
     });
     const draw = (sha: string | null) =>
@@ -283,6 +290,15 @@ describe("closing from the list", () => {
     await close();
     expect((await screen.findByRole("alert")).textContent).toContain("has changed");
     expect(closed()).toEqual([]);
+    cleanup();
+
+    // Somebody else closed it: that is what was asked for, and nothing is sent.
+    gone = true;
+    draw(null);
+    await close();
+    await screen.findByText("Change 1 closed");
+    expect(closed()).toEqual([]);
+    gone = false;
     cleanup();
 
     // Another client or account while it was looked up.

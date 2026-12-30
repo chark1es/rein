@@ -83,7 +83,7 @@ export async function actFromRow(
       type: action,
     } as ForgePrLifecycleAction);
   } catch (cause) {
-    if (action === "close" && go && !(cause instanceof NotSentError)) {
+    if (action === "close" && go) {
       const now = await go.api.getPr(pr.repo, pr.number, accountId).catch(() => null);
       if (now?.summary.state === "closed") return;
     }
