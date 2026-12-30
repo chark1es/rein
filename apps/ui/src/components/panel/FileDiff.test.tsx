@@ -116,6 +116,21 @@ describe("the Changes panel's file diff", () => {
     expect(screen.queryByText("+1")).toBeNull();
   });
 
+  it("draws no line of a file that grew too large, whose earlier text is there", () => {
+    const { container } = render(
+      <FileDiff
+        path="a.txt"
+        diff={{ ...diff("one\ntwo\n", null), too_large: true, note: "Too large." }}
+        added={9}
+        removed={0}
+        loading={false}
+        onOpen={() => undefined}
+      />,
+    );
+    expect(container.querySelector(".q-ln")).toBeNull();
+    expect(screen.getByText(/This file is too large to diff/)).toBeTruthy();
+  });
+
   it("says there is no earlier version for an oversized file too", () => {
     render(
       <FileDiff

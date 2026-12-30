@@ -143,15 +143,16 @@ export async function loadFileDiff(
  * A daemon with `hello.diff_etags` (`etags`) names the bytes it made the diff from,
  * and only that counts. A diff without a name is something to show. An older daemon
  * says nothing, so the diff counts as `asked`: what the list said when it was read.
- * So does one of a file over the read limit, of which nothing is on screen.
+ * A file over the read limit is never shown, so nobody has seen what would go.
  */
 export function showsListed(
   diff: FsDiff,
   file: FsTurnFile,
   { etags, asked }: { etags: boolean; asked: boolean },
 ): boolean {
-  if (diff.after_etag !== undefined) return etags ? diff.after_etag === file.after_etag : asked;
-  if (!etags || diff.too_large) return asked;
+  if (diff.too_large) return false;
+  if (!etags) return asked;
+  if (diff.after_etag !== undefined) return diff.after_etag === file.after_etag;
   return file.after_etag === null && diff.after === null && !diff.binary;
 }
 
@@ -339,6 +340,14 @@ export async function revertFile(
         path: file.path,
         outcome: "skipped",
         message: i18n.t("thread:changes.errors.binary"),
+      };
+    }
+    // Also where no diff was on screen: from the IDE, or one of all.
+    if (resolved.too_large) {
+      return {
+        path: file.path,
+        outcome: "skipped",
+        message: i18n.t("thread:changes.errors.tooLarge"),
       };
     }
     if (resolved.before === null || resolved.baseline === "unavailable") {

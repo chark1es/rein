@@ -246,6 +246,7 @@
     "filterLabel": "Filter files",
     "clearFilter": "Clear filter",
     "loading": "Loading files",
+    "folderFailed": "The folder {{path}} did not load",
     "failed": "The files did not load.",
     "noMatch": "No files match “{{query}}”.",
     "firstMatches_one": "Showing the first match. Keep typing to narrow the list.",

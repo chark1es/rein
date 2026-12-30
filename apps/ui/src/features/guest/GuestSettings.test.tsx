@@ -31,7 +31,8 @@ vi.mock("@/lib/store/appStore", () => ({
   // The agent browser switch (ADR-148) follows the client in front.
   getClient: () => client,
   onClientChange: () => () => undefined,
-  getState: () => ({ localHostId: "atlas" }),
+  getState: () => ({ localHostId: "atlas", machines: {} }),
+  frontMachine: () => "local",
   pushToast: vi.fn(),
   // Labs → Memory names the computer in front only while more than one is
   // connected (ADR-159); this page has one.

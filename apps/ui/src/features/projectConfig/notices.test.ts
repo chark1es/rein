@@ -50,6 +50,7 @@ vi.mock("../terminal/attachQueue", () => ({
 vi.mock("./store", () => ({ openReview: (...args: unknown[]) => world.reviews.push(args) }));
 
 import { noticeProjectActionRun, resetNoticesForTests } from "./notices";
+import { type Place, placeOf } from "./runs";
 
 await ensureNamespaces(["thread", "shell"]);
 
@@ -70,6 +71,7 @@ const { exit: _exit, ...unfinished } = run();
 const skipped: ProjectActionRun = { ...unfinished, skipped: "untrusted" };
 const press = () => world.toasts[0]?.action?.onClick();
 const [first, second] = [{ id: "a" }, { id: "b" }];
+const on = (client: object) => placeOf(client as ReinClient) as Place;
 
 beforeEach(() => {
   world.front = "machine:a";
@@ -92,7 +94,7 @@ afterEach(() => {
 
 describe("a notice about a run, once another computer is in front", () => {
   it("shows the output on the run's own computer, not that of a thread with the same id", () => {
-    noticeProjectActionRun(run(), first as unknown as ReinClient);
+    noticeProjectActionRun(run(), on(first));
     expect(world.toasts[0]?.description).toBe("The first one's thread");
     world.front = "machine:b";
     press();
@@ -102,7 +104,7 @@ describe("a notice about a run, once another computer is in front", () => {
   });
 
   it("reviews the file of the run's own computer, and names that one", () => {
-    noticeProjectActionRun(skipped, first as unknown as ReinClient);
+    noticeProjectActionRun(skipped, on(first));
     world.front = "machine:b";
     press();
     expect(world.reviews).toEqual([
@@ -110,9 +112,17 @@ describe("a notice about a run, once another computer is in front", () => {
     ]);
   });
 
+  it("is not given for a computer whose place another one took before it could be", () => {
+    const place = on(first);
+    world.owners["machine:a"] = "machine:d";
+    noticeProjectActionRun(run(), place);
+    noticeProjectActionRun(skipped, place);
+    expect(world.toasts).toEqual([]);
+  });
+
   it("counts the skips of each computer on its own", () => {
-    noticeProjectActionRun(skipped, first as unknown as ReinClient);
-    noticeProjectActionRun({ ...skipped, run_id: "run_2" }, second as unknown as ReinClient);
+    noticeProjectActionRun(skipped, on(first));
+    noticeProjectActionRun({ ...skipped, run_id: "run_2" }, on(second));
     const [one, two] = world.toasts;
     expect(world.toasts).toHaveLength(2);
     expect(two?.title).toBe(one?.title);
@@ -123,8 +133,8 @@ describe("a notice about a run, once another computer is in front", () => {
     ["was removed", () => delete world.clients["machine:a"]],
     ["gave its place to another pairing", () => (world.owners["machine:a"] = "machine:c")],
   ])("says that it is not connected where that computer %s", (_how, leave) => {
-    noticeProjectActionRun(run(), first as unknown as ReinClient);
-    noticeProjectActionRun(skipped, first as unknown as ReinClient);
+    noticeProjectActionRun(run(), on(first));
+    noticeProjectActionRun(skipped, on(first));
     world.front = "machine:b";
     leave();
     for (const { action } of [...world.toasts]) action?.onClick();

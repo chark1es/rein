@@ -10,6 +10,7 @@ import {
   loadFileDiff,
   requestChangesTurn,
   shownAsNew,
+  showsListed,
   totalLines,
 } from "@/features/changes/store";
 import type { FsDiff } from "@/gen";
@@ -67,15 +68,21 @@ export function ChangeSetCard({
       if (!known.passing) return;
     }
     let cancelled = false;
-    // A later turn may be changing the file right now.
+    const client = getClient();
+    const etags = client.diffEtagsSupported === true;
+    // A later turn may be changing the file right now, or has changed it: the
+    // daemon makes the diff from the file as it is.
     const working = () =>
       latestRealTurn(getState().logs[summary.thread_id]?.turns)?.status === "running";
     const began = working();
     const against = againstFor("agent", summary, changes.turn_id);
-    loadFileDiff((request) => getClient().request(request), summary, first.path, against)
+    loadFileDiff((request) => client.request(request), summary, first.path, against)
       .catch(() => null)
       .then((diff) => {
-        if (diff) rememberTurnDiff(key, diff, began || working());
+        if (diff) {
+          const isListed = showsListed(diff, first, { etags, asked: !began && !working() });
+          rememberTurnDiff(key, diff, !isListed);
+        }
         // A failed read takes nothing away that is on screen.
         if (!cancelled)
           setRead((current) => (!diff && current?.key === key ? current : { key, diff }));

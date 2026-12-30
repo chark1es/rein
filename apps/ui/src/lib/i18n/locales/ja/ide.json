@@ -235,6 +235,7 @@
     "filterLabel": "ファイルを絞り込む",
     "clearFilter": "絞り込みをクリア",
     "loading": "ファイルを読み込み中",
+    "folderFailed": "フォルダー {{path}} を読み込めませんでした",
     "failed": "ファイルを読み込めませんでした。",
     "noMatch": "「{{query}}」に一致するファイルはありません。",
     "firstMatches_other": "最初の {{count, number}} 件を表示しています。さらに入力すると絞り込めます。",

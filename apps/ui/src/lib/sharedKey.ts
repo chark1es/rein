@@ -187,6 +187,11 @@ export function sharedKey<T>(options: {
     change(next) {
       const now = latest();
       const value = now ? validate(next(now.value), now.stored) : next(here);
+      if (now && waiting.length === 0 && value === now.stored) {
+        // Nothing to change: refused, it would wait for nothing.
+        show(value);
+        return true;
+      }
       if (now && store(value)) return true;
       waiting.push(next);
       storeWhenPutAway(storeWaiting);

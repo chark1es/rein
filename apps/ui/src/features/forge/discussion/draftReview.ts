@@ -2,7 +2,6 @@ import { useCallback, useMemo, useSyncExternalStore } from "react";
 
 import { leaveGuard } from "@/features/ide/leaveGuard";
 import type { ForgeDraftReviewVerdict, ForgeFileDiff, ForgeLineComment, ForgeRepoRef } from "@/gen";
-import { readKey } from "@/lib/sharedKey";
 import { storedSetting } from "@/lib/storedSetting";
 import { sameCommit } from "../reads";
 import { prKey } from "../review/key";
@@ -149,12 +148,12 @@ export function forgetReviews(
   const there = only && prKey({ ...only, owner: "", repo: "" }, 0).slice(0, -"/#0".length);
   const gone = (key: string) =>
     isOwned(key) ? ownerOf(key) === account : there !== null && key.startsWith(there);
-  // The page may not have been able to read them when it opened. If it still cannot,
-  // they go as soon as storage says which there are.
-  setting.sync();
-  if (readKey(REVIEWS_KEY) !== undefined && !Object.keys(setting.get()).some(gone)) return;
+  // Decided on what is stored and never on what the page has read: it may not have been
+  // able to when it opened. If it still cannot, they go as soon as storage says.
   setting.update((latest) =>
-    Object.fromEntries(Object.entries(latest).filter(([key]) => !gone(key))),
+    Object.keys(latest).some(gone)
+      ? Object.fromEntries(Object.entries(latest).filter(([key]) => !gone(key)))
+      : latest,
   );
 }
 
@@ -251,11 +250,19 @@ export function useDraftReview(pull: string, account?: string | null): ReviewDra
           comments: [...before.comments, added],
         }));
       },
-      edit: (id, body, forNow = false) =>
-        write(key, forNow, (before) => ({
-          ...before,
-          comments: before.comments.map((item) => (item.id === id ? { ...item, body } : item)),
-        })),
+      edit: (id, body, forNow = false) => {
+        // Another window can submit or remove the comment before this is stored. The
+        // words stay then, as the draft they were typed into.
+        const known = setting.get()[key]?.comments.find((item) => item.id === id);
+        return write(key, forNow, (before) => {
+          const isThere = before.comments.some((item) => item.id === id);
+          const edited = known && !isThere ? [...before.comments, known] : before.comments;
+          return {
+            ...before,
+            comments: edited.map((item) => (item.id === id ? { ...item, body } : item)),
+          };
+        });
+      },
       remove: (id) =>
         change(key, (before) => ({
           ...before,

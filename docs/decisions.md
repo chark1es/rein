@@ -22089,15 +22089,17 @@ That accident was also the only thing that kept the tab current.
    (`showsListed`), wherever the diff came from: the version it was made from has to be the listed one. A diff
    that names none is shown and not reverted by. With an older daemon the version it was asked for stands in. While
    they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
-   and "Revert all" leaves it out and counts it. A first load,
-   or a reload after a revert, still switches Revert off until it lands.
+   and "Revert all" leaves it out and counts it. A file over the read limit is never shown: its one readable
+   side would look like the whole change. The panel says so and draws no line, and Revert leaves the file as it
+   is, from the IDE as well. A first load, or a reload after a revert, still switches Revert off until it lands.
 5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
    IDE (`diffPages.ts`).
 6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes
    tab and the thread's change-set card. The key holds the etags the list named, but the daemon compares
    with the file as it is when it reads, so an entry is only something to show: the tab reads its files
-   again behind it, and Revert never uses one. The card trusts one only when no turn ran while it was read.
+   again behind it, and Revert never uses one. The card trusts one only when it names the listed version, or,
+   with an older daemon, when no turn ran while it was read.
 7. **The Files tab watches its workspace while it is on screen.** A change reads the open folder it is in,
    300 ms apart at the least and three folders at a time; a closed folder is forgotten and read when it
    opens. The last six workspaces' trees are kept in memory, shown at once and read again behind.
@@ -23427,7 +23429,8 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   to the command that has its chord by now, and Settings says which. A chord that two commands have runs neither.
   Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
-  it is left. That question now covers everything of a started review that is not stored.
+  it is left. That question now covers everything of a started review that is not stored. A changed comment that
+  waits for storage is a draft of its own once another window has submitted or removed the comment it changed.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.
@@ -23625,8 +23628,9 @@ deletes reads it again and decides.
   not kept. A thread's id is no identity either, as a restored copy has the same ones. `threadKey` names a thread with
   its computer. `createFrontState` keeps what is only shown of the computer in front, once for each, so a late answer
   goes to the one that was asked. The panes of a thread are mounted anew for another computer: what is typed, open or
-  being recorded there never goes along. A notice remembers the computer it is about, and its buttons act there or say
-  that it is not connected. `ownedState.sweep.test.ts` refuses new keys of a bare thread, host or folder.
+  being recorded there never goes along. A notice remembers the computer it is about, from the moment its news came, and
+  its buttons act there or say that it is not connected. The review of a `rein.json` keeps the connection it was
+  opened for: approving, withdrawing and running go there, whichever computer is in front by then. `ownedState.sweep.test.ts` refuses new keys of a bare thread, host or folder.
 - **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
   start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
   written over is put back first, and its copy goes only once all of it is there.

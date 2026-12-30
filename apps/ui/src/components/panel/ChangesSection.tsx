@@ -207,7 +207,9 @@ export function ChangesSection({
                 const why = block
                   ? blockLabel(block, t)
                   : moved.has(file.path)
-                    ? t("changes.cannotRevert.moved")
+                    ? t(
+                        `changes.cannotRevert.${diffs[file.path]?.too_large ? "tooLarge" : "moved"}`,
+                      )
                     : null;
                 return (
                   <div key={file.path} style={{ display: "flex", alignItems: "center", gap: 2 }}>

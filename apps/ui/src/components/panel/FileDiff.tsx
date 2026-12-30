@@ -103,7 +103,10 @@ export const FileDiff = memo(function FileDiff({
   comparison?: string | null;
 }) {
   const { t } = useTranslation(["thread", "ide"]);
-  const tokens = useDiffTokens(path, diff?.before ?? null, diff?.after ?? null);
+  // Of a file over the read limit one side is missing: the other would read as all
+  // removed, or all new.
+  const whole = diff?.too_large ? null : diff;
+  const tokens = useDiffTokens(path, whole?.before ?? null, whole?.after ?? null);
   const lineTokens = (row: DiffLine) =>
     row.kind === "removed"
       ? tokens.before?.[(row.oldLine ?? 0) - 1]
@@ -111,14 +114,13 @@ export const FileDiff = memo(function FileDiff({
   // No earlier side to compare: no rows and no counts, only the reason.
   const unknownBaseline = diff !== null && diffBaseline(diff) === "unavailable";
   const flat = useMemo(
-    () => (diff && !unknownBaseline ? computeDiff(diff.before ?? "", diff.after ?? "") : []),
-    [diff, unknownBaseline],
+    () => (whole && !unknownBaseline ? computeDiff(whole.before ?? "", whole.after ?? "") : []),
+    [whole, unknownBaseline],
   );
   // The IDE pane's words for what the lines do not show: why there are none
   // (endings only, an empty file, nothing changed), and a line-ending change
   // beside the hunks that are drawn.
-  const summary =
-    diff && !diff.binary && !diff.too_large ? diffSummary(diff, flat, diff.old_path ?? null) : null;
+  const summary = whole && !whole.binary ? diffSummary(whole, flat, whole.old_path ?? null) : null;
   const rows = useMemo(() => {
     if (!diff) return [];
     const all = collapseDiff(flat, 4);
@@ -226,6 +228,7 @@ export const FileDiff = memo(function FileDiff({
         <div className="q-hunk">
           <div className="hh">
             {(unknownBaseline ? t("ide:diff.noBaseline") : null) ??
+              (diff?.too_large ? t("ide:diff.tooLarge") : null) ??
               diff?.note ??
               summary?.empty?.join(" ") ??
               t("changes.diff.collapsed", { count: added + removed })}

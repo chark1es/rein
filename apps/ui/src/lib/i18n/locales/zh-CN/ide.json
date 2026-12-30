@@ -235,6 +235,7 @@
     "filterLabel": "筛选文件",
     "clearFilter": "清除筛选",
     "loading": "正在加载文件",
+    "folderFailed": "未能加载文件夹 {{path}}",
     "failed": "文件未能加载。",
     "noMatch": "没有与“{{query}}”匹配的文件。",
     "firstMatches_other": "显示前 {{count, number}} 个匹配项。继续输入可缩小范围。",

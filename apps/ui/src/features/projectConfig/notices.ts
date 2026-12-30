@@ -10,11 +10,9 @@
 
 import type { ProjectActionRun } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
-import type { ReinClient } from "@/lib/client/client";
 import { i18n } from "@/lib/i18n";
 import {
   clientFor,
-  clientMachineKey,
   closeNewThread,
   collapsePreview,
   frontMachine,
@@ -23,10 +21,11 @@ import {
   setUi,
   sliceFor,
 } from "@/lib/store/appStore";
-import { type MachineKey, scopedThreadId } from "@/lib/store/machines";
+import { scopedThreadId } from "@/lib/store/machines";
 import { ownedKey, pageOwner } from "@/lib/store/pageOwner";
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
 import { showTerminal } from "../terminal/attachQueue";
+import type { Place } from "./runs";
 import { openReview } from "./store";
 
 /**
@@ -52,16 +51,12 @@ function revealThreadPanel(threadId: string): void {
   if (!shown) openThread(threadId);
 }
 
-/**
- * The computer a run is on: how it is reached, and which one that was. Hosts, folders
- * and threads can be named alike on two.
- */
-type Place = { machine: MachineKey; owner: string };
-const placeOf = (machine: MachineKey): Place => ({ machine, owner: pageOwner(machine) });
+/** Whether its key still leads to that computer. */
+const isSame = ({ machine, owner }: Place): boolean => pageOwner(machine) === owner;
 
 /** Whether that computer is still there. Says so when it is not, for a press on a notice. */
-function isThere({ machine, owner }: Place): boolean {
-  if (clientFor(machine) !== null && pageOwner(machine) === owner) return true;
+function isThere(on: Place): boolean {
+  if (clientFor(on.machine) !== null && isSame(on)) return true;
   pushToast({ variant: "error", title: i18n.t("shell:errors.notConnected.message") });
   return false;
 }
@@ -163,18 +158,16 @@ function noticeSkip(run: ProjectActionRun, on: Place): void {
 /**
  * One toast for an automatic run that just failed or was skipped, with the
  * way to its output or to the review; skips of one unapproved file share
- * one. The store decides when a run needs one, and says whose it is.
+ * one. The store decides when a run needs one, and says whose it is. A computer that
+ * gave its place to another one meanwhile is not spoken of any more.
  */
-export function noticeProjectActionRun(run: ProjectActionRun, client?: ReinClient): void {
-  const machine = client ? clientMachineKey(client) : frontMachine();
-  // A connection that is no longer anybody's.
-  if (machine === null) return;
-  const on = placeOf(machine);
+export function noticeProjectActionRun(run: ProjectActionRun, on: Place): void {
+  if (!isSame(on)) return;
   if (run.skipped === "untrusted") {
     noticeSkip(run, on);
     return;
   }
-  const thread = run.thread_id ? sliceFor(machine)?.threads[run.thread_id] : undefined;
+  const thread = run.thread_id ? sliceFor(on.machine)?.threads[run.thread_id] : undefined;
   const description = thread?.title;
   pushToast({
     variant: "error",
