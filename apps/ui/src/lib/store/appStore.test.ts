@@ -81,7 +81,7 @@ import { inboxForState, threadSection } from "@/lib/inbox";
 import { buildListItems, planDrop, resolveDropTarget } from "@/lib/threadDrop";
 import { currentUndoNotice, resetThreadUndo, undoLatestThreadAction } from "@/lib/threadUndo";
 import { longThreadEvents } from "@/test/longThread";
-import { lastToast, shownToasts } from "@/test/toasts";
+import { clearToasts, lastToast, shownToasts, toastsOnScreen } from "@/test/toasts";
 import {
   applyEvent,
   archiveThread,
@@ -2388,20 +2388,19 @@ describe("queued messages", () => {
       fake.request
         .mockRejectedValueOnce(new ReinRequestError(protoError("conflict", "changed"), null))
         .mockResolvedValueOnce(queueNow(versioned("mine", 1)));
-      const before = shownToasts().length;
+      clearToasts();
       const answer = await editQueuedMessage("queue_thread", "qm_one", "mine", [], 0);
       expect(answer).toMatchObject({ text: "mine", revision: 1 });
-      expect(shownToasts()).toHaveLength(before);
+      expect(toastsOnScreen()).toEqual([]);
     });
 
     it("says so where another device's words differ in their indentation alone", async () => {
       fake.request
         .mockRejectedValueOnce(new ReinRequestError(protoError("conflict", "changed"), null))
         .mockResolvedValueOnce(queueNow(versioned("go()", 1)));
-      const before = shownToasts().length;
+      clearToasts();
       await editQueuedMessage("queue_thread", "qm_one", "  go()", [], 0);
-      expect(shownToasts()).toHaveLength(before + 1);
-      expect(lastToast()?.title).toBe("This message was changed somewhere else.");
+      expect(toastsOnScreen()).toEqual(["This message was changed somewhere else."]);
     });
 
     it("is read first for a row from before the computer named versions", async () => {
