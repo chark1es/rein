@@ -223,7 +223,16 @@ describe("the computer a waiting reply is for", () => {
     other.connect("jrn_b");
     await settled();
     expect(other.sent()).toEqual([]);
-    expect(other.rows()).toMatchObject([{ text: "still to send", unsent: true }]);
+    const written = expect.stringContaining("another computer");
+    expect(other.rows()).toMatchObject([{ text: "still to send", unsent: true, why: written }]);
+    // It says so after a restart as well, and not where its own computer answers again.
+    const later = await openWindow();
+    expect(later.rows()).toMatchObject([{ unsent: true, why: undefined }]);
+    later.connect("jrn_b");
+    expect(later.rows()).toMatchObject([{ unsent: true, why: written }]);
+    const back = await openWindow();
+    back.connect("jrn_a");
+    expect(back.rows()).toMatchObject([{ unsent: true, why: undefined }]);
     // The person's own Retry is for the computer they are on.
     other.app.retryUnsentMessage("t_1", other.rows()[0]?.id ?? "");
     await vi.waitFor(() => expect(other.sent()).toEqual(["still to send"]));

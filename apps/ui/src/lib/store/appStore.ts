@@ -3486,6 +3486,7 @@ function wireClient(app: ReinClient): void {
     });
     noteAccepted(answered);
     noteOwner(app, answered, info);
+    sayWhoseRepliesAre(app);
     noteHostLoad(app, machineOfClient(app), info.hostLoad ?? null);
     if (app !== client) {
       backgroundReady(app, info);
@@ -8849,6 +8850,29 @@ function reachesItsComputer(entry: OutboxEntry): boolean {
   return (target === null || now.target === null) && (isJournal || (id !== null && id === reached));
 }
 
+/**
+ * Whether the journal says that another computer took the place of an entry's. It can
+ * have a thread of the same id, and the row stands there like one of its own.
+ */
+function isOfAnother({ machine, identity }: OutboxEntry): boolean {
+  const [had, has] = [identity.hostKey, identityOf(machine).hostKey];
+  return [had, has].every((key) => key?.startsWith("journal:")) && had !== has;
+}
+
+const otherComputer = (): string => i18n.t("shell:composerToasts.otherComputer");
+
+/** `app` said which computer it is: each row that was written for another one says so. */
+function sayWhoseRepliesAre(app: ReinClient): void {
+  for (const entry of unsent.values()) {
+    if (outboxClient(entry.machine) !== app) continue;
+    const said = otherComputer();
+    const isOther = isOfAnother(entry);
+    if (isOther === (entry.why === said)) continue;
+    entry.why = isOther ? said : undefined;
+    patchPending(entry.machine, entry.threadId, entry.localId, { why: entry.why });
+  }
+}
+
 /** Messages waiting for an answer, oldest first, across threads. */
 const outbox: OutboxEntry[] = [];
 /** Threads whose outbox is being worked through now (`pumpKey`). */
@@ -9378,7 +9402,8 @@ async function pumpOutbox(
       if (!reachesItsComputer(entry)) {
         // That way in now reaches another daemon, which has no such thread.
         report(entry, "queued");
-        keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
+        const why = isOfAnother(entry) ? otherComputer() : undefined;
+        keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp", why);
         continue;
       }
       // Another window is done with it, which a storage that answers again can say now.

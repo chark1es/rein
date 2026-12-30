@@ -754,6 +754,7 @@
       "title": "Este dispositivo no puede guardar respuestas sin enviar.",
       "description": "Esperan la conexión solo mientras rein siga abierto."
     },
+    "otherComputer": "La escribiste para otro equipo que estaba antes en esta dirección. Si la envías de nuevo, irá al que está aquí ahora.",
     "unread": {
       "title": "No se puede leer un mensaje guardado en este dispositivo.",
       "behind": "Sigue aquí, y rein intentará leerlo de nuevo la próxima vez que se abra. Lo que esperaba después en el mismo hilo no se envió, para que nada salga fuera de orden: Reintentar lo envía.",

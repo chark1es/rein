@@ -737,6 +737,7 @@
       "title": "This device can’t store unsent replies.",
       "description": "They wait for the connection only while rein stays open."
     },
+    "otherComputer": "You wrote it for another computer that was at this address before. Sending it again sends it to the one that is here now.",
     "unread": {
       "title": "A message kept on this device can’t be read.",
       "behind": "It stays here, and rein tries to read it again the next time it opens. What was waiting after it in the same thread was not sent, so nothing goes out of order: Retry sends it.",
