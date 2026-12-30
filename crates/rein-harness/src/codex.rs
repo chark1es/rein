@@ -620,6 +620,17 @@ async fn private_response(
 }
 
 impl SharedState {
+    // The daemon card belongs to the root turn. A child can outlive it,
+    // and its request must never receive a file meant for the parent.
+    fn private_card(&self, params: &Value) -> Option<Arc<dyn crate::PrivateQuestions>> {
+        if params["threadId"].as_str()? != self.session_id.as_deref()?
+            || params["turnId"].as_str()? != self.turn_id.as_deref()?
+        {
+            return None;
+        }
+        self.private_questions.clone()
+    }
+
     /// Only a successful RPC can take the legacy path. Remove its
     /// registration under the same lock so a late item cannot count twice.
     fn steer_acknowledged(&mut self, id: &str) -> bool {
@@ -2026,7 +2037,7 @@ fn spawn_stdout_reader(
                 if let Some(rpc_id) = value.get("id") {
                     let params = value.get("params").cloned().unwrap_or(Value::Null);
                     if protocol::asks_for_secret(method, &params)
-                        && let Some(cards) = lock(&shared).private_questions.clone()
+                        && let Some(cards) = lock(&shared).private_card(&params)
                     {
                         // A duplicate RPC joins the original card. The reader
                         // must stay free to handle Stop or a withdrawal.
@@ -3286,7 +3297,22 @@ mod tests {
             {"id":"account","question":"Account?"},
             {"id":"pin","question":"PIN?","isSecret":true}
         ]});
-        let reply = private_response(Arc::new(Cards), &json!(42), &params, cancelled).await;
+        let mut state = SharedState::new();
+        state.session_id = Some("root".into());
+        state.turn_id = Some("active".into());
+        state.private_questions = Some(Arc::new(Cards));
+        for wrong in [
+            json!({"threadId":"child","turnId":"active"}),
+            json!({"threadId":"root","turnId":"old"}),
+            json!({"threadId":"root"}),
+            json!({"turnId":"active"}),
+        ] {
+            assert!(state.private_card(&wrong).is_none());
+        }
+        let cards = state
+            .private_card(&json!({"threadId":"root","turnId":"active"}))
+            .unwrap();
+        let reply = private_response(cards, &json!(42), &params, cancelled).await;
         assert_eq!(reply["id"], 42);
         for (id, path) in [("account", "file-one"), ("pin", "file-two")] {
             assert!(

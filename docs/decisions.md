@@ -23400,7 +23400,9 @@ turn, because every place rein keeps is a row, and a turn is one row.
   redaction as the question. Nothing of a permission or a withdrawn question is kept.
   If Codex marks any question in a batch `isSecret`, the whole batch uses the turn’s private
   card (ADR-151), even with MCP tools off. Codex receives only file paths, one per field.
-  A withdrawn request closes the card. A malformed or unavailable card sends no answers.
+  Only a request naming the active root thread and turn can open this card. Child agents
+  must ask separately through their own tools. Withdrawal or the end of the turn closes
+  the card. A malformed or unavailable card sends no answers.
   Older Codex questions stored no privacy mark and had no structured question list. The app
   hides all such unmarked answers on replay and cache load, including plain questions from
   other agents with the same shape. New ordinary answers carry `public_answer`. The owner can
