@@ -3679,6 +3679,10 @@ function applyBackgroundList(
   // As in `loadThreads` (ADR-204): earlier events first, then the list,
   // keeping newer and unchanged rows.
   flushEvents();
+  // Marked before the rows land: what waits for the list hears of it by them.
+  entry.listed = true;
+  // Read from the daemon run now live; otherwise the next resume reads it again.
+  entry.listedBoot = forBoot !== null && forBoot === entry.ready?.daemonBootId ? forBoot : null;
   patchBackground(app, (slice) => ({
     threads: mergeThreadList(
       slice.threads,
@@ -3692,9 +3696,6 @@ function applyBackgroundList(
     lastSyncAt: Date.now(),
     savedData: null,
   }));
-  entry.listed = true;
-  // Read from the daemon run now live; otherwise the next resume reads it again.
-  entry.listedBoot = forBoot !== null && forBoot === entry.ready?.daemonBootId ? forBoot : null;
   entry.savedEpoch = epoch ?? savedThreadsEpoch(saveScopeOf(key));
   refreshQueues(key);
   void saveBackground(key, entry);
@@ -7454,6 +7455,8 @@ type OutboxEntry = {
   attachments: Attachment[];
   steer: boolean;
   observedTurn: string | null | undefined;
+  /** It waited for a connection, so the turn a steer was for may be over. */
+  waited?: boolean;
   /** When the message first waited; the give-up clock runs from here. */
   since: number;
   /** The daemon the message was written for, when the client knew it. */
@@ -7568,6 +7571,7 @@ function persistHeld(
     maybeSent: entry.maybeSent || inFlight !== undefined,
     maybeSentUnkeyed: entry.maybeSentUnkeyed || (inFlight !== undefined && !inFlight.deduplicates),
     status,
+    ...(entry.steer ? { steer: true, observedTurn: entry.observedTurn ?? null } : {}),
   });
 }
 
@@ -7709,7 +7713,24 @@ function keepUnsent(entry: OutboxEntry, reason: UnsentReason): void {
 
 /** Resolves when the computer's connection is online, or after `ms`. */
 function untilOnline(machine: MachineKey | null, ms: number): Promise<void> {
-  if (connectionOnline(machine) || ms <= 0) return Promise.resolve();
+  return untilState(() => connectionOnline(machine), ms);
+}
+
+/** Whether the thread list held for a computer is its own, from this connection. */
+function listIsLive(machine: MachineKey | null): boolean {
+  const slice = sliceFor(machine);
+  if (!slice || slice.savedData !== null || slice.lastSyncAt === null) return false;
+  if (machine === null || machine === getState().focus) return !slice.loadingThreads;
+  return background.get(machine)?.listed === true;
+}
+
+/** Resolves once that list is there, the connection went again, or `ms` passed. */
+function untilListIsLive(machine: MachineKey | null, ms: number): Promise<void> {
+  return untilState(() => listIsLive(machine) || !connectionOnline(machine), ms);
+}
+
+function untilState(reached: () => boolean, ms: number): Promise<void> {
+  if (reached() || ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
     const finish = () => {
       clearTimeout(timer);
@@ -7718,7 +7739,7 @@ function untilOnline(machine: MachineKey | null, ms: number): Promise<void> {
     };
     const timer = setTimeout(finish, ms);
     const unsubscribe = store.subscribe(() => {
-      if (connectionOnline(machine)) finish();
+      if (reached()) finish();
     });
   });
 }
@@ -7802,7 +7823,28 @@ async function pumpOutbox(
         report(entry, "queued");
         patchPending(machine, threadId, entry.localId, { waiting: true });
         await untilOnline(machine, left);
+        for (const each of outbox) if (sameThread(each, machine, threadId)) each.waited = true;
         continue;
+      }
+      if (entry.steer && entry.waited) {
+        // With no turn running the daemon would take it as an ordinary message,
+        // so whether its turn still runs is settled here, on the live list.
+        if (!listIsLive(machine)) {
+          await untilListIsLive(machine, left);
+          continue;
+        }
+        flushEvents();
+        const running = sliceFor(machine)?.threads[threadId]?.active_turn_id ?? null;
+        if (!entry.observedTurn || running !== entry.observedTurn) {
+          report(entry, "queued");
+          keepUnsent(entry, entry.maybeSent ? "uncertain" : "refused");
+          pushToast({
+            variant: "info",
+            title: i18n.t("shell:composerToasts.steerOver.title"),
+            description: i18n.t("shell:composerToasts.steerOver.description"),
+          });
+          continue;
+        }
       }
       // The computer's connection is online, so the flag below is its
       // socket's hello.
@@ -7907,6 +7949,7 @@ async function pumpOutbox(
           // reconnect, or after a pause when the connection itself is up and
           // only this answer was slow. The rule above decides at that point
           // whether the daemon reached then may receive it again.
+          entry.waited = true;
           if (!attempt.neverSent) {
             entry.maybeSent = true;
             if (!deduplicates) entry.maybeSentUnkeyed = true;
@@ -8182,7 +8225,10 @@ export function restoreHeldReplies(): void {
   for (const message of Object.values(state.logs)) {
     for (const row of message.pending) shown.add(row.id);
   }
-  const waitingThreads = new Map<string, { machine: MachineKey | null; threadId: ThreadId }>();
+  const waitingThreads = new Map<
+    string,
+    { machine: MachineKey | null; threadId: ThreadId; steer: boolean }
+  >();
   const machines = new Set<MachineKey | null>();
   for (const { host, threadId, replies } of restored) {
     // Oldest first, so replies are sent again in the order they were written.
@@ -8204,8 +8250,9 @@ export function restoreHeldReplies(): void {
         clientMessageId: reply.clientMessageId,
         text: reply.text,
         attachments: reply.attachments,
-        steer: false,
-        observedTurn: undefined,
+        steer: reply.steer === true,
+        observedTurn: reply.steer ? reply.observedTurn : undefined,
+        waited: true,
         since:
           reply.status === "waiting" && reply.since + OUTBOX_GIVE_UP_MS <= now ? now : reply.since,
         daemonMachineId: reply.daemonMachineId,
@@ -8218,7 +8265,8 @@ export function restoreHeldReplies(): void {
       machines.add(machine);
       if (reply.status === "waiting") {
         outbox.push(entry);
-        waitingThreads.set(pumpKey(machine, threadId), { machine, threadId });
+        const { steer } = entry;
+        waitingThreads.set(`${steer} ${pumpKey(machine, threadId)}`, { machine, threadId, steer });
       } else {
         unsent.set(localId, { ...entry, reason: reply.status as UnsentReason });
       }
@@ -8233,7 +8281,9 @@ export function restoreHeldReplies(): void {
       return logs === slice.logs ? null : { logs };
     });
   }
-  for (const { machine, threadId } of waitingThreads.values()) void pumpOutbox(machine, threadId);
+  for (const { machine, threadId, steer } of waitingThreads.values()) {
+    void pumpOutbox(machine, threadId, steer);
+  }
 }
 
 /** Empties the outbox; for tests. */

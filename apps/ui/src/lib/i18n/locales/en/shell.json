@@ -737,6 +737,10 @@
   },
   "composerToasts": {
     "steerFallback": "Queued first because the agent declined the steer",
+    "steerOver": {
+      "title": "The turn you steered is over.",
+      "description": "Your message stays in the thread, marked Not sent. Retry sends it as a new message."
+    },
     "unrecorded": {
       "title": "Delivered, but this thread couldn’t record it.",
       "description": "{{host}} has your message; its transcript row is missing.",

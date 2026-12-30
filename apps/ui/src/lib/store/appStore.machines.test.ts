@@ -3072,9 +3072,9 @@ describe("replies held across a restart (ADR-093, ADR-115)", () => {
     );
   }
 
-  async function boot(): Promise<void> {
+  async function boot(list: unknown[] = [thread("t_1", "host_desk", "On the desktop")]) {
     fake.made.length = 0;
-    fake.lists.local = [thread("t_1", "host_desk", "On the desktop")];
+    fake.lists.local = list;
     fake.lists.laptop = [thread("t_1", "host_laptop", "On the laptop")];
     vi.resetModules();
     store = await import("./appStore");
@@ -3117,6 +3117,46 @@ describe("replies held across a restart (ADR-093, ADR-115)", () => {
       expect.objectContaining({ type: "send_message", client_message_id: "c_laptop" }),
     );
     expect(local.requests.some((body) => body.type === "send_message")).toBe(false);
+  });
+
+  describe("a steer held across a reload (ADR-297)", () => {
+    const steer = { clientMessageId: "c_steer", text: "use the other API", steer: true };
+    const sentSteers = () =>
+      clientNamed("local").requests.filter((body) => body.type === "send_message");
+    /** The desktop's t_1, running `turn` or nothing by the time its list is read. */
+    const bootRunning = async (turn: string | null) => {
+      const list = [{ ...thread("t_1", "host_desk", "On the desktop"), active_turn_id: turn }];
+      await boot(list);
+      await vi.waitFor(() => expect(store.getState().lastSyncAt).not.toBeNull());
+      await settle();
+      await settle();
+    };
+
+    it("still steers the turn it was meant for", async () => {
+      holdReply("host_desk", "t_1", { ...steer, observedTurn: "u_1" });
+      await bootRunning("u_1");
+      expect(sentSteers()).toEqual([
+        expect.objectContaining({ steer: true, turn_id: "u_1", client_message_id: "c_steer" }),
+      ]);
+    });
+
+    it.each([
+      ["nothing runs any more", null],
+      ["another turn runs", "u_2"],
+    ])("keeps the text for the person when %s", async (_why, turn) => {
+      holdReply("host_desk", "t_1", { ...steer, observedTurn: "u_1" });
+      await bootRunning(turn);
+      expect(sentSteers()).toEqual([]);
+      const row = store.getState().logs.t_1?.pending[0];
+      expect(row).toMatchObject({ text: "use the other API", unsent: true, uncertain: false });
+      // Their Retry sends it, as the new message it now is.
+      store.retryUnsentMessage("t_1", row?.id ?? "");
+      await settle();
+      await settle();
+      expect(sentSteers()).toEqual([
+        expect.objectContaining({ steer: false, text: "use the other API" }),
+      ]);
+    });
   });
 
   it("reads a reply kept before computers were told apart as the one in front's", async () => {

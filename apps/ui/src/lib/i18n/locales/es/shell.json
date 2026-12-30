@@ -754,6 +754,10 @@
   },
   "composerToasts": {
     "steerFallback": "El agente rechazó la indicación. El mensaje quedó primero en la cola.",
+    "steerOver": {
+      "title": "El turno al que iba tu indicación ya terminó.",
+      "description": "Tu mensaje se queda en el hilo, marcado como No enviado. Reintentar lo envía como un mensaje nuevo."
+    },
     "unrecorded": {
       "title": "Entregado, pero este hilo no pudo registrarlo.",
       "description": "{{host}} tiene tu mensaje; falta su fila en la transcripción.",
