@@ -43,7 +43,7 @@ pub(super) struct WatchMemory {
     /// Approvals of the current head the agent was told about.
     holds: BTreeSet<String>,
     /// The agent knows the branch is behind its base.
-    behind: bool,
+    behind_base: Option<String>,
     /// A read could say what the merge queue last did.
     queue_read: bool,
     /// The newest merge queue removal such a read saw.
@@ -74,7 +74,7 @@ impl WatchMemory {
     pub(super) fn reminders(&self) -> Self {
         Self {
             holds: self.holds.clone(),
-            behind: self.behind,
+            behind_base: self.behind_base.clone(),
             no_checks_told: self.no_checks_told,
             no_checks_told_before: self.no_checks_told_before,
             ..Self::default()
@@ -83,7 +83,7 @@ impl WatchMemory {
 
     pub(super) fn restore_reminders(&mut self, saved: Self) {
         self.holds = saved.holds;
-        self.behind = saved.behind;
+        self.behind_base = saved.behind_base;
         self.no_checks_told = saved.no_checks_told;
         self.no_checks_told_before = saved.no_checks_told_before;
     }
@@ -99,7 +99,7 @@ impl WatchMemory {
         memory.advance(snapshot, "", false, None, now);
         if !told {
             memory.holds.clear();
-            memory.behind = false;
+            memory.behind_base = None;
         }
         memory.awaiting_activity = snapshot.comments.is_none();
         memory.since = Some(now);
@@ -149,7 +149,7 @@ impl WatchMemory {
             self.no_checks_since = None;
             self.no_checks_told = false;
             self.holds.clear();
-            self.behind = false;
+            self.behind_base = None;
         }
         let mut events = Vec::new();
         let waiting = self.approvals(next, url, &mut events);
@@ -234,19 +234,19 @@ impl WatchMemory {
     /// and once it is solved the branch may still be behind.
     fn outdated(&mut self, next: &PrSnapshot, url: &str, events: &mut Vec<WatchEvent>) {
         if next.mergeable == ForgeMergeable::Conflicting {
-            self.behind = false;
+            self.behind_base = None;
             return;
         }
         let Some(behind) = next.signals.rebase_required else {
             return;
         };
-        if behind && !self.behind {
+        if behind && self.behind_base.as_ref() != Some(&next.summary.base_branch) {
             events.push(WatchEvent::NeedsRebase {
                 base: next.summary.base_branch.clone(),
                 url: url.to_owned(),
             });
         }
-        self.behind = behind;
+        self.behind_base = behind.then(|| next.summary.base_branch.clone());
     }
 
     /// The merge queue dropped the PR.
@@ -489,6 +489,7 @@ pub(super) fn actions_run(url: &str) -> Option<&str> {
 pub(super) fn same_hold(told: &str, now: &str) -> bool {
     let covers = |whole: &str, part: &str| {
         whole.starts_with("run:")
+            && !whole.contains('/')
             && part
                 .strip_prefix(whole)
                 .is_some_and(|rest| rest.starts_with('/'))
@@ -505,6 +506,9 @@ mod tests {
         assert!(same_hold("run:5", "run:5/production"));
         assert!(same_hold("run:5/production", "run:5"));
         assert!(!same_hold("run:5/staging", "run:5/production"));
+        assert!(!same_hold("run:5/prod", "run:5/prod/eu"));
+        assert!(!same_hold("run:5/prod/eu", "run:5/prod"));
+        assert!(same_hold("run:5", "run:5/prod/eu"));
         assert!(!same_hold("run:5", "run:55"));
         assert!(!same_hold("check:deploy", "check:deploy/prod"));
     }

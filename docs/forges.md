@@ -849,8 +849,10 @@ When GitHub cannot return all the reviews, the title, diff and checks can
 still be read. The list row or the pull request's summary carries
 `reviews_incomplete: true`. A known request for changes can still be shown.
 The verdict stays unknown until the reviews can be read in full. A watch
-keeps its last complete read and tries again. Merging, enabling auto-merge
-and joining the merge queue require a complete review read.
+keeps its last complete read and tries again. On an open PR this pauses
+check notifications too. If the next read still lacks reviews, rein warns
+once in the thread. A merge or close still reaches the agent. Merging,
+enabling auto-merge and joining the merge queue require a complete review read.
 
 The app shows such a verdict as **Review unknown** in the list, never as
 approved or as nothing, and says so beside the reviewers. The **Approved**
@@ -1568,10 +1570,13 @@ When several PRs change together, the agent gets one message per thread
 and grant, including its permission ceiling. The first result waits up to
 200 ms for the others. Other threads can still get news while one waits.
 Stopping or replacing a watch or removing its account retires the affected
-update, including any private remarks. A push or a change to the tested
-merge retires old CI results. Progress in another job leaves pending
-approvals, failures and required-check results in the queue. Reviews and
-comments in that message can still reach the agent after a push.
+update, including any private remarks. A push retires old CI results.
+A change to the tested merge keeps a failure the forge still reports for
+the same attempt. If the queue drops an outdated pass before delivery,
+the next read that confirms a pass reports it again. Progress in another
+job leaves pending approvals, failures and required-check results in the
+queue. A resolved conflict or a rebase no longer required drops out of the
+message. Reviews and comments can still reach the agent after a push.
 
 Accepting the message and recording what the watch reported happen together.
 A queued merge or close survives a restart even though its watch has ended.

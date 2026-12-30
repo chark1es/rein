@@ -22618,8 +22618,8 @@ every push, including on Windows. Hooks see the ID as the source ref.
    and queue entry while keeping the other permitted actions available.
    Stack preflight checks the selected layers before the first merge,
    including layers that are behind their temporary base. Incomplete
-   reviews pause the watch. A single thread notice explains why, without
-   starting an agent turn.
+   reviews pause the watch on open pull requests. After a second incomplete
+   read, one thread notice explains why without starting an agent turn.
 6. **Where it goes is on screen, too.** The commit and the whole push address
    stand beside every button that pushes. A branch the daemon knows no
    destination for is not pushed, and no detected remote stands in for it. A
@@ -23898,13 +23898,19 @@ rollback the previous baseline remains for a retry. A committed receipt
 also takes precedence over any earlier snapshot still being written. Save
 the identifiers of reported approvals across a restart. A queued final
 notice gets a separate receipt until the queue releases it. Older daemons
-never see these receipts as live watches.
+never see these receipts as live watches. Relinking under another account
+retires the previous account's watches and final receipts in the link
+transaction. Restore only rows owned by the linked account.
 
 Before delivery check each part under the thread lock against its watch
 and account, including the account creation time for final notices. Check
 passes against the head, base, checked commit and revision of the jobs
-that decide the result. Match a failure to its attempt and each approval
-to its run and environment. Progress elsewhere leaves them queued. A push
+that decide the result. If the newest pass is retired before delivery,
+the next fresh passing read owes a replacement. Match a failure to its
+attempt even after a base change and each approval to its run and
+environment. Progress elsewhere leaves them queued. Check conflicts and
+required rebases independently against the latest known condition and
+the target branch named in a rebase instruction. A push
 leaves remarks in the queue. If the registry could not load, preserve
 guarded rows until the daemon can validate them. A person's edit
 removes the automatic guards.
