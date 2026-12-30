@@ -681,7 +681,8 @@ export type CommitSelection = {
   /**
    * Whether files can be chosen. Not with a list the daemon cut short (the
    * files it left out would silently stay behind), nor with a daemon that
-   * does not say what a staged rename was called.
+   * does not say what a staged rename was called. New files are only in the way
+   * when they are on offer.
    */
   selectable: boolean;
   /** `null` commits everything, as without a choice. */
@@ -752,7 +753,10 @@ export function commitSelection(
 ): CommitSelection {
   const { staged, unstaged, untracked, staged_renames: renames } = status;
   const selectable =
-    renames !== undefined && !staged.truncated && !unstaged.truncated && !untracked.truncated;
+    renames !== undefined &&
+    !staged.truncated &&
+    !unstaged.truncated &&
+    !(includeUnstaged && untracked.truncated);
   const all = { selectable, paths: null, none: false, whole: [], unchosen: null };
   if (!selectable) return all;
   const offered = new Set([
@@ -761,12 +765,20 @@ export function commitSelection(
   ]);
   const out = new Set(excluded);
   const chosen = [...offered].filter((path) => !out.has(path));
-  if (chosen.length === offered.size) return all;
+  const every = chosen.length === offered.size;
+  if (every && (out.size === 0 || chosen.length === 0)) return all;
   const chosenSet = new Set(chosen);
   const renamedFrom = renames
     .filter((rename) => chosenSet.has(rename.to))
     .map((rename) => rename.from);
   const paths = [...chosen, ...renamedFrom];
+  if (every) {
+    // What was taken out is not on offer now, and can be by the time git looks.
+    // So the files are named, unless that would take more of one than is staged,
+    // or something else along with it.
+    const partly = !includeUnstaged && unstaged.paths.some((path) => chosenSet.has(path));
+    return partly || takenAlong(status, paths, renamedFrom) !== null ? all : { ...all, paths };
+  }
   return {
     selectable,
     paths,
@@ -781,6 +793,35 @@ export function commitSelection(
       ...(includeUnstaged ? [] : staged.paths.filter((path) => chosenSet.has(path))),
     ]),
   };
+}
+
+/**
+ * The files taken out of the commit that {@link commitSelection} cannot keep out
+ * of it, because nothing can be chosen from what the daemon sent. Its
+ * `paths: null` would then take them along with everything else, so while there
+ * are any, nothing may be committed or described.
+ */
+export function lostExclusions(
+  status: GitThreadStatus,
+  includeUnstaged: boolean,
+  excluded: readonly string[],
+): readonly string[] {
+  if (excluded.length === 0 || commitSelection(status, includeUnstaged, excluded).selectable) {
+    return [];
+  }
+  const offered = [status.staged, ...(includeUnstaged ? [status.unstaged, status.untracked] : [])];
+  if (offered.some((set) => set.truncated)) return excluded;
+  return excluded.filter((path) => offered.some((set) => set.paths.includes(path)));
+}
+
+/** Which of `excluded` are among the changes now, or may be, where a list is cut short. */
+export function stillChanged(
+  status: GitThreadStatus,
+  excluded: readonly string[],
+): readonly string[] {
+  const lists = [status.staged, status.unstaged, status.untracked];
+  if (lists.some((set) => set.truncated)) return excluded;
+  return excluded.filter((path) => lists.some((set) => set.paths.includes(path)));
 }
 
 /**

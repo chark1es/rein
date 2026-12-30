@@ -17,6 +17,7 @@ import {
   type ForgeContext,
   forkBaseName,
   isNotARepository,
+  lostExclusions,
   movedFrom,
   movedSince,
   pullRequestBase,
@@ -749,6 +750,45 @@ describe("commitSelection", () => {
         paths: null,
       });
     }
+  });
+});
+
+describe("files left out of a commit that nothing can be chosen from", () => {
+  const list = (...paths: string[]) => ({ count: paths.length, paths, truncated: false });
+  const cut = (...paths: string[]) => ({ count: 400, paths, truncated: true });
+  const now = (change: Partial<GitThreadStatus>) =>
+    status({
+      staged: list("app.ts", "private.env"),
+      unstaged: list(),
+      untracked: list(),
+      staged_renames: [],
+      ...change,
+    });
+  const out = ["private.env"];
+
+  it("are kept out by name while the lists they can be in are whole", () => {
+    const many = now({ untracked: cut("a.txt") });
+    expect(commitSelection(many, false, out).paths).toEqual(["app.ts"]);
+    expect(lostExclusions(many, false, out)).toEqual([]);
+  });
+
+  it.each([
+    ["new files are on offer and cut short", now({ untracked: cut("a.txt") }), true],
+    ["the staged files are cut short", now({ staged: cut("app.ts") }), false],
+    [
+      "an older daemon takes no choice",
+      (({ staged_renames: _, ...older }) => older)(now({})) as GitThreadStatus,
+      false,
+    ],
+  ])("are said to be lost when %s, never taken without a word", (_when, given, unstaged) => {
+    expect(lostExclusions(given, unstaged, out)).toEqual(out);
+    expect(lostExclusions(given, unstaged, [])).toEqual([]);
+  });
+
+  it("stay out by name when they are not among the changes just now", () => {
+    const gone = now({ staged: list("app.ts") });
+    expect(commitSelection(gone, true, out).paths).toEqual(["app.ts"]);
+    expect(commitSelection(gone, true, []).paths).toBeNull();
   });
 });
 

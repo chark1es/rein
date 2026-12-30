@@ -51,12 +51,14 @@ import {
   commitSelection,
   type ForgeContext,
   lacksDestination,
+  lostExclusions,
   MOVES,
   type Moved,
   movedFrom,
   movedSince,
   placeKey,
   pullRequestBase,
+  stillChanged,
 } from "@/features/git-actions/logic";
 import { NoDestination } from "@/features/git-actions/NoDestination";
 import { placeText } from "@/features/git-actions/place";
@@ -96,6 +98,7 @@ import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
 import { useLatest } from "@/hooks/use-latest";
 import { usePress } from "@/hooks/use-press";
 import { useWorkspaceUpdates } from "@/lib/client/useWorkspaceUpdates";
+import { formatList } from "@/lib/i18n";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { isImeKey } from "@/lib/softwareKeyboard";
 import { pushToast, useApp } from "@/lib/store/appStore";
@@ -108,6 +111,9 @@ import { cn } from "@/lib/utils";
 function shownError(error: string, t: (key: "git.failed") => string): string {
   return error === NO_MESSAGE ? t("git.failed") : error;
 }
+
+/** Files named in one sentence. */
+const NAMED_FILES = 3;
 
 /** Long enough to read what a half-finished open left behind. */
 const PARTIAL_TOAST_MS = 15_000;
@@ -298,6 +304,21 @@ export function GitActionsDialog({
     ? commitSelection(status, includeUnstaged, excluded)
     : null;
   const paths = selection?.paths ?? null;
+  /**
+   * Files left out that this status gives no way to keep out. `paths` says
+   * "everything" then, and before any status, so nothing goes by it.
+   */
+  const lost = status ? lostExclusions(status, includeUnstaged, excluded) : draft.excluded;
+  /** Files left out on another branch, which are in the commit again on this one. */
+  const [tickedAgain, setTickedAgain] = useState<readonly string[]>([]);
+  /** Drops what was left out elsewhere, and keeps it to say so. */
+  const settleExclusions = useCallback(
+    (next: GitThreadStatus) => {
+      const again = stillChanged(next, dropStrayExclusions(threadId, workspace, next.branch));
+      if (again.length > 0) setTickedAgain(again);
+    },
+    [threadId, workspace],
+  );
 
   const latest = useLatest({ status, chain });
   /** Numbers the reads and writes: only the last one's status is taken. */
@@ -313,22 +334,22 @@ export function GitActionsDialog({
     (next: GitThreadStatus, again = false) => {
       const { status: seen } = latest.current;
       if (again && seen && movedSince(seen, next)) setWas((first) => first ?? seen);
-      dropStrayExclusions(threadId, workspace, next.branch);
+      settleExclusions(next);
       setStatus(next);
       setNewer(null);
       latest.current.chain?.onSeen?.(next);
     },
-    [threadId, workspace],
+    [settleExclusions],
   );
   /** Holds a status nobody asked for against what the person is deciding from. */
   const offer = useCallback(
     (next: GitThreadStatus, seen: GitThreadStatus | null) => {
       const moved = seen && movedSince(seen, next);
-      if (!moved) dropStrayExclusions(threadId, workspace, next.branch);
+      if (!moved) settleExclusions(next);
       setStatus(moved ? seen : next);
       setNewer(moved ? { status: next, moved } : null);
     },
-    [threadId, workspace],
+    [settleExclusions],
   );
 
   /**
@@ -417,7 +438,9 @@ export function GitActionsDialog({
   }, [before]);
   // The next press is a yes to what is there now.
   useEffect(() => {
-    if (running) setWas(null);
+    if (!running) return;
+    setWas(null);
+    setTickedAgain([]);
   }, [running]);
   /** What it was and what it is, while they are not the same place. */
   const compared = newer
@@ -504,7 +527,7 @@ export function GitActionsDialog({
 
   const commit = async () => {
     const pin = seen && chainTarget(seen, "commit");
-    if (!seen || !pin || !startGitAction(thread, "committing")) return;
+    if (lost.length > 0 || !seen || !pin || !startGitAction(thread, "committing")) return;
     dropCommitMessage(threadId);
     const sent = sentCommitDraft(threadId);
     setBusy("commit");
@@ -541,7 +564,7 @@ export function GitActionsDialog({
     // One busy state for the whole pair: the button that started it says so
     // until both the commit and the push are done.
     let pin = seen && chainTarget(seen, "commit_push");
-    if (!seen || !pin || !startGitAction(thread, "committing")) return;
+    if (lost.length > 0 || !seen || !pin || !startGitAction(thread, "committing")) return;
     dropCommitMessage(threadId);
     const sent = sentCommitDraft(threadId);
     setBusy("both");
@@ -578,6 +601,7 @@ export function GitActionsDialog({
     seen !== null &&
     !detached &&
     !selection?.none &&
+    lost.length === 0 &&
     unchosen === null;
   const press = usePress();
   /** Everything on screen that a commit or a push from here is a yes to. */
@@ -588,6 +612,7 @@ export function GitActionsDialog({
     message,
     includeUnstaged,
     paths,
+    lost,
     changesKey(status),
   ]);
   const place = status ? placeText(t, status) : null;
@@ -627,6 +652,20 @@ export function GitActionsDialog({
   // that cannot take a choice says nothing of it.
   const tooMany =
     status !== null && status.staged_renames !== undefined && selection?.selectable === false;
+
+  /** A few of the files, and how many more. */
+  const named = (files: readonly string[]) => {
+    const list = formatList(files.slice(0, NAMED_FILES));
+    const more = files.length - NAMED_FILES;
+    return more > 0 ? `${list} (${t("git.more", { count: more })})` : list;
+  };
+  const tickedHere = tickedAgain.filter((path) => !excluded.includes(path));
+  /** The staged files are all listed, so what was left out can be kept out of those. */
+  const stagedAlone =
+    status !== null &&
+    includeUnstaged &&
+    status.staged.count > 0 &&
+    lostExclusions(status, false, excluded).length === 0;
 
   return (
     <>
@@ -724,6 +763,29 @@ export function GitActionsDialog({
                     {t("git.indexLocked", { path: status.index_lock })}
                   </p>
                 ) : null}
+                {status && lost.length > 0 ? (
+                  <p className="q-git-note" role="status">
+                    {t("git.leftOut", { paths: named(lost) })}{" "}
+                    {stagedAlone ? (
+                      <>
+                        <button
+                          type="button"
+                          className="q-link"
+                          onClick={() => editCommitDraft(threadId, { includeUnstaged: false })}
+                        >
+                          {t("git.onlyStaged")}
+                        </button>{" "}
+                      </>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="q-link"
+                      onClick={() => editCommitDraft(threadId, { excluded: [], excludedOn: null })}
+                    >
+                      {t("git.takeEverything")}
+                    </button>
+                  </p>
+                ) : null}
                 {newer ? (
                   <p className="q-git-note" role="status">
                     {t(`git.moved.${newer.moved}`)}{" "}
@@ -753,6 +815,11 @@ export function GitActionsDialog({
                     <NoDestination status={status} />
                   </p>
                 ) : null}
+                {tickedHere.length > 0 ? (
+                  <p className="q-git-note" role="status">
+                    {t("git.tickedAgain", { paths: named(tickedHere) })}
+                  </p>
+                ) : null}
                 {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
                 {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
                 {unchosen !== null ? (
@@ -775,7 +842,9 @@ export function GitActionsDialog({
                   type="button"
                   className="q-btn ghost"
                   onClick={() => void generate()}
-                  disabled={generating || loading || busy !== null || unchosen !== null}
+                  disabled={
+                    generating || loading || busy !== null || unchosen !== null || lost.length > 0
+                  }
                 >
                   <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                   <SwapLabel labels={[t("git.generate"), t("git.generating")]} on={generating} />

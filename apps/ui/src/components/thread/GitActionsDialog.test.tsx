@@ -373,6 +373,9 @@ describe("GitActionsDialog", () => {
     };
     respond(() => ({ type: "git_status", status }));
     renderActions();
+    await screen.findByText("feature/widget");
+    // The new files matter once they are on offer.
+    fireEvent.click(screen.getByLabelText("Include unstaged changes"));
     expect(await screen.findByText(/Too many changes to choose/)).toBeTruthy();
     expect(screen.queryByRole("checkbox", { name: /scratch/ })).toBeNull();
     status = STATUS;
@@ -821,6 +824,109 @@ describe("what the panel sends is what it shows", () => {
     fireEvent.click(button("Commit"));
     await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
     expect(sent("git_commit")[0].paths).toBeNull();
+  });
+
+  describe("a file left out while the list is cut short", () => {
+    const list = (...paths: string[]) => ({ count: paths.length, paths, truncated: false });
+    const cut = (...paths: string[]) => ({ count: 400, paths, truncated: true });
+    /** The panel with `private.env` unticked, before the agent's many new files arrive. */
+    async function without(more: Partial<GitThreadStatus>) {
+      now = {
+        ...AT,
+        staged: list("src/widget.ts", "private.env"),
+        unstaged: list(),
+        staged_renames: [],
+      };
+      await shown();
+      fireEvent.click(box("Staged", "private.env"));
+      now = { ...now, ...more };
+      await changed();
+    }
+
+    it("stays out of the staged files, which are all there", async () => {
+      await without({ untracked: cut("a.txt") });
+      await screen.findByText("a.txt");
+      expect(box("Staged", "private.env").checked).toBe(false);
+      fireEvent.click(button("Commit"));
+      await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
+      expect(sent("git_commit")[0].paths).toEqual(["src/widget.ts"]);
+    });
+
+    it("holds the commit and Generate where it cannot, and goes back to the staged files", async () => {
+      await without({ untracked: cut("a.txt") });
+      await screen.findByText("a.txt");
+      fireEvent.click(screen.getByLabelText("Include unstaged changes"));
+      await screen.findByText(/You left out private\.env/);
+      for (const name of ["Commit", "Commit & push", "Generate"]) {
+        expect(button(name).disabled).toBe(true);
+      }
+      fireEvent.keyDown(screen.getByLabelText("Commit message"), { key: "Enter", ctrlKey: true });
+      expect(sent("git_commit")).toEqual([]);
+
+      fireEvent.click(button("Only staged files"));
+      expect(screen.queryByText(/You left out/)).toBeNull();
+      expect(box("Staged", "private.env").checked).toBe(false);
+      expect(button("Commit").disabled).toBe(false);
+    });
+
+    it("takes everything only when somebody says so", async () => {
+      await without({ staged: cut("src/widget.ts") });
+      await screen.findByText(/You left out private\.env/);
+      // The staged files are not all there either.
+      expect(screen.queryByRole("button", { name: "Only staged files" })).toBeNull();
+      expect(button("Commit").disabled).toBe(true);
+      fireEvent.click(button("Take every file"));
+      expect(button("Commit").disabled).toBe(false);
+      fireEvent.click(button("Commit"));
+      await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
+      expect(sent("git_commit")[0].paths).toBeNull();
+    });
+
+    it("says that it is in the commit again on another branch", async () => {
+      await without({ branch: "other", head_commit: LATER });
+      fireEvent.click(await screen.findByRole("button", { name: "Look again" }));
+      await screen.findByText(/in the commit again on this one: private\.env/);
+      expect(box("Staged", "private.env").checked).toBe(true);
+    });
+  });
+
+  it("opens no pull request for another checkout after an answer that got lost", async () => {
+    now = {
+      ...AT,
+      push_target: { ...(AT.push_target as GitPushTarget), repo: REPO as GitPushTarget["repo"] },
+    };
+    const answer = request.getMockImplementation() as (body: unknown) => Promise<unknown>;
+    request.mockImplementation(async (body: { type: string }) => {
+      if (body.type !== "forge_open_pr") return answer(body);
+      now = { ...now, branch: "other", head_commit: LATER };
+      throw new Error("the connection closed: request timed out");
+    });
+    await shown();
+    fireEvent.click(button("Create pull request…"));
+    const title = await screen.findByLabelText<HTMLInputElement>("Pull request title");
+    fireEvent.change(title, { target: { value: "For the widget" } });
+    const open = button("Open pull request");
+    await waitFor(() => expect(open.disabled).toBe(false));
+    fireEvent.click(open);
+    // Said in this dialog and in the panel behind it.
+    await waitFor(() => screen.getAllByText(/on another branch now/));
+    expect(title.value).toBe("For the widget");
+    fireEvent.click(open);
+    expect(sent("forge_open_pr")).toHaveLength(1);
+    expect(open.disabled || open.getAttribute("aria-disabled") === "true").toBe(true);
+  });
+
+  it("does not take another checkout for its own after a commit whose answer got lost", async () => {
+    const answer = request.getMockImplementation() as (body: unknown) => Promise<unknown>;
+    request.mockImplementation(async (body: { type: string }) => {
+      if (body.type !== "git_commit") return answer(body);
+      now = { ...now, head_commit: LATER };
+      throw new Error("request timed out");
+    });
+    await shown();
+    fireEvent.click(button("Commit"));
+    await screen.findByText(/another latest commit now/);
+    expect(button("Commit").disabled).toBe(true);
   });
 
   it("keeps a message written while the commit before it ran", async () => {

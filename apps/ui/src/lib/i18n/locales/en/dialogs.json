@@ -232,7 +232,11 @@
       "several": "This workspace has several remotes, and rein does not guess where a push goes: none is origin, or the chosen one has more than one address. Choose one in a terminal, then refresh:",
       "none": "This workspace has no remote, so there is nowhere to push to.",
       "unconfirmed": "rein could not confirm the one address a push from here goes to. The remote may have several push addresses, or one that cannot be read. See them in a terminal:"
-    }
+    },
+    "leftOut": "You left out {{paths}}, but the changes cannot be chosen one by one here, so rein cannot keep that out. Nothing is committed until you decide. Refresh once there are fewer changes, or:",
+    "onlyStaged": "Only staged files",
+    "takeEverything": "Take every file",
+    "tickedAgain": "Left out on another branch, and in the commit again on this one: {{paths}}."
   },
   "pullRequest": {
     "title": "Create pull request",
@@ -377,7 +381,8 @@
       "title": "The new branch pushes somewhere else",
       "body": "{{branch}} was created, but it would push to {{now}}, not to {{before}}. Nothing was committed or pushed.",
       "nowhere": "nowhere"
-    }
+    },
+    "leftOut": "You left files out of the next commit, and this button takes them all. Check the list, write the message here, and the rest runs as before."
   },
   "guest": {
     "title": "Share with guest",
