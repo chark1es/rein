@@ -20,13 +20,14 @@ export class TerminalClipboard {
     if (document.hidden) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let sent: string | null = null;
-    let released = false;
     const finish = (cancelled = false) => {
       if (this.finish !== finish) return;
       this.finish = null;
       clearTimeout(timer);
       area.removeEventListener("paste", native, true);
-      window.removeEventListener("keyup", release, true);
+      window.removeEventListener("keydown", nextGesture, true);
+      window.removeEventListener("pointerdown", nextGesture, true);
+      window.removeEventListener("contextmenu", nextGesture, true);
       window.removeEventListener("blur", cancel);
       document.removeEventListener("visibilitychange", visibility);
       document.removeEventListener("focusin", focus, true);
@@ -45,9 +46,10 @@ export class TerminalClipboard {
     const blur = (event: FocusEvent) => {
       if (!event.relatedTarget || !area.contains(event.relatedTarget as Node)) cancel();
     };
-    const release = (event: KeyboardEvent) => {
-      if (!["v", "control", "shift", "meta"].includes(event.key.toLowerCase())) return;
-      released = true;
+    // Some webviews deliver the native paste after keyup, even after
+    // the asynchronous fallback has finished. Only a new gesture is a
+    // reason to accept another identical paste.
+    const nextGesture = () => {
       if (sent !== null) finish();
     };
     const native = (event: ClipboardEvent) => {
@@ -85,7 +87,7 @@ export class TerminalClipboard {
         return cancel();
       }
       sent = text;
-      if (!input || released || !text) finish();
+      if (!input || !text) finish();
       if (text) this.paste(text);
     };
     this.finish = finish;
@@ -95,7 +97,9 @@ export class TerminalClipboard {
     area.addEventListener("blur", blur, true);
     if (input) {
       area.addEventListener("paste", native, true);
-      window.addEventListener("keyup", release, true);
+      window.addEventListener("keydown", nextGesture, true);
+      window.addEventListener("pointerdown", nextGesture, true);
+      window.addEventListener("contextmenu", nextGesture, true);
       timer = setTimeout(read, PASTE_EVENT_WAIT_MS);
     } else void read();
   }
