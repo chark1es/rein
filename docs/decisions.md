@@ -24043,7 +24043,8 @@ gives itself. That is made from the host's name. Two computers named alike had o
   one added or is, belong to the device, whoever is signed in: a box there takes over what is its own. But they are not
   listed either, as a computer of the account that left can have had the same name. For the next thread in a folder such a
   box takes over nothing then. For that a sign-out notes the computers on the account's list that have the name of old
-  words, also those that were not reached from here, and they are remembered for as long as the words are here. Words written after the sign-out are as before, and the computers of the account that left do not count for
+  words, also those that were not reached from here, and they are remembered for as long as the words are here. If this
+  device's own computer has not answered by then, one of them can be itself: its words are unsure until it says so. Words written after the sign-out are as before, and the computers of the account that left do not count for
   them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
   the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
   checked a computer for an account. A sign-in that is on its way or failed is no evidence either. A thread of the saved

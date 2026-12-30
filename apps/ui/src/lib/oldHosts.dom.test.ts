@@ -215,5 +215,27 @@ describe("words an older build kept under a host's name (ADR-323)", () => {
       sweepKeptComputers(later);
       expect(keptComputers()).toEqual({});
     });
+
+    it("are unsure where this device's own had not answered by then, until it says who it is", async () => {
+      const own = { ...computer("a"), owner: "own", proofs: ["own"] };
+      world.computers = [{ ...own, key: "local", hosts: [] }];
+      world.remote = {
+        phase: "signed_in",
+        machines: [listed("b")],
+        linkedMachines: [],
+        lastSyncAt: 1,
+      };
+      await look();
+      const { runAccountTeardowns } = await import("@/features/remote/accountTeardown");
+      runAccountTeardowns();
+      world.remote = { phase: "signed_out", machines: [], linkedMachines: [], lastSyncAt: null };
+      world.mark = String(Date.now() + 1_000);
+      const { hasOldSlot } = await import("./keptHost");
+      world.computers = [{ ...own, key: "local" }];
+      expect(hasOldSlot(`${HOST}@@own`, "~/code")).toBe(false);
+      // It is the very computer that was on the list.
+      world.computers = [{ ...own, key: "local", proofs: ["own", "machine:b"] }];
+      expect(hasOldSlot(`${HOST}@@own`, "~/code")).toBe(true);
+    });
   });
 });
