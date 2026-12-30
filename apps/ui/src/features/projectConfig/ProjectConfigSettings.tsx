@@ -2,10 +2,11 @@ import { isImeKey } from "@/lib/softwareKeyboard";
 import "./projectConfig.css";
 
 import { ChevronRightIcon, FolderIcon } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { type ChipOption, ChipSelect } from "@/components/common/ChipSelect";
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { type ScopedResource, useScopedSettings } from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
@@ -44,20 +45,31 @@ type OverridesPatch = {
  * Changes the project's overrides on its computer. The daemon takes them only
  * whole, so they are read once more first: what another device set since, and
  * settings this version does not know, go back as they are.
+ *
+ * `from` is what the edit began with. When another device changed the same
+ * field since, nothing is saved: it resolves to the overrides there are now,
+ * to ask about.
  */
 export async function saveProjectOverrides(
   view: Pick<ProjectConfigView, "host" | "path">,
   patch: OverridesPatch,
+  from: OverridesPatch,
   client: ReinClient = getClient(),
-): Promise<boolean> {
+): Promise<{ saved: boolean; conflict?: ProjectConfigOverrides }> {
   try {
     const now = await client.request({
       type: "get_project_config",
       host: view.host,
       path: view.path,
     });
-    const overrides = { ...now.view.overrides, ...patch } as ProjectConfigOverrides;
+    const theirs = now.view.overrides;
+    const overrides = { ...theirs, ...patch } as ProjectConfigOverrides;
     for (const field of Object.keys(patch) as (keyof ProjectConfigOverrides)[]) {
+      const known = [from[field] || null, patch[field] || null];
+      if (!known.includes(theirs[field] || null)) {
+        putView(now.view, client);
+        return { saved: false, conflict: theirs };
+      }
       if (!patch[field]) delete overrides[field];
     }
     const reply = await client.request({
@@ -67,10 +79,10 @@ export async function saveProjectOverrides(
       overrides,
     });
     putView(reply.view, client);
-    return true;
+    return { saved: true };
   } catch (error) {
     failure(error);
-    return false;
+    return { saved: false };
   }
 }
 
@@ -163,17 +175,21 @@ function ProjectGroup({
   const sourceWords = useSourceWords();
   const entry = useProjectConfig(project.host, project.path, null, client);
   const view = entry?.view ?? null;
-  const [branch, setBranch] = useState("");
+  // What is typed over the saved branch, and which one that was. Without it the
+  // field shows whatever is saved, also when another device changes it.
+  const [typed, setTyped] = useState<{ text: string; from: string } | null>(null);
+  /** A change another device was faster with, waiting for the person's word. */
+  const [clash, setClash] = useState<{
+    patch: OverridesPatch;
+    now: ProjectConfigOverrides;
+  } | null>(null);
   const [saving, setSaving] = useState(false);
   const [open, setOpen] = useState(false);
   // Fields mount on the first open and stay, so a folded draft survives.
   const [mounted, setMounted] = useState(false);
   const bodyId = useId();
   const savedBranch = view?.overrides.base_branch ?? "";
-
-  useEffect(() => {
-    setBranch(savedBranch);
-  }, [savedBranch]);
+  const branch = typed?.text ?? savedBranch;
 
   const id = `pc-${project.id}`;
   const inheritedBranch = (() => {
@@ -203,15 +219,33 @@ function ProjectGroup({
     ...MODES.map((mode) => ({ value: mode, label: t(`projectConfig.submodules.${mode}`) })),
   ];
 
-  /** Saves one override; an empty value inherits again. */
-  const save = async (patch: OverridesPatch) => {
+  /** Saves one override, changed from what it is in `from`; an empty value inherits again. */
+  const save = async (patch: OverridesPatch, from: OverridesPatch) => {
     if (!view) return;
     setSaving(true);
-    await saveProjectOverrides(view, patch, client);
+    const { saved, conflict } = await saveProjectOverrides(view, patch, from, client);
     setSaving(false);
+    if (conflict) setClash({ patch, now: conflict });
+    // The other field keeps what is being typed in it.
+    if ("base_branch" in patch) {
+      if (saved) setTyped(null);
+      // Told about it: from here on the edit is one of the newer value.
+      else if (conflict) {
+        setTyped((now) => now && { ...now, from: conflict.base_branch ?? "" });
+      }
+    }
   };
+  const saveBranch = () =>
+    void save({ base_branch: branch.trim() }, { base_branch: typed?.from ?? savedBranch });
 
   const branchDirty = branch.trim() !== savedBranch;
+  const clashOf = (overrides: OverridesPatch): string => {
+    const value =
+      clash && "base_branch" in clash.patch
+        ? overrides.base_branch
+        : overrides.submodules && t(`projectConfig.submodules.${overrides.submodules}`);
+    return value || t("projectConfig.conflict.inherited");
+  };
 
   return (
     <div className="q-pc">
@@ -316,11 +350,14 @@ function ProjectGroup({
                       autoCapitalize="none"
                       autoCorrect="off"
                       disabled={saving}
-                      onChange={(event) => setBranch(event.target.value)}
+                      onChange={(event) => {
+                        const text = event.target.value;
+                        setTyped(
+                          text === savedBranch ? null : { text, from: typed?.from ?? savedBranch },
+                        );
+                      }}
                       onKeyDown={(event) => {
-                        if (event.key === "Enter" && !isImeKey(event) && branchDirty) {
-                          void save({ base_branch: branch.trim() });
-                        }
+                        if (event.key === "Enter" && !isImeKey(event) && branchDirty) saveBranch();
                       }}
                     />
                     {branchDirty ? (
@@ -328,7 +365,7 @@ function ProjectGroup({
                         type="button"
                         className="q-btn primary"
                         disabled={saving}
-                        onClick={() => void save({ base_branch: branch.trim() })}
+                        onClick={saveBranch}
                       >
                         {t("common:save")}
                       </button>
@@ -350,7 +387,10 @@ function ProjectGroup({
                       options={submoduleOptions}
                       disabled={saving}
                       onChange={(value) =>
-                        void save({ submodules: value === "inherit" ? undefined : value })
+                        void save(
+                          { submodules: value === "inherit" ? undefined : value },
+                          view.overrides,
+                        )
                       }
                     />
                   </div>
@@ -363,6 +403,30 @@ function ProjectGroup({
           <ProjectFoldersSettings project={project} client={client} projects={projects} />
         ) : null}
       </div>
+      <ConfirmDialog
+        open={clash !== null}
+        title={t("projectConfig.conflict.title")}
+        description={
+          clash
+            ? t("projectConfig.conflict.body", {
+                setting:
+                  "base_branch" in clash.patch
+                    ? t("projectConfig.baseBranch.label")
+                    : t("projectConfig.submodules.label"),
+                theirs: clashOf(clash.now),
+                yours: clashOf(clash.patch),
+              })
+            : ""
+        }
+        confirmLabel={t("projectConfig.conflict.replace")}
+        onOpenChange={(next) => {
+          if (!next) setClash(null);
+        }}
+        onConfirm={() => {
+          // Changed once more since: that is a new question.
+          if (clash) void save(clash.patch, clash.now);
+        }}
+      />
     </div>
   );
 }

@@ -2341,7 +2341,13 @@
       "top_level": "Solo el nivel superior",
       "none": "Ninguno"
     },
-    "withdraw": "Retirar aprobación"
+    "withdraw": "Retirar aprobación",
+    "conflict": {
+      "title": "Cambió en otro dispositivo",
+      "body": "{{setting}} ahora es {{theirs}}. ¿Sustituirlo por {{yours}}?",
+      "inherited": "heredado",
+      "replace": "Sustituir"
+    }
   },
   "capture": {
     "title": "Captura de ventanas",

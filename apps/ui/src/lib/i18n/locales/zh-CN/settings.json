@@ -2267,7 +2267,13 @@
       "top_level": "仅顶层",
       "none": "不检出"
     },
-    "withdraw": "撤销批准"
+    "withdraw": "撤销批准",
+    "conflict": {
+      "title": "已在其他设备上更改",
+      "body": "{{setting}} 现在是 {{theirs}}。要替换为 {{yours}} 吗？",
+      "inherited": "继承",
+      "replace": "替换"
+    }
   },
   "capture": {
     "title": "窗口截取",

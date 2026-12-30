@@ -2267,7 +2267,13 @@
       "top_level": "最上位のみ",
       "none": "なし"
     },
-    "withdraw": "承認を取り消す"
+    "withdraw": "承認を取り消す",
+    "conflict": {
+      "title": "別のデバイスで変更されました",
+      "body": "{{setting}} は現在 {{theirs}} です。{{yours}} に置き換えますか？",
+      "inherited": "継承",
+      "replace": "置き換える"
+    }
   },
   "capture": {
     "title": "ウィンドウのキャプチャ",
