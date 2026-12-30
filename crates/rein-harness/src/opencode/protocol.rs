@@ -297,6 +297,16 @@ impl OpenCodeParser {
         };
         let data = &value["data"];
         let created = created_ms(value);
+        // A delayed execution end can follow settlement from history and
+        // the next send. Reject it before it can flush a block or admission.
+        if self.turn_open
+            && created.is_some_and(|time| time < self.turn_since_ms as f64)
+            && (event_type.starts_with("session.execution.")
+                || event_type.starts_with("session.text.")
+                || event_type.starts_with("session.tool."))
+        {
+            return Vec::new();
+        }
         let mut events = Vec::new();
 
         if let Some(session_id) = data["sessionID"]
@@ -711,7 +721,6 @@ impl OpenCodeParser {
     ) -> Vec<HarnessEvent> {
         if (event_type.starts_with("session.tool.") || event_type.starts_with("session.text."))
             && (self.turn_done
-                || (self.turn_open && created.is_some_and(|time| time < self.turn_since_ms as f64))
                 || data["id"]
                     .as_str()
                     .is_some_and(|id| self.finished_tools.contains(id)))

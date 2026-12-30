@@ -390,6 +390,9 @@ impl EventStream {
                                 | "session.execution.interrupted"
                         )
                     )
+                    && value["created"]
+                        .as_f64()
+                        .is_none_or(|time| time >= probe.since_ms as f64)
                     && let Some(session) = value["data"]["sessionID"].as_str()
                     && {
                         let parser = lock(&self.ctx.parser);
@@ -1880,6 +1883,28 @@ mod tests {
             "id":id, "type":"assistant", "time":{"created":200}, "content":content
         });
         history_end(&[idle("succeeded", 300), reply], Some(100)).unwrap()
+    }
+
+    #[test]
+    fn a_delayed_execution_after_recovery_cannot_end_the_next_send() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let end = saved_blocks("a", &["done"]);
+        let events = parser.settle_from_history(&parser.turn_probe().unwrap(), &end);
+        assert_eq!(ended(&events), [TurnStatus::Completed]);
+
+        parser.begin_send(400);
+        let probe = parser.turn_probe().unwrap();
+        for kind in ["started", "succeeded", "failed", "interrupted"] {
+            let late = json!({"type":format!("session.execution.{kind}"), "created":300, "data":{"sessionID":OWN}});
+            assert!(parser.push_value(&late).is_empty());
+            assert_eq!(parser.turn_probe().as_ref(), Some(&probe));
+        }
+        assert_eq!(
+            ended(&parser.push_value(&own("session.execution.succeeded"))),
+            [TurnStatus::Completed]
+        );
     }
 
     #[test]
