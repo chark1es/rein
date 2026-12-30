@@ -289,7 +289,7 @@ fn a_baseline_stored_without_a_memory_is_read() {
         summary: summary(ForgePrState::Open, "sha-1"),
         mergeable: ForgeMergeable::Mergeable,
         checks: checks("sha-1", Vec::new()),
-        comments: comments(vec![comment("1", "alice", "old")], Vec::new()),
+        comments: Some(comments(vec![comment("1", "alice", "old")], Vec::new())),
         signals: PrWatchSignals::default(),
         memory: WatchMemory::default(),
     };
@@ -301,6 +301,8 @@ fn a_baseline_stored_without_a_memory_is_read() {
 
     baseline.memory = WatchMemory::start(&baseline, false, Utc::now());
     told.comments
+        .as_mut()
+        .unwrap()
         .comments
         .push(comment("2", "alice", "still waits"));
     let events = baseline

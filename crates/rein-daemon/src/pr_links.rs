@@ -2033,13 +2033,38 @@ impl PrLinkService {
         number: u32,
     ) -> Result<Option<PrSnapshot>, PrSourceError> {
         let pr = self.source.get_pr(account_id, repo, number).await?;
+        if matches!(
+            pr.summary.state,
+            ForgePrState::Merged | ForgePrState::Closed
+        ) {
+            return Ok(Some(PrSnapshot {
+                checks: rein_forge::finish_checks(
+                    repo,
+                    number,
+                    pr.summary.head_sha.clone().unwrap_or_default(),
+                    vec![],
+                ),
+                summary: pr.summary,
+                mergeable: pr.mergeable,
+                comments: None,
+                signals: PrWatchSignals::default(),
+                memory: WatchMemory::default(),
+            }));
+        }
         if pr.summary.reviews_incomplete == Some(true) {
             return Err(PrSourceError::Transient(
                 "The pull request reviews could not all be read. The watch will try again.".into(),
             ));
         }
         let head = pr.summary.head_sha.as_deref();
-        let comments = self.source.list_comments(account_id, repo, number).await?;
+        let comments = match self.source.list_comments(account_id, repo, number).await {
+            Ok(page) => Some(page),
+            Err(PrSourceError::Transient(message)) => {
+                tracing::debug!(%message, pr = number, "PR activity unavailable");
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let checks = self.source.list_checks(account_id, repo, number).await?;
         if !same_head(head, Some(&checks.head_sha)) {
             return Ok(None);
@@ -2689,7 +2714,7 @@ impl ThreadWatch {
     /// told, and that leaves reviews, comments and the merge queue.
     fn watch_again(
         &mut self,
-        snapshot: PrSnapshot,
+        mut snapshot: PrSnapshot,
         viewer: Option<&str>,
         tells_agent: bool,
         now: DateTime<Utc>,
@@ -2697,6 +2722,11 @@ impl ThreadWatch {
         if self.seen.baseline.is_none() {
             self.seen = Seen::starting_at(snapshot, tells_agent, now);
             return false;
+        }
+        if let Some(page) = &snapshot.comments {
+            self.seen.held_activity = Some(page.clone());
+        } else {
+            snapshot.comments.clone_from(&self.seen.held_activity);
         }
         if !tells_agent {
             // The next read works out whether there was any.
@@ -2736,6 +2766,10 @@ impl ThreadWatch {
 /// was not delivered puts all of it back.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Seen {
+    /// The last activity read during a busy turn. Terminal detail has no
+    /// activity of its own, and a failed read must not erase held comments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held_activity: Option<ForgeCommentPage>,
     /// This watcher's last successful read. `None` until its first read
     /// succeeds, so a watcher added while the poll is in flight starts from
     /// the current snapshot rather than replaying older news.
@@ -2760,6 +2794,7 @@ impl Seen {
     /// what its memory holds.
     fn knowing(snapshot: PrSnapshot) -> Self {
         Self {
+            held_activity: None,
             failure_seen: has_open_failure(&snapshot.checks),
             passed: passed_checks(None, &snapshot.checks).0,
             comment_only_wakes: 0,
@@ -2774,6 +2809,7 @@ impl Seen {
         let Some(told) = self.baseline.take() else {
             return;
         };
+        let held_activity = self.held_activity.take();
         let new_head = told.summary.head_sha != snapshot.summary.head_sha;
         let mut memory = told.memory;
         memory.answered(snapshot, new_head, now);
@@ -2782,6 +2818,7 @@ impl Seen {
             memory,
             ..snapshot.clone()
         });
+        self.held_activity = held_activity;
     }
 }
 
@@ -2857,6 +2894,9 @@ impl WatchedPr {
             }
             watch.held = !terminal && watch.seen.baseline.is_some() && busy.contains(thread);
             if watch.held {
+                if snapshot.comments.is_some() {
+                    watch.seen.held_activity.clone_from(&snapshot.comments);
+                }
                 continue;
             }
             watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
@@ -2873,6 +2913,9 @@ impl WatchedPr {
             let new_head = baseline.summary.head_sha != snapshot.summary.head_sha;
             let prior_failure = !new_head && watch.seen.failure_seen;
             let mut next = snapshot.clone();
+            if next.comments.is_none() {
+                next.comments.clone_from(&watch.seen.held_activity);
+            }
             // A read that lists no checks for a commit that had some is not
             // news: checks do not vanish from a commit. Taking it as the new
             // baseline would wake "checks finished" now and replay every
@@ -2915,6 +2958,7 @@ impl WatchedPr {
             let previous = std::mem::replace(
                 &mut watch.seen,
                 Seen {
+                    held_activity: None,
                     baseline: Some(next),
                     failure_seen,
                     passed,
@@ -2967,7 +3011,7 @@ struct PrSnapshot {
     summary: ForgePrSummary,
     mergeable: ForgeMergeable,
     checks: ForgeChecks,
-    comments: ForgeCommentPage,
+    comments: Option<ForgeCommentPage>,
     /// Read for this snapshot only: what a watcher knows of them is in
     /// `memory`, so a stored baseline leaves them out.
     #[serde(skip)]
@@ -3173,6 +3217,10 @@ fn events_between(
         (_, ForgePrState::Merged) => events.push(WatchEvent::Merged { url: url.clone() }),
         (_, ForgePrState::Closed) => events.push(WatchEvent::Closed { url: url.clone() }),
         _ => {}
+    }
+
+    if is_over(next) {
+        return events;
     }
 
     // A push that leaves the conflict in place is news, like a check that
@@ -3813,6 +3861,7 @@ pub(crate) mod tests {
         checks: ForgeChecks,
         comments: ForgeCommentPage,
         error: Option<PrSourceError>,
+        comments_error: Option<PrSourceError>,
         checks_error: Option<PrSourceError>,
         signals: PrWatchSignals,
         signals_error: Option<PrSourceError>,
@@ -3854,6 +3903,7 @@ pub(crate) mod tests {
                     ),
                     comments: comments(Vec::new(), Vec::new()),
                     error: None,
+                    comments_error: None,
                     checks_error: None,
                     signals: PrWatchSignals::default(),
                     signals_error: None,
@@ -3972,6 +4022,9 @@ pub(crate) mod tests {
             let mut state = self.state();
             state.priorities.push(rein_forge::current_priority());
             if let Some(error) = &state.error {
+                return Err(error.clone());
+            }
+            if let Some(error) = &state.comments_error {
                 return Err(error.clone());
             }
             Ok(state.comments.clone())
@@ -5451,6 +5504,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn missing_activity_does_not_stop_ci_or_repeat_old_comments() {
+        let (service, source, sink) = service().await;
+        alice_commented(&source);
+        watched(&service, &sink, &thread("th_activity")).await;
+        source.set(|state| state.comments_error = Some(PrSourceError::Transient("503".into())));
+        set_checks(
+            &source,
+            "sha-1",
+            vec![check(
+                "build",
+                ForgeCheckStatus::Failure,
+                Some(true),
+                Some(3),
+            )],
+        );
+        sink.fail_next_wakes(1);
+        service.poll_once().await;
+        service.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
+        assert!(sink.wakes()[0].1.contains("Checks failed"));
+        source.set(|state| {
+            state.comments_error = None;
+            state.comments.comments.push(comment("c2", "bob", "new"));
+        });
+        service.poll_once().await;
+        service.poll_once().await;
+        let messages = sink.wakes();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[1].1.contains("bob commented"));
+        assert!(!messages[1].1.contains("alice commented"));
+    }
+
+    #[tokio::test]
     async fn merging_wakes_once_and_ends_the_watch() {
         let (service, source, sink) = service().await;
         let thread_id = thread("th_merge");
@@ -5458,6 +5544,9 @@ pub(crate) mod tests {
 
         source.set(|state| {
             state.pr = detail(ForgePrState::Merged, "sha-1", ForgeMergeable::Mergeable);
+            state.pr.summary.reviews_incomplete = Some(true);
+            state.comments_error = Some(PrSourceError::Transient("503".into()));
+            state.checks_error = Some(PrSourceError::Transient("503".into()));
         });
         service.poll_once().await;
         let wakes = sink.wakes();

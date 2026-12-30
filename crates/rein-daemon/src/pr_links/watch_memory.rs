@@ -50,6 +50,8 @@ pub(super) struct WatchMemory {
     removal: Option<String>,
     comments: HashMap<String, KnownText>,
     reviews: HashMap<String, String>,
+    #[serde(default)]
+    awaiting_activity: bool,
 }
 
 /// The last version of a comment that was more than a progress notice.
@@ -80,6 +82,7 @@ impl WatchMemory {
             memory.holds.clear();
             memory.behind = false;
         }
+        memory.awaiting_activity = snapshot.comments.is_none();
         memory.since = Some(now);
         memory
     }
@@ -268,9 +271,18 @@ impl WatchMemory {
         viewer: Option<&str>,
         events: &mut Vec<WatchEvent>,
     ) {
+        let Some(page) = &next.comments else {
+            return;
+        };
+        // A first successful page after an unread baseline is history.
+        let viewer = if std::mem::take(&mut self.awaiting_activity) {
+            None
+        } else {
+            viewer
+        };
         let someone_else = |author: &str| viewer.is_some_and(|viewer| !same_login(author, viewer));
         let mut listed = HashMap::new();
-        let general = next.comments.comments.iter().map(|comment| {
+        let general = page.comments.iter().map(|comment| {
             (
                 &comment.comment_id,
                 &comment.author,
@@ -280,8 +292,7 @@ impl WatchMemory {
                 true,
             )
         });
-        let inline = next
-            .comments
+        let inline = page
             .threads
             .iter()
             .flat_map(|thread| &thread.comments)
@@ -344,7 +355,7 @@ impl WatchMemory {
             }
         }
 
-        for review in &next.comments.reviews {
+        for review in &page.reviews {
             let text = meaningful_text(review.body.as_deref().unwrap_or_default());
             let before = self
                 .reviews
