@@ -83,6 +83,17 @@ impl Candidate {
         let (base, rollout) = name.rsplit_once('_')?;
         (!base.is_empty() && !rollout.is_empty()).then_some(name)
     }
+
+    fn rewind_session(&self) -> Option<&str> {
+        // rollout-YYYY-MM-DDTHH-MM-SS-<thread>_<rollout>.jsonl[.zst]
+        let base = self
+            .rewind_name()?
+            .rsplit_once('_')?
+            .0
+            .strip_prefix("rollout-")?;
+        let id = base.get(19..)?.strip_prefix('-')?;
+        (!id.is_empty()).then_some(id)
+    }
 }
 
 /// Only an ordering hint. A collision can delay a retry, never suppress a
@@ -109,10 +120,6 @@ impl RetryOrder {
         self.0.push_back(id);
     }
 
-    fn full(&self) -> bool {
-        self.0.len() == MAX_DEFERRED
-    }
-
     fn order<T>(&self, candidates: &mut [T], file: impl Fn(&T) -> &Candidate) {
         if self.0.is_empty() {
             return;
@@ -130,20 +137,6 @@ impl RetryOrder {
 
 /// Keep progress independently for each project still on disk.
 type RetryHistory = HashMap<String, RetryOrder>;
-
-/// Sort known revisions before opening any files so a full Claude folder
-/// can still stop early. A project whose history filled needs to rotate
-/// within its own files, after discovery has identified them.
-fn order_retries(history: &RetryHistory, candidates: &mut [Candidate]) {
-    let last: HashMap<_, _> = history
-        .values()
-        .filter(|order| !order.full())
-        .flat_map(|order| order.0.iter().enumerate().map(|(i, id)| (*id, i)))
-        .collect();
-    if !last.is_empty() {
-        candidates.sort_by_cached_key(|file| last.get(&revision(file)).copied());
-    }
-}
 
 /// What a cheap head read of a transcript tells us before parsing it.
 #[derive(Clone, Debug)]
@@ -1488,8 +1481,7 @@ fn scan_blocking(
     mut heads: Heads,
 ) -> ScanOutcome {
     let mut warnings = Vec::new();
-    let mut candidates = discover_all(claude_home, codex_home, &mut warnings, &heads.cancel);
-    order_retries(&imported.retry_last, &mut candidates);
+    let candidates = discover_all(claude_home, codex_home, &mut warnings, &heads.cancel);
     let codex_names = Arc::new(names::CodexNames::new(codex_home));
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     // Claude keeps one folder per working directory, so once a project's quota
@@ -1571,10 +1563,7 @@ fn scan_blocking(
         // A retry needs this project's own order before its quota is
         // spent. Only retain the candidate metadata, never the head text.
         if !already_imported
-            && !imported
-                .retry_last
-                .get(&group_key)
-                .is_some_and(RetryOrder::full)
+            && !imported.retry_last.contains_key(&group_key)
             && !group.offer(candidate.size, &mut warnings)
         {
             if let Some(folder) = folder {
@@ -1591,9 +1580,7 @@ fn scan_blocking(
         });
     }
     for (key, history) in imported.retry_last.iter() {
-        if history.full()
-            && let Some(group) = groups.get_mut(key)
-        {
+        if let Some(group) = groups.get_mut(key) {
             let mut files = std::mem::take(&mut group.files);
             history.order(&mut files, |file| &file.candidate);
             files.retain(|file| {
@@ -1674,9 +1661,9 @@ fn discover_all(
     candidates.retain(|candidate| {
         if candidate.size > MAX_FILE_BYTES {
             warnings.push("A transcript larger than 4 GiB was skipped.".to_owned());
-            return false;
+            return candidate.rewind_session().is_some();
         }
-        candidate.size > 0
+        candidate.size > 0 || candidate.rewind_session().is_some()
     });
     candidates.sort_by(|left, right| {
         right
@@ -1744,6 +1731,9 @@ struct Heads {
     identities: HashMap<PathBuf, Result<Checkout, SkipReason>>,
     cancel: Cancel,
     missing_decoder: bool,
+    // Discovery is newest first. A refusal must never make an older
+    // version authoritative, even after the next retry changes the order.
+    seen: HashSet<(ImportSource, blake3::Hash)>,
 }
 
 /// Reads one transcript's head and decides whether it may be offered at all.
@@ -1758,12 +1748,27 @@ fn examine(
         cancel: heads.cancel.clone(),
     };
     let peek = match candidate.source {
+        _ if candidate.size > MAX_FILE_BYTES => Err(SkipReason::ByteLimit),
         ImportSource::ClaudeCode => claude::peek(&candidate.path, &bytes),
         ImportSource::Codex if heads.missing_decoder && input::compressed(&candidate.path) => {
             Err(SkipReason::MissingDecoder)
         }
         ImportSource::Codex => codex::peek(&candidate.path, &bytes),
     };
+    // Use the native filename only to withhold older revisions when a
+    // damaged rewind cannot even supply its header. Never claim by that name.
+    let session = peek
+        .as_ref()
+        .ok()
+        .and_then(|head| head.session_id.as_deref())
+        .or_else(|| candidate.rewind_session());
+    if let Some(id) = session
+        && !heads
+            .seen
+            .insert((candidate.source, blake3::hash(id.as_bytes())))
+    {
+        return Examined::Hidden;
+    }
     let peek = match peek {
         Ok(peek) => peek,
         Err(SkipReason::Empty) => return Examined::Hidden,
@@ -1782,6 +1787,12 @@ fn examine(
     };
     // A session that only wrote setup metadata has no conversation to offer,
     // and must not use up the project's quota.
+    if !peek.has_visible && candidate.rewind_session().is_some() {
+        return Examined::Unusable(format!(
+            "A Codex rewind has no readable history ({})",
+            candidate.path.display()
+        ));
+    }
     if !peek.has_visible || is_under_downloads(&peek.cwd, home) {
         return Examined::Hidden;
     }

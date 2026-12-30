@@ -365,6 +365,8 @@ async fn a_claim_cannot_send_a_rewinds_prompt_to_a_different_project() {
     let error = fixture.import.import_session(found).await.unwrap_err();
     assert_eq!(error.code, ProtoErrorCode::Conflict);
     assert_eq!(fixture.threads().await, 1);
+    // With the newer rewind removed, the original is authoritative again.
+    std::fs::remove_file(rewind).unwrap();
     // Even when the claim and head agree, verify the rest before reuse.
     let found = fixture.find(Some("T")).await.unwrap();
     let body = std::fs::read_to_string(&original).unwrap();
@@ -1103,6 +1105,59 @@ async fn a_non_git_folder_and_its_alias_are_one_project() {
             .warnings
             .iter()
             .any(|w| w.contains("could not be resolved"))
+    );
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_rewind_never_falls_back_to_discarded_turns() {
+    let f = Fixture::new().await;
+    let original = f.codex(Some("T"), "Discarded", 200);
+    let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl");
+    let other = f.home.join("elsewhere");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut rows = vec![
+        serde_json::json!({"type":"session_meta","payload":{"id":"T","cwd":f.workspace}}),
+        serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Repaired"}}),
+        serde_json::json!({"type":"turn_context","payload":{"cwd":other}}),
+    ];
+    write(&rewind, &rows, 10);
+    for _ in 0..2 {
+        assert_eq!(f.import.scan().await.projects[0].importable, 1);
+        f.import_project().await;
+        assert_eq!(f.threads().await, 0);
+        assert!(f.import.claims().await.unwrap().keys.is_empty());
+        assert!(!f.import.status().await.unwrap().warnings.is_empty());
+    }
+    rows.pop();
+    write(&rewind, &rows, 10);
+    f.import_project().await;
+    let done = f.import(Some("T")).await;
+    assert!(!done.created);
+    assert_eq!(
+        f.manager.thread_meta(&done.thread_id).await.unwrap().title,
+        "Repaired"
+    );
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_compressed_rewind_withholds_its_original() {
+    let f = Fixture::new().await;
+    let original = f.codex(Some("T"), "Discarded", 200);
+    let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl.zst");
+    std::fs::write(&rewind, b"broken").unwrap();
+    f.claude("other", Some("T"), "Same id in another harness", 20);
+    let scan = f.import.scan().await;
+    assert!(!scan.warnings.is_empty());
+    assert_eq!(scan.projects[0].importable, 1);
+    f.import_project().await;
+    assert_eq!(f.threads().await, 1);
+    assert!(
+        !f.journal
+            .owns_session(ImportSource::Codex, "T")
+            .await
+            .unwrap()
     );
     f.manager.shutdown().await;
 }

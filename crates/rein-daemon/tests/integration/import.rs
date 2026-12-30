@@ -892,7 +892,7 @@ async fn two_copies_of_one_session_in_one_run_create_one_thread() {
 
     let scan = import.scan().await;
     assert_eq!(scan.projects.len(), 1);
-    assert_eq!(scan.projects[0].conversations, 2);
+    assert_eq!(scan.projects[0].conversations, 1);
     let mut events = import.subscribe();
     import
         .start(vec![scan.projects[0].key.clone()], None)
@@ -900,7 +900,7 @@ async fn two_copies_of_one_session_in_one_run_create_one_thread() {
         .expect("start");
     let finished = wait_finished(&mut events).await.progress;
     assert_eq!(finished.imported, 1, "the source is claimed once");
-    assert_eq!(finished.skipped, 1);
+    assert_eq!(finished.skipped, 0, "the copy never entered the batch");
     assert_eq!(
         manager.list_threads(&ThreadFilter::default()).await.len(),
         1
@@ -1214,9 +1214,8 @@ async fn a_prompt_beside_a_large_attachment_is_discovered_and_imported() {
 
 #[tokio::test]
 async fn two_differently_named_copies_with_a_late_session_id_import_once() {
-    // The session id sits in a record past the scan's head, so each copy's
-    // provisional identity is its own file name. The full parse finds the id,
-    // and the claim must use that identity: the conversation imports once.
+    // Even past the usual preview, the session id must take precedence
+    // over both file names before the copies use up two batch slots.
     let home = tempfile::tempdir().expect("home");
     let home_path = home.path().to_path_buf();
     let workspace = home_path.join("code/api");
@@ -1257,8 +1256,8 @@ async fn two_differently_named_copies_with_a_late_session_id_import_once() {
 
     let scan = import.scan().await;
     assert_eq!(
-        scan.projects[0].conversations, 2,
-        "the head names no session, so both copies are offered"
+        scan.projects[0].conversations, 1,
+        "the late id identifies both files before the batch is chosen"
     );
     let mut events = import.subscribe();
     import
@@ -1278,12 +1277,7 @@ async fn two_differently_named_copies_with_a_late_session_id_import_once() {
 
 #[tokio::test]
 async fn an_imported_session_with_a_late_id_is_not_offered_again() {
-    // The scan's head read stops before the record that names the session, so
-    // its provisional identity is the file name. The import claims the
-    // conversation under the full-parse identity. A later scan has to recognise
-    // the transcript anyway, or the session is offered a second time and only
-    // skipped after the person selects it again.
-    //
+    // Discovery and the full parse have to agree about late identities.
     // The second id is shaped like a path key (`path:vendor:42:nightly`) but
     // is not one: its suffix is not a fingerprint. Treating it as a path key
     // would make the stored claim invisible to the path fallback.
