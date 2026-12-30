@@ -5834,7 +5834,7 @@ impl Journal for SqliteJournal {
         switch_generation: u64,
         rewind_fallback: bool,
     ) -> Result<bool, JournalError> {
-        // One statement, one field: the resume id this fallback could not use is
+        // In one statement the resume id this fallback could not use is
         // cleared, the history is owed, and the import's one native resume is
         // spent. A fallback that replaces a refused native rewind also records
         // that the next session starts from a handoff. The generation guard
@@ -5849,6 +5849,7 @@ impl Journal for SqliteJournal {
         let result = sqlx::query(
             "UPDATE daemon_threads
                 SET resume_id = NULL,
+                    agent_fingerprint = NULL,
                     handoff_pending = 1,
                     rewind_json = COALESCE(?, rewind_json),
                     imported_json = CASE
@@ -10100,6 +10101,7 @@ mod tests {
         let journal = SqliteJournal::in_memory().await.unwrap();
         let mut one = meta("th_one");
         one.resume_id = Some("saved-session".into());
+        one.agent_fingerprint = Some("old command".into());
         one.title = "keep me".into();
         one.model = "keep-the-model".into();
         one.imported = Some(ImportedOrigin {
@@ -10128,6 +10130,7 @@ mod tests {
         );
         let row = journal.list_threads().await.unwrap().remove(0);
         assert_eq!(row.resume_id.as_deref(), Some("saved-session"));
+        assert_eq!(row.agent_fingerprint.as_deref(), Some("old command"));
         assert!(
             row.forked_from
                 .as_ref()
@@ -10144,6 +10147,7 @@ mod tests {
         );
         let row = journal.list_threads().await.unwrap().remove(0);
         assert!(row.resume_id.is_none(), "the dead resume id survived");
+        assert!(row.agent_fingerprint.is_none(), "the dead command survived");
         assert!(row.handoff_pending, "the history is not owed");
         assert!(
             row.imported
