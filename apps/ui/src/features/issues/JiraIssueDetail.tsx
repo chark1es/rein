@@ -33,6 +33,7 @@ import type { JiraApi } from "./jira";
 import type { IssuesMemory } from "./pageMemory";
 import { type IssuePress, issueApis, useIssuePress } from "./press";
 import { type IssueRow, issueError, relativeIssueAge } from "./store";
+import { useIssueReading } from "./useIssueReading";
 import { useReadAgain } from "./useTrackerReads";
 
 /** Jira has one assignee, whose name may have a comma in it. */
