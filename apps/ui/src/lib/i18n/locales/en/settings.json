@@ -986,7 +986,9 @@
       "readOnly": "Read only",
       "standard": "Standard",
       "terminalNote": "Commands run as that computer's user, so they can change its files too",
-      "adminNote": "The paired device can change settings on {{host}}, and add or remove other devices."
+      "adminNote": "The paired device can change settings on {{host}}, and add or remove other devices.",
+      "changedTitle": "The codes changed",
+      "changed": "This device's code changed, so nothing was decided about it. Compare the new one."
     },
     "previousInstall": "Previous installation",
     "includesApp": "Includes the rein app",

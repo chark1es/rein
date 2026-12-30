@@ -1498,7 +1498,12 @@ device_id: DeviceId,
 /**
  * `true` admits the device, `false` revokes it.
  */
-confirm: boolean, } | { "type": "get_network_access" } | { "type": "get_relay_status" } | { "type": "start_connect_sign_in", 
+confirm: boolean, 
+/**
+ * The confirmation that was on screen. The decision is refused with
+ * `conflict` once the device is pending with another key.
+ */
+confirmation_id?: string, } | { "type": "get_network_access" } | { "type": "get_relay_status" } | { "type": "start_connect_sign_in", 
 /**
  * rein-connect base URL.
  */
