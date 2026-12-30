@@ -6399,6 +6399,7 @@ type ThreadActionBody = Extract<
       | "reorder_pinned_thread"
       | "set_thread_auto_settle"
       | "continue_thread"
+      | "answer_interrupted_question"
       | "set_thread_continue_after_restart";
   }
 >;
@@ -7653,6 +7654,23 @@ export async function continueThread(threadId: ThreadId, turnId: string): Promis
     type: "continue_thread",
     thread_id: threadId,
     turn_id: turnId,
+  });
+}
+
+/** A new user message, never an answer into the lost provider session. */
+export async function answerInterruptedQuestion(
+  threadId: ThreadId,
+  turnId: string,
+  approvalId: string,
+  answers: Array<[string[], string]>,
+): Promise<boolean> {
+  if (!threadTarget(threadId).client?.restartQuestions) return false;
+  return runThreadAction(threadId, "continue", {
+    type: "answer_interrupted_question",
+    thread_id: threadId,
+    turn_id: turnId,
+    approval_id: approvalId,
+    answers,
   });
 }
 

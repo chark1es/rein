@@ -536,6 +536,9 @@
     "send": "Enviar"
   },
   "restart": {
+    "question": "rein se reinició. Tu respuesta se enviará como un mensaje nuevo.",
+    "sendAnswer": "Enviar respuesta",
+    "dismiss": "Descartar",
     "cutShort": "rein se reinició mientras este turno estaba en ejecución.",
     "noResume": "Este agente no puede retomar su conversación, así que Continuar le envía el hilo hasta ahora.",
     "continue": "Continuar",

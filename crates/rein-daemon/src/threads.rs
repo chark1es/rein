@@ -719,6 +719,7 @@ mod recall;
 mod record_lock;
 mod recovery;
 mod resolved_approvals;
+mod restart_question;
 mod setup_gate;
 mod upkeep;
 mod watchdog;
@@ -943,8 +944,8 @@ struct SendWork {
     /// that turn, checked under the record lock in the append that starts
     /// it: a turn that started meanwhile refuses it rather than queuing a
     /// stale "continue". It goes ahead of a queue left by the restart, which
-    /// was waiting for the turn it continues.
-    restart_of: Option<TurnId>,
+    /// was waiting for the turn it continues. An answer also names its card.
+    restart_of: Option<(TurnId, Option<String>)>,
     /// The run the computer that owns this peer child started (ADR-157): its
     /// turn replaces the thread's peer binding as it starts. See
     /// [`StoredQueuedMessage::replaces_binding`].
@@ -2964,12 +2965,26 @@ fn restart_mark(
         Some(continued) if &continued.turn_id == turn_id => continued.chain.saturating_add(1),
         _ => 1,
     };
+    // A crash during recovery may already have closed the old session's
+    // waits. Preserve the mark written with those resolutions.
+    let earlier = record
+        .meta
+        .restart
+        .interrupted
+        .as_ref()
+        .filter(|m| &m.turn_id == turn_id);
+    let question_id = earlier
+        .and_then(|m| m.question_id.clone())
+        .or_else(|| restart_question::outstanding(record, turn_id));
     Some(crate::journal::InterruptedTurn {
+        question_id,
         turn_id: turn_id.clone(),
         at,
         cause,
         chain,
-        awaiting_person: record.state.pending_approval || record.state.pending_question,
+        awaiting_person: record.state.pending_approval
+            || record.state.pending_question
+            || earlier.is_some_and(|m| m.awaiting_person),
     })
 }
 
@@ -5325,6 +5340,7 @@ impl ThreadRecord {
                     .filter(|_| self.active.is_none())
                     .map(|mark| {
                         Box::new(rein_protocol::RestartInterruption {
+                            question_id: mark.question_id.clone(),
                             turn_id: mark.turn_id.clone(),
                             at: mark.at,
                             native_resume: self.resumes_natively(),
@@ -14331,18 +14347,19 @@ impl ThreadManager {
         // continues; the chain and whether the harness resumes are read under
         // this same lock (ADR-117).
         let continuation = match restart_of.as_ref() {
-            Some(turn_id) => match record
-                .meta
-                .restart
-                .interrupted
-                .as_ref()
-                .filter(|mark| &mark.turn_id == turn_id)
-            {
-                Some(mark) => Some((mark.chain, record.resumes_natively())),
-                None => {
-                    return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
+            Some((turn_id, question)) => {
+                match record.meta.restart.interrupted.as_ref().filter(|mark| {
+                    &mark.turn_id == turn_id
+                        && question
+                            .as_ref()
+                            .is_none_or(|id| mark.question_id.as_ref() == Some(id))
+                }) {
+                    Some(mark) => Some((mark.chain, record.resumes_natively())),
+                    None => {
+                        return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
+                    }
                 }
-            },
+            }
             None => None,
         };
 
@@ -18058,7 +18075,7 @@ impl ThreadManager {
             item_id: Some(client_item_id(&client_message_id)),
             automatic,
             client_message_id: Some(client_message_id.clone()),
-            restart_of: Some(turn_id.clone()),
+            restart_of: Some((turn_id.clone(), None)),
             ..SendWork::default()
         };
         let (text, files) = self
@@ -23163,6 +23180,25 @@ impl Inner {
                         status: rein_protocol::SecretRequestStatus::Cancelled,
                     })
                     .collect();
+                // Publish the reference with the withdrawal. A second crash
+                // before TurnCompleted must not lose the unanswered card or
+                // make a human wait eligible for automatic continuation.
+                if let Some(latest) = newest.as_ref().filter(|latest| latest.is_open())
+                    && (waited_on_person || !open.approvals.is_empty() || !wire.is_empty())
+                    && let Some(mut mark) = restart_mark(
+                        &record,
+                        &latest.turn_id,
+                        crate::journal::RestartCause::Crashed,
+                        now,
+                    )
+                {
+                    mark.awaiting_person = true;
+                    if mark.question_id.is_none() {
+                        mark.question_id =
+                            restart_question::interrupted(&record, latest, &open.approvals);
+                    }
+                    record.meta.restart.interrupted = Some(mark);
+                }
                 wire.extend(open.approvals.into_iter().map(|approval_id| {
                     Event::ApprovalResolved {
                         thread_id: record.meta.thread_id.clone(),

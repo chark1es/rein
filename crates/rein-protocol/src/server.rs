@@ -752,6 +752,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         schedule_revision: bool,
+        /// A question interrupted by a restart can be answered by message.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        restart_questions: bool,
         /// Project override writes can name and compare individual fields.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]

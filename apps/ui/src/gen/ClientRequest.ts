@@ -574,7 +574,23 @@ thread_id: ThreadId,
 /**
  * The cut-short turn, as `restart_interrupted` named it.
  */
-turn_id: TurnId, } | { "type": "set_thread_continue_after_restart", 
+turn_id: TurnId, } | { "type": "answer_interrupted_question", 
+/**
+ * Thread to continue.
+ */
+thread_id: ThreadId, 
+/**
+ * The interrupted turn.
+ */
+turn_id: TurnId, 
+/**
+ * Its question.
+ */
+approval_id: string, 
+/**
+ * Picks and text per question, in order. An empty list dismisses.
+ */
+answers: Array<[Array<string>, string]>, } | { "type": "set_thread_continue_after_restart", 
 /**
  * Thread to change.
  */

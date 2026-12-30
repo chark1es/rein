@@ -906,3 +906,78 @@ async fn a_queued_message_no_agent_was_given_waits_again_after_a_stop() {
     assert!(meta.claimed.is_empty());
     drop(gate);
 }
+
+#[tokio::test]
+async fn a_restart_keeps_the_owners_question_for_exactly_one_message() {
+    for crash in [true, false] {
+        let workspace = tempfile::tempdir().unwrap();
+        let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let host = HostId::new("host_test");
+        let (fake, injector) = FakeHarness::with_events(running_script()).with_event_injector();
+        let first = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let mut events = first.subscribe();
+        let created = first
+            .create_thread(new_thread(host.clone(), workspace.path(), "color"))
+            .await
+            .unwrap();
+        let (thread, turn) = (&created.thread_id, &created.turn_id);
+        wait_for_running_turn(&mut events).await;
+        injector.emit(HarnessEvent::ApprovalRequested {
+            approval_id: "provider".into(),
+            kind: ApprovalKind::Question,
+            prompt: "Color".into(),
+            native_subagent: None,
+            options: vec![],
+            questions: vec![rein_protocol::ApprovalQuestion {
+                id: "q".into(),
+                header: None,
+                question: "Which colors?".into(),
+                multi_select: true,
+                options: ["Red", "Green"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, label)| rein_protocol::ApprovalQuestionOption {
+                        id: Some(format!("o{n}")),
+                        label: label.into(),
+                        description: None,
+                    })
+                    .collect(),
+            }],
+        });
+        let cue = approval_cue(&first.inner.handle(thread).await.unwrap(), "provider").await;
+        if !crash {
+            first.shutdown().await;
+        }
+        drop(first);
+        let (fake, gate) = FakeHarness::new().with_send_gate();
+        let manager = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let mark = summary(&manager, thread).await.restart_interrupted.unwrap();
+        assert_eq!(mark.question_id.as_ref(), Some(&cue));
+        assert_eq!(manager.continue_restarted_threads().await, 0);
+        let invalid = [(vec!["wrong".into()], String::new())];
+        assert!(
+            manager
+                .answer_interrupted_question(thread, turn, &cue, &invalid)
+                .await
+                .is_err()
+        );
+        let answers = [(vec!["o0".into(), "o1".into()], "muted".into())];
+        let answer = || manager.answer_interrupted_question(thread, turn, &cue, &answers);
+        manager.fail_next_append("disk full");
+        assert!(answer().await.is_err());
+        let (a, b) = tokio::join!(answer(), answer());
+        assert_ne!(a.is_ok(), b.is_ok(), "{a:?}, {b:?}");
+        drop(manager);
+        let last =
+            open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal.clone()).await;
+        assert!(
+            last.answer_interrupted_question(thread, turn, &cue, &answers)
+                .await
+                .is_err()
+        );
+        assert_eq!(journal.read_wire_since(thread,0).await.unwrap().iter().filter(|wire|
+            matches!(&wire.event,Event::ItemCompleted{item:Item::Message{role:MessageRole::User,text,..},..} if text=="Which colors?\nRed, Green, muted")).count(),1);
+        gate.release();
+        last.shutdown().await;
+    }
+}

@@ -1717,6 +1717,7 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 }
 /* Scroll long commands independently of the decision buttons. The card
    itself can still scroll if wrapped options exceed the available height. */
+.q-ask.q-restart-question,
 .q-ask:has(> .q-cmd) {
   display: flex;
   flex-direction: column;

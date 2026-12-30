@@ -3251,6 +3251,7 @@ impl Connection {
                             journal_space: true,
                             schedule_filters: true,
                             schedule_revision: true,
+                            restart_questions: true,
                             project_override_fields: true,
                             ping: true,
                             daemon_now: Some(chrono::Utc::now()),

@@ -900,6 +900,17 @@ describe("words typed for a question that ended", () => {
     };
   };
 
+  it("keeps picks and notes on the interrupted card after the old session withdrew it", () => {
+    const draft = { answers: [{ picked: ["red", "green"], text: "muted" }], feedback: "" };
+    mock.state.threads[THREAD] = { ...summary, restart_interrupted: { question_id: "q1" } };
+    approvalDrafts.write(key, draft);
+    resolved(true);
+    renderComposer();
+    expect(textarea().value).toBe("");
+    expect(approvalDrafts.read(key)).toEqual(draft);
+    approvalDrafts.write(key, null);
+  });
+
   it("join the draft when nobody answered it", async () => {
     writeThreadDraft(HOST, THREAD, "a draft");
     answer("dark green");

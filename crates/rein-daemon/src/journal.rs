@@ -659,6 +659,9 @@ pub struct RestartRecord {
 /// A turn a restart cut short (ADR-117).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterruptedTurn {
+    /// The interrupted question that can be answered in a new message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
     /// The turn.
     pub turn_id: rein_protocol::TurnId,
     /// When the daemon stopped it, or found it after a crash.

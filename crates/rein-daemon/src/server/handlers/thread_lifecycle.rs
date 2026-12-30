@@ -26,6 +26,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::ReorderActiveThread { .. }
             | ClientRequest::SetThreadAutoSettle { .. }
             | ClientRequest::ContinueThread { .. }
+            | ClientRequest::AnswerInterruptedQuestion { .. }
             | ClientRequest::SetThreadContinueAfterRestart { .. }
             | ClientRequest::VisitThread { .. }
             | ClientRequest::ArchiveThread { .. }
@@ -127,6 +128,16 @@ pub(super) async fn handle(
         ClientRequest::SetThreadAutoSettle { thread_id, enabled } => {
             ack(manager.set_thread_auto_settle(&thread_id, enabled).await)
         }
+        ClientRequest::AnswerInterruptedQuestion {
+            thread_id,
+            turn_id,
+            approval_id,
+            answers,
+        } => manager
+            .answer_interrupted_question(&thread_id, &turn_id, &approval_id, &answers)
+            .await
+            .map(|_| ResponseBody::Ack)
+            .map_err(ManagerError::into_proto),
         ClientRequest::ContinueThread { thread_id, turn_id } => manager
             .continue_thread(&thread_id, &turn_id)
             .await

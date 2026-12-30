@@ -593,6 +593,10 @@ schedule_filters?: boolean,
  */
 schedule_revision?: boolean, 
 /**
+ * A question interrupted by a restart can be answered by message.
+ */
+restart_questions?: boolean, 
+/**
  * Project override writes can name and compare individual fields.
  */
 project_override_fields?: boolean, 
