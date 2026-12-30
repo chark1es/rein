@@ -24104,8 +24104,11 @@ or an older unfinished record without an owner is incomplete even if HEAD resolv
 Keep the older checkout intact and try another destination.
 Check the directory identity before and after clearing the marker
 and again at registration. Keep the checkout even if registration fails. A failed clone
-may remove its own marked Git metadata and an empty folder it created. Leave
-unmarked older partial clones and any folder with other entries for manual inspection.
+may remove its own marked Git metadata only in the initial unborn layout with no
+refs, logs or index, and an empty folder it created. Leave unmarked older partial
+clones and any folder with other entries for manual inspection. Compare remotes
+as the project list does (including non-default ports and case-sensitive paths).
+File URLs refer to distinct directories even when only a `.git` suffix differs.
 Recheck Files access after waits and before creating, initializing or registering a project.
 
 Registry changes keep their arrival order. Clone cancellation has reserved capacity

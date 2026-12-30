@@ -1413,6 +1413,29 @@ fn refuse_incomplete(path: &Path, record: Option<&Unfinished>) -> Result<(), Pro
     Ok(())
 }
 
+/// A marker proves who started the clone, not that nobody has used it
+/// since. Only reclaim the initial, unborn Git layout. A detached HEAD,
+/// loose or packed refs, a different ref store or an unreadable directory
+/// could all hide local history. Check again after moving the metadata.
+fn unborn_clone(git: &Path) -> bool {
+    crate::worktrees::git::read_bounded(&git.join("HEAD"))
+        .is_some_and(|head| head.starts_with(b"ref: refs/heads/"))
+        && ["packed-refs", "reftable", "commondir", "logs", "index"]
+            .iter()
+            .all(|name| {
+                git.join(name)
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
+        && std::fs::read_dir(git.join("refs")).is_ok_and(|mut entries| {
+            entries.all(|entry| {
+                entry.is_ok_and(|entry| {
+                    entry.file_type().is_ok_and(|kind| kind.is_dir()) && is_empty_dir(&entry.path())
+                })
+            })
+        })
+}
+
 /// Only remove Git metadata carrying this clone's marker, never the
 /// checkout recursively. A concurrent chat or a person's files survive.
 fn discard_partial(record: &Unfinished) -> bool {
@@ -1429,7 +1452,7 @@ fn discard_partial(record: &Unfinished) -> bool {
     let Some(config) = crate::worktrees::git::read_bounded(&git.join("config")) else {
         return false;
     };
-    if marker(&config) != Some(record.owner.as_bytes()) {
+    if marker(&config) != Some(record.owner.as_bytes()) || !unborn_clone(&git) {
         return false;
     }
     // Move just this metadata aside. Never recurse over the destination.
@@ -1456,6 +1479,7 @@ fn discard_partial(record: &Unfinished) -> bool {
         || same_file::Handle::from_path(&moved).ok().as_ref() != Some(&opened)
         || crate::worktrees::git::read_bounded(&moved.join("config")).as_ref() != Some(&config)
         || check_effect().is_err()
+        || !unborn_clone(&moved)
         || std::fs::remove_dir_all(&moved).is_err()
     {
         return false;
@@ -1636,37 +1660,15 @@ async fn clone_destination(
     ))
 }
 
-/// A repository URL reduced to `host/owner/repo` (or a path for `file://`),
-/// so HTTPS, SSH and scp-style forms of one repository compare equal.
-fn repository_key(url: &str) -> String {
-    let url = url.trim().trim_end_matches('/');
-    let url = url.strip_suffix(".git").unwrap_or(url);
-    let (rest, scheme) = match url.split_once("://") {
-        Some((scheme, rest)) => (rest, Some(scheme)),
-        None => (url, None),
-    };
-    if scheme == Some("file") {
-        return rest.to_owned();
-    }
-    let (authority, path) = match scheme {
-        Some(_) => rest.split_once('/').unwrap_or((rest, "")),
-        // scp-style `git@github.com:owner/repo`.
-        None => rest.split_once(':').unwrap_or((rest, "")),
-    };
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    let host = match host.rsplit_once(':') {
-        Some((host, port)) if port.chars().all(|char| char.is_ascii_digit()) => host,
-        _ => host,
-    };
-    format!(
-        "{}/{}",
-        host.to_ascii_lowercase(),
-        path.trim_matches('/').to_ascii_lowercase()
-    )
-}
-
+/// Use the same forge, port and path rules as the project list. A file
+/// URL names an actual directory, where even a .git suffix can matter.
 fn same_repository(left: &str, right: &str) -> bool {
-    repository_key(left) == repository_key(right)
+    let left = left.trim().trim_end_matches('/');
+    let right = right.trim().trim_end_matches('/');
+    if left.starts_with("file://") || right.starts_with("file://") {
+        return left == right;
+    }
+    repo::remote_key(left).is_some_and(|key| repo::remote_key(right).as_ref() == Some(&key))
 }
 
 /// `https://user:token@host/owner/repo` without the credentials.
@@ -2626,6 +2628,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_never_discards_local_history_in_a_marked_checkout_without_files() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = canonical(home.path()).unwrap().join("rein/api");
+        let url = "https://git.example/team/api.git";
+        if !origin_repo(&path) {
+            return;
+        }
+        let timeout = Duration::from_secs(10);
+        git(&path, &["remote", "add", "origin", url], timeout)
+            .await
+            .unwrap();
+        git(
+            &path,
+            &["config", "rein.incomplete", "cln_fixture"],
+            timeout,
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(path.join("README.md")).unwrap();
+        std::fs::remove_file(path.join(".git/index")).unwrap();
+        let _ = std::fs::remove_dir_all(path.join(".git/logs"));
+        let projects = Arc::new(service(data.path(), home.path()));
+        let record = Unfinished {
+            path: path.clone(),
+            owner: "cln_fixture".into(),
+            fresh: true,
+        };
+        projects.note_unfinished(record.clone());
+        assert!(!projects.clean_failed_clone(&record));
+        let retry = projects
+            .start_clone(url, None, Some("api"), None, None)
+            .await;
+        assert!(retry.is_err());
+        git(&path, &["rev-parse", "--verify", "HEAD^{commit}"], timeout)
+            .await
+            .unwrap();
+        assert!(projects.check_checkout(&path).is_err());
+    }
+
+    #[tokio::test]
     async fn a_half_clone_rein_left_is_cloned_into_again() {
         let data = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -3300,6 +3343,22 @@ mod tests {
             "https://gitlab.com/acme/api",
             "https://github.com/acme/api"
         ));
+        let server = "https://git.example:8443/Team/api.git";
+        assert!(same_repository(
+            server,
+            "ssh://git@git.example:8443/Team/api"
+        ));
+        assert!(!same_repository(
+            server,
+            "https://git.example:9443/Team/api"
+        ));
+        assert!(!same_repository(
+            server,
+            "https://git.example:8443/team/api"
+        ));
+        assert!(!same_repository("file:///src/API", "file:///src/api"));
+        assert!(!same_repository("file:///src/api", "file:///src/api.git"));
+        assert!(!same_repository("not a URL", "another non-URL"));
         let with_token = format!("https://{}:{}@github.com/acme/api.git", "user", "fake");
         assert_eq!(display_url(&with_token), "https://github.com/acme/api.git");
         assert!(same_repository(&with_token, "https://github.com/acme/api"));
