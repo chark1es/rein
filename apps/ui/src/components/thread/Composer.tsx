@@ -89,6 +89,7 @@ import { wslDistroFromPlatform } from "@/features/wsl/wslPaths";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
+import { usePress } from "@/hooks/use-press";
 import { isTurnRunning } from "@/lib/agent";
 import { canStopTurn } from "@/lib/agentGlyph";
 import { useFollowUpBehavior } from "@/lib/chatSettings";
@@ -484,6 +485,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     [draftRefsKey],
   );
 
+  // The words last typed here, and the ones they were typed on. A phone's keyboard
+  // may put a word right as Send is pressed: that is still the same draft.
+  const typed = useRef({ text: "", on: "" });
+  const draftNow =
+    typed.current.text === text && text !== "" ? ["typed", typed.current.on] : ["shown", text];
+
   // A recalled prompt is only in the box: it is not the stored draft.
   const { history: recall } = box;
   useEffect(() => addBusyCheck(() => recall.current.index >= 0), [recall]);
@@ -497,6 +504,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         acceptSuggestion("");
         return;
       }
+      typed.current = { text: value, on: typed.current.text === text ? typed.current.on : text };
       update(value);
     },
     inputRef: ref,
@@ -1728,6 +1736,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ? t("goal.send.stopsTurn", { action: goalAction.label })
       : t("goal.send.plain", { action: goalAction.label })
     : null;
+  const press = usePress();
   // On a phone a long press (or the context-menu key) on Send offers the
   // other of queue and steer, the way the opposite chord does on a keyboard.
   const offersChoice =
@@ -1744,22 +1753,46 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         : running
           ? t("send.queueTitle")
           : t("send.sendTitle")));
-  const sendAction = (
+  /**
+   * What a press on Send, Save or Stop is a yes to: what the button does, with
+   * this draft, its files and its chips, to this turn. A message being edited can start,
+   * and a turn can end, while the button is down (ADR-322).
+   */
+  const about = (what: string) =>
+    JSON.stringify([
+      [what, trayKey, running, summary.active_turn_id, goalTitle],
+      [editing?.messageId, draftNow],
+      attachments.tasks.map((task) => task.key),
+      references.map(referenceKey),
+    ]);
+  const sendAction = editing ? (
+    // A button of its own: a press on it never ends on Send.
+    <button
+      key="save"
+      type="button"
+      className={cn("q-send", canSend && "ready")}
+      disabled={!canSend}
+      {...press.button(about("save"), { onClick: () => void saveEdit() })}
+      aria-description={sendTitle}
+      aria-label={t("send.saveLabel")}
+      data-action="save"
+    >
+      <CheckIcon className="q-icon" strokeWidth={2} aria-hidden />
+    </button>
+  ) : (
     <button
       type="button"
       className={cn("q-send", canSend && "ready")}
       disabled={!canSend}
       aria-describedby={offersChoice ? choiceHoldId : undefined}
-      onClick={() => void (editing ? saveEdit() : submit())}
+      {...press.button(about(goalAction ? "goal" : defaultAction), {
+        onClick: () => void submit(),
+      })}
       aria-description={sendTitle}
-      aria-label={
-        editing ? t("send.saveLabel") : goalAction ? (goalTitle ?? "") : t("send.sendLabel")
-      }
-      data-action={editing ? "save" : goalAction ? "goal" : defaultAction}
+      aria-label={goalAction ? (goalTitle ?? "") : t("send.sendLabel")}
+      data-action={goalAction ? "goal" : defaultAction}
     >
-      {editing ? (
-        <CheckIcon className="q-icon" strokeWidth={2} aria-hidden />
-      ) : goalAction ? (
+      {goalAction ? (
         <GoalIcon className="q-icon" strokeWidth={2} aria-hidden />
       ) : defaultAction === "steer" ? (
         <CornerDownRightIcon className="q-icon" strokeWidth={2} aria-hidden />
@@ -1772,7 +1805,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   );
 
   // Stop stands in the same spot: React keeps the one button, and with it the
-  // focus, when a turn starts or ends.
+  // focus, when a turn starts or ends. A press is still for one of the two.
   const sendButton = <SpotTip label={sendTitle}>{sendAction}</SpotTip>;
 
   const goalChip = summary.goal ? (
@@ -1807,7 +1840,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         disabled={!sendable || editSaving}
         reason={heldReason}
         side="top"
-        onClick={() => void saveEdit()}
+        {...press.button(about("save"), { onClick: () => void saveEdit() })}
       >
         <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         {t("common:save")}
@@ -1859,10 +1892,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       <button
         type="button"
         className="q-send q-stop"
-        // Like T3: the click leaves the caret in the box, so typing goes on.
-        onPointerDown={(event) => event.preventDefault()}
         disabled={stopping}
-        onClick={() => void interruptThread(summary.thread_id)}
+        {...press.button(about("stop"), {
+          // Like T3: the click leaves the caret in the box, so typing goes on.
+          onPointerDown: (event) => event.preventDefault(),
+          onClick: () => void interruptThread(summary.thread_id),
+        })}
         aria-label={stopLabel}
         data-action="stop"
       >
@@ -1923,7 +1958,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
                   <CheckIcon className="size-3.5" strokeWidth={2} aria-hidden />
                 ) : null
               }
-              onSelect={() => void submit(action !== defaultAction)}
+              {...press.item(about(action), () => void submit(action !== defaultAction))}
             >
               {t(action === "steer" ? "send.steer" : "send.queue")}
             </MenuItem>

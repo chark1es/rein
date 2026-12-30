@@ -266,6 +266,8 @@ export type ComposerEditorOptions = {
     accepts?: boolean;
     /** Says why a pasted file was not added. */
     refuseFiles?: () => void;
+    /** The draft's files, done or not: a draft of files alone is one to send. */
+    tasks?: readonly unknown[];
   };
   /** Editing a queued message: Enter saves whatever the setting says. */
   enterAlwaysSends?: boolean;
@@ -805,9 +807,14 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       if (multiline) {
         if (mod) {
           // Cmd/Ctrl+Enter sends with the default action; adding Shift is
-          // the opposite action. With nothing typed, let the global "steer
-          // the oldest queued message" shortcut have it.
-          if (event.shiftKey && !element.value.trim()) return;
+          // the opposite action. With nothing to send, let the global "steer
+          // the oldest queued message" shortcut have it: no words, no files and
+          // no chips, or the chord would send something else than the draft.
+          const nothing =
+            !element.value.trim() &&
+            current.references.length === 0 &&
+            (current.attachments.tasks?.length ?? 0) === 0;
+          if (event.shiftKey && nothing) return;
           submit(event.shiftKey);
         }
         return;
