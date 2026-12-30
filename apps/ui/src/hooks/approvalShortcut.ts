@@ -30,6 +30,8 @@ export function inTextField(): boolean {
 
 /** How the card of each approval that takes an answer now answers it. */
 const answers = new Map<string, (decision: "approve" | "deny") => void>();
+/** The request whose card was offered last, and when it took another one's place. */
+let offered: { id: string; replacedAt: number } | null = null;
 
 /**
  * A card says how it is answered, for as long as it can be. The shortcuts load
@@ -41,6 +43,10 @@ export function offerAnswer(
   answer: (decision: "approve" | "deny") => void,
 ): () => void {
   answers.set(approvalId, answer);
+  if (offered?.id !== approvalId) {
+    const replacedAt = offered ? performance.now() : Number.NEGATIVE_INFINITY;
+    offered = { id: approvalId, replacedAt };
+  }
   return () => {
     if (answers.get(approvalId) === answer) answers.delete(approvalId);
   };
@@ -263,17 +269,12 @@ export function approvalOnScreen(threadId: string): { id: string; read: boolean 
   return card && { id: approvalId, read: wasRead(card) };
 }
 
-/** The request a chord answered last, and when. */
-let lastChord: { id: string; at: number } | null = null;
-
-/** Whether a chord now is the second of two quick ones, the first for another request. */
-function isSecondChord(approvalId: string): boolean {
-  const now = performance.now();
-  if (!lastChord || lastChord.id === approvalId || now - lastChord.at >= SECOND_PRESS_MS) {
-    return false;
-  }
-  lastChord = { ...lastChord, at: now };
-  return true;
+/**
+ * Whether the request on screen took another one's place a moment ago: a chord now
+ * is for that one, or the second of two quick ones. Nobody has read this one yet.
+ */
+function justReplaced(): boolean {
+  return offered !== null && performance.now() - offered.replacedAt < SECOND_PRESS_MS;
 }
 
 /**
@@ -289,14 +290,7 @@ export function approvalForShortcut(
   const card = answerableCard(approvalId);
   if (!card || !meansCard(card) || (decision === "approve" && !wasRead(card))) return null;
   const answer = answers.get(approvalId);
-  if (!answer || isSecondChord(approvalId)) return null;
-  return {
-    approvalId,
-    answer: (given) => {
-      lastChord = { id: approvalId, at: performance.now() };
-      answer(given);
-    },
-  };
+  return answer && !justReplaced() ? { approvalId, answer } : null;
 }
 
 /**

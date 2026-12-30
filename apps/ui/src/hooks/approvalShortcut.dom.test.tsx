@@ -529,21 +529,29 @@ it("answers from a thread that was only opened, whose caret rein put in the box"
 });
 
 // Last in the file: the chords remember the time it pretends to be.
-it("the chords answer no second request with the second of two quick presses", () => {
+it("the chords answer no request that took another's place a moment ago", () => {
   const now = vi.spyOn(performance, "now");
   try {
     const at = performance.now() + 60_000;
     now.mockReturnValue(at);
     seed({ ...item("command"), approvalId: "quick_1" });
     render(<Page />);
+    now.mockReturnValue(at + 1_000);
     press(approve);
+    // The second of two quick presses, after the first was answered.
     seed({ ...item("command"), approvalId: "quick_2" });
-    now.mockReturnValue(at + 200);
+    now.mockReturnValue(at + 1_200);
     press(approve);
+    press(deny);
     expect(answerApproval.mock.calls).toEqual([["t1", "quick_1", "approve"]]);
-    now.mockReturnValue(at + 900);
+    now.mockReturnValue(at + 1_900);
     press(approve);
     expect(answerApproval).toHaveBeenLastCalledWith("t1", "quick_2", "approve");
+    // Another device answered it just as this one was pressed.
+    seed({ ...item("command"), approvalId: "quick_3" });
+    now.mockReturnValue(at + 1_950);
+    press(approve);
+    expect(answerApproval).toHaveBeenCalledTimes(2);
   } finally {
     now.mockRestore();
   }

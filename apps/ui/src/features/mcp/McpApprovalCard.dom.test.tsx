@@ -119,6 +119,36 @@ describe("a double click on a request", () => {
   });
 });
 
+describe("a request that another device answers just as it is pressed", () => {
+  it("does not hand the press to the one that takes its place", async () => {
+    render(<McpApprovalCard />);
+    arrive(request("gone_1", "read_file"), request("gone_2", "delete_repo"));
+    act(() =>
+      applyMcpEvent({
+        type: "mcp_share_approval_resolved",
+        approval_id: "gone_1",
+        decision: "deny",
+      }),
+    );
+    expect(screen.getByText("github__delete_repo")).toBeTruthy();
+    const shown = performance.now();
+    const tap = (at: number) =>
+      act(async () => {
+        const button = approve();
+        const where = { pointerId: 12, clientX: 520, clientY: 530, detail: 1 };
+        for (const make of [createEvent.pointerDown, createEvent.pointerUp, createEvent.click]) {
+          const event = make(button, where);
+          Object.defineProperty(event, "timeStamp", { value: at });
+          fireEvent(button, event);
+        }
+      });
+    await tap(shown + 40);
+    expect(answered).toEqual([]);
+    await tap(shown + 5_000);
+    expect(answered).toHaveLength(1);
+  });
+});
+
 describe("the page an approved request goes on to", () => {
   /** Approves a request to unlink a computer, whose answer comes when the test says so. */
   async function approved(meanwhile: () => void) {

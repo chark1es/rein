@@ -124,7 +124,7 @@ function ApprovalCardBody({
   const isQuestion = first.approvalKind === "question";
   const isPlan = first.approvalKind === "plan";
   const keepPlanning = () => respond("deny", feedback.trim() || undefined);
-  const press = usePress();
+  const press = usePress({ asks: true });
   /**
    * What a press is a yes to: this answer to this request, as both read now, and
    * whether it could be given. One begun while another answer was on its way is
