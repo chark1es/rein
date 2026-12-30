@@ -4037,6 +4037,28 @@ async fn a_paused_wakeup_recovers_its_slot_when_the_failure_is_saved() {
 }
 
 #[tokio::test]
+async fn a_restart_keeps_the_remaining_once_delay_and_the_next_backoff() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let thread = a_finished_thread(&f).await;
+    let task = wakeup_for(&f, &thread, 10).await;
+    f.clock.advance(chrono::Duration::minutes(11));
+    f.manager.fail_next_append("cannot accept this prompt");
+    f.service.run_due_settled().await;
+    let deadline = f.clock.now() + backoff_for(1);
+    f.clock.advance(chrono::Duration::seconds(5));
+    let restarted = reopen_dispatch(&f).await;
+    assert_eq!(restarted.next_due().await, Some(deadline));
+    restarted.run_due_settled().await;
+    assert_eq!(restarted.runs(&task.task_id).await.unwrap().len(), 1);
+    f.clock.advance(deadline - f.clock.now());
+    f.manager
+        .fail_next_append("still cannot accept this prompt");
+    restarted.run_due_settled().await;
+    assert_eq!(restarted.next_due().await, Some(deadline + backoff_for(2)));
+    assert_eq!(restarted.runs(&task.task_id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn a_repeatedly_failed_once_prompt_pauses_before_the_hourly_retry() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let thread = a_finished_thread(&f).await;

@@ -361,6 +361,10 @@ pub struct ScheduleTask {
     #[serde(skip)]
     #[ts(skip)]
     pub once_retry: Option<(DateTime<Utc>, u32)>,
+    /// Earliest automatic retry of that slot, independent of its due time.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub once_retry_at: Option<DateTime<Utc>>,
     /// The next clock run, in UTC. Absent for webhook tasks, a spent once
     /// task, and a disabled task.
     pub next_run_at: Option<DateTime<Utc>>,

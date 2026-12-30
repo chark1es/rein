@@ -7972,6 +7972,9 @@ pub(crate) struct ScheduleTuning {
     /// Keep a returned slot across a pause, independently of model edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     once_retry: Option<(String, DateTime<Utc>, u32)>,
+    /// The delay belongs only to this revision of the returned slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    once_retry_at: Option<(DateTime<Utc>, DateTime<Utc>)>,
 }
 
 impl ScheduleTuning {
@@ -7985,6 +7988,7 @@ impl ScheduleTuning {
             model: task.model.clone(),
             reasoning_effort: task.reasoning_effort.clone(),
             fast: task.fast,
+            once_retry_at: task.once_retry_at.map(|at| (task.updated_at, at)),
             once_retry: task.once_retry.and_then(|(due, failures)| {
                 Some((task.schedule.once_slot(&task.timezone)?, due, failures))
             }),
@@ -7997,6 +8001,11 @@ impl ScheduleTuning {
             && task.schedule.once_slot(&task.timezone).as_ref() == Some(&slot)
         {
             task.once_retry = Some((due, failures));
+            if let Some((revision, at)) = self.once_retry_at
+                && revision == task.updated_at
+            {
+                task.once_retry_at = Some(at);
+            }
         }
         if self.harness == task.harness
             && self.agent_id == task.agent_id
@@ -8172,6 +8181,7 @@ fn schedule_task_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleTask, 
         once_consumed,
         once_consumed_slot,
         once_retry: None,
+        once_retry_at: None,
         next_run_at: next_run_at.and_then(|at| {
             DateTime::parse_from_rfc3339(&at)
                 .ok()
@@ -11306,6 +11316,7 @@ mod tests {
             once_consumed: false,
             once_consumed_slot: None,
             once_retry: None,
+            once_retry_at: None,
             next_run_at: None,
             last_run: None,
             created_at: at,
