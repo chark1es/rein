@@ -31,7 +31,7 @@ import { AutoResumeCards } from "@/features/usage/AutoResumeCard";
 import { UsageFooter } from "@/features/usage/UsageFooter";
 import { MissingWorktreeBar } from "@/features/worktrees/MissingWorktreeBar";
 import { useIsPhone } from "@/hooks/use-media-query";
-import { canStopTurn, glyphForAgentState } from "@/lib/agent";
+import { canStopTurn, glyphForAgentState } from "@/lib/agentGlyph";
 import { problemNeedsPerson } from "@/lib/client/connectionStatus";
 import { harnessLabel } from "@/lib/entities";
 import { useFormat } from "@/lib/format";

@@ -61,7 +61,7 @@ import {
   useSubagentStore,
 } from "@/features/subagents/subagentStore";
 import type { SubagentView, ThreadSummary } from "@/gen";
-import { glyphForAgentState } from "@/lib/agent";
+import { glyphForAgentState } from "@/lib/agentGlyph";
 import {
   harnessLabel,
   harnessSeed,

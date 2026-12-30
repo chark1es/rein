@@ -11,15 +11,6 @@ import {
 } from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
 import {
-  AUTO_SETTLE_DEFAULT_DAYS,
-  AUTO_SETTLE_MAX_DAYS,
-  AUTO_SETTLE_MIN_DAYS,
-  lifecycleResource,
-  SUBAGENT_LIMIT_DEFAULT,
-  SUBAGENT_LIMIT_MAX,
-  wholeWithin,
-} from "@/features/threads/lifecycleSettings";
-import {
   setConfirmUnpin,
   setDefaultPermissionMode,
   setGroupByProject,
@@ -34,6 +25,15 @@ import { isImeKey } from "@/lib/softwareKeyboard";
 import { clientFor, getState, patchMachine, useApp } from "@/lib/store/appStore";
 import { MODE_CHOICES } from "@/lib/threadControls";
 import { setThreadGroupsOn } from "./groups";
+import {
+  AUTO_SETTLE_DEFAULT_DAYS,
+  AUTO_SETTLE_MAX_DAYS,
+  AUTO_SETTLE_MIN_DAYS,
+  lifecycleResource,
+  SUBAGENT_LIMIT_DEFAULT,
+  SUBAGENT_LIMIT_MAX,
+  wholeWithin,
+} from "./lifecycleSettings";
 
 /**
  * Settings → Threads → New threads covers the model and permission mode a new thread starts

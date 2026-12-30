@@ -20,7 +20,8 @@ import { useTranslation } from "react-i18next";
 
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
-import { HeldButton, Tip } from "@/components/ui/tooltip";
+import { HeldButton } from "@/components/ui/tips";
+import { Tip } from "@/components/ui/tooltip";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
 import { goalPromptKind, isGoalPromptItem } from "@/features/goals/goalItems";
@@ -32,11 +33,11 @@ import { ReadAloudButton } from "@/features/voice/ReadAloudButton";
 import type { AgentState, PlanStep, ProviderRetry, ThreadSummary } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { useSmoothText } from "@/hooks/use-smooth-text";
-import { agentStateIsActive, glyphForAgentState } from "@/lib/agent";
+import { agentStateIsActive, glyphForAgentState } from "@/lib/agentGlyph";
 import { harnessLabel } from "@/lib/entities";
 import { forkableTurn } from "@/lib/fork";
 import { absoluteTime } from "@/lib/format";
-import { formatDuration } from "@/lib/i18n";
+import { formatDuration } from "@/lib/i18n/durations";
 import { forkThread } from "@/lib/store/appStore";
 import type {
   HarnessSwitchItem,
@@ -47,7 +48,8 @@ import type {
   ToolItem,
   TurnItem,
 } from "@/lib/store/projection";
-import { harnessUpdateWait, isLegacyHookNotice, localizeThreadError } from "@/lib/threadErrors";
+import { harnessUpdateWait, isLegacyHookNotice } from "@/lib/threadErrors";
+import { localizeThreadError } from "@/lib/threadErrorText";
 import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
@@ -284,8 +286,7 @@ function ErrorItemView({
   retryable: boolean;
 }) {
   const { t } = useTranslation("thread");
-  const { t: known } = useTranslation("threadShell");
-  const localized = localizeThreadError(message, hint, known);
+  const localized = localizeThreadError(message, hint, t);
   // A turn waiting for its CLI's update (ADR-227) is not failing: a quiet
   // line, like the other notices in the stream.
   if (harnessUpdateWait(message) !== null) {

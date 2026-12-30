@@ -35,7 +35,8 @@ import { useComposerBox, useComposerEditor } from "@/components/thread/useCompos
 import { FileDropOverlay, useFileDrop } from "@/components/thread/useFileDrop";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { SpotTip, Tip } from "@/components/ui/tooltip";
+import { SpotTip } from "@/components/ui/tips";
+import { Tip } from "@/components/ui/tooltip";
 import { AttachMenu, offersCamera } from "@/features/attachments/AttachMenu";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { newThreadTrayKey } from "@/features/attachments/persistence";
@@ -367,7 +368,7 @@ type EnvMode = "local" | "worktree";
  * offers to start from the local branch instead.
  */
 export function NewThreadView() {
-  const { t } = useTranslation(["dialogs", "common", "composer", "threadShell", "sidebar"]);
+  const { t } = useTranslation(["dialogs", "common", "composer", "threadShell"]);
   const open = useApp((state) => state.ui.newThreadOpen);
   const onStartScreen = useApp((state) => state.ui.route.kind === "inbox");
   const hosts = useApp((state) => state.hosts);
@@ -2142,13 +2143,13 @@ export function NewThreadView() {
           <p className="q-nt-group">
             <Layers2Icon className="q-icon s14 q-tg-ic" strokeWidth={1.5} aria-hidden />
             <span className="min-w-0 truncate">
-              {t("sidebar:groups.draft", { name: draftGroup.name })}
+              {t("dialogs:groups.draft", { name: draftGroup.name })}
             </span>
-            <Tip lazy label={t("sidebar:groups.draftRemove")}>
+            <Tip lazy label={t("dialogs:groups.draftRemove")}>
               <button
                 type="button"
                 className="q-ibtn"
-                aria-label={t("sidebar:groups.draftRemove")}
+                aria-label={t("dialogs:groups.draftRemove")}
                 onClick={() => {
                   if (preset) dropDraftGroup(preset);
                   setGroupDropped(preset);
@@ -2167,7 +2168,7 @@ export function NewThreadView() {
               aria-hidden
             />
             <span className="min-w-0">
-              {t("sidebar:groups.draftSkipped", { name: skippedGroup.name })}
+              {t("dialogs:groups.draftSkipped", { name: skippedGroup.name })}
             </span>
           </p>
         ) : null}

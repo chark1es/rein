@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import type { ThreadSummary, ThreadWait } from "@/gen";
-import { canStopTurn, isTurnRunning } from "./agent";
+import { isTurnRunning } from "./agent";
+import { canStopTurn } from "./agentGlyph";
 
 function summary(overrides: Partial<ThreadSummary>): ThreadSummary {
   return {

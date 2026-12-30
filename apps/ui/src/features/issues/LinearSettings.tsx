@@ -8,7 +8,7 @@ import { SwapLabel } from "@/components/common/SwapLabel";
 import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
 import { useProjects } from "@/features/projects/store";
 import type { LinearAccount, LinearProjectTeam, LinearTeam, Project } from "@/gen";
-import { formatRelativeTime } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { getClient, pushToast } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 

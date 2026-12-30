@@ -301,7 +301,10 @@ first paint stays fast across desktop, phone and `/app/`:
 3. **Keep tiny helpers out of heavy modules.** Never import a 10-line helper from a large page or
    feature file (for example, `gitBadge` from `useIdeSession.ts`, `openMemory` from `MemoryPage.tsx`,
    or `previewPathFromLink` from `htmlPreview.ts`): static imports pull the whole file and its
-   dependencies back into startup. Put shared routes and predicates in small leaf modules.
+   dependencies back into startup. Put shared routes and predicates in small leaf modules. It holds the
+   other way round too: startup loads a module whole, so what only a later screen calls goes in a file
+   beside it (`lib/snoozeChoices.ts` beside `lib/snooze.ts`, `features/memory/changes.ts` beside
+   `store.ts`). What sends, answers, signs out or removes stays where startup has it.
 4. **Never import heavy parsers, editors, viewers or mock fixtures statically on the startup path.**
    Vite emits every chunk's module IDs and static imports into `dist/.vite/bundle-modules.json`, and
    `bun run --cwd apps/ui bundle:check` walks the static startup graph against `forbiddenInStartup`

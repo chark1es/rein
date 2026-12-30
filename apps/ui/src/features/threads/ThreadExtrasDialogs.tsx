@@ -90,7 +90,7 @@ function useThreadProjects(id: string): Project[] {
  * computer and its next turn runs there. Files stay where they are.
  */
 function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
-  const { t } = useTranslation(["sidebar", "common"]);
+  const { t } = useTranslation(["sidebar", "dialogs", "common"]);
   const projects = useThreadProjects(id);
   const [target, setTarget] = useState<string>("");
   const [busy, setBusy] = useState(false);
@@ -132,16 +132,16 @@ function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
         >
           <DialogHeader>
             <DialogTitle>{t("extras.moveTitle")}</DialogTitle>
-            <DialogDescription>{t("extras.moveDescription")}</DialogDescription>
+            <DialogDescription>{t("dialogs:extras.moveDescription")}</DialogDescription>
           </DialogHeader>
           <DialogBody className="gap-3">
             {choices.length === 0 ? (
-              <p className="q-field-note m-0">{t("extras.noOtherProjects")}</p>
+              <p className="q-field-note m-0">{t("dialogs:extras.noOtherProjects")}</p>
             ) : (
               <ChipSelect<string>
                 block
-                label={t("extras.moveTo")}
-                placeholder={t("extras.pickProject")}
+                label={t("dialogs:extras.moveTo")}
+                placeholder={t("dialogs:extras.pickProject")}
                 value={target}
                 options={choices.map((project) => ({
                   value: project.path,
@@ -152,7 +152,7 @@ function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
               />
             )}
             <p className="q-field-note m-0">
-              {thread.chat ? t("extras.moveChatNote") : t("extras.moveNote")}
+              {thread.chat ? t("dialogs:extras.moveChatNote") : t("dialogs:extras.moveNote")}
             </p>
           </DialogBody>
           <DialogFooter>
@@ -160,7 +160,7 @@ function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
               {t("common:cancel")}
             </Button>
             <Button type="submit" disabled={!target || busy}>
-              {t("extras.move")}
+              {t("dialogs:extras.move")}
             </Button>
           </DialogFooter>
         </form>

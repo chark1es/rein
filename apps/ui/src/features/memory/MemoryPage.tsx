@@ -43,6 +43,7 @@ import { goUp } from "@/lib/platform/goBack";
 import { settingsPath } from "@/lib/settings";
 import { navigate } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { loadMoreMemories, setMemoryFilter, setMemoryQuery, setMemoryView } from "./changes";
 import {
   AUTHORS,
   authorLabel,
@@ -62,11 +63,7 @@ import {
   isMemoryOff,
   loadMemories,
   loadMemorySettings,
-  loadMoreMemories,
   type MemoryView,
-  setMemoryFilter,
-  setMemoryQuery,
-  setMemoryView,
   useMemory,
   useMemoryCanWrite,
   useMemoryProjects,

@@ -6,7 +6,8 @@ import { useTranslation } from "react-i18next";
 import type { ToolCall } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { pushToast } from "@/lib/store/appStore";
-import { undoMemorySave, useMemoryCanWrite } from "./store";
+import { undoMemorySave } from "./changes";
+import { useMemoryCanWrite } from "./store";
 
 /** rein's own `memory_remember`, in every harness's spelling. */
 const REMEMBER = /(^|_)rein_+memory_remember$/i;

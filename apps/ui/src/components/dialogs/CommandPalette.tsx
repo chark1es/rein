@@ -90,7 +90,8 @@ import {
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import type { ThreadSummary } from "@/gen";
 import { useMessageSearch } from "@/hooks/use-message-search";
-import { glyphForThread, isTurnRunning } from "@/lib/agent";
+import { isTurnRunning } from "@/lib/agent";
+import { glyphForThread } from "@/lib/agentGlyph";
 import { answerApproval } from "@/lib/answerApproval";
 import { harnessLabel } from "@/lib/entities";
 import { latestForkableTurn } from "@/lib/fork";
@@ -142,7 +143,7 @@ import {
   rememberSearch,
   searchThreads,
   subscribeSearchHistory,
-} from "@/lib/threadSearch";
+} from "@/lib/threadSearchHits";
 
 const NO_TURNS: StreamTurn[] = [];
 

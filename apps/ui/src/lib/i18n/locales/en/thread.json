@@ -100,6 +100,21 @@
       "turn": "Goal · turn {{turn}} of {{cap}}",
       "cleared": "Goal cleared",
       "other": "Goal"
+    },
+    "errors": {
+      "contextTooLarge": "Your message and attachments are too large. Shorten the message, remove attachments, or choose a model with a larger context window.",
+      "contextApproval": "The context is full. Answer or dismiss the pending request before trying again.",
+      "contextBusy": "The context is full. Let background work finish or stop it before trying again.",
+      "routedWithoutModel": "This harness now routes through {{profile}}; choose one of its models.",
+      "routedWithoutModelHint": "Pick a model from the thread's model picker, then send again.",
+      "cronsEnded_one": "The agent's session ended, and the scheduled job (CronCreate or /loop) it kept stopped with it.",
+      "cronsEnded_other": "The agent's session ended, and the {{count, number}} scheduled jobs (CronCreate or /loop) it kept stopped with it.",
+      "cronsEndedCeiling_one": "The agent's idle session was ended after {{hours, number}} hours, and the scheduled job (CronCreate or /loop) it kept stopped with it.",
+      "cronsEndedCeiling_other": "The agent's idle session was ended after {{hours, number}} hours, and the {{count, number}} scheduled jobs (CronCreate or /loop) it kept stopped with it.",
+      "cronsEndedHint": "They lived only in that session. Ask the agent to schedule them again if you still need them.",
+      "harnessUpdating": "{{harness}} is being updated on this computer. This turn starts once the update finishes.",
+      "harnessUpdateTooLong": "The {{harness}} update on this computer is still running, so this turn did not start.",
+      "harnessUpdateTooLongHint": "Send the message again once the update finishes."
     }
   },
   "tool": {

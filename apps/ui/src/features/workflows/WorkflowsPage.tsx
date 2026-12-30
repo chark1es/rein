@@ -47,7 +47,8 @@ import type {
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { formatDateTime, formatDuration, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatDateTime, i18n } from "@/lib/i18n";
+import { formatDuration, formatRelativeTime } from "@/lib/i18n/durations";
 import { goUp } from "@/lib/platform/goBack";
 import { navigate, openThread, useApp } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";

@@ -16,7 +16,7 @@ import { EachComputer, type SettingsComputer } from "@/features/settingsScope/Sc
 import type { VaultItem, VaultStatus, VaultTrustAsk } from "@/gen";
 import { readBootConfig } from "@/lib/client/config";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { formatRelativeTime } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { settingsPath } from "@/lib/settings";
 import { navigate } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";

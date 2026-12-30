@@ -33,7 +33,8 @@ import {
   MenuTrigger,
 } from "@/components/ui/menu";
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
-import { CollapsedLabelTip, Tip, TruncatedText } from "@/components/ui/tooltip";
+import { CollapsedLabelTip, TruncatedText } from "@/components/ui/tips";
+import { Tip } from "@/components/ui/tooltip";
 import {
   OpenInWindowItem,
   useConversationWindowTitle,
@@ -49,11 +50,12 @@ import { useHostSeed } from "@/hooks/use-host-seed";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
-import { glyphForThread, isTurnRunning } from "@/lib/agent";
+import { isTurnRunning } from "@/lib/agent";
+import { glyphForThread } from "@/lib/agentGlyph";
 import { harnessSeed, threadHarnessLabel } from "@/lib/entities";
 import { latestForkableTurn } from "@/lib/fork";
 import { absoluteDateTime } from "@/lib/format";
-import { formatRelativeTime } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { isSettled, isWorking } from "@/lib/inbox";
 import { threadUrl } from "@/lib/router";
 import { forkThread, panelFits, pushToast, setView, useApp } from "@/lib/store/appStore";

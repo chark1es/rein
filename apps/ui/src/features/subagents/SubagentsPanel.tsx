@@ -23,7 +23,7 @@ import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { NativeSubagent, SubagentState, SubagentView, ThreadSummary } from "@/gen";
 import { useKeptScroll } from "@/hooks/use-kept-scroll";
-import { glyphForAgentState } from "@/lib/agent";
+import { glyphForAgentState } from "@/lib/agentGlyph";
 import {
   harnessLabel,
   harnessSeed,

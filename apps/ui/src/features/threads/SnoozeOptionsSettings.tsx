@@ -10,16 +10,15 @@ import { lifecycleResource, snoozePresetsStored } from "@/features/threads/lifec
 import type { SnoozePresetDay, ThreadLifecycleSettings } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { formatDateTime } from "@/lib/i18n";
+import { DEFAULT_SNOOZE_PRESETS, type SnoozePresetSetting } from "@/lib/snooze";
 import {
-  DEFAULT_SNOOZE_PRESETS,
   insertSnoozeOption,
   MAX_SNOOZE_PRESET_MINUTES,
   MAX_SNOOZE_PRESETS,
   orderSnoozeOptions,
   previewSnoozeOptions,
-  type SnoozePresetSetting,
   sameSnoozeOptions,
-} from "@/lib/snooze";
+} from "@/lib/snoozeChoices";
 import { isImeKey } from "@/lib/softwareKeyboard";
 import { cn } from "@/lib/utils";
 

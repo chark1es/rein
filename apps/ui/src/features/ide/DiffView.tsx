@@ -24,7 +24,8 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { EmptyState } from "@/components/common/EmptyState";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
-import { HeldButton, Tip } from "@/components/ui/tooltip";
+import { HeldButton } from "@/components/ui/tips";
+import { Tip } from "@/components/ui/tooltip";
 import type {
   FsDiff,
   FsDiffCommitList,

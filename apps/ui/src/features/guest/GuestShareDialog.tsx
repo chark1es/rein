@@ -16,7 +16,8 @@ import {
 } from "@/components/ui/dialog";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { useNow } from "@/hooks/use-now";
-import { formatDateTime, formatDuration, i18n } from "@/lib/i18n";
+import { formatDateTime, i18n } from "@/lib/i18n";
+import { formatDuration } from "@/lib/i18n/durations";
 import { pushToast, useApp } from "@/lib/store/appStore";
 import {
   closeGuestShare,

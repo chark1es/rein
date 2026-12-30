@@ -10,7 +10,8 @@ import { Tip } from "@/components/ui/tooltip";
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel, hostPlatformLabel, machineSeed } from "@/lib/entities";
 import { hostEnabled } from "@/lib/host-switch";
-import { formatAge, formatRelativeTime } from "@/lib/i18n";
+import { formatAge } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { useApp } from "@/lib/store/appStore";
 
 export function HostsPane() {

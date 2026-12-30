@@ -41,12 +41,12 @@ vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => screenSize.phone }
 import { LayerEditor } from "@/features/instructions/LayerEditor";
 import { setInstructionsRequesterForTests } from "@/features/instructions/store";
 import type { ReinClient } from "@/lib/client/client";
+import { saveMemorySettings } from "./changes";
 import { MemoryPage } from "./MemoryPage";
 import {
   applyMemoryEvent,
   loadMemorySettings,
   resetMemoryStoreForTests,
-  saveMemorySettings,
   setMemoryRequesterForTests,
 } from "./store";
 

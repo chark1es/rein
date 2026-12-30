@@ -40,7 +40,7 @@ import { TerminalPanel } from "@/features/terminal/TerminalPanel";
 import type { FsDiff, FsDiffCommit, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useRootFlag } from "@/hooks/use-root-flag";
-import { glyphForAgentState, glyphForThread } from "@/lib/agent";
+import { glyphForAgentState, glyphForThread } from "@/lib/agentGlyph";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { drafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { machineSeed } from "@/lib/entities";

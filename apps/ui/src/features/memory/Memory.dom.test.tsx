@@ -41,6 +41,7 @@ vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => screenSize.phone }
 vi.mock("@/features/remote/ownDaemon", () => ({ useOwnDaemon: () => null }));
 
 import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
+import { saveMemorySettings } from "./changes";
 import { MemoryPage } from "./MemoryPage";
 import { type MemorySave, MemorySavedRow, memorySave } from "./MemorySavedRow";
 import { MemoryLabsGroup, MemorySettingsForm } from "./MemorySettings";
@@ -49,7 +50,6 @@ import {
   getMemoryState,
   loadMemorySettings,
   resetMemoryStoreForTests,
-  saveMemorySettings,
   setMemoryRequesterForTests,
 } from "./store";
 import { ThreadMemoryPanel } from "./ThreadMemory";

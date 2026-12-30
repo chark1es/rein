@@ -18,7 +18,7 @@ import {
   useSubagentStore,
 } from "@/features/subagents/subagentStore";
 import type { AgentState, HarnessKind } from "@/gen";
-import { glyphForAgentState } from "@/lib/agent";
+import { glyphForAgentState } from "@/lib/agentGlyph";
 import { harnessLabel } from "@/lib/entities";
 import { useApp } from "@/lib/store/appStore";
 import type { DelegatedItem, NativeSubagentItem } from "@/lib/store/projection";

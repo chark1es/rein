@@ -22,6 +22,7 @@ await ensureNamespaces([
   "pullRequests",
   "settings",
   "thread",
+  "library",
 ]);
 
 const ANDROID_USER_AGENT =

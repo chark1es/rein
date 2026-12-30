@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { ThreadSummary, ToolCall } from "@/gen";
-import { glyphForThread } from "@/lib/agent";
+import { glyphForThread } from "@/lib/agentGlyph";
 import { formatCost, formatTokens, toolStatsLabel } from "@/lib/format";
 import { ensureNamespaces, i18n, setLocalePreference } from "@/lib/i18n";
 import { getState, rewindRefusal, store } from "@/lib/store/appStore";

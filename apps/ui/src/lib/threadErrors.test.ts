@@ -1,9 +1,12 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ensureNamespaces, i18n, localePreference, setLocalePreference } from "@/lib/i18n";
-import { harnessUpdateWait, localizeThreadError } from "./threadErrors";
+import { harnessUpdateWait } from "./threadErrors";
+import { localizeThreadError } from "./threadErrorText";
 
-const t = i18n.getFixedT("en", "threadShell");
+await ensureNamespaces(["thread"]);
+
+const t = i18n.getFixedT("en", "thread");
 
 describe("localizeThreadError", () => {
   it("translates a routed thread with no model", () => {
@@ -22,8 +25,8 @@ describe("localizeThreadError", () => {
     const previous = localePreference();
     try {
       await setLocalePreference("es");
-      await ensureNamespaces(["threadShell"]);
-      const es = i18n.getFixedT("es", "threadShell");
+      await ensureNamespaces(["thread"]);
+      const es = i18n.getFixedT("es", "thread");
       for (const [message, key] of [
         [
           "Your message and attachments are too large. Shorten the message, remove attachments, or choose a model with a larger context window.",
@@ -76,8 +79,8 @@ describe("localizeThreadError", () => {
     const previous = localePreference();
     try {
       await setLocalePreference("ja");
-      await ensureNamespaces(["threadShell"]);
-      const ja = i18n.getFixedT("ja", "threadShell");
+      await ensureNamespaces(["thread"]);
+      const ja = i18n.getFixedT("ja", "thread");
       const localized = localizeThreadError(
         "The agent's session ended, and the 2 scheduled jobs (CronCreate or /loop) it kept stopped with it",
         hint,
@@ -133,8 +136,8 @@ describe("a turn waiting for its CLI's update (ADR-227)", () => {
     try {
       for (const locale of ["ja", "es", "zh-CN"] as const) {
         await setLocalePreference(locale);
-        await ensureNamespaces(["threadShell"]);
-        const local = i18n.getFixedT(locale, "threadShell");
+        await ensureNamespaces(["thread"]);
+        const local = i18n.getFixedT(locale, "thread");
         const shown = localizeThreadError(waiting, null, local);
         expect(shown.message).toBe(
           local("turn.errors.harnessUpdating", { harness: "Claude Code" }),

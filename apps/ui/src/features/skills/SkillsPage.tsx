@@ -26,7 +26,8 @@ import type { SkillConflict, SkillDuplicate, SkillInventory, SkillPlace, SkillTw
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { HARNESS_LABELS } from "@/lib/entities";
-import { formatList, formatRelativeTime } from "@/lib/i18n";
+import { formatList } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { useRemote } from "../remote/remoteStore";

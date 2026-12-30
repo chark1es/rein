@@ -57,7 +57,8 @@ import {
   SkeletonText,
 } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
-import { HeldButton, Tip } from "@/components/ui/tooltip";
+import { HeldButton } from "@/components/ui/tips";
+import { Tip } from "@/components/ui/tooltip";
 import { PrActions } from "@/features/forge/actions/PrActions";
 import { hasNoActions, PANEL_ACTIONS } from "@/features/forge/actions/plan";
 import { PrArtifacts } from "@/features/forge/artifacts";
@@ -196,11 +197,12 @@ import type {
 import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
 import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
-import { glyphForThread } from "@/lib/agent";
+import { glyphForThread } from "@/lib/agentGlyph";
 import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { userSeed } from "@/lib/entities";
-import { formatAge, formatList, formatNumber, formatRelativeTime } from "@/lib/i18n";
+import { formatAge, formatList, formatNumber } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { trimMessage } from "@/lib/messageText";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { formDrafts } from "@/lib/sideDrafts";

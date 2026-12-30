@@ -36,7 +36,8 @@ import type {
   SkillSummary,
 } from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
-import { formatDateTime, formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatDateTime, formatList, formatNumber, i18n } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { cn } from "@/lib/utils";
 import { homePath, placeLabel } from "./labels";
 import { parseSkillsShInput } from "./skillsSh";

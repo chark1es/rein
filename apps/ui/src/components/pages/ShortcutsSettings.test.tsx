@@ -10,7 +10,7 @@ import { stubPopupApis } from "@/test/popups";
 
 import { SettingsPage } from "./SettingsPage";
 
-await ensureNamespaces(["settings", "commands", "thread"]);
+await ensureNamespaces(["settings", "commands", "thread", "library"]);
 
 afterEach(async () => {
   cleanup();

@@ -33,17 +33,11 @@ import { formatDateTime, formatNumber } from "@/lib/i18n";
 import { settingsPath } from "@/lib/settings";
 import { connectedMachines, navigate, pushToast, useApp } from "@/lib/store/appStore";
 import { AutoMemoryField, AutoMemoryQuestion } from "./AutoMemoryPrompt";
+import { memorySettingsResource, type ScopedMemorySettings, setMemoryEnabled } from "./changes";
 import { storageSize } from "./labels";
 import { MemoryTransferRows } from "./MemoryTransfer";
 import { openMemory } from "./routes";
-import {
-  loadMemorySettings,
-  memorySettingsResource,
-  type ScopedMemorySettings,
-  sendMemoryTo,
-  setMemoryEnabled,
-  useMemory,
-} from "./store";
+import { loadMemorySettings, sendMemoryTo, useMemory } from "./store";
 
 const CORE_BUDGETS = [400, 800, 1200, 2000];
 const RELEVANT_BUDGETS = [500, 1000, 1500, 3000];

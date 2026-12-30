@@ -30,23 +30,21 @@ import { errorWords, toProtoError } from "@/lib/client/errors";
 import { harnessLabel } from "@/lib/entities";
 import { formatAge, formatDateTime } from "@/lib/i18n";
 import { navigate, pushToast } from "@/lib/store/appStore";
-import { awaitsAcceptance, kindLabel, originLabel, scopeLabel } from "./labels";
-import { MemoryEditor } from "./MemoryEditor";
-import { closeMemory, openMemory } from "./routes";
 import {
   acceptMemory,
   deleteMemory,
   keepConflictSide,
   loadDeliveries,
-  loadMemory,
   loadRevisions,
   reviewMemory,
   setMemoryArchived,
   setMemoryPinned,
   startThreadsFresh,
-  useMemory,
-  useMemoryCanWrite,
-} from "./store";
+} from "./changes";
+import { awaitsAcceptance, kindLabel, originLabel, scopeLabel } from "./labels";
+import { MemoryEditor } from "./MemoryEditor";
+import { closeMemory, openMemory } from "./routes";
+import { loadMemory, useMemory, useMemoryCanWrite } from "./store";
 
 /** One memory, pushed in the main area in place of the list. */
 export function MemoryDetail({ id }: { id: string }) {

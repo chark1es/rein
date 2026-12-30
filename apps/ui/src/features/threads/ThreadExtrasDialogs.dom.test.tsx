@@ -28,7 +28,7 @@ vi.mock("./extras", async (importOriginal) => ({
 import { openMoveThread } from "./extras";
 import { ThreadExtrasDialogs } from "./ThreadExtrasDialogs";
 
-await ensureNamespaces(["thread"]);
+await ensureNamespaces(["thread", "dialogs"]);
 
 beforeAll(() => {
   // Radix's select expects pointer-capture APIs jsdom lacks.
