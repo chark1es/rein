@@ -852,6 +852,22 @@ describe("what the panel sends is what it shows", () => {
       await changed();
     }
 
+    it("does not generate for a new whole-file warning that arrived during the press", async () => {
+      await without({});
+      const generate = button("Generate");
+      expect(generate.disabled).toBe(false);
+      fireEvent.keyDown(generate, { key: " " });
+      now = { ...now, unstaged: list("src/widget.ts") };
+      await changed();
+      await screen.findByText(/1 chosen file is partly staged/);
+      expect(generate.disabled).toBe(false);
+      fireEvent.keyUp(generate, { key: " " });
+      fireEvent.click(generate);
+      expect(sent("generate_git_commit_message")).toEqual([]);
+      fireEvent.click(generate);
+      await waitFor(() => expect(sent("generate_git_commit_message")).toHaveLength(1));
+    });
+
     it("stays out of the staged files, which are all there", async () => {
       await without({ untracked: cut("a.txt") });
       await screen.findByText("a.txt");

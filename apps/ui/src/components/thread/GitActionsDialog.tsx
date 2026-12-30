@@ -857,7 +857,7 @@ export function GitActionsDialog({
                 <button
                   type="button"
                   className="q-btn ghost"
-                  onClick={() => void generate()}
+                  {...press.button(asked, { onClick: () => void generate() })}
                   // It would describe what is checked out by now, and send that to a model.
                   disabled={
                     generating ||
@@ -1332,7 +1332,9 @@ export function CreatePullRequestDialog({
               <button
                 type="button"
                 className="q-btn ghost"
-                onClick={() => void generate()}
+                {...press.button(JSON.stringify([placeKey(status), base, prBase?.remote, moved]), {
+                  onClick: () => void generate(),
+                })}
                 // It would describe what is checked out by now, and send that to a model.
                 disabled={generating || busy || moved !== null || !status?.branch}
               >
