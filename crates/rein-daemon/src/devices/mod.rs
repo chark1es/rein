@@ -164,6 +164,7 @@ impl Aim {
 
 /// One queued input and where its answer goes.
 struct InputJob {
+    permission: Option<crate::server::Permission>,
     input: DeviceInput,
     origin: InputOrigin,
     aim: Aim,
@@ -1173,6 +1174,7 @@ impl DeviceService {
     /// wait (a listing, a tool) and before every command, so turning a
     /// switch off stops whatever had not run yet.
     fn require_allowed(&self, origin: InputOrigin) -> Result<(), ProtoError> {
+        crate::server::check_effect()?;
         let settings = self.settings();
         if !settings.enabled {
             Err(turned_off())
@@ -2440,6 +2442,7 @@ impl DeviceService {
         let (done, answer) = oneshot::channel();
         let queued = aim.and_then(|aim| {
             let job = InputJob {
+                permission: crate::server::current_permission(),
                 input,
                 origin,
                 aim,
@@ -2497,7 +2500,11 @@ impl DeviceService {
         loop {
             match tokio::time::timeout(INPUT_IDLE, queue.recv()).await {
                 Ok(Some(job)) => {
-                    let result = self.run_input(&id, &job.input, job.origin, &job.aim).await;
+                    let result = crate::server::checked_task(
+                        job.permission,
+                        self.run_input(&id, &job.input, job.origin, &job.aim),
+                    )
+                    .await;
                     let _ = job.done.send(result);
                 }
                 Ok(None) => return,

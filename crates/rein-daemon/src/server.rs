@@ -1527,9 +1527,22 @@ pub(crate) fn check_effect() -> Result<(), ProtoError> {
         .unwrap_or(Ok(()))
 }
 
+/// Preserve the caller of each item in an ordered input queue.
+pub(crate) fn current_permission() -> Option<Permission> {
+    REQUEST_PERMISSION.try_with(Clone::clone).ok().flatten()
+}
+
+fn spawn_checked(work: impl Future<Output = ()> + Send + 'static) {
+    tokio::spawn(checked_task(current_permission(), async move {
+        if check_effect().is_ok() {
+            work.await;
+        }
+    }));
+}
+
 /// Carry the initiating request across a blocking-pool handoff.
 pub(crate) fn checked_worker<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
-    let permission = REQUEST_PERMISSION.try_with(Clone::clone).ok().flatten();
+    let permission = current_permission();
     move || REQUEST_PERMISSION.sync_scope(permission, work)
 }
 
@@ -1623,22 +1636,22 @@ impl Outbound {
         }
     }
 
-    /// A paired reply can be discarded after it enters the writer queue if
-    /// its client was replaced. Start streaming only once the writer accepted
+    /// A guarded reply can be discarded in the writer queue if its client
+    /// was replaced or permission was revoked. Start streaming only once the writer accepted
     /// the reply. Plain sockets keep their existing FIFO ordering.
     pub(crate) async fn announce_stream(mut self, tx: &mpsc::Sender<Self>) -> bool {
         let Self::Reply {
-            paired: Some(sender),
-            written,
-            ..
+            paired, written, ..
         } = &mut self
         else {
             return tx.send(self).await.is_ok();
         };
-        let owner = sender.as_ref().clone();
+        let owner = paired.as_deref().cloned();
         let (sent, accepted) = oneshot::channel();
         *written = Some(sent);
-        tx.send(self).await.is_ok() && accepted.await.is_ok() && owner.check_engine().is_ok()
+        tx.send(self).await.is_ok()
+            && accepted.await.is_ok()
+            && owner.is_none_or(|s| s.check_engine().is_ok())
     }
 }
 
@@ -2012,7 +2025,7 @@ async fn create_thread_for_client(
     let manager = Arc::clone(&state.manager);
     let task_state = state.clone();
     let task_origin = origin.clone();
-    let permission = REQUEST_PERMISSION.try_with(Clone::clone).ok().flatten();
+    let permission = current_permission();
     let outcome = state
         .thread_starts
         .run(
@@ -2774,61 +2787,70 @@ impl Connection {
             return self.after_saves(id, text.len(), body);
         }
 
-        // A dev-server watch waits for a scan, and a tunnel for a dial
-        // (ADR-158); answer them from their own task.
-        if handlers::local_servers::defers_reply(&body) {
-            handlers::local_servers::spawn_deferred(
-                id,
-                body,
-                handlers::local_servers::Deferred {
-                    service: Arc::clone(&self.state.local_servers),
-                    devices: Arc::clone(&self.state.devices),
-                    origin: self.origin.clone(),
-                    servers: Arc::clone(&self.local_servers),
-                    replies: self.replies(),
-                    frame_limit: self.frame_limit(),
-                    audit: {
-                        let state = self.state.clone();
-                        let origin = self.origin.clone();
-                        Arc::new(move |action: &str, metadata: serde_json::Value| {
-                            record_audit(&state, &origin, action, None, None, metadata);
-                        })
-                    },
-                },
-            );
-            return None;
-        }
-
-        // Device tools can take seconds (ADR-153); answer from their own task.
-        if handlers::devices::defers_reply(&body) {
-            handlers::devices::spawn_deferred(
-                id,
-                body,
-                handlers::devices::Deferred {
-                    state: self.state.clone(),
-                    origin: self.origin.clone(),
-                    watches: Arc::clone(&self.devices),
-                    replies: self.replies(),
-                    frame_limit: self.frame_limit(),
-                },
-            );
-            return None;
-        }
-
-        // A browser takes seconds to start and a page to answer (ADR-283).
-        // Inputs join their tab's queue here, in the order they came.
-        if handlers::server_browser::defers_reply(&body) {
-            handlers::server_browser::spawn_deferred(
-                id,
-                body,
-                handlers::server_browser::Deferred {
-                    state: self.state.clone(),
-                    origin: self.origin.clone(),
-                    connection: self.browser_connection,
-                    replies: self.replies(),
-                    frame_limit: self.frame_limit(),
-                },
-            );
+        // Watch registration and input queue insertion are synchronous to
+        // preserve arrival order. Each item carries the initiating grant.
+        if handlers::local_servers::defers_reply(&body)
+            || handlers::devices::defers_reply(&body)
+            || handlers::server_browser::defers_reply(&body)
+        {
+            let gate = match reads::Gate::new(self, &body) {
+                Ok(gate) => gate,
+                Err(error) => return Some(refused(timer, id, error)),
+            };
+            REQUEST_PERMISSION.sync_scope(gate.permission(), || {
+                // A dev-server watch waits for a scan, and a tunnel for a dial
+                // (ADR-158); answer them from their own task.
+                if handlers::local_servers::defers_reply(&body) {
+                    handlers::local_servers::spawn_deferred(
+                        id,
+                        body,
+                        handlers::local_servers::Deferred {
+                            service: Arc::clone(&self.state.local_servers),
+                            devices: Arc::clone(&self.state.devices),
+                            origin: self.origin.clone(),
+                            servers: Arc::clone(&self.local_servers),
+                            replies: self.replies(),
+                            frame_limit: self.frame_limit(),
+                            audit: {
+                                let state = self.state.clone();
+                                let origin = self.origin.clone();
+                                Arc::new(move |action: &str, metadata: serde_json::Value| {
+                                    record_audit(&state, &origin, action, None, None, metadata);
+                                })
+                            },
+                        },
+                    );
+                }
+                // Device tools can take seconds (ADR-153); answer from their own task.
+                else if handlers::devices::defers_reply(&body) {
+                    handlers::devices::spawn_deferred(
+                        id,
+                        body,
+                        handlers::devices::Deferred {
+                            state: self.state.clone(),
+                            origin: self.origin.clone(),
+                            watches: Arc::clone(&self.devices),
+                            replies: self.replies(),
+                            frame_limit: self.frame_limit(),
+                        },
+                    );
+                }
+                // A browser takes seconds to start and a page to answer (ADR-283).
+                // Inputs join their tab's queue here, in the order they came.
+                else {
+                    handlers::server_browser::spawn_deferred(
+                        id,
+                        body,
+                        handlers::server_browser::Deferred {
+                            state: self.state.clone(),
+                            origin: self.origin.clone(),
+                            connection: self.browser_connection,
+                            replies: self.replies(),
+                            frame_limit: self.frame_limit(),
+                        },
+                    );
+                }
+            });
             return None;
         }
 
@@ -4472,7 +4494,7 @@ impl ReplySender {
     }
 
     fn reply(&self, text: String) -> Outbound {
-        Self::message(self.paired.clone(), text, false)
+        Self::message(self.paired.clone(), text, false).guarded(current_permission())
     }
 
     async fn send(&self, text: String) -> Result<(), mpsc::error::SendError<Outbound>> {
@@ -8486,6 +8508,20 @@ mod tests {
                 .after_saves(35, usize::MAX, &request, &gate)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_stream_task_rechecks_the_caller_before_it_starts() {
+        let (started, waiting) = oneshot::channel();
+        let grant =
+            Permission::new(|| Err(ProtoError::plain(ProtoErrorCode::Forbidden, "revoked")));
+        checked_task(Some(grant), async {
+            spawn_checked(async move {
+                let _ = started.send(());
+            });
+        })
+        .await;
+        assert!(waiting.await.is_err());
     }
 
     #[tokio::test]
