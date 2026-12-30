@@ -13,7 +13,9 @@ rein connects to all your computers at the same time and lists their threads in 
 
 A computer is left out when its host is switched off under Settings → Hosts (that applies to
 every device on the account), when you removed it on this device, or when this device is not
-paired with it yet (Settings → Hosts shows how to pair). The desktop never reaches its own daemon
+paired with it yet (Settings → Hosts shows how to pair). Switching a computer off only disconnects
+it: its saved threads, and what you wrote for it and did not send, stay on each device and are
+there when it is back on (ADR-321). The desktop never reaches its own daemon
 a second time through the relay.
 
 ## Whose daemon it is

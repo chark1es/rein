@@ -22854,3 +22854,93 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
 - A comment kept until reload is also lost when another tab stores a change to a review, as any setting
   storage refused is.
 - The forges' own trimming of a review's text, and a guest's, are the daemon's and stay as they are.
+
+## ADR-321: What the app keeps names whose it is, and every late step checks that
+
+**Status:** accepted. Extends ADR-069, ADR-093, ADR-094, ADR-297, ADR-309 and ADR-315.
+
+### Context
+
+The app keeps threads, images, unsent words and settings on the device, for several computers, accounts, windows
+and the demo. A review found nine places where a step that came late asked what is selected now, instead of whose
+the data is. A tab that reconnected saved its threads under the computer another tab had picked. An old account's
+list of computers deleted the next account's threads. A computer switched off from another device lost its unsaved
+edits. A reply waiting for a direct pairing went to the computer paired in its place.
+
+### Decision
+
+**Everything kept names the identity it belongs to (account, computer's pinned identity, journal) from the
+connection or the press it came from, never from what is selected now. Every late step checks that identity inside
+its own transaction.**
+
+- **A connection says which computer it is.** Its threads are saved under the computer it dials and the journal its
+  hello named. The record of the computer in use, which all tabs share, only says where a new tab starts.
+- **The account's list of computers counts for the account that was asked.** The question notes the generation of
+  each database, and pruning compares it inside its own transaction.
+- **A switched-off computer is disconnected, and its threads and unsent work stay.** Only Remove on this device
+  deletes them.
+- **A waiting reply carries the pinned key and the journal it was written for.** Anywhere else it stays as Not
+  sent. On a pinned pairing, not knowing counts as a no, so a reply an older build kept without either is offered
+  too, unless the daemon's own id matches. Retry is for the computer the person looks at.
+- **A reply that goes by itself to a daemon without message ids is claimed first.** The claim is a row in the
+  database for unsaved work, written in one transaction, so one window has it. It outlives a crash and stays after
+  the answer, as another window can still hold the reply. If a claim cannot be stored within five seconds, the
+  reply is Not sent. A press that sends at once needs none if its stored copy could be marked as on its way. Newer
+  daemons answer a repeat with the first answer, so nothing changes for them.
+- **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
+  start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
+  written over is put back first.
+- **What was dropped stays dropped.** Dropping what came from a computer leaves a mark. A write that waited reads
+  it in its own transaction and stores the person's words alone, until a hello names that computer again.
+- **Every kind of unsent words is offered**, also with no computer connected. That includes the replies, drafts
+  and answers for a direct pairing that another one replaced.
+- **An edit whose file proves to be a secret one is removed at that moment**, whichever window wrote it.
+
+### What is kept, whose it is, what hides it, what deletes it
+
+"Out of reach" means that the computer refuses this device, left the account, or had its pairing replaced. "Offered"
+means listed under **n unsent** there. "A month" is 30 days unchanged.
+
+| Kind | Whose | Hidden by | Deleted by |
+| --- | --- | --- | --- |
+| Saved threads and lists (`rein-thread-cache`) | pinned identity and journal | a refusal | sign-out, Remove, replacing the pairing, leaving the account, 7 days of refusal, a month unused, the size limit |
+| Chat images (`rein-image-cache`) | journal | as their threads | with their threads, the size limit |
+| Unsaved edits, review comments (`rein-kept-work`) | pinned identity and journal | a refusal, leaving; the words are offered | save, close or send; sign-out, Remove, replacing the pairing, a month. What came from the computer goes with its threads |
+| Marks and claims in that database | pinned identity; the reply's id | never shown | sign-out; a mark with the next hello, a claim after a month |
+| Waiting and unsent replies (`heldReplies`) | computer, pinned identity, journal | out of reach; offered | the daemon's answer, Discard, a month (not during a refusal) |
+| Drafts, their files and chips (`draft.v2`, `attachments`, `composer-refs`) | host name, then thread or folder | out of reach; the text is offered | sending, clearing, a month (not during a refusal). Sign-out drops the files' bytes |
+| Stashed prompts (`prompt-stash`) | host name, then thread or folder | out of reach; offered | bringing one back, Discard |
+| Answers and queued edits (`approval-draft`, `queued-edit`) | host name and thread | out of reach; offered | the answer or save, Discard, a month (not during a refusal) |
+| Forms about a thread (`form-draft`) | host name and thread; a new name, the thread alone | out of reach; offered, but for a new name | sending, Discard, a month (not during a refusal) |
+| A start without an answer (`pendingStart`) | host name and folder | its draft closed | the answer; when read after a day |
+| Group changes that wait (`threadGroups.pending`) | computer and pinned identity | another pairing | the computer's answer, a month |
+| Forge comments, started reviews (`forge-comment`, `forge-sent`, `pr-reviews`, `form-draft`) | forge account | another account | posting, Discard, removing the account, a month (reviews: the newest 50) |
+| Review guides (`pr-guides`) | computer and forge account | another computer or account | the newest 20 are kept |
+| Computers of the account (`remote.computers`, `.active`, `.tickets`, `machines.removed`) | account | signed out | sign-out, Remove |
+| Checked and switched-off computers (`remote.verified`, `.switched-off`) | computer's id | never shown | Remove or a revoked device; the account's next list |
+| Computers out of reach (`refused.computers`) | pinned identity | no words left | an accepted connection, sign-out (the account's), a month after leaving |
+| Home screen widgets (`homeWidgets`) | computer | never | Remove, sign-out, switching it off, a month without hearing from it |
+| Recent searches (`threadSearchHistory`) | account | never | sign-out, the newest 8 are kept |
+| Notices and alerts (`devices.seenAt`, `push.*`, `loadNotice.hidden`) | account; device; computer | never shown | sign-out for `push.*`; else when over |
+| Credentials, pairing, SSH keys (the system's secret store, or `rein-secrets`) | account; pairing; SSH computer | never shown | sign-out; replacing or removing that one |
+| Choices for a computer or thread (`machines.*`, `projects.machine`, `pr-accounts`, `pr-routes`, `chat.prompt*`, `chat.toolCalls.threads`, `threadGroups.closed`, `newThread.workspace`) | computer, host name, thread or group | its computer is not there | the person changes it |
+| Settings of the app (theme, language, layout, shortcuts, chat, models, voice, updates, pull request views and viewed files, browser) | this device | never | the person changes them |
+| The demo's copies of all this | the demo | outside the demo | leaving it |
+
+The pass over the table found three more:
+
+- **Recent searches had no owner.** The next account was offered the last one's. Signing out clears them now.
+- **Waiting group changes named a pairing only as `local`.** They carry its pinned identity now.
+- **Drafts and their neighbours are kept by the host's name, and a name is no identity.** Two computers can share
+  one. Drafts of an existing thread are safe, as its id is unique. The draft or stash of a new thread in a folder
+  shows on any computer with that name, also after another account signed in. Moving six kinds of words to a new key,
+  with older builds still reading the old one, is a change of its own. **This one is open.**
+
+### Consequences
+
+- With an older daemon, a reply whose app died between the claim and the send is shown as May have been delivered,
+  though it never left.
+- The demo starts in the system's language and theme, as it no longer sees the real session's.
+- Signing out leaves drafts, stashed prompts, replies and forge comments on the device, as before. They are the
+  person's words. Review guides stay as well.
+- Replacing a direct pairing still deletes unsaved edits of its computer, as PRIVACY.md says.
