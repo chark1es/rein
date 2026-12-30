@@ -8489,6 +8489,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blocking_writer_loses_permission_after_it_has_been_dispatched() {
+        let (root, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let key = [81; 32];
+        let mut settings = state.worktree_settings.get();
+        let before = settings.branch_prefix.clone();
+        settings.branch_prefix = "revoked/".into();
+        let body = ClientRequest::SetWorktreeSettings {
+            settings: settings.clone(),
+        };
+        state
+            .devices
+            .insert_scoped("revoked", key, vec![body.required_scope()])
+            .unwrap();
+        conn.origin = SessionOrigin::secure(key);
+        let gate = reads::Gate::new(&conn, &body).unwrap();
+        gate.ready().await.unwrap();
+        let workspace = state
+            .fs
+            .allow_root(root.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let worker = checked_task(gate.permission(), async {
+            let fs = state.fs.clone();
+            checked_worker(move || {
+                fs.write_checked(&workspace, "revoked.txt", "private", None, None, None)
+            })
+        })
+        .await;
+        state.devices.remove_key(&key).1.unwrap();
+        assert!(matches!(
+            tokio::task::spawn_blocking(worker).await.unwrap(),
+            Err(FsError::Forbidden(_))
+        ));
+        assert!(!root.path().join("revoked.txt").exists());
+        let saved = checked_task(gate.permission(), async {
+            state
+                .worktree_settings
+                .set_in_order(state.worktree_settings.ticket(), settings)
+        })
+        .await;
+        assert!(saved.is_err());
+        assert_eq!(state.worktree_settings.get().branch_prefix, before);
+    }
+
+    #[tokio::test]
     async fn a_worktree_request_waiting_on_save_loses_its_device_rights() {
         let (_data, state, _) = replay_fixture().await;
         let (mut connection, mut rx) = replay_connection(&state, 4);

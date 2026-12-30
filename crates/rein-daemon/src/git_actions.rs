@@ -904,7 +904,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, GitActionError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(work)
+    tokio::task::spawn_blocking(crate::server::checked_worker(work))
         .await
         .map_err(|error| GitActionError::Local(format!("git action task failed: {error}")))?
 }
@@ -1115,6 +1115,7 @@ fn git_write_output(
         let limit = budget.left()?.min(retry.remaining());
         let mut command = git::command_in(workspace);
         command.args(args);
+        crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
         let output = git::run_long_write_with_input(
             &mut command,
             input,

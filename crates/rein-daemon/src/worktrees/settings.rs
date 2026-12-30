@@ -180,6 +180,7 @@ impl WorktreeSettingsStore {
         }
         let settings = normalize(settings)?;
         self.managed.check(&settings)?;
+        crate::server::check_effect().map_err(|e| e.message)?;
         if !self.path.as_os_str().is_empty() {
             let bytes = self
                 .managed

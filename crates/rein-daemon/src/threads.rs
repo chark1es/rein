@@ -10829,11 +10829,15 @@ impl ThreadManager {
             // finds it. Nothing holds the map while waiting on a record, so
             // taking the map under the record cannot deadlock. A failed append
             // takes the handle out again.
-            self.inner
-                .threads
-                .lock()
-                .await
-                .insert(thread_id.as_str().to_owned(), handle.clone());
+            {
+                let mut threads = self.inner.threads.lock().await;
+                if let Err(error) = crate::server::check_effect() {
+                    drop(threads);
+                    record.abandon_unwritten(&self.inner.options.settings, self.now());
+                    return Err(ManagerError::Conflict(error.message));
+                }
+                threads.insert(thread_id.as_str().to_owned(), handle.clone());
+            }
             // The new thread's first message and its undelivered marker are one
             // commit: a thread whose row exists without either would be a
             // conversation with a turn nothing can ever deliver.

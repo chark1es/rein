@@ -114,7 +114,7 @@ impl ForgeService {
         check_pins(&stack, base_branch, pins, true)?;
         let (checkout, remote, pin) = self.stack_checkout(projects, repo).await?;
         let plan = plan(&stack, read.merged_heads);
-        let done = tokio::task::spawn_blocking(move || {
+        let done = tokio::task::spawn_blocking(crate::server::checked_worker(move || {
             rebase::restack(
                 &checkout,
                 &remote,
@@ -122,7 +122,7 @@ impl ForgeService {
                 &plan,
                 Deadline::after(RESTACK_BUDGET),
             )
-        })
+        }))
         .await
         .map_err(|error| ForgeServiceError::Local(format!("the restack failed: {error}")))??;
 
