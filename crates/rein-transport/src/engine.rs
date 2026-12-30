@@ -759,10 +759,12 @@ impl TransportEngine {
                 // A losing ticketless dial, or a refusal of a ticket already
                 // rotated by a sibling Welcome, affects only that path. A
                 // stale snapshot can be retried if the engine has advanced
-                // since Open. Otherwise abandon the incompatible session.
+                // since Open. Busy says nothing about the ticket's validity:
+                // keep it and retry this path with the usual backoff.
                 let current = self.ticket.map(|t| t.token);
                 let refused_current = self.paths.get(&path).is_some_and(|p| {
-                    p.open_token.is_some()
+                    parsed != Some(RejectReason::Busy)
+                        && p.open_token.is_some()
                         && p.open_token == current
                         && (parsed != Some(RejectReason::PositionMismatch)
                             || p.open_positions == self.session.resume_state())

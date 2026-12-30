@@ -60,15 +60,17 @@ offset  size  field
 `Reject` carries one byte from `RejectReason` (`not paired`, `revoked`,
 `bad handshake`, `unsupported version`, `session expired`, `resume positions
 incompatible`, `busy`) and is sent in the clear. It never contains peer-controlled
-text. A rejection is unauthenticated, so it cannot by itself prove a removal
-or justify irreversible deletion of local data. `session expired` (byte 5) is
+text. A rejection is unauthenticated. An access refusal, including `revoked`,
+hides the computer's saved threads and images in the app. The refusal itself
+never deletes them (ADR-297). `session expired` (byte 5) is
 the answer to a resume ticket the daemon no longer honours; it is sent only
 after the handshake authenticated an allowed device, and an older client reads
 it as a generic rejection. Byte 6 signals a position mismatch and is sent
 only to engines that explicitly requested a continuing resume. Byte 7 means
 `busy` when this device has no pending open slot that can be freed.
-The client can retry. Older engines treat it as a generic path rejection
-and retry, starting a fresh session if the current ticket was refused.
+The client keeps its ticket and retries. Older engines treat it as a generic
+path rejection and retry, starting a fresh session if the current ticket
+was refused.
 An older daemon may still answer `bad handshake` (byte 3) at that limit.
 
 A record body is a Noise transport message. Its plaintext is:
@@ -466,11 +468,14 @@ Rules:
   wait in an overflow queue (1024 frames / 8 MiB, `max_queued_*`) and enter
   the window in order as acknowledgements free it; a send beyond that is
   refused with backpressure.
-- **A refused current resume ends the session.** A losing ticketless dial,
-  an already replaced ticket or a position mismatch overtaken by local
-  progress only fails that path. For a refusal of the current state, `revoked` and `unsupported version` keep their
-  words, anything else closes with `session expired`. An older daemon drops
-  the socket after reading the stale `Open` instead of rejecting; two such
+- **The client keeps its ticket on `busy`.** An established session retries
+  that path with backoff. Before
+  the first Welcome, if every path failed, the next attempt can present the
+  saved ticket again. A losing ticketless dial, an already replaced ticket
+  or a position mismatch overtaken by local progress only fails that path.
+  For other refusals of the current state, `revoked` and `unsupported version`
+  keep their words and the rest close with `session expired`. An older daemon
+  drops the socket after reading the stale `Open`. Two such
   closes are treated the same, counting only a path whose own `Open` carried
   the ticket, while no other path carries the session, and never a relay
   restart. The browser transport then starts a fresh session in place, without
