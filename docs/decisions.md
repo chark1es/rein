@@ -22152,16 +22152,23 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
 
 ### Decision
 
-- **What a press starts belongs to the text it was pressed on.** A send carries the chips there when
-  its file check ends, as before, until the person writes on. From then a chip added belongs to the
-  next message. A recording is for the draft or the queued message that had the box. If another text
+- **From the message box, the approve and deny shortcuts work only if nothing has been in it since
+  its thread was opened, and nobody was in it at that moment.** This is ADR-295's rule, kept by the
+  box itself instead of by each way to change it, so undo, recall, another window, a file or a chip
+  cannot be forgotten.
+- **What a press starts belongs to the text it was pressed on,** and to its computer, which is named
+  before anything waits. A send carries the chips there when its file check ends, as before, until
+  the draft is written again, even with the same words. From then a chip added belongs to the next
+  message. A `/goal` that has to go as a message goes with nothing beside it. A recording is for the draft or the queued message that had the box. If another text
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
 - **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
   leaving and coming back cannot save twice. Newer words stay in the box.
-- **Typed words that an answer leaves out go to the message box.** Skip, or a suggestion picked over
-  typed words, sends the answer and hands the words back once it is confirmed. A plan's feedback is
-  not handed back after **Approve plan**: it was about a plan that is settled.
+- **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
+  `answerApproval`, which notes the words the answer carried. Once the approval is resolved the
+  others are handed back. A lost reply decides nothing, so until then they stay on the card. A plan's
+  feedback is not handed back after **Approve plan**: it was about a plan that is settled. Denied
+  from the keyboard, a plan takes its feedback along as **Keep planning** does.
 - **A menu owns plain keys only.** With a modifier, arrows select text, Tab moves on and Enter is a
   send chord. `Alt+Enter` sends nothing anywhere.
 - **Text that only looks like a trigger opens nothing:** Markdown code, a finished `file:line`, a
@@ -22170,7 +22177,10 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
 - **Undo is the browser's first.** rein remembers each draft's edits in memory and steps in only when
   the key changed nothing. Replacing the native undo would have meant owning every platform's
   grouping, menus and input methods. A history whose last text is not the box's is not used, which is
-  also what keeps a sent message from coming back.
+  also what keeps a sent message from coming back. It holds words that were deleted, so leaving the account
+  or removing any computer forgets all of it. Drafts themselves stay, as before.
+- **AltGr is never part of a shortcut.** Windows reports it as Ctrl+Alt, so AltGr+Enter was Start in
+  background. A Mac is left out, because Firefox answers the same question for its Option key.
 - **A copy that failed says so.** Without the clipboard API, or refused by it, the browser's copy
   command is tried first.
 

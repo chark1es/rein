@@ -471,8 +471,9 @@ is kept on this device until the card is answered, so closing the phone's sheet,
 opening another thread or a reload loses nothing; tapping a suggestion keeps your
 own words, and unpicking it brings them back. If the turn ends before anyone
 answers, your words join the thread's draft (ADR-260), and so do typed words
-that your answer left out, after **Skip** or a suggestion you picked instead
-(ADR-310). A subagent's question or
+that your answer left out, after **Skip** or a suggestion you picked instead,
+from the card, a shortcut or the command palette (ADR-310). They stay on the card
+until the answer is certain, also when its reply is lost. A subagent's question or
 plan asks on the parent's card, naming the subagent. OpenCode's questions use
 the same card ([opencode.md](opencode.md#questions)).
 

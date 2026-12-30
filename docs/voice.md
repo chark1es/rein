@@ -20,6 +20,7 @@ text model, that provider receives the transcript.
   lands in a draft you are not looking at.
 - Opening or closing a queued message for editing does not stop a recording. The words were for the
   text that had the box then, so they join the thread's draft, never the message in the box now.
+  A recording sent again with **Try again** or the microphone still belongs to that text.
 - `Esc` in a dialog over the composer closes that dialog, and the recording goes on. The words take
   the caret to the box only if you are not using another field by then.
 - Words get a space on either side where they would run together, but not in Japanese, Chinese or

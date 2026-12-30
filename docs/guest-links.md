@@ -78,7 +78,8 @@ a command's output. Tool output is part of the conversation. Share only threads
 you are comfortable showing to that person.
 
 `⌘↵`/`Ctrl+↵` sends the guest's message. What they write or attach while it is on
-its way stays in the box for the next one.
+its way stays in the box for the next one. A file still being read when they
+send goes with that message, which waits for it.
 
 ## One browser
 
