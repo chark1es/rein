@@ -600,6 +600,10 @@ impl OpenCodeSession {
         {
             return;
         }
+        self.repeat_stop(session_id).await;
+    }
+
+    async fn repeat_stop(&self, session_id: &str) {
         if let Err(error) = post_interrupt(
             &self.http,
             &self.base_url,
@@ -790,6 +794,15 @@ impl HarnessSession for OpenCodeSession {
             std::task::Poll::Ready(result) => result,
             std::task::Poll::Pending => write.await,
         };
+        // The first poll can wait for a connection. A Stop can overtake
+        // the POST even after an unread steer was declined by the stream.
+        // The session still has the write lock, so this cannot stop a later
+        // prompt. Never submit the steer twice, even on a lost reply.
+        if self.stops.load(Ordering::SeqCst) != stops
+            && !matches!(&response, Ok(reply) if reply.status().is_client_error())
+        {
+            self.repeat_stop(&session_id).await;
+        }
         let kind = self.kind;
         let error = match response {
             Ok(response) if response.status().is_success() => {
@@ -3120,6 +3133,15 @@ mod tests {
     /// prompt it is for. It is sent once more when the prompt is in.
     #[tokio::test]
     async fn a_stop_that_overtakes_the_prompt_is_sent_again() {
+        stop_during_post(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_overtakes_a_steer_is_sent_again_after_acceptance() {
+        stop_during_post(true).await;
+    }
+
+    async fn stop_during_post(steering: bool) {
         const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -3141,9 +3163,26 @@ mod tests {
         });
         let mut session = test_session(url);
         let stop = session.interrupt_handle().expect("a handle");
-        let (sent, ()) = tokio::join!(session.send(prompt()), async {
+        let parser = session.parser.clone();
+        let send = async {
+            if steering {
+                session.steer_tagged(prompt(), "qm_steer").await.map(|_| ())
+            } else {
+                session.send(prompt()).await
+            }
+        };
+        let (sent, ()) = tokio::join!(send, async {
             seen.await.expect("the prompt is out");
+            if steering {
+                // The turn ended, held for the unread steer. Stop closes
+                // admission before OpenCode even acknowledges the POST.
+                lock(&parser).push_value(&json!({
+                    "type":"session.execution.succeeded", "data":{"sessionID":"ses_test"}
+                }));
+                assert!(lock(&parser).admission.holds());
+            }
             stop.interrupt().await.expect("stop");
+            assert!(!lock(&parser).admission.holds());
         });
         sent.expect("the prompt was taken");
         let paths = tokio::time::timeout(Duration::from_secs(5), server)
