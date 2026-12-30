@@ -25,6 +25,7 @@ const NEWEST: Offers = {
   ungroup_members: true,
   usage_hidden_models: true,
   usage_model_merges: true,
+  pinned_writes: true,
   guarded_revert: true,
   guarded_delete: true,
   project_config: true,
@@ -267,9 +268,22 @@ describe("a guard the daemon does not know", () => {
   });
 
   it("asks nothing of a request without one", () => {
-    expect(unknownGuard(ask({ type: "queue_message" }), {})).toBeNull();
+    expect(unknownGuard(ask({ type: "queue_message" }), {}, NEWEST)).toBeNull();
     const none = { type: "create_schedule", task: { webhook_filters: [] } };
-    expect(unknownGuard(ask(none), {})).toBeNull();
+    expect(unknownGuard(ask(none), {}, NEWEST)).toBeNull();
+  });
+
+  it("goes on asking a daemon that never offered to check what it is sent anyway", async () => {
+    const older = new Socket(OLDER);
+    const client = through(older);
+    await pass();
+    const push = carrying("git_push", "expect");
+    await client.request(ask(push));
+    // The other kind is not sent there at all.
+    const queue = caught(client.request(ask(carrying("queue_message", "expected_revision"))));
+    expect(toProtoError(await queue).code).toBe("unsupported");
+    expect(older.asked).toEqual([push]);
+    client.stop();
   });
 
   it.each(Object.entries(REPEAT_IDS))(
@@ -367,16 +381,9 @@ const NO_GUARD: Record<string, readonly string[]> = {
   "sends back what this daemon named, which one that knows none does not": [
     "confirm_pairing.confirmation_id",
     "set_hidden_usage_models.hidden_by",
-    "clear_worktrees.seen",
     "restore_worktree.commit",
     "restore_worktree.use_as_it_is",
     "commit_host_update.stop_terminals",
-    "forge_rerun_checks.expected_head",
-    "git_commit.expect",
-    "git_push.expect",
-    "git_pull.expect",
-    "git_create_branch.expect",
-    "forge_open_pr.expect",
     "ungroup_threads.joined_before",
   ],
   "came with the request itself, or matters only to a second copy": [

@@ -19,12 +19,23 @@ export type Guard = {
   readonly offered: Offered;
   /** What the refusal says. */
   readonly kind: Kind;
+  /**
+   * The field was there before a hello said that it is read, and goes to every daemon.
+   * One that never offered the check is asked as it always was. Only a request made
+   * while it was offered is held back from a daemon that does not.
+   */
+  readonly isUnasked?: true;
 };
 
 const guard = (field: string, offered: Offered, kind: Kind = "guardUnsupported"): Guard => ({
   field,
   offered,
   kind,
+});
+
+const pinned = (field: string): Guard => ({
+  ...guard(field, (hello) => hello.pinned_writes === true),
+  isUnasked: true,
 });
 
 /** What the daemon has to compare or keep to: without that, the request is not written. */
@@ -43,6 +54,13 @@ export const GUARDS: { readonly [K in ClientRequest["type"]]?: readonly Guard[] 
   ],
   ungroup_threads: [guard("thread_ids", (hello) => hello.ungroup_members === true)],
   set_hidden_usage_models: [guard("seen_rows", (hello) => hello.usage_model_merges === true)],
+  git_commit: [pinned("expect")],
+  git_push: [pinned("expect")],
+  git_pull: [pinned("expect")],
+  git_create_branch: [pinned("expect")],
+  forge_open_pr: [pinned("expect")],
+  forge_rerun_checks: [pinned("expected_head")],
+  clear_worktrees: [pinned("seen")],
   // ADR-222: it would delete, or write over, whatever the path holds.
   fs_delete: [
     guard("revert", (hello) => hello.guarded_revert === true, "guardedRevertUnsupported"),
@@ -61,10 +79,14 @@ function carries(body: ClientRequest, field: string): boolean {
   return value !== undefined && value !== null;
 }
 
-/** The guard `body` relies on and the daemon that said `hello` does not know; null for none. */
-export function unknownGuard(body: ClientRequest, hello: Offers): Guard | null {
-  const guards = GUARDS[body.type];
-  return guards?.find(({ field, offered }) => carries(body, field) && !offered(hello)) ?? null;
+/**
+ * The guard `body` relies on and the daemon that said `hello` does not know; null for
+ * none. `madeWith` is the hello its caller knew.
+ */
+export function unknownGuard(body: ClientRequest, hello: Offers, madeWith: Offers): Guard | null {
+  const isMissing = ({ field, offered, isUnasked }: Guard) =>
+    carries(body, field) && !offered(hello) && (!isUnasked || offered(madeWith));
+  return GUARDS[body.type]?.find(isMissing) ?? null;
 }
 
 /**

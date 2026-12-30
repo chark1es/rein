@@ -24201,7 +24201,10 @@ an older one. A request can wait through a reconnect, so what the caller saw of 
 request depends on are in one table with the hello flag that says they are read (`guards.ts`), and `ReinClient.request`
 asks it right before it writes. Without the flag the request is refused, and the next press takes the way for an older
 daemon. Project settings take it at once: they read, merge and write again. An id that only makes a second copy safe
-holds back that copy, not the first. A test makes every new optional field choose. An answer is compared beside its effect, and a conflict is never repeated by itself.
+holds back that copy, not the first. The checks of a Git write's target were sent before a hello named them
+(`pinned_writes`), and go to every daemon as before. Only a request made while they were offered is held back. A test
+makes every new optional field choose. An answer is compared beside its effect, and a conflict is never repeated by
+itself.
 
 #### Threads, queue and reconnecting
 

@@ -2388,6 +2388,7 @@ export class ReinClient {
     }
     // 0 before the first hello: whoever answers that is the one it is for.
     let madeFor = options.pipelineAfterHello ? 0 : (options.computer ?? this.knownComputer);
+    const madeWith = this.knownHello;
     // An explicit application deadline (e.g. an install hold) stays fixed.
     const fixed = options.timeoutMs !== undefined;
     const slack = fixed ? 0 : (this.transport?.slackMs?.() ?? 0);
@@ -2510,7 +2511,7 @@ export class ReinClient {
       } else if (madeFor === 0) madeFor = this.reachedComputer;
       else if (madeFor !== this.reachedComputer) throw written ?? this.notConnected();
       if (options.isForDaemon?.() === false) throw written ?? this.notConnected();
-      const missing = unknownGuard(body, this.lastHello);
+      const missing = unknownGuard(body, this.lastHello, madeWith);
       if (missing) {
         throw written ?? new ReinRequestError(clientProto("unsupported", missing.kind));
       }
