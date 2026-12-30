@@ -22569,6 +22569,16 @@ and transcript again. On success a separate read-only handle serves lists and hi
 The next normal startup restores the live handle and its workers together. This prevents
 a retry from waking a scheduled run or sending a queued message.
 
+An unreadable supervisor record still names its parent and child in separate columns.
+The child cannot resume, and a peer asking about the run learns that its status is unknown.
+An unreadable broadcast backlog delays only that child's replay. Each child has its own
+cursor and retry interval.
+
+An unresolved file restore holds its checkout across startup. Rollback requires evidence
+that each file is still as the restore left it or already back to its original state.
+Older journals can prove only the original state. An incomplete snapshot inventory
+defers shared blob and orphan reference deletion.
+
 Workflow steps keep their checkpoints and pending stops while their targets cannot be read.
 Pull request watches stay dormant and an explicit removal also removes a dormant watch.
 A move with an outgoing attempt must record whether publication may have started. Only a

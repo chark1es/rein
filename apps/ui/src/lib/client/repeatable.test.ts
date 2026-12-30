@@ -146,6 +146,7 @@ const NOT_REPEATABLE = [
   "respond_approval",
   "restore_worktree",
   "resume_now",
+  "retry_damaged_thread",
   "revoke_direct_device",
   "rewind_thread",
   "rotate_schedule_webhook",
