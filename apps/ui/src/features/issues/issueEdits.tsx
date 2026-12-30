@@ -202,8 +202,9 @@ export function useIssueEdits({
       for (const listener of [...panes]) listener(place, pane);
     },
     /**
-     * The tracker had something newer, so nothing was saved. The issue is read
-     * again, and what was typed waits beside it for Save or Reset.
+     * The tracker had something newer, so nothing was saved, or nobody knows
+     * whether it was. The issue is read again, and what was typed waits beside it
+     * for Save or Reset, unless the tracker turns out to have it.
      */
     refused: (): void => {
       setStartedFrom({});

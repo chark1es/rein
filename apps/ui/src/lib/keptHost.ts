@@ -70,7 +70,7 @@ export type KeptKey = {
 export const keyPart = (part: string): string => encodeURIComponent(part).replace(/\./g, "%2E");
 const TRAY_PREFIX = "rein.attachments.v1.";
 const TRAY_SEPARATOR = "\u001f";
-/** Where the host stands in the key of each form about a thread; its thread comes next. */
+/** Where the host stands in the key of each form about a thread, or about the next issue; that comes next. */
 const FORM_HOSTS: Readonly<Record<string, number>> = {
   "new-branch": 1,
   "link-pr": 1,
@@ -78,6 +78,7 @@ const FORM_HOSTS: Readonly<Record<string, number>> = {
   "side-reply": 1,
   "pull-request": 1,
   "open-pr": 2,
+  "new-issue": 1,
 };
 
 /** The place of the host among the parts of a form draft's key; null for a form about no thread. */

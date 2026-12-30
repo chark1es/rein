@@ -1,8 +1,9 @@
 import { useState } from "react";
-
+import { type WriteWords, writeOnce } from "@/features/forge/route/request";
 import type { ClientRequest } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
 import type { ReinClient } from "@/lib/client/client";
+import { i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 import { JiraApi } from "./jira";
 import { IssueApi } from "./store";
@@ -30,9 +31,31 @@ export const ISSUE_WRITES: ReadonlySet<ClientRequest["type"]> = new Set<ClientRe
   "unlink_issue",
 ]);
 
+/**
+ * How long a change may take: the computer asks the tracker several times for
+ * one, and each answer may take it half a minute. Given up on sooner, a change
+ * that was made would read as one nobody knows about.
+ */
+export const ISSUE_WRITE_TIMEOUT_MS = 90_000;
+
+const ISSUE_WORDS: WriteWords = {
+  pending: () => i18n.t("issues:detail.stillSending"),
+  lost: () => i18n.t("issues:detail.lostAnswer"),
+};
+
 /** The trackers through `client`, even if another one is in front by the time they are asked. */
 export function issueApis(client: ReinClient = getClient()): IssuePress {
-  const request = (body: ClientRequest) => client.request(body);
+  // A change is sent once, and a lost answer to it is told apart from a refusal
+  // (`wasRefused`), as on the pull request page.
+  const request = (body: ClientRequest) =>
+    ISSUE_WRITES.has(body.type)
+      ? writeOnce(
+          client,
+          body,
+          () => client.request(body, { timeoutMs: ISSUE_WRITE_TIMEOUT_MS }),
+          ISSUE_WORDS,
+        )
+      : client.request(body);
   return {
     issues: new IssueApi(request),
     jira: new JiraApi(request),

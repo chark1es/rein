@@ -492,6 +492,7 @@ export class ForgeApi {
         body,
       },
       "forge_review_comment_posted",
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
     );
     return response.comment;
   }
@@ -505,6 +506,7 @@ export class ForgeApi {
     const response = await this.call(
       { type: "forge_comment", account_id: accountId, repo, number, body },
       "forge_comment_posted",
+      { timeoutMs: PR_ACTION_TIMEOUT_MS },
     );
     return response.comment;
   }

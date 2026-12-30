@@ -39,9 +39,9 @@ import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { draftPlace, useCommentDrafts } from "@/features/forge/commentDrafts";
 import { eachLimited, REMOTE_READS } from "@/features/forge/eachLimited";
 import { mayNotRead } from "@/features/forge/pageMemory";
+import { wasRefused } from "@/features/forge/route/request";
 import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import { accountsForRepo, forgeLabel } from "@/features/forge/store";
-import { sameRepo } from "@/features/git-actions/logic";
 import { useProjects } from "@/features/projects/store";
 import type {
   ForgeAccount,
@@ -64,8 +64,9 @@ import type {
 } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
+import { usePress } from "@/hooks/use-press";
 import type { ReinClient } from "@/lib/client/client";
-import { formatList, formatNumber } from "@/lib/i18n";
+import { formatList, formatNumber, i18n } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { goUp } from "@/lib/platform/goBack";
 import { changeKey, readKey, recordIn, textsIn } from "@/lib/sharedKey";
@@ -93,6 +94,7 @@ import { type IssueTarget, NewIssueDialog } from "./NewIssueDialog";
 import {
   type Group,
   type IssuesMemory,
+  isFrom,
   issuesMemory,
   REMEMBERED,
   type Source,
@@ -127,6 +129,13 @@ const readHidden = () => new Set(textsIn(readKey(HIDDEN_PROJECTS) ?? null));
 const readProjectAccounts = () =>
   recordIn(readKey(PROJECT_ACCOUNTS) ?? null) as Record<string, string>;
 
+/**
+ * The computer read another account or project than the page asked about: the
+ * project was mapped anew, on another device. Rows under the old account's name
+ * would open its own issue of the same number.
+ */
+class MovedListing extends Error {}
+
 /** One page of a tracker that belongs to a project's own choice, not its remote. */
 async function readChosen(
   apis: IssuePress,
@@ -134,11 +143,20 @@ async function readChosen(
   filter: ForgeIssueFilter,
   query: string | null,
 ): Promise<{ rows: IssueRow[]; nextCursor: string | null }> {
+  // An older daemon does not say where it read: its rows are taken, as before.
+  const check = (from: { account: string; at: string } | null, at: string) => {
+    if (from && (from.account !== source.accountId || from.at !== at)) throw new MovedListing();
+  };
   if (source.kind === "jira") {
     const page = await apis.jira.list(source.projectId, filter, source.cursor, query);
+    check(
+      page.from && { account: page.from.account_id, at: page.from.jira_project_id },
+      source.jiraProjectId,
+    );
     return { ...page, rows: page.issues.map((issue) => jiraIssueRow(source.accountId, issue)) };
   }
   const page = await apis.issues.listLinearIssues(source.projectId, filter, source.cursor, query);
+  check(page.from && { account: page.from.account_id, at: page.from.team_id }, source.teamId);
   return { ...page, rows: page.issues.map((issue) => linearIssueRow(source.accountId, issue)) };
 }
 
@@ -170,7 +188,14 @@ async function readNextPage(
   };
 }
 
-type Pages = { source: Source; rows: IssueRow[]; error: string | null };
+/** `cause`: why the reading stopped, for what follows from it besides the words. */
+type Pages = { source: Source; rows: IssueRow[]; error: string | null; cause?: unknown };
+
+/** Whether the pages read before go along with the one that failed. */
+const isGone = (cause: unknown): boolean => cause instanceof MovedListing || mayNotRead(cause);
+
+const pageError = (cause: unknown): string =>
+  cause instanceof MovedListing ? i18n.t("issues:movedListing") : issueError(cause);
 
 /** Whether pages up to `depth` are still to be read. One that failed is Load more's. */
 function shallow({ source, error }: Pages, depth: number): boolean {
@@ -198,23 +223,12 @@ async function readPages(
       rows = mergeRows(rows, next.rows);
     }
   } catch (cause) {
-    // Access is gone, so it is for the pages before it, too.
-    if (mayNotRead(cause)) {
-      return { source: { ...source, hasMore: false }, rows: [], error: issueError(cause) };
-    }
-    return { source, rows, error: issueError(cause) };
+    const error = pageError(cause);
+    // Access is gone, or the pages are another listing's: so are those before it.
+    if (isGone(cause)) return { source: { ...source, hasMore: false }, rows: [], error, cause };
+    return { source, rows, error, cause };
   }
   return { ...from, source, rows };
-}
-
-/** Whether `source` is where `row` was read. */
-function isFrom(source: Source, { scope }: IssueRow): boolean {
-  if (scope.tracker === "forge") {
-    return source.kind === "forge" && sameRepo(source.repo, scope.repo);
-  }
-  return scope.tracker === "linear"
-    ? source.kind === "linear" && source.teamId === scope.team_id
-    : source.kind === "jira" && source.jiraProjectId === scope.jira_project_id;
 }
 
 function sortRows(rows: IssueRow[]): IssueRow[] {
@@ -578,6 +592,59 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
     };
   }, [selectedThreadId, linkReads, session, interrupted, apis]);
 
+  const mapped = useLatest({ mappings, jira });
+  /**
+   * Reads again where the projects' Linear issues, or their Jira issues, come
+   * from, and says whether that is news. The listing is built from it, so news
+   * reads the list again by itself.
+   */
+  const readMapping = useCallback(
+    async (kind: "linear" | "jira", go: IssuePress): Promise<boolean> => {
+      if (kind === "linear") {
+        const [now, connected] = await Promise.all([
+          go.issues.projectTeams(),
+          // It can be mapped to an account that was connected since.
+          go.issues.linearAccounts().catch(() => null),
+        ]);
+        memory.access = {
+          ...memory.access,
+          mappings: now,
+          ...(connected ? { linearAccounts: connected } : {}),
+        };
+        if (JSON.stringify(now) === JSON.stringify(mapped.current.mappings)) return false;
+        if (connected) setLinearAccounts(connected);
+        setMappings(now);
+        return true;
+      }
+      const now = await go.jira.overview();
+      memory.access = { ...memory.access, jira: now };
+      if (JSON.stringify(now) === JSON.stringify(mapped.current.jira)) return false;
+      setJira(now);
+      return true;
+    },
+    [memory],
+  );
+  /**
+   * What follows from pages that failed: the issues of a refused source are
+   * forgotten, and a listing that moved has its mapping read again. True when the
+   * list is read again for that, so these pages are of no use.
+   */
+  const settleFailed = useCallback(
+    async (pages: readonly { source: Source; cause?: unknown }[]): Promise<boolean> => {
+      const moved = new Set<"linear" | "jira">();
+      for (const { source, cause } of pages) {
+        if (cause === undefined) continue;
+        if (mayNotRead(cause)) memory.forgetSource(source);
+        if (cause instanceof MovedListing && source.kind !== "forge") moved.add(source.kind);
+      }
+      const news = await Promise.all(
+        [...moved].map((kind) => readMapping(kind, apis).catch(() => false)),
+      );
+      return news.includes(true);
+    },
+    [memory, readMapping, apis],
+  );
+
   // Build the account groups from visible projects, then read page one.
   useEffect(() => {
     void refresh;
@@ -741,9 +808,10 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       }
       return results;
     };
-    void readAll().then((results) => {
+    void readAll().then(async (results) => {
       if (superseded()) return;
       if (results.some((result) => result.error !== null) && interrupted()) return;
+      if ((await settleFailed(results)) || superseded()) return;
       const byAccount = new Map<string, Group>();
       listings.current += 1;
       const listing = listings.current;
@@ -819,6 +887,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
     search,
     refresh,
     apis,
+    settleFailed,
   ]);
 
   // A filter one of the shown trackers cannot honour is not offered; if it
@@ -880,22 +949,24 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
         active.map(async (source) => {
           try {
             const next = await readNextPage(apis, source, filter, search || null);
-            return { ...next, error: null as string | null, gone: false };
+            return { ...next, error: null as string | null, gone: false, cause: undefined };
           } catch (cause) {
-            const gone = mayNotRead(cause);
+            const gone = isGone(cause);
             return {
               rows: [] as IssueRow[],
               // A failed page is temporary: the source keeps its continuation
               // so Load more can try the same page again. A refused one is
               // not, and takes the pages before it along.
               source: gone ? { ...source, hasMore: false } : source,
-              error: issueError(cause),
+              error: pageError(cause),
               gone,
+              cause: cause as unknown,
             };
           }
         }),
       );
       if (token !== queryToken.current) return;
+      if ((await settleFailed(additions)) || token !== queryToken.current) return;
       // A page the connection cut off is no answer from the tracker: the rows
       // are read again once it is back.
       const cut = additions.some((addition) => addition.error !== null) && interrupted();
@@ -917,7 +988,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
           const gone = news.filter((addition) => addition.gone);
           const rows = news.reduce(
             (all, addition) => mergeRows(all, addition.rows),
-            item.rows.filter((row) => !gone.some(({ source }) => isFrom(source, row))),
+            item.rows.filter((row) => !gone.some(({ source }) => isFrom(source, row.scope))),
           );
           const errors = news
             .map((addition) => addition.error)
@@ -937,7 +1008,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
         }),
       );
     },
-    [filter, search, interrupted, apis],
+    [filter, search, interrupted, apis, settleFailed],
   );
 
   const toggleProject = (projectId: string) => {
@@ -1050,21 +1121,14 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   /** Whether a project still files where the dialog says; what it says is brought up to date. */
   const recheckTarget = async (target: IssueTarget, go: IssuePress): Promise<boolean> => {
     if (target.kind === "forge") return true;
+    await readMapping(target.kind, go);
     if (target.kind === "linear") {
-      const now = await go.issues.projectTeams();
-      if (JSON.stringify(now) !== JSON.stringify(mappings)) {
-        memory.access = { ...memory.access, mappings: now };
-        setMappings(now);
-      }
-      const mapping = now.find((candidate) => candidate.project_id === target.projectId);
+      const mapping = memory.access.mappings.find((each) => each.project_id === target.projectId);
       return mapping !== undefined && linearTarget(mapping) === target.key;
     }
-    const now = await go.jira.overview();
-    if (JSON.stringify(now) !== JSON.stringify(jira)) {
-      memory.access = { ...memory.access, jira: now };
-      setJira(now);
-    }
-    const binding = now.bindings.find((candidate) => candidate.project_id === target.projectId);
+    const binding = memory.access.jira?.bindings.find(
+      (each) => each.project_id === target.projectId,
+    );
     return binding !== undefined && jiraTarget(binding) === target.key;
   };
   // What the open issue's account may do now. A row of an earlier visit brings
@@ -1258,6 +1322,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
         )}
       </header>
       <NewIssueDialog
+        host={host}
         open={creating}
         onOpenChange={setCreating}
         targets={issueTargets}
@@ -1268,6 +1333,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
           setReading(true);
           setRefresh((value) => value + 1);
         }}
+        onUnconfirmed={() => setRefresh((value) => value + 1)}
       />
 
       <div className="q-issues-body">
@@ -1803,26 +1869,35 @@ function IssueDetail({
       ? linear.summary.labels.map((name) => ({ name, color: null }))
       : row.labels;
 
-  const run = async (action: () => Promise<void>) => {
-    setBusy(true);
-    try {
-      await action();
-    } catch (cause) {
-      pushToast({
-        title: t("detail.rejected"),
-        description: issueError(cause),
-        variant: "error",
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const press = useIssuePress(fresh);
-  /** Sends one change, unless the issue is being read again by now. */
-  const act = async (action: (go: IssuePress) => Promise<void>) => {
+  const hold = usePress();
+  /**
+   * Sends one change, unless the issue is being read again by now. When nobody
+   * knows whether it was made, `lost` reads what the tracker has: before that is
+   * on screen, nobody can tell whether to send it again.
+   */
+  const act = async (
+    action: (go: IssuePress) => Promise<void>,
+    lost: () => void = () => setRetries((value) => value + 1),
+  ) => {
     const go = press();
-    if (go) return run(() => action(go));
+    if (go) {
+      setBusy(true);
+      try {
+        await action(go);
+      } catch (cause) {
+        const refused = wasRefused(cause);
+        pushToast({
+          title: t(refused ? "detail.rejected" : "detail.unconfirmed"),
+          description: issueError(cause),
+          variant: "error",
+        });
+        if (!refused) lost();
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     pushToast({
       title: t("detail.rejected"),
       description: t("detail.notReadYet"),
@@ -1831,47 +1906,60 @@ function IssueDetail({
   };
 
   const update = (change: Partial<ForgeIssueUpdate>, sent: FormDraft = {}) =>
-    act(async (go) => {
-      if (!repo) return;
-      const result = await go.issues
-        .updateForgeIssue(row.accountId, repo, number, {
-          title: null,
-          body: null,
-          state: null,
-          close_reason: null,
-          duplicate_issue_id: null,
-          labels: null,
-          assignees: null,
-          ...change,
-        })
-        .catch((cause: unknown) => {
-          if (toProtoError(cause).code === "conflict") edits.refused();
-          throw cause;
-        });
-      setForge(result.issue);
-      setReadOnly(result.readOnly);
-      // A field shows what the tracker saved, unless it holds an edit this
-      // change did not send, or text typed since.
-      edits.saved(sent);
-      onChanged();
-    });
+    act(
+      async (go) => {
+        if (!repo) return;
+        const result = await go.issues
+          .updateForgeIssue(row.accountId, repo, number, {
+            title: null,
+            body: null,
+            state: null,
+            close_reason: null,
+            duplicate_issue_id: null,
+            labels: null,
+            assignees: null,
+            ...change,
+          })
+          .catch((cause: unknown) => {
+            if (toProtoError(cause).code === "conflict") edits.refused();
+            throw cause;
+          });
+        setForge(result.issue);
+        setReadOnly(result.readOnly);
+        // A field shows what the tracker saved, unless it holds an edit this
+        // change did not send, or text typed since.
+        edits.saved(sent);
+        onChanged();
+      },
+      () => {
+        edits.refused();
+        onChanged();
+      },
+    );
   const save = (edit: IssueSave | null) => {
     if (edit) void update(edit.change, edit.sent);
   };
 
   const readMoreComments = async (action: () => Promise<void>) => {
     setMoreComments(true);
+    setBusy(true);
     try {
-      await run(() =>
-        action().catch((cause: unknown) => {
-          if (!mayNotRead(cause)) throw cause;
-          // As when the issue itself is refused: nothing read before stays.
-          forgetIssue();
-          setAnswers(false);
-          setError(issueError(cause));
-        }),
-      );
+      await action();
+    } catch (cause) {
+      if (mayNotRead(cause)) {
+        // As when the issue itself is refused: nothing read before stays.
+        forgetIssue();
+        setAnswers(false);
+        setError(issueError(cause));
+      } else {
+        pushToast({
+          title: t("detail.commentsNotLoaded"),
+          description: issueError(cause),
+          variant: "error",
+        });
+      }
     } finally {
+      setBusy(false);
       setMoreComments(false);
     }
   };
@@ -1932,7 +2020,7 @@ function IssueDetail({
         await go.issues.linkIssue(threadId, row.accountId, row.scope, row.id);
       }
       onLinkChange();
-    });
+    }, onLinkChange);
 
   // It stays until the next answer, and its button says that one is on its way.
   const failure = error ? (
@@ -1992,7 +2080,7 @@ function IssueDetail({
           className="q-btn ghost"
           disabled={!threadId || busy || !fresh}
           title={threadId ? undefined : t("detail.linkNeedsThread")}
-          onClick={() => void toggleLink()}
+          {...hold.button(JSON.stringify([linked, threadId]), { onClick: () => void toggleLink() })}
         >
           {linked ? (
             <UnlinkIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -2105,7 +2193,9 @@ function IssueDetail({
             className="q-btn secondary"
             disabled={busy || !fresh || (state === "open" && duplicateInvalid)}
             title={state === "open" && duplicateInvalid ? t("detail.duplicateMissing") : undefined}
-            onClick={() => void update(state === "open" ? closeChange() : { state: "open" })}
+            {...hold.button(JSON.stringify([state, state === "open" ? closeChange() : null]), {
+              onClick: () => void update(state === "open" ? closeChange() : { state: "open" }),
+            })}
           >
             <SwapLabel
               on={state === "open" ? 0 : 1}
