@@ -9550,32 +9550,42 @@ impl ThreadManager {
         self.inner.blocked_by_child(parent)
     }
 
+    /// Keep damaged paths out of workspace_paths, which authorises access.
+    pub(crate) fn recovery_paths(&self) -> Option<Vec<String>> {
+        let mut paths = Vec::new();
+        for row in self.inner.quarantined.get()?.values() {
+            paths.push(row.workspace.clone()?);
+            paths.extend(self.folder_checkouts(&row.id));
+            paths.extend(row.project.as_ref().ok()?.iter().cloned());
+        }
+        paths
+            .iter()
+            .all(|path| Path::new(path).is_absolute())
+            .then_some(paths)
+    }
+
+    pub(crate) async fn protected_workspaces(&self) -> Option<Vec<String>> {
+        let mut paths = self.recovery_paths()?;
+        paths.extend(self.workspace_paths().await);
+        Some(paths)
+    }
+
     /// Check every workspace, including additional project checkouts. A
     /// missing path or failed comparison cannot release a folder.
     pub(crate) async fn recovery_holds_folder(&self, folder: &Path) -> bool {
-        let Some(held) = self.inner.quarantined.get().filter(|held| !held.is_empty()) else {
-            return false;
+        let Some(paths) = self.recovery_paths() else {
+            return true;
         };
-        let mut paths = Vec::new();
-        for row in held.values() {
-            let Some(path) = &row.workspace else {
-                return true;
-            };
-            paths.push(path.clone());
-            paths.extend(self.folder_checkouts(&row.id));
-            match &row.project {
-                Err(()) => return true,
-                Ok(project) => paths.extend(project.iter().cloned()),
-            }
+        if paths.is_empty() {
+            return false;
         }
         let folder = folder.to_owned();
         tokio::task::spawn_blocking(move || {
             let targets = crate::worktrees::workspace_forms(&folder);
             paths.iter().any(|path| {
-                !Path::new(path).is_absolute()
-                    || crate::worktrees::workspace_forms(Path::new(path))
-                        .iter()
-                        .any(|workspace| targets.iter().any(|target| workspace.starts_with(target)))
+                crate::worktrees::workspace_forms(Path::new(path))
+                    .iter()
+                    .any(|workspace| targets.iter().any(|target| workspace.starts_with(target)))
             })
         })
         .await
@@ -33143,6 +33153,10 @@ mod tests {
         );
         let workspace = tempfile::tempdir().unwrap();
         assert!(manager.recovery_holds_folder(held_folder.path()).await);
+        assert!(
+            manager.protected_workspaces().await.is_none(),
+            "a damaged project must defer rollbacks"
+        );
         for field in &fields[..fields.len() - 1] {
             let id = ThreadId::new(*field);
             assert!(manager.thread_summary(&id).await.is_none());

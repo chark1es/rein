@@ -452,7 +452,12 @@ async fn refuse_busy_checkout(
     except: Option<&ThreadId>,
     then: &'static str,
 ) -> Result<(), GitActionError> {
-    let running = manager.running_workspaces(except).await;
+    let mut running = manager.running_workspaces(except).await;
+    running.extend(manager.recovery_paths().ok_or_else(|| {
+        GitActionError::Conflict(
+            "A thread needs repair before its checkout can be identified.".into(),
+        )
+    })?);
     let workspace = workspace.to_path_buf();
     blocking(move || {
         // Compared by checkout: a thread may work in a subfolder of it, and a

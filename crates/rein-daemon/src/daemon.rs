@@ -2434,8 +2434,8 @@ impl BoundDaemon {
         // Every create whose thread never started rolls back here; the wait
         // keeps a shutdown from losing that cleanup with the process. A thread
         // that committed while admission drained keeps its checkout.
-        let in_use = manager.workspace_paths().await;
-        worktree_creator.shutdown(&in_use).await;
+        let in_use = manager.protected_workspaces().await;
+        worktree_creator.shutdown_guarded(in_use.as_deref()).await;
         terminals.shutdown().await;
         let _ = clones_stopped.await;
         let _ = refresh_settled.await;

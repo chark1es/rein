@@ -428,7 +428,9 @@ pub(crate) async fn tell_older_threads(threads: &ThreadManager, data_dir: &Path)
 /// to be, is then the workspace of a thread that is known here. That thread keeps
 /// it: the sweep drops the record without touching the worktree.
 pub(crate) async fn sweep_unfinished_creates(threads: &ThreadManager, data_dir: &Path) {
-    let in_use = threads.workspace_paths().await;
+    let Some(in_use) = threads.protected_workspaces().await else {
+        return;
+    };
     let data_dir = data_dir.to_path_buf();
     let swept = tokio::task::spawn_blocking(move || {
         crate::worktrees::create::sweep_pending(&data_dir, &in_use)
