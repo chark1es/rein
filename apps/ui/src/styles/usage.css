@@ -1,0 +1,792 @@
+/* Usage breakdown. The name column takes the room the numbers leave, so the
+   figures sit together on the right instead of spreading across the page;
+   each row carries a hairline share bar in the chart's series colour. */
+@media (min-width: 721px) {
+  .q-usage-tbl > tbody > tr {
+    height: 48px;
+  }
+  .q-usage-tbl th:not(:first-child),
+  .q-usage-tbl td:not(:first-child) {
+    width: 1%;
+    padding-left: 28px;
+  }
+}
+.q-usage-tbl td.num {
+  color: var(--fg);
+}
+/* Throughput, first token, runs and active time support the two figures
+   that matter (tokens and cost), so they sit a step quieter. */
+.q-usage-tbl td.sub {
+  color: var(--fg-2);
+}
+.q-usage-name {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.q-usage-key {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-usage-key.q-mono {
+  font-size: 12px;
+}
+.q-usage-tag {
+  flex: none;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.q-usage-share {
+  display: block;
+  height: 2px;
+  max-width: 240px;
+  border-radius: 1px;
+  background: var(--fill);
+  overflow: hidden;
+}
+.q-usage-name .q-usage-share i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+}
+/* A model's cost opens the price editor for it; it reads as the figure
+   until pointed at. */
+.q-usage-cost {
+  font: inherit;
+  color: inherit;
+  border-radius: 4px;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  text-decoration: underline dotted transparent;
+  text-underline-offset: 3px;
+}
+@media (hover: hover) {
+  .q-usage-cost:hover {
+    text-decoration-color: var(--fg-3);
+  }
+}
+.q-usage-cost:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+/* A model row's menu: a narrow trailing column whose button shows on row
+   hover or focus, and stays while its menu is open. Touch always shows it. */
+.q-usage-tbl th.q-usage-act,
+.q-usage-tbl td.q-usage-act {
+  width: 1%;
+  padding-left: 8px;
+  padding-right: 0;
+  text-align: right;
+}
+.q-usage-menu {
+  width: 24px;
+  height: 24px;
+  color: var(--fg-3);
+}
+.q-usage-menu[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--fg);
+}
+@media (hover: hover) {
+  .q-usage-menu:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+}
+@media (hover: hover) and (min-width: 721px) {
+  .q-usage-tbl .q-usage-menu {
+    opacity: 0;
+    transition: opacity var(--duration-micro);
+  }
+  .q-usage-tbl tr:hover .q-usage-menu,
+  .q-usage-tbl tr:focus-within .q-usage-menu,
+  .q-usage-menu[aria-expanded="true"] {
+    opacity: 1;
+  }
+}
+/* Under "By model": how many models are hidden, and that totals count them. */
+.q-usage-hidden {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 0 0;
+  font-size: 12px;
+  line-height: 17px;
+}
+.q-usage-hidden-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font: inherit;
+  color: var(--fg-2);
+  border-radius: 4px;
+  padding: 1px 4px;
+  margin: -1px -4px;
+}
+.q-usage-hidden-trigger[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--fg);
+}
+@media (hover: hover) {
+  .q-usage-hidden-trigger:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+}
+.q-usage-hidden-trigger:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+/* A merged row: its name, then how many models it holds, a step quieter. */
+.q-usage-count {
+  flex: none;
+  font-size: 11px;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+/* The merge dialog: a short, scrolling list of models to tick, then the
+   row's name. Rows are plain lines, not cards. */
+.q-merge-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 248px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.q-merge-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  padding: 0 4px;
+  border-radius: 4px;
+  cursor: default;
+}
+@media (hover: hover) {
+  .q-merge-item:hover {
+    background: var(--hover);
+  }
+}
+.q-merge-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.q-merge-count {
+  flex: none;
+  font-size: 11px;
+}
+.q-merge-empty {
+  padding: 8px 4px;
+  font-size: 12px;
+}
+.q-merge-name {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.q-merge-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-2);
+}
+@media (max-width: 720px) {
+  .q-merge-item {
+    min-height: 44px;
+  }
+}
+/* On a phone each group is a card: the name and its share on top, then
+   tokens, cost and runs, each under its column name. */
+@media (max-width: 720px) {
+  .q-usage-tbl .opt {
+    display: none;
+  }
+  .q-usage-tbl .q-usage-share {
+    max-width: none;
+  }
+  /* The menu sits at the card's top right, beside the model's name. */
+  .q-usage-tbl.has-menu tr {
+    position: relative;
+  }
+  .q-usage-tbl.has-menu td:first-child {
+    padding-right: 48px;
+  }
+  .q-usage-tbl td.q-usage-act {
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: auto;
+    padding: 0;
+  }
+  .q-usage-tbl .q-usage-menu {
+    width: 44px;
+    height: 44px;
+  }
+}
+.q-usage-foot-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 16px 0 0;
+  font-size: 12px;
+  line-height: 17px;
+}
+.q-usage-foot-note .q-icon {
+  margin-top: 0.5px;
+}
+/* The price editor: a row per model, the four rates right-aligned like
+   figures. On a phone each row stacks: the model on top, rates two by two. */
+.q-price-grid {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  border-collapse: collapse;
+}
+.q-price-grid > thead,
+.q-price-grid > tbody {
+  display: contents;
+}
+.q-price-grid :where(th, td) {
+  padding: 0;
+  text-align: left;
+  font-weight: inherit;
+}
+.q-price-row {
+  display: grid;
+  grid-template-columns: minmax(9rem, 1.6fr) repeat(4, minmax(4.5rem, 1fr)) 28px;
+  gap: 8px;
+  align-items: start;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+.q-price-head {
+  padding: 0 0 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-3);
+}
+.q-price-grid .q-price-rate {
+  text-align: right;
+}
+.q-price-model {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.q-price-id {
+  font-size: 12px;
+  line-height: 28px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-price-row.is-removed .q-price-id {
+  color: var(--fg-3);
+  text-decoration: line-through;
+}
+.q-price-removed {
+  grid-column: span 4;
+  font-size: 12px;
+  line-height: 28px;
+  color: var(--fg-3);
+}
+.q-price-error {
+  font-size: 12px;
+  color: var(--danger);
+}
+.q-price-cell-label {
+  display: none;
+}
+.q-price-grid .q-price-empty {
+  display: block;
+  margin: 0;
+  padding: 20px 0;
+  font-size: 13px;
+  color: var(--fg-3);
+  text-align: center;
+  border-bottom: 1px solid var(--line);
+}
+@media (max-width: 720px) {
+  .q-price-grid .q-price-head {
+    display: none;
+  }
+  /* Model and its action on the first line, then the rates two by two. */
+  .q-price-row {
+    grid-template-columns: 1fr 1fr 44px;
+    row-gap: 10px;
+  }
+  .q-price-model {
+    grid-column: 1 / 3;
+    grid-row: 1;
+  }
+  .q-price-act {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .q-price-row > .q-price-removed {
+    grid-column: 1 / 3;
+    grid-row: 2;
+  }
+  .q-price-row > .q-price-cell:nth-child(2) {
+    grid-area: 2 / 1;
+  }
+  .q-price-row > .q-price-cell:nth-child(3) {
+    grid-area: 2 / 2;
+  }
+  .q-price-row > .q-price-cell:nth-child(4) {
+    grid-area: 3 / 1;
+  }
+  .q-price-row > .q-price-cell:nth-child(5) {
+    grid-area: 3 / 2;
+  }
+  .q-price-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .q-price-cell-label {
+    display: block;
+    font-size: 12px;
+    color: var(--fg-3);
+  }
+}
+
+/* Usage */
+.q-stats {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 16px;
+  padding: 12px 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+.q-stat {
+  min-width: 0;
+}
+.q-stat .l,
+.q-stat .d {
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.q-stat .v {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 24px;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+.q-stat .v small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fg-2);
+  margin-inline-start: 3px;
+}
+.q-stat .d {
+  color: var(--fg-3);
+}
+.q-chart-wrap {
+  position: relative;
+}
+/* Each time bucket occupies the same fraction of the pointer target. */
+.q-usage-bars {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  pointer-events: none;
+}
+.q-usage-bucket {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.q-usage-bar {
+  width: max(1px, calc(100% - 2px));
+  max-width: 32px;
+  display: flex;
+  flex-direction: column-reverse;
+  overflow: hidden;
+  border-radius: 3px 3px 0 0;
+}
+.q-usage-bucket[data-active] {
+  background: var(--fill);
+}
+.q-usage-bars:has([data-active]) .q-usage-bucket:not([data-active]) {
+  opacity: 0.6;
+}
+.q-usage-chart {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.q-usage-chart-row {
+  display: flex;
+  gap: 8px;
+}
+.q-usage-chart-y {
+  position: relative;
+  flex: none;
+  width: 48px;
+  height: 224px;
+}
+.q-usage-chart-tick {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.q-usage-chart-plot {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 224px;
+  outline: none;
+  touch-action: pan-y;
+}
+.q-usage-chart-plot:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent);
+  border-radius: 4px;
+}
+.q-usage-chart-plot svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.q-usage-chart-x {
+  display: flex;
+  justify-content: space-between;
+  padding-left: 56px;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.q-usage-chart-tip {
+  min-width: 150px;
+  max-width: 100%;
+}
+.q-usage-chart-total {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.q-line-key-name {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-2);
+  min-width: 0;
+}
+.q-line-key {
+  flex: none;
+  width: 12px;
+  height: 2px;
+  border-radius: 1px;
+  margin-right: 6px;
+}
+.q-legend {
+  display: flex;
+  gap: 6px 18px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--fg-2);
+  margin-bottom: 10px;
+}
+.q-legend b {
+  font-weight: 500;
+  color: var(--fg);
+}
+.q-tip {
+  position: absolute;
+  pointer-events: none;
+  z-index: 5;
+  background: var(--bg-raised);
+  border-radius: 8px;
+  box-shadow:
+    var(--shadow-popup),
+    inset 0 0 0 1px var(--line);
+  padding: 8px 10px;
+  font-size: 12px;
+  min-width: 168px;
+}
+.q-tip .r {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+.q-tip .r i {
+  width: 8px;
+  height: 8px;
+  border-radius: 4px;
+  display: inline-block;
+  margin-right: 6px;
+}
+.q-meter {
+  height: 6px;
+  border-radius: 4px;
+  background: var(--fill-2);
+  overflow: hidden;
+}
+.q-meter.warn i {
+  background: var(--warn-dot);
+}
+.q-meter.full i {
+  background: var(--danger);
+}
+.q-meter.danger i {
+  background: var(--danger);
+}
+
+/* Usage → Limits: one block per account, one row per allowance window. The
+   window rows share fixed columns, so meters line up across every account;
+   in a narrow column each window stacks (name and figure, meter, reset). */
+.q-acct-list {
+  container-type: inline-size;
+}
+.q-acct {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.q-acct-h {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 20px;
+}
+.q-acct-h .who {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+.q-acct-h .name {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.q-acct-h .label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+.q-acct-h .plan {
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.q-acct-h .meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  flex: none;
+  max-width: 100%;
+  font-size: 12px;
+  color: var(--fg-3);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.q-acct-seen {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.q-acct.off .who {
+  opacity: 0.6;
+}
+/* A provider with no harness identity gets a neutral initial, not a colour. */
+.q-acct-mono {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--fill-2);
+  color: var(--fg-2);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+.q-acct-note {
+  margin: 4px 0 0;
+  padding-inline-start: 24px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-3);
+}
+.q-acct-src-note {
+  margin: 0;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 16px;
+}
+.q-acct-src-note.phone {
+  padding: 12px 16px;
+  border-top: 0;
+  font-size: 13px;
+  line-height: 18px;
+}
+.q-lw-list {
+  display: grid;
+  /* The figure and reset columns grow for a longer language rather than
+     spilling; in English every account keeps the same widths, so meters line
+     up from one account to the next. */
+  grid-template-columns: 10rem minmax(0, 1fr) minmax(8rem, max-content) minmax(9rem, max-content);
+  gap: 8px 16px;
+  align-items: center;
+  margin-top: 10px;
+  padding-inline-start: 24px;
+  font-size: 12px;
+  line-height: 16px;
+}
+.q-lw {
+  display: contents;
+}
+.q-lw-n {
+  grid-column: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+.q-lw > .q-meter,
+.q-lw-none {
+  grid-column: 2;
+}
+.q-lw-v {
+  grid-column: 3;
+  text-align: end;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.q-lw-r {
+  grid-column: 4;
+  text-align: end;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+@container (max-width: 640px) {
+  .q-acct-h {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .q-acct-h .meta {
+    flex-basis: 100%;
+    padding-inline-start: 24px;
+  }
+  .q-lw-list {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .q-lw {
+    display: grid;
+    column-gap: 16px;
+    align-items: center;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "name value"
+      "meter meter"
+      "reset reset";
+    row-gap: 6px;
+  }
+  .q-lw-n {
+    grid-area: name;
+  }
+  .q-lw > .q-meter {
+    grid-area: meter;
+  }
+  .q-lw-v {
+    grid-area: value;
+  }
+  .q-lw-r {
+    grid-area: reset;
+    text-align: start;
+  }
+  .q-lw-r:empty,
+  .q-lw-none {
+    display: none;
+  }
+}
+/* Phone: other machines missing from the list, under the view switch. */
+.q-acct-remote {
+  margin: -2px 16px 10px;
+  font-size: 13px;
+  line-height: 18px;
+}
+/* Provider headings carry the mark, so grouped rows need no icon gutter. */
+.q-acct.grouped :is(.q-lw-list, .q-acct-note, .meta) {
+  padding-inline-start: 0;
+}
+.q-acct.grouped .label {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.q-acct-gh {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.q-acct-gh h2 {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+:where(.q-ph-gh).q-acct-gh h2 {
+  font: inherit;
+  color: var(--fg-2);
+}
+.q-acct-gh .aside {
+  min-width: 0;
+  margin-inline-start: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-3);
+  font-size: 12px;
+}
+.q-ph-group .q-acct {
+  padding: 12px 16px;
+}
+.q-ph-group .q-acct:last-child {
+  border-bottom: 0;
+}
+.q-ph-group .q-acct-h {
+  font-size: 15px;
+}
+.q-ph-group .q-lw-list {
+  font-size: 13px;
+  line-height: 18px;
+}
+.q-split {
+  display: flex;
+  height: 8px;
+  border-radius: 4px;
+  overflow: hidden;
+  gap: 2px;
+}
+.q-resume {
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  padding: 16px 18px;
+  display: flex;
+  gap: 20px;
+  align-items: center;
+  background: var(--bg-raised);
+}
