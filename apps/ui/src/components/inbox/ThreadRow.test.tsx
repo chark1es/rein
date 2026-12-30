@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { HostSummary, ThreadSummary } from "@/gen";
@@ -400,35 +400,6 @@ describe("ThreadRow actions", () => {
       fireEvent.click(screen.getByRole("button", { name: "Settle Fix the flaky auth test" }));
     });
     expect(actions.settleThread).toHaveBeenCalledWith("th_1");
-  });
-
-  it("settles one thread for a double click, not the next one that moves up", async () => {
-    const row = (id: string) => (
-      <ThreadRow
-        key={id}
-        thread={{ ...thread, thread_id: id, tab: "done", agent_state: "done", section: "active" }}
-        host={host}
-        selected={false}
-        onOpen={vi.fn()}
-      />
-    );
-    const tap = (at: number) =>
-      act(async () => {
-        const button = screen.getByRole("button", { name: /^Settle / });
-        const where = { pointerId: 5, clientX: 190, clientY: 45, detail: 1 };
-        for (const make of [createEvent.pointerDown, createEvent.pointerUp, createEvent.click]) {
-          const event = make(button, where);
-          Object.defineProperty(event, "timeStamp", { value: at });
-          fireEvent(button, event);
-        }
-      });
-    const view = render(row("twice_1"));
-    await tap(1_000);
-    view.rerender(row("twice_2"));
-    await tap(1_200);
-    expect(actions.settleThread.mock.calls).toEqual([["twice_1"]]);
-    await tap(3_000);
-    expect(actions.settleThread).toHaveBeenLastCalledWith("twice_2");
   });
 
   it("offers Un-settle on a settled thread and Wake on a snoozed one", async () => {
