@@ -231,6 +231,76 @@ pub(super) fn walker(root: &Path) -> ignore::WalkBuilder {
     builder
 }
 
+// A cached canonical parent can be replaced by a link between two entries.
+// Linux can check every component in the same operation that opens the file.
+// Keep the portable pre-open check where that operation is unavailable.
+#[derive(Default)]
+struct Candidates {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    portable: bool,
+    #[cfg(test)]
+    resolutions: usize,
+}
+
+impl Candidates {
+    fn open(&mut self, path: &Path, cancelled: impl FnOnce() -> bool) -> io::Result<std::fs::File> {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if !self.portable {
+            match open_without_links(path) {
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                    self.portable = true;
+                }
+                result => return result,
+            }
+        }
+        #[cfg(test)]
+        {
+            self.resolutions += 1;
+        }
+        if path.canonicalize()? != path || cancelled() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        std::fs::File::open(path)
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn open_without_links(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: open_how consists of integer fields. The kernel requires
+    // any fields we do not use to be zero.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: name is NUL terminated and both inputs live for the call.
+    // The size passed is that of the initialized structure.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            &raw const how,
+            size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful openat2 returns a new descriptor we alone own.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd as libc::c_int) })
+}
+
 /// Walks and searches the workspace, sending batches to `tx`. Returns how
 /// many walk entries it looked at.
 fn run(
@@ -242,6 +312,14 @@ fn run(
     let Ok(root) = super::PickerRoot::open(options.workspace.clone()) else {
         return 0;
     };
+    if !options.workspace.is_absolute()
+        || options
+            .workspace
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return 0;
+    }
     let mut builder = walker(&options.workspace);
     builder
         .max_filesize(Some(MAX_FILE_BYTES))
@@ -271,6 +349,7 @@ fn run(
     let mut total = 0usize;
     let mut truncated = false;
     let mut visited = 0usize;
+    let mut candidates = Candidates::default();
 
     for entry in builder.build() {
         // Nobody listens any more: stop before the next file, not after
@@ -295,10 +374,7 @@ fn run(
             continue;
         }
         let relative = name.replace('\\', "/");
-        if !path.canonicalize().is_ok_and(|p| p == path) || tx.is_closed() {
-            continue;
-        }
-        let Ok(file) = std::fs::File::open(path) else {
+        let Ok(file) = candidates.open(path, || tx.is_closed()) else {
             continue;
         };
         let Ok(opened) = same_file::Handle::from_file(file) else {
@@ -478,6 +554,33 @@ mod tests {
             }
         }
         panic!("the search ended without a final batch");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_opens_count_resolutions_and_refuse_a_replaced_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("folder");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let mut candidates = Candidates::default();
+        for i in 0..20 {
+            let file = folder.join(i.to_string());
+            std::fs::write(&file, "ok").unwrap();
+            candidates.open(&file, || false).unwrap();
+        }
+        let expected = 20;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let expected = if candidates.portable { expected } else { 0 };
+        assert_eq!(candidates.resolutions, expected);
+        std::fs::write(outside.path().join("private"), "outside").unwrap();
+        std::fs::rename(&folder, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
+        assert!(candidates.open(&folder.join("private"), || false).is_err());
     }
 
     #[test]
