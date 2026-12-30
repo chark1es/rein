@@ -2914,6 +2914,49 @@ describe("ReinClient", () => {
     }
   });
 
+  it("sends no copy to another daemon than the request is for", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(({ attempt }) => {
+        const transport = new FakeTransport((frame) => frame.body.type === "create_thread");
+        transport.hello = { daemon_boot_id: attempt === 0 ? "first" : "second" };
+        return transport;
+      });
+      /** Whose hello came last, as the store notes it. */
+      let answers: string | null = null;
+      client.onReady(({ daemonBootId }) => {
+        answers = daemonBootId;
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const start = {
+        type: "create_thread",
+        host: "h1",
+        workspace_path: "/tmp/w",
+        prompt: "go",
+        start_id: "start-1",
+      } as unknown as Extract<ClientRequest, { type: "create_thread" }>;
+      const isForDaemon = () => answers === "first";
+      const cut = client.request(start, { isForDaemon }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1);
+      transports[0]?.drop();
+      // One that waits for the connection to come back was not sent at all.
+      const queued = client.request(start, { isForDaemon }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(answers).toBe("second");
+      expect(outcomeUnknown(await cut)).toBe(true);
+      expect(neverDispatched(await cut)).toBe(false);
+      expect(neverDispatched(await queued)).toBe(true);
+      const starts = transports.map(({ sent }) =>
+        sent.filter((frame) => frame.body.type === "create_thread"),
+      );
+      expect(starts.map((sent) => sent.length)).toEqual([1, 0]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("resends a message with a client id across repeated drops when the daemon deduplicates", async () => {
     vi.useFakeTimers();
     try {

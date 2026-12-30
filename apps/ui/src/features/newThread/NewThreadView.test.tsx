@@ -4768,6 +4768,7 @@ describe("NewThreadView drafts", () => {
         front: () => "machine:m_1",
         countOf: () => 0,
         hasThread: () => false,
+        mayTake: () => true,
         remember: () => undefined,
       });
       const own = newThreadSlot(ownedHost("host_a", "machine:m_1"), folder);

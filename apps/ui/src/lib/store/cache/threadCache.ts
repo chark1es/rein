@@ -19,8 +19,9 @@
 
 import type { Attachment, HostSummary, ThreadId, ThreadSummary } from "@/gen";
 
+import { ownedHost, splitHost } from "@/lib/keptHost";
 import type { StreamTurn, ThreadLog, TurnItem } from "../projection";
-import type { CacheBackend, CacheChange, CacheRow } from "./backend";
+import type { CacheBackend, CacheChange, CacheRow, StoredRow } from "./backend";
 import { allows, Fence, type Generations, isGeneration, type Pass, passOf } from "./fence";
 import { redactSecrets } from "./redact";
 
@@ -84,7 +85,13 @@ export type HostSnapshot = {
   localHostId: string | null;
 };
 
-type LogEntry = { bytes: number; usedAt: number; savedAt: number };
+type LogEntry = {
+  bytes: number;
+  usedAt: number;
+  savedAt: number;
+  /** The key of its row, where an older build's was taken over ({@link ThreadCache.loadTarget}). */
+  at?: string;
+};
 
 type HostRow = CacheRow & {
   journalId: string | null;
@@ -96,6 +103,8 @@ type HostRow = CacheRow & {
   logs: Record<ThreadId, LogEntry>;
   /** Which writing of the list this is: a cursor is only of its own list. */
   list?: string;
+  /** The key of its list, where an older build's was taken over. */
+  listAt?: string;
 };
 
 type ListRow = CacheRow & {
@@ -122,13 +131,28 @@ export function hostKeyFor(
   return null;
 }
 
+/**
+ * What a host is saved under: the name its daemon gives itself, and whose it is
+ * (`keptComputers.ts`). Two computers restored from one disk give the same name.
+ */
+export const savedKeyFor = (daemonKey: string, owner: string): string =>
+  ownedHost(daemonKey, owner);
+
+/** The daemon's part of {@link savedKeyFor}. */
+export const daemonKeyOf = (hostKey: string): string => splitHost(hostKey).host;
+
 const logKey = (hostKey: string, threadId: ThreadId) => `${hostKey}\u0000${threadId}`;
+const logKeyIn = ({ key, logs }: HostRow, threadId: ThreadId) =>
+  logs[threadId]?.at ?? logKey(key, threadId);
+
+/** Whether an older build wrote it, which did not say whose the host is. */
+const isUnowned = ({ hostKey }: TargetRow): boolean => splitHost(hostKey).owner === null;
 
 type Drops = NonNullable<CacheChange["drop"]>;
 /** Everything a saved host is made of. */
 const rowsOf = (host: HostRow): Drops => [
-  ...Object.keys(host.logs).map((id) => ({ store: "logs" as const, key: logKey(host.key, id) })),
-  { store: "lists", key: host.key },
+  ...Object.keys(host.logs).map((id) => ({ store: "logs" as const, key: logKeyIn(host, id) })),
+  { store: "lists", key: host.listAt ?? host.key },
   { store: "hosts", key: host.key },
 ];
 const pointersIn = (rows: readonly CacheRow[]) =>
@@ -501,6 +525,8 @@ export class ThreadCache {
         if (target === null) return generations;
         this.targetsReached.add(target);
         const pointer = await this.backend.get<TargetRow>("targets", target);
+        const { owner } = splitHost(hostKey);
+        if (pointer && owner !== null && isUnowned(pointer)) await this.adopt(pointer, owner);
         if (pointer?.hostKey !== hostKey) {
           const row: TargetRow = { key: target, hostKey };
           await this.fence.write([{ store: "targets", row }], generations);
@@ -512,14 +538,55 @@ export class ThreadCache {
 
   /**
    * The host `target` last reached, ready to render, or null when nothing
-   * usable is saved. A host past its age limit is dropped here.
+   * usable is saved. A host past its age limit is dropped here. `owner` says whose
+   * the target is, and takes over what an older build saved without that.
    */
-  loadTarget(target: string): Promise<SavedHost | null> {
+  loadTarget(target: string, owner?: string): Promise<SavedHost | null> {
     return this.serial(async () => {
       const pointer = await this.backend.get<TargetRow>("targets", target);
       if (!pointer) return null;
-      return this.readHost(pointer.hostKey);
+      const isOld = owner !== undefined && isUnowned(pointer);
+      return this.readHost(isOld ? await this.adopt(pointer, owner) : pointer.hostKey);
     });
+  }
+
+  /**
+   * Puts a host that an older build saved by the daemon's name alone under the owner
+   * of the target that reached it, and returns its key there. It is that computer's
+   * if no other one was reached under the name, and the daemon said nothing else
+   * either. Only its small row is written anew: the list and the logs stay where they
+   * are until they are saved again. Else it can hold the threads of two computers. It
+   * is shown for neither, and goes, as both still have their threads.
+   */
+  private async adopt({ key: target, hostKey }: TargetRow, owner: string): Promise<string> {
+    const owned = savedKeyFor(hostKey, owner);
+    await this.change((hosts, pointers) => {
+      const row = hosts.find(({ key }) => key === hostKey);
+      const targets = pointers.filter((pointer) => pointer.hostKey === hostKey);
+      // Another tab was here first.
+      if (!targets.some(({ key }) => key === target)) return {};
+      const isOnlyOne =
+        targets.length === 1 &&
+        (!target.startsWith("machine:") ||
+          !row?.machineId ||
+          target === `machine:${row.machineId}`);
+      if (!isOnlyOne) {
+        const drop = targets.map(({ key }) => ({ store: "targets" as const, key }));
+        return { drop, ...(row ? { gone: [row] } : {}) };
+      }
+      const pointer: TargetRow = { key: target, hostKey: owned };
+      const put: StoredRow[] = [{ store: "targets", row: pointer }];
+      if (!row || hosts.some(({ key }) => key === owned)) return { put };
+      const logs = Object.fromEntries(
+        Object.entries(row.logs).map(([id, entry]) => [id, { ...entry, at: logKeyIn(row, id) }]),
+      );
+      const host: HostRow = { ...row, key: owned, logs, listAt: hostKey };
+      return {
+        put: [...put, { store: "hosts", row: host }],
+        drop: [{ store: "hosts", key: hostKey }],
+      };
+    });
+    return owned;
   }
 
   /** A host by its own key, or null. */
@@ -537,7 +604,7 @@ export class ThreadCache {
       }));
       return null;
     }
-    const list = await this.backend.get<ListRow>("lists", hostKey);
+    const list = await this.backend.get<ListRow>("lists", row.listAt ?? hostKey);
     if (!list) return null;
     return {
       hostKey,
@@ -556,12 +623,13 @@ export class ThreadCache {
   /** One thread's saved log, or null. Reading it counts as a use. */
   loadLog(hostKey: string, threadId: ThreadId): Promise<SavedLog | null> {
     return this.serial(async () => {
-      const entry = (await this.backend.get<HostRow>("hosts", hostKey))?.logs[threadId];
-      if (!entry) return null;
+      const host = await this.backend.get<HostRow>("hosts", hostKey);
+      const entry = host?.logs[threadId];
+      if (!host || !entry) return null;
       const old = this.isOld(entry);
       const saved = old
         ? undefined
-        : await this.backend.get<LogRow>("logs", logKey(hostKey, threadId));
+        : await this.backend.get<LogRow>("logs", logKeyIn(host, threadId));
       if (!old && !saved) return null;
       // On the row as it is now: another tab may have saved, or forgotten, meanwhile.
       await this.change((hosts) => {
@@ -576,7 +644,7 @@ export class ThreadCache {
         if (!this.isOld(now)) return {};
         return {
           put: [{ store: "hosts", row: { ...row, logs: others } }],
-          drop: [{ store: "logs", key: logKey(hostKey, threadId) }],
+          drop: [{ store: "logs", key: logKeyIn(row, threadId) }],
         };
       });
       return saved?.log ?? null;
@@ -663,6 +731,7 @@ export class ThreadCache {
             { store: "hosts", row: host },
             ...(pointer ? [{ store: "targets" as const, row: pointer }] : []),
           ],
+          drop: existing?.listAt ? [{ store: "lists", key: existing.listAt }] : [],
         };
       });
       if (!wrote) return false;
@@ -735,7 +804,14 @@ export class ThreadCache {
             ...rows.map((each) => ({ store: "logs" as const, row: each })),
             { store: "hosts", row: host },
           ],
-          drop: gone.map((threadId) => ({ store: "logs", key: logKey(hostKey, threadId) })),
+          drop: [
+            ...gone.map((threadId) => ({ store: "logs" as const, key: logKeyIn(row, threadId) })),
+            // An older build's rows that these take the place of.
+            ...rows.flatMap(({ threadId }) => {
+              const at = row.logs[threadId]?.at;
+              return at ? [{ store: "logs" as const, key: at }] : [];
+            }),
+          ],
         };
       });
       if (!wrote) return false;
@@ -793,10 +869,17 @@ export class ThreadCache {
     );
   }
 
-  /** Forgets one host and every target that points at it. */
+  /**
+   * Forgets one host and every target that points at it. So goes what an older build
+   * saved under the daemon's name alone, unless another computer was reached by that.
+   */
   clearHost(hostKey: string, at = Date.now()): Promise<void> {
     return this.serial(async () => {
-      await this.forget(() => [hostKey], at);
+      const old = daemonKeyOf(hostKey);
+      await this.forget(
+        (pointers) => (pointers.some((row) => row.hostKey === old) ? [hostKey] : [hostKey, old]),
+        at,
+      );
     });
   }
 
@@ -939,7 +1022,7 @@ export class ThreadCache {
       const drop: { store: "logs" | "targets"; key: string }[] = [];
       const smaller = new Set<HostRow>();
       const dropLog = (row: HostRow, threadId: ThreadId) => {
-        drop.push({ store: "logs", key: logKey(row.key, threadId) });
+        drop.push({ store: "logs", key: logKeyIn(row, threadId) });
         delete row.logs[threadId];
         smaller.add(row);
       };

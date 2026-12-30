@@ -191,6 +191,41 @@ describe("applying a downloaded interface at a safe return", () => {
     expect(applied()).toBe(1);
   });
 
+  it("goes on being cancelled while what it applies has to wait", () => {
+    for (const cancel of ["pointerdown", "keydown", "touchstart", "link", "hide", "busy"]) {
+      const { doc, show } = page();
+      let clock = 1_000_000;
+      let run: () => void = () => undefined;
+      let isStillSafe: () => boolean = () => false;
+      const stop = watchSafeApply({
+        document: doc as unknown as Document,
+        apply: (asked) => {
+          isStillSafe = asked;
+          return new Promise(() => undefined);
+        },
+        now: () => clock,
+        schedule: (then) => {
+          run = then;
+          return () => undefined;
+        },
+      });
+      show("hidden");
+      clock += OTA_APPLY_AWAY_MS;
+      show("visible");
+      run();
+      expect(isStillSafe(), cancel).toBe(true);
+      let release: () => void = () => undefined;
+      if (cancel === "link") noteLinkArrived();
+      else if (cancel === "hide") show("hidden");
+      else if (cancel === "busy") release = holdBusy();
+      else doc.dispatchEvent(new Event(cancel));
+      expect(isStillSafe(), cancel).toBe(false);
+      release();
+      stop();
+      resetSafeApplyForTests();
+    }
+  });
+
   it("marks the coming return when a link lands before the page shows, and nothing when in use", () => {
     const { show, advance, tick, away, applied } = setup();
     show("hidden");

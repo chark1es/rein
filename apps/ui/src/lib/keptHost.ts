@@ -383,6 +383,8 @@ export type KeptHosts = {
   front: () => string;
   /** How many connected computers have a thread of that id: a restored copy has the same ones. */
   countOf: (host: string, threadId: string) => number;
+  /** Whether words written at `at` can be for `owner`, by the last sign-out here (`mayBeFor`). */
+  mayTake: (owner: string, at: number | null) => boolean;
   /** Whether that computer listed the thread since it last answered. */
   hasThread: (client: object, threadId: string) => boolean;
   /** Notes which computer `owner` is, before anything is kept under that name. */
@@ -461,8 +463,12 @@ export function threadPlace(host: string, threadId: string): [host: string, thre
   const place = known === null ? null : given(name, known);
   if (hosts !== null) setBounded(places, at, place, PLACES_MAX);
   if (hosts === null || place === null) return [host, threadId];
+  const slot: KeptSlot = { scope: "thread", host: name, target: id };
   // Two computers have it: which of them an older build kept words for, nobody can say.
-  if (hosts.countOf(name, id) < 2) takeOver({ scope: "thread", host: name, target: id }, place);
+  // Nor from before a sign-out: a restored computer of the next account has the same ids.
+  if (known !== null && hosts.countOf(name, id) < 2 && hosts.mayTake(known, writtenAt(slot))) {
+    takeOver(slot, place);
+  }
   return [place, id];
 }
 

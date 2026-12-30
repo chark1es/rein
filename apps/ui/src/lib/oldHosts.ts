@@ -23,7 +23,7 @@ import {
 } from "./keptHost";
 import { namedComputers, onConnectionReady, proofsOf, reachableOwners } from "./store/appStore";
 import { accountMark, signedOutAt } from "./store/cache/instance";
-import { areOneComputer, keptComputers, type Proofs } from "./store/keptComputers";
+import { areOneComputer, isOfDevice, keptComputers, type Proofs } from "./store/keptComputers";
 import { machineKeyFor } from "./store/machines";
 
 /**
@@ -32,10 +32,6 @@ import { machineKeyFor } from "./store/machines";
  * sign-out on this device.
  */
 type Known = { proofs: Proofs; hosts: ReadonlySet<string>; isPast: boolean };
-
-/** Whether it is this device's own, whoever is signed in: paired, added, or the daemon here. */
-const isOfDevice = ({ proofs }: Pick<Known, "proofs">): boolean =>
-  proofs.some((proof) => !/^(machine|key):/.test(proof));
 
 /** Null while the account has not said which computers it has. */
 function knownComputers(): Known[] | null {
@@ -58,7 +54,7 @@ function knownComputers(): Known[] | null {
   };
   for (const [owner, { proofs, hosts, after = null }] of Object.entries(keptComputers())) {
     const all = [owner, ...proofs];
-    add(all, hosts, !isOfDevice({ proofs: all }) && after !== accountMark());
+    add(all, hosts, !isOfDevice(all) && after !== accountMark());
   }
   for (const { proofs, hosts } of namedComputers()) add(proofs, hosts);
   for (const machine of account) {
@@ -104,7 +100,7 @@ export function unsureHosts(): UnsureHost[] {
     // Somebody signed out on this device since: what was written before that can be
     // another person's, also where the account of now has a computer of that name.
     // Only one that is this device's own is there for whoever uses it.
-    const isDevices = known.some((each) => each.hosts.has(host) && isOfDevice(each));
+    const isDevices = known.some((each) => each.hosts.has(host) && isOfDevice(each.proofs));
     const since = isDevices ? 0 : (signedOutAt() ?? 0);
     const isAnyLater = oldEntries().some((entry) => entry.host === host && isOffered(entry, since));
     if (isAnyLater) found.set(host, { host, name: plainName(bare), since });
@@ -142,7 +138,7 @@ export function start(): void {
     const those = isBefore ? known : known.filter(({ isPast }) => !isPast);
     const [only] = those;
     if (!only || those.length > 1 || !only.proofs.includes(owner)) return false;
-    return !isBefore || isOfDevice(only);
+    return !isBefore || isOfDevice(only.proofs);
   });
   let isDue = false;
   const soon = () => {

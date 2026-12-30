@@ -92,6 +92,10 @@ export function areOneComputer(one: Proofs, other: Proofs): boolean {
   return one.some((proof) => other.includes(proof));
 }
 
+/** Whether it is this device's own, whoever is signed in: paired, added, or the daemon here. */
+export const isOfDevice = (proofs: Proofs): boolean =>
+  proofs.some((proof) => !/^(machine|key):/.test(proof));
+
 /** The daemon key of every computer on the account, null for one that is not known; null without a list. */
 type AccountKeys = ReadonlyMap<string, string | null>;
 let accountKeys: () => AccountKeys | null = () => null;
@@ -206,6 +210,16 @@ export function noteKeptComputer(
   next[owner] = noted(all[owner], proofs, about, now);
   write(next);
   return owner;
+}
+
+/**
+ * Whether what an older build kept without an owner, last written at `at`, can be for
+ * `owner`. From before the sign-out at `left` it can be another person's, except on a
+ * computer that is this device's own.
+ */
+export function mayBeFor(owner: string, at: number | null, left: number | null): boolean {
+  if (left === null || (at !== null && at > left)) return true;
+  return isOfDevice([owner, ...(read()[owner]?.proofs ?? [])]);
 }
 
 /** The owners of the words kept for what a refusal names: a target, or an owner itself. */

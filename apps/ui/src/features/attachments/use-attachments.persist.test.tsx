@@ -410,6 +410,7 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
       front: () => front,
       countOf: () => 0,
       hasThread: () => false,
+      mayTake: () => true,
       remember: () => undefined,
     });
     const tray = newThreadTrayKey(kept.ownedHost("host_a", "machine:a"), "~/code");

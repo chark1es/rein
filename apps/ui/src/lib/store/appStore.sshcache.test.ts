@@ -261,6 +261,8 @@ function clientNamed(name: string) {
 
 const LAPTOP = "machine:m_laptop";
 const BOX = "ssh:0123456789abcdef";
+/** What the laptop is saved under: its journal, and whose that is. */
+const LAPTOP_HOST = `journal:jrn_laptop@@${LAPTOP}`;
 
 /** A hello that names its journal, so the device could save it by that key. */
 function journalReady(hostId: string, machineId: string | null, journalId: string): ReadyInfo {
@@ -315,8 +317,40 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
 
   it("writes no background list of it, while another computer's is saved", async () => {
     expect(store.getState().elsewhere[BOX]?.threads.t_3?.title).toBe("On the SSH computer");
-    await vi.waitFor(async () => expect(await cache.loadHost("journal:jrn_laptop")).not.toBeNull());
-    expect(await cache.loadHost("journal:jrn_box")).toBeNull();
+    await vi.waitFor(async () => expect(await cache.loadHost(LAPTOP_HOST)).not.toBeNull());
+    expect(await cache.loadHost(`journal:jrn_box@@${BOX}`)).toBeNull();
+  });
+
+  it("keeps two computers with one journal apart, and removes one without the other", async () => {
+    const CLONE = "machine:m_clone";
+    fake.lists.clone = [thread("t_4", "host_laptop", "On the restored copy")];
+    store.keepMachine(
+      CLONE,
+      { name: "Laptop" },
+      () => fake.makeClient("clone", fake.answerFor("clone")) as unknown as ReinClient,
+    );
+    connectClient("clone", journalReady("host_laptop", "m_clone", "jrn_laptop"));
+    await flush();
+    const cloneHost = `journal:jrn_laptop@@${CLONE}`;
+    const titles = async (hostKey: string) =>
+      (await cache.loadHost(hostKey))?.threads.map((row) => row.title) ?? null;
+    await vi.waitFor(async () => expect(await titles(cloneHost)).toEqual(["On the restored copy"]));
+    await vi.waitFor(async () => expect(await titles(LAPTOP_HOST)).toEqual(["On the laptop"]));
+
+    // Images and unsaved work follow the same name.
+    const { forgetSavedTarget, savedImageHost } = await import("./cache/instance");
+    expect(savedImageHost(clientNamed("clone"))).toBe(cloneHost);
+    const { useWorkOwner } = await import("./cache/keptWork");
+    const { renderHook } = await import("@testing-library/react");
+    const workOf = (key: string) => renderHook(() => useWorkOwner(key)).result.current;
+    expect(workOf(LAPTOP)?.hostKey).toBe(LAPTOP_HOST);
+    expect(workOf(CLONE)?.hostKey).toBe(cloneHost);
+
+    await forgetSavedTarget(LAPTOP);
+    expect(await titles(LAPTOP_HOST)).toBeNull();
+    expect(await titles(cloneHost)).toEqual(["On the restored copy"]);
+    expect(workOf(LAPTOP)).toBeNull();
+    expect(workOf(CLONE)?.stillWanted()).toBe(true);
   });
 
   /** A thread's summary as the computer sends it live. */
@@ -326,8 +360,14 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     }
   }
 
-  const savedTitles = async (journal: string) =>
-    (await cache.loadHost(`journal:${journal}`))?.threads.map((row) => row.title) ?? null;
+  /** By the journal, on the one computer here that has it. This device's own is known by no more. */
+  const savedAs = {
+    jrn_laptop: LAPTOP_HOST,
+    jrn_box: `journal:jrn_box@@${BOX}`,
+    jrn_desk: "journal:jrn_desk@@journal:jrn_desk",
+  };
+  const savedTitles = async (journal: keyof typeof savedAs) =>
+    (await cache.loadHost(savedAs[journal]))?.threads.map((row) => row.title) ?? null;
 
   it("keeps the saved copy of a computer in the background current while it changes (ADR-297)", async () => {
     vi.useFakeTimers();
@@ -528,7 +568,7 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     await vi.waitFor(async () =>
       expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
     );
-    const image = { hostKey: "journal:jrn_laptop", id: "img", thumbnail: true };
+    const image = { hostKey: LAPTOP_HOST, id: "img", thumbnail: true };
     await saveImage(image, { bytes: new Uint8Array(3), mime: "image/png" });
     const descriptor = {
       connectUrl: "https://connect.example",
@@ -545,7 +585,7 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
 
     const { clientProto } = await import("@/lib/client/errors");
     const laptop = clientNamed("laptop");
-    expect(savedImageHost(laptop)).toBe("journal:jrn_laptop");
+    expect(savedImageHost(laptop)).toBe(LAPTOP_HOST);
     await refuse(clientProto("forbidden", "forbidden"));
     expect(store.getState().elsewhere[LAPTOP]?.threads).toEqual({});
     // Its images are not looked for either.
@@ -682,13 +722,13 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
 
   it("keeps chat images only for a computer whose threads are saved here (ADR-297)", async () => {
     const { savedImageHost } = await import("./cache/instance");
-    expect(savedImageHost(clientNamed("laptop"))).toBe("journal:jrn_laptop");
+    expect(savedImageHost(clientNamed("laptop"))).toBe(LAPTOP_HOST);
     // Added over SSH, and this device's own daemon.
     expect(savedImageHost(clientNamed("box"))).toBeNull();
     expect(savedImageHost(clientNamed("local"))).toBeNull();
     // In front as in the background.
     store.focusMachine(LAPTOP);
-    expect(savedImageHost(clientNamed("laptop"))).toBe("journal:jrn_laptop");
+    expect(savedImageHost(clientNamed("laptop"))).toBe(LAPTOP_HOST);
     store.focusMachine(BOX);
     expect(savedImageHost(clientNamed("box"))).toBeNull();
     // Another client of nobody's.
