@@ -165,7 +165,7 @@ type InputItem = {
   sent: number;
 };
 
-/** Twice what the daemon gives a paste: by then it is written, or was given up. */
+/** A paste that typing got out behind counts as written after this. A guess: the daemon does not say. */
 const PASTE_WRITTEN_AFTER_MS = 30_000;
 
 const isPaste = (item: InputItem): boolean => !item.seq && (item.pasted || item.chunks.length > 1);
@@ -310,6 +310,8 @@ export class TerminalController {
   private pasteAbort: number | null = null;
   /** When a whole paste last went out to this viewer. That it was taken does not say it was written. */
   private pasteSentAt: number | null = null;
+  /** No typing went out after that paste: what is typed since is held up behind it. */
+  private pasteIsLast = false;
   private pasting = false;
   private reading: InputItem[] | null = null;
   private confirmation: {
@@ -620,7 +622,7 @@ export class TerminalController {
         }
         const result = this.sendFrame(item.bytes, 0);
         if (result !== "sent") return result;
-        if (isPaste(item)) this.pasteSentAt = Date.now();
+        this.noteSent(item);
         this.inputBusySince = null;
         this.input.shift();
         continue;
@@ -648,7 +650,7 @@ export class TerminalController {
         if (item.paste && !item.sent) item.started = Date.now();
         this.inputBusySince = null;
         item.sent += 1;
-        if (item.sent === item.chunks.length && isPaste(item)) this.pasteSentAt = Date.now();
+        if (item.sent === item.chunks.length) this.noteSent(item);
         if (item.paste && confirm && item.sent === item.chunks.length) {
           this.input.shift();
           // A query answer is independent of typing. Keep it moving
@@ -663,6 +665,13 @@ export class TerminalController {
       if (item.sent >= item.chunks.length) this.input.shift();
     }
     return null;
+  }
+
+  /** An answer to the program is no typing. */
+  private noteSent(item: InputItem): void {
+    if (item.seq) return;
+    this.pasteIsLast = isPaste(item);
+    if (this.pasteIsLast) this.pasteSentAt = Date.now();
   }
 
   private finishPaste(accepted: boolean): void {
@@ -1256,12 +1265,15 @@ export class TerminalController {
     // replacement: another program may be asking there by now. That goes for a
     // paste that waits, or is still read, as well. Keep the keys typed before one.
     // The daemon drops with the viewer what it had not written yet, also a paste it
-    // took: whatever is typed and still here came after that one. One from long ago is
-    // written, and takes no typing with it.
-    const isFresh =
-      this.pasteSentAt !== null && Date.now() - this.pasteSentAt < PASTE_WRITTEN_AFTER_MS;
-    const start = isFresh ? this.input.findIndex((item) => !item.seq) : this.pasteStart();
+    // took: whatever is typed and still here came after that one. A paste waits there for
+    // as long as the program reads nothing, so it counts however old it is while no typing
+    // got out behind it. Else one from long ago is written, and takes no typing with it.
+    const mayWait =
+      this.pasteSentAt !== null &&
+      (this.pasteIsLast || Date.now() - this.pasteSentAt < PASTE_WRITTEN_AFTER_MS);
+    const start = mayWait ? this.input.findIndex((item) => !item.seq) : this.pasteStart();
     this.pasteSentAt = null;
+    this.pasteIsLast = false;
     if (this.input[0]?.sent) this.dropInput();
     else if (start >= 0 || this.reading) {
       if (this.reading) this.clipboard.cancel();

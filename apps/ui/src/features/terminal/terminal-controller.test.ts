@@ -2514,27 +2514,36 @@ describe("terminal controller query replies", () => {
       },
     );
 
-    it("keeps what waits when the last paste is long written", async () => {
-      vi.useFakeTimers();
-      toasts.pushed.length = 0;
-      const sent: BinaryFrame[] = [];
-      const { client, link } = linkedClient(sent);
-      client.terminalPaste = false;
-      client.terminalPasteAck = false;
-      const { controller, term } = await startController(sent, 0, { client });
-      controller.paste("echo done");
-      await vi.advanceTimersByTimeAsync(31_000);
-      link.refuse = () => new Error("window is full");
-      term.input("k");
-      link.drop();
-      link.refuse = null;
-      link.hello();
-      await flush();
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(sent.map(payload)).toEqual(["echo done", "k"]);
-      expect(toasts.pushed).toEqual([]);
-      controller.dispose();
-    });
+    it.each([true, false])(
+      "holds an old paste for written only once typing got out behind it (%s)",
+      async (isTypedBehind) => {
+        vi.useFakeTimers();
+        toasts.pushed.length = 0;
+        const sent: BinaryFrame[] = [];
+        const { client, link } = linkedClient(sent);
+        client.terminalPaste = false;
+        client.terminalPasteAck = false;
+        const { controller, term } = await startController(sent, 0, { client });
+        controller.paste("echo done");
+        await vi.advanceTimersByTimeAsync(31_000);
+        const before = isTypedBehind ? ["echo done", "j"] : ["echo done"];
+        if (isTypedBehind) term.input("j");
+        // An answer of xterm's own says nothing about the paste.
+        controller.send("reply", { position: 1, ordinal: 0 });
+        link.refuse = () => new Error("window is full");
+        term.input("\r");
+        link.drop();
+        link.refuse = null;
+        link.hello();
+        await flush();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(sent.map(payload)).toEqual([...before, "reply", ...(isTypedBehind ? ["\r"] : [])]);
+        expect(toasts.pushed.map((toast) => toast.title)).toEqual(
+          isTypedBehind ? [] : [i18n.t("thread:terminal.inputNotSent")],
+        );
+        controller.dispose();
+      },
+    );
 
     it("drops the tail and Enter when a fresh attach replaces the viewer in place", async () => {
       const { controller, term, link, sent } = await startBlockedPaste();
