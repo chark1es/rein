@@ -854,6 +854,24 @@ impl ScheduleService {
         }
     }
 
+    /// [`Self::run_now`] for a caller that can go away while the launch is being
+    /// saved: dropped between taking the task's place and its reservation, it
+    /// would leave the task marked as starting until the daemon restarts.
+    pub(crate) async fn run_now_to_its_end(
+        &self,
+        task_id: ScheduleTaskId,
+    ) -> Result<ScheduleRun, ScheduleServiceError> {
+        let service = self.clone();
+        let run = crate::server::checked_task(crate::server::current_permission(), async move {
+            service.run_now(&task_id).await
+        });
+        tokio::spawn(run).await.unwrap_or_else(|error| {
+            Err(ScheduleServiceError::Internal(format!(
+                "the run ended early: {error}"
+            )))
+        })
+    }
+
     /// The first half of a webhook delivery.
     ///
     /// This checks the secret path and takes a rate-limit slot before the

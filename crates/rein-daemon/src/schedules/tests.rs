@@ -1179,6 +1179,37 @@ async fn a_disconnected_sender_does_not_strand_a_webhook_launch() {
 }
 
 #[tokio::test]
+async fn an_agent_that_goes_away_does_not_strand_the_run_it_asked_for() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let task = draft(
+        &f.workspace_path,
+        every_minute(),
+        ScheduleDestination::NewThread,
+    );
+    let task = f.service.create(task).await.expect("create");
+    // As for the webhook above: the place is taken, the launch cannot be saved yet.
+    let connection = f.journal.sql_pool().unwrap().acquire().await.unwrap();
+    let (service, task_id) = (f.service.clone(), task.task_id.clone());
+    let caller = tokio::spawn(async move { service.run_now_to_its_end(task_id).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lock(&f.service.inner.in_flight).contains(&task.task_id) {
+            tokio::task::yield_now().await;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        drop(connection);
+        while lock(&f.service.inner.in_flight).contains(&task.task_id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the run should finish and release its place without its caller");
+    let runs = f.service.runs(&task.task_id).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+}
+
+#[tokio::test]
 async fn an_unsaved_webhook_launch_is_retryable() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let (task, secret) = opened_only(&f).await;

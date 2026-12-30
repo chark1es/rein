@@ -1431,7 +1431,7 @@ impl ToolProvider for AgentToolsProvider {
                 Self::refuse_outside_grant(context, "run a scheduled task")?;
                 let task = self.own_task(schedules, &thread_id, &arguments).await?;
                 let run = schedules
-                    .run_now(&task.task_id)
+                    .run_now_to_its_end(task.task_id.clone())
                     .await
                     .map_err(|error| ToolError::tool(error.into_proto().message))?;
                 Ok(structured(
