@@ -8734,7 +8734,7 @@ mod tests {
         let frame = |id, body| serde_json::to_string(&ClientFrame { id, body }).unwrap();
         let (files, wait) = oneshot::channel();
         connection.reads.files = Some(wait);
-        let (pages, wait) = oneshot::channel();
+        let (pages, wait) = watch::channel(());
         connection.reads.pages = Some(wait);
         for request in [
             frame(
@@ -9652,7 +9652,7 @@ mod tests {
     async fn a_full_read_queue_refuses_more_work_without_holding_stop() {
         let (_data, state, thread_id) = replay_fixture().await;
         let (mut connection, mut rx) = replay_connection(&state, 4);
-        let (gate, wait) = oneshot::channel();
+        let (gate, wait) = watch::channel(());
         connection.reads.pages = Some(wait);
         for id in 1..=33 {
             let frame = ClientFrame {

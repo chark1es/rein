@@ -22567,9 +22567,12 @@ Each page carries the cursor for continuing where it left off.
 
 Queued work checks the device's permission, engine and thread again after
 waiting and before replying. An account-backed read verifies its account
-generation when publishing. Link changes and listings keep their arrival
-order on a separate queue. Reruns, issue edits and handoffs use the same
-connection budgets and leave Stop and typing free. Disconnect and engine
+generation when publishing. Link changes keep their arrival order. Lists
+wait only for preceding changes, so one slow list never delays another.
+Forge, Linear and Jira changes have separate queues within the same
+connection budgets and leave Stop and typing free. If a publication check
+withholds the result of a dispatched write, the client learns the outcome
+is uncertain. Disconnect and engine
 replacement cancel outstanding reads and writes waiting for dispatch.
 The socket reader signals closure before the ordered lane drains. Once a
 write passes its dispatch check, losing the session cannot interrupt it halfway.
