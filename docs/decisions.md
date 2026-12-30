@@ -23274,8 +23274,8 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
 apostrophes are one character wherever rein searches, since they share one folding.
 
 A message, a new thread, recall and a review's summary go through `trimMessage`
-(`lib/messageText.ts`), which keeps the first line's indentation. A guest's message and the forges'
-own trimming of a review are the daemon's, and still trim whole.
+(`lib/messageText.ts`), which keeps the first line's indentation. The daemon does the same for a guest's
+message, a side question and a review sent to a forge (`trim_message` in rein-protocol).
 
 A chip has an id of its own from the moment it is added. The same reference taken out and added again while a message
 waits for its files is the next message's.
@@ -23528,7 +23528,6 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
 - Where the control shows only a glyph, the mode in force is named by its tip and menu alone while a change is
   on its way. The phone's one-row composer has no control, so there only the menu says it.
 - A comment kept until reload is stored after all if storage takes it before the page goes.
-- The forges' own trimming of a review's text, and a guest's, are the daemon's and stay as they are.
 
 ## ADR-311: Git writes use the checkout and branch the person confirmed
 

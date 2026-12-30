@@ -15,6 +15,10 @@ All notable changes to rein are recorded here. The format follows
   copy or discard what you wrote for it, from a notice after the thread list.
 - **Answered questions** stay in the conversation, with your answer.
 - `⌘G` / `Ctrl+G` steps through Find.
+- **Conversations that cannot be read** no longer keep rein from starting. The sidebar and the phone's
+  inbox name them, and you can see why, export what can be read, or try again. Nothing is deleted.
+- **More conversations to import.** rein finds compressed Codex conversations (where the computer has
+  `zstd`) and older ones behind unusable files, and keeps separate clones of one repository apart.
 
 ### Changed
 
@@ -66,6 +70,22 @@ All notable changes to rein are recorded here. The format follows
   on.
 - A computer that refuses this device has its threads hidden, not deleted. They come back when it
   accepts the device again, or are removed after 7 days.
+- **Typing, Stop and approvals stay free** while files, Git, pull requests or trackers answer slowly.
+- **Git acts on what you confirmed.** Commit, push and pull requests go only to the branch, commit and
+  destination that were on screen. If something changed, rein says what and lets you look again. When an
+  answer is lost, it says that it could not confirm the push or commit, not that it failed.
+- **Work goes to its own computer.** A waiting reply, a start or a draft goes only to the computer it was
+  written for, and is sent once, also with two windows open or after an update. After a restored backup rein
+  asks first. Signing out clears what was kept for the account.
+- **Pull request watches** tell an agent of each check, review and merge once, also after a restart, and
+  wait for workflows that GitHub still has in line.
+- **Scheduled tasks** survive restarts without running twice. A one-time task that could not start is tried
+  again, and pauses after repeated failures.
+- **Search** opens the very message it found, and finds more accented and Greek text and either kind of
+  apostrophe. File suggestions appear while a large project is still being scanned.
+- **Terminal.** Closing a running one asks first. A paste runs once, and is dropped instead of run late when
+  the connection was lost.
+- Settling a thread with the new-thread draft open leaves the draft open.
 - Every icon button shows rein's own tip, also to say why it is off.
 - Android: rein stops redialling while put away, unless a reply, new thread or upload is waiting.
 - Screen readers hear replies, approvals and the end of a turn while you read further back.
@@ -101,6 +121,17 @@ All notable changes to rein are recorded here. The format follows
   another device.
 - The web app recovers when its code fails to load.
 - Linux opens even when a link-registration helper hangs, and Back on Android 8 to 11 keeps the inbox.
+- What you had staged survives a commit that a hook refuses. A commit of staged files stops when one of
+  them has newer edits than the ones shown, and a generated message is written from the same files.
+- Before a pull request from a new branch, rein says when it also commits your changed and new files.
+- A file that is too large to show is no longer drawn as deleted, and Revert leaves it alone.
+- OpenCode keeps replies, questions and approvals after a lost connection.
+- Dictation set to stay on this computer never goes to an outside service because a model is missing.
+- Questions that Codex marks as secret are no longer asked in the conversation.
+- After a double click or a held button, Approve, Start and Discard act only on what you pressed them for.
+- With several accounts, an issue is changed only as the account its project uses now.
+- When you lose access to a repository, its issues and pull requests disappear from the page.
+- File rewind works on drives with fixed permissions, and keeps edits made meanwhile.
 
 ## 2.10.0 — 2026-12-28
 
