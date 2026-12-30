@@ -3,6 +3,9 @@ import {
   HELD_REPLY_MAX_AGE_MS,
   HELD_REPLY_RESEND_MS,
   type HeldReply,
+  heldReplyCopy,
+  isHeldReplyAccepted,
+  noteHeldReplyAccepted,
   readAllHeldReplies,
   removeHeldReply,
   saveHeldReply,
@@ -241,6 +244,21 @@ describe("held replies (ADR-093)", () => {
     // One that is not in it is not added.
     saveHeldReply("h", "th", reply("c", 1_200));
     expect(JSON.parse(store.getItem(LIST) ?? "")).toHaveLength(2);
+  });
+
+  it("remembers for a week that a daemon has a reply, in place of its words", () => {
+    const store = memoryStorage();
+    setHeldReplyStorageForTests(store);
+    store.setItem(LIST, JSON.stringify([reply("a")]));
+    noteHeldReplyAccepted("h", "th", "a");
+    expect(isHeldReplyAccepted("h", "th", "a")).toBe(true);
+    expect(heldReplyCopy("h", "th", "a")).toBe("over");
+    // Neither another window's discard nor a start takes the note away.
+    removeHeldReply("h", "th", "a");
+    expect(readAllHeldReplies(Date.now())).toEqual([]);
+    expect(isHeldReplyAccepted("h", "th", "a")).toBe(true);
+    readAllHeldReplies(Date.now() + HELD_REPLY_MAX_AGE_MS + 1_000);
+    expect(store.length).toBe(0);
   });
 
   it("leaves what it does not know in an old list as it was", () => {

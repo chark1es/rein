@@ -23319,7 +23319,8 @@ turn, because every place rein keeps is a row, and a turn is one row.
   replies, the hold ends the same way, with a notice of its own. A stored copy that cannot be read at the moment of a send is not
   taken for one that never left, by a press on Retry neither: another window may have noted there that it went. One that is gone once
   it can be read was settled by another window, and is not written back. What ended a reply is noted beside it: one that
-  a daemon has never goes again by a Retry in a window that did not hear of it, also when another one discards its row, and
+  a daemon has never goes again by a Retry in a window that did not hear of it, also when another one discards its row (without
+  a database, a note in place of the stored copy says so for a week), and
   one that was only discarded does. The copy is
   not written over, and a daemon that takes repeats twice gets nothing until it can be read. After two minutes the
   reply is May have been delivered, and only Send again sends it. Where the

@@ -185,6 +185,8 @@ import {
   heldOrder,
   heldReplyCopy,
   heldReplyIdIn,
+  isHeldReplyAccepted,
+  noteHeldReplyAccepted,
   readAllHeldReplies,
   removeHeldReply,
   saveHeldReply,
@@ -8983,7 +8985,12 @@ addBusyCheck(() => [...outbox, ...unsent.values()].some(({ held, stored }) => he
 
 /** Forgets a reply's stored copy once nothing more can happen to it. */
 function release(entry: OutboxEntry, how: "discarded" | "accepted" = "discarded"): void {
-  if (entry.held) void endReply(entry.clientMessageId, how);
+  if (entry.held) {
+    const { host, threadId, clientMessageId } = entry;
+    void endReply(clientMessageId, how).then((isNoted) => {
+      if (!isNoted && how === "accepted") noteHeldReplyAccepted(host, threadId, clientMessageId);
+    });
+  }
   removeHeldReply(entry.host, entry.threadId, entry.clientMessageId);
   entry.held = false;
 }
@@ -9715,6 +9722,11 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
   if (waitingIn(machine, threadId) >= OUTBOX_MAX_PER_THREAD) {
     outboxFullToast(machine, threadId, false);
     return false;
+  }
+  // Without a database only its stored copy says that a daemon has it by now.
+  if (isHeldReplyAccepted(kept.host, threadId, kept.clientMessageId)) {
+    dropSettled(kept);
+    return true;
   }
   unsent.delete(localId);
   const { reason, why: _said, ...entry } = kept;

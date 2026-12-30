@@ -179,6 +179,14 @@ function isHeldReply(value: unknown): value is HeldReply {
  */
 const GONE = "gone";
 
+/**
+ * In a record's place where no database can note it: a daemon has this reply. Another
+ * window that still shows it must not send it again, whatever the person presses there.
+ */
+type Accepted = { acceptedAt: number };
+const isAccepted = (record: unknown): record is Accepted =>
+  typeof (record as Partial<Accepted> | null | undefined)?.acceptedAt === "number";
+
 /** What a key holds, or undefined when it holds nothing. Throws when it cannot be read. */
 function readKey(store: HeldReplyStorage, key: string): unknown {
   const raw = store.getItem(key);
@@ -247,13 +255,32 @@ export function removeHeldReply(host: string, threadId: ThreadId, clientMessageI
       (held) => !isHeldReply(held) || held.clientMessageId !== clientMessageId,
     );
     if (left.length !== all.length) writeList(store, list, left);
-    store.removeItem(record);
+    if (!isHeldReplyAccepted(host, threadId, clientMessageId)) store.removeItem(record);
   } catch {
     try {
       store.setItem(record, JSON.stringify(GONE));
     } catch {
       // Nothing can be written: it was marked as maybe sent before it went.
     }
+  }
+}
+
+/** Notes that a daemon has the reply, where the database cannot ({@link Accepted}). */
+export function noteHeldReplyAccepted(host: string, threadId: ThreadId, id: string): void {
+  try {
+    const accepted: Accepted = { acceptedAt: Date.now() };
+    openStorage()?.setItem(recordKey(host, threadId, id), JSON.stringify(accepted));
+  } catch {
+    // Nothing on this device can be written.
+  }
+}
+
+export function isHeldReplyAccepted(host: string, threadId: ThreadId, id: string): boolean {
+  try {
+    const store = openStorage();
+    return store !== null && isAccepted(readKey(store, recordKey(host, threadId, id)));
+  } catch {
+    return false;
   }
 }
 
@@ -280,7 +307,7 @@ export function heldReplyCopy(host: string, threadId: ThreadId, clientMessageId:
     const store = openStorage();
     if (!store) return { maybeSent: false, maybeSentUnkeyed: false };
     const record = readKey(store, recordKey(host, threadId, clientMessageId));
-    if (record === GONE) return "over";
+    if (record === GONE || isAccepted(record)) return "over";
     if (record !== undefined) return isHeldReply(record) ? record : "unread";
     const listed = readList(store, threadKey(host, threadId)).find(
       (held) => isHeldReply(held) && held.clientMessageId === clientMessageId,
@@ -382,7 +409,9 @@ export function readAllHeldReplies(
       }
       const record = readKey(store, key);
       if (record === GONE) kept.gone.add(id);
-      else if (isHeldReply(record)) kept.records.push(record);
+      else if (isAccepted(record)) {
+        if (now - record.acceptedAt >= HELD_REPLY_MAX_AGE_MS) store.removeItem(key);
+      } else if (isHeldReply(record)) kept.records.push(record);
     } catch (error) {
       if (id === null) kept.list = null;
       // Text that is no JSON reads the same the next time.

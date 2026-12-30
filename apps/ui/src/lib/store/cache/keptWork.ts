@@ -693,8 +693,11 @@ export function keepsReplyClaims(): boolean {
   return openDatabase() !== null;
 }
 
-/** The reply was discarded, or a daemon has it: no window sends or shows it from here on. */
-export async function endReply(id: string, how: "discarded" | "accepted"): Promise<void> {
+/**
+ * The reply was discarded, or a daemon has it: no window sends or shows it from here on.
+ * False where that could not be noted.
+ */
+export async function endReply(id: string, how: "discarded" | "accepted"): Promise<boolean> {
   const row: ReplyClaim = {
     key: claimKey(id),
     takenBy: page,
@@ -702,14 +705,17 @@ export async function endReply(id: string, how: "discarded" | "accepted"): Promi
     over: true,
     ...(how === "accepted" ? { accepted: true } : {}),
   };
-  await inTurn(({ forClaims }) =>
+  return inTurn(({ forClaims }) =>
     forClaims.change("workIndex", (rows) => {
       // A window that did not hear of the answer discards its row: a daemon has it still.
       const there = claims(rows).find(({ key }) => key === row.key);
       if (there?.accepted && !row.accepted) return null;
       return { put: [{ store: "workIndex", row }] };
     }),
-  ).catch(() => undefined);
+  ).then(
+    () => true,
+    () => false,
+  );
 }
 
 /** Whether {@link endReply} was called for it. False where storage does not say. */
