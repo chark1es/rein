@@ -15,4 +15,9 @@ paths: Array<string>,
 /**
  * Whether `paths` stops before `count`.
  */
-truncated: boolean, };
+truncated: boolean, 
+/**
+ * Digest of every path and change kind in Git order when the list is cut.
+ * Older daemons omit it. File contents are not included.
+ */
+digest?: string, };

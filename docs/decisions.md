@@ -4724,9 +4724,9 @@ it on the main project from `alice:feature` into `acme/parent:main`.
   fixes and apply either way. Three council rounds left races specific to split remotes; those
   are the follow-ups below, and fixing them is the condition for leaving Labs.
 - **Compare repositories, not transports.** Different HTTPS and SSH URLs for the same
-  repository, an unknown host or a mirror path do not establish a split. If Git cannot
-  read the fetch URL, fork routing still treats the counts as unknown, but the daemon
-  omits `fetches_elsewhere` until it can identify both repositories.
+  repository, an unknown host or a mirror path do not establish a split. Status uses
+  the addresses it already pinned. When a rewrite hides the forge, the passive
+  status read gets the configured fetch URL with the branch settings.
 
 Follow-ups before it leaves Labs:
 
@@ -19539,9 +19539,11 @@ staging.
 - **A new branch is one request, offered where it is needed.** `GitCreateBranch` runs `checkout
   --no-track -b` at `HEAD` and answers with the status. The client pins the rest of the chain to that
   status, as ADR-077 has it, so nothing after the switch can reach the branch it left.
-  If checkout changes the file list or the list is incomplete, stop for review
-  before committing or pushing. The local
-  default branch is not reset when its unpushed commits go along: moving a branch someone else may
+  If checkout changes the file list, stop for review before committing or pushing.
+  Each list cut at 100 paths includes a digest of all its paths and change kinds,
+  including old names of staged renames. A cut list from an older daemon without
+  a digest still needs review. The local default branch is not reset when its
+  unpushed commits go along: moving a branch someone else may
   use is not the button's call, and the dialog says that both have them.
 - **The daemon names the branch.** `suggested_branch` in the status is the branch prefix and the
   thread's title with a free suffix, read only on the default branch. The client knows neither the

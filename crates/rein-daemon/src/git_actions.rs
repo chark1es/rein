@@ -680,7 +680,9 @@ pub async fn commit(
 /// table is at hand, so every status a client receives carries it.
 fn name_repo(workspace: &Path, status: &mut GitThreadStatus, naming: Option<&RepoNaming>) {
     if let (Some(target), Some(naming)) = (status.push_target.as_mut(), naming) {
-        resolve_push_repo(workspace, target, &naming.hosts, naming.fork_prs);
+        // A status already pinned both URLs. Use the same snapshot for naming.
+        let push = target.url.clone();
+        name_push_target(workspace, target, &naming.hosts, naming.fork_prs, &push);
     }
 }
 
@@ -1537,7 +1539,7 @@ fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitAc
                     STATUS_TIMEOUT,
                 )?;
                 let staged_renames = name_status_renames(&staged);
-                let staged = name_status_paths(staged);
+                let staged = name_status_changes(staged, true);
                 // Plumbing through a refreshed private index: porcelain `git diff` saves
                 // its stat refresh under `index.lock` even with optional locks off, and
                 // an agent's `git add` or `commit` then fails on that lock (ADR-207).
@@ -1560,24 +1562,30 @@ fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitAc
                             index.remaining(),
                         )
                         .map_err(GitActionError::Git)?;
-                        git::content_changes(workspace, index, &raw)
-                            .into_iter()
-                            .filter_map(|record| utf8_path(&record.path))
-                            .collect()
+                        GitChangeSet::from_changes(
+                            git::content_changes(workspace, index, &raw)
+                                .into_iter()
+                                .filter_map(|record| {
+                                    Some((record.status, utf8_path(&record.path)?, None))
+                                }),
+                        )
                     }
-                    None => name_status_paths(git_bytes(
-                        workspace,
-                        &[
-                            "-c",
-                            "diff.autoRefreshIndex=false",
-                            "diff",
-                            "--ignore-submodules=dirty",
-                            "--relative",
-                            "--name-status",
-                            "-z",
-                        ],
-                        STATUS_TIMEOUT,
-                    )?),
+                    None => name_status_changes(
+                        git_bytes(
+                            workspace,
+                            &[
+                                "-c",
+                                "diff.autoRefreshIndex=false",
+                                "diff",
+                                "--ignore-submodules=dirty",
+                                "--relative",
+                                "--name-status",
+                                "-z",
+                            ],
+                            STATUS_TIMEOUT,
+                        )?,
+                        false,
+                    ),
                 };
                 drop(read_index);
 
@@ -1632,8 +1640,8 @@ fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitAc
             upstream,
             ahead,
             behind,
-            staged: GitChangeSet::new(staged),
-            unstaged: GitChangeSet::new(unstaged),
+            staged,
+            unstaged,
             untracked: GitChangeSet::new(untracked),
             operation,
             push_target,
@@ -1733,46 +1741,49 @@ pub(crate) fn resolve_push_repo(
     hosts: &rein_forge::ForgeHosts,
     fork_prs: bool,
 ) {
-    let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
-    target.repo = effective_push_url(workspace, &target.remote)
-        .and_then(|url| {
-            detect(url).or_else(|| configured_push_url(workspace, &target.remote).and_then(detect))
+    // A pinned open still verifies the live push destination.
+    let Some(push) = effective_push_url(workspace, &target.remote) else {
+        target.repo = None;
+        target.pr_candidates.clear();
+        return;
+    };
+    name_push_target(workspace, target, hosts, fork_prs, &push);
+}
+
+fn name_push_target(
+    workspace: &Path,
+    target: &mut GitPushTarget,
+    hosts: &rein_forge::ForgeHosts,
+    fork_prs: bool,
+    push: &str,
+) {
+    let detect = |url: &str| rein_forge::detect_remote(&target.remote, url, hosts);
+    target.repo = detect(push)
+        .or_else(|| {
+            configured_push_url(workspace, &target.remote)
+                .as_deref()
+                .and_then(detect)
         })
         .map(|remote| remote.repo);
-    let split = fetches_elsewhere(workspace, target, hosts);
-    target.fetches_elsewhere = split == Some(true);
-    target.counts_unknown = fork_prs && split.unwrap_or(true);
+    // RemotePin only supplies a separate fetch URL when the addresses differ.
+    // Two transports for one repository (or an unknown host) are not a fork.
+    target.fetches_elsewhere = match (&target.repo, target.fetch_url.as_deref()) {
+        (Some(push), Some(fetch)) => detect(fetch)
+            .or_else(|| {
+                configured_fetch_url(workspace, &target.remote)
+                    .as_deref()
+                    .and_then(detect)
+            })
+            .is_some_and(|fetched| !same_repo(push, &fetched.repo)),
+        _ => false,
+    };
+    target.counts_unknown = fork_prs && target.fetches_elsewhere;
     target.pr_candidates = match target.repo.as_ref() {
         Some(repo) if fork_prs && repo.forge.opens_pr_from_fork() => {
             pr_candidates(workspace, target, repo, hosts)
         }
         _ => Vec::new(),
     };
-}
-
-/// Whether the push remote fetches another repository than its push URL
-/// names (`pushurl` pointing at a fork). Only when BOTH name forge
-/// repositories, and different ones: split https/ssh URLs of one repository,
-/// a host the table does not know, or a mirror path are not a fork, and
-/// marking them unknown would make every push ask about a default branch
-/// nobody can name. Its `refs/remotes/<remote>/*` then mirror the fetch
-/// repository and say nothing about the one a push updates. If Git fails
-/// to read the fetch URL, keep the counts unknown for fork routing without
-/// claiming that a different repository was identified.
-fn fetches_elsewhere(
-    workspace: &Path,
-    target: &GitPushTarget,
-    hosts: &rein_forge::ForgeHosts,
-) -> Option<bool> {
-    let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
-    let url = fetch_url(workspace, &target.remote)?;
-    let fetch_repo = detect(url)
-        .or_else(|| configured_fetch_url(workspace, &target.remote).and_then(detect))
-        .map(|remote| remote.repo);
-    Some(match (&target.repo, &fetch_repo) {
-        (Some(push), Some(fetched)) => !same_repo(push, fetched),
-        _ => false,
-    })
 }
 
 /// Most remotes read as pull request candidates, so a workspace with many
@@ -2070,23 +2081,23 @@ fn parse_ahead_behind(value: &str) -> Option<(u32, u32)> {
 
 /// Paths from `git diff --name-status -z`, taking the current path of a
 /// rename or copy.
-fn name_status_paths(output: Vec<u8>) -> Vec<String> {
+fn name_status_changes(output: Vec<u8>, staged: bool) -> GitChangeSet {
     let mut records = output
         .split(|byte| *byte == 0)
         .filter(|record| !record.is_empty());
-    let mut paths = Vec::new();
-    while let Some(status) = records.next() {
-        let renamed = matches!(status.first(), Some(b'R' | b'C'));
-        if renamed {
-            let _previous = records.next();
+    GitChangeSet::from_changes(std::iter::from_fn(|| {
+        while let Some(status) = records.next() {
+            let kind = status[0];
+            let previous = match kind {
+                b'R' | b'C' => records.next().filter(|_| staged && kind == b'R'),
+                _ => None,
+            };
             if let Some(path) = records.next().and_then(utf8_path) {
-                paths.push(path);
+                return Some((kind, path, previous));
             }
-        } else if let Some(path) = records.next().and_then(utf8_path) {
-            paths.push(path);
         }
-    }
-    paths
+        None
+    }))
 }
 
 /// The renames in `git diff --name-status -z`, as many as a status lists
@@ -3208,15 +3219,16 @@ fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError>
     choose_remote(&remotes, branch, config)
 }
 
-// A status needs just these four values. Git normalises section and key
-// case but preserves the branch name. The last value wins, as with --get.
+// Also collect configured fetch URLs for transports rewritten to local paths.
+// Git normalises section and key case but preserves branch and remote names.
+// The last value wins, as with --get.
 fn push_config(workspace: &Path, branch: &str) -> Option<[Option<String>; 4]> {
     let (status, out, stderr) = git::run_raw_command_with_input(
         git::command(workspace).args([
             "config",
             "-z",
             "--get-regexp",
-            r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault)$",
+            r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault|remote\..*\.url)$",
         ]),
         None,
         STATUS_TIMEOUT,
@@ -3232,9 +3244,23 @@ fn push_config(workspace: &Path, branch: &str) -> Option<[Option<String>; 4]> {
         format!("branch.{branch}.merge"),
     ];
     let mut result = [None, None, None, None];
-    for line in std::str::from_utf8(&out).ok()?.split('\0') {
-        let (key, value) = line.split_once('\n').unwrap_or((line, ""));
-        if let Some(i) = keys.iter().position(|k| k == key) {
+    for record in out.split(|byte| *byte == 0) {
+        let mut fields = record.splitn(2, |byte| *byte == b'\n');
+        let key = fields.next()?;
+        let value = fields.next().unwrap_or_default();
+        if key.starts_with(b"remote.") && key.ends_with(b".url") {
+            // A rewrite can hide a forge. Save the same answer as a later
+            // `git config --get` without requiring other remotes to be UTF-8.
+            READ_MEMO.with(|memo| {
+                if let Some(memo) = memo.borrow_mut().as_mut()
+                    && let Ok(key) = std::str::from_utf8(key)
+                {
+                    let args = vec!["config".into(), "--get".into(), key.to_owned()];
+                    memo.insert((workspace.to_owned(), args), Ok(value.to_vec()));
+                }
+            });
+        } else if let Some(i) = keys.iter().position(|k| k.as_bytes() == key) {
+            let value = std::str::from_utf8(value).ok()?;
             result[i] = (i < 2 || value != ".").then(|| value.to_owned());
         }
     }

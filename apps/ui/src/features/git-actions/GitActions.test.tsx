@@ -386,6 +386,38 @@ describe("GitActions button", () => {
     expect(writes()).toEqual(["git_create_branch"]);
   });
 
+  it.each([
+    { before: "one", after: "two", review: true },
+    { before: "one", after: "one", review: false },
+    { before: undefined, after: undefined, review: true },
+  ])(
+    "checks files past the first 100 after checkout ($before → $after)",
+    async ({ before, after, review }) => {
+      const cut = (digest?: string) => ({
+        count: 101,
+        paths: Array.from({ length: 100 }, (_, i) => `file-${i}`),
+        truncated: true,
+        ...(digest ? { digest } : {}),
+      });
+      daemon({ status: { ...ON_MAIN, untracked: cut(before) } });
+      const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
+      request.mockImplementation(async (body: Body) => {
+        const reply = (await answer(body)) as { status: GitThreadStatus };
+        if (body.type === "git_create_branch") reply.status.untracked = cut(after);
+        return reply;
+      });
+      render(<WithPanel />);
+      fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Create branch & open PR" }));
+      if (review) {
+        await screen.findByText(/Review the files on the new branch/);
+        expect(writes()).toEqual(["git_create_branch"]);
+      } else {
+        await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+      }
+    },
+  );
+
   it("takes work off the default branch: new branch, commit, push and PR", async () => {
     daemon({ status: ON_MAIN });
     renderButton();
