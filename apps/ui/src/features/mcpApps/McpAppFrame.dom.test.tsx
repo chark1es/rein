@@ -45,6 +45,7 @@ import {
   isAppsOffRefusal,
   setAppSenderForTests,
 } from "./api";
+import { APP_DEFAULT_HEIGHT, appHeight, rememberAppHeight } from "./heights";
 import McpAppFrame, { ASK_ARM_MS, AskBar } from "./McpAppFrame";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -124,6 +125,28 @@ describe("an app's frame", () => {
       tool_call_id: "call_1",
       offset: 0,
     });
+  });
+
+  it("keeps the height it last had, from loading on, when its row comes back", async () => {
+    let deliver: (reply: unknown) => void = () => undefined;
+    setAppSenderForTests(
+      () =>
+        new Promise((resolve) => {
+          deliver = resolve as (reply: unknown) => void;
+        }),
+    );
+    rememberAppHeight("desk/thr_1", "call_1", 640);
+    const container = await render(<McpAppFrame threadId="desk/thr_1" toolCall={call} />);
+    expect(container.querySelector<HTMLElement>(".q-skel")?.style.height).toBe("640px");
+    // The wait is drawn, not written, and said to a screen reader (ADR-072).
+    expect(container.querySelector(".q-mcp-app-note")).toBeNull();
+    await act(async () => {
+      deliver(documentReply);
+    });
+    await settle();
+    expect(container.querySelector("iframe")?.style.height).toBe("640px");
+    // Another call's app has its own.
+    expect(appHeight("desk/thr_1", "call_2")).toBe(APP_DEFAULT_HEIGHT);
   });
 
   it("stops when its own computer turns apps off, not when another does", async () => {

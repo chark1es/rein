@@ -42,6 +42,7 @@ import { threadTrayKey } from "@/features/attachments/persistence";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useCaptureSlot } from "@/features/capture/target";
 import { compactThread, parseCompactCommand } from "@/features/compaction/compaction";
+import { focusOnOpen, typeInto } from "@/features/composer/autofocus";
 import {
   cachedGoalSupport,
   loadHarnessCommandList,
@@ -135,6 +136,7 @@ import {
 } from "@/lib/store/appStore";
 import { scopedThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
+import { sizesItself } from "./AnswerField";
 import { composerMessage } from "./composerMessage";
 import {
   boxMetrics,
@@ -183,16 +185,39 @@ function boxCap(element: HTMLTextAreaElement, phone: boolean): number {
 }
 
 /**
+ * Whether the stylesheet sizes the desktop's box to its text (`field-sizing`),
+ * so a key press measures nothing. A height left by the phone's layout goes.
+ */
+function boxSizesItself(element: HTMLTextAreaElement, phone: boolean): boolean {
+  if (phone || !sizesItself()) return false;
+  if (element.style.height !== "") element.style.height = "";
+  return true;
+}
+
+/**
+ * Sets the box to the height `measure` reads from it at its natural one. The
+ * room it had stays taken meanwhile: a shorter box makes the thread above
+ * taller for a moment, and the browser would scroll it off its end.
+ */
+function resizeBox(element: HTMLTextAreaElement, measure: () => string): void {
+  element.style.marginBottom = `${element.offsetHeight}px`;
+  element.style.height = "auto";
+  element.style.height = measure();
+  element.style.marginBottom = "";
+}
+
+/**
  * Makes the box as tall as its text, up to its cap. Put away while a card over
  * it is answered, or for the terminal (quiet.css), it measures as nothing and
  * keeps the height it had.
  */
 function fitBox(element: HTMLTextAreaElement, phone: boolean): void {
+  if (boxSizesItself(element, phone)) return;
   const before = element.style.height;
-  element.style.height = "auto";
-  const { scrollHeight } = element;
-  element.style.height =
-    scrollHeight === 0 ? before : `${Math.min(scrollHeight, boxCap(element, phone))}px`;
+  resizeBox(element, () => {
+    const { scrollHeight } = element;
+    return scrollHeight === 0 ? before : `${Math.min(scrollHeight, boxCap(element, phone))}px`;
+  });
 }
 
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
@@ -457,6 +482,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     onReferencesChange: setReferences,
     attachments,
     enterAlwaysSends: editing !== null,
+    nothingToSend: () => editing === null && !blocked && !sendable,
     // While a turn runs the other chord is the opposite of queue or steer;
     // with nothing running there is no opposite, so it sends and goes to the
     // next thread (T3's "Send and go to next", ADR-110).
@@ -497,7 +523,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     dropRoot: rootRef,
   });
 
-  useEffect(() => {
+  // Before paint: the thread left must not show its words in this one.
+  useLayoutEffect(() => {
     shownThread.current = { host: summary.host, threadId: summary.thread_id };
     const entry = readThreadDraftEntry(summary.host, summary.thread_id);
     box.show(entry.text);
@@ -519,6 +546,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => {
     if (focusNonce > 0) ref.current?.focus();
   }, [focusNonce]);
+
+  // Whoever opens a thread, or types with the focus nowhere, is writing to it.
+  // Not on a thread that waits for an answer: they came to read what it asks.
+  const waitsForAnswer = useLatest(summary.agent_state === "awaiting_approval");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
+  useEffect(() => {
+    if (waitsForAnswer.current) return;
+    return focusOnOpen(() => ref.current);
+  }, [summary.host, summary.thread_id]);
+  useEffect(() => typeInto(() => ref.current), []);
 
   // Another tab may edit this thread's draft. Adopt its text only while this
   // composer has no unsaved edit of its own: an active queue edit owns the box,
@@ -708,11 +745,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     setPhoneExpanded(next);
   };
 
-  const autosize = () => {
-    const element = ref.current;
-    if (!element) return;
-    const before = element.style.height;
-    element.style.height = "auto";
+  /** The height its words ask for, read at its natural one; null when not laid out. */
+  const naturalHeight = (element: HTMLTextAreaElement): string | null => {
     // An empty box showing a suggestion is as tall as the suggestion's words.
     // On a phone an empty box with a plain placeholder is one line, however
     // a browser measures a placeholder that would wrap (it is cut with an
@@ -725,9 +759,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           ? phoneBoxLine(element)
           : element.scrollHeight;
     if (isPhone) layoutPhoneRow(element);
-    // Not laid out, like `fitBox`.
-    element.style.height =
-      element.scrollHeight === 0 ? before : `${Math.min(shown, boxCap(element, isPhone))}px`;
+    return element.scrollHeight === 0 ? null : `${Math.min(shown, boxCap(element, isPhone))}px`;
+  };
+
+  const autosize = () => {
+    const element = ref.current;
+    if (!element || boxSizesItself(element, isPhone)) return;
+    const before = element.style.height;
+    resizeBox(element, () => naturalHeight(element) ?? before);
   };
 
   // On a phone the box's text decides its layout, however the text arrived
@@ -1453,6 +1492,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ref={ref}
       value={text}
       rows={1}
+      dir="auto"
       aria-label={replyTo}
       placeholder={boxReason ?? (isPhone ? phoneGhost : null) ?? suggestion.text ?? replyTo}
       data-suggestion={suggestion.text !== null ? "" : undefined}

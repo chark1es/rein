@@ -29,6 +29,8 @@ import { preparePlatform } from "./lib/platform/mobile";
 // The desktop main view opens its own new-window links (the shell keeps the
 // opener plugin's handler out of browser tabs, ADR-148).
 import { bootExternalLinks } from "./lib/platform/openExternal";
+// How much room a scrollbar takes, before the first layout reserves it.
+import { bootScrollbarRoom } from "./lib/platform/scrollbarRoom";
 import { recoverFromStaleChunks } from "./lib/platform/staleChunks";
 // The Windows desktop app draws its own title bar (ADR-131): marked on
 // <html> before the first render, so the layout never shifts under it.
@@ -46,6 +48,7 @@ bootWindowChrome();
 bootExternalLinks();
 bootBackButton();
 bootKeyboardInset();
+bootScrollbarRoom();
 // Forwards to dev servers belong to the page that started them: a reload or
 // an interface update stops the ones the last page left (ADR-158). Loaded
 // after first paint; the shell's first listen waits for it anyway.

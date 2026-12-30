@@ -119,19 +119,29 @@ describe("a button that asks for a second press", () => {
     expect(button().getAttribute("aria-describedby")).toBe(line.id);
   });
 
-  it.each(["Cancel", "Escape", "a change"])(
+  it.each(["Cancel", "Escape"])(
     "gives the focus back to the button when %s takes Cancel away",
     (how) => {
       cleanup();
-      const view = render(<Merge head="a" />);
+      render(<Merge head="a" />);
       fireEvent.click(button());
       const cancel = screen.getByRole("button", { name: "Cancel" });
       cancel.focus();
       if (how === "Cancel") fireEvent.click(cancel);
-      else if (how === "Escape") fireEvent.keyDown(cancel, { key: "Escape" });
-      else view.rerender(<Merge head="b" />);
+      else fireEvent.keyDown(cancel, { key: "Escape" });
       expect(armed()).toBe(false);
       expect(document.activeElement).toBe(button());
     },
   );
+
+  it("puts the focus beside the button, not on it, when what it is about changes", () => {
+    cleanup();
+    const view = render(<Merge head="a" />);
+    fireEvent.click(button());
+    screen.getByRole("button", { name: "Cancel" }).focus();
+    view.rerender(<Merge head="b" />);
+    expect(armed()).toBe(false);
+    expect(document.activeElement).not.toBe(button());
+    expect(document.activeElement?.contains(button())).toBe(true);
+  });
 });

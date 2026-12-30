@@ -8,6 +8,10 @@
  * again. Nothing in this file touches the DOM, so it is tested directly.
  */
 
+import { APP_DEFAULT_HEIGHT } from "./heights";
+
+export { APP_DEFAULT_HEIGHT };
+
 export const MCP_APP_PROTOCOL_VERSION = "2026-01-26";
 
 /** Largest message accepted from an app, serialized. */
@@ -15,7 +19,6 @@ export const MAX_APP_MESSAGE_BYTES = 1024 * 1024;
 /** Tool calls and resource reads an app may have waiting at once. */
 export const MAX_APP_CALLS_IN_FLIGHT = 4;
 export const APP_MIN_HEIGHT = 80;
-export const APP_DEFAULT_HEIGHT = 320;
 export const APP_MAX_HEIGHT = 2000;
 
 const MAX_METHOD_LENGTH = 128;

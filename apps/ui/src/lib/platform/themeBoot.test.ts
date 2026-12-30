@@ -298,3 +298,56 @@ describe("a reset made in safe mode, then a normal start (ADR-150, council r1)",
     expect(document.getElementById(CUSTOM_CSS_STYLE_ID)).toBeNull();
   });
 });
+
+describe("the outline before the first render (ADR-299)", () => {
+  const html = document.documentElement;
+  const outline = readFileSync(resolve(__dirname, "../../../index.html"), "utf8");
+  const quiet = readFileSync(resolve(__dirname, "../../styles/quiet.css"), "utf8");
+
+  afterEach(() => {
+    for (const key of ["boot", "bootSide", "bootTabs"]) delete html.dataset[key];
+    html.style.removeProperty("--boot-side");
+    window.localStorage.clear();
+    delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  });
+
+  it("shares the rules of the parts it stands for, so nothing moves", () => {
+    for (const [real, drawn] of [
+      ["q-app", "q-boot"],
+      ["q-side", "q-boot-side"],
+      ["q-side-hd", "q-boot-hd"],
+      ["q-side-top", "q-boot-top"],
+      ["q-side-search", "q-boot-search"],
+      ["q-side-ft", "q-boot-ft"],
+      ["q-side-rail", "q-boot-rail"],
+      ["q-ph-tabbar", "q-boot-tabs"],
+    ]) {
+      expect(outline, drawn).toContain(`class="${drawn}"`);
+      expect(quiet, `${drawn} with ${real}`).toContain(`\n.${real},\n.${drawn} {`);
+    }
+    // Hidden from screen readers, and inside what React's first render replaces.
+    expect(outline).toMatch(/<div id="root">[\s\S]*<div class="q-boot" aria-hidden="true">/);
+  });
+
+  it("takes the sidebar this device last had", () => {
+    window.localStorage.setItem("rein.layout", JSON.stringify({ sidebarWidth: 330 }));
+    boot();
+    expect(html.style.getPropertyValue("--boot-side")).toBe("330px");
+    expect(html.dataset.bootSide).toBeUndefined();
+    window.localStorage.setItem(
+      "/app/rein.layout",
+      JSON.stringify({ sidebarOpen: false, sidebarWidth: 9_000 }),
+    );
+    html.style.removeProperty("--boot-side");
+    boot("http://localhost/app/theme-boot.js");
+    expect(html.dataset.bootSide).toBe("closed");
+    // Out of the range the app allows: its default stands.
+    expect(html.style.getPropertyValue("--boot-side")).toBe("");
+  });
+
+  it("is left out of the desktop and phone apps", () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    boot();
+    expect(html.dataset.boot).toBe("off");
+  });
+});

@@ -4,7 +4,7 @@ import { useMultilineEnter } from "@/lib/chatSettings";
 import { isImeKey, isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 
 /** Where CSS sizes the field to its text (`.q-ask-q-in`), nothing is measured. */
-function sizesItself(): boolean {
+export function sizesItself(): boolean {
   return typeof CSS !== "undefined" && !!CSS.supports?.("field-sizing", "content");
 }
 

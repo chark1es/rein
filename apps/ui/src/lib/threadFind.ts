@@ -11,7 +11,7 @@ import { inputFields, toolLabel, toolSummary } from "@/components/thread/toolPre
 import type { ToolCall } from "@/gen";
 import { plainOutput } from "@/lib/ansiOutput";
 import { fold } from "@/lib/palette";
-import type { StreamTurn } from "@/lib/store/projection";
+import type { StreamTurn, TurnItem } from "@/lib/store/projection";
 
 export type FindMatch = {
   /** The stream row (turn index) to scroll to. */
@@ -46,8 +46,11 @@ export function toolText(call: ToolCall): string {
 
 /** Non-overlapping occurrences of an already folded needle in `text`. */
 export function countOccurrences(text: string, needle: string): number {
+  return countFolded(fold(text), needle);
+}
+
+function countFolded(haystack: string, needle: string): number {
   if (!needle) return 0;
-  const haystack = fold(text);
   let count = 0;
   let at = haystack.indexOf(needle);
   while (at >= 0) {
@@ -58,43 +61,64 @@ export function countOccurrences(text: string, needle: string): number {
 }
 
 /**
+ * The folded text of each item searched. The projection keeps an item's
+ * identity until an event touches it, so a flush of a running reply folds that
+ * reply again and not the thread. Kept only as long as its search is open.
+ */
+export type FoldedItems = WeakMap<TurnItem, string>;
+
+/** What find searches in an item, or "" for one it leaves out. */
+function itemText(item: TurnItem): string {
+  switch (item.kind) {
+    case "message":
+      return item.text;
+    case "plan":
+      return item.entries.map((entry) => entry.content).join("\n");
+    case "tool":
+      return toolText(item.toolCall);
+    default:
+      return "";
+  }
+}
+
+/**
  * Every occurrence of `query` in the thread, in reading order: messages
  * (the person's and the agent's), plans and tool calls. Case and accents on
  * Latin letters are ignored, as in the palette.
  */
-export function findMatches(turns: readonly StreamTurn[], query: string): FindMatch[] {
+export function findMatches(
+  turns: readonly StreamTurn[],
+  query: string,
+  folded: FoldedItems = new WeakMap(),
+): FindMatch[] {
   const needle = fold(query.trim());
   if (!needle) return [];
   const matches: FindMatch[] = [];
-  const add = (row: number, key: string, text: string, toolCallId?: string) => {
-    const count = countOccurrences(text, needle);
-    for (let occurrence = 0; occurrence < count; occurrence += 1) {
-      matches.push(toolCallId ? { row, key, occurrence, toolCallId } : { row, key, occurrence });
-    }
-  };
   turns.forEach((turn, row) => {
     for (const item of turn.items) {
-      switch (item.kind) {
-        case "message":
-          if (item.text.trim()) add(row, item.itemId, item.text);
-          break;
-        case "plan":
-          add(row, item.itemId, item.entries.map((entry) => entry.content).join("\n"));
-          break;
-        case "tool":
-          add(
-            row,
-            toolFindKey(item.toolCall.tool_call_id),
-            toolText(item.toolCall),
-            item.toolCall.tool_call_id,
-          );
-          break;
-        default:
-          break;
+      let text = folded.get(item);
+      if (text === undefined) {
+        text = fold(itemText(item));
+        folded.set(item, text);
+      }
+      const count = countFolded(text, needle);
+      if (count === 0) continue;
+      const toolCallId = item.kind === "tool" ? item.toolCall.tool_call_id : null;
+      const key = toolCallId === null ? item.itemId : toolFindKey(toolCallId);
+      for (let occurrence = 0; occurrence < count; occurrence += 1) {
+        matches.push(toolCallId ? { row, key, occurrence, toolCallId } : { row, key, occurrence });
       }
     }
   });
   return matches;
+}
+
+/**
+ * Names a match whatever row and number it has now: both move as older turns
+ * join above it.
+ */
+export function matchId(match: FindMatch): string {
+  return `${match.key}\u0000${match.occurrence}`;
 }
 
 /** The match after (1) or before (-1) `index`, wrapping around. */
@@ -202,6 +226,9 @@ export function rangesIn(root: Node, needle: string): Range[] {
           text += value;
         }
         if (!joins) flush();
+      } else if ((child as Element).hasAttribute?.("data-find-skip")) {
+        // A control's own words (Copy on a code block), not the thread's.
+        flush();
       } else if (INLINE.has(child.nodeName)) {
         visit(child, joins);
       } else {

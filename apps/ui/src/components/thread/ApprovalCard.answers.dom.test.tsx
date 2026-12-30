@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { subagentStore } from "@/features/subagents/subagentStore";
 import type { HostSummary, SubagentView, ThreadSummary } from "@/gen";
@@ -121,6 +121,22 @@ describe("an approval's own options (ADR-253)", () => {
       "approve",
       "allow_session",
     );
+  });
+
+  it("opens the phone sheet with the focus on the sheet, never on an answer", async () => {
+    seed(approval);
+    render(
+      <PhoneApprovalSheet
+        thread={thread}
+        hostName="atlas"
+        approval={approval}
+        onClose={() => {}}
+      />,
+    );
+    const sheet = await screen.findByRole("dialog");
+    await waitFor(() => expect(sheet.contains(document.activeElement)).toBe(true));
+    // Its first button would remember a permission.
+    expect(document.activeElement?.closest("button")).toBeNull();
   });
 
   it("shows no control that does nothing when there is nothing to remember", () => {
