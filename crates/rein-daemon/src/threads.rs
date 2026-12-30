@@ -9711,6 +9711,14 @@ impl ThreadManager {
             .get()
             .into_iter()
             .flat_map(|held| held.keys().cloned())
+            .chain(
+                self.inner
+                    .unknown_runs
+                    .get()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, child)| child.clone()),
+            )
             .collect()
     }
 
@@ -20482,6 +20490,11 @@ impl Inner {
         let mut recheck_failed = false;
         for handle in handles {
             let mut record = handle.lock().await;
+            if self.supervisor_held(&record.meta.thread_id) {
+                // Even an absent ledger row cannot release a parked prompt
+                // when the supervisor could not establish its owner.
+                continue;
+            }
             let key = record.meta.thread_id.as_str().to_owned();
             let before = record.signature(&self.options.settings, self.now());
             let restored_parked = std::mem::take(&mut record.restored_parked);

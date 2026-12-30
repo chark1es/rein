@@ -173,14 +173,14 @@ impl SubagentManager {
         admission: rein_mcp::provider::ToolAdmission,
     ) -> Result<SubagentView, SubagentError> {
         let parent = request.parent_thread.clone();
-        if self
-            .inner
-            .records
-            .lock()
-            .await
-            .reserved_requests
-            .contains(&(parent.clone(), request_id.clone()))
-        {
+        let held = {
+            let records = self.inner.records.lock().await;
+            records.unknown_requests.contains(&parent)
+                || records
+                    .reserved_requests
+                    .contains(&(parent.clone(), request_id.clone()))
+        };
+        if held {
             return Err(SubagentError::Conflict(
                 "the subagent started by this request is awaiting journal repair".into(),
             ));
@@ -670,6 +670,19 @@ mod tests {
             .await
             .reserved_requests
             .insert((request.parent_thread.clone(), "retry".into()));
+        assert!(matches!(
+            bench.manager.spawn(request).await,
+            Err(SubagentError::Conflict(_))
+        ));
+        let request = bench.request(HarnessKind::Codex, with_id("legacy"));
+        bench
+            .manager
+            .inner
+            .records
+            .lock()
+            .await
+            .unknown_requests
+            .insert(request.parent_thread.clone());
         assert!(matches!(
             bench.manager.spawn(request).await,
             Err(SubagentError::Conflict(_))

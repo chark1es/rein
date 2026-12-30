@@ -468,6 +468,12 @@ impl Record {
     }
 }
 
+pub(crate) struct SupervisorRecovery {
+    store: SubagentStore,
+    reserved: Vec<store::ReservedRun>,
+    stored: Vec<StoredRecord>,
+}
+
 impl SubagentManager {
     /// Opens the supervisor and restores records from `subagents.db`.
     ///
@@ -480,13 +486,51 @@ impl SubagentManager {
         data_dir: PathBuf,
         options: SubagentOptions,
     ) -> Result<Self, SubagentError> {
+        let recovery = Self::read_recovery(&threads, &data_dir).await?;
+        Self::open_prepared(threads, catalog, data_dir, options, recovery).await
+    }
+
+    /// Install safety holds before the ledger may release parked work or
+    /// retention and PR watches take their startup snapshots. Resolve live
+    /// cards later, once the ledger has restored healthy pauses.
+    pub(crate) async fn read_recovery(
+        threads: &ThreadManager,
+        data_dir: &Path,
+    ) -> Result<SupervisorRecovery, SubagentError> {
         let store = SubagentStore::connect(data_dir.join("subagents.db"))
             .await
             .map_err(|error| {
                 SubagentError::Internal(format!("could not open the subagent store: {error}"))
             })?;
-        let manager = Self::with_store(threads, catalog, data_dir, store, options).await?;
-        manager.inner.restore().await;
+        let mut reserved = Vec::new();
+        let stored = store.restore(&mut reserved).await.map_err(|e| {
+            SubagentError::Internal(format!("could not read the subagent store: {e}"))
+        })?;
+        threads.hold_unknown_runs(
+            reserved
+                .iter()
+                .map(|run| (run.parent.clone(), run.child.clone()))
+                .collect(),
+        );
+        Ok(SupervisorRecovery {
+            store,
+            reserved,
+            stored,
+        })
+    }
+
+    pub(crate) async fn open_prepared(
+        threads: Arc<ThreadManager>,
+        catalog: Arc<dyn HarnessCatalog>,
+        data_dir: PathBuf,
+        options: SubagentOptions,
+        recovery: SupervisorRecovery,
+    ) -> Result<Self, SubagentError> {
+        let manager = Self::with_store(threads, catalog, data_dir, recovery.store, options).await?;
+        manager
+            .inner
+            .restore(recovery.stored, recovery.reserved)
+            .await;
         Ok(manager)
     }
 
@@ -1115,28 +1159,24 @@ impl Inner {
     /// was still running cannot be running any more: a daemon restart drops
     /// harness sessions, so it is folded into `Failed` with an explicit reason
     /// instead of leaving a phantom `Running` card.
-    async fn restore(&self) {
-        let mut reserved = Vec::new();
-        let stored = match self.store.restore(&mut reserved).await {
-            Ok(stored) => stored,
-            Err(error) => {
-                tracing::warn!(%error, "could not restore subagent records");
-                return;
-            }
-        };
+    async fn restore(&self, stored: Vec<StoredRecord>, reserved: Vec<store::ReservedRun>) {
         let now = Instant::now();
         let now_ms = Utc::now().timestamp_millis();
-        self.threads.hold_unknown_runs(
-            reserved
-                .iter()
-                .map(|run| (run.parent.clone(), run.child.clone()))
-                .collect(),
-        );
-        self.records
-            .lock()
-            .await
-            .quarantined
-            .extend(reserved.into_iter().map(|run| (run.id, None)));
+        {
+            let mut records = self.records.lock().await;
+            for run in reserved {
+                records.quarantined.insert(run.id, None);
+                match run.request {
+                    Some(Some(request)) => {
+                        records.reserved_requests.insert((run.parent, request));
+                    }
+                    Some(None) => {}
+                    None => {
+                        records.unknown_requests.insert(run.parent);
+                    }
+                }
+            }
+        }
         let mut restored = Vec::with_capacity(stored.len());
         for stored in stored {
             if stored.view.remote.is_none()
@@ -4154,7 +4194,10 @@ mod tests {
         let manager = supervisor(data.path()).await;
         let record = test_record(finished("sa_1", SubagentState::Completed, "answer", None));
         manager.inner.store.upsert(&record.stored()).await.unwrap();
-        manager.inner.restore().await;
+        manager
+            .inner
+            .restore(manager.inner.store.load().await.unwrap(), Vec::new())
+            .await;
         {
             let mut records = manager.inner.records.lock().await;
             assert!(records.dirty.is_empty());
