@@ -935,14 +935,8 @@ async fn importing_by_id_uses_the_rewind_shown_in_the_picker() {
         let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl");
         std::fs::rename(&original, &rewind).unwrap();
         if compressed {
-            let archive = input::compressed_copy(&rewind);
+            input::compressed_copy(&rewind);
             std::fs::remove_file(&rewind).unwrap();
-            if let Err(SkipReason::MissingDecoder) =
-                codex::peek(&archive, &Budget::new(MAX_FILE_BYTES))
-            {
-                fixture.manager.shutdown().await;
-                return;
-            }
         }
         fixture.codex(Some("T"), "Discarded", 300);
         let page = fixture.page(0, 10).await;
@@ -964,11 +958,6 @@ async fn plain_and_compressed_copies_share_one_session_and_claim() {
     let fixture = Fixture::new().await;
     let path = fixture.codex(Some("older"), "Port the importer", 300);
     let compressed = input::compressed_copy(&path);
-    if let Err(SkipReason::MissingDecoder) = codex::peek(&compressed, &Budget::new(MAX_FILE_BYTES))
-    {
-        fixture.manager.shutdown().await;
-        return;
-    }
     let found = fixture.find(Some("older")).await.unwrap();
     assert_eq!(found.file.candidate.path, compressed);
     assert_eq!(ids(&fixture.page(0, 10).await), ["older"]);
@@ -984,14 +973,10 @@ async fn a_bad_compressed_tail_cannot_claim_a_valid_head() {
     let path = fixture.codex(Some("damaged"), "Try again", 10);
     let compressed = input::compressed_copy(&path);
     std::fs::remove_file(&path).unwrap();
-    let found = match fixture.find(Some("damaged")).await {
-        Ok(found) => found,
-        Err(error) if error.message.contains("requires zstd") => {
-            fixture.manager.shutdown().await;
-            return;
-        }
-        Err(error) => panic!("{error:?}"),
-    };
+    let found = fixture
+        .find(Some("damaged"))
+        .await
+        .expect("zstd must decode the valid fixture");
     let data = std::fs::read(&compressed).unwrap();
     let mut broken = data.clone();
     broken.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);

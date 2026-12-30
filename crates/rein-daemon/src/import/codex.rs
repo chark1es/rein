@@ -1061,10 +1061,8 @@ mod tests {
         let compressed = super::super::input::compressed_copy(&path);
         let size = std::fs::metadata(&path).unwrap().len();
         let plain = parse(&path).unwrap();
-        let decoded = match parse_with_budget(&compressed, &Budget::new(size)) {
-            Err(SkipReason::MissingDecoder) => return,
-            result => result.unwrap(),
-        };
+        let decoded = parse_with_budget(&compressed, &Budget::new(size))
+            .expect("compressed import tests require zstd");
         assert_eq!(decoded.messages, plain.messages);
         assert_eq!(decoded.session_id, plain.session_id);
         assert_eq!(
@@ -1098,10 +1096,7 @@ mod tests {
             "rollout-child.jsonl",
             &[header, event_user("again")],
         );
-        let parsed = match parse(&child) {
-            Err(SkipReason::MissingDecoder) => return,
-            result => result.unwrap(),
-        };
+        let parsed = parse(&child).expect("compressed import tests require zstd");
         assert_eq!(user_texts(&parsed), ["keep me", "again"]);
         assert_eq!(parsed.messages.len(), 2);
     }
