@@ -937,13 +937,38 @@ impl FsService {
         glob: Option<&str>,
         max_results: Option<u32>,
     ) -> Result<(String, mpsc::Receiver<FsSearchBatch>), FsError> {
+        self.search_named(
+            self.next_search_id(),
+            workspace,
+            query,
+            regex,
+            case_sensitive,
+            glob,
+            max_results,
+        )
+    }
+
+    pub(crate) fn next_search_id(&self) -> String {
+        let id = self.search_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("search-{id}")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_named(
+        &self,
+        search_id: String,
+        workspace: &str,
+        query: &str,
+        regex: bool,
+        case_sensitive: bool,
+        glob: Option<&str>,
+        max_results: Option<u32>,
+    ) -> Result<(String, mpsc::Receiver<FsSearchBatch>), FsError> {
         let root = self.workspace(workspace)?;
         // Spaces around the query are part of what is looked for.
         if query.trim().is_empty() {
             return Err(FsError::Invalid("search query is empty".into()));
         }
-        let id = self.search_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let search_id = format!("search-{id}");
         let options = SearchOptions {
             workspace: root,
             query: query.to_owned(),

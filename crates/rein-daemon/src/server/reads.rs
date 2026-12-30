@@ -184,6 +184,9 @@ pub(super) struct Work {
     replies: Arc<Semaphore>,
     reviews: Arc<Semaphore>,
     generation: watch::Sender<()>,
+    // The last admitted write completes after every earlier write. Readers
+    // outside the file queue need only this edge, never the next file read.
+    last_write: Option<watch::Receiver<()>>,
 }
 
 impl Default for Work {
@@ -197,11 +200,44 @@ impl Default for Work {
             replies: Arc::new(Semaphore::new(BYTES)),
             reviews: Arc::new(Semaphore::new(3)),
             generation: watch::channel(()).0,
+            last_write: None,
         }
     }
 }
 
 impl Work {
+    // Charge requests delayed by a save to the same connection limits.
+    pub(super) fn after_saves(
+        &self,
+        id: u64,
+        size: usize,
+    ) -> Result<impl Future<Output = ()> + Send + 'static + use<>, String> {
+        let pending = self
+            .last_write
+            .clone()
+            .filter(|rx| rx.has_changed().is_ok());
+        let permits = if pending.is_some() {
+            Some((
+                self.slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| busy(id))?,
+                self.requests
+                    .clone()
+                    .try_acquire_many_owned(size.try_into().unwrap_or(u32::MAX))
+                    .map_err(|_| busy(id))?,
+            ))
+        } else {
+            None
+        };
+        Ok(async move {
+            if let Some(mut wait) = pending {
+                let _ = wait.changed().await;
+            }
+            drop(permits);
+        })
+    }
+
     // A download owns its file handle once opened. Only opening belongs
     // in the file order, never the transfer over the link. Keep admission
     // independent of the stream task so cancellation cannot break the chain
@@ -225,7 +261,7 @@ impl Work {
     }
 }
 
-fn busy(id: u64) -> String {
+pub(super) fn busy(id: u64) -> String {
     error_frame(
         id,
         ProtoError::new(
@@ -260,6 +296,11 @@ impl Connection {
             Kind::History => append(&mut work.pages),
             _ => (None, None),
         };
+        let written = matches!(kind, Kind::Write).then(|| {
+            let (done, wait) = watch::channel(());
+            work.last_write = Some(wait);
+            done
+        });
         let access = work.access.clone();
         let mut cancel = work.generation.subscribe();
         let reviews = work.reviews.clone();
@@ -381,6 +422,7 @@ impl Connection {
                 _ = cancel.changed(), if !write => return,
                 result = execute => result,
             };
+            drop(written);
             drop(input);
             if !current() {
                 return;

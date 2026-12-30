@@ -74,7 +74,10 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
 /// Whether the request answers from its own task: each is several requests to
 /// the forge, and a merge can take the forge many seconds (ADR-266).
 pub(crate) fn defers_reply(request: &ClientRequest) -> bool {
-    matches!(request, ClientRequest::ForgeActOnPr { .. })
+    matches!(
+        request,
+        ClientRequest::ForgeActOnPr { .. } | ClientRequest::ForgeOpenPr { .. }
+    )
 }
 
 /// Handles one deferred forge request (see [`defers_reply`]).
@@ -84,6 +87,59 @@ pub(crate) async fn handle_deferred(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
+        ClientRequest::ForgeOpenPr {
+            thread_id,
+            repo,
+            title,
+            body,
+            base,
+            draft,
+            expect,
+        } => {
+            let result = state
+                .forge
+                .open_pr(
+                    &state.manager,
+                    &thread_id,
+                    repo,
+                    &title,
+                    &body,
+                    &base,
+                    draft,
+                    expect.as_ref(),
+                    state.git_settings.fork_prs(),
+                )
+                .await;
+            if let Ok(pr) = &result {
+                if let Err(error) = state
+                    .pr_links
+                    .link_opened(&thread_id, &pr.summary.repo, pr.summary.number)
+                    .await
+                {
+                    tracing::warn!(%error, "could not link the PR just opened");
+                }
+                record_audit(
+                    state,
+                    origin,
+                    "forge.open_pr",
+                    Some("forge_pr"),
+                    Some(&format!(
+                        "{}#{}",
+                        pr.summary.repo.full_name(),
+                        pr.summary.number
+                    )),
+                    json!({
+                        "thread": thread_id,
+                        "base": base,
+                        "draft": pr.summary.draft,
+                        "draft_requested": draft,
+                    }),
+                );
+            }
+            result
+                .map(|pr| ResponseBody::ForgePrOpened { pr })
+                .map_err(ForgeServiceError::into_proto)
+        }
         ClientRequest::ForgeActOnPr {
             account_id,
             repo,
@@ -476,58 +532,8 @@ pub(super) async fn handle(
                 .map(|comment| ResponseBody::ForgeCommentPosted { comment })
                 .map_err(ForgeServiceError::into_proto)
         }
-        ClientRequest::ForgeOpenPr {
-            thread_id,
-            repo,
-            title,
-            body,
-            base,
-            draft,
-            expect,
-        } => {
-            let result = conn
-                .state
-                .forge
-                .open_pr(
-                    &conn.state.manager,
-                    &thread_id,
-                    repo,
-                    &title,
-                    &body,
-                    &base,
-                    draft,
-                    expect.as_ref(),
-                    conn.state.git_settings.fork_prs(),
-                )
-                .await;
-            if let Ok(pr) = &result {
-                if let Err(error) = conn
-                    .state
-                    .pr_links
-                    .link_opened(&thread_id, &pr.summary.repo, pr.summary.number)
-                    .await
-                {
-                    tracing::warn!(%error, "could not link the PR just opened");
-                }
-                conn.audit(
-                    "forge.open_pr",
-                    Some("forge_pr"),
-                    Some(&format!(
-                        "{}#{}",
-                        pr.summary.repo.full_name(),
-                        pr.summary.number
-                    )),
-                    json!({
-                        "thread": thread_id,
-                        "base": base,
-                        "draft": pr.summary.draft,
-                        "draft_requested": draft,
-                    }),
-                );
-            }
-            result
-                .map(|pr| ResponseBody::ForgePrOpened { pr })
-                .map_err(ForgeServiceError::into_proto)
+        request @ ClientRequest::ForgeOpenPr { .. } => {
+            handle_deferred(&conn.state, &conn.origin, request).await
         }
         ClientRequest::LinkPullRequest {
             thread_id,
