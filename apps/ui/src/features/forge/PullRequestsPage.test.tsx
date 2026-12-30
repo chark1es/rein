@@ -2905,19 +2905,6 @@ describe("acting only on what was read", () => {
     expect(sent("forge_rerun_checks")[0]).not.toHaveProperty("expected_head");
   });
 
-  it("re-runs nothing for a commit that came while the button was down", async () => {
-    await openPr();
-    await usable("Re-run failed");
-    fireEvent.pointerDown(button("Re-run failed"));
-    forge.head = "def456";
-    forge.checksHead = "def456";
-    await reconnect();
-    await usable("Re-run failed");
-    fireEvent.click(button("Re-run failed"), { detail: 1 });
-    await settle();
-    expect(sent("forge_rerun_checks")).toEqual([]);
-  });
-
   it("re-runs no checks of another commit", async () => {
     forge.checksHead = "9999999";
     await openPr();
@@ -3063,6 +3050,25 @@ describe("acting only on what was read", () => {
     await allUsable();
     fireEvent.click(button("Approve"));
     await waitFor(() => expect(sent("forge_act_on_pr")).toMatchObject([{ head_sha: "bbb2222" }]));
+  });
+
+  it("re-runs nothing for a commit that came while the button was down", async () => {
+    await openPr();
+    await usable("Re-run failed");
+    const pressed = button("Re-run failed");
+    fireEvent.pointerDown(pressed);
+    push("def456");
+    // Another finger has the new commits shown: until then every action is held.
+    fireEvent.click(await screen.findByRole("button", { name: "Show them" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Show them" })).toBeNull());
+    await usable("Re-run failed");
+    fireEvent.click(button("Re-run failed"), { detail: 1 });
+    fireEvent.pointerCancel(pressed);
+    await settle();
+    expect(sent("forge_rerun_checks")).toEqual([]);
+    // Pressed again, it is about what is shown now.
+    fireEvent.click(button("Re-run failed"));
+    await waitFor(() => expect(sent("forge_rerun_checks")).toHaveLength(1));
   });
 
   it("asks once about checks that stay at another commit, and holds only the re-run", async () => {

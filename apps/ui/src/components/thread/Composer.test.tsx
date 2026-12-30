@@ -3576,6 +3576,7 @@ describe("follow-up behaviour and queued messages", () => {
     // A button of its own, so that a held Space is over with the one it was on.
     expect(button()).not.toBe(save);
     fireEvent.click(button(), { detail: 1 });
+    fireEvent.pointerCancel(button());
     await settleSends();
     expect(mock.sendMessage).not.toHaveBeenCalled();
     expect(mock.editQueuedMessage).not.toHaveBeenCalled();
@@ -5415,51 +5416,23 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
-  it("does with a held Space only what the button said when it went down", async () => {
+  it("sends nothing with a finger put down on Send for a turn that then ended", async () => {
     mock.sendMessage.mockResolvedValue("sent");
     const view = renderComposer(runningTurn);
-    const again = (turn: Partial<ThreadSummary>) =>
-      view.rerender(
-        <WorkspaceFilesContext.Provider value={fileLister}>
-          <Composer summary={{ ...summary, ...turn }} />
-        </WorkspaceFilesContext.Provider>,
-      );
-    /** Space goes down, `then` happens, and the browser clicks as it is let go. */
-    const held = async (then: () => void) => {
-      const button = sendSlot(view);
-      fireEvent.keyDown(button, { key: " " });
-      then();
-      expect(sendSlot(view)).toBe(button);
-      fireEvent.keyUp(button, { key: " " });
-      fireEvent.click(button, { detail: 0 });
-      await settleSends();
-    };
-    // Stop, for a turn that ended while the next one began.
-    await held(() => again({ ...runningTurn, active_turn_id: "turn_next" }));
-    expect(mock.interruptThread).not.toHaveBeenCalled();
-
-    // A message for the running turn, which ended.
-    fireEvent.change(textarea(), { target: { value: "one" } });
-    await held(() => again({ agent_state: "idle" }));
-    expect(mock.sendMessage).not.toHaveBeenCalled();
-
-    // Another window's draft in place of this one.
-    await held(() =>
-      act(() => {
-        const key = draftStorageKey("thread", HOST, THREAD);
-        const newValue = JSON.stringify({ text: "two", updatedAt: Date.now() + 1000 });
-        window.localStorage.setItem(key, newValue);
-        window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
-      }),
+    fireEvent.change(textarea(), { target: { value: "for that turn" } });
+    fireEvent.pointerDown(sendSlot(view));
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, agent_state: "idle" }} />
+      </WorkspaceFilesContext.Provider>,
     );
-    expect(textarea().value).toBe("two");
+    // Without a choice to hold it for, it is another button by now.
+    fireEvent.click(sendSlot(view), { detail: 1 });
+    fireEvent.pointerCancel(sendSlot(view));
+    await settleSends();
     expect(mock.sendMessage).not.toHaveBeenCalled();
-
-    // Typing goes on the same draft: a phone's keyboard corrects a word this late.
-    fireEvent.change(textarea(), { target: { value: "two wrods" } });
-    await held(() => fireEvent.change(textarea(), { target: { value: "two words" } }));
-    expect(mock.sendMessage).toHaveBeenCalledTimes(1);
-    expect(mock.sendMessage.mock.calls[0]?.[1]).toBe("two words");
+    fireEvent.click(sendSlot(view));
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
   });
 
   it("keeps Send, disabled with the tray's reason, while a file uploads or failed", async () => {
@@ -5816,9 +5789,58 @@ describe("Stop in Send's place on a desktop, as in T3 Code", () => {
     const press = createEvent.pointerDown(stop);
     fireEvent(stop, press);
     expect(press.defaultPrevented).toBe(true);
-    fireEvent.click(stop);
+    // What a browser sends for a mouse or a finger: 0 is a key's or a script's click.
+    fireEvent.click(stop, { detail: 1 });
+    fireEvent.pointerCancel(stop);
     expect(mock.interruptThread).toHaveBeenCalledWith(THREAD);
     expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("does with a held Space only what the button said when it went down", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const view = renderComposer(runningTurn);
+    const again = (turn: Partial<ThreadSummary>) =>
+      view.rerender(
+        <WorkspaceFilesContext.Provider value={fileLister}>
+          <Composer summary={{ ...summary, ...turn }} />
+        </WorkspaceFilesContext.Provider>,
+      );
+    /** Space goes down, `then` happens, and the browser clicks as it is let go. */
+    const held = async (then: () => void) => {
+      const button = sendSlot(view);
+      fireEvent.keyDown(button, { key: " " });
+      then();
+      expect(sendSlot(view)).toBe(button);
+      fireEvent.keyUp(button, { key: " " });
+      fireEvent.click(button, { detail: 0 });
+      await settleSends();
+    };
+    // Stop, for a turn that ended while the next one began.
+    await held(() => again({ ...runningTurn, active_turn_id: "turn_next" }));
+    expect(mock.interruptThread).not.toHaveBeenCalled();
+
+    // A message for the running turn, which ended.
+    fireEvent.change(textarea(), { target: { value: "one" } });
+    await held(() => again({ agent_state: "idle" }));
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+
+    // Another window's draft in place of this one.
+    await held(() =>
+      act(() => {
+        const key = draftStorageKey("thread", HOST, THREAD);
+        const newValue = JSON.stringify({ text: "two", updatedAt: Date.now() + 1000 });
+        window.localStorage.setItem(key, newValue);
+        window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
+      }),
+    );
+    expect(textarea().value).toBe("two");
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+
+    // Typing goes on the same draft: a phone's keyboard corrects a word this late.
+    fireEvent.change(textarea(), { target: { value: "two wrods" } });
+    await held(() => fireEvent.change(textarea(), { target: { value: "two words" } }));
+    expect(mock.sendMessage).toHaveBeenCalledTimes(1);
+    expect(mock.sendMessage.mock.calls[0]?.[1]).toBe("two words");
   });
 
   it("gives the slot back to Send as soon as the turn ends, not after the exit grace", () => {

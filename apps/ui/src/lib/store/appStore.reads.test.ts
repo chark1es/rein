@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { coverApproval, installApprovalInSight } from "@/test/inSight";
+
 /** A client whose events and answers the test hands over one at a time. */
 const fake = vi.hoisted(() => {
   const events: Array<(envelope: unknown) => void> = [];
@@ -208,9 +210,16 @@ describe("the approve and deny shortcuts", () => {
     // Both cards, ready to answer: the rule itself is what keeps B out.
     for (const id of ["A", "B"])
       offerAnswer(id, (decision) => void answerApproval("t1", id, decision));
-    document.body.innerHTML =
-      '<section data-approval-answerable="A"></section><section data-approval-answerable="B"></section>';
+    installApprovalInSight();
+    document.body.innerHTML = ["A", "B"]
+      .map(
+        (id) =>
+          `<section data-approval-answerable="${id}"><div data-approval-asks></div></section>`,
+      )
+      .join("");
     expect(runCommand("approval.approve")).toBe(true);
+    // B's text could be read from here on.
+    coverApproval(document.querySelector('[data-approval-answerable="B"] [data-approval-asks]'));
     // A's card stays until its answer lands: a second press is not for B.
     expect(runCommand("approval.approve")).toBe(false);
     expect(runCommand("approval.deny")).toBe(false);

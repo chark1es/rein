@@ -218,8 +218,9 @@ describe("the approve and deny shortcuts", () => {
     makeApprovalLong(170);
     press(deny);
     expect(answerApproval).toHaveBeenLastCalledWith("t1", "ap", "deny");
+    // The button passes on which option it is; Approve is none.
     fireEvent.click(screen.getByRole("button", { name: /^Approve/ }));
-    expect(answerApproval).toHaveBeenLastCalledWith("t1", "ap", "approve");
+    expect(answerApproval).toHaveBeenLastCalledWith("t1", "ap", "approve", undefined);
   });
 
   it.each(["message", "find", "editor", "shell"])(
