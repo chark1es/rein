@@ -2228,7 +2228,9 @@ impl ForgeService {
         // One budget for the lookup, the push and the forge request, so the
         // whole open never outlives the dialog's wait (see OPEN_PR_BUDGET).
         let permission = generation.map_or_else(crate::server::current_permission, |account| {
-            let _ = OPEN_ACCOUNT.try_with(|selected| selected.set(account.clone()));
+            let _ = OPEN_ACCOUNT.try_with(|selected| {
+                let _ = selected.set(account.clone());
+            });
             Some(self.open_permission(account))
         });
         crate::server::checked_task(permission, async {
