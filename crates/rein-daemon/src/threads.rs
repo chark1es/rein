@@ -1282,7 +1282,7 @@ struct Inner {
     ///
     /// A thread or agent session that would start inside one waits until the
     /// rewind has committed, so nothing can change the tree mid-restore.
-    restore_reservations: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    restore_reservations: std::sync::Mutex<Vec<RestoreHold>>,
     /// The machine-wide Labs switch for "Rewind files with Edit from here".
     ///
     /// Off by default. The conversation rewind never consults it; only the
@@ -4480,6 +4480,13 @@ fn descendants_of(root: &ThreadId, facts: &[ThreadFact]) -> HashSet<ThreadId> {
     descendants
 }
 
+/// A startup journal's hold ends when that exact file is recovered or
+/// set aside for a replacement worktree. A live rewind has its own guard.
+struct RestoreHold {
+    workspace: std::path::PathBuf,
+    journal: Option<std::path::PathBuf>,
+}
+
 /// Holds a restore's workspace reservation until the cut commits or aborts.
 struct RestoreReservation {
     inner: Arc<Inner>,
@@ -4829,15 +4836,30 @@ impl Inner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
+            .map(|held| &held.workspace)
             .find(|reserved| crate::rewind::paths_overlap(reserved, workspace))
             .cloned()
     }
 
     fn hold_unresolved_restore(&self, workspace: &Path) {
+        self.hold_restore(workspace, None);
+    }
+
+    fn hold_restore(&self, workspace: &Path, journal: Option<&Path>) {
         self.restore_reservations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(workspace.to_path_buf());
+            .push(RestoreHold {
+                workspace: workspace.to_path_buf(),
+                journal: journal.map(Path::to_path_buf),
+            });
+    }
+
+    fn release_journal(&self, journal: &Path) {
+        self.restore_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|held| held.journal.as_deref() != Some(journal));
     }
 
     /// Reserves `workspace` until the returned guard drops.
@@ -4845,10 +4867,7 @@ impl Inner {
     /// A restore holds it from before the first file write through the journal
     /// commit, so no thread or agent session can start inside the tree.
     fn reserve_restore(self: &Arc<Self>, workspace: &Path) -> RestoreReservation {
-        self.restore_reservations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(workspace.to_path_buf());
+        self.hold_restore(workspace, None);
         RestoreReservation {
             inner: Arc::clone(self),
             workspace: workspace.to_path_buf(),
@@ -4862,7 +4881,7 @@ impl Inner {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(index) = reservations
             .iter()
-            .position(|reserved| reserved == workspace)
+            .position(|held| held.journal.is_none() && held.workspace == workspace)
         {
             reservations.remove(index);
         }
@@ -19220,7 +19239,8 @@ impl ThreadManager {
                                 .and_then(|row| row.workspace.clone()),
                         };
                         if let Some(path) = workspace {
-                            self.inner.hold_unresolved_restore(Path::new(&path));
+                            self.inner
+                                .hold_restore(Path::new(&path), Some(journal.path()));
                         }
                     }
                     self.notice_restore_left_alone(
@@ -19235,8 +19255,10 @@ impl ThreadManager {
             };
             // Keep the reservation on every failure, including an owner
             // whose saved thread itself needs repair. Only a proven commit
-            // or a complete rollback releases this checkout.
-            self.inner.hold_unresolved_restore(pending.workspace());
+            // or a complete rollback releases this checkout. A fresh checkout
+            // at the same path sets this exact journal aside first.
+            self.inner
+                .hold_restore(pending.workspace(), Some(journal.path()));
             let thread_id = pending.thread_id().clone();
             // The journal's folder must still be the checkout the thread was
             // created in: the same git dir and common dir. A moved worktree
@@ -19327,7 +19349,7 @@ impl ThreadManager {
                 )
                 .await;
             } else {
-                self.inner.release_restore(pending.workspace());
+                self.inner.release_journal(journal.path());
             }
         }
         Ok(())
@@ -19376,7 +19398,7 @@ impl ThreadManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|p| p.display().to_string())
+            .map(|held| held.workspace.display().to_string())
             .collect();
         for handle in handles {
             let record = handle.read().await;
@@ -39871,6 +39893,9 @@ mod tests {
             assert!(new.next().is_none(), "one new thread in the map");
             (ThreadId::new(id.clone()), Arc::clone(handle))
         };
+        // A new import only joins ordinary ticks once its claim commits.
+        // Force the reconciliation pass, which can see an uncommitted handle.
+        manager.inner.ticks.store(0, Ordering::Relaxed);
         let held = Arc::strong_count(&handle);
         let ticking = tokio::spawn({
             let manager = manager.clone();

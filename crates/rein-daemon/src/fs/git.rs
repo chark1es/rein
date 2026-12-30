@@ -37,11 +37,19 @@ impl StatusMap {
     /// A collapsed folder must still show that something under it changed, so
     /// the badge is the loudest status in the subtree, not a synthetic "dirty".
     pub fn for_directory(&self, rel: &str) -> Option<GitFileStatus> {
+        self.aggregate_directory(rel, || {})
+    }
+
+    fn aggregate_directory(&self, rel: &str, mut visited: impl FnMut()) -> Option<GitFileStatus> {
         let prefix = format!("{}/", rel.trim_end_matches('/'));
         let mut best: Option<GitFileStatus> = None;
-        for (path, status) in &self.statuses {
+        for (path, status) in self.statuses.range(prefix.clone()..) {
+            visited();
             if !path.starts_with(&prefix) {
-                continue;
+                break;
+            }
+            if *status == GitFileStatus::Conflicted {
+                return Some(*status);
             }
             if best.map(|current| priority(*status) > priority(current)) != Some(false) {
                 best = Some(*status);
@@ -453,11 +461,33 @@ mod tests {
     }
 
     #[test]
+    fn a_sibling_costs_at_most_one_nonmatching_entry() {
+        let statuses = (0..1000)
+            .map(|index| (format!("folder-{index}/one"), GitFileStatus::Added))
+            .collect();
+        let map = StatusMap {
+            statuses,
+            repo_root: None,
+        };
+        let mut count = 0;
+        for index in 0..1000 {
+            assert_eq!(
+                map.aggregate_directory(&format!("folder-{index}"), || count += 1),
+                Some(GitFileStatus::Added)
+            );
+        }
+        assert!(count <= 2000);
+    }
+
+    #[test]
     fn directory_badges_use_the_loudest_child() {
         let mut statuses = BTreeMap::new();
         statuses.insert("src/a.ts".to_owned(), GitFileStatus::Untracked);
         statuses.insert("src/b.ts".to_owned(), GitFileStatus::Modified);
         statuses.insert("docs/readme.md".to_owned(), GitFileStatus::Added);
+        statuses.insert("apple/x".to_owned(), GitFileStatus::Conflicted);
+        statuses.insert("app/sub/x".to_owned(), GitFileStatus::Deleted);
+        statuses.insert("apple/a".to_owned(), GitFileStatus::Untracked);
         let map = StatusMap {
             statuses,
             repo_root: None,
@@ -465,5 +495,8 @@ mod tests {
         assert_eq!(map.for_directory("src"), Some(GitFileStatus::Modified));
         assert_eq!(map.for_directory("docs"), Some(GitFileStatus::Added));
         assert_eq!(map.for_directory("other"), None);
+        assert_eq!(map.for_directory("app"), Some(GitFileStatus::Deleted));
+        assert_eq!(map.for_directory("app/sub/"), Some(GitFileStatus::Deleted));
+        assert_eq!(map.for_directory("apple"), Some(GitFileStatus::Conflicted));
     }
 }

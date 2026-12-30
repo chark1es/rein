@@ -455,6 +455,8 @@
     "addToChat": "添加到聊天",
     "quoted": "来自终端（{{name}}）：",
     "endTitle": "结束 {{name}}？",
+    "endChanged": "终端已更改，未关闭任何终端。",
+    "endUnconfirmed": "无法确认终端是否已结束。它可能仍在运行。",
     "endHint": "这会在所有设备上结束此终端及其中正在运行的任务。",
     "end": "结束终端",
     "pasteUnconfirmed": "粘贴未确认，已丢弃之后的输入。",

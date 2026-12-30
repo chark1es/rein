@@ -2935,7 +2935,12 @@ fn a_failed_registration_snapshot_keeps_a_missing_stored_row() {
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert!(!entries[0].exists);
 
+    // Even a readable but empty mount point can conceal a repository.
     list_input.stored = vec![stored(&plain.path().join("unmounted"))];
+    let (_, gone) = compute(&list_input, false);
+    assert!(gone.is_empty());
+
+    list_input.stored = vec![stored(&plain.path().join("unmounted/repo"))];
     let (entries, gone) = compute(&list_input, false);
     assert!(
         gone.is_empty(),

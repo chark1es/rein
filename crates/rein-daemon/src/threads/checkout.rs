@@ -987,6 +987,9 @@ impl Inner {
                     ))
                 })?;
         for (thread_id, kept) in aside {
+            // Only a durable rename to .json.aside retires that journal.
+            // A live rewind or a different journal still holds the folder.
+            self.release_journal(&kept.with_extension(""));
             let Ok(handle) = self.handle(&thread_id).await else {
                 continue;
             };

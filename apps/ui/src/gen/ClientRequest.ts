@@ -2094,6 +2094,10 @@ base: string,
  */
 draft: boolean, 
 /**
+ * Allow long pre-push hooks with hello.long_push.
+ */
+long_push?: boolean, 
+/**
  * The branch and remote the client decided from; the daemon refuses
  * the open (and its push) when the workspace no longer matches. `None` skips the
  * check (the panel's own buttons act on whatever is checked out).
@@ -2465,6 +2469,10 @@ thread_id: ThreadId,
  * Create an upstream on `origin` when the branch has none.
  */
 set_upstream: boolean, 
+/**
+ * Allow long pre-push hooks with hello.long_push.
+ */
+long_push?: boolean, 
 /**
  * The branch and remote the client decided from; the daemon refuses
  * the write when the workspace no longer matches. `None` skips the

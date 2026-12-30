@@ -7,7 +7,7 @@ import type {
   GitTarget,
   GitThreadStatus,
 } from "@/gen";
-import { ReinRequestError } from "@/lib/client/errors";
+import { clientSource, ReinRequestError } from "@/lib/client/errors";
 
 import {
   CHAIN_STEPS,
@@ -132,6 +132,7 @@ export type ChainOutcome =
       done: ChainDone;
       /** The pin the daemon refused the step for; absent for any other failure. */
       refused?: GitTarget;
+      uncertain?: boolean;
     }
   /** No commit message came back (an older daemon with generation off). */
   | { kind: "needs_message"; done: ChainDone }
@@ -148,6 +149,14 @@ export type ChainOutcome =
  * the active language.
  */
 export const NO_MESSAGE = "\u0000git.failed";
+
+/** A transport failure gives no evidence about what reached the remote. */
+export function unconfirmedPush(cause: unknown): boolean {
+  if (cause instanceof ReinRequestError && clientSource(cause.proto)) return true;
+  return /may have landed|may or may not have reached|timed out|connection (?:lost|closed)/i.test(
+    describeError(cause),
+  );
+}
 
 export function describeError(cause: unknown): string {
   if (cause instanceof Error) return cause.message || NO_MESSAGE;
@@ -175,7 +184,7 @@ export function isConflict(cause: unknown): boolean {
  * could not decide. It would refuse or choose by itself, so nothing is sent.
  */
 export function chainTarget(status: GitThreadStatus, action: GitChainAction): GitTarget | null {
-  if (status.branch === null) return null;
+  if (status.branch === null || status.index_lock) return null;
   const target = status.push_target ?? null;
   const pushes = CHAIN_STEPS[action].some((step) => step !== "commit");
   if (pushes && lacksDestination(status)) return null;
@@ -231,6 +240,7 @@ export async function runGitChain(
     error: describeError(cause),
     done,
     ...(pin && isConflict(cause) ? { refused: pin } : {}),
+    ...(pin && step !== "commit" && unconfirmedPush(cause) ? { uncertain: true } : {}),
   });
 
   if (steps.includes("commit")) {

@@ -4693,7 +4693,7 @@ pub(crate) async fn retry_meta(
     pool: &SqlitePool,
     id: &ThreadId,
 ) -> Result<ThreadMeta, JournalError> {
-    let row = sqlx::query("SELECT * FROM daemon_threads WHERE thread_id=?")
+    let row = sqlx::query("SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request, provider_turns_json FROM daemon_threads WHERE thread_id=?")
         .bind(id.as_str())
         .fetch_one(pool)
         .await?;
@@ -6504,9 +6504,13 @@ impl Journal for SqliteJournal {
         // Unreadable rows are not represented in a snapshot. Leave them
         // byte-for-byte intact, including the grant, on every replacement.
         let mut keep = Vec::new();
-        for row in sqlx::query("SELECT rowid,* FROM daemon_pr_watches")
-            .fetch_all(&mut *transaction)
-            .await?
+        for row in sqlx::query(
+            "SELECT rowid, thread_id, account_id, forge, base_url, owner, repo, number,
+                    client_id, family, ceiling, watched_at, told
+             FROM daemon_pr_watches",
+        )
+        .fetch_all(&mut *transaction)
+        .await?
         {
             let id: i64 = row.try_get("rowid")?;
             if pr_watch_from_row(row).is_err() {
