@@ -3217,7 +3217,7 @@ fn status_after_push(
 }
 
 // A raw oid cannot carry -u. Git already updated the tracking ref from the
-// copied fetch rules. Point the branch at that ref only if the original
+// remote's fetch rules. Point the branch at that ref only if the original
 // remote still means the same thing. A failed follow-up never retries a push.
 fn track_after_push(workspace: &Path, branch: &str, remote: &str, pin: &RemotePin) -> bool {
     let upstream = format!("--set-upstream-to=refs/remotes/{remote}/{branch}");
