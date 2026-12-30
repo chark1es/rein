@@ -570,6 +570,11 @@
     "count": "{{current}} of {{total}}",
     "said": "Match {{current}} of {{total}}",
     "none": "No matches",
+    "looking": "Looking…",
+    "saidLooking": "Looking for the message",
+    "gone": "Message gone",
+    "saidGone": "That message is no longer in this thread",
+    "unread": "Not loaded",
     "previous": "Previous match",
     "next": "Next match",
     "close": "Close find"

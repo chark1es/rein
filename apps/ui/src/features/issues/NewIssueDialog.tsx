@@ -13,7 +13,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
-import type { ForgeIssueCapabilities, ForgeRepoRef, JiraIssueType } from "@/gen";
+import type {
+  ForgeIssueCapabilities,
+  ForgeRepoRef,
+  JiraIssueType,
+  JiraProjectChoice,
+  LinearTeamChoice,
+} from "@/gen";
+import { toProtoError } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
 
@@ -36,7 +43,11 @@ export type IssueTarget = {
   capabilities: ForgeIssueCapabilities;
   /** Read on this visit. One an earlier visit left is shown, and nothing is sent to it. */
   current: boolean;
-} & ({ kind: "forge"; repo: ForgeRepoRef } | { kind: "linear" | "jira"; projectId: string });
+} & (
+  | { kind: "forge"; repo: ForgeRepoRef }
+  | { kind: "linear"; projectId: string; expected: LinearTeamChoice }
+  | { kind: "jira"; projectId: string; expected: JiraProjectChoice }
+);
 
 /**
  * Files an issue on the tracker. The draft stays when the tracker refuses it,
@@ -145,6 +156,9 @@ export function NewIssueDialog({
         setError(t("create.targetChanged"));
         return;
       }
+      // The mapping can still change between that answer and the issue: the
+      // daemon compares it once more as it files, where it can (ADR-324).
+      const compares = go.expects && target.capabilities.expected_destination === true;
       let row: IssueRow;
       if (target.kind === "forge") {
         const created = await go.issues.createForgeIssue(target.accountId, target.repo, issue);
@@ -159,10 +173,19 @@ export function NewIssueDialog({
           });
         }
       } else if (target.kind === "jira") {
-        const created = await go.jira.create(target.projectId, issue, issueType?.id ?? null);
+        const created = await go.jira.create(
+          target.projectId,
+          issue,
+          issueType?.id ?? null,
+          compares ? target.expected : undefined,
+        );
         row = jiraIssueRow(target.accountId, created.summary);
       } else {
-        const created = await go.issues.createLinearIssue(target.projectId, issue);
+        const created = await go.issues.createLinearIssue(
+          target.projectId,
+          issue,
+          compares ? target.expected : undefined,
+        );
         row = linearIssueRow(target.accountId, created.summary);
       }
       setTitle("");
@@ -172,7 +195,12 @@ export function NewIssueDialog({
       onOpenChange(false);
       onCreated(row, target.capabilities);
     } catch (cause) {
-      setError(issueError(cause));
+      // Refused for its destination: say where it goes now. Nothing is sent again.
+      const moved =
+        target.kind !== "forge" &&
+        toProtoError(cause).code === "conflict" &&
+        !(await recheck(target, go).catch(() => true));
+      setError(moved ? t("create.targetChanged") : issueError(cause));
     } finally {
       setBusy(false);
     }

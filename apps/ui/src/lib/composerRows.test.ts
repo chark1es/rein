@@ -4,11 +4,13 @@ import type { ForgePrSummary, HarnessCommand, Project, ThreadSummary } from "@/g
 import type { ComposerCommand } from "@/lib/composerCommands";
 import type { ComposerTrigger } from "@/lib/composerMenu";
 import {
+  type ComposerRow,
   type ComposerRowLabels,
   type ComposerRowSources,
   composerRows,
   EMPTY_QUERY_FILES,
   FILES_WITH_OTHERS,
+  holdFiles,
   mentionGoesOn,
 } from "@/lib/composerRows";
 
@@ -78,6 +80,47 @@ const at = (query: string): ComposerTrigger => ({
   query,
   start: 0,
   end: query.length + 1,
+});
+
+describe("files that come in while the person chooses (ADR-325)", () => {
+  const listed = (rows: ComposerRow[]) => rows.map(({ row }) => row.id);
+  const before = composerRows(
+    at("main"),
+    sources({ files: ["src/main.rs", "lib/main.rs"] }),
+    labels,
+  );
+  const more = sources({ files: ["main.rs", "src/main.rs", "lib/main.rs"] });
+
+  it("ranks a better match first until a row was chosen, and after the others then", () => {
+    expect(listed(composerRows(at("main"), more, labels))[0]).toBe("main.rs");
+    const held = holdFiles(before, 1);
+    expect(listed(composerRows(at("main"), more, labels, held))).toEqual([
+      ...listed(before),
+      "main.rs",
+    ]);
+  });
+
+  it("keeps a file that is chosen in place when it is gone from the list", () => {
+    const held = holdFiles(before, 1);
+    const fewer = sources({ files: [before[1]?.row.id ?? ""] });
+    expect(listed(composerRows(at("main"), fewer, labels, held))).toEqual(listed(before));
+  });
+
+  it("adds nothing above a row under the files", () => {
+    const projects = [{ id: "p1", host: "h", path: "/work/main", name: "main" }] as never;
+    const rows = composerRows(at("main"), sources({ files: ["src/main.rs"], projects }), labels);
+    const held = holdFiles(rows, 1);
+    expect(held.closed).toBe(true);
+    const files = ["main.rs", "src/main.rs"];
+    expect(listed(composerRows(at("main"), sources({ files, projects }), labels, held))).toEqual(
+      listed(rows),
+    );
+  });
+
+  it("is the same hold for a move that changes nothing", () => {
+    const held = holdFiles(before, 0);
+    expect(holdFiles(before, 1, held)).toBe(held);
+  });
 });
 
 describe("the / menu", () => {

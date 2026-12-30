@@ -21,6 +21,7 @@ import type {
   LinearIssueSummary,
   LinearProjectTeam,
   LinearTeam,
+  LinearTeamChoice,
   NewIssue,
   ResponseBody,
   SavedIssueFilter,
@@ -180,9 +181,19 @@ export class IssueApi {
     return response.issue;
   }
 
-  async createLinearIssue(projectId: string, issue: NewIssue): Promise<LinearIssue> {
+  /** `expected` is the team that was on screen; the daemon refuses another one (ADR-324). */
+  async createLinearIssue(
+    projectId: string,
+    issue: NewIssue,
+    expected?: LinearTeamChoice,
+  ): Promise<LinearIssue> {
     const response = await this.call(
-      { type: "linear_create_issue", project_id: projectId, issue },
+      {
+        type: "linear_create_issue",
+        project_id: projectId,
+        issue,
+        ...(expected ? { expected } : {}),
+      },
       "linear_issue",
     );
     return response.issue;

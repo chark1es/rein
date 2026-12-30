@@ -45,6 +45,7 @@
   "edit": {
     "title": "Editing a queued message",
     "titleNoSteer": "Editing a queued message · this agent cannot take it mid-turn",
+    "titleChanged": "Changed elsewhere since · Save replaces it",
     "stashed": "The message left the queue before you saved it. Your edit is stashed.",
     "stashedOther": "Your unsaved edit of the other message is stashed.",
     "filesFixed": "Files can’t be changed while you edit a queued message.",

@@ -11,8 +11,29 @@ import { fold } from "@/lib/palette";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { loadEarlierUntil, useApp } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
-import { type FoldedItems, findMatches, matchId, rangesIn, stepMatch } from "@/lib/threadFind";
-import { closeThreadFind, revealToolForFind, setThreadFindQuery, useThreadFind } from "./store";
+import {
+  countOccurrences,
+  type FindMatch,
+  type FoldedItems,
+  findMatches,
+  findTarget,
+  matchId,
+  quotedOccurrence,
+  rangesIn,
+  stepMatch,
+} from "@/lib/threadFind";
+import {
+  beginJump,
+  closeThreadFind,
+  endJump,
+  type FindJump,
+  leaveJump,
+  refineJump,
+  revealToolForFind,
+  setThreadFindQuery,
+  settleJump,
+  useThreadFind,
+} from "./store";
 
 /** The stream scrolls a row into view when it hears this (see ThreadStream). */
 export const FIND_ROW_EVENT = "rein:find-row";
@@ -51,6 +72,25 @@ function stepOf(event: KeyboardEvent): 1 | -1 | null {
   const written = formatChord(chord);
   return written === "mod+g" ? 1 : written === "mod+shift+g" ? -1 : null;
 }
+
+/** Whether `element` is where `match` is: its item, on its row. */
+function holds(element: HTMLElement, match: FindMatch): boolean {
+  if (element.dataset.findItem !== match.key) return false;
+  const row = element.closest<HTMLElement>("[data-index]")?.dataset.index;
+  return row === undefined || row === String(match.row);
+}
+
+function jumpText(jump: FindJump, failed: boolean) {
+  if (jump.state === "gone") return "find.gone";
+  if (jump.state === "there") return "find.none";
+  return failed ? "find.unread" : "find.looking";
+}
+
+const SAID = {
+  looking: "find.saidLooking",
+  gone: "find.saidGone",
+  there: "find.none",
+} as const;
 
 function clearHighlights(): void {
   const api = highlights();
@@ -96,14 +136,38 @@ export function ThreadFindBar({
     () => (open ? findMatches(turns, find.query, folded) : []),
     [open, turns, find.query, folded],
   );
+  // The message a search result named (ADR-314). Until Find stands on it, no
+  // match is current: another message with the same words is not what was chosen.
+  const jump = open ? find.jump : null;
+  const jumping = jump?.state;
+  const looking = jump?.state === "looking" ? jump : null;
+  const failed = useApp((state) => state.logs[threadId]?.earlierFailed === true);
+  /** What is loaded is the thread as the daemon has it, not this device's copy. */
+  const live = useApp((state) => {
+    const log = state.logs[threadId];
+    return log?.loaded === true && !log.loading && !log.cached && !log.needsTail;
+  });
+  const atStart = useApp((state) => state.logs[threadId]?.earlier === undefined);
+  const landing = useMemo(
+    () => (looking && live ? findTarget(turns, looking.target) : null),
+    [looking, live, turns],
+  );
   const index = useMemo(() => {
+    if (landing && looking) {
+      const { itemId, quote } = looking.target;
+      const first = matches.findIndex((match) => match.row === landing.row && match.key === itemId);
+      if (first < 0) return -1;
+      const wanted = quotedOccurrence(landing.text, fold(find.query.trim()), quote);
+      return matches[first + wanted]?.row === landing.row ? first + wanted : first;
+    }
+    if (jump) return -1;
     if (place === null || place.query !== find.query) return matches.length > 0 ? 0 : -1;
     const there = matches[place.index];
     if (there && matchId(there) === place.id) return place.index;
     const moved = matches.findIndex((match) => matchId(match) === place.id);
     // It is gone (a rewind): the nearest one left.
     return moved >= 0 ? moved : Math.min(place.index, matches.length - 1);
-  }, [matches, place, find.query]);
+  }, [matches, place, find.query, landing, looking, jump]);
   const current = index >= 0 ? matches[index] : undefined;
   const currentId = current ? matchId(current) : null;
   const latest = useLatest({ matches, index, current });
@@ -126,19 +190,64 @@ export function ThreadFindBar({
     return log?.earlier !== undefined && !log.earlierFailed && !log.cached;
   });
   const hasMatch = matches.length > 0;
+  const target = looking?.target;
+  const reached = target ? landing !== null : jump !== null || hasMatch;
   useEffect(() => {
     const query = find.query;
-    if (!open || !earlierReady || hasMatch || !query.trim()) return;
+    if (!open || !earlierReady || reached || !query.trim()) return;
     let wanted = true;
     void loadEarlierUntil(
       threadId,
-      (loaded) => findMatches(loaded, query, folded).length > 0,
+      (loaded) =>
+        target
+          ? findTarget(loaded, target) !== null
+          : findMatches(loaded, query, folded).length > 0,
       () => wanted,
     );
     return () => {
       wanted = false;
     };
-  }, [open, earlierReady, hasMatch, find.query, threadId, folded]);
+  }, [open, earlierReady, reached, find.query, threadId, folded, target]);
+
+  // A jump ends on its message, or without one: at the thread's start, and
+  // when a rewind took the thread's end away while older pages were read.
+  const begun = useRef<{ target: object; end: string | undefined } | null>(null);
+  useEffect(() => {
+    if (!looking) return;
+    beginJump(looking);
+    if (!live) return;
+    const { target } = looking;
+    if (begun.current?.target !== target) begun.current = { target, end: turns.at(-1)?.id };
+    const { end } = begun.current;
+    if (end !== undefined && !turns.some((turn) => turn.id === end)) {
+      settleJump(looking, "gone");
+      return;
+    }
+    if (!landing) {
+      if (atStart) settleJump(looking, "gone");
+      return;
+    }
+    if (index < 0) {
+      // The message breaks these words over lines: go by one it has whole.
+      const term = target.terms.find((word) => countOccurrences(landing.text, word) > 0);
+      if (term !== undefined && term !== find.query) {
+        refineJump(looking, term);
+        return;
+      }
+      window.dispatchEvent(
+        new CustomEvent(FIND_ROW_EVENT, { detail: { threadId, row: landing.row } }),
+      );
+      settleJump(looking, "there");
+      return;
+    }
+    // Only once the place is held: the search goes on from it, not from its first match.
+    if (place !== null && place.query === find.query && place.id === currentId) endJump(looking);
+  }, [looking, live, atStart, landing, index, turns, threadId, find.query, place, currentId]);
+  // Another thread was opened: this jump is not taken up on the way back.
+  const elsewhere = find.jump !== null && find.threadId !== threadId ? find.jump : null;
+  useEffect(() => {
+    if (elsewhere) leaveJump(elsewhere);
+  }, [elsewhere]);
 
   // Each open (and Cmd+F again while open) focuses the field with its text selected.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `nonce` changes on every Cmd+F, which must select again
@@ -162,7 +271,7 @@ export function ThreadFindBar({
   // What is read out: where a search or a step of the person's own landed. The
   // count beside it goes on by itself while a reply streams, unsaid (ADR-315).
   const [said, setSaid] = useState("");
-  const searching = !hasMatch && moreToRead;
+  const searching = jump === null && !hasMatch && moreToRead;
   // biome-ignore lint/correctness/useExhaustiveDependencies: another query, a step and the end of a search are the triggers
   useEffect(() => {
     if (searching) return;
@@ -170,14 +279,16 @@ export function ThreadFindBar({
     setSaid(
       !open || !find.query.trim()
         ? ""
-        : matches.length === 0
-          ? t("find.none")
-          : t("find.said", {
-              current: formatNumber(index + 1),
-              total: formatNumber(matches.length),
-            }),
+        : jumping
+          ? t(SAID[jumping])
+          : matches.length === 0
+            ? t("find.none")
+            : t("find.said", {
+                current: formatNumber(index + 1),
+                total: formatNumber(matches.length),
+              }),
     );
-  }, [open, find.query, steps, searching]);
+  }, [open, find.query, steps, searching, jumping]);
 
   const stream = useCallback(() => root?.querySelector<HTMLElement>(".q-stream") ?? null, [root]);
 
@@ -194,10 +305,12 @@ export function ThreadFindBar({
       }
       const all: Range[] = [];
       let currentRange: Range | null = null;
+      let currentElement: HTMLElement | null = null;
       for (const element of container.querySelectorAll<HTMLElement>("[data-find-item]")) {
         const ranges = rangesIn(element, needle);
         all.push(...ranges);
-        if (current && element.dataset.findItem === current.key && !currentRange) {
+        if (current && !currentElement && holds(element, current)) {
+          currentElement = element;
           currentRange = ranges[Math.min(current.occurrence, ranges.length - 1)] ?? null;
         }
       }
@@ -216,10 +329,7 @@ export function ThreadFindBar({
       if (!scrollToCurrent || !current) return;
       const box = container.getBoundingClientRect();
       const target =
-        currentRange?.getBoundingClientRect?.() ??
-        container
-          .querySelector<HTMLElement>(`[data-find-item="${CSS.escape(current.key)}"]`)
-          ?.getBoundingClientRect();
+        currentRange?.getBoundingClientRect?.() ?? currentElement?.getBoundingClientRect();
       if (!target) return;
       if (target.top < box.top + 24 || target.bottom > box.bottom - 24) {
         container.scrollTop += target.top - box.top - box.height / 2;
@@ -231,10 +341,11 @@ export function ThreadFindBar({
   // Move to the current match: reveal its tool call, have the stream render
   // its row, then mark and centre it once the row is on screen. Only when it
   // is another match, or the person asked: a running reply makes new matches
-  // many times a second, and the reader may have scrolled on (ADR-295).
+  // many times a second, and the reader may have scrolled on (ADR-295). A jump
+  // moves nothing before it has ended on its message: it may still be given up.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `currentId` and `steps` are the triggers
   useEffect(() => {
-    if (!open) return;
+    if (!open || jumping) return;
     const { current } = latest.current;
     revealToolForFind(current?.toolCallId ?? null);
     if (!current) {
@@ -252,7 +363,7 @@ export function ThreadFindBar({
       cancelAnimationFrame(first);
       cancelAnimationFrame(second);
     };
-  }, [open, currentId, steps, threadId, paint]);
+  }, [open, currentId, steps, threadId, paint, jumping]);
 
   // What the thread added since is marked too, and nothing moves for it.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `matches` is the trigger
@@ -292,6 +403,8 @@ export function ThreadFindBar({
   useBackLayer(open, close);
 
   const step = (direction: 1 | -1) => {
+    // Moving on by hand ends a jump; the matches there are count from here.
+    if (jump) endJump(jump);
     const { matches, index } = latest.current;
     const next = stepMatch(index, matches.length, direction);
     const match = matches[next];
@@ -346,6 +459,8 @@ export function ThreadFindBar({
           }
           if (event.key === "Enter") {
             event.preventDefault();
+            // The Enter that chose the result may still be held down.
+            if (looking && event.repeat) return;
             step(event.shiftKey ? -1 : 1);
           } else if (event.key === "Escape") {
             event.preventDefault();
@@ -358,14 +473,16 @@ export function ThreadFindBar({
         {said}
       </span>
       <span className="q-find-count q-num">
-        {hasQuery
-          ? matches.length > 0
-            ? t("find.count", {
-                current: formatNumber(index + 1),
-                total: formatNumber(matches.length),
-              })
-            : t("find.none")
-          : null}
+        {!hasQuery
+          ? null
+          : jump
+            ? t(jumpText(jump, failed))
+            : matches.length > 0
+              ? t("find.count", {
+                  current: formatNumber(index + 1),
+                  total: formatNumber(matches.length),
+                })
+              : t("find.none")}
       </span>
       <Tip label={t("find.previous")}>
         <button

@@ -65,6 +65,8 @@ import type { MachineKey } from "@/lib/store/machines";
 import { latestRealTurn } from "@/lib/store/projection";
 import { activeThread } from "@/lib/thread-selection";
 import { cn } from "@/lib/utils";
+import { BranchPicker } from "./BranchPicker";
+import { daemonPagesBranches } from "./branchPages";
 import { CodeEditor, type CursorPosition, type EditorSnapshots } from "./CodeEditor";
 import { DiffView } from "./DiffView";
 import { computeDiff } from "./diff";
@@ -812,6 +814,14 @@ export function IdePane() {
           !(state.diffBase ?? state.diffFiles?.base) &&
           (state.diffBranches?.branches.length ?? 0) === 0 ? (
             <ChipSkeleton label={t("bar.loadingBranches")} />
+          ) : showDiff && state.diffSource === "branch" && daemonPagesBranches() ? (
+            <BranchPicker
+              host={workspace.host}
+              workspace={workspace.path}
+              base={state.diffBase ?? state.diffFiles?.base ?? null}
+              placeholder={t("bar.defaultBase")}
+              onChange={(value) => void session.setDiffBase(value)}
+            />
           ) : showDiff && state.diffSource === "branch" ? (
             <ChipSelect
               label={t("bar.baseBranch")}

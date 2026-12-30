@@ -299,8 +299,8 @@ export function ComposerMenu({
     const now = { x: event.screenX, y: event.screenY };
     pointer.current = now;
     if (before === null || (before.x === now.x && before.y === now.y)) return;
-    if (handlers.current.activeIndex === index) return;
-    pointed.current = true;
+    // Said for the highlighted row too: the pointer is on it, so it must stay.
+    if (handlers.current.activeIndex !== index) pointed.current = true;
     handlers.current.onHighlight(index);
   }, []);
   // Rows of one group sit in a group (a fieldset) named by its heading, as in

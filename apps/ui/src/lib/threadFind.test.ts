@@ -5,6 +5,8 @@ import {
   countOccurrences,
   type FoldedItems,
   findMatches,
+  findTarget,
+  quotedOccurrence,
   stepMatch,
   toolFindKey,
 } from "./threadFind";
@@ -69,8 +71,14 @@ describe("findMatches", () => {
     ];
     const matches = findMatches(turns, "flaky_auth");
     expect(matches).toEqual([
-      { row: 0, key: toolFindKey("call_1"), occurrence: 0, toolCallId: "call_1" },
-      { row: 0, key: "plan_1", occurrence: 0 },
+      {
+        row: 0,
+        turn: turns[0]?.id,
+        key: toolFindKey("call_1"),
+        occurrence: 0,
+        toolCallId: "call_1",
+      },
+      { row: 0, turn: turns[0]?.id, key: "plan_1", occurrence: 0 },
     ]);
   });
 
@@ -115,5 +123,33 @@ describe("stepMatch", () => {
     expect(stepMatch(-1, 3, 1)).toBe(0);
     expect(stepMatch(-1, 3, -1)).toBe(2);
     expect(stepMatch(0, 0, 1)).toBe(-1);
+  });
+});
+
+describe("the message a search result names (ADR-314)", () => {
+  const target = { turnId: "u4", itemId: "m6", quote: "deploy now", terms: ["deploy"] };
+  const turn = (id: string, itemId: string, forkTurnId?: string): StreamTurn => {
+    const base = message(id, id.startsWith("cue:") ? "user" : "assistant", "deploy now");
+    const items = base.items.map((item) => ({ ...item, itemId }));
+    return { ...base, items, ...(forkTurnId ? { forkTurnId } : {}) };
+  };
+
+  it("is that item in that turn, never one with the same name or the same words", () => {
+    expect(findTarget([turn("u3", "m6"), turn("u4", "m5")], target)).toBeNull();
+    expect(findTarget([turn("u3", "m6"), turn("u4", "m6"), turn("u5", "m6")], target)?.row).toBe(1);
+  });
+
+  it("finds the person's own message on the row that names its turn", () => {
+    expect(findTarget([turn("cue:user:m6", "m6", "u3")], target)).toBeNull();
+    expect(findTarget([turn("cue:user:m6", "m6", "u4")], target)?.row).toBe(0);
+    // Queued behind another turn: the row names none.
+    expect(findTarget([turn("cue:user:m6", "m6")], target)?.row).toBe(0);
+  });
+
+  it("takes the occurrence the quote holds, with its white space run together", () => {
+    const text = `  deploy one\n\ndeploy two\n${"word ".repeat(40)}\n  deploy three, deploy four`;
+    expect(quotedOccurrence(text, "deploy", "…word deploy three, deploy four")).toBe(2);
+    expect(quotedOccurrence(text, "deploy", "deploy one deploy two…")).toBe(0);
+    expect(quotedOccurrence(text, "deploy", "not in it")).toBe(0);
   });
 });

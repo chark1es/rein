@@ -189,13 +189,17 @@ export type UnclearSend = {
   files: readonly { key: string; id: string }[];
   /** The queue's rows from before this send: never this send's own. */
   earlierRows: readonly string[];
+  /** The id it was sent with, where the computer's queue names it (ADR-325). */
+  clientMessageId?: string;
 };
 
 /**
- * Whether `row` is the one an unconfirmed send came back as: the same words
- * and the same files, and not a row that was already there at the press.
+ * Whether `row` is the one an unconfirmed send came back as: the one that names it,
+ * whatever anybody made of its words since. An older daemon names none: there it is
+ * the same words and the same files, and not a row that was already there at the press.
  */
 export function isUnclearRow(sent: UnclearSend, row: QueuedMessage): boolean {
+  if (sent.clientMessageId !== undefined) return row.client_message_id === sent.clientMessageId;
   if (!row.delivery_unknown || row.text.trim() !== sent.text) return false;
   if (sent.earlierRows.includes(row.message_id)) return false;
   const ids = (list: readonly { id: string }[]) =>

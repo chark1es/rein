@@ -747,6 +747,11 @@
     "addedToDraft": {
       "title": "Added to the thread’s draft",
       "description": "It sends when you press Send in the composer."
+    },
+    "queueChanged": {
+      "title": "This message was changed somewhere else.",
+      "edit": "Your edit is still in the box. Look at the message in the thread, then save again to replace it.",
+      "other": "Look at it again, then press once more if you still want to."
     }
   },
   "homeWidget": {

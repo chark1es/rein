@@ -25,7 +25,9 @@ A `refs/remotes/<remote>/HEAD` that no longer resolves to a commit (its branch w
 fetched) is skipped, and the search continues with that remote's `main` or `master`. With no base at
 all — no remote, no `main` or `master`, or an unborn `HEAD` — the pane says why and offers **Compare
 with HEAD**, which switches to Uncommitted. Choose another branch from the base picker, too. The
-picker offers every local and remote-tracking branch the repository has; the branch list is loaded
+picker offers every local and remote-tracking branch the repository has. A daemon that can list them
+in pages is asked as the picker opens: type to search all of them, with the base in use, the default
+and the checked-out branch always at the top. An older one sends the whole list, which is loaded
 for the repository, not for the file, so a slow one still arrives after the file list and the diff
 are on screen. The daemon resolves the default to a branch name and the pane keeps that name, so
 reviewing against the default and picking that same branch by name are one comparison.

@@ -324,6 +324,22 @@ describe("ThreadControls", () => {
       expect(trigger()?.getAttribute("data-next")).toBeNull();
     });
 
+    it("shows the turn's own mode after a reload, and the next turn's beside it", () => {
+      const own = summary({
+        thread_id: "th_said",
+        harness: "codex",
+        runtime_mode: "approval_required",
+        turn_runtime_mode: "full_access",
+        agent_state: "thinking",
+        active_turn_id: "turn_1",
+      });
+      // The first thing this app hears of the thread.
+      noteTurnMode("th_said", own);
+      render(<ThreadControls summary={own} />);
+      expect(trigger()?.textContent).toBe("Full access");
+      expect(named()).toBe("Permissions: Full access · Approval required from the next turn");
+    });
+
     it("goes when the computer refuses it, and when the thread said it first", async () => {
       const own = summary({ thread_id: "th_refused" });
       const { rerender } = render(<ThreadControls summary={own} />);

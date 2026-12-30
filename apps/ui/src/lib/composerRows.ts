@@ -17,6 +17,7 @@ import {
   type ComposerTrigger,
   commandScore,
   fileReference,
+  keepPlaces,
   mentionQuery,
   rankCommands,
   rankEntities,
@@ -61,6 +62,32 @@ export type ComposerPick =
   | { type: "reference"; reference: ComposerReference };
 
 export type ComposerRow = { row: ComposerMenuRow; pick: ComposerPick };
+
+/** The files listed as the person began choosing, which stay where they are. */
+export type HeldFiles = {
+  paths: readonly string[];
+  /** The highlight is on a row under the files, so none may join them. */
+  closed: boolean;
+};
+
+/**
+ * What `rows` hold still while the highlight is on the row at `index`. It is
+ * `before` itself when nothing changed, so a move ranks and draws nothing again.
+ */
+export function holdFiles(
+  rows: readonly ComposerRow[],
+  index: number,
+  before?: HeldFiles,
+): HeldFiles {
+  const paths = rows.flatMap(({ row }) => (row.kind === "file" ? [row.path] : []));
+  const row = rows[index]?.row;
+  const closed = row !== undefined && row.kind !== "file";
+  const same =
+    before?.closed === closed &&
+    before.paths.length === paths.length &&
+    before.paths.every((path, at) => path === paths[at]);
+  return same ? before : { paths, closed };
+}
 
 /** Most files shown while other mentions match too, so those stay in view. */
 export const FILES_WITH_OTHERS = 12;
@@ -123,6 +150,7 @@ function mentionRows(
   typed: string,
   sources: ComposerRowSources,
   labels: ComposerRowLabels,
+  held: HeldFiles | null,
 ): ComposerRow[] {
   const query = mentionQuery(typed);
   const empty = query.trim().length === 0;
@@ -155,7 +183,11 @@ function mentionRows(
       );
   const others = threads.length + projects.length + models.length;
   const fileLimit = empty ? EMPTY_QUERY_FILES : others > 0 ? FILES_WITH_OTHERS : MAX_FILES;
-  const files = rankFilePaths(sources.files, query, fileLimit);
+  const files = held?.closed
+    ? held.paths
+    : held
+      ? keepPlaces(held.paths, rankFilePaths(sources.files, query, fileLimit), fileLimit)
+      : rankFilePaths(sources.files, query, fileLimit);
 
   const rows: ComposerRow[] = files.map((path) => ({
     row: { kind: "file", id: path, path, group: labels.files },
@@ -294,15 +326,19 @@ function pullRows(query: string, sources: ComposerRowSources): ComposerRow[] {
   }));
 }
 
-/** The rows for the menu `trigger` opened, ranked for its query. */
+/**
+ * The rows for the menu `trigger` opened, ranked for its query. `held` are the
+ * files that keep their places while the person chooses.
+ */
 export function composerRows(
   trigger: ComposerTrigger,
   sources: ComposerRowSources,
   labels: ComposerRowLabels,
+  held: HeldFiles | null = null,
 ): ComposerRow[] {
   switch (trigger.kind) {
     case "file":
-      return mentionRows(trigger.query, sources, labels);
+      return mentionRows(trigger.query, sources, labels, held);
     case "command":
       return commandRows(trigger.query, sources, labels);
     case "pr":

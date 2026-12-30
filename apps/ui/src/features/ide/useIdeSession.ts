@@ -25,6 +25,7 @@ import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import { getClient, onAppEvent } from "@/lib/store/appStore";
 import { useWorkOwner } from "@/lib/store/cache/keptWork";
 import type { MachineKey } from "@/lib/store/machines";
+import { daemonPagesBranches } from "./branchPages";
 import { conflictFromWrite, keepMineBaseEtag } from "./conflict";
 import {
   type DiskBase,
@@ -1436,7 +1437,8 @@ export function useIdeSession(
       // Refetch on entry: the agent may have fetched, committed or renamed a
       // branch since this pane last read the list. A tab follow keeps the list
       // it already has (or is reading) and passes `branches: false`.
-      if (overrides.branches !== false) void fetchBranches();
+      // A daemon that lists them in pages is asked by the picker, once it opens.
+      if (overrides.branches !== false && !daemonPagesBranches()) void fetchBranches();
       const files = await fetchDiffFiles({ kind: "base", base });
       if (!diffRequestCurrent(token)) return;
       // The list resolves the base (the default included); ask for that name so

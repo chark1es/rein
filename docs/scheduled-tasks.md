@@ -154,7 +154,8 @@ about the message. Rein logs the uncertainty and leaves that slot spent.
 Check the thread before using **Run now**.
 
 When two devices edit a task, saving can report that something changed
-after the editor's last read. Review the latest settings before saving again.
+after the editor's last read. The editor keeps what you wrote, names what is
+different, and sends nothing again until you save once more.
 
 A **One thread, continuing** task that comes due while you use its thread
 waits: its prompt queues behind the running turn, and the history says

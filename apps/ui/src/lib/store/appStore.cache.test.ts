@@ -689,6 +689,49 @@ describe("catching up once connected", () => {
     ]);
   });
 
+  it("goes on from a saved cursor with the run that issued it", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("machine:m_1", { ...SAVED_HOST, bootId: "boot_old" });
+    await boot(cache);
+    expect(await fake.seeds.at(-1)).toEqual({ journalId: "jrn_a", seq: 40, bootId: "boot_old" });
+  });
+
+  it("asks for the end of the conversation on screen ahead of the list, once", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()), "t1");
+    connect(ready());
+    await flush();
+    app.store.setState({ ...app.getState(), logs: { t1: savedLog([turn("u1")], 38) } });
+    fake.request.mockClear();
+    fake.answers.set("get_thread", () => page("t1", [], 5_000));
+
+    connect(ready({ reconnected: true, snapshotRequired: true, resumedFrom: null }));
+    await flush();
+    const asked = fake.request.mock.calls.map(([body]) => body.type);
+    expect(asked.filter((type) => type === "get_thread")).toHaveLength(1);
+    expect(asked.indexOf("get_thread")).toBeLessThan(asked.indexOf("list_threads"));
+    expect(sent("get_thread")[0]).toMatchObject({ thread_id: "t1", since_seq: 0 });
+    // The turn that is gone is not on screen any more.
+    expect(app.getState().logs.t1?.turns).toEqual([]);
+  });
+
+  it("drops the transcripts kept here only when the computer went back to a backup", async () => {
+    const cache = await savedCache();
+    await boot(cache);
+    connect(ready({ snapshotRequired: true, resumedFrom: null }));
+    await flush();
+    expect(await cache.loadLog(JRN_A, "t1")).not.toBeNull();
+    connect(
+      ready({
+        reconnected: true,
+        snapshotRequired: true,
+        historyReplaced: true,
+        resumedFrom: null,
+      }),
+    );
+    await flush();
+    expect(await cache.loadLog(JRN_A, "t1")).toBeNull();
+  });
+
   it("no longer vouches for the mode of a turn that ran through the gap", async () => {
     const app = await boot(new ThreadCache(memoryBackend()));
     const { turnModeUnknown } = await import("./turnModes");

@@ -2788,6 +2788,57 @@ describe("filing an issue", () => {
     expect(within(dialog).getByLabelText<HTMLInputElement>("Title").value).toBe("Overlap");
   });
 
+  describe("where it was said to go (ADR-324)", () => {
+    const COMPARES = linearCapabilities({ expected_destination: true });
+    const compares = (says: boolean) => {
+      mock.inUse.client = { ...mock.client, issueCreateExpectations: says } as typeof mock.client;
+    };
+
+    it("goes along to a daemon that compares it", async () => {
+      resetTracker({ ...ENG_TEAM, repos: {}, linearCapabilities: COMPARES });
+      compares(true);
+      const dialog = await openLinear();
+      await waitFor(() => expect(create(dialog).disabled).toBe(false));
+      fireEvent.click(create(dialog));
+      await waitFor(() => expect(requestsOfType("linear_create_issue")).toHaveLength(1));
+      expect(requestsOfType("linear_create_issue")[0]).toMatchObject({
+        expected: { account_id: "lin_1", team_id: "team_1" },
+      });
+    });
+
+    it.each([
+      ["daemon", false, COMPARES],
+      ["tracker", true, linearCapabilities()],
+    ])("is left out where the %s does not", async (_, says, capabilities) => {
+      resetTracker({ ...ENG_TEAM, repos: {}, linearCapabilities: capabilities });
+      compares(says);
+      const dialog = await openLinear();
+      await waitFor(() => expect(create(dialog).disabled).toBe(false));
+      fireEvent.click(create(dialog));
+      await waitFor(() => expect(requestsOfType("linear_create_issue")).toHaveLength(1));
+      expect(requestsOfType("linear_create_issue")[0]).not.toHaveProperty("expected");
+    });
+
+    it("keeps the draft and names the new team when it changed as the issue was sent", async () => {
+      resetTracker({ ...ENG_TEAM, repos: {}, linearCapabilities: COMPARES });
+      compares(true);
+      const dialog = await openLinear();
+      await waitFor(() => expect(create(dialog).disabled).toBe(false));
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        if (request.type === "linear_create_issue") {
+          mock.state.mappings = team("team_2", "Design");
+          throw new ReinRequestError(protoError("conflict", "The team changed."));
+        }
+        return mock.defaultRequest(request);
+      });
+      fireEvent.click(create(dialog));
+      expect((await within(dialog).findByRole("alert")).textContent).toContain("nothing was sent");
+      expect(within(dialog).getByRole("button", { name: /^Use / })).toBeTruthy();
+      expect(within(dialog).getByLabelText<HTMLInputElement>("Title").value).toBe("Overlap");
+      expect(requestsOfType("linear_create_issue")).toHaveLength(1);
+    });
+  });
+
   it("is not offered by a daemon or tracker that cannot file one", async () => {
     // An older daemon sends no `create` field at all.
     const older = issueCapabilities();

@@ -103,23 +103,29 @@ function FolderBrowser({
   loading: boolean;
   error: string | null;
   wslDistro?: string | null;
-  onOpen: (path: string | null) => void;
+  /** A path still being translated counts as a folder being read. */
+  onOpen: (path: string | null | Promise<string>) => void;
 }) {
   const { t } = useTranslation("dialogs");
   const [draft, setDraft] = useState("");
   const dropId = useId();
   const home = listing?.home ?? null;
+  /** Words typed since the last folder was asked for: an answer never replaces them. */
+  const typed = useRef(false);
   useEffect(() => {
-    if (listing) setDraft(shortPath(listing.path, home));
+    if (listing && !typed.current) setDraft(shortPath(listing.path, home));
   }, [listing, home]);
 
   const openPath = useCallback(
     (raw: string | null) => {
+      typed.current = false;
       if (raw && wslDistro && isWindowsPath(raw)) {
-        void translatePathForWsl(wslDistro, raw).then((translated) => {
-          setDraft(translated);
-          onOpen(translated);
-        });
+        onOpen(
+          translatePathForWsl(wslDistro, raw).then((translated) => {
+            if (!typed.current) setDraft(translated);
+            return translated;
+          }),
+        );
         return;
       }
       onOpen(raw);
@@ -193,16 +199,21 @@ function FolderBrowser({
           spellCheck={false}
           autoCapitalize="none"
           autoCorrect="off"
-          onChange={(event) => setDraft(event.target.value)}
+          onChange={(event) => {
+            typed.current = true;
+            setDraft(event.target.value);
+          }}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !isImeKey(event)) {
               event.preventDefault();
-              openPath(draft.trim() || "~");
+              // As typed: a folder's name may end with a space (ADR-314).
+              openPath(draft.trim() ? draft : "~");
             }
           }}
           onBlur={() => {
             const current = listing ? shortPath(listing.path, home) : "";
-            if (draft.trim() && draft.trim() !== current) openPath(draft.trim());
+            if (draft.trim() && draft !== current) openPath(draft);
+            else typed.current = false;
           }}
         />
       </div>
@@ -229,7 +240,7 @@ function FolderBrowser({
         ) : (
           listing?.entries.map((entry) => (
             <li key={entry.path}>
-              <button type="button" className="q-fb-row" onClick={() => onOpen(entry.path)}>
+              <button type="button" className="q-fb-row" onClick={() => openPath(entry.path)}>
                 {entry.git ? (
                   <FolderGit2Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 ) : (
@@ -263,10 +274,12 @@ export function useFolderBrowser(open: boolean, machine: MachineKey | null) {
 
   const go = useCallback(
     /** True when listed, false when refused, null when a later request superseded it. */
-    async (path: string | null): Promise<boolean | null> => {
+    async (path: string | null | Promise<string>): Promise<boolean | null> => {
       const request = ++latest.current;
       setLoading(true);
-      const result = await browseDirectories(path, machine ?? undefined);
+      const from = path instanceof Promise ? await path : path;
+      if (request !== latest.current) return null;
+      const result = await browseDirectories(from, machine ?? undefined);
       if (request !== latest.current) return null;
       setLoading(false);
       if ("error" in result) {
@@ -296,7 +309,9 @@ export function useFolderBrowser(open: boolean, machine: MachineKey | null) {
 
   // A listing read on another computer is never this one's.
   const listing = shown && shown.machine === machine ? shown.listing : null;
-  return { listing, loading, error, go };
+  /** The folder on screen is the one asked for last, and could be read. */
+  const settled = listing !== null && !loading && error === null;
+  return { listing, loading, error, settled, go };
 }
 
 /**
@@ -464,9 +479,9 @@ export function AddProjectDialog() {
       : mode === "clone"
         ? !busy &&
           url.trim().length > 0 &&
-          (advanced ? Boolean(listing) && cloneName.length > 0 : true)
+          (advanced ? browser.settled && cloneName.length > 0 : true)
         : !busy &&
-          Boolean(listing) &&
+          browser.settled &&
           (mode === "open" || (mode === "new" && name.trim().length > 0)));
 
   const submit = async () => {
@@ -741,7 +756,10 @@ export function AddProjectDialog() {
                 </label>
               ) : null}
 
-              {summary ? <p className="q-addp-sum q-mono">{summary}</p> : null}
+              {summary ? (
+                // Of the folder before, while the one asked for cannot be read.
+                <p className={cn("q-addp-sum q-mono", browser.error && "invisible")}>{summary}</p>
+              ) : null}
               {problem ? (
                 <div className="q-banner err" role="alert">
                   {problem}

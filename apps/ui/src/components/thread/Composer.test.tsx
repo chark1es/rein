@@ -99,10 +99,10 @@ const mock = vi.hoisted(() => {
           threadId: string,
           text: string,
           attachments: unknown[],
-          options?: { steer?: boolean; inBox?: () => boolean },
+          options?: { steer?: boolean; inBox?: () => boolean; queuedAs?: (id: string) => void },
         ) => Promise<"sent" | "queued" | "unclear" | "failed" | "kept">
       >(),
-    editQueuedMessage: vi.fn(async () => true),
+    editQueuedMessage: vi.fn(async (): Promise<unknown> => true),
     interruptThread: vi.fn(),
     forceStopTurn: vi.fn(),
     toggleTerminal: vi.fn(),
@@ -1476,6 +1476,40 @@ describe("Composer drafts and history", () => {
     await waitFor(() => expect(mock.sendMessage).toHaveBeenCalled());
     expect(input.value).toBe("maybe delivered");
     expect(readThreadDraft(HOST, THREAD)).toBe("maybe delivered");
+  });
+
+  it("clears an unconfirmed send's draft for the row that names it, not for equal words", async () => {
+    mock.sendMessage.mockImplementationOnce(async (_thread, _text, _files, options) => {
+      options?.queuedAs?.("c_mine");
+      return "unclear";
+    });
+    const view = renderComposer();
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "maybe delivered" } });
+    flushDrafts();
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalled());
+    const show = (client_message_id: string, text: string) => {
+      const row = {
+        message_id: `qm_${client_message_id}`,
+        client_message_id,
+        text,
+        attachments: [],
+        queued_at: "2026-01-01T00:00:00.000Z",
+        steerable: false,
+        delivery_unknown: true,
+      };
+      mock.state.queues = { [THREAD]: { queued: [row], total: 1, revision: 1 } };
+      view.rerender(
+        <WorkspaceFilesContext.Provider value={fileLister}>
+          <Composer summary={summary} />
+        </WorkspaceFilesContext.Provider>,
+      );
+    };
+    await act(async () => show("c_theirs", "maybe delivered"));
+    expect(input.value).toBe("maybe delivered");
+    await act(async () => show("c_mine", "maybe delivered, reworded"));
+    expect(input.value).toBe("");
   });
 
   it("clears the draft once the recovered row for an unconfirmed send appears", async () => {
@@ -3005,7 +3039,7 @@ describe("follow-up behaviour and queued messages", () => {
    */
   const showQueued = (
     overrides: Partial<ThreadSummary> = {},
-    queue: Array<ReturnType<typeof queuedMessage>> = [],
+    queue: Array<ReturnType<typeof queuedMessage> & { revision?: number }> = [],
   ) => {
     mock.state.queues = {
       ...mock.state.queues,
@@ -3334,7 +3368,63 @@ describe("follow-up behaviour and queued messages", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() =>
-      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "edited words", []),
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(
+        THREAD,
+        "qm_one",
+        "edited words",
+        [],
+        undefined,
+      ),
+    );
+  });
+
+  it("keeps an edit of a message changed elsewhere, and replaces that only when asked again", async () => {
+    const row = { ...queuedMessage("qm_one", "queued words"), revision: 0 };
+    const view = render(showQueued({}, [row]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    fireEvent.change(input, { target: { value: "my words" } });
+
+    const theirs = { ...row, text: "their words", revision: 3 };
+    mock.editQueuedMessage.mockResolvedValueOnce(theirs);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByText(/Changed elsewhere since/)).toBeTruthy());
+    expect(mock.editQueuedMessage).toHaveBeenCalledTimes(1);
+    expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "my words", [], 0);
+    view.rerender(showQueued({}, [theirs]));
+    expect(input.value).toBe("my words");
+    // A reload goes on from the version that was seen.
+    expect(queuedEdits.read([HOST, THREAD])).toMatchObject({ text: "my words", revision: 3 });
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(mock.editQueuedMessage).toHaveBeenLastCalledWith(THREAD, "qm_one", "my words", [], 3),
+    );
+  });
+
+  it("goes on from its own save when more was typed meanwhile", async () => {
+    const row = { ...queuedMessage("qm_one", "queued words"), revision: 0 };
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.editQueuedMessage.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    render(showQueued({}, [row]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    fireEvent.change(input, { target: { value: "version A" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.change(input, { target: { value: "version B" } });
+    // The answer brings the row it saved.
+    showQueued({}, [{ ...row, text: "version A", revision: 1 }]);
+    await act(async () => answer(true));
+    expect(screen.queryByText(/Changed elsewhere since/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(mock.editQueuedMessage).toHaveBeenLastCalledWith(THREAD, "qm_one", "version B", [], 1),
     );
   });
 
@@ -3372,7 +3462,7 @@ describe("follow-up behaviour and queued messages", () => {
     fireEvent.keyDown(input, { key: "Enter" });
 
     await waitFor(() =>
-      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "", [file]),
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "", [file], undefined),
     );
   });
 
@@ -3409,7 +3499,13 @@ describe("follow-up behaviour and queued messages", () => {
     fireEvent.change(input, { target: { value: "edited words" } });
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
-      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "edited words", [file]),
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(
+        THREAD,
+        "qm_one",
+        "edited words",
+        [file],
+        undefined,
+      ),
     );
     // The draft's file is back where it was.
     await waitFor(() => expect(screen.getByText("draft-file.txt")).toBeTruthy());
@@ -3431,7 +3527,13 @@ describe("follow-up behaviour and queued messages", () => {
     fireEvent.change(input, { target: { value: "version A" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
-      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "version A", []),
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(
+        THREAD,
+        "qm_one",
+        "version A",
+        [],
+        undefined,
+      ),
     );
 
     // The acknowledgement for A arrives after the person typed B. Closing the
@@ -3471,7 +3573,13 @@ describe("follow-up behaviour and queued messages", () => {
     expect(save().disabled).toBe(false);
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
-      expect(mock.editQueuedMessage).toHaveBeenLastCalledWith(THREAD, "qm_one", "version B", []),
+      expect(mock.editQueuedMessage).toHaveBeenLastCalledWith(
+        THREAD,
+        "qm_one",
+        "version B",
+        [],
+        undefined,
+      ),
     );
   });
 
@@ -3611,9 +3719,13 @@ describe("follow-up behaviour and queued messages", () => {
     expect(mock.editQueuedMessage).not.toHaveBeenCalled();
     fireEvent.click(save);
     await waitFor(() =>
-      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "better words", [
-        expect.objectContaining({ id: "two" }),
-      ]),
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(
+        THREAD,
+        "qm_one",
+        "better words",
+        [expect.objectContaining({ id: "two" })],
+        undefined,
+      ),
     );
   });
 

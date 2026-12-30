@@ -67,6 +67,9 @@ under its name. Two things can be done with each:
   the app that repaired it. **Open** in the list shows it, also a subagent's, which the thread list does not
   have. If it does not work, nothing changes.
 
+The number follows a repair on any of your devices, and the conversation is in the thread list of all of
+them then (ADR-325). With an older rein on that computer, other devices see it when they connect again.
+
 rein also tries again by itself each time it starts. It never deletes such a conversation, and does not offer
 to. Only this computer's own app and devices with full access to it see the line. Guests never do.
 

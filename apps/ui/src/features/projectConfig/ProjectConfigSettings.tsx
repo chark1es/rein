@@ -20,6 +20,7 @@ import type {
   WorktreeSubmodules,
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
+import { toProtoError } from "@/lib/client/errors";
 import { tildePath } from "@/lib/format";
 import { getClient, sliceFor } from "@/lib/store/appStore";
 import { ProjectFoldersSettings } from "../projectFolders/ProjectFoldersSettings";
@@ -41,10 +42,19 @@ type OverridesPatch = {
   [K in keyof ProjectConfigOverrides]?: ProjectConfigOverrides[K] | undefined;
 };
 
+type OverrideField = keyof ProjectConfigOverrides;
+
+/** Only `fields` of `overrides`, without the ones that inherit. */
+function only(overrides: OverridesPatch, fields: OverrideField[]): ProjectConfigOverrides {
+  return Object.fromEntries(
+    fields.flatMap((field) => (overrides[field] ? [[field, overrides[field]]] : [])),
+  );
+}
+
 /**
- * Read the project's overrides again for conflict handling. On a daemon that
- * supports field edits, compare and change only those fields under the store
- * lock. Older daemons still receive the merged settings.
+ * Saves the fields in `patch` and no other. A daemon that knows field edits
+ * gets them with the values they had on screen, and compares under its own
+ * lock (ADR-313). An older one is asked first and gets every setting merged.
  *
  * `from` is what the edit began with. When another device changed the same
  * field since, nothing is saved: it resolves to the overrides there are now,
@@ -56,15 +66,33 @@ export async function saveProjectOverrides(
   from: OverridesPatch,
   client: ReinClient = getClient(),
 ): Promise<{ saved: boolean; conflict?: ProjectConfigOverrides }> {
+  const { host, path } = view;
+  const read = () => client.request({ type: "get_project_config", host, path });
   try {
-    const now = await client.request({
-      type: "get_project_config",
-      host: view.host,
-      path: view.path,
-    });
+    if (client.projectOverrideFields) {
+      const fields = Object.keys(patch) as OverrideField[];
+      try {
+        const reply = await client.request({
+          type: "set_project_config_overrides",
+          host,
+          path,
+          fields,
+          overrides: only(patch, fields),
+          expected_overrides: only(from, fields),
+        });
+        putView(reply.view, client);
+        return { saved: true };
+      } catch (error) {
+        if (toProtoError(error).code !== "conflict") throw error;
+      }
+      const now = await read();
+      putView(now.view, client);
+      return { saved: false, conflict: now.view.overrides };
+    }
+    const now = await read();
     const theirs = now.view.overrides;
     const overrides = { ...theirs, ...patch } as ProjectConfigOverrides;
-    for (const field of Object.keys(patch) as (keyof ProjectConfigOverrides)[]) {
+    for (const field of Object.keys(patch) as OverrideField[]) {
       const known = [from[field] || null, patch[field] || null];
       if (!known.includes(theirs[field] || null)) {
         putView(now.view, client);
@@ -74,12 +102,9 @@ export async function saveProjectOverrides(
     }
     const reply = await client.request({
       type: "set_project_config_overrides",
-      host: view.host,
-      path: view.path,
+      host,
+      path,
       overrides,
-      ...(client.projectOverrideFields
-        ? { fields: Object.keys(patch), expected_overrides: theirs }
-        : {}),
     });
     putView(reply.view, client);
     return { saved: true };

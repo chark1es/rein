@@ -27,6 +27,8 @@ const fake = vi.hoisted(() => {
     cursor: () => ({ journalId: null, seq: 0 }),
     // Whether the daemon deduplicates a resent message (ADR-093).
     clientMessageIds: true,
+    // Whether it compares the version of a queued message (ADR-325).
+    queueRevisions: false,
     // Whether the daemon reads a thread's newest turns first (ADR-229).
     threadTail: false,
   };
@@ -104,6 +106,7 @@ import {
   openThread,
   pinThread,
   planRewind,
+  removeQueuedMessage,
   requestUnpin,
   resetOutboxForTests,
   respondApproval,
@@ -2204,6 +2207,79 @@ describe("queued messages", () => {
     expect(queueIds("queue_thread")).toEqual(["qm_two", "qm_one"]);
   });
 
+  describe("the version of a message (ADR-325)", () => {
+    const versioned = (text: string, revision: number) => ({ ...queued("qm_one", text), revision });
+    const actions = () =>
+      fake.request.mock.calls
+        .map(([body]) => body as { type: string; expected_revision?: number })
+        .filter((body) => body.type === "queue_message");
+    const updated = {
+      type: "queue_updated",
+      thread_id: "queue_thread",
+      queued: [],
+      total: 0,
+      revision: 5,
+      seq: 41,
+    };
+    beforeEach(() => {
+      fake.client.queueRevisions = true;
+      fake.response.current = updated;
+    });
+    afterEach(() => {
+      fake.client.queueRevisions = false;
+    });
+
+    it("goes with every action, zero as well", async () => {
+      await editQueuedMessage("queue_thread", "qm_one", "words", [], 0);
+      await sendQueuedNow("queue_thread", "qm_one", 1);
+      await steerQueuedMessage("queue_thread", "qm_one", 2);
+      await moveQueuedMessage("queue_thread", "qm_one", "up", 3);
+      await removeQueuedMessage("queue_thread", "qm_one", 4);
+      expect(actions().map((body) => body.expected_revision)).toEqual([0, 1, 2, 3, 4]);
+    });
+
+    it("is not sent to a daemon that does not compare it", async () => {
+      fake.client.queueRevisions = false;
+      await removeQueuedMessage("queue_thread", "qm_one", 4);
+      expect(actions()[0]).not.toHaveProperty("expected_revision");
+    });
+
+    it("reads the queue after a conflict, says so, and asks nothing again", async () => {
+      fake.request
+        .mockRejectedValueOnce(new ReinRequestError(protoError("conflict", "changed"), null))
+        .mockResolvedValueOnce({
+          type: "thread_queue",
+          thread_id: "queue_thread",
+          queued: [versioned("their words", 1)],
+          total: 1,
+          next_offset: 1,
+          revision: 6,
+        });
+      const answer = await editQueuedMessage("queue_thread", "qm_one", "mine", [], 0);
+      expect(answer).toMatchObject({ text: "their words", revision: 1 });
+      expect(actions()).toHaveLength(1);
+      expect(getState().queues.queue_thread?.queued[0]?.text).toBe("their words");
+      expect(lastToast()?.title).toBe("This message was changed somewhere else.");
+    });
+
+    it("keeps the computer's own words where the message itself is as it was", async () => {
+      fake.request
+        .mockRejectedValueOnce(
+          new ReinRequestError(protoError("conflict", "The turn ended."), null),
+        )
+        .mockResolvedValueOnce({
+          type: "thread_queue",
+          thread_id: "queue_thread",
+          queued: [versioned("first", 0)],
+          total: 1,
+          next_offset: 1,
+          revision: 6,
+        });
+      expect(await steerQueuedMessage("queue_thread", "qm_one", 0)).toBe(false);
+      expect(lastToast()?.description).toBe("The turn ended.");
+    });
+  });
+
   it("asks the daemon to move a message and keeps its error off the queue", async () => {
     fake.request.mockRejectedValueOnce(new Error("no"));
     expect(await moveQueuedMessage("queue_thread", "qm_one", "down")).toBe(false);
@@ -3106,6 +3182,37 @@ describe("the send outbox (ADR-093)", () => {
     const id = sends()[0]?.client_message_id;
     expect(id).toBeTruthy();
     expect(pending()[0]).toMatchObject({ id: `item_client_${id}`, sending: false, waiting: false });
+  });
+
+  it("knows its own waiting message by its id, never by its words (ADR-325)", async () => {
+    fake.request.mockImplementationOnce(async () => {
+      setConnection("offline");
+      throw dropped();
+    });
+    await sendMessage(threadId, "same words");
+    const id = sends()[0]?.client_message_id;
+    const queue = (client_message_id: string | undefined) =>
+      store.setState({
+        ...getState(),
+        queues: {
+          [threadId]: {
+            queued: [{ message_id: "qm_1", client_message_id, text: "same words" } as never],
+            total: 1,
+            revision: 1,
+          },
+        },
+      });
+    // Somebody else's, with the same words: this one still waits.
+    queue("theirs");
+    expect(pending()).toHaveLength(1);
+    // Its own row: it arrived, so it is neither shown twice nor sent again.
+    queue(id);
+    expect(pending()).toHaveLength(0);
+    fake.request.mockResolvedValue(accepted);
+    setConnection("online");
+    await settle();
+    expect(sends()).toHaveLength(1);
+    store.setState({ ...getState(), queues: {} });
   });
 
   it("resends a send cut off in flight with the same id and shows it once", async () => {

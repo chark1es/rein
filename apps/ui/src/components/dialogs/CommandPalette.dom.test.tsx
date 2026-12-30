@@ -24,6 +24,7 @@ vi.mock("@/features/threads/extras", async (importOriginal) => ({
   useThreadExtras: () => extras.on,
 }));
 
+import { closeThreadFind, getThreadFind } from "@/features/threadFind/store";
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { forkThread, getClient, getState, store, unarchiveThread } from "@/lib/store/appStore";
 import { CommandPalette } from "./CommandPalette";
@@ -316,6 +317,28 @@ describe("CommandPalette while messages are searched", () => {
     await act(async () => answers[1]?.resolve({ hits: [] }));
     expect(screen.queryByText("Search messages again")).toBeNull();
     expect(screen.getByText(nothing)).toBeTruthy();
+  });
+
+  it.each([
+    ["the message it names", { turn_id: "u4", item_id: "m6" }],
+    ["its words alone where the daemon names none", {}],
+  ])("opens find on %s (ADR-314)", async (_, ids) => {
+    vi.spyOn(getClient(), "request").mockImplementation((async (request: { type: string }) => {
+      if (request.type !== "search_threads") return new Promise(() => undefined);
+      const hit = { thread_id: "thread_1", kind: "message", snippet: "deploy zzqq now", ...ids };
+      return { hits: [hit] };
+    }) as never);
+    renderPalette([turn()]);
+    await act(async () => {
+      fireEvent.change(screen.getByRole("combobox"), { target: { value: "zzqq" } });
+    });
+    fireEvent.click(await screen.findByText("deploy zzqq now"));
+    await waitFor(() => expect(getThreadFind().open).toBe(true));
+    expect(getThreadFind().query).toBe("zzqq");
+    const jump = getThreadFind().jump;
+    if ("turn_id" in ids) expect(jump?.target).toMatchObject({ turnId: "u4", itemId: "m6" });
+    else expect(jump).toBeNull();
+    act(() => closeThreadFind());
   });
 });
 

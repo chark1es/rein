@@ -223,7 +223,8 @@ Settings → Projects shows, for each registered project on the computer in fron
 is approved, which value each setting uses and where it came from. Leave a setting on **Inherit**
 to use the next one down. A change there touches only the setting you changed: what another device
 set for the same project meanwhile stays. If another device changed that very setting since, rein says
-what it is now and asks before it replaces it.
+what it is now and asks before it replaces it. The computer itself compares the setting with the value
+you had on screen, so a change that arrives at the same moment is not replaced either.
 
 ## Phone and web
 

@@ -63,10 +63,12 @@ export function QueuedTurn({
   const press = usePress();
   const running = isTurnRunning(summary);
   const steers = running && message.steerable && summary.turn_controls?.steer_ready !== false;
-  // All of the message, which another device can change while a button is down; and
+  // All of the message and its version, which another device can change while a button
+  // is down: what is done is done to the version on screen (ADR-325); and
   // for Send now the turn it goes to, which `sendQueuedNow` reads as it sends, and
   // how it gets there.
-  const words = [message.text, message.attachments, message.delivery_unknown];
+  const { revision } = message;
+  const words = [message.text, message.attachments, message.delivery_unknown, revision];
   const about = {
     remove: JSON.stringify([message.message_id, words]),
     send: JSON.stringify([
@@ -106,7 +108,7 @@ export function QueuedTurn({
             type="button"
             className="q-btn ghost"
             {...press.button(about.send, {
-              onClick: () => void sendQueuedNow(threadId, message.message_id),
+              onClick: () => void sendQueuedNow(threadId, message.message_id, revision),
             })}
           >
             <CornerDownRightIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -140,7 +142,7 @@ export function QueuedTurn({
             type="button"
             className="q-btn ghost"
             {...press.button(about.remove, {
-              onClick: () => void removeQueuedMessage(threadId, message.message_id),
+              onClick: () => void removeQueuedMessage(threadId, message.message_id, revision),
             })}
           >
             <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -157,7 +159,7 @@ export function QueuedTurn({
             className="q-ibtn"
             disabled={index === 0}
             aria-label={t("queue.moveUp")}
-            onClick={() => void moveQueuedMessage(threadId, message.message_id, "up")}
+            onClick={() => void moveQueuedMessage(threadId, message.message_id, "up", revision)}
           >
             <ChevronUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           </button>
@@ -168,7 +170,7 @@ export function QueuedTurn({
             className="q-ibtn"
             disabled={index === total - 1}
             aria-label={t("queue.moveDown")}
-            onClick={() => void moveQueuedMessage(threadId, message.message_id, "down")}
+            onClick={() => void moveQueuedMessage(threadId, message.message_id, "down", revision)}
           >
             <ChevronDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           </button>

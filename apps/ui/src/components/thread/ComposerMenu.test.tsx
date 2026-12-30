@@ -336,6 +336,34 @@ describe("ComposerMenu groups", () => {
   });
 });
 
+it("says that the pointer is on the row that is highlighted already", () => {
+  const onHighlight = vi.fn();
+  render(
+    <ComposerMenu
+      kind="file"
+      rows={[{ kind: "file", id: "a.ts", path: "a.ts" }]}
+      activeIndex={0}
+      anchor={{ left: 0, bottom: 0 }}
+      loading
+      error={null}
+      workspaceName="code"
+      query="a"
+      isPhone={false}
+      indexedCount={1}
+      truncated={false}
+      listId="menu"
+      onSelect={() => undefined}
+      onHighlight={onHighlight}
+      onClose={() => undefined}
+    />,
+  );
+  const row = screen.getByRole("option");
+  fireEvent.mouseMove(row, { screenX: 40, screenY: 90 });
+  expect(onHighlight).not.toHaveBeenCalled();
+  fireEvent.mouseMove(row, { screenX: 41, screenY: 90 });
+  expect(onHighlight).toHaveBeenCalledWith(0);
+});
+
 /** The menu with the highlight held as the composer holds it. */
 function SteppedMenu({ rows, query = "" }: { rows: ComposerMenuRow[]; query?: string }) {
   const [active, setActive] = useState(0);

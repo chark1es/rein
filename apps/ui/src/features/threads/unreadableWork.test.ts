@@ -80,6 +80,19 @@ describe("exporting a conversation that could not be read (ADR-302)", () => {
     expect(whole.conversation).toEqual(thread);
   });
 
+  it("believes the daemon's own number of rows over its words (ADR-325)", async () => {
+    fake.request
+      .mockResolvedValueOnce({
+        ...page([1], 4, true, "Unreadable event sequences [2, 3, 4] were omitted."),
+        omitted_count: 3,
+      })
+      // Worded another way, and none on the last page though it has brackets.
+      .mockResolvedValueOnce({ ...page([7], 7, true, "Two rows are missing."), omitted_count: 2 })
+      .mockResolvedValueOnce({ ...page([8], 8, false, "Kept [1]."), omitted_count: 0 });
+    const { leftOut } = await readExport(app, thread, new AbortController().signal);
+    expect(leftOut).toBe(5);
+  });
+
   it("makes a whole file of a conversation without a readable row", async () => {
     fake.request.mockResolvedValueOnce(page([], 0, false));
     const { file, leftOut } = await readExport(app, thread, new AbortController().signal);
