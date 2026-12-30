@@ -1613,8 +1613,8 @@ pub struct QueuedMessage {
     pub client_message_id: Option<String>,
     /// Changes on edits or delivery warnings, independently of other messages or a restart.
     #[serde(default)]
-    #[ts(as = "Option<u32>", optional)]
-    pub revision: u32,
+    #[ts(as = "Option<f64>", optional)]
+    pub revision: u64,
     /// Message text.
     pub text: String,
     /// Attachments delivered with the message, in the order they were added.

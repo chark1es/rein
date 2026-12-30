@@ -23981,7 +23981,10 @@ sequence numbers a device remembers, even with the same journal id.
 - A queue action can name the revision of that message. The daemon checks it under the lock that
   edits, removes, moves or claims the row, including after waiting for a session or attachments.
   An edit or a change in delivery certainty changes that revision. The sender's message id stays
-  with the row. Another message moving in the queue leaves this revision alone.
+  with the row. Another message moving in the queue leaves this revision alone. A new row starts
+  at Unix time in microseconds. A change takes the larger of that reading and the previous revision
+  plus one. This avoids counting back through the same versions after restoring a backup, and
+  advances within a row even if the clock moves back. The page counter remains local to one boot.
 - The account and destination of a new issue can travel with the request. The daemon compares
   them with the mapping it uses to make the call. A changed or missing mapping and a stale queue
   action both give `conflict`. The app can keep the draft while the person checks the new state.

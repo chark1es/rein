@@ -47,7 +47,7 @@ use tokio::task::JoinHandle;
 use crate::blobs::{AttachmentResolver, BlobError};
 use crate::journal::{
     Journal, ParkedAttachment, ParkedPrompt, QueuedClaim, QueuedClaimState, ScheduledRun,
-    StoredQueuedMessage, ThreadMeta, TitleSource, WireEvent,
+    StoredQueuedMessage, ThreadMeta, TitleSource, WireEvent, next_queue_row_revision,
 };
 use crate::text_generation::{TextGeneration, TextGenerationError};
 
@@ -6147,7 +6147,8 @@ impl ThreadRecord {
             Some(position) => {
                 let place = &mut self.meta.queued[position];
                 row.message.message_id.clone_from(&place.message.message_id);
-                row.message.revision = place.message.revision.saturating_add(1);
+                row.message.revision =
+                    next_queue_row_revision(place.message.revision, row.message.queued_at);
                 *place = row;
                 place.message.message_id.clone()
             }
@@ -13871,7 +13872,7 @@ impl ThreadManager {
                             pr_news: Vec::new(),
                             message: QueuedMessage {
                                 client_message_id: queued_client_id.clone(),
-                                revision: 0,
+                                revision: next_queue_row_revision(0, now),
                                 message_id: message_id.clone(),
                                 text: text.clone(),
                                 attachments: resolved_attachments.clone(),
@@ -14398,7 +14399,7 @@ impl ThreadManager {
                     .release_armed_limit(&mut record, release_pending, &mut domain);
             let mut queued = QueuedMessage {
                 client_message_id: queued_client_id.clone(),
-                revision: 0,
+                revision: next_queue_row_revision(0, now),
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text,
                 attachments: resolved_attachments,
@@ -14676,7 +14677,8 @@ impl ThreadManager {
                         || row.grant != grant
                         || row.scheduled != scheduled
                     {
-                        row.message.revision = row.message.revision.saturating_add(1);
+                        row.message.revision =
+                            next_queue_row_revision(row.message.revision, self.now());
                     }
                     row.pr_news = pr_news;
                     row.message.text = text;
@@ -14692,7 +14694,7 @@ impl ThreadManager {
                         pr_news,
                         message: QueuedMessage {
                             client_message_id: queued_client_id.clone(),
-                            revision: 0,
+                            revision: next_queue_row_revision(0, now),
                             message_id: message_id.clone(),
                             text,
                             attachments: resolved_attachments,
@@ -14753,7 +14755,7 @@ impl ThreadManager {
         {
             let mut queued = QueuedMessage {
                 client_message_id: queued_client_id.clone(),
-                revision: 0,
+                revision: next_queue_row_revision(0, now),
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text,
                 attachments: resolved_attachments,
@@ -14967,7 +14969,7 @@ impl ThreadManager {
                 pr_news,
                 message: QueuedMessage {
                     client_message_id: queued_client_id.clone(),
-                    revision: 0,
+                    revision: next_queue_row_revision(0, now),
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: text.clone(),
                     attachments: resolved_attachments.clone(),
@@ -15114,7 +15116,7 @@ impl ThreadManager {
         thread_id: &ThreadId,
         message_id: &QueuedMessageId,
         action: QueueAction,
-        revision: Option<u32>,
+        revision: Option<u64>,
     ) -> Result<QueueUpdate, ManagerError> {
         self.change_queue(
             thread_id,
@@ -15243,10 +15245,7 @@ impl ThreadManager {
         {
             let row = &mut record.meta.queued[index];
             let item = &mut row.message;
-            item.revision = item
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| ManagerError::Conflict("this message has too many edits".into()))?;
+            item.revision = next_queue_row_revision(item.revision, self.now());
             row.pr_news.clear();
             item.text = text;
             item.attachments = attachments;
@@ -23384,7 +23383,7 @@ impl Inner {
         row: &mut StoredQueuedMessage,
     ) -> Result<(), ManagerError> {
         if self.check_news(thread, &mut row.message.text, &mut row.pr_news)? {
-            row.message.revision = row.message.revision.saturating_add(1);
+            row.message.revision = next_queue_row_revision(row.message.revision, self.now());
         }
         Ok(())
     }
@@ -31671,7 +31670,7 @@ impl Inner {
                     pr_news: Vec::new(),
                     message: QueuedMessage {
                         client_message_id: None,
-                        revision: 0,
+                        revision: next_queue_row_revision(0, now),
                         message_id: QueuedMessageId::new_uuid_v7(),
                         text: prompt.clone(),
                         attachments: Vec::new(),
@@ -33404,7 +33403,7 @@ fn harness_refs(attachments: &[Attachment]) -> Vec<AttachmentRef> {
 #[derive(Clone, Copy)]
 struct QueueTarget<'a> {
     id: &'a QueuedMessageId,
-    revision: Option<u32>,
+    revision: Option<u64>,
 }
 
 impl<'a> QueueTarget<'a> {
@@ -56936,6 +56935,12 @@ mod tests {
             .meta
             .queued[0]
             .set_delivery_unknown(true);
+        let warned = manager
+            .thread_queue(&created.thread_id, 0)
+            .await
+            .unwrap()
+            .queued[0]
+            .revision;
         // Hold the queued steer after its `sending` write and before the
         // adapter call.
         let pause = Arc::new(QueueReadPause::default());
@@ -56955,7 +56960,7 @@ mod tests {
                         &thread_id,
                         &message_id,
                         QueueAction::Steer { turn_id },
-                        Some(1),
+                        Some(warned),
                     )
                     .await
             }
@@ -58305,19 +58310,25 @@ mod tests {
             let (manager, mut events, created, _steers, _injector, _workspace) =
                 pending_steer_for(kind).await;
             steer_now(&manager, &created, "go left").await;
+            let before = manager
+                .thread_queue(&created.thread_id, 0)
+                .await
+                .unwrap()
+                .queued[0]
+                .revision;
             manager.interrupt(&created.thread_id).await.unwrap();
             assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
             let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
             assert_eq!(queued_texts(&page), ["go left"]);
             assert!(page.queued[0].delivery_unknown && !page.queued[0].steerable);
-            assert!(page.queued[0].revision > 0);
+            assert!(page.queued[0].revision > before);
             assert!(matches!(
                 manager
                     .queue_message_at(
                         &created.thread_id,
                         &page.queued[0].message_id,
                         QueueAction::SendNow { turn_id: None },
-                        Some(0)
+                        Some(before)
                     )
                     .await,
                 Err(ManagerError::Conflict(_))
@@ -58543,6 +58554,7 @@ mod tests {
             .unwrap()
             .queued_message_id
             .unwrap();
+        let initial = manager.thread_queue(thread, 0).await.unwrap().queued[0].revision;
         let send_now = || QueueAction::SendNow {
             turn_id: Some(created.turn_id.clone()),
         };
@@ -58554,7 +58566,7 @@ mod tests {
         let pause = Arc::new(QueueReadPause::default());
         *manager.inner.queue_pause.lock().unwrap() = Some(pause.clone());
         let (sent, ()) = tokio::join!(
-            manager.queue_message_at(thread, &id, send_now(), Some(0)),
+            manager.queue_message_at(thread, &id, send_now(), Some(initial)),
             async {
                 tokio::time::timeout(Duration::from_secs(5), pause.read.notified())
                     .await
@@ -58568,27 +58580,28 @@ mod tests {
         assert!(steers.texts().is_empty());
         let page = manager.thread_queue(thread, 0).await.unwrap();
         assert_eq!(queued_texts(&page), ["two\n\nthree"]);
-        assert_eq!(page.queued[0].revision, 1);
+        let shorter = page.queued[0].revision;
+        assert!(shorter > initial);
         // Rechecking the same news admits the new version. A declined
         // delivery must restore that same version.
         let declined = manager
-            .queue_message_at(thread, &id, steer(), Some(1))
+            .queue_message_at(thread, &id, steer(), Some(shorter))
             .await
             .unwrap();
         assert!(declined.steer_declined);
-        assert_eq!(declined.queued[0].revision, 1);
+        assert_eq!(declined.queued[0].revision, shorter);
 
         watch.0.store(2, Ordering::SeqCst);
         manager.fail_next_append("refuse the shorter notification");
         assert!(
             manager
-                .queue_message_at(thread, &id, send_now(), Some(1))
+                .queue_message_at(thread, &id, send_now(), Some(shorter))
                 .await
                 .is_err()
         );
         let page = manager.thread_queue(thread, 0).await.unwrap();
         assert_eq!(queued_texts(&page), ["two\n\nthree"]);
-        assert_eq!(page.queued[0].revision, 1);
+        assert_eq!(page.queued[0].revision, shorter);
         // A client without versions can deliver the remaining news directly.
         let declined = manager.queue_message(thread, &id, steer()).await.unwrap();
         assert!(declined.steer_declined);
@@ -58601,11 +58614,12 @@ mod tests {
             .pop()
             .unwrap();
         assert_eq!(stored.queued[0].message.text, "three");
-        assert_eq!(stored.queued[0].message.revision, 2);
+        let last = stored.queued[0].message.revision;
+        assert!(last > shorter);
         watch.0.store(3, Ordering::SeqCst);
         assert!(matches!(
             manager
-                .queue_message_at(thread, &id, send_now(), Some(2))
+                .queue_message_at(thread, &id, send_now(), Some(last))
                 .await,
             Err(ManagerError::Conflict(_))
         ));
@@ -61141,15 +61155,15 @@ mod tests {
     /// message's index, so the claim's copy is the only safe text to send.
     #[tokio::test]
     async fn a_steer_sends_the_text_the_person_saved_not_the_copy_it_read() {
-        steer_during_edit(None).await;
+        steer_during_edit(false).await;
     }
 
     #[tokio::test]
     async fn a_versioned_steer_checks_again_when_it_claims_the_message() {
-        steer_during_edit(Some(0)).await;
+        steer_during_edit(true).await;
     }
 
-    async fn steer_during_edit(expected_revision: Option<u32>) {
+    async fn steer_during_edit(guarded: bool) {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, steers) = FakeHarness::with_events(running_script())
             .with_kind(HarnessKind::Codex)
@@ -61174,6 +61188,14 @@ mod tests {
             .expect("queue");
         let message_id = queued.queued_message_id.expect("queued id");
 
+        let expected_revision = guarded.then_some(
+            manager
+                .thread_queue(&created.thread_id, 0)
+                .await
+                .unwrap()
+                .queued[1]
+                .revision,
+        );
         let pause = Arc::new(QueueReadPause::default());
         *manager
             .inner
@@ -61894,6 +61916,12 @@ mod tests {
             .expect("queue");
         let message_id = queued.queued_message_id.expect("queued id");
 
+        let before = manager
+            .thread_queue(&created.thread_id, 0)
+            .await
+            .unwrap()
+            .queued[0]
+            .revision;
         // Skip the claim and `sending` writes; fail every transcript attempt.
         journal.fail_appends_after(2, 3);
         let updated = manager
@@ -61921,7 +61949,7 @@ mod tests {
                     &created.thread_id,
                     &message_id,
                     QueueAction::SendNow { turn_id: None },
-                    Some(0)
+                    Some(before)
                 )
                 .await,
             Err(ManagerError::Conflict(_))
@@ -62052,6 +62080,77 @@ mod tests {
         restarted.shutdown().await;
     }
     #[tokio::test]
+    async fn restoring_a_queue_does_not_reuse_the_edit_on_another_device() {
+        let workspace = tempfile::tempdir().unwrap();
+        let host = HostId::new("host_test");
+        let clock = Arc::new(ManualClock::new());
+        let manager = open_test_manager_with_clock(
+            FakeHarness::with_events(running_script()),
+            host.clone(),
+            Arc::new(SqliteJournal::in_memory().await.unwrap()),
+            Some(clock.clone()),
+        )
+        .await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .unwrap();
+        wait_for_running_turn(&mut events).await;
+        let thread = &created.thread_id;
+        let id = manager
+            .send_message(thread, "saved".into(), vec![])
+            .await
+            .unwrap()
+            .queued_message_id
+            .unwrap();
+        let handle = manager.inner.handle(thread).await.unwrap();
+        let mut backup = handle.lock().await.meta.queued[0].clone();
+        assert_eq!(
+            backup.message.revision,
+            clock.now().timestamp_micros() as u64
+        );
+        // A backup from a daemon with small per-message counters.
+        backup.message.revision = 1;
+        let edit = |text: &str| QueueAction::Edit {
+            text: text.into(),
+            attachments: vec![],
+        };
+        handle.lock().await.meta.queued[0] = backup.clone();
+        let first = manager
+            .queue_message_at(thread, &id, edit("A"), Some(1))
+            .await
+            .unwrap();
+        let seen = first.queued[0].revision;
+
+        handle.lock().await.meta.queued[0] = backup;
+        clock.advance(chrono::Duration::seconds(1));
+        let second = manager
+            .queue_message_at(thread, &id, edit("B"), Some(1))
+            .await
+            .unwrap();
+        let current = second.queued[0].revision;
+        assert!(current > seen && current < (1_u64 << 53));
+        assert!(matches!(
+            manager
+                .queue_message_at(thread, &id, edit("stale"), Some(seen))
+                .await,
+            Err(ManagerError::Conflict(_))
+        ));
+        assert_eq!(
+            queued_texts(&manager.thread_queue(thread, 0).await.unwrap()),
+            ["B"]
+        );
+        clock.shift_wall(chrono::Duration::seconds(-10));
+        let later = manager
+            .queue_message_at(thread, &id, edit("C"), Some(current))
+            .await
+            .unwrap();
+        assert_eq!(later.queued[0].revision, current + 1);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn queue_edits_removals_and_order_survive_a_restart() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let journal: Arc<dyn Journal> =
@@ -62085,6 +62184,12 @@ mod tests {
                 .expect("queue");
             ids.push(accepted.queued_message_id.expect("queued id"));
         }
+        let initial = manager
+            .thread_queue(&created.thread_id, 0)
+            .await
+            .unwrap()
+            .queued[1]
+            .revision;
         manager
             .queue_message(
                 &created.thread_id,
@@ -62098,7 +62203,7 @@ mod tests {
             .expect("edit");
         let rows = manager.thread_queue(&created.thread_id, 0).await.unwrap();
         assert_eq!(rows.queued[1].client_message_id.as_deref(), Some("beta"));
-        assert_eq!(rows.queued[1].revision, 1);
+        assert!(rows.queued[1].revision > initial);
         for action in [
             QueueAction::Remove,
             QueueAction::Edit {
@@ -62111,7 +62216,7 @@ mod tests {
             },
         ] {
             let result = manager
-                .queue_message_at(&created.thread_id, &ids[1], action, Some(0))
+                .queue_message_at(&created.thread_id, &ids[1], action, Some(initial))
                 .await;
             assert!(matches!(result, Err(ManagerError::Conflict(_))));
         }
@@ -62150,6 +62255,7 @@ mod tests {
             .thread_queue(&created.thread_id, 0)
             .await
             .expect("queue");
+        assert_eq!(queued.queued[1].revision, rows.queued[1].revision);
         assert_eq!(
             queued
                 .queued

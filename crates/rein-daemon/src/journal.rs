@@ -940,13 +940,22 @@ pub struct StoredQueuedMessage {
     pub scheduled: Option<ScheduledRun>,
 }
 
+/// A restored queue must not simply count back up to a version another
+/// device saw after the backup. Epoch microseconds fit in a JS integer.
+/// Keep advancing even if the clock repeats or goes backwards.
+pub(crate) fn next_queue_row_revision(previous: u64, now: DateTime<Utc>) -> u64 {
+    previous
+        .saturating_add(1)
+        .max(now.timestamp_micros().try_into().unwrap_or(0))
+}
+
 impl StoredQueuedMessage {
     /// Trying a possibly delivered row again needs a decision made after
     /// seeing its warning, even when the words have not changed.
     pub(crate) fn set_delivery_unknown(&mut self, unknown: bool) {
         if self.message.delivery_unknown != unknown {
             self.message.delivery_unknown = unknown;
-            self.message.revision = self.message.revision.saturating_add(1);
+            self.message.revision = next_queue_row_revision(self.message.revision, Utc::now());
         }
     }
 }
