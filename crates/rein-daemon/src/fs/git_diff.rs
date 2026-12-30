@@ -921,12 +921,12 @@ struct BlobStream {
 impl BlobStream {
     fn open(repo: &Path, specs: &[String]) -> Option<Self> {
         use std::io::Write;
-        if specs.is_empty() {
+        if specs.is_empty() || specs.iter().any(|spec| spec.contains('\n')) {
             return None;
         }
         let mut tree = git::spawn_tree(
             git_in(repo)
-                .args(["cat-file", "--batch", "-z"])
+                .args(["cat-file", "--batch"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
@@ -938,7 +938,7 @@ impl BlobStream {
         let child = tree.child();
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
-        let input: String = specs.iter().map(|spec| format!("{spec}\0")).collect();
+        let input: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
         // Written from another thread: git answers while it reads.
         // A helper may inherit stdin. Never wait for its reader on drop.
         std::thread::spawn(move || {
@@ -1406,6 +1406,23 @@ pub(super) fn commit_range(repo: &Path, sha: &str) -> Result<(String, String, St
     Ok((full.to_owned(), short.to_owned(), parent))
 }
 
+fn tree_record(repo: &Path, rev: &str, path: &str) -> Result<Vec<u8>, FsError> {
+    if rev == EMPTY_TREE {
+        return Ok(Vec::new());
+    }
+    run_git(
+        repo,
+        &[
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            rev,
+            "--",
+            &format!(":(literal){path}"),
+        ],
+    )
+}
+
 /// One bounded stream for both sides of a review. If the first blob is
 /// oversized, close its pipe without draining it and ask for the second alone.
 pub(super) fn blobs<const N: usize>(
@@ -1414,21 +1431,41 @@ pub(super) fn blobs<const N: usize>(
 ) -> Result<[Blob; N], FsError> {
     let mut result = std::array::from_fn(|_| Blob::Missing);
     let requested = specs;
-    let specs = specs.map(|(rev, path)| format!("{rev}:{path}"));
+    // Line mode works before Git 2.38. Resolve exceptional path names
+    // individually so a newline cannot inject a second batch request.
+    let mut specs = Vec::new();
+    let mut indices = Vec::new();
+    for (index, (rev, path)) in requested.iter().copied().enumerate() {
+        let mut spec = format!("{rev}:{path}");
+        if spec.contains('\n') {
+            let entry = tree_record(repo, rev, path)?;
+            if entry.is_empty() {
+                continue;
+            }
+            spec = std::str::from_utf8(entry.split(|b| *b == b'\t').next().unwrap_or_default())
+                .ok()
+                .and_then(|header| header.split_whitespace().nth(2))
+                .filter(|oid| valid_sha(oid))
+                .ok_or_else(|| FsError::Io("invalid git tree record".into()))?
+                .to_owned();
+        }
+        indices.push(index);
+        specs.push(spec);
+    }
     let mut offset = 0;
-    while offset < N {
+    while offset < specs.len() {
         let mut stream = BlobStream::open(repo, &specs[offset..])
             .ok_or_else(|| FsError::Io("could not start git cat-file".into()))?;
-        while offset < N {
+        while offset < specs.len() {
             let blob = stream.read_blob(&specs[offset])?;
             let oversized = blob == Blob::TooLarge;
-            result[offset] = blob;
+            result[indices[offset]] = blob;
             offset += 1;
             if oversized {
                 break;
             }
         }
-        if result[offset - 1] != Blob::TooLarge {
+        if result[indices[offset - 1]] != Blob::TooLarge {
             let status = loop {
                 if stream._deadline.fired() {
                     return Err(FsError::Io("git cat-file timed out".into()));
@@ -1452,17 +1489,7 @@ pub(super) fn blobs<const N: usize>(
     // Confirm only negative answers against the pinned tree.
     for (blob, (rev, path)) in result.iter().zip(requested) {
         if *blob == Blob::Missing && rev != EMPTY_TREE {
-            let entry = run_git(
-                repo,
-                &[
-                    "ls-tree",
-                    "-z",
-                    "--full-tree",
-                    rev,
-                    "--",
-                    &format!(":(literal){path}"),
-                ],
-            )?;
+            let entry = tree_record(repo, rev, path)?;
             if !entry.is_empty() {
                 return Err(FsError::Io(
                     "git could not read a blob named by the tree".into(),
@@ -1898,6 +1925,27 @@ mod tests {
         assert_eq!(renamed.as_deref(), Some("moved.txt"));
         let paths: Vec<&str> = listed.iter().map(|(path, ..)| path.as_str()).collect();
         assert_eq!(paths, ["docs/edit.txt", "gone.txt", "renamed.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_without_batch_z_reads_even_a_path_with_newlines() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = review_repo();
+        let repo = dir.path();
+        let path = "odd\nHEAD:other";
+        std::fs::write(repo.join(path), "text").unwrap();
+        plain_git(repo, &["add", "."]);
+        plain_git(repo, &["commit", "-qm", "one"]);
+        let fake = repo.join("older");
+        std::fs::write(&fake,"#!/bin/sh\ncase \" $* \" in *' cat-file --batch -z '*) exit 129;; esac\nexec git \"$@\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git::network_unix_tests::with_git(fake, || {
+            assert_eq!(
+                blobs(repo, [("HEAD", path), ("HEAD", "other")]).unwrap(),
+                [Blob::Bytes(b"text".to_vec()), Blob::Missing]
+            );
+        });
     }
 
     #[test]
