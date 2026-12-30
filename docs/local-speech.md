@@ -40,9 +40,11 @@ the files. You can cancel during that wait.
   Removing an unfinished download never removes a model installed in the meantime.
 - **Stop using** keeps the model and goes back to the generator.
 
-A recording begun with local dictation stays local through upload and retry, even if another
-device changes the choice. If an older host cannot enforce this, update it before using local
-dictation or removing a model.
+Before opening the microphone the app reads the host’s current choice. Selecting local speech,
+even briefly, keeps that recording local through upload and retry. A host restart also cancels
+permission to send an earlier recording to a generator. If the host supports local speech but
+cannot protect recordings, update it before using host dictation or removing a model.
+After local speech has been used, older apps must be updated to send recordings to a generator.
 
 Downloading, picking and removing need the `admin` scope. Reading the list needs `view`.
 

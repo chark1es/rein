@@ -399,7 +399,7 @@
     },
     "localSpeechGuardUnsupported": {
       "message": "此主机无法保证录音仅保留在本地。",
-      "hint": "请先更新主机上的 rein，再使用本地听写或移除模型。"
+      "hint": "请先更新主机上的 rein，再使用主机听写或移除模型。"
     },
     "localSpeechUnsupported": {
       "message": "这台电脑还不能自己运行语音模型。",

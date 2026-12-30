@@ -171,6 +171,10 @@ struct Active {
 struct State {
     saved: Saved,
     choice_required: bool,
+    speech_epoch: String,
+    // Once local speech has ever been selected, an older app cannot prove
+    // that its recording started after the switch back to a generator.
+    local_history: bool,
     download: Option<Active>,
     failure: Option<LocalSpeechFailure>,
     /// Counted on open and when a writer stops, never on each progress read.
@@ -290,8 +294,12 @@ impl LocalSpeechService {
             models,
             runtime,
             state: Mutex::new(State {
+                local_history: choice_required
+                    || saved.model.is_some()
+                    || !matches!(marker.try_exists(), Ok(false)),
                 saved,
                 choice_required,
+                speech_epoch: uuid::Uuid::now_v7().to_string(),
                 partial_bytes,
                 ..State::default()
             }),
@@ -388,6 +396,7 @@ impl LocalSpeechService {
                 .collect(),
             selected: state.saved.model.clone(),
             choice_required: state.choice_required,
+            speech_epoch: Some(state.speech_epoch.clone()),
             language: state.saved.language.clone(),
             download: state.download.as_ref().map(|active| LocalSpeechDownload {
                 model_id: active.model.to_owned(),
@@ -396,6 +405,15 @@ impl LocalSpeechService {
             }),
             failure: state.failure.clone(),
         }
+    }
+
+    /// A stale choice (including a switch to local and back) cannot
+    /// authorise a generator, even if the recording is retried.
+    pub(crate) fn permits_generator(&self, epoch: Option<&str>) -> bool {
+        let state = self.lock();
+        !state.choice_required
+            && state.saved.model.is_none()
+            && epoch.map_or(!state.local_history, |value| value == state.speech_epoch)
     }
 
     /// Whether dictation uses a model here. True even when the model cannot
@@ -734,6 +752,10 @@ impl LocalSpeechService {
             }
         };
         self.save(&saved)?;
+        if state.saved != saved || state.choice_required {
+            state.speech_epoch = uuid::Uuid::now_v7().to_string();
+        }
+        state.local_history |= saved.model.is_some();
         state.saved = saved;
         state.choice_required = false;
         Ok(self.view_of(&state))

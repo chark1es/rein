@@ -123,7 +123,7 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
 
 function needsLocalSpeechGuard(body: ClientRequest): boolean {
   return (
-    (body.type === "transcribe_audio" && body.local_only === true) ||
+    (body.type === "transcribe_audio" && (body.local_only === true || body.speech_epoch != null)) ||
     (body.type === "local_speech" && body.request.type === "remove")
   );
 }
@@ -1520,6 +1520,11 @@ export class ReinClient {
   private localSpeechSupported = false;
   private localSpeechPartials = false;
   private localSpeechGuard = false;
+
+  /** Hosts predating local speech have no local choice to change. */
+  get generatorOnlyHost(): boolean {
+    return !this.localSpeechSupported;
+  }
 
   /** Check before uploading, and again at request time after a reconnect. */
   get keepsSpeechLocal(): boolean {

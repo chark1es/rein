@@ -6,6 +6,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
   keepsSpeechLocal: true,
+  speech: { selected: null as string | null, speech_epoch: "start" },
   toSpeechWav: vi.fn<(recording: Blob) => Promise<Blob>>(),
   uploads: [] as Array<{
     file: File;
@@ -15,7 +16,13 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: mocks.request, keepsSpeechLocal: mocks.keepsSpeechLocal }),
+  getClient: () => ({
+    request: (body: { type: string }, ...args: unknown[]) =>
+      body.type === "local_speech"
+        ? Promise.resolve({ view: { ...mocks.speech } })
+        : mocks.request(body, ...args),
+    keepsSpeechLocal: mocks.keepsSpeechLocal,
+  }),
 }));
 
 vi.mock("../localSpeech/wav", () => ({ toSpeechWav: mocks.toSpeechWav }));
@@ -122,6 +129,7 @@ beforeEach(() => {
   FakeRecorder.last = null;
   mocks.request.mockReset();
   mocks.keepsSpeechLocal = true;
+  mocks.speech = { selected: null, speech_epoch: "start" };
   mocks.request.mockResolvedValue({ type: "ack" });
   mocks.toSpeechWav.mockReset();
   mocks.uploads.length = 0;
@@ -309,6 +317,22 @@ describe("a recording the host transcribes", () => {
     expect(tracks[0]?.stopped).toBe(true);
   });
 
+  it("uses the host choice before recording even if the cached generator looks unchanged", async () => {
+    mocks.speech = { selected: "tiny", speech_epoch: "local" };
+    mocks.toSpeechWav.mockResolvedValue(new Blob(["wav"], { type: "audio/wav" }));
+    const session = startDictation("host", "en", callbacks());
+    await settle();
+    mocks.speech = { selected: null, speech_epoch: "after" };
+    session.finish();
+    await settle();
+    mocks.uploads[0]?.resolve({ id: "recording" });
+    await settle();
+    expect(mocks.request).toHaveBeenCalledWith(
+      { type: "transcribe_audio", blob: "recording", local_only: true, speech_epoch: "local" },
+      expect.anything(),
+    );
+  });
+
   it("names the folder it was dictated for, so its spellings go along", async () => {
     mocks.request.mockResolvedValue({ type: "transcription", text: "ship it" });
     const session = startDictation("host", "en", callbacks(), "/srv/api");
@@ -318,7 +342,7 @@ describe("a recording the host transcribes", () => {
     mocks.uploads[0]?.resolve({ id: "blob-recording" });
     await settle();
     expect(mocks.request).toHaveBeenCalledWith(
-      { type: "transcribe_audio", blob: "blob-recording", path: "/srv/api" },
+      { type: "transcribe_audio", speech_epoch: "start", blob: "blob-recording", path: "/srv/api" },
       expect.anything(),
     );
   });
@@ -333,7 +357,7 @@ describe("a recording the host transcribes", () => {
     mocks.uploads[0]?.resolve({ id: "blob-recording" });
     await settle();
     expect(mocks.request).toHaveBeenCalledWith(
-      { type: "transcribe_audio", blob: "blob-recording" },
+      { type: "transcribe_audio", speech_epoch: "start", blob: "blob-recording" },
       { timeoutMs: 130_000 },
     );
     expect(out.onText).toHaveBeenCalledWith("ship it");
@@ -367,7 +391,7 @@ describe("a recording the host transcribes", () => {
     mocks.uploads[1]?.resolve({ id: "blob-second" });
     await settle();
     expect(mocks.request).toHaveBeenCalledWith(
-      { type: "transcribe_audio", blob: "blob-second" },
+      { type: "transcribe_audio", speech_epoch: "start", blob: "blob-second" },
       { timeoutMs: 130_000 },
     );
     expect(again.onPhase).toHaveBeenCalledWith("transcribing");
@@ -476,7 +500,7 @@ describe("a recording the host transcribes", () => {
       await settle();
       for (const blob of ["first", "second"]) {
         expect(mocks.request).toHaveBeenCalledWith(
-          { type: "transcribe_audio", blob, local_only: true },
+          { type: "transcribe_audio", blob, local_only: true, speech_epoch: "start" },
           expect.anything(),
         );
       }
@@ -655,6 +679,7 @@ describe("a recording the host transcribes", () => {
     );
     const out = callbacks();
     const session = startDictation("host", "en", out);
+    await settle();
     session.finish();
     open({ getTracks: () => tracks });
     await settle();

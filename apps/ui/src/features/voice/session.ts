@@ -296,6 +296,7 @@ function discardOnHost(blob: string): void {
 // A failed recording is retried with the same Blob. Neither switching
 // computers nor changing settings can release its local-only restriction.
 const localRecordings = new WeakSet<Blob>();
+const recordingEpochs = new WeakMap<Blob, string>();
 
 function localOnly(): boolean {
   const view = getLocalSpeech().view;
@@ -322,13 +323,14 @@ async function transcribeOnHost(
   const client = getClient();
   if (localOnly()) localRecordings.add(recording);
   const local = localRecordings.has(recording);
+  const epoch = recordingEpochs.get(recording);
   let audio = recording;
+  if (!client.keepsSpeechLocal && (local || epoch || !client.generatorOnlyHost)) {
+    const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
+    out.fail({ kind: "host", message, hint, recording: null });
+    return;
+  }
   if (local) {
-    if (!client.keepsSpeechLocal) {
-      const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
-      out.fail({ kind: "host", message, hint, recording: null });
-      return;
-    }
     // The host's own speech model reads only WAV.
     try {
       audio = await toSpeechWav(recording);
@@ -378,6 +380,7 @@ async function transcribeOnHost(
         blob: blob.id,
         ...(path ? { path } : {}),
         ...(local ? { local_only: true } : {}),
+        ...(epoch ? { speech_epoch: epoch } : {}),
       },
       { timeoutMs: HOST_TRANSCRIBE_TIMEOUT_MS },
     );
@@ -428,7 +431,8 @@ export const FINAL_DATA_MS = 2_000;
 
 function startHostSession(callbacks: DictationCallbacks, path: string | null): DictationSession {
   const out = guard(callbacks);
-  const local = localOnly();
+  let local = localOnly();
+  let epoch: string | undefined;
   let stream: MediaStream | null = null;
   let recorder: MediaRecorder | null = null;
   let uploader: AttachmentUploader | null = null;
@@ -486,6 +490,7 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
   const recording = () => {
     const blob = new Blob(chunks, { type: recorder?.mimeType || mimeType || "audio/webm" });
     if (local || localOnly()) localRecordings.add(blob);
+    if (epoch) recordingEpochs.set(blob, epoch);
     return blob;
   };
 
@@ -499,10 +504,34 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
   };
 
   void (async () => {
-    if (local && !getClient().keepsSpeechLocal) {
+    const client = getClient();
+    if (!client.keepsSpeechLocal && (local || !client.generatorOnlyHost)) {
       const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
       out.fail({ kind: "host", message, hint, recording: null });
       return;
+    }
+    if (client.keepsSpeechLocal) {
+      // Read before opening the mic. A cached generator choice can be stale,
+      // and checking only at Stop misses a switch to local and back.
+      try {
+        const { view } = await client.request({ type: "local_speech", request: { type: "status" } });
+        local ||= Boolean(view.selected || view.choice_required);
+        epoch = view.speech_epoch;
+        if (!epoch) {
+          const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
+          out.fail({ kind: "host", message, hint, recording: null });
+          return;
+        }
+      } catch (error) {
+        const { message, hint } = toProtoError(error);
+        out.fail({ kind: "host", message, hint: hint ?? null, recording: null });
+        return;
+      }
+      if (out.over) return;
+      if (stopRequested) {
+        out.text("");
+        return;
+      }
     }
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });

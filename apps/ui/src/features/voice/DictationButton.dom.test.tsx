@@ -12,7 +12,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: mocks.request }),
+  getClient: () => ({ request: mocks.request, generatorOnlyHost: true }),
   useApp: (selector: (state: typeof mocks.app) => unknown) => selector(mocks.app),
   navigate: vi.fn(),
   pushToast: mocks.toast,

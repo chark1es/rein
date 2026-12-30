@@ -251,7 +251,8 @@ pub(crate) async fn off_loop(
             blob,
             path,
             local_only,
-        } => transcribe(state, origin, blob, path, local_only).await,
+            speech_epoch,
+        } => transcribe(state, origin, blob, path, local_only, speech_epoch).await,
         ClientRequest::VoiceWords {
             request: VoiceWordsRequest::Clean { path, text },
         } => super::voice_words::clean(state, origin, path, text).await,
@@ -268,6 +269,7 @@ async fn transcribe(
     blob: rein_protocol::AttachmentId,
     path: Option<String>,
     local_only: bool,
+    speech_epoch: Option<String>,
 ) -> Result<ResponseBody, ProtoError> {
     use crate::blobs::BlobError;
     use crate::text_generation::{DictationError, MAX_RECORDING_BYTES};
@@ -299,6 +301,13 @@ async fn transcribe(
                 .await
                 .map_err(ProtoError::from),
         ),
+        Ok((info, _))
+            if !state
+                .local_speech
+                .permits_generator(speech_epoch.as_deref()) =>
+        {
+            (info.size, Err(DictationError::ChoiceChanged.into()))
+        }
         Ok((info, bytes)) => (
             info.size,
             state

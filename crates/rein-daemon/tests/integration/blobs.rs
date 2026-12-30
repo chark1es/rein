@@ -669,6 +669,7 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
     // Off until a generator is picked: nothing is sent anywhere.
     let off = client
         .request(ClientRequest::TranscribeAudio {
+            speech_epoch: None,
             local_only: false,
             blob: blob.id.clone(),
             path: None,
@@ -726,6 +727,7 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
     let local = client.commit(&upload, &content_hash(&audio)).await.unwrap();
     client
         .request(ClientRequest::TranscribeAudio {
+            speech_epoch: None,
             local_only: true,
             blob: local.id,
             path: None,
@@ -745,6 +747,7 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
 
     let answer = client
         .request(ClientRequest::TranscribeAudio {
+            speech_epoch: None,
             local_only: false,
             blob: blob.id.clone(),
             path: None,

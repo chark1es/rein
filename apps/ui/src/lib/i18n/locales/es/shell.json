@@ -415,7 +415,7 @@
     },
     "localSpeechGuardUnsupported": {
       "message": "Este equipo no puede garantizar que las grabaciones se queden en él.",
-      "hint": "Actualiza rein en el equipo antes de usar el dictado local o eliminar un modelo."
+      "hint": "Actualiza rein en el equipo antes de usar el dictado del equipo o eliminar un modelo."
     },
     "localSpeechUnsupported": {
       "message": "Este ordenador todavía no puede ejecutar modelos de voz.",

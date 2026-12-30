@@ -42,6 +42,11 @@ pub enum DictationError {
     /// The picked generator cannot transcribe right now.
     #[error("{0}")]
     NotConfigured(String),
+    /// The recording cannot be tied to the current speech setting.
+    #[error(
+        "the dictation choice changed or could not be verified. The recording stayed on this host"
+    )]
+    ChoiceChanged,
     /// The recording cannot be sent.
     #[error("{0}")]
     InvalidAudio(String),
@@ -73,6 +78,10 @@ impl DictationError {
             Self::NotConfigured(_) => (
                 ProtoErrorCode::NotFound,
                 "Check the dictation generator and model in Settings → Voice.",
+            ),
+            Self::ChoiceChanged => (
+                ProtoErrorCode::Unsupported,
+                "Check Settings → Voice and record again with an up-to-date app.",
             ),
             Self::InvalidAudio(_) => (
                 ProtoErrorCode::InvalidRequest,

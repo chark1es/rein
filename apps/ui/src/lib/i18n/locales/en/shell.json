@@ -407,7 +407,7 @@
     },
     "localSpeechGuardUnsupported": {
       "message": "This host cannot guarantee that recordings stay local.",
-      "hint": "Update rein on the host before using local dictation or removing a model."
+      "hint": "Update rein on the host before using host dictation or removing a model."
     },
     "localSpeechUnsupported": {
       "message": "This computer can't run speech models itself yet.",
