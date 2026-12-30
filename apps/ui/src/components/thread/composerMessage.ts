@@ -6,7 +6,7 @@
 import { type ComposerReference, referenceKey, serializeMessage } from "@/lib/composerReferences";
 import { harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
-import { getState } from "@/lib/store/appStore";
+import { getState, type MachineSlice } from "@/lib/store/appStore";
 
 /**
  * The chips a send carries after it waited for its files: those there `now`,
@@ -23,9 +23,13 @@ export function chipsToSend(
   return now.filter((reference) => keys.has(referenceKey(reference)));
 }
 
-export function composerMessage(text: string, references: readonly ComposerReference[]): string {
+export function composerMessage(
+  text: string,
+  references: readonly ComposerReference[],
+  /** The threads of the computer the message is for; the one in front by default. */
+  state: Pick<MachineSlice, "threads" | "logs"> = getState(),
+): string {
   if (references.length === 0) return text;
-  const state = getState();
   return serializeMessage(
     text,
     references,

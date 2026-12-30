@@ -1059,6 +1059,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const submitted = revision.current;
     const submittedHost = summary.host;
     const submittedThread = summary.thread_id;
+    // Named at the press: another computer may be in front once a wait ends,
+    // and the thread's own id names one of the computer in front.
+    const { key: machine } = threadTarget(submittedThread);
+    const ownThread = machine === null ? submittedThread : scopedThreadId(machine, submittedThread);
+    // Planned now, while this thread still sits where the person saw it.
+    // Phones never advance (ADR-110): the thread stays open after the send.
+    const advance = next ? planSendAndNext(submittedThread) : null;
     // A recalled prompt is not the stored draft: recall left the user's
     // in-progress text in storage on purpose, so a successful send of the
     // recalled text must not clear it. Remember whether this send came from
@@ -1088,7 +1095,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       editor.closeMenu(false);
       flushDrafts();
       const goal = await sendAsGoal(
-        summary,
+        { ...summary, thread_id: ownThread },
         typed,
         async () => (await loadHarnessCommandList(commandTarget)).goals,
       );
@@ -1147,20 +1154,18 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       }
       if (side !== "none") return;
     }
-    editor.closeMenu(false);
+    // After a `/goal` lookup the menu may be another thread's.
+    if (goalCommand === null) editor.closeMenu(false);
     // A newer draft written elsewhere while this send waits must not be
     // cleared (`submitted`, above). Chips go along as plain lines after the
     // text, read again once the file check is done (below).
     const refsKey = referencesKey("thread", submittedHost, submittedThread);
-    const pressedReferences = readReferences(refsKey);
+    const pressedReferences = goalCommand === null ? readReferences(refsKey) : [];
     const pressedRevision = readThreadDraftEntry(submittedHost, submittedThread).revision;
     // This thread's tray: `prepareSubmit` and `discard` are bound to it, so
     // the files sent are the ones captured here, and they leave this tray even
     // if the pane shows another thread by the time the daemon answers.
     const { prepareSubmit, discard: discardSent } = attachments;
-    // Planned now, while this thread still sits where the person saw it.
-    // Phones never advance (ADR-110): the thread stays open after the send.
-    const advance = next ? planSendAndNext(submittedThread) : null;
     // The button and the send shortcut agree: a running turn on a harness with
     // mid-turn input now gets Steer when the client's default says so; the
     // opposite shortcut always means the other action.
@@ -1176,8 +1181,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // Store the draft before the send waits so a second tab's edit during the
     // request is not hidden behind this tab's pending write.
     flushDrafts();
-    // Named at the press: another computer may be in front once uploads end.
-    const { key: machine } = threadTarget(submittedThread);
     // The press's snapshot of the tray, confirmed with the daemon (a composer
     // idle past the recheck window has not rendered since) and narrowed to
     // the chips still there: one removed during the check is not sent. Files
@@ -1190,7 +1193,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       title: summary.title,
     };
     const signal = attachments.uploading ? waitForUploads(trayKey, target) : undefined;
-    const submission = await prepareSubmit(signal ? { signal } : {});
+    // A `/goal` that goes as a message was sent with nothing beside it: files
+    // and chips that came while the computer was asked are the next message's.
+    const submission =
+      goalCommand === null
+        ? await prepareSubmit(signal ? { signal } : {})
+        : { keys: [], attachments: [] };
     // Cancelled, out of reach, a failed upload or a file that is gone: the
     // draft stays, and a wait nobody may be watching says so.
     if (submission === null) {
@@ -1205,12 +1213,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const sentReferences = chipsToSend(
       pressedReferences,
       readReferences(refsKey),
-      !sameRevision(
-        readThreadDraftEntry(submittedHost, submittedThread).revision,
-        pressedRevision,
-      ),
+      goalCommand !== null ||
+        !sameRevision(
+          readThreadDraftEntry(submittedHost, submittedThread).revision,
+          pressedRevision,
+        ),
     );
-    const value = composerMessage(typed, sentReferences);
+    const value = composerMessage(typed, sentReferences, sliceFor(machine) ?? undefined);
     if (!value.trim() && submission.attachments.length === 0) return;
     /**
      * The rows there before this send, on its own computer. Any of them can
@@ -1219,12 +1228,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const earlierRows = (sliceFor(machine)?.queues[submittedThread]?.queued ?? []).map(
       (message) => message.message_id,
     );
-    const outcome = await sendMessage(
-      machine === null ? submittedThread : scopedThreadId(machine, submittedThread),
-      value,
-      submission.attachments,
-      { steer, ...(steer ? { observedTurnId } : {}) },
-    );
+    const outcome = await sendMessage(ownThread, value, submission.attachments, {
+      steer,
+      ...(steer ? { observedTurnId } : {}),
+    });
     // A send the daemon could not confirm may already be in the turn. Keep the
     // draft until the recovered "May have been delivered" row appears, so the
     // person's text is never lost while they decide.

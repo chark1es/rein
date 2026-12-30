@@ -4632,6 +4632,59 @@ describe("Thread goals (ADR-144)", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
+  describe("pressed on one computer, answered with another in front", () => {
+    /** Presses Enter on `/goal ship it`, then moves on while the computer is asked. */
+    async function pressAndMoveOn(goals: { driver: "rein"; pause: boolean } | null) {
+      let answerList: (value: unknown) => void = () => undefined;
+      mock.request.mockImplementation(async (request: { type: string }) => {
+        if (request.type === "thread_goal") return { type: "thread_goal", goal: null };
+        return new Promise((resolve) => {
+          answerList = resolve;
+        });
+      });
+      mock.sendMessage.mockResolvedValue("sent");
+      mock.front.key = "machine_a";
+      renderComposer({ harness: "codex" });
+      typeInto(textarea(), "/goal ship it");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      mock.front.key = "machine_b";
+      mock.restoredAttachments.push({
+        id: "late",
+        name: "late.png",
+        mime: "image/png",
+        size: 1,
+        local_path: "",
+      });
+      act(() =>
+        writeReferences(referencesKey("thread", HOST, THREAD), [
+          { kind: "thread", threadId: "thr_late", host: HOST, title: "Late chip" },
+        ]),
+      );
+      await act(async () => answerList({ type: "harness_commands", commands: [], goals }));
+      await settleSends();
+    }
+
+    it("sets the goal on the first", async () => {
+      await pressAndMoveOn({ driver: "rein", pause: true });
+      expect(mock.request).toHaveBeenLastCalledWith(
+        expect.objectContaining({ type: "thread_goal", thread_id: `${THREAD}@@machine_a` }),
+      );
+      expect(mock.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("sends the words there where goals do not work, and nothing added since", async () => {
+      await pressAndMoveOn(null);
+      expect(mock.sendMessage).toHaveBeenCalledTimes(1);
+      expect(mock.sendMessage.mock.calls[0]?.slice(0, 3)).toEqual([
+        `${THREAD}@@machine_a`,
+        "/goal ship it",
+        [],
+      ]);
+      expect(readReferences(referencesKey("thread", HOST, THREAD))).toHaveLength(1);
+      expect(mock.discarded.flatMap(({ keys }) => keys)).toEqual([]);
+    });
+  });
+
   it("sends an old computer's /goal as a message and keeps words typed during the lookup", async () => {
     // GPT P0 (round 2): the fallback send clears only the draft it sent.
     let answerList: (value: unknown) => void = () => {};
