@@ -7203,8 +7203,8 @@ export function fixedThreadId(id: string, state: AppState = getState()): ThreadI
 }
 
 /** Starts an Undo claim for a thread (any merged-list id), by its computer-scoped identity. */
-export function claimThreadUndo(kind: UndoKind, id: string): UndoClaim {
-  return beginUndoClaim(kind, undoIdentity(id));
+export function claimThreadUndo(kind: UndoKind, id: string, pressedAt?: number): UndoClaim {
+  return beginUndoClaim(kind, undoIdentity(id), pressedAt);
 }
 
 /** Drops an Undo claim for a thread (any merged-list id) a later action replaced. */

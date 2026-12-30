@@ -22208,7 +22208,7 @@ early, through one overlay for the whole list.
   snooze the daemon may refuse waits for the answer. A settle that shows early gives way if the agent
   starts to work, and anything that hides a thread gives way the moment the thread newly needs the person.
 - **"Settle and next" moves on at the press.** A refusal comes back to the thread only while the person has
-  done nothing since: no key, press or dictated word, and nothing else opened. The next thread's box has the
+  done nothing since: no key, press, scroll or dictated word, and nothing else opened. The next thread's box has the
   focus by then, so going back in the middle of a sentence would put the rest of it, and the Enter, in the
   other thread. Otherwise they stay, and the notice of the refusal offers to open the thread. A lost answer
   is not a refusal: what the request answered decides, never what the list shows by then. Whatever else moves
@@ -22228,8 +22228,9 @@ early, through one overlay for the whole list.
   fails, what is kept for the retry has the thread and its time too. A daemon that does not read `thread_ids`
   (no `hello.ungroup_members`) is not asked: the thread stays in the group, in sight. An ungroup names the group,
   so a thread that another device moved to another group meanwhile stays there. Taking one thread out goes the
-  same way: it names the group on screen at the press. An older daemon, which has no such request, is asked only
-  after a look at which group the thread is in.
+  same way: it names the group on screen at the press. An older daemon, which has no such request, is first asked
+  which group the thread is in; its row here may be late. A thread that left its group and came back goes by the
+  later join.
 
 ### Consequences
 

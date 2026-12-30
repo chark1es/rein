@@ -175,6 +175,7 @@ const LAPTOP = "machine:m_laptop";
 const T0 = "2026-12-13T08:00:00.000Z";
 const T1 = "2026-12-13T09:00:00.000Z";
 const T2 = "2026-12-13T10:00:00.000Z";
+const T3 = "2026-12-13T11:00:00.000Z";
 
 function host(hostId: string): HostSummary {
   return {
@@ -507,7 +508,6 @@ describe("thread group writes across computers (ADR-145)", () => {
   describe("while a join is still on its way", () => {
     let answer: (value: unknown) => void = () => undefined;
     const beta = { id: "g1", name: "Beta", named_at: T0 };
-    const T3 = "2026-12-13T11:00:00.000Z";
     /** The thread as its computer has it once the join was answered. */
     let there: Partial<ThreadSummary>;
 
@@ -711,6 +711,43 @@ describe("thread group writes across computers (ADR-145)", () => {
         { type: "ungroup_threads", group_id: "g1", joined_before: T2, thread_ids: ["t_desk"] },
       ]);
     });
+
+    /** What the desktop itself says of its thread, whatever its row here still shows. */
+    const reallyIn = (group: Partial<ThreadSummary>) => {
+      fake.overrides.local = (body) =>
+        body.type === "get_thread"
+          ? {
+              type: "thread",
+              summary: thread("t_desk", "host_desk", group),
+              events: [],
+              next_seq: 1,
+            }
+          : undefined;
+    };
+
+    it("believes an older daemon's thread and not its row, which may come late", async () => {
+      store.patchMachine(store.getState().focus, () => ({ ungroupMembers: false }));
+      reallyIn(elsewhere);
+      expect(await groups.setThreadsGroup(["t_desk"], null)).toBe(true);
+      expect(removals()).toEqual([]);
+    });
+
+    it.each([
+      ["taken out by itself", () => groups.setThreadsGroup(["t_desk"], null), [T3]],
+      ["ungrouped with the rest", () => groups.ungroupThreadGroup(group()), [T2, T3]],
+    ])(
+      "goes by the later join of one that came back to its group, %s",
+      async (_what, act, times) => {
+        reallyIn(member(T3));
+        const named = (id: string) => ({ id, name: id === "g1" ? "Beta" : "Gamma", named_at: T0 });
+        // Out and back in, and its computer has sent no row since.
+        const moves = ["g2", "g1"].map((id) => groups.setThreadsGroup(["t_desk"], named(id)));
+        const leaving = act();
+        await Promise.all([...moves, leaving]);
+        expect(sent("local", "ungroup_threads").map((body) => body.joined_before)).toEqual(times);
+        expect(sent("local", "ungroup_threads").at(-1)?.thread_ids).toEqual(["t_desk"]);
+      },
+    );
 
     it("looks right before it asks an older daemon, which cannot be told the group", async () => {
       const front = store.getState().focus;
@@ -1062,6 +1099,29 @@ describe("thread group writes across computers (ADR-145)", () => {
     await settle();
     expect(sent("laptop", "pin_thread").map((body) => body.thread_id)).toEqual(["t_lap"]);
     expect(sent("local", "pin_thread").map((body) => body.thread_id)).toEqual(["t_desk"]);
+  });
+
+  it("leaves Ctrl+Z to words typed before an unpin of the group failed", async () => {
+    const undo = await import("@/lib/threadUndo");
+    let refuse: (error: Error) => void = () => undefined;
+    fake.overrides.local = (body) =>
+      body.type === "unpin_thread"
+        ? new Promise((_resolve, reject) => {
+            refuse = reject;
+          })
+        : undefined;
+    const pinned = group()
+      .members.filter((row) => row.title === "t_desk")
+      .map((row) => ({ ...row, pinned: true }));
+    const unpinning = groups.pinThreadGroup(group(), pinned, false);
+    await settle();
+    undo.releaseUndoShortcut();
+    refuse(new Error("disk full"));
+    expect(await unpinning).toBe(false);
+    // Kept for another try, and its Undo is offered, but not by that key.
+    expect(undo.currentUndoNotice()).toEqual({ action: "unpinned", count: 1 });
+    expect(undo.undoClaimsShortcut()).toBe(false);
+    undo.resetThreadUndo();
   });
 
   it("leaves another computer's switch alone when a settings save answers after a focus change", async () => {
