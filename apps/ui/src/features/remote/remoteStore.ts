@@ -87,6 +87,8 @@ import {
   restartConnection,
 } from "@/lib/store/appStore";
 import {
+  type AskedAccount,
+  askedAccount,
   forgetRemovedMachines,
   forgetSavedTarget,
   forgetSavedThreads,
@@ -1242,7 +1244,7 @@ export async function refresh(): Promise<boolean> {
     const fresh = machineReadIsFresh(read);
     if (fresh) {
       noteMachines(machines);
-      forgetGoneMachines(machines, linked);
+      forgetGoneMachines(machines, linked, read.account);
       refreshActiveAddresses(machines);
       followTrustedKey(client, machines, me.devices);
     }
@@ -1359,11 +1361,14 @@ type MachineRead = {
   switchChanges: number;
   presencePushes: number;
   namePushes: number;
+  /** Whose computers it asks for, by what this device keeps for them. */
+  account: AskedAccount | null;
 };
 
 function startMachineRead(): MachineRead {
   machineReadsStarted += 1;
-  return { seq: machineReadsStarted, switchChanges, presencePushes, namePushes };
+  const account = askedAccount();
+  return { seq: machineReadsStarted, switchChanges, presencePushes, namePushes, account };
 }
 
 /**
@@ -1493,9 +1498,16 @@ function machineReadIsFresh(read: MachineRead): boolean {
  * (ADR-094). Only a complete answer prunes: without the linked list a
  * machine this device reaches through a link could look removed.
  */
-function forgetGoneMachines(machines: MachineSummary[], linked: LinkedMachines | null): void {
+function forgetGoneMachines(
+  machines: MachineSummary[],
+  linked: LinkedMachines | null,
+  asked: AskedAccount | null,
+): void {
   if (linked === null || !linked.supported) return;
-  forgetRemovedMachines([...machines, ...linked.machines].map((machine) => machine.id));
+  forgetRemovedMachines(
+    [...machines, ...linked.machines].map((machine) => machine.id),
+    asked,
+  );
 }
 
 /**
@@ -1619,7 +1631,7 @@ export async function refreshMachines(): Promise<boolean> {
     // says more; this answer would only take it back.
     if (!machineReadIsFresh(read)) return true;
     noteMachines(machines);
-    forgetGoneMachines(machines, linked);
+    forgetGoneMachines(machines, linked, read.account);
     refreshActiveAddresses(machines);
     patch({
       ...machinesPatch(machines, linked, read),

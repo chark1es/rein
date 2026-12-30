@@ -278,6 +278,11 @@ function tellForgotten(gone: (owner: Whose) => boolean, left: (owner: Whose) => 
   ownersChanged();
 }
 
+/** The account as it is now, for what is asked of it and answered later. */
+export function workAccount(): Pass {
+  return passOf(() => inTurn(({ fence }) => fence.take([])));
+}
+
 /**
  * Leaving the account forgets all of it, and refuses what other tabs still
  * write. A page keeps in memory what it holds of its own daemon or a direct
@@ -314,20 +319,27 @@ export async function forgetWorkOf(target: string | null, hostKey: string | null
  * Drops what came from the computers `gone` picks by target, and keeps the
  * person's words. For whenever their saved threads go without the person having
  * asked for it (`keptDataAccess`, and a computer that left the account). Returns
- * the computers it kept words of.
+ * the computers it kept words of. `asked` is the {@link workAccount} an answer
+ * about computers was asked of: one that comes after a sign-out changes nothing.
  */
 export async function dropWorkOrigins(
   gone: (target: string) => boolean,
+  asked?: Pass,
 ): Promise<{ target: string; name: string; host: null }[]> {
-  for (const listener of [...forgetListeners]) listener("stripped", ({ target }) => gone(target));
   const left = new Map<string, string>();
+  const account = await asked?.().catch(() => null);
+  if (account === null) return [];
   await inTurn(async ({ backend }) => {
-    const rows = work(await backend.getAll("workIndex")).filter((row) => gone(row.target));
+    const all = await backend.getAll("workIndex");
+    if (account && !allows(all, account)) return;
+    for (const listener of [...forgetListeners]) listener("stripped", ({ target }) => gone(target));
+    const rows = work(all).filter((row) => gone(row.target));
     for (const { target, name = "" } of rows) left.set(target, name || (left.get(target) ?? ""));
     for (const { key, revision } of rows.filter((row) => !row.stripped)) {
       const stored = await backend.get<WorkRow>("work", key);
       if (!stored) continue;
       await backend.change("workIndex", (all) => {
+        if (account && !allows(all, account)) return null;
         // Written meanwhile, or the computer just accepted this device again.
         const row = work(all).find((other) => other.key === key);
         if (row?.revision !== revision || !gone(row.target)) return null;

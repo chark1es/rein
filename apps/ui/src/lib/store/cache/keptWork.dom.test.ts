@@ -227,6 +227,25 @@ describe("work kept on this device", () => {
     expect(stored()).toEqual(["others"]);
   });
 
+  it("is not touched by an old account's list that arrives after another tab signed in anew", async () => {
+    const old = await openPage();
+    const asked = old.askedAccount();
+    await asked?.work();
+    const other = await openPage();
+    await other.forgetSavedThreads();
+    const owner = await other.reach("journal:b", "machine:m_b");
+    other.kept.write(owner, ["a"], "words|theirs");
+    await other.kept.flush();
+
+    old.forgetRemovedMachines(["m_a"], asked);
+    // Nor when the news of the sign-out has not reached this tab yet.
+    localStorage.clear();
+    old.forgetRemovedMachines(["m_a"], asked);
+    expect(await old.dropWorkOrigins(() => true, asked?.work)).toEqual([]);
+    expect(rows()).toMatchObject([{ text: "words", origin: "theirs" }]);
+    expect(old.askedAccount()).not.toBeNull();
+  });
+
   it("keeps the words for a computer that left the account by somebody else's hand", async () => {
     const page = await openPage();
     const owner = await page.reach("journal:a", "machine:m_1");
