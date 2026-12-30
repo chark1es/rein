@@ -100,7 +100,8 @@
     "writeComment": "Write a comment",
     "sending": "Sending…",
     "comment": "Comment",
-    "rejected": "The tracker did not accept that."
+    "rejected": "The tracker did not accept that.",
+    "notReadYet": "This is still being read, so nothing was sent. Try again in a moment."
   },
   "jira": {
     "readOnly": "This Jira project is not attached to a project here, so its issues are read-only. Choose it for a project in Settings → Source control & issues.",

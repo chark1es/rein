@@ -83,7 +83,7 @@ import {
   useIssueEdits,
 } from "./issueEdits";
 import { JiraIssueDetail } from "./JiraIssueDetail";
-import { JiraApi, type JiraOverview, jiraBindingLabel, jiraIssueRow } from "./jira";
+import { type JiraOverview, jiraBindingLabel, jiraIssueRow } from "./jira";
 import { type IssueTarget, NewIssueDialog } from "./NewIssueDialog";
 import {
   type Group,
@@ -93,12 +93,12 @@ import {
   type Source,
   type TrackerAccess,
 } from "./pageMemory";
+import { type IssuePress, issueApis, useIssuePress } from "./press";
 import { SavedFilters } from "./SavedFilters";
 import {
   forgeIssueRow,
   groupLabel,
   ISSUE_FILTERS,
-  IssueApi,
   type IssueRow,
   issueCapabilitiesFor,
   issueError,
@@ -113,8 +113,8 @@ import {
 import { notifyThreadIssueLinks } from "./threadLinks";
 import { useReadAgain, useTrackerReads } from "./useTrackerReads";
 
-const api = () => new IssueApi((request) => getClient().request(request));
-const jiraApi = () => new JiraApi((request) => getClient().request(request));
+const api = () => issueApis().issues;
+const jiraApi = () => issueApis().jira;
 
 const HIDDEN_PROJECTS = "rein:issues:hidden-projects";
 const PROJECT_ACCOUNTS = "rein:issues:project-accounts";
@@ -1005,11 +1005,12 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
       });
     }
   }
+  const pressNew = useIssuePress(accountsReady);
   /** Whether a project still files where the dialog says; what it says is brought up to date. */
-  const recheckTarget = async (target: IssueTarget): Promise<boolean> => {
+  const recheckTarget = async (target: IssueTarget, go: IssuePress): Promise<boolean> => {
     if (target.kind === "forge") return true;
     if (target.kind === "linear") {
-      const now = await api().projectTeams();
+      const now = await go.issues.projectTeams();
       if (JSON.stringify(now) !== JSON.stringify(mappings)) {
         memory.access = { ...memory.access, mappings: now };
         setMappings(now);
@@ -1017,7 +1018,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
       const mapping = now.find((candidate) => candidate.project_id === target.projectId);
       return mapping !== undefined && linearTarget(mapping) === target.key;
     }
-    const now = await jiraApi().overview();
+    const now = await go.jira.overview();
     if (JSON.stringify(now) !== JSON.stringify(jira)) {
       memory.access = { ...memory.access, jira: now };
       setJira(now);
@@ -1219,7 +1220,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
         open={creating}
         onOpenChange={setCreating}
         targets={issueTargets}
-        api={api}
+        press={pressNew}
         recheck={recheckTarget}
         onCreated={(row, capabilities) => {
           setSelected({ row, capabilities });
@@ -1750,10 +1751,22 @@ function IssueDetail({
     }
   };
 
+  const press = useIssuePress(fresh);
+  /** Sends one change, unless the issue is being read again by now. */
+  const act = async (action: (go: IssuePress) => Promise<void>) => {
+    const go = press();
+    if (go) return run(() => action(go));
+    pushToast({
+      title: t("detail.rejected"),
+      description: t("detail.notReadYet"),
+      variant: "error",
+    });
+  };
+
   const update = (change: Partial<ForgeIssueUpdate>, sent: FormDraft = {}) =>
-    run(async () => {
+    act(async (go) => {
       if (!repo) return;
-      const result = await api()
+      const result = await go.issues
         .updateForgeIssue(row.accountId, repo, number, {
           title: null,
           body: null,
@@ -1816,15 +1829,15 @@ function IssueDetail({
     });
 
   const postComment = () =>
-    run(async () => {
-      if (!fresh || !comment.trim()) return;
+    act(async (go) => {
+      if (!comment.trim()) return;
       const settle = draft.send(comment);
       try {
         if (repo) {
-          const posted = await api().commentForgeIssue(row.accountId, repo, number, comment);
+          const posted = await go.issues.commentForgeIssue(row.accountId, repo, number, comment);
           setComments((current) => [...current, posted]);
         } else {
-          const posted = await api().commentLinearIssue(row.accountId, row.id, comment);
+          const posted = await go.issues.commentLinearIssue(row.accountId, row.id, comment);
           setLinear((current) =>
             current ? { ...current, comments: [...current.comments, posted] } : current,
           );
@@ -1837,12 +1850,12 @@ function IssueDetail({
     });
 
   const toggleLink = () =>
-    run(async () => {
+    act(async (go) => {
       if (!threadId) return;
       if (linked) {
-        await api().unlinkIssue(threadId, row.scope, row.id);
+        await go.issues.unlinkIssue(threadId, row.scope, row.id);
       } else {
-        await api().linkIssue(threadId, row.accountId, row.scope, row.id);
+        await go.issues.linkIssue(threadId, row.accountId, row.scope, row.id);
       }
       onLinkChange();
     });
