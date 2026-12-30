@@ -401,9 +401,37 @@ describe("thread group writes across computers (ADR-145)", () => {
     // A sync sends what this lists, and nothing else that waits.
     pairedWith("b");
     expect(groups.pendingGroupWrites()).toEqual([]);
+    // Nor does a change for the new one take its place.
+    await groups.renameThreadGroup(group(), "Landing");
+    expect(groups.pendingGroupWrites()).toHaveLength(1);
     // The first computer is paired again: it is still waiting for it.
     pairedWith("a");
-    expect(groups.pendingGroupWrites()).toHaveLength(1);
+    expect(groups.pendingGroupWrites()).toEqual([
+      expect.objectContaining({ group: expect.objectContaining({ name: "Launch" }) }),
+    ]);
+  });
+
+  it("holds back a change an older build left without saying whose it is", async () => {
+    const left = (machine: string) => ({
+      kind: "ungroup",
+      machine,
+      groupId: "g_old",
+      joinedBefore: T2,
+      id: `old.${machine}`,
+      at: Date.now(),
+    });
+    for (const machine of ["local", LAPTOP]) {
+      window.localStorage.setItem(
+        `rein.threadGroups.pending:ungroup:${machine}:g_old`,
+        JSON.stringify(left(machine)),
+      );
+    }
+    await boot();
+    // The laptop's key is its own; any pairing can be `local`.
+    expect(groups.pendingGroupWrites()).toEqual([expect.objectContaining({ machine: LAPTOP })]);
+    expect(
+      window.localStorage.getItem("rein.threadGroups.pending:ungroup:local:g_old"),
+    ).not.toBeNull();
   });
 
   it("goes on to the next computer when one fails, and asks the failed one again later", async () => {
