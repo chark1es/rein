@@ -13,7 +13,12 @@ import { installPopupStubs } from "@/test/popups";
 
 const daemon = vi.hoisted(() => ({
   finds: true,
-  found: { paths: [] as string[], truncated: false },
+  found: { paths: [] as string[], truncated: false } as {
+    paths: string[];
+    truncated: boolean;
+    scanning?: boolean;
+  },
+  details: false,
   queries: [] as string[],
   /** What a folder holds, by its path; `null` once it is gone. */
   folders: {} as Record<string, string[] | null>,
@@ -46,6 +51,9 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 const client = vi.hoisted(() => ({
   get fsFindFiles() {
     return daemon.finds;
+  },
+  get searchDetails() {
+    return daemon.details;
   },
   get workspaceUpdatesSupported() {
     return daemon.late;
@@ -115,6 +123,7 @@ beforeAll(installPopupStubs);
 
 beforeEach(() => {
   daemon.finds = true;
+  daemon.details = false;
   daemon.found = { paths: [], truncated: false };
   daemon.queries.length = 0;
   daemon.folders = {};
@@ -178,6 +187,23 @@ describe("the Files filter (ADR-256)", () => {
     await screen.findByText("Showing the first 2 matches. Keep typing to narrow the list.");
     // A listed file keeps its git badge.
     expect(screen.getByTitle("main.ts").textContent).toContain("M");
+  });
+
+  it("keeps the rows in place under the pointer while a scan brings more (ADR-325)", async () => {
+    const names = () =>
+      Array.from(document.querySelectorAll('[role="treeitem"] [title$=".rs"]')).map((row) =>
+        row.getAttribute("title"),
+      );
+    daemon.details = true;
+    daemon.found = { paths: ["lib/main.rs", "old/main.rs"], truncated: false, scanning: true };
+    await filter("main");
+    const row = await screen.findByTitle("old/main.rs");
+    const before = names();
+    expect(before).toHaveLength(2);
+    fireEvent.pointerMove(row);
+    daemon.found = { paths: ["main.rs", "old/main.rs", "lib/main.rs"], truncated: false };
+    await screen.findByTitle("main.rs");
+    expect(names()).toEqual([...before, "main.rs"]);
   });
 
   it("filters the open folders with a daemon that cannot find files", async () => {

@@ -1576,6 +1576,8 @@ export class ReinClient {
   /** Whether the daemon answers `fs_search_cancel` (`hello.fs_search_cancel`, ADR-209). */
   private fsSearchCancelSupported = false;
   private fsFindFilesSupported = false;
+  /** Whether file and branch lists come in parts (`hello.search_details`, ADR-314). */
+  private searchDetailsSupported = false;
   private fsDownloadSupported = false;
   /** Whether a person can act on pull requests from here (`hello.pr_actions`, ADR-266). */
   private prActionsSupported = false;
@@ -1586,6 +1588,8 @@ export class ReinClient {
   private restartQuestionsSupported = false;
   private scheduleRevisionSupported = false;
   private projectOverrideFieldsSupported = false;
+  /** Whether a new Linear or Jira issue names where it should go (ADR-324). */
+  private issueCreateExpectationsSupported = false;
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
   private mcpEditsSupported = false;
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
@@ -2118,6 +2122,20 @@ export class ReinClient {
 
   get projectOverrideFields(): boolean {
     return this.projectOverrideFieldsSupported;
+  }
+
+  /** Whether the daemon last reached compares a new issue's destination (ADR-324). */
+  get issueCreateExpectations(): boolean {
+    return this.issueCreateExpectationsSupported;
+  }
+
+  /**
+   * Whether the daemon last reached lists files while it still scans, and
+   * branches in pages (ADR-314). `false` before the first hello and for an
+   * older daemon, which is sent neither field.
+   */
+  get searchDetails(): boolean {
+    return this.searchDetailsSupported;
   }
 
   /**
@@ -2925,6 +2943,7 @@ export class ReinClient {
       this.guardedRevertSupported = hello.guarded_revert ?? false;
       this.fsSearchCancelSupported = hello.fs_search_cancel ?? false;
       this.fsFindFilesSupported = hello.fs_find_files ?? false;
+      this.searchDetailsSupported = hello.search_details ?? false;
       this.fsDownloadSupported = hello.fs_download ?? false;
       this.prActionsSupported = hello.pr_actions ?? false;
       this.journalSpaceSupported = hello.journal_space ?? false;
@@ -2932,6 +2951,7 @@ export class ReinClient {
       this.restartQuestionsSupported = hello.restart_questions ?? false;
       this.scheduleRevisionSupported = hello.schedule_revision ?? false;
       this.projectOverrideFieldsSupported = hello.project_override_fields ?? false;
+      this.issueCreateExpectationsSupported = hello.issue_create_expectations ?? false;
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;

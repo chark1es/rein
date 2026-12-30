@@ -63,6 +63,8 @@ import {
   type ComposerRowLabels,
   type ComposerRowSources,
   composerRows,
+  type HeldFiles,
+  holdFiles,
   type MentionModel,
   mentionGoesOn,
 } from "@/lib/composerRows";
@@ -79,7 +81,12 @@ import { getState, useApp } from "@/lib/store/appStore";
 import { ComposerMenu } from "./ComposerMenu";
 import { ReferenceChips } from "./ReferenceChips";
 
-type OpenMenu = { trigger: ComposerTrigger; activeIndex: number };
+type OpenMenu = {
+  trigger: ComposerTrigger;
+  activeIndex: number;
+  /** Files that keep their places: the person chose among them as more came in. */
+  held?: HeldFiles;
+};
 
 /** Stands in while a draft has no folder yet; the file index stays off. */
 const NO_WORKSPACE: WorkspaceTarget = { host: "", workspace: "" };
@@ -435,9 +442,10 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   // showing (and accepting) rows from the previous query for ~120 ms.
   // By the trigger, not the menu: moving the highlight keeps every row.
   const trigger = menu?.trigger ?? null;
+  const held = menu?.held ?? null;
   const entries: ComposerRow[] = useMemo(
-    () => (trigger ? composerRows(trigger, sources, labels) : []),
-    [trigger, sources, labels],
+    () => (trigger ? composerRows(trigger, sources, labels, held) : []),
+    [trigger, sources, labels, held],
   );
   const rows = useMemo(() => entries.map((entry) => entry.row), [entries]);
   const activeIndex = menu && rows.length > 0 ? Math.min(menu.activeIndex, rows.length - 1) : 0;
@@ -468,6 +476,21 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       window.removeEventListener(KEYBOARD_CHANGE_EVENT, later);
     };
   }, [menu, isPhone, inputRef]);
+
+  /**
+   * Moves the highlight. While files are still coming in, the ones on screen
+   * keep their places from here on, or the next answer would put another row
+   * under the pointer or the highlight.
+   */
+  const highlight = (at: (current: number) => number) =>
+    setMenu((open) => {
+      if (!open) return open;
+      const index = at(open.activeIndex);
+      const more = open.trigger.kind === "file" && fileIndex.loading;
+      if (index === open.activeIndex && (open.held || !more)) return open;
+      if (!open.held && !more) return { ...open, activeIndex: index };
+      return { ...open, activeIndex: index, held: holdFiles(entries, index, open.held) };
+    });
 
   const closeRecall = box.closeRecall;
 
@@ -616,7 +639,12 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     // Rank again for the query on screen right now: a key that lands before
     // the render that would have refreshed `rows` must never accept a row from
     // the previous query. Nothing ranked keeps the typed text.
-    const entry = composerRows(trigger, sourcesRef.current, labels)[index];
+    const entry = composerRows(
+      trigger,
+      sourcesRef.current,
+      labels,
+      trigger.query === menu.trigger.query ? held : null,
+    )[index];
     if (!entry) return;
     const { pick } = entry;
     const applied = applyCompletion(visibleText, trigger, pick.type === "insert" ? pick.text : "");
@@ -780,11 +808,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
         event.preventDefault();
         if (rows.length === 0) return;
         const delta = event.key === "ArrowDown" ? 1 : -1;
-        setMenu((open) =>
-          open
-            ? { ...open, activeIndex: stepSelection(open.activeIndex, rows.length, delta) }
-            : open,
-        );
+        highlight((at) => stepSelection(at, rows.length, delta));
         return;
       }
       // An empty `#` menu never swallows Enter: `#` is often just text.
@@ -990,8 +1014,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
         truncated: menu.trigger.kind === "file" && fileIndex.truncated,
         listId,
         onSelect: choose,
-        onHighlight: (index: number) =>
-          setMenu((open) => (open ? { ...open, activeIndex: index } : open)),
+        onHighlight: (index: number) => highlight(() => index),
       }
     : null;
 

@@ -230,6 +230,11 @@ const EMPTY: WorkspaceFilesState = { files: [], truncated: false, loading: false
 /** How long typing rests before the daemon is asked. */
 const FIND_DEBOUNCE_MS = 60;
 
+/** How long to wait before asking again of a daemon that is still scanning. */
+export function scanPause(answers: number): number {
+  return Math.min(150 * 2 ** Math.max(0, answers - 1), 3_000);
+}
+
 /** Matches asked for at once. */
 export const FIND_LIMIT = 100;
 
@@ -252,6 +257,8 @@ type Found = {
   error: string | null;
   /** The `revision` of the workspace the newest answer was asked at. */
   revision: number;
+  /** Answers in a row that said the daemon is still scanning (ADR-314). */
+  scans: number;
 };
 
 function foundIn(key: string): Found {
@@ -263,6 +270,7 @@ function foundIn(key: string): Found {
     truncated: false,
     error: null,
     revision: 0,
+    scans: 0,
   };
 }
 
@@ -293,7 +301,8 @@ export function daemonFindsFiles(): boolean {
  * `truncated` says that more files match than were sent.
  *
  * A new `revision` says that files were made or deleted: the same text is asked
- * for again, and what is on screen stays until the answer comes.
+ * for again, and what is on screen stays until the answer comes. So is one the
+ * daemon answered from a scan that still ran, with growing pauses.
  */
 export function useFoundFiles(
   target: WorkspaceTarget,
@@ -311,23 +320,33 @@ export function useFoundFiles(
 
   const local = found.complete !== null && needle.startsWith(found.complete);
   const settled = local || found.answered === needle;
-  const current = settled && found.revision === revision;
+  const scanning = settled && !local && found.scans > 0;
+  const current = settled && !scanning && found.revision === revision;
+  const pause = scanning && found.revision === revision ? scanPause(found.scans) : null;
   const first = found.answered === null;
+  // Asked again after each such answer, also once the pause stops growing.
+  const { scans } = found;
+  /** Questions are numbered: an answer overtaken by a later one says nothing new. */
+  const asks = useRef({ sent: 0, answered: 0 });
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `scans` asks again after each answer of a scan
   useEffect(() => {
     if (!enabled) {
       // The files may change while nobody looks: ask again next time.
       setState((current) =>
-        current.answered === null ? current : { ...current, answered: null, complete: null },
+        current.answered === null
+          ? current
+          : { ...current, answered: null, complete: null, scans: 0 },
       );
       return;
     }
     if (current) return;
     // An answer for text typed over since still brings files, so only the wait
     // before asking is cancelled; what it says of the text itself is dropped.
-    const answer = (change: (current: Found, newest: boolean) => Found) => {
+    const answer = (ask: number, change: (current: Found, newest: boolean) => Found) => {
       if (latest.current.key !== key) return;
-      const newest = latest.current.needle === needle;
+      const newest = latest.current.needle === needle && ask > asks.current.answered;
+      if (newest) asks.current.answered = ask;
       setState((current) => {
         const before = current.key === key ? current : foundIn(key);
         // An older workspace's answer never undoes a newer one's.
@@ -335,49 +354,64 @@ export function useFoundFiles(
       });
     };
     const ask = async () => {
+      asks.current.sent += 1;
+      const mine = asks.current.sent;
       try {
-        const response = await getClient().request({
+        const client = getClient();
+        const response = await client.request({
           type: "fs_find_files",
           host,
           workspace,
           query: needle,
           limit: FIND_LIMIT,
+          ...(client.searchDetails ? { progressive: true } : {}),
         });
         if (response.type !== "fs_files") {
           throw new Error(i18n.t("composer:menu.errors.unexpected"));
         }
-        answer((current, newest) => {
-          const files = gather(current.files, needle, response);
+        // Part of the list: a file that is not in it may still turn up.
+        const more = response.truncated || response.scanning === true;
+        answer(mine, (current, newest) => {
+          const files = gather(current.files, needle, { paths: response.paths, truncated: more });
           if (!isRetired(key)) setBounded(lastFound, key, files, WORKSPACE_INDEXES_MAX);
           if (!newest) return { ...current, files };
           return {
             key,
             files,
             answered: needle,
-            complete: response.truncated ? null : needle,
+            complete: more ? null : needle,
             truncated: response.truncated,
             error: null,
             revision,
+            scans: !response.scanning ? 0 : current.answered === needle ? current.scans + 1 : 1,
           };
         });
       } catch (cause) {
         const error =
           cause instanceof Error ? cause.message : i18n.t("composer:menu.errors.unreadable");
-        answer((current, newest) =>
+        answer(mine, (current, newest) =>
           newest
-            ? { ...current, answered: needle, complete: null, truncated: false, error, revision }
+            ? {
+                ...current,
+                answered: needle,
+                complete: null,
+                truncated: false,
+                error,
+                revision,
+                scans: 0,
+              }
             : current,
         );
       }
     };
-    const timer = setTimeout(() => void ask(), first ? 0 : FIND_DEBOUNCE_MS);
+    const timer = setTimeout(() => void ask(), pause ?? (first ? 0 : FIND_DEBOUNCE_MS));
     return () => clearTimeout(timer);
-  }, [enabled, host, workspace, key, needle, current, first, revision]);
+  }, [enabled, host, workspace, key, needle, current, first, revision, pause, scans]);
 
   return {
     files: found.files,
     truncated: settled && !local && found.truncated,
-    loading: enabled && !settled,
+    loading: enabled && (!settled || scanning),
     error: settled && !local ? found.error : null,
   };
 }

@@ -31,12 +31,13 @@ import {
 import { isHtmlPath } from "@/features/preview/htmlPreview";
 import type { FileEntry, FsListing, FsTurnChanges, GitFileStatus, HostId, ProtoError } from "@/gen";
 import { useKeptScroll } from "@/hooks/use-kept-scroll";
+import { useLatest } from "@/hooks/use-latest";
 import { toProtoError } from "@/lib/client/errors";
 import { workspaceChanges } from "@/lib/client/fsChanges";
 import { retainWorkspaceWatch } from "@/lib/client/fsWatch";
 import { useWorkspaceUpdates } from "@/lib/client/useWorkspaceUpdates";
 import { nextListingId } from "@/lib/client/workspaceUpdates";
-import { rankFilePaths, splitPath } from "@/lib/composerMenu";
+import { keepPlaces, rankFilePaths, splitPath } from "@/lib/composerMenu";
 import { formatNumber } from "@/lib/i18n";
 import { fold } from "@/lib/palette";
 import {
@@ -721,16 +722,42 @@ function WorkspaceTree({
   // folders that are open here.
   const finds = daemonFindsFiles();
   const found = useFoundFiles({ host, workspace }, finds && needle !== "", query, revision);
+  /** The matches on screen as the person began to choose while more came in. */
+  const [held, setHeld] = useState<{ needle: string; paths: string[] } | null>(null);
+  const holding = held?.needle === needle ? held.paths : null;
   const matches = useMemo(() => {
     if (!needle) return null;
     if (finds) {
-      return rankFilePaths(found.files, needle, FIND_LIMIT, fold).map((path) => ({
+      const ranked = rankFilePaths(found.files, needle, FIND_LIMIT, fold);
+      // A file that is gone leaves once the whole list is in.
+      const listed = new Set(found.files);
+      const stay = holding?.filter((path) => found.loading || listed.has(path));
+      const paths = stay ? keepPlaces(stay, ranked, FIND_LIMIT) : ranked;
+      return paths.map((path) => ({
         entry: known.get(path) ?? fileEntry(path),
         depth: 0,
       }));
     }
     return flatten(listings, expanded).filter((row) => fold(row.entry.path).includes(needle));
-  }, [listings, expanded, needle, finds, found.files, known]);
+  }, [listings, expanded, needle, finds, found.files, known, holding, found.loading]);
+  // The row under the pointer or the focus stays where it is (ADR-325).
+  const choosing = useLatest(() => {
+    if (!finds || !found.loading || holding || !matches || matches.length === 0) return;
+    setHeld({ needle, paths: matches.map((row) => row.entry.path) });
+  });
+  useEffect(() => {
+    const element = body.current;
+    if (!element) return;
+    const hold = () => choosing.current();
+    element.addEventListener("pointermove", hold, { passive: true });
+    element.addEventListener("pointerdown", hold, { passive: true });
+    element.addEventListener("focusin", hold);
+    return () => {
+      element.removeEventListener("pointermove", hold);
+      element.removeEventListener("pointerdown", hold);
+      element.removeEventListener("focusin", hold);
+    };
+  }, []);
   const searching = finds && needle !== "" && matches?.length === 0;
   const empty = matches ? matches.length === 0 : (listings[""]?.entries.length ?? 0) === 0;
 
