@@ -13,32 +13,14 @@
 import { useSyncExternalStore } from "react";
 
 import type { Attachment } from "@/gen";
-import { type ComposerReference, parseReferences } from "@/lib/composerReferences";
-import { type DraftChoices, installDraftFlushHandlers } from "@/lib/drafts";
-import { parsePullStart, samePullStart } from "@/lib/pullStart";
+import { parseReferences } from "@/lib/composerReferences";
+import { installDraftFlushHandlers } from "@/lib/drafts";
+import { parsePullStart } from "@/lib/pullStart";
 import { isRuntimeMode } from "@/lib/runtimeMode";
 import { setFreeingSpares } from "@/lib/spareBytes";
+import { type Draft, isOccupied, STASH_KEY_PREFIX } from "./draftContents";
 
-/**
- * A whole draft, wherever it is (ADR-270). Its parts are about each other, so
- * whatever moves one moves all of them. Only new-thread drafts carry choices.
- */
-export type Draft = DraftChoices & {
-  text: string;
-  attachments: Attachment[];
-  references: ComposerReference[];
-  /** Who waits for it, while it is under way: a share gives up its copy only then. */
-  receipt?: DraftReceipt;
-};
-
-export type DraftReceipt = {
-  /** Its words are safe. */
-  words: () => void;
-  /** Its files go in this tray, as the items they were: whoever waits for one still does. */
-  unpack: (trayKey: string) => void;
-  /** All of it is safe: storage or the daemon has it. */
-  safe: () => void;
-};
+export { type Draft, type DraftReceipt, isOccupied, stashKey } from "./draftContents";
 
 export type PromptStash = Draft & {
   /** When it was stashed, milliseconds since the epoch. */
@@ -46,32 +28,11 @@ export type PromptStash = Draft & {
 };
 
 /**
- * Whether a draft is there, for every path that brings another one. `next` is
- * that other one: the pull request alone that it is about too is no draft
- * beside it, since `next` says all of it.
- */
-export function isOccupied(
-  draft: Omit<Draft, "attachments" | "references"> & {
-    attachments: readonly unknown[];
-    references: readonly unknown[];
-  },
-  next?: DraftChoices,
-): boolean {
-  return (
-    draft.text.trim().length > 0 ||
-    draft.attachments.length > 0 ||
-    draft.references.length > 0 ||
-    (draft.pull !== undefined && !samePullStart(draft.pull, next?.pull))
-  );
-}
-
-/**
  * How many prompts a person can put aside in one draft. A stash past this is
  * refused (and the composer says so) rather than dropping the oldest.
  */
 export const MAX_STASHES = 20;
 
-const PREFIX = "rein.prompt-stash.v1.";
 const NONE: readonly PromptStash[] = Object.freeze([]);
 const listeners = new Map<string, Set<() => void>>();
 /** The last parse of each key, so a render sees the same array until it changes. */
@@ -81,10 +42,6 @@ const parsed = new Map<
 >();
 /** What {@link keepStash} has and storage does not take, after the stored ones. */
 const heldBack = new Map<string, readonly PromptStash[]>();
-
-export function stashKey(scope: "thread" | "new-thread", host: string, target: string): string {
-  return `${PREFIX}${scope}.${encodeURIComponent(host)}.${encodeURIComponent(target)}`;
-}
 
 function storage(): Storage | null {
   try {
@@ -283,7 +240,7 @@ if (typeof window !== "undefined") {
     },
   );
   window.addEventListener("storage", (event) => {
-    if (!event.key?.startsWith(PREFIX)) return;
+    if (!event.key?.startsWith(STASH_KEY_PREFIX)) return;
     for (const listener of listeners.get(event.key) ?? []) listener();
   });
 }

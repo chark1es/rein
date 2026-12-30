@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
+import { pendingMcpApprovals, useMcp } from "@/features/mcp/inventory";
 import type { McpShareApproval } from "@/gen";
 
 /** The longest delay `setTimeout` keeps; a longer one fires at once. */
