@@ -22087,15 +22087,17 @@ That accident was also the only thing that kept the tab current.
    (`showsListed`), wherever the diff came from: the version it was made from has to be the listed one. A diff
    that names none is shown and not reverted by. With an older daemon the version it was asked for stands in. While
    they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
-   and "Revert all" leaves it out and counts it. A first load,
-   or a reload after a revert, still switches Revert off until it lands.
+   and "Revert all" leaves it out and counts it. A file over the read limit is never shown: its one readable
+   side would look like the whole change. The panel says so and draws no line, and Revert leaves the file as it
+   is, from the IDE as well. A first load, or a reload after a revert, still switches Revert off until it lands.
 5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
    IDE (`diffPages.ts`).
 6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes
    tab and the thread's change-set card. The key holds the etags the list named, but the daemon compares
    with the file as it is when it reads, so an entry is only something to show: the tab reads its files
-   again behind it, and Revert never uses one. The card trusts one only when no turn ran while it was read.
+   again behind it, and Revert never uses one. The card trusts one only when it names the listed version, or,
+   with an older daemon, when no turn ran while it was read.
 7. **The Files tab watches its workspace while it is on screen.** A change reads the open folder it is in,
    300 ms apart at the least and three folders at a time; a closed folder is forgotten and read when it
    opens. The last six workspaces' trees are kept in memory, shown at once and read again behind.

@@ -259,8 +259,8 @@
       "fileDeletes": "This turn created the file, so reverting deletes it.",
       "allDeletes_one": "{{count, number}} of them was created in this turn and is deleted.",
       "allDeletes_other": "{{count, number}} of them were created in this turn and are deleted.",
-      "leavesMoved_one": "{{count, number}} file is left out: its diff shows another version of it than this list.",
-      "leavesMoved_other": "{{count, number}} files are left out: their diffs show other versions of them than this list.",
+      "leavesMoved_one": "{{count, number}} file is left out: its listed version isn’t shown here.",
+      "leavesMoved_other": "{{count, number}} files are left out: their listed versions aren’t shown here.",
       "headNote": "Comparing with HEAD changes only the view: Revert still restores each file to how it was before this turn.",
       "keepsLater": "A file that changed after this list loaded is left alone.",
       "discardsLater": "That also discards every edit made to these files since then and already in this list, including later turns’ and your own."
@@ -277,6 +277,7 @@
       "notWritten": "The daemon did not write the file.",
       "conflict": "The file changed after the diff loaded. Reload and try again.",
       "alreadyGone": "The file is already gone.",
+      "tooLarge": "The file is too large to show, so it was left as it is.",
       "noSnapshot": "rein did not keep this file's state from before the turn, so it was left alone.",
       "stalePlan": "The computer disconnected or this turn was removed. Reopen Changes and select a turn.",
       "unknownBase": "rein on that computer is too old to tell whether this turn created the file, so it was left alone. Update rein there to revert it."
@@ -307,6 +308,7 @@
       "close": "Close changes and subagents"
     },
     "cannotRevert": {
+      "tooLarge": "This file is too large to show, so Revert can’t tell you what it would discard. Restore it with git or in an editor.",
       "moved": "The diff shown here and this list are of different versions of the file. Revert waits until both show the same one.",
       "update": "Update rein on this computer to revert files from here.",
       "noCopy": "rein has no copy of this file from before the turn, so Revert can’t undo it. Files a turn created can be reverted only with Labs › Rewind files with Edit from here, in a rein worktree.",
