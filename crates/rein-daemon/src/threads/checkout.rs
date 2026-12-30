@@ -948,8 +948,8 @@ impl Inner {
         if let Some(told) = self.worktree_restored.get() {
             told(thread_id.clone(), checkout.clone());
         }
-        // Once accepted, the checkout belongs to the thread. Stop can
-        // still end the automatic setup without deleting the folder.
+        // Also after a Stop during the checkout: the folder is back, and nothing
+        // would run its setup later.
         if let Some(hook) = self
             .worktree_hook
             .get()
@@ -958,13 +958,7 @@ impl Inner {
             let (inner, hook) = (Arc::clone(self), Arc::clone(hook));
             let target = target.recorded(&checkout);
             tokio::spawn(async move {
-                if let Some(stop) = stop {
-                    inner
-                        .run_new_setups(hook, Some(target), Vec::new(), &thread_id, None, stop)
-                        .await;
-                } else {
-                    inner.run_worktree_setup(hook, &target, &thread_id).await;
-                }
+                inner.run_worktree_setup(hook, &target, &thread_id).await;
             });
         }
         Ok(())
@@ -1136,8 +1130,7 @@ impl Inner {
         own: Option<Target>,
         others: Vec<std::path::PathBuf>,
         thread_id: &ThreadId,
-        first_turn: Option<SetupHold>,
-        stop: SetupStop,
+        first_turn: SetupHold,
     ) {
         let mut worktrees = Vec::with_capacity(others.len() + 1);
         if let Some(target) = own {
@@ -1152,7 +1145,7 @@ impl Inner {
             }
         }
         worktrees.extend(others);
-        hook.worktrees_created(thread_id, worktrees, first_turn, stop)
+        hook.worktrees_created(thread_id, worktrees, first_turn)
             .await;
     }
 

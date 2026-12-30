@@ -2882,6 +2882,10 @@ mod tests {
         let url = format!("file://{}", origin.display());
         let path = root.join("rein/api");
         half_clone(&path, &url);
+        // The daemon went while objects still arrived.
+        let packs = path.join(".git/objects/pack");
+        std::fs::create_dir_all(&packs).unwrap();
+        std::fs::write(packs.join("tmp_pack_Ab12cD"), "half a pack").unwrap();
         service(data.path(), home.path()).note_unfinished(Unfinished {
             checked_out: false,
             owner: "cln_fixture".into(),
@@ -2958,6 +2962,7 @@ mod tests {
         );
         for (name, bytes) in [
             ("notes", "mine"),
+            ("objects/pack/notes", "mine"),
             ("hooks/pre-commit.sample", "my hook"),
             ("info/exclude", "my exclusions"),
             ("HEAD", "ref: refs/heads/mine\n"),

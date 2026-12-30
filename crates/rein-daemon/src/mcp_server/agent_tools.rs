@@ -2121,7 +2121,9 @@ impl rein_harness::PrivateQuestions for NativeCard {
         let fields: Vec<_> = questions.iter().enumerate().map(|(i, question)| {
             json!({"name":format!("q{i}"),"label":question.chars().take(120).collect::<String>(),"secret":true})
         }).collect();
-        let args = json!({"label":"Codex","reason":questions.join("\n"),"fields":fields});
+        // Each field names its own question. The card refuses a longer reason.
+        let reason: String = questions.join("\n").chars().take(1000).collect();
+        let args = json!({"label":"Codex","reason":reason,"fields":fields});
         let ask = provider.request_secret(self.thread.clone(), &args, &context);
         tokio::pin!(ask);
         let response = tokio::select! {

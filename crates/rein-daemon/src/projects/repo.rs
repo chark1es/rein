@@ -66,7 +66,7 @@ pub(super) fn checkout_key(url: &str) -> Option<String> {
         login
     };
     // Keep the conventional forge transport interchangeable with HTTPS.
-    if login.is_empty() || login == "git" {
+    if matches!(login, "" | "git" | "gitea" | "forgejo" | "gogs") {
         return Some(key);
     }
     let tag = blake3::hash(login.as_bytes()).to_hex();

@@ -287,8 +287,7 @@ pub trait SettleHook: Send + Sync {
     async fn settled_now(self: Arc<Self>, _thread_id: &ThreadId) {}
 }
 
-/// Stops only worktree preparation owned by this turn. Finishing the
-/// turn normally leaves asynchronous project actions running.
+/// Stops only a checkout that this turn brings back.
 #[derive(Clone, Debug)]
 pub struct SetupStop(tokio::sync::watch::Sender<bool>);
 
@@ -311,20 +310,16 @@ pub trait WorktreeHook: Send + Sync {
     /// own task; the thread's first turn does not wait for it.
     async fn worktree_created(self: Arc<Self>, thread_id: &ThreadId, worktree: &Path);
 
-    /// The thread got new or restored worktrees. A new thread waits until
-    /// the first-turn hold is dropped. Its Stop ends this setup (ADR-280).
+    /// The new thread `thread_id` got `worktrees`, and its first turn waits
+    /// until `first_turn` is dropped (ADR-280).
     async fn worktrees_created(
         self: Arc<Self>,
         thread_id: &ThreadId,
         worktrees: Vec<std::path::PathBuf>,
-        first_turn: Option<SetupHold>,
-        stop: SetupStop,
+        first_turn: SetupHold,
     ) {
         drop(first_turn);
         for worktree in worktrees {
-            if stop.stopped() {
-                break;
-            }
             Arc::clone(&self)
                 .worktree_created(thread_id, &worktree)
                 .await;
@@ -11567,19 +11562,11 @@ impl ThreadManager {
             // Taken before the session starts below, so a blocking step
             // (ADR-280) can never lose the race to it.
             let first_turn = self.inner.setup_gates.hold(&thread_id);
-            let stop = dispatch.setup_stop();
             let inner = Arc::clone(&self.inner);
             tokio::spawn(async move {
                 // Each repository's own setup, one after the other.
                 inner
-                    .run_new_setups(
-                        hook,
-                        new_worktree,
-                        other_worktrees,
-                        &thread_id,
-                        Some(first_turn),
-                        stop,
-                    )
+                    .run_new_setups(hook, new_worktree, other_worktrees, &thread_id, first_turn)
                     .await;
             });
         }

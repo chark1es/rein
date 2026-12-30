@@ -43,6 +43,20 @@ impl ProjectService {
 // reading them, including when a custom template is in use.
 type Layout = BTreeMap<PathBuf, Option<Vec<u8>>>;
 
+/// A file that Git writes in `objects/pack` while it receives a repository.
+fn downloaded(name: &str) -> bool {
+    ["tmp_pack_", "tmp_idx_", "tmp_rev_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || name
+            .strip_prefix("pack-")
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(hash, kind)| {
+                hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    && matches!(kind, "pack" | "idx" | "rev" | "keep")
+            })
+}
+
 fn layout(root: &Path) -> Option<Layout> {
     let mut entries = Layout::new();
     let mut dirs = vec![PathBuf::new()];
@@ -64,6 +78,14 @@ fn layout(root: &Path) -> Option<Layout> {
                 return None;
             }
             let kind = child.file_type().ok()?;
+            // What a download that was cut off leaves. Without a ref
+            // nothing can point into it, and nobody edits it by hand.
+            if kind.is_file()
+                && dir == Path::new("objects/pack")
+                && child.file_name().to_str().is_some_and(downloaded)
+            {
+                continue;
+            }
             #[cfg(unix)]
             if kind.is_file() {
                 use std::os::unix::fs::MetadataExt;
