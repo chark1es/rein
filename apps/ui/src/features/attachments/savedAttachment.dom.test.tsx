@@ -6,12 +6,7 @@ import type { Attachment } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import { memoryBackend } from "@/lib/store/cache/backend";
 import { ImageCache } from "@/lib/store/cache/imageCache";
-import {
-  replaceSavedImages,
-  savedThreadsEpoch,
-  saveImage,
-  setImageHost,
-} from "@/lib/store/cache/instance";
+import { replaceSavedImages, saveImage, setImageHost } from "@/lib/store/cache/instance";
 import { savedLogFrom } from "@/lib/store/cache/threadCache";
 import { createThreadLog, type StreamTurn } from "@/lib/store/projection";
 
@@ -66,11 +61,7 @@ describe("images of a thread shown from its saved copy (ADR-297)", () => {
 
   it("draws one this device kept, and asks the computer for nothing", async () => {
     const image = { hostKey: HOST, id: photo.id, thumbnail: true };
-    await saveImage(
-      image,
-      { bytes: new Uint8Array([1, 2, 3]), mime: "image/png" },
-      savedThreadsEpoch(image),
-    );
+    await saveImage(image, { bytes: new Uint8Array([1, 2, 3]), mime: "image/png" });
     render(<MessageAttachments attachments={savedCopy([photo])} />);
     expect((await screen.findByRole("img", { name: "photo.png" })).getAttribute("src")).toBe(
       "blob:kept",

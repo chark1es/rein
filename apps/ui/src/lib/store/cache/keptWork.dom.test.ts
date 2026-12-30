@@ -122,6 +122,40 @@ describe("work kept on this device", () => {
     await vi.waitFor(() => expect(two.kept.holds(gone, ["a"])).toBe(false));
   });
 
+  it("takes the threads and images with it, which another window does not save again", async () => {
+    const list = {
+      hostKey: "journal:a",
+      journalId: "a",
+      machineId: "m_1",
+      cursor: 1,
+      threads: [],
+      threadSeqs: {},
+      hosts: [],
+      localHostId: null,
+    };
+    const picture = { bytes: new Uint8Array(3), mime: "image/png" };
+    const one = await openPage();
+    const two = await openPage();
+    one.reachSaved("machine:m_1", "journal:a");
+    const pass = two.reachSaved("machine:m_1", "journal:a");
+    if (!pass) throw new Error("nothing may be saved");
+    const image = { hostKey: "journal:a", id: "img", thumbnail: false };
+    // Its look for images left behind is over.
+    await one.loadSavedImage(image);
+    const downloading = two.savedImagePass("journal:a");
+    await downloading?.();
+    await two.savedThreads()?.saveHost("machine:m_1", list, pass);
+    await two.saveImage(image, picture);
+    expect(await one.loadSavedImage(image)).not.toBeNull();
+
+    await one.forgetSavedTarget("machine:m_1");
+    expect(await two.savedThreads()?.saveHost("machine:m_1", list, pass)).toBe(false);
+    await two.saveImage(image, picture, downloading);
+    await two.saveImage(image, picture);
+    expect(await one.savedThreads()?.loadHost("journal:a")).toBeNull();
+    expect(await one.loadSavedImage(image)).toBeNull();
+  });
+
   it("goes with a daemon known only by its journal, once the person removed it", async () => {
     const page = await openPage();
     const owner = await page.reach("journal:a");

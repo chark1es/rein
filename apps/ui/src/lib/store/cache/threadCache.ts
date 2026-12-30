@@ -21,7 +21,7 @@ import type { Attachment, HostSummary, ThreadId, ThreadSummary } from "@/gen";
 
 import type { StreamTurn, ThreadLog, TurnItem } from "../projection";
 import type { CacheBackend, CacheRow } from "./backend";
-import { Fence, isGeneration } from "./fence";
+import { allows, Fence, type Generations, isGeneration, type Pass, passOf } from "./fence";
 import { redactSecrets } from "./redact";
 
 export const CACHE_LIMITS = {
@@ -443,7 +443,12 @@ export class ThreadCache {
    * beside them goes too (`imageCache.ts`).
    */
   onHostGone: ((hostKey: string) => Promise<void>) | null = null;
-  /** Every row is written through it, so no tab writes over a sign-out. */
+  /**
+   * Told the names of each computer that was forgotten, not only let go for its
+   * age or for room: nothing may be written for them any more by an older pass.
+   */
+  onForgotten: ((names: readonly string[]) => Promise<void>) | null = null;
+  /** Everything that is saved goes through it, so no tab writes over a forget. */
   private readonly fence: Fence;
 
   constructor(
@@ -462,6 +467,27 @@ export class ThreadCache {
     const next = this.queue.then(run, run);
     this.queue = next.catch(() => undefined);
     return next;
+  }
+
+  /**
+   * A hello named the host `target` reached. Returns the pass every save for it
+   * needs. The pointer is written now: whichever tab forgets the target then
+   * knows its host, also before the first list is saved.
+   */
+  reach(target: string | null, hostKey: string): Pass {
+    const names = target === null ? [hostKey] : [hostKey, target];
+    return passOf(() =>
+      this.serial(async () => {
+        const generations = await this.fence.take(names);
+        if (target === null) return generations;
+        const pointer = await this.backend.get<TargetRow>("targets", target);
+        if (pointer?.hostKey !== hostKey) {
+          const row: TargetRow = { key: target, hostKey };
+          await this.fence.write([{ store: "targets", row }], generations);
+        }
+        return generations;
+      }),
+    );
   }
 
   /**
@@ -526,20 +552,28 @@ export class ThreadCache {
     });
   }
 
+  /** Changes the row of a host that is still saved: a use, or logs that went. */
   private writeHost(row: HostRow): Promise<boolean> {
-    return this.fence.write([{ store: "hosts", row }]);
+    return this.backend.change("hosts", (hosts) =>
+      hosts.some(({ key }) => key === row.key) ? { put: [{ store: "hosts", row }] } : null,
+    );
   }
 
-  /** Saves a host's thread list and cursor, and points `target` at it. */
+  /** Whether a save by `pass` could land now. */
+  private async stands(pass: Pass): Promise<boolean> {
+    return allows(await this.backend.getAll("targets"), await pass());
+  }
+
+  /**
+   * Saves a host's thread list and cursor, and points `target` at it. False
+   * when the computer was forgotten since `pass` was taken ({@link reach}).
+   */
   saveHost(
     target: string | null,
     snapshot: HostSnapshot,
-    stillWanted: () => boolean = () => true,
-  ): Promise<void> {
-    return this.serial(async () => {
-      // Checked when the write runs, not when it was asked for: a forget
-      // queued in between wins.
-      if (!stillWanted()) return;
+    pass: Pass = this.reach(target, snapshot.hostKey),
+  ): Promise<boolean> {
+    return this.withPass(pass, async (generations) => {
       const { list, bytes: listBytes } = this.listWithin(snapshot);
       const existing = await this.backend.get<HostRow>("hosts", snapshot.hostKey);
       const now = this.now();
@@ -554,13 +588,26 @@ export class ThreadCache {
         logs: existing?.logs ?? {},
       };
       const pointer: TargetRow | null = target ? { key: target, hostKey: snapshot.hostKey } : null;
-      const wrote = await this.fence.write([
-        { store: "lists", row: list },
-        { store: "hosts", row: host },
-        ...(pointer ? [{ store: "targets" as const, row: pointer }] : []),
-      ]);
+      const wrote = await this.fence.write(
+        [
+          { store: "lists", row: list },
+          { store: "hosts", row: host },
+          ...(pointer ? [{ store: "targets" as const, row: pointer }] : []),
+        ],
+        generations,
+      );
       if (wrote) await this.evict();
+      return wrote;
     });
+  }
+
+  /** Runs a save once its pass is known. Before its turn: the pass may need one of its own. */
+  private async withPass(
+    pass: Pass,
+    save: (generations: Generations) => Promise<boolean>,
+  ): Promise<boolean> {
+    const generations = await pass();
+    return this.serial(() => save(generations));
   }
 
   /**
@@ -570,14 +617,14 @@ export class ThreadCache {
   saveCursor(
     hostKey: string,
     cursor: number,
-    stillWanted: () => boolean = () => true,
-  ): Promise<void> {
-    return this.serial(async () => {
-      if (!stillWanted()) return;
+    pass: Pass = this.reach(null, hostKey),
+  ): Promise<boolean> {
+    return this.withPass(pass, async (generations) => {
       const row = await this.backend.get<HostRow>("hosts", hostKey);
-      if (!row) return;
+      if (!row) return this.stands(pass);
       const now = this.now();
-      await this.writeHost({ ...row, cursor, savedAt: now, usedAt: now });
+      const host: HostRow = { ...row, cursor, savedAt: now, usedAt: now };
+      return this.fence.write([{ store: "hosts", row: host }], generations);
     });
   }
 
@@ -588,12 +635,11 @@ export class ThreadCache {
   saveLogs(
     hostKey: string,
     logs: ReadonlyArray<{ threadId: ThreadId; log: ThreadLog }>,
-    stillWanted: () => boolean = () => true,
-  ) {
-    return this.serial(async () => {
-      if (!stillWanted()) return;
+    pass: Pass = this.reach(null, hostKey),
+  ): Promise<boolean> {
+    return this.withPass(pass, async (generations) => {
       const row = await this.backend.get<HostRow>("hosts", hostKey);
-      if (!row) return;
+      if (!row) return this.stands(pass);
       const now = this.now();
       const entries = { ...row.logs };
       const rows: LogRow[] = [];
@@ -609,13 +655,17 @@ export class ThreadCache {
         entries[threadId] = { bytes: saved.bytes, savedAt: now, usedAt: now };
       }
       const host: HostRow = { ...row, logs: entries };
-      const wrote = await this.fence.write([
-        ...rows.map((each) => ({ store: "logs" as const, row: each })),
-        { store: "hosts", row: host },
-      ]);
-      if (!wrote) return;
+      const wrote = await this.fence.write(
+        [
+          ...rows.map((each) => ({ store: "logs" as const, row: each })),
+          { store: "hosts", row: host },
+        ],
+        generations,
+      );
+      if (!wrote) return false;
       for (const key of gone) await this.backend.delete("logs", key);
       await this.evict();
+      return true;
     });
   }
 
@@ -671,23 +721,44 @@ export class ThreadCache {
   /** Forgets one host and every target that points at it. */
   clearHost(hostKey: string): Promise<void> {
     return this.serial(async () => {
-      const row = await this.backend.get<HostRow>("hosts", hostKey);
-      if (row) await this.dropHost(row);
-      else await this.onHostGone?.(hostKey);
-      await this.dropTargets((pointer) => pointer.hostKey === hostKey);
+      await this.forget(() => [hostKey]);
     });
   }
 
-  /** Forgets whatever `target` points at, and the pointer. */
-  clearTarget(target: string): Promise<void> {
-    return this.serial(async () => {
-      const pointer = await this.backend.get<TargetRow>("targets", target);
-      await this.backend.delete("targets", target);
-      if (!pointer) return;
-      const row = await this.backend.get<HostRow>("hosts", pointer.hostKey);
-      if (row) await this.dropHost(row);
-      await this.dropTargets((other) => other.hostKey === pointer.hostKey);
+  /**
+   * Forgets `target` and the host it points at, in every tab. Returns all the
+   * names that went: a host can be named like a target.
+   */
+  clearTarget(target: string): Promise<string[]> {
+    return this.serial(() =>
+      this.forget((pointers) => [
+        ...this.fence.namesWith(target),
+        ...pointers.filter(({ key }) => key === target).map(({ hostKey }) => hostKey),
+      ]),
+    );
+  }
+
+  /**
+   * Forgets the targets and hosts `pick` names of the pointers, and whatever
+   * points at such a host.
+   */
+  private async forget(pick: (pointers: readonly TargetRow[]) => string[]): Promise<string[]> {
+    let names: string[] = [];
+    await this.fence.forget((rows) => {
+      const pointers = rows.filter((row) => !isGeneration(row)) as TargetRow[];
+      names = [...new Set(pick(pointers))];
+      const going = pointers.filter(
+        ({ key, hostKey }) => names.includes(key) || names.includes(hostKey),
+      );
+      return { names, drop: going.map(({ key }) => ({ store: "targets", key })) };
     });
+    if (names.length === 0) return [];
+    await this.onForgotten?.(names);
+    for (const name of names) {
+      const row = await this.backend.get<HostRow>("hosts", name);
+      if (row) await this.dropHost(row);
+    }
+    return names;
   }
 
   /**
@@ -699,44 +770,48 @@ export class ThreadCache {
    * own forget paths and the age and size limits. A host another target still
    * points at stays.
    */
-  keepMachines(
-    keep: ReadonlySet<string>,
-    onGone?: (hostKeys: ReadonlySet<string>) => void,
-  ): Promise<void> {
-    return this.leaveTargets(
-      (target) => target.startsWith("machine:") && !keep.has(target.slice("machine:".length)),
-      onGone,
-    );
+  keepMachines(keep: ReadonlySet<string>): Promise<void> {
+    const leaves = (target: string) =>
+      target.startsWith("machine:") && !keep.has(target.slice("machine:".length));
+    return this.serial(async () => {
+      await this.forget((pointers) => {
+        const leaving = [
+          ...pointers.map(({ key }) => key),
+          // Reached by this tab and forgotten by another one already.
+          ...this.fence.known(),
+        ].filter(leaves);
+        const staying = new Set(
+          pointers.filter(({ key }) => !leaves(key)).map(({ hostKey }) => hostKey),
+        );
+        const reached = leaving.flatMap((target) => [
+          target,
+          ...this.fence.namesWith(target),
+          ...pointers.filter(({ key }) => key === target).map(({ hostKey }) => hostKey),
+        ]);
+        return reached.filter((name) => !staying.has(name));
+      });
+    });
   }
 
   /**
-   * Forgets what was reached through the targets `leaves` picks, asked when
-   * the deletion runs. A host another target still points at stays.
+   * Deletes what was reached through the targets `leaves` picks, asked when the
+   * deletion runs. A host another target still points at stays. Nobody forgot
+   * these computers, so no generation is named: they are saved again as soon as
+   * they are used again.
    */
-  leaveTargets(
-    leaves: (target: string) => boolean,
-    onGone: (hostKeys: ReadonlySet<string>) => void = () => undefined,
-  ): Promise<void> {
+  leaveTargets(leaves: (target: string) => boolean): Promise<void> {
     return this.serial(async () => {
       const pointers = await this.targets();
-      const leaving = pointers.filter((pointer) => leaves(pointer.key));
-      const leavingKeys = new Set(leaving.map((pointer) => pointer.key));
-      const stillPointed = new Set(
-        pointers
-          .filter((pointer) => !leavingKeys.has(pointer.key))
-          .map((pointer) => pointer.hostKey),
+      const staying = new Set(
+        pointers.filter(({ key }) => !leaves(key)).map(({ hostKey }) => hostKey),
       );
-      const gone = new Set(
-        leaving.map((pointer) => pointer.hostKey).filter((hostKey) => !stillPointed.has(hostKey)),
-      );
-      // Told before anything is deleted, inside this write: a save queued
-      // behind it already sees the fence.
-      onGone(gone);
-      for (const hostKey of gone) {
-        const row = await this.backend.get<HostRow>("hosts", hostKey);
+      for (const { key, hostKey } of pointers.filter(({ key }) => leaves(key))) {
+        const row = staying.has(hostKey)
+          ? undefined
+          : await this.backend.get<HostRow>("hosts", hostKey);
         if (row) await this.dropHost(row);
+        await this.backend.delete("targets", key);
       }
-      await this.dropTargets((pointer) => leavingKeys.has(pointer.key));
     });
   }
 

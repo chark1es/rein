@@ -9,9 +9,8 @@ import {
   forgetRemovedMachines,
   forgetSavedTarget,
   forgetSavedThreads,
-  noteLiveIdentity,
+  reachSaved,
   replaceSavedThreads,
-  savedThreadsEpoch,
 } from "./instance";
 import { ThreadCache } from "./threadCache";
 
@@ -32,41 +31,44 @@ beforeEach(() => {
   replaceSavedThreads(cache);
 });
 
+/** A hello of a computer: leave to save it. */
+function reach(target: string, hostKey: string) {
+  const pass = reachSaved(target, hostKey);
+  if (!pass) throw new Error("nothing may be saved");
+  return pass;
+}
+
 describe("forgetSavedTarget", () => {
   it("forgets the host the live connection reached through it, even with no pointer saved yet", async () => {
     // Saved before any pointer was written (a fresh pairing's first session).
     await cache.saveHost(null, { ...host, hostKey: "journal:jrn_a" });
-    noteLiveIdentity({ target: "paired:key_a", hostKey: "journal:jrn_a" });
+    reachSaved("paired:key_a", "journal:jrn_a");
     await forgetSavedTarget("paired:key_a");
     expect(await cache.loadHost("journal:jrn_a")).toBeNull();
   });
 
   it("leaves the connected host alone when another target is forgotten", async () => {
     await cache.saveHost("machine:m_1", { ...host, hostKey: "journal:jrn_a" });
-    noteLiveIdentity({ target: "machine:m_1", hostKey: "journal:jrn_a" });
+    reachSaved("machine:m_1", "journal:jrn_a");
     await forgetSavedTarget("paired:key_b");
     expect(await cache.loadHost("journal:jrn_a")).not.toBeNull();
   });
 
-  it("starts a new epoch, so saves from before it are fenced", async () => {
-    const scope = { target: "machine:m_9" };
-    const before = savedThreadsEpoch(scope);
-    await forgetSavedTarget("machine:m_9");
-    expect(savedThreadsEpoch(scope)).toBeGreaterThan(before);
-  });
-
-  it("goes on saving every other computer", async () => {
-    const other = { target: "machine:m_2", hostKey: "journal:jrn_b" };
-    noteLiveIdentity({ target: "machine:m_1", hostKey: "journal:jrn_a" });
-    noteLiveIdentity(other);
-    const gone = savedThreadsEpoch({ hostKey: "journal:jrn_a" });
-    const kept = savedThreadsEpoch(other);
+  it("ends the pass of every save from before it, and no other computer's", async () => {
+    const first = { ...host, hostKey: "journal:jrn_a" };
+    const second = { ...host, hostKey: "journal:jrn_b" };
+    const gone = reach("machine:m_1", "journal:jrn_a");
+    const kept = reach("machine:m_2", "journal:jrn_b");
     await forgetSavedTarget("machine:m_1");
-    // By its host too, which is all an image being downloaded knows.
-    expect(savedThreadsEpoch({ hostKey: "journal:jrn_a" })).not.toBe(gone);
-    expect(savedThreadsEpoch(other)).toBe(kept);
+    expect(await cache.saveHost("machine:m_1", first, gone)).toBe(false);
+    expect(await cache.saveHost("machine:m_2", second, kept)).toBe(true);
+    expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+    // Added back, a hello gives a pass that holds.
+    const again = reach("machine:m_1", "journal:jrn_a");
+    expect(await cache.saveHost("machine:m_1", first, again)).toBe(true);
+
     await forgetSavedThreads();
-    expect(savedThreadsEpoch(other)).not.toBe(kept);
+    expect(await cache.saveHost("machine:m_2", second, kept)).toBe(false);
   });
 });
 
@@ -86,15 +88,16 @@ describe("a computer that refuses this device (ADR-297)", () => {
 
     endRefusals(() => true);
     noteRefusal("machine:m_1", about, longAgo());
-    const scope = { target: "machine:m_1", hostKey: "journal:jrn_a" };
-    const before = savedThreadsEpoch(scope);
+    const pass = reach("machine:m_1", "journal:jrn_a");
     await forgetLongRefused();
     expect(await cache.loadTarget("machine:m_1")).toBeNull();
     expect(await cache.loadHost("journal:jrn_a")).toBeNull();
-    expect(savedThreadsEpoch(scope)).not.toBe(before);
     expect(await cache.loadTarget("machine:m_2")).not.toBeNull();
     // It still refuses: nothing of it may be shown or kept.
     expect(keptDataAccess("machine:m_1")).toBe("delete");
+    // But nobody forgot it: once it is accepted, saving goes on by itself.
+    const saved = { ...host, hostKey: "journal:jrn_a" };
+    expect(await cache.saveHost("machine:m_1", saved, pass)).toBe(true);
   });
 
   it("keeps threads that another way in still reaches", async () => {
@@ -123,45 +126,32 @@ describe("a computer that refuses this device (ADR-297)", () => {
 });
 
 describe("forgetRemovedMachines", () => {
+  const saved = { ...host, hostKey: "journal:jrn_a", machineId: "m_1" };
+
   it("stops the still-connected session from writing a removed machine back", async () => {
-    await cache.saveHost("machine:m_1", { ...host, hostKey: "journal:jrn_a", machineId: "m_1" });
-    noteLiveIdentity({ target: "machine:m_1", hostKey: "journal:jrn_a" });
-    const scope = { target: "machine:m_1", hostKey: "journal:jrn_a" };
-    const epoch = savedThreadsEpoch(scope);
+    await cache.saveHost("machine:m_1", saved);
+    const pass = reach("machine:m_1", "journal:jrn_a");
     forgetRemovedMachines(["m_2"]);
-    // A save the live session queued right after: fenced when it runs.
-    await cache.saveHost(
-      "machine:m_1",
-      { ...host, hostKey: "journal:jrn_a", machineId: "m_1" },
-      () => epoch === savedThreadsEpoch(scope),
-    );
+    // A save the live session queued right after: refused when it runs.
+    expect(await cache.saveHost("machine:m_1", saved, pass)).toBe(false);
     expect(await cache.loadHost("journal:jrn_a")).toBeNull();
     expect(await cache.loadTarget("machine:m_1")).toBeNull();
   });
 
   it("never touches a paired daemon whose own account machine is not listed", async () => {
-    await cache.saveHost("paired:key_a", { ...host, hostKey: "journal:jrn_a", machineId: "m_1" });
-    noteLiveIdentity({ target: "paired:key_a", hostKey: "journal:jrn_a" });
-    const scope = { target: "paired:key_a", hostKey: "journal:jrn_a" };
-    const epoch = savedThreadsEpoch(scope);
+    await cache.saveHost("paired:key_a", saved);
+    const pass = reach("paired:key_a", "journal:jrn_a");
     forgetRemovedMachines([]);
-    await cache.saveHost(
-      "paired:key_a",
-      { ...host, hostKey: "journal:jrn_a", machineId: "m_1", cursor: 9 },
-      () => epoch === savedThreadsEpoch(scope),
-    );
-    expect(savedThreadsEpoch(scope)).toBe(epoch);
+    expect(await cache.saveHost("paired:key_a", { ...saved, cursor: 9 }, pass)).toBe(true);
     expect((await cache.loadHost("journal:jrn_a"))?.cursor).toBe(9);
   });
 
   it("keeps saving for a machine still in the account", async () => {
-    await cache.saveHost("machine:m_1", { ...host, hostKey: "journal:jrn_a", machineId: "m_1" });
-    noteLiveIdentity({ target: "machine:m_1", hostKey: "journal:jrn_a" });
-    const scope = { target: "machine:m_1", hostKey: "journal:jrn_a" };
-    const epoch = savedThreadsEpoch(scope);
+    await cache.saveHost("machine:m_1", saved);
+    const pass = reach("machine:m_1", "journal:jrn_a");
     forgetRemovedMachines(["m_1"]);
-    expect(savedThreadsEpoch(scope)).toBe(epoch);
-    expect(await cache.loadHost("journal:jrn_a")).not.toBeNull();
+    expect(await cache.saveHost("machine:m_1", { ...saved, cursor: 9 }, pass)).toBe(true);
+    expect((await cache.loadHost("journal:jrn_a"))?.cursor).toBe(9);
   });
 });
 

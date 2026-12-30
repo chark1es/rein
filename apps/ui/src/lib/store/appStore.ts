@@ -142,13 +142,13 @@ import {
   undoLatestThreadAction,
 } from "@/lib/threadUndo";
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
+import type { Pass } from "./cache/fence";
 import {
   forgetLongRefused,
   forgetSavedHost,
-  noteLiveIdentity,
+  reachSaved,
   replaceSavedThreads,
   savedThreads,
-  savedThreadsEpoch,
   setImageHost,
   signedOutElsewhere,
 } from "./cache/instance";
@@ -2818,9 +2818,9 @@ type BackgroundMachine = {
    * front (ADR-114).
    */
   reread: ThreadId[];
-  /** What was last written of it, and the forget epoch its saves belong to. */
+  /** What was last written of it, and leave to write more, from its last hello. */
   saved: SavedMarks;
-  savedEpoch: number;
+  savedPass: Pass | null;
 };
 
 /** The computers kept connected behind the one in front. */
@@ -3621,8 +3621,8 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     entry.listedBoot === info.daemonBootId;
   entry.ready = info;
   const scope = { target: cacheTargetFor(key), hostKey };
-  if (hostKey !== null) noteLiveIdentity({ target: scope.target, hostKey });
-  entry.savedEpoch = savedThreadsEpoch(scope);
+  entry.savedPass = passForSaves(key, scope.target, hostKey);
+  if (entry.saved.refused) entry.saved = newSavedMarks();
   noteWorkOf(key, scope.target, hostKey);
   if (!keepList) {
     entry.listed = false;
@@ -3701,7 +3701,6 @@ export function retryThreadList(key: MachineKey | null): void {
 async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
   const forBoot = background.get(key)?.ready?.daemonBootId ?? null;
   const scope = saveScopeOf(key);
-  const epoch = savedThreadsEpoch(scope);
   patchBackground(app, (slice) =>
     slice.threadsError ? { threadsError: null, loadingThreads: true } : null,
   );
@@ -3716,7 +3715,7 @@ async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
     if (response.type !== "threads") return;
     // Opened meanwhile: the list is still the one this computer waits for.
     if (app === client) applyFrontList(response, scope.hostKey, forBoot);
-    else applyBackgroundList(app, response, forBoot, epoch);
+    else applyBackgroundList(app, response, forBoot);
   } catch (error) {
     listFailed(app, error);
   }
@@ -3738,8 +3737,6 @@ function applyBackgroundList(
   app: ReinClient,
   response: ResponseOf<"list_threads">,
   forBoot: string | null,
-  /** The forget epoch it was asked in: a sign-out or a removal since then saves nothing. */
-  epoch?: number,
 ): boolean {
   if (response.type !== "threads") return false;
   const key = clientKeys.get(app);
@@ -3765,7 +3762,6 @@ function applyBackgroundList(
     lastSyncAt: Date.now(),
     savedData: null,
   }));
-  entry.savedEpoch = epoch ?? savedThreadsEpoch(saveScopeOf(key));
   refreshQueues(key);
   void saveBackground(key, entry);
   return true;
@@ -3787,7 +3783,7 @@ async function saveBackground(
   const slice = getState().elsewhere[key];
   if (!cache || !info || !slice || !entry.listed) return;
   const { target, hostKey } = saveScopeOf(key);
-  if (hostKey === null || entry.savedEpoch !== savedThreadsEpoch({ target, hostKey })) return;
+  if (hostKey === null || !entry.savedPass || signedOutElsewhere()) return;
   await writeSaved(
     cache,
     entry.saved,
@@ -3795,7 +3791,7 @@ async function saveBackground(
       target,
       hostKey,
       machineId: info.daemonMachineId ?? machineIdOf(key),
-      epoch: entry.savedEpoch,
+      pass: entry.savedPass,
       cursor: entry.client.cursor(),
       slice,
       warm: entry.warm,
@@ -3983,7 +3979,7 @@ export function keepMachine(key: MachineKey, info: { name: string }, make: () =>
     warm: [],
     reread: [],
     saved: newSavedMarks(),
-    savedEpoch: -1,
+    savedPass: null,
   });
   const current = getState();
   // Replies held for it since the start show on its own log (ADR-093).
@@ -4206,7 +4202,7 @@ export function focusMachine(
       warm,
       reread: [],
       saved: frontSaved,
-      savedEpoch: liveEpoch,
+      savedPass: livePass,
     });
     previous.setBackground(true);
   }
@@ -4313,10 +4309,9 @@ function adoptKeptSession(key: MachineKey, entry: BackgroundMachine): void {
   listedBootId = entry.listed ? entry.listedBoot : null;
   lastLiveHostKey = hostKey;
   liveTarget = cacheTargetKey;
-  if (hostKey !== null) noteLiveIdentity({ target: liveTarget, hostKey });
   liveMachineId = info.daemonMachineId ?? machineIdOf(key);
   // What was forgotten of it while it was in the back stays so.
-  liveEpoch = entry.savedEpoch;
+  livePass = entry.savedPass;
   listedHostKey = entry.listed ? hostKey : null;
   viewHostKey = entry.listed ? hostKey : saved;
 }
@@ -4565,8 +4560,8 @@ let liveMachineId: string | null = null;
  * active computer may already be another one (a switch writes it first).
  */
 let liveTarget: string | null = null;
-/** The forget epoch the live host was adopted in; a later forget stops its saves. */
-let liveEpoch = -1;
+/** Leave to save the live host, from its hello; a later forget ends it. */
+let livePass: Pass | null = null;
 /**
  * The saved host whose threads are on screen: the saved list's host, or the
  * live host once it sent its list. `null` when nothing identified is shown.
@@ -4609,6 +4604,8 @@ type SavedMarks = {
    * than `RUNNING_LOG_SAVE_MS`.
    */
   logAt: Map<ThreadId, number>;
+  /** The computer was forgotten since its hello; the next one starts anew. */
+  refused?: boolean;
 };
 
 function newSavedMarks(): SavedMarks {
@@ -4648,7 +4645,7 @@ function resetCacheSession(): void {
   liveHostKey = null;
   liveTarget = null;
   liveMachineId = null;
-  liveEpoch = -1;
+  livePass = null;
   listedHostKey = null;
   listedBootId = null;
   liveBootId = null;
@@ -4899,9 +4896,7 @@ function adoptLiveHost(info: ReadyInfo): void {
   // has a pin it did not have at boot.
   cacheTargetKey = cacheTarget();
   liveTarget = cacheTargetKey;
-  if (hostKey !== null) noteLiveIdentity({ target: liveTarget, hostKey });
   liveMachineId = info.daemonMachineId ?? (activeMachineId() || null);
-  liveEpoch = savedThreadsEpoch({ target: liveTarget, hostKey });
   const key = (client && clientKeys.get(client)) ?? getState().focus;
   noteWorkOf(key, liveTarget, hostKey);
   // The list on screen is this connection's only once it sends one.
@@ -4918,6 +4913,17 @@ function adoptLiveHost(info: ReadyInfo): void {
   if (hostKey?.startsWith("journal:") && viewHostKey === null && listedHostKey === null) {
     void showSavedHost(hostKey);
   }
+  livePass = passForSaves(key, liveTarget, hostKey);
+  if (frontSaved.refused) frontSaved = newSavedMarks();
+}
+
+/** Leave to save `key`'s threads, from this hello on; null when none are saved. */
+function passForSaves(
+  key: MachineKey | null,
+  target: string | null,
+  hostKey: string | null,
+): Pass | null {
+  return hostKey === null || !cacheFor(key) ? null : reachSaved(target, hostKey);
 }
 
 /** Shows `hostKey`'s saved list while the live one is on its way (rule A holds: hello named it). */
@@ -5072,9 +5078,7 @@ async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): P
   const hostKey = liveHostKey;
   const app = client;
   if (!cache || hostKey === null || app === null) return;
-  // Forgotten (signed out) since this host was reached: nothing it showed
-  // may be written back.
-  if (liveEpoch !== savedThreadsEpoch({ target: liveTarget, hostKey })) return;
+  if (!livePass || signedOutElsewhere()) return;
   // Only the daemon's own list, sent on this connection, is written: never
   // a saved list, and never rows left from another identity.
   if (listedHostKey !== hostKey) return;
@@ -5089,7 +5093,7 @@ async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): P
       target: liveTarget,
       hostKey,
       machineId: liveMachineId,
-      epoch: liveEpoch,
+      pass: livePass,
       cursor: app.cursor(),
       slice: getState(),
       warm: warmOnly,
@@ -5103,8 +5107,8 @@ type SavedView = {
   target: string | null;
   hostKey: string;
   machineId: string | null;
-  /** The forget epoch its host was adopted in: a later forget stops the write. */
-  epoch: number;
+  /** From its hello: a forget since then, in any tab, stops the write. */
+  pass: Pass;
   cursor: { journalId: string | null; seq: number };
   slice: MachineSlice;
   /** Threads read ahead and never opened. */
@@ -5115,9 +5119,10 @@ type SavedView = {
 async function writeSaved(
   cache: ThreadCache,
   marks: SavedMarks,
-  { target, hostKey, machineId, epoch, cursor, slice: state, warm }: SavedView,
+  { target, hostKey, machineId, pass, cursor, slice: state, warm }: SavedView,
   periodic: boolean,
 ): Promise<void> {
+  if (marks.refused) return;
   // Logs dropped some other way (a computer switched, a thread deleted) let
   // go of their mark here.
   for (const threadId of marks.logs.keys()) {
@@ -5128,9 +5133,7 @@ async function writeSaved(
   }
   if (state.savedData !== null || state.lastSyncAt === null) return;
   const pendingIds = new Set(state.pendingCreates.map((pending) => pending.tempId));
-  const writes: Array<Promise<void>> = [];
-  // Every write checks, when it runs, that no forget came in between.
-  const stillWanted = () => epoch === savedThreadsEpoch({ target, hostKey });
+  const writes: Array<Promise<boolean>> = [];
   // What the saved list is made of besides the threads; when none of it
   // changed, a moved cursor is all there is to write.
   const listParts = [
@@ -5148,7 +5151,7 @@ async function writeSaved(
     listParts.some((part, index) => part !== marks.listParts[index]);
   if (!listChanged && cursor.seq !== marks.cursor) {
     marks.cursor = cursor.seq;
-    writes.push(cache.saveCursor(hostKey, cursor.seq, stillWanted));
+    writes.push(cache.saveCursor(hostKey, cursor.seq, pass));
   } else if (listChanged) {
     marks.threads = state.threads;
     marks.listParts = listParts;
@@ -5168,7 +5171,7 @@ async function writeSaved(
           hosts: state.daemonHosts,
           localHostId: state.localHostId,
         },
-        stillWanted,
+        pass,
       ),
     );
   }
@@ -5195,9 +5198,10 @@ async function writeSaved(
     marks.logAt.set(threadId, now);
     logs.push({ threadId, log });
   }
-  if (logs.length > 0) writes.push(cache.saveLogs(hostKey, logs, stillWanted));
+  if (logs.length > 0) writes.push(cache.saveLogs(hostKey, logs, pass));
   try {
-    await Promise.all(writes);
+    // This computer was forgotten since its hello: nothing more is tried.
+    if ((await Promise.all(writes)).includes(false)) marks.refused = true;
   } catch {
     // A full or refused store keeps what it had; the next change tries again.
   }

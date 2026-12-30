@@ -26,14 +26,16 @@ import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } fro
 import { LOCAL_MACHINE, type MachineKey, sshIdOf } from "../machines";
 import { keptDataAccess, onRefusalsChange } from "../refusals";
 import { type CacheBackend, type CacheRow, indexedDbBackend, WORK } from "./backend";
-import { Fence, isGeneration } from "./fence";
+import { allows, Fence, isGeneration, type Pass, passOf } from "./fence";
 
 /** The daemon work belongs to, and until when it may be kept. */
 export type WorkOwner = {
   readonly hostKey: string;
   /** What its data is kept under, as a refusal names it: `machine:<id>`, `paired:<key>`, `local`. */
   readonly target: string;
-  /** False once this tab forgot that computer, or any tab signed out. */
+  /** Leave to write for it, from its hello: a forget since then, in any tab, ends it. */
+  readonly pass: Pass;
+  /** The same, as far as this tab knows without looking: for what a view shows. */
   readonly stillWanted: () => boolean;
 };
 type Whose = Pick<WorkOwner, "hostKey" | "target">;
@@ -80,9 +82,6 @@ const bothRows = ({ key }: CacheRow) => [
   { store: "work" as const, key },
   { store: "workIndex" as const, key },
 ];
-
-/** Every name of a computer whose generation stops a write for it. */
-const namesOf = ({ hostKey, target }: Whose) => [hostKey, target];
 
 const isExpired = (row: IndexRow) => Date.now() - row.updatedAt > DRAFT_MAX_AGE_MS;
 
@@ -219,11 +218,11 @@ export function noteWorkOwner(
   const owner: WorkOwner = {
     hostKey,
     target,
+    // Read now: a computer forgotten from here on must stop what comes later.
+    pass: passOf(() => inTurn(({ fence }) => fence.take([hostKey, target]))),
     stillWanted: () => !retired.has(owner) && !signedOut(),
   };
   owners.set(at, owner);
-  // Read now: a computer forgotten from here on must stop what comes later.
-  void inTurn(({ fence }) => fence.openScopes(namesOf(owner))).catch(() => undefined);
   ownersChanged();
   return owner;
 }
@@ -482,18 +481,17 @@ export function createKeptWork<T>(
   };
 
   /** Whether the entry needs no further try: stored, removed, or not to be kept any more. */
-  function settle(key: string, { owner, value: given }: Pending): Promise<boolean> {
+  async function settle(key: string, { owner, value: given }: Pending): Promise<boolean> {
+    const generations = await owner.pass();
     // Asked here and not for every letter typed: it reads the whole text.
     const isAllowed = given !== null && mayKeep(given, partsOf(key)?.parts ?? []);
     const value = isAllowed ? given : null;
-    return inTurn(async ({ backend, fence }) => {
-      const names = namesOf(owner);
-      await fence.openScopes(names);
+    return inTurn(async ({ backend }) => {
       let settled = false;
       written += 1;
       const revision = `${page}-${written}`;
       const wrote = await backend.change("workIndex", (rows) => {
-        settled = !owner.stillWanted() || !fence.allows(rows, names);
+        settled = !allows(rows, generations);
         if (settled) return null;
         const all = work(rows);
         const there = all.find((row) => row.key === key);
@@ -553,9 +551,10 @@ export function createKeptWork<T>(
 
   async function readAll(owner: WorkOwner, parts: readonly string[]): Promise<KeptEntry<T>[]> {
     const asOf = clock;
-    const rows = await inTurn(async ({ backend, fence }) => {
-      await fence.openScopes(namesOf(owner));
-      const index = work(await backend.getAll("workIndex"));
+    const generations = await owner.pass();
+    const rows = await inTurn(async ({ backend }) => {
+      const all = await backend.getAll("workIndex");
+      const index = allows(all, generations) ? work(all) : [];
       const found = index.flatMap((row) => {
         const at = row.hostKey === owner.hostKey && !isExpired(row) ? partsOf(row.key) : null;
         return at && parts.every((part, place) => at.parts[place] === part) && !isTaken(row)
@@ -667,11 +666,10 @@ export function createKeptWork<T>(
       await flush();
       const keys = entries.map((parts) => keyOf(owner, parts));
       let mine = keys.map(() => true);
-      const claimed = await inTurn(async ({ backend, fence }) => {
-        const names = namesOf(owner);
-        await fence.openScopes(names);
-        return backend.change("workIndex", (rows) => {
-          if (!owner.stillWanted() || !fence.allows(rows, names)) return null;
+      const generations = await owner.pass();
+      const claimed = await inTurn(({ backend }) =>
+        backend.change("workIndex", (rows) => {
+          if (!allows(rows, generations)) return null;
           const all = work(rows);
           const found = keys.map((key) => all.find((row) => row.key === key));
           mine = found.map((row, place) => {
@@ -687,8 +685,8 @@ export function createKeptWork<T>(
             return [{ store: "workIndex" as const, row: taken }];
           });
           return { put };
-        });
-      });
+        }),
+      );
       if (claimed) tellWindows(keys.filter((_, place) => mine[place]));
       return mine;
     },

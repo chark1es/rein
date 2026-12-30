@@ -22247,7 +22247,8 @@ state and back, and at launch showed one computer out of several.
   from its id, to look on this device only: nothing that asks a computer reads it.
 - **Signing out wins over every write.** It empties each database in one transaction that also names a new
   generation, and every write checks that generation inside its own transaction, so neither a tab left open nor
-  a write already under way puts anything back. A mark in `localStorage` tells the other tabs, which then keep
+  a write already under way puts anything back. A computer removed here ends its own writes the same way
+  (ADR-309). A mark in `localStorage` tells the other tabs, which then keep
   no thread, image or resume ticket until they are loaded again. This device lists the computers it keeps a
   ticket for, because a keychain cannot be listed and a switched-off computer is in no other list.
 - **A computer restored from a backup is read from the start.** Its journal ends below what this device has
@@ -22539,9 +22540,13 @@ covered only a browser tab, and not a process that is killed.
    waiting write came back after a sign-out. What was typed in the last moment before a reload is
    therefore asked about instead.
 3. **Forgetting wins over every write, by the fence of ADR-297.** `Fence` had one generation, for signing
-   out. It now also has one for each target and host key, read when a tab's connection names the
-   computer. Every write checks both kinds inside its own transaction. Signing out, and removing a
-   computer on this device, delete the work and name a new generation in one transaction.
+   out. It now also has one for each target and host key. A connection gets a pass at its hello: the
+   generations as they are then. Every write compares its pass inside its own transaction. Signing out,
+   and removing a computer, delete and name new generations in one transaction, so both end every pass
+   from before them, in this tab and in others. Saved threads, chat images and this work share the rule,
+   each in its own database, and it replaces the counters each page kept for itself. A tab keeps the
+   generations it read first, so a reconnect does not save again what another tab removed. A computer
+   that only refuses this device, or whose copy was deleted for its age, gets no new generation.
 4. **It is the person's words, so nothing else deletes it but a month without a change.** A row keeps the
    words apart from what came from the computer: the text and etag an edit is based on, the lines a
    comment quotes. `keptDataAccess` decides about a computer that refuses this device. `hide` shows
@@ -22571,8 +22576,8 @@ covered only a browser tab, and not a process that is killed.
   `PRIVACY.md` says so.
 - What is kept for a computer that left the account elsewhere is not offered anywhere until that computer
   is back, and goes after the month.
-- Saved threads and images still learn of a computer removed in another tab only from that tab's page
-  memory. The computers' generations are there for them to use.
+- A tab left open while another one removed a computer saves nothing more of it, also once it is added
+  back, until the tab is loaded again or learns itself that the computer left.
 - Undo history does not survive a reload; a phone still does not apply an update over an unsaved edit.
 - An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
 

@@ -45,15 +45,6 @@ export interface CacheBackend {
   put<T extends CacheRow>(store: CacheStoreName, row: T): Promise<void>;
   delete(store: CacheStoreName, key: string): Promise<void>;
   /**
-   * Writes every row in one transaction, only while the generation row at
-   * `key` still has `id` (null: there is none). False, with nothing written,
-   * when another tab emptied the database since.
-   */
-  putWhile(
-    guard: { store: CacheStoreName; key: string; id: string | null },
-    rows: readonly StoredRow[],
-  ): Promise<boolean>;
-  /**
    * Reads every row of `index` and carries out what `decide` makes of them, in
    * one transaction: what it looked at is still so when its writes land,
    * whatever other tabs do. False, with nothing changed, when it answers null.
@@ -87,12 +78,6 @@ export function memoryBackend(): CacheBackend {
     },
     delete: async (store, key) => {
       rows(store).delete(key);
-    },
-    putWhile: async (guard, writes) => {
-      const now = rows(guard.store).get(guard.key) as GenerationRow | undefined;
-      if ((now?.id ?? null) !== guard.id) return false;
-      for (const { store, row } of writes) rows(store).set(row.key, copy(row));
-      return true;
     },
     change: async (index, decide) => {
       const change = decide([...rows(index).values()].map(copy));
@@ -307,23 +292,6 @@ export function indexedDbBackend(
         (memory) => memory.delete(store, key),
       );
     },
-    putWhile: (guard, writes) =>
-      run(
-        async (db) => {
-          let wrote = false;
-          await transactAll(db, (objects) => {
-            const current = objects(guard.store).get(guard.key);
-            current.onsuccess = () => {
-              const row = current.result as GenerationRow | undefined;
-              if ((row?.id ?? null) !== guard.id) return;
-              for (const write of writes) objects(write.store).put(write.row);
-              wrote = true;
-            };
-          });
-          return wrote;
-        },
-        (memory) => memory.putWhile(guard, writes),
-      ),
     change: (index, decide) =>
       run(
         async (db) => {

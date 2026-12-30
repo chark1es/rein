@@ -9,13 +9,12 @@ import {
   loadSavedImage,
   replaceSavedImages,
   replaceSavedThreads,
-  savedThreadsEpoch,
+  savedImagePass,
   saveImage,
 } from "./instance";
 import { ThreadCache } from "./threadCache";
 
 const LIMITS: ImageCacheLimits = { totalBytes: 100, imageBytes: 60, maxAgeMs: 1_000 };
-const wanted = () => true;
 
 const png = (size: number) => ({ bytes: new Uint8Array(size).fill(7), mime: "image/png" });
 const image = (id: string, thumbnail = false, hostKey = "journal:jrn_a") => ({
@@ -41,7 +40,7 @@ describe("chat images kept on the device (ADR-297)", () => {
   };
 
   it("gives an image back after a restart, apart from its thumbnail and other computers' own", async () => {
-    await cache.save(image("a"), png(10), wanted);
+    await cache.save(image("a"), png(10));
     const again = new ImageCache(backend, LIMITS, () => now);
     expect(await again.load(image("a"))).toEqual(png(10));
     expect(await again.load(image("a", true))).toBeNull();
@@ -49,13 +48,13 @@ describe("chat images kept on the device (ADR-297)", () => {
   });
 
   it("stays within its total: full images go before thumbnails, the oldest first", async () => {
-    await cache.save(image("thumb", true), png(20), wanted);
+    await cache.save(image("thumb", true), png(20));
     now += 1;
-    await cache.save(image("old"), png(40), wanted);
+    await cache.save(image("old"), png(40));
     now += 1;
-    await cache.save(image("new"), png(40), wanted);
+    await cache.save(image("new"), png(40));
     now += 1;
-    await cache.save(image("newest"), png(40), wanted);
+    await cache.save(image("newest"), png(40));
     expect(await kept("old", "new", "newest")).toEqual(["new", "newest"]);
     expect(await cache.load(image("thumb", true))).not.toBeNull();
     // Its bytes are gone, not only its entry.
@@ -63,27 +62,29 @@ describe("chat images kept on the device (ADR-297)", () => {
   });
 
   it("never keeps an image too large, nor one unused for too long", async () => {
-    await cache.save(image("huge"), png(61), wanted);
-    await cache.save(image("stale"), png(10), wanted);
+    await cache.save(image("huge"), png(61));
+    await cache.save(image("stale"), png(10));
     now += LIMITS.maxAgeMs + 1;
     expect(await kept("huge", "stale")).toEqual([]);
     expect(await backend.getAll("images")).toEqual([]);
   });
 
-  it("keeps nothing of a write that a forget overtook", async () => {
-    let still = true;
-    const slow: CacheBackend = {
+  it("keeps nothing of a write that a sign-out in another tab overtook", async () => {
+    const other = new ImageCache(backend, LIMITS, () => now);
+    const overtaken: CacheBackend = {
       ...backend,
-      putWhile: async (guard, rows) => {
-        // The person signs out while the bytes are being written.
-        still = false;
-        return backend.putWhile(guard, rows);
+      change: async (index, decide) => {
+        // The person signs out while the bytes are on their way.
+        await other.clearAll();
+        return backend.change(index, decide);
       },
     };
-    cache = new ImageCache(slow, LIMITS, () => now);
-    await cache.save(image("a"), png(10), () => still);
+    cache = new ImageCache(overtaken, LIMITS, () => now);
+    await cache.save(image("a"), png(10));
     expect(await backend.getAll("images")).toEqual([]);
-    expect(await backend.getAll("imageIndex")).toEqual([]);
+    expect(await backend.getAll("imageIndex")).toEqual([
+      { key: "generation", id: expect.any(String) },
+    ]);
   });
 });
 
@@ -102,27 +103,55 @@ describe("several tabs of one device", () => {
 
   it("a sign-out in one takes what the other saved, and refuses its late writes", async () => {
     const { idb, a, b } = tabs();
-    await a.save(image("a"), png(10), wanted);
+    await a.save(image("a"), png(10));
     // Saved after the first tab looked at the store.
-    await b.save(image("b"), png(10), wanted);
+    await b.save(image("b"), png(10));
     expect(stored(idb)).toHaveLength(2);
 
     await a.clearAll();
     expect(stored(idb)).toEqual([]);
     expect(await b.load(image("b"))).toBeNull();
-    await b.save(image("late"), png(10), wanted);
+    await b.save(image("late"), png(10));
     expect(stored(idb)).toEqual([]);
 
     // The tab that signed out goes on with the next account.
-    await a.save(image("next"), png(10), wanted);
+    await a.save(image("next"), png(10));
     expect(await a.load(image("next"))).toEqual(png(10));
+  });
+
+  it("a computer removed in one is not kept again by the other", async () => {
+    const { idb, a, b } = tabs();
+    // Both are connected to it, and the other one is downloading.
+    a.reach("machine:m_1", "journal:jrn_a");
+    b.reach("machine:m_1", "journal:jrn_a");
+    const downloading = b.pass("journal:jrn_a");
+    await b.save(image("b"), png(10));
+    await a.forget(["machine:m_1", "journal:jrn_a"]);
+    await b.save(image("late"), png(10), downloading);
+    await b.save(image("later"), png(10));
+    await b.save(image("other", false, "journal:jrn_b"), png(10));
+    expect(stored(idb)).toEqual([expect.stringContaining("journal:jrn_b")]);
+
+    // Added back in the tab that removed it, it is kept there again.
+    a.reach("machine:m_1", "journal:jrn_a");
+    await a.save(image("again"), png(10));
+    expect(stored(idb)).toHaveLength(2);
+  });
+
+  it("images that only went for their age are kept again by every tab", async () => {
+    const { idb, a, b } = tabs();
+    b.reach("machine:m_1", "journal:jrn_a");
+    await a.save(image("a"), png(10));
+    await a.clearHost("journal:jrn_a");
+    await b.save(image("b"), png(10));
+    expect(stored(idb)).toHaveLength(1);
   });
 
   it("one removed computer takes what every tab saved of it", async () => {
     const { idb, a, b } = tabs();
-    await a.save(image("a"), png(10), wanted);
-    await b.save(image("b"), png(10), wanted);
-    await b.save(image("c", false, "journal:jrn_b"), png(10), wanted);
+    await a.save(image("a"), png(10));
+    await b.save(image("b"), png(10));
+    await b.save(image("c", false, "journal:jrn_b"), png(10));
     await a.clearHost("journal:jrn_a");
     expect(stored(idb)).toEqual([expect.stringContaining("journal:jrn_b")]);
   });
@@ -147,7 +176,7 @@ describe("images go with the saved threads they belong to", () => {
     for (const id of ["a", "b"]) {
       await threads.saveHost(`machine:m_${id}`, { ...host, hostKey: `journal:jrn_${id}` });
       const own = image("x", false, `journal:jrn_${id}`);
-      await saveImage(own, png(10), savedThreadsEpoch(own));
+      await saveImage(own, png(10));
     }
   });
   const has = async (id: string) =>
@@ -164,7 +193,7 @@ describe("images go with the saved threads they belong to", () => {
   });
 
   it("signing out takes all, and a download it interrupted stores nothing", async () => {
-    const before = savedThreadsEpoch(image("late"));
+    const before = savedImagePass("journal:jrn_a");
     const leaving = forgetSavedThreads();
     await saveImage(image("late"), png(10), before);
     await leaving;
