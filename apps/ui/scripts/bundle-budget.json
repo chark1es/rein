@@ -96,11 +96,12 @@
       "modules": [
         "src/features/worktrees/RunSetup.tsx",
         "src/features/git-actions/store.ts",
+        "src/features/projectConfig/store.ts",
         "src/components/common/ConfirmDialog.tsx",
         "src/components/ui/alert-dialog.tsx",
         "src/components/ui/dialog.tsx"
       ],
-      "reason": "The thread menu offers Run setup immediately. Its confirmation and git requests load with ThreadExtrasDialogs"
+      "reason": "Record project runs and offer Run setup immediately. Load configuration, confirmation and git requests with the thread views"
     },
     {
       "id": "session-media",
