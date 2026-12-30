@@ -22259,8 +22259,15 @@ the loaded pages and the scroll position. Turning a phone started the page again
   the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
   account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a
   row, has no stamp. `mayAct` has a rule per action that names the parts it needs, and compares their stamps with the
-  page's and with the header's. A button asks it when it is drawn, and the function that sends asks it again with the
-  client of that moment, so a shortcut or a dialog that was already open gets no further than the button.
+  page's and with the header's. An action that decides over a commit also needs its parts to be from the same round, and
+  no part, and nothing the forge's list or an event has said since, to name another head.
+- **What was captured at the press is what is sent.** A button asks the rule when it is drawn, and `press` asks it again
+  when it is sent. `press` is the only way to a write: it hands out an API that holds on to one client, with the stamp of
+  that moment, and the answer counts only where that stamp still does. The Issues page has the same
+  (`features/issues/press.ts`), and so have the rows of the list, which ask again once they know the full commit. An open
+  question is taken back when its action is held. `everyAction.test.ts` lists every request that changes something and
+  fails for one that is not on the list, or goes round the press. Viewed marks and drafted line comments change only this
+  device, so they are asked about when they are drawn and not again.
 - **A diff counts only for a commit that was known when it was asked for.** The answer does not name one. The page asks
   with the row's commit and base at once, and again if the pull request then names another commit or base. Files of
   another commit or base stay on screen meanwhile, so the page does not jump, but nothing is decided over them. If
@@ -22278,7 +22285,10 @@ the loaded pages and the scroll position. Turning a phone started the page again
   **Text you have not sent**. A refusal shows that list without paths. An entry goes when its text entered the review,
   when the forge confirmed it or already has it, when the person discards it, or with the account. A submitted review
   clears the comments and the summary it sent, and leaves what was written since. Replies stay in the comment store of
-  ADR-260, which has the same rules and also follows words on their way.
+  ADR-260, which has the same rules and also follows words on their way. Only newer words of the person replace older
+  ones: a late refusal or a late lookup does not, and it does not bring back what went with an account.
+- **A drafted review belongs to the account that wrote it.** Reviews started before this change do not say whose they
+  are. They are kept, and the page asks before it shows one: the person says that it is from this account, or leaves it.
 - **The list stays mounted under the pull request.** It is not read while hidden. When the pull request closes, it reads
   as many pages as it had and replaces them at once.
 - **The open pull request or issue is kept for a change of layout only.** The page remembers it while the route is still
@@ -22293,7 +22303,9 @@ the loaded pages and the scroll position. Turning a phone started the page again
   team in the request.
 - Unfinished text follows the side drafts' limits (ADR-260): 30 days, and the newest 100 form drafts. Someone who leaves
   more than 100 forms unfinished loses the oldest.
-- Reviews started before this change do not say whose they are, so removing an account leaves them on the device.
+- Removing an account also removes the older reviews at its forge when they can only be its own: no other account at
+  that address, and no second computer known on this device. Otherwise they stay until somebody says whose they are.
+- A push that an event or the list reports holds Merge, reviews and re-runs until the page has read the new commit.
 - A refresh to newer commits holds Merge and Approve until the diff has arrived, where before they were offered as soon
   as the pull request had been read.
 - Issues are not read ahead: the row fills the pane's header, and the read starts with the press.
