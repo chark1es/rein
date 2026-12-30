@@ -6250,7 +6250,9 @@ impl ThreadRecord {
             return false;
         };
         let mut claim = self.meta.claimed.remove(position);
-        claim.message.message.delivery_unknown |= uncertain;
+        if uncertain {
+            claim.message.set_delivery_unknown(true);
+        }
         self.drop_queued_row(message_id);
         restore_queue_item(self, index, claim.message);
         self.note_queue_change();
@@ -14256,7 +14258,7 @@ impl ThreadManager {
             let (_, seq) = emitted?;
             self.inner.cancel_released_limit(thread_id, released).await;
             if let Some(expected) = restart {
-                self.restart_after_queue(&handle, &expected, &queued.message_id, yields_to_stop)
+                self.restart_after_queue(&handle, &expected, &queued, yields_to_stop)
                     .await;
             }
             if release_pending {
@@ -15019,7 +15021,7 @@ impl ThreadManager {
         yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
         let message_id = target.id;
-        let (index, active, harness, live, ceiling, grant, bound) = {
+        let (active, harness, live, ceiling, grant, bound) = {
             let record = handle.lock().await;
             if record.closed {
                 return Err(ManagerError::NotFound(format!(
@@ -15030,7 +15032,6 @@ impl ThreadManager {
             record.check_queue_steer(message_id, yields_to_stop)?;
             let stored = &record.meta.queued[index];
             (
-                index,
                 record.active.as_ref().map(|active| {
                     (
                         active.turn_id.clone(),
@@ -15061,7 +15062,7 @@ impl ThreadManager {
                 ));
             }
             return self
-                .move_queued_to_front(handle, thread_id, target, index, yields_to_stop)
+                .move_queued_to_front(handle, thread_id, target, yields_to_stop)
                 .await;
         }
 
@@ -15077,10 +15078,18 @@ impl ThreadManager {
         {
             if session.steer_mode == rein_protocol::SteerMode::Restart {
                 let update = self
-                    .move_queued_to_front(handle.clone(), thread_id, target, index, yields_to_stop)
+                    .move_queued_to_front(handle.clone(), thread_id, target, yields_to_stop)
                     .await?;
-                self.restart_after_queue(&handle, &active_turn_id, message_id, yields_to_stop)
-                    .await;
+                // The move itself can clear a delivery warning. Carry the
+                // resulting version, even if another device edits it next.
+                if let Some(moved) = update
+                    .queued
+                    .iter()
+                    .find(|row| &row.message_id == message_id)
+                {
+                    self.restart_after_queue(&handle, &active_turn_id, moved, yields_to_stop)
+                        .await;
+                }
                 // A Stop in between held the row back; say so.
                 handle
                     .lock()
@@ -15099,16 +15108,9 @@ impl ThreadManager {
             // The row's own grant and the thread's peer binding (ADR-157).
             let grants = SteerGrants::new(grant.clone(), bound);
             let claimed = self
-                .claim_queued_for_steer(
-                    &handle,
-                    target,
-                    index,
-                    &active_turn_id,
-                    &grants,
-                    yields_to_stop,
-                )
+                .claim_queued_for_steer(&handle, target, &active_turn_id, &grants, yields_to_stop)
                 .await?;
-            let Some(message) = claimed else {
+            let Some((index, message)) = claimed else {
                 // The turn ended, or its first prompt is not accepted yet,
                 // between the client's look and this claim. Send now moves the
                 // message to the front instead; Steer refuses, because moving
@@ -15120,8 +15122,14 @@ impl ThreadManager {
                     ));
                 }
                 return self
-                    .move_queued_to_front(handle, thread_id, target, index, yields_to_stop)
+                    .move_queued_to_front(handle, thread_id, target, yields_to_stop)
                     .await;
+            };
+            // Clearing a warning on a deliberate retry changes the row's
+            // revision. A refused steer can start that exact row again.
+            let target = QueueTarget {
+                id: message_id,
+                revision: Some(message.message.revision),
             };
             // Mark the claim in flight before the `sending` save: from here
             // until the adapter answers, a settlement or a rewind in the window
@@ -15489,7 +15497,7 @@ impl ThreadManager {
             });
         }
 
-        self.move_queued_to_front(handle, thread_id, target, index, yields_to_stop)
+        self.move_queued_to_front(handle, thread_id, target, yields_to_stop)
             .await
     }
 
@@ -15508,20 +15516,14 @@ impl ThreadManager {
         &self,
         handle: &ThreadHandle,
         target: QueueTarget<'_>,
-        expected_index: usize,
         turn_id: &TurnId,
         grants: &SteerGrants,
         yields_to_stop: bool,
-    ) -> Result<Option<StoredQueuedMessage>, ManagerError> {
+    ) -> Result<Option<(usize, StoredQueuedMessage)>, ManagerError> {
         let message_id = target.id;
         let mut record = handle.lock().await;
         let current = target.position(&record)?;
         record.check_queue_steer(message_id, yields_to_stop)?;
-        if current != expected_index {
-            return Err(ManagerError::Conflict(
-                "the queue changed while that message was being sent".into(),
-            ));
-        }
         let accepted = record
             .active
             .as_ref()
@@ -15539,6 +15541,7 @@ impl ThreadManager {
             ));
         }
         let mut message = record.meta.queued.remove(current);
+        let original = message.message.delivery_unknown.then(|| message.clone());
         // A person choosing Send now or Steer on a row that may already have
         // been delivered is deliberately trying it again, so it starts a fresh
         // attempt instead of staying marked uncertain. A guest prompt also drops
@@ -15565,10 +15568,10 @@ impl ThreadManager {
                 .meta
                 .claimed
                 .retain(|claim| &claim.message.message.message_id != message_id);
-            restore_queue_item(&mut record, current, message);
+            restore_queue_item(&mut record, current, original.unwrap_or(message));
             return Err(error);
         }
-        Ok(Some(message))
+        Ok(Some((current, message)))
     }
 
     /// Moves one queued message to the front, starting its turn when none runs.
@@ -15584,7 +15587,6 @@ impl ThreadManager {
         handle: ThreadHandle,
         thread_id: &ThreadId,
         target: QueueTarget<'_>,
-        index: usize,
         yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
         let message_id = target.id;
@@ -15598,12 +15600,7 @@ impl ThreadManager {
         }
         let current = target.position(&record)?;
         record.check_queue_steer(message_id, yields_to_stop)?;
-        if current != index {
-            return Err(ManagerError::Conflict(
-                "the queue changed while that message was being sent".into(),
-            ));
-        }
-        self.front_queued_message(&handle, thread_id, index, record, yields_to_stop)
+        self.front_queued_message(&handle, thread_id, current, record, yields_to_stop)
             .await
     }
 
@@ -16548,7 +16545,7 @@ impl ThreadManager {
         &self,
         handle: &ThreadHandle,
         expected: &TurnId,
-        message_id: &QueuedMessageId,
+        message: &QueuedMessage,
         yields_to_stop: bool,
     ) {
         {
@@ -16563,8 +16560,15 @@ impl ThreadManager {
                 .as_ref()
                 .is_some_and(|active| &active.turn_id == expected)
             {
+                if !record.meta.queued.iter().any(|entry| {
+                    entry.message.message_id == message.message_id
+                        && entry.message.revision == message.revision
+                }) {
+                    return;
+                }
                 record.restart_steer = Some(agent_delivery::RestartSteer {
-                    message_id: message_id.clone(),
+                    message_id: message.message_id.clone(),
+                    revision: message.revision,
                     yields_to_stop,
                 });
             }
@@ -23731,7 +23735,9 @@ impl Inner {
         // nothing.
         let restart_row = record.restart_steer.as_ref().and_then(|steer| {
             record.meta.queued.iter().position(|entry| {
-                entry.message.message_id == steer.message_id && !entry.message.delivery_unknown
+                entry.message.message_id == steer.message_id
+                    && entry.message.revision == steer.revision
+                    && !entry.message.delivery_unknown
             })
         });
         // An agent asked for that restart and the person's Stop landed since:
@@ -45772,7 +45778,7 @@ mod tests {
         let mut meta = crash_image.clone();
         for claim in &mut meta.claimed {
             claim.state = QueuedClaimState::Claimed;
-            claim.message.message.delivery_unknown = false;
+            claim.message.set_delivery_unknown(false);
         }
         journal
             .upsert_thread(&meta)
@@ -56218,6 +56224,18 @@ mod tests {
             .expect("queue the steer");
         let message_id = queued.queued_message_id.expect("the queued id");
 
+        // A deliberate retry clears the delivery warning at claim time.
+        // If the turn ends, promotion must use the resulting revision.
+        manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .unwrap()
+            .lock()
+            .await
+            .meta
+            .queued[0]
+            .set_delivery_unknown(true);
         // Hold the queued steer after its `sending` write and before the
         // adapter call.
         let pause = Arc::new(QueueReadPause::default());
@@ -56233,7 +56251,12 @@ mod tests {
             let message_id = message_id.clone();
             async move {
                 manager
-                    .queue_message(&thread_id, &message_id, QueueAction::Steer { turn_id })
+                    .queue_message_at(
+                        &thread_id,
+                        &message_id,
+                        QueueAction::Steer { turn_id },
+                        Some(1),
+                    )
                     .await
             }
         });
@@ -56730,7 +56753,6 @@ mod tests {
             .claim_queued_for_steer(
                 &handle,
                 QueueTarget::any(&message_id),
-                0,
                 &created.turn_id,
                 &SteerGrants::default(),
                 false,
@@ -57586,6 +57608,18 @@ mod tests {
         let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
         assert_eq!(queued_texts(&page), ["go left"]);
         assert!(page.queued[0].delivery_unknown && !page.queued[0].steerable);
+        assert!(page.queued[0].revision > 0);
+        assert!(matches!(
+            manager
+                .queue_message_at(
+                    &created.thread_id,
+                    &page.queued[0].message_id,
+                    QueueAction::SendNow { turn_id: None },
+                    Some(0)
+                )
+                .await,
+            Err(ManagerError::Conflict(_))
+        ));
 
         // A new message lifts the Stop hold. Only that message can run.
         let next = manager
@@ -59877,7 +59911,6 @@ mod tests {
             .claim_queued_for_steer(
                 &handle,
                 QueueTarget::any(&message_id),
-                0,
                 &created.turn_id,
                 &SteerGrants::default(),
                 false,
@@ -59885,7 +59918,7 @@ mod tests {
             .await
             .expect("claim")
             .expect("the running turn is still taking messages");
-        assert_eq!(claimed.message.text, "claim me");
+        assert_eq!(claimed.1.message.text, "claim me");
         // The daemon stops here, before any steer reached the adapter.
         manager.shutdown().await;
         drop(manager);
@@ -60284,6 +60317,13 @@ mod tests {
         request.harness = HarnessKind::Codex;
         let created = manager.create_thread(request).await.expect("create");
         wait_for_running_turn(&mut events).await;
+        // A different row moving away must not invalidate this send.
+        let earlier = manager
+            .send_message(&created.thread_id, "earlier".into(), vec![])
+            .await
+            .unwrap()
+            .queued_message_id
+            .unwrap();
         let queued = manager
             .send_message(&created.thread_id, "original".into(), Vec::new())
             .await
@@ -60318,6 +60358,10 @@ mod tests {
             .await
             .expect("the send never reached its read");
 
+        manager
+            .queue_message(&created.thread_id, &earlier, QueueAction::Remove)
+            .await
+            .unwrap();
         manager
             .queue_message(
                 &created.thread_id,
