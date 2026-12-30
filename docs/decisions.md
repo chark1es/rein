@@ -23088,7 +23088,7 @@ cannot show a completed question the program is still waiting on.
   any unfinished reservation before sending the interrupt. A complete paste cannot be retracted.
   Accepted into the queue is not written: with the viewer, the daemon drops what still waits there. So when a
   viewer is lost, the app also drops the typing that has not gone out yet behind a paste, and says so. A paste counts
-  however old it is while no typing got out behind it, as it waits for as long as the program reads nothing, and
+  however old it is while no typing got out behind it (what the terminal reports by itself is none), as it waits for as long as the program reads nothing, and
   else for 30 seconds.
   Older daemons receive the previous format, at most one unmarked frame if they cannot assemble parts.
 - Remove control characters except tabs and line breaks before xterm adds brackets. Repeat the

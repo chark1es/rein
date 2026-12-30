@@ -2571,8 +2571,12 @@ describe("terminal controller query replies", () => {
         await vi.advanceTimersByTimeAsync(31_000);
         const before = isTypedBehind ? ["echo done", "j"] : ["echo done"];
         if (isTypedBehind) term.input("j");
-        // An answer of xterm's own says nothing about the paste.
+        // What xterm answers or reports by itself says nothing about the paste.
         controller.send("reply", { position: 1, ordinal: 0 });
+        const reports = ["\x1b[O", "\x1b[<0;1;1M", "\x1b[M !!"];
+        term.input(reports[0] as string);
+        term.input(reports[1] as string);
+        term.binaryInput(reports[2] as string);
         link.refuse = () => new Error("window is full");
         term.input("\r");
         link.drop();
@@ -2580,7 +2584,8 @@ describe("terminal controller query replies", () => {
         link.hello();
         await flush();
         await vi.advanceTimersByTimeAsync(1_000);
-        expect(sent.map(payload)).toEqual([...before, "reply", ...(isTypedBehind ? ["\r"] : [])]);
+        const after = isTypedBehind ? ["\r"] : [];
+        expect(sent.map(payload)).toEqual([...before, "reply", ...reports, ...after]);
         expect(toasts.pushed.map((toast) => toast.title)).toEqual(
           isTypedBehind ? [] : [i18n.t("thread:terminal.inputNotSent")],
         );
