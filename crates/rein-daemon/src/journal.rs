@@ -6434,10 +6434,25 @@ impl Journal for SqliteJournal {
     }
 
     async fn replace_pr_watches(&self, watches: &[StoredPrWatch]) -> Result<(), JournalError> {
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query("DELETE FROM daemon_pr_watches")
-            .execute(&mut *transaction)
-            .await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Unreadable rows are not represented in a snapshot. Leave them
+        // byte-for-byte intact, including the grant, on every replacement.
+        let mut keep = Vec::new();
+        for row in sqlx::query("SELECT rowid,* FROM daemon_pr_watches")
+            .fetch_all(&mut *transaction)
+            .await?
+        {
+            let id: i64 = row.try_get("rowid")?;
+            if pr_watch_from_row(row).is_err() {
+                keep.push(id);
+            }
+        }
+        sqlx::query(
+            "DELETE FROM daemon_pr_watches WHERE rowid NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&keep)?)
+        .execute(&mut *transaction)
+        .await?;
         for watch in watches {
             let ceiling = match watch.grant.as_ref().and_then(|grant| grant.ceiling) {
                 Some(ceiling) => Some(serde_json::to_string(&ceiling).map_err(|error| {
@@ -6478,7 +6493,16 @@ impl Journal for SqliteJournal {
         )
         .fetch_all(&self.reader)
         .await?;
-        rows.into_iter().map(pr_watch_from_row).collect()
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| match pr_watch_from_row(row) {
+                Ok(watch) => Some(watch),
+                Err(error) => {
+                    tracing::warn!(%error,"keeping an unreadable PR watch offline");
+                    None
+                }
+            })
+            .collect())
     }
 
     async fn upsert_issue_link(&self, link: &IssueLinkRecord) -> Result<(), JournalError> {
@@ -7676,7 +7700,8 @@ fn pr_watch_from_row(row: sqlx::sqlite::SqliteRow) -> Result<StoredPrWatch, Jour
                 })
                 .transpose()?,
         }),
-        _ => None,
+        (None, None) if ceiling.is_none() => None,
+        _ => return Err(JournalError::Migration("incomplete PR watch grant".into())),
     };
     let watched_at: String = row.try_get("watched_at")?;
     Ok(StoredPrWatch {
