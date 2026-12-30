@@ -26,7 +26,7 @@ import {
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
-import { describeError, NO_MESSAGE } from "@/features/git-actions/chain";
+import { describeError, NO_MESSAGE, unconfirmedPush } from "@/features/git-actions/chain";
 import {
   type CommitSelection,
   commitSelection,
@@ -260,11 +260,15 @@ export function GitActionsDialog({
   };
 
   const failed = (step: "commit" | "push", cause: unknown) => {
-    const reason = describeError(cause);
+    const uncertain = step === "push" && unconfirmedPush(cause);
+    if (uncertain) void api.status(threadId).then(setStatus, () => {});
+    const reason = uncertain
+      ? `${shownError(describeError(cause), t)} ${t("git.pushUnconfirmed")}`
+      : describeError(cause);
     if (shown.current) setError(reason);
     else {
       pushToast({
-        title: t(`gitButton.failed.${step}`),
+        title: uncertain ? t("git.unconfirmed") : t(`gitButton.failed.${step}`),
         description: shownError(reason, t),
         variant: "error",
       });
@@ -839,11 +843,15 @@ export function CreatePullRequestDialog({
       onPushed?.();
       onOpenChange(false);
     } catch (cause) {
-      const reason = describeError(cause);
+      const uncertain = unconfirmedPush(cause);
+      if (uncertain) onPushed?.();
+      const reason = uncertain
+        ? `${shownError(describeError(cause), t)} ${t("git.pushUnconfirmed")}`
+        : describeError(cause);
       if (shown.current) setError(reason);
       else {
         pushToast({
-          title: t("gitButton.failed.pr"),
+          title: uncertain ? t("git.unconfirmed") : t("gitButton.failed.pr"),
           description: shownError(reason, t),
           variant: "error",
         });

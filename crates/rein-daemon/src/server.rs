@@ -3232,6 +3232,7 @@ impl Connection {
                             mcp_edits: true,
                             thread_tail: true,
                             workspace_updates: true,
+                            long_push: true,
                             idempotent_actions: true,
                             subagent_launch: true,
                             pr_actions: true,

@@ -207,6 +207,8 @@
     "commit": "Commit",
     "committing": "Committing…",
     "committed": "Committed {{commit}} ({{subject}}).",
+    "unconfirmed": "Could not confirm the result",
+    "pushUnconfirmed": "The push may have landed. Check the remote branch before trying again.",
     "pushed": "Pushed {{branch}} to {{upstream}}.",
     "partlyStaged": "partly staged",
     "tooManyToChoose": "Too many changes to choose single files here.",

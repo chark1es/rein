@@ -1552,6 +1552,7 @@ export class ReinClient {
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
   private threadTailSupported = false;
   workspaceUpdatesSupported = false;
+  private longPushSupported = false;
   /**
    * Whether a Stop naming its turn and an approval answer may be resent after
    * a drop (`hello.idempotent_actions`, ADR-210).
@@ -2533,6 +2534,13 @@ export class ReinClient {
     if (frame.body.type === "git_status" && this.workspaceUpdatesSupported) {
       frame.body = { ...frame.body, updates: true };
     }
+    if (
+      this.longPushSupported &&
+      ((frame.body.type === "git_push" && (options.timeoutMs ?? 0) >= 31 * 60_000) ||
+        (frame.body.type === "forge_open_pr" && (options.timeoutMs ?? 0) >= 35 * 60_000))
+    ) {
+      frame.body = { ...frame.body, long_push: true };
+    }
     if (body.type === "subscribe") {
       // Remember the request so a late answer (after the request's own
       // timeout) can still close the replay at the boundary it names.
@@ -2851,6 +2859,7 @@ export class ReinClient {
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;
       this.workspaceUpdatesSupported = hello.workspace_updates ?? false;
+      this.longPushSupported = hello.long_push ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;
 

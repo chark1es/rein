@@ -211,6 +211,8 @@
     "commit": "Commit",
     "committing": "Haciendo commit…",
     "committed": "Commit {{commit}} hecho ({{subject}}).",
+    "unconfirmed": "No se pudo confirmar el resultado",
+    "pushUnconfirmed": "Es posible que se hayan enviado los cambios. Comprueba la rama remota antes de volver a intentarlo.",
     "pushed": "Push de {{branch}} a {{upstream}} hecho.",
     "partlyStaged": "preparado en parte",
     "tooManyToChoose": "Hay demasiados cambios para elegir archivos sueltos aquí.",

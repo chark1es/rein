@@ -383,10 +383,13 @@ function ThreadGitActions({
           announce(outcome.done);
           return;
         case "failed": {
-          const note = finishedNote(outcome.done, outcome.step === "commit" ? null : outcome.step);
+          const note = outcome.uncertain
+            ? t("git.pushUnconfirmed")
+            : finishedNote(outcome.done, outcome.step === "commit" ? null : outcome.step);
+          if (outcome.uncertain) void refresh(true);
           const error = shown(outcome.error);
           pushToast({
-            title: t(`gitButton.failed.${outcome.step}`),
+            title: outcome.uncertain ? t("git.unconfirmed") : t(`gitButton.failed.${outcome.step}`),
             // One paragraph: git's reason, then what had already finished.
             description: note ? `${sentence(error)} ${note}` : error,
             variant: "error",
@@ -425,7 +428,7 @@ function ThreadGitActions({
           return;
       }
     },
-    [announce, ask, finishedNote, openThisThread, shown, t, thread, threadId],
+    [announce, ask, finishedNote, openThisThread, refresh, shown, t, thread, threadId],
   );
 
   /**

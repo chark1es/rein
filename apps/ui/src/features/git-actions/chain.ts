@@ -7,6 +7,7 @@ import type {
   GitTarget,
   GitThreadStatus,
 } from "@/gen";
+import { clientSource, ReinRequestError } from "@/lib/client/errors";
 
 import {
   CHAIN_STEPS,
@@ -122,7 +123,7 @@ export type ChainOutcome =
   /** Every step finished. */
   | { kind: "done"; done: ChainDone }
   /** `step` failed with `error`; `done` lists what finished before it. */
-  | { kind: "failed"; step: GitStep; error: string; done: ChainDone }
+  | { kind: "failed"; step: GitStep; error: string; done: ChainDone; uncertain?: boolean }
   /** No commit message came back (an older daemon with generation off). */
   | { kind: "needs_message"; done: ChainDone }
   /**
@@ -138,6 +139,14 @@ export type ChainOutcome =
  * the active language.
  */
 export const NO_MESSAGE = "\u0000git.failed";
+
+/** A transport failure gives no evidence about what reached the remote. */
+export function unconfirmedPush(cause: unknown): boolean {
+  if (cause instanceof ReinRequestError && clientSource(cause.proto)) return true;
+  return /may have landed|may or may not have reached|timed out|connection (?:lost|closed)/i.test(
+    describeError(cause),
+  );
+}
 
 export function describeError(cause: unknown): string {
   if (cause instanceof Error) return cause.message || NO_MESSAGE;
@@ -218,7 +227,13 @@ export async function runGitChain(
     try {
       done.push = await deps.push(input.threadId, true, target);
     } catch (cause) {
-      return { kind: "failed", step: "push", error: describeError(cause), done };
+      return {
+        kind: "failed",
+        step: "push",
+        error: describeError(cause),
+        done,
+        ...(unconfirmedPush(cause) ? { uncertain: true } : {}),
+      };
     }
   }
 
@@ -274,7 +289,13 @@ export async function runGitChain(
         done.existingPr = existing;
         return { kind: "done", done };
       }
-      return { kind: "failed", step: "pr", error: describeError(cause), done };
+      return {
+        kind: "failed",
+        step: "pr",
+        error: describeError(cause),
+        done,
+        ...(unconfirmedPush(cause) ? { uncertain: true } : {}),
+      };
     }
   }
 

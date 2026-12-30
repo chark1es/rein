@@ -150,6 +150,7 @@ const EMPTY_FILE: &str = "NUL";
 #[derive(Clone, Copy, Debug)]
 pub struct Deadline {
     at: Instant,
+    legacy: bool,
 }
 
 impl Deadline {
@@ -157,6 +158,21 @@ impl Deadline {
     pub fn after(budget: Duration) -> Self {
         Self {
             at: Instant::now() + budget,
+            legacy: false,
+        }
+    }
+
+    /// Older dialogs wait 200 seconds for a push, 240 for a PR.
+    pub(crate) fn for_client(long_push: bool, pr: bool) -> Self {
+        let budget = match (long_push, pr) {
+            (false, false) => Duration::from_secs(180),
+            (false, true) => Duration::from_secs(220),
+            (true, false) => PUSH_TIMEOUT,
+            (true, true) => OPEN_PR_BUDGET,
+        };
+        Self {
+            legacy: !long_push,
+            ..Self::after(budget)
         }
     }
 
@@ -174,6 +190,10 @@ impl Deadline {
 /// What a pre-pull-request push may use: the budget left after the lookup cap
 /// and the forge reserve, and never what would eat the forge's own time.
 fn pr_push_budget(deadline: &Deadline) -> Duration {
+    if deadline.legacy {
+        return Duration::from_secs(160)
+            .min(deadline.remaining().saturating_sub(Duration::from_secs(30)));
+    }
     let cap = OPEN_PR_BUDGET
         .saturating_sub(PR_LOOKUP_TIMEOUT)
         .saturating_sub(PR_FORGE_RESERVE);
@@ -644,10 +664,12 @@ pub async fn push(
     set_upstream: bool,
     expect: Option<GitTarget>,
     naming: Option<RepoNaming>,
+    long_push: bool,
 ) -> Result<GitPushResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
+    let deadline = Deadline::for_client(long_push, false);
     publishing(move |cancel| {
-        let mut result = push_pinned(&workspace, set_upstream, expect.as_ref(), cancel)?;
+        let mut result = push_until(&workspace, set_upstream, expect.as_ref(), cancel, deadline)?;
         name_repo(&workspace, &mut result.status, naming.as_ref());
         Ok(result)
     })
@@ -3254,11 +3276,27 @@ pub(crate) fn push_blocking(
     push_pinned(workspace, set_upstream, None, &Cancel::new())
 }
 
+#[cfg(test)]
 fn push_pinned(
     workspace: &Path,
     set_upstream: bool,
     expect: Option<&GitTarget>,
     cancel: &Cancel,
+) -> Result<GitPushResult, GitActionError> {
+    push_until(
+        workspace,
+        set_upstream,
+        expect,
+        cancel,
+        Deadline::for_client(true, false),
+    )
+}
+fn push_until(
+    workspace: &Path,
+    set_upstream: bool,
+    expect: Option<&GitTarget>,
+    cancel: &Cancel,
+    deadline: Deadline,
 ) -> Result<GitPushResult, GitActionError> {
     let _writer = Writer::claim(workspace)?;
     let budget = CommitBudget::start();
@@ -3303,7 +3341,7 @@ fn push_pinned(
     let head = target.head.as_deref().ok_or_else(target_changed)?;
     let publish = Publish::prepare(workspace, &remote, &destination, &branch, head)?;
     ensure_commit_target(workspace, &target, &budget, "push")?;
-    publish.run(PUSH_TIMEOUT, cancel)?;
+    publish.run(deadline.step(PUSH_TIMEOUT), cancel)?;
     let tracking_failed =
         set_upstream && !track_after_push(workspace, &branch, &remote, &destination);
     let remote_branch = format!("{remote}/{branch}");

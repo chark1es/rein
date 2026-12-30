@@ -1944,7 +1944,12 @@ fn a_running_pre_push_hook_is_cancellable_and_a_push_is_never_replayed() {
 /// shorter than the dialog waits, and no step can outlive it.
 #[test]
 fn the_open_pull_request_budget_fits_inside_the_client_wait() {
-    let deadline = Deadline::after(OPEN_PR_BUDGET);
+    assert!(Deadline::for_client(false, false).remaining() <= Duration::from_secs(180));
+    let legacy = Deadline::for_client(false, true);
+    assert!(legacy.remaining() <= Duration::from_secs(220));
+    assert_eq!(pr_push_budget(&legacy), Duration::from_secs(160));
+    assert!(Deadline::for_client(true, false).remaining() > Duration::from_secs(1700));
+    let deadline = Deadline::for_client(true, true);
     assert!(deadline.remaining() <= OPEN_PR_BUDGET);
     assert_eq!(deadline.step(PR_LOOKUP_TIMEOUT), PR_LOOKUP_TIMEOUT);
     assert_eq!(

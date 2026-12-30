@@ -595,6 +595,10 @@ thread_tail?: boolean,
  */
 workspace_updates?: boolean, 
 /**
+ * Push and PR requests can opt into long pre-push hooks.
+ */
+long_push?: boolean, 
+/**
  * A thread action, a Stop or an approval answer may be sent again
  * after a dropped connection (ADR-210): the daemon runs a request
  * wrapped in `once` at most once per action id and answers later

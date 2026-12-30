@@ -260,6 +260,7 @@ async fn run(
         ClientRequest::GitPush {
             thread_id,
             set_upstream,
+            long_push,
             expect,
         } => {
             let result = git_actions::push(
@@ -268,6 +269,7 @@ async fn run(
                 set_upstream,
                 expect,
                 Some(naming(state)),
+                long_push,
             )
             .await?;
             crate::server::record_audit(
