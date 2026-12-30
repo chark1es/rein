@@ -373,6 +373,25 @@ impl EventStream {
             }
             for line in complete {
                 if let Some(probe) = &gap
+                    && (line.contains("session.execution.started")
+                        || line.contains("session.inbox.delivered"))
+                    && let Ok(value) = serde_json::from_str::<Value>(
+                        line.trim().strip_prefix("data:").unwrap_or(&line),
+                    )
+                    && let Some(session) = value["data"]["sessionID"].as_str()
+                    && {
+                        let parser = lock(&self.ctx.parser);
+                        parser.steer_boundary(probe, &value)
+                    }
+                    && let Ok(page) = self.ctx.message_page(session).await
+                    && let Some(messages) = page["data"].as_array()
+                {
+                    let recovered = lock(&self.ctx.parser).before_steer(probe, &value, messages);
+                    if !self.send_all(recovered).await {
+                        return Followed::Stop;
+                    }
+                }
+                if let Some(probe) = &gap
                     && line.contains("session.execution.")
                     && let Ok(value) = serde_json::from_str::<Value>(
                         line.trim().strip_prefix("data:").unwrap_or(&line),
@@ -850,12 +869,7 @@ impl StreamContext {
                 return Ok(Vec::new());
             }
         }
-        let history = self
-            .get_json(
-                &format!("/api/session/{session}/message"),
-                &[("order", "desc"), ("limit", &HISTORY_PAGE.to_string())],
-            )
-            .await?;
+        let history = self.message_page(session).await?;
         let messages = history["data"]
             .as_array()
             .ok_or("the message list had no data")?;
@@ -909,6 +923,14 @@ impl StreamContext {
         Ok(None)
     }
 
+    async fn message_page(&self, session: &str) -> Result<Value, String> {
+        self.get_json(
+            &format!("/api/session/{session}/message"),
+            &[("order", "desc"), ("limit", &HISTORY_PAGE.to_string())],
+        )
+        .await
+    }
+
     /// The newest execution end in a session's history, when it is no older
     /// than `since_ms`.
     async fn history_end(
@@ -916,13 +938,7 @@ impl StreamContext {
         session: &str,
         since_ms: Option<i64>,
     ) -> Result<Option<HistoryEnd>, String> {
-        let limit = HISTORY_PAGE.to_string();
-        let value = self
-            .get_json(
-                &format!("/api/session/{session}/message"),
-                &[("order", "desc"), ("limit", limit.as_str())],
-            )
-            .await?;
+        let value = self.message_page(session).await?;
         let Some(messages) = value["data"].as_array() else {
             return Err("the message list had no data".into());
         };
@@ -1445,6 +1461,70 @@ mod tests {
                 .collect();
             assert_eq!(visible, ["first", "tag", "second tail"]);
             assert_eq!(ended(&events), [TurnStatus::Completed]);
+        }
+    }
+
+    #[tokio::test]
+    async fn live_steer_after_a_gap_streams_and_finishes_with_its_own_result() {
+        for separate in [false, true] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_post(100, Some("prompt".into()));
+            parser.posted();
+            parser.push_value(&own("session.execution.started"));
+            let delta = |id: &str, text: &str| {
+                ev(
+                    "session.text.delta",
+                    json!({"sessionID":OWN,"assistantMessageID":id,"delta":text}),
+                )
+            };
+            let mut events = parser.push_value(&delta("early", "one"));
+            parser.admission.begin("follow".into(), "tag".into());
+            let gap = parser.reconnected().unwrap();
+            let mut history = vec![
+                idle("failed", 400),
+                json!({"type":"assistant","id":"late","content":[{"type":"text","text":"two"}]}),
+                json!({"type":"user","id":"follow"}),
+            ];
+            if separate {
+                history.push(json!({"type":"idle","id":"first-end","outcome":"succeeded","time":{"created":200}}));
+            }
+            history.extend([
+                json!({"type":"assistant","id":"early","content":[{"type":"text","text":"one tail"}]}),
+                json!({"type":"user","id":"prompt"}),
+            ]);
+            if separate {
+                let start = own("session.execution.started");
+                events.extend(parser.before_steer(&gap, &start, &history));
+                events.extend(parser.push_value(&start));
+            } else {
+                events.extend(parser.push_value(&delta("early", " tail")));
+            }
+            let delivered = ev(
+                "session.inbox.delivered",
+                json!({"sessionID":OWN,"inboxID":"follow"}),
+            );
+            events.extend(parser.before_steer(&gap, &delivered, &history));
+            events.extend(parser.push_value(&delivered));
+            let live = parser.push_value(&delta("late", "two"));
+            assert!(matches!(live.as_slice(), [HarnessEvent::TextDelta { text }] if text == "two"));
+            events.extend(live);
+            events.extend(parser.push_value(&own("session.execution.failed")));
+            let ctx = idle_history(parser, history).await;
+            events.extend(reconcile_now(&ctx).await.unwrap());
+            let visible: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::TextDelta { text } => Some(text.as_str()),
+                    HarnessEvent::SteerReceipt {
+                        steer_id,
+                        accepted: true,
+                    } => Some(steer_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(visible, ["one", " tail", "tag", "two"]);
+            assert_eq!(ended(&events), [TurnStatus::Failed]);
         }
     }
 
