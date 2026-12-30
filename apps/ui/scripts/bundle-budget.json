@@ -52,6 +52,15 @@
       "reason": "File tree belongs in the lazy RightPanel / WorkspaceFiles chunk"
     },
     {
+      "id": "library-edits",
+      "modules": [
+        "src/features/mcp/editor.ts",
+        "src/features/mcp/store.ts",
+        "src/features/skills/store.ts"
+      ],
+      "reason": "The sidebar needs inventories and approvals. Server edits and skill changes load with their pages"
+    },
+    {
       "id": "worktree-confirmation",
       "modules": [
         "src/features/worktrees/RunSetup.tsx",

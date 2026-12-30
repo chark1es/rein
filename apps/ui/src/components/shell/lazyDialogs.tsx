@@ -20,7 +20,7 @@ import {
 } from "@/components/shell/lazyPanes";
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
 import { closeGuestShare, useGuest } from "@/features/guest/guestStore";
-import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
+import { pendingMcpApprovals, useMcp } from "@/features/mcp/inventory";
 import {
   closePromptLink,
   usePromptLinkOffer,

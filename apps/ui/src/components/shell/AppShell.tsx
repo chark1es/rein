@@ -54,7 +54,7 @@ import { Toaster } from "@/components/ui/sonner";
 import { useWindowCapture } from "@/features/capture/listener";
 import { DemoBanner } from "@/features/demo/DemoBanner";
 import { closeGuestShare, useGuest } from "@/features/guest/guestStore";
-import { ensureMcpEvents } from "@/features/mcp/store";
+import { ensureMcpEvents } from "@/features/mcp/inventory";
 import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
