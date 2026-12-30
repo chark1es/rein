@@ -1604,8 +1604,12 @@ fn followed_rows_sql() -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "(kind NOT IN ({types})
-          OR COALESCE(other_thread, thread_id) IN (SELECT value FROM json_each(?)))"
+        // Older rows can lack a header and even valid JSON. Use the
+        // row owner here, then check the decoded event before delivery.
+        "(CASE WHEN h.seq IS NOT NULL THEN h.kind
+               WHEN json_valid(event_json) THEN json_extract(event_json, '$.type')
+          END NOT IN ({types})
+          OR thread_id IN (SELECT value FROM json_each(?)))"
     )
 }
 
@@ -1803,7 +1807,7 @@ pub(crate) fn belongs_to(event: &Event, id: &ThreadId) -> bool {
     }
 }
 
-fn owned_event(json: &str, id: &ThreadId) -> Result<Event, JournalError> {
+pub(crate) fn owned_event(json: &str, id: &ThreadId) -> Result<Event, JournalError> {
     let event = serde_json::from_str(json)?;
     if !belongs_to(&event, id) {
         return Err(JournalError::Serialisation(serde::de::Error::custom(
@@ -5580,19 +5584,16 @@ impl Journal for SqliteJournal {
         )
         .fetch_all(&self.reader)
         .await?;
-        let mut by_thread: HashMap<String, Vec<Event>> = HashMap::new();
+        let mut by_thread: HashMap<ThreadId, Vec<Event>> = HashMap::new();
         for row in rows {
-            let thread_id: String = row.try_get("thread_id")?;
-            let event_json: String = row.try_get("event_json")?;
-            by_thread
-                .entry(thread_id)
-                .or_default()
-                .push(serde_json::from_str(&event_json)?);
+            let thread_id = ThreadId::new(row.try_get::<String, _>("thread_id")?);
+            let event = owned_event(row.try_get("event_json")?, &thread_id)?;
+            by_thread.entry(thread_id).or_default().push(event);
         }
         Ok(by_thread
             .into_iter()
             .filter(|(_, events)| !running_compactions(events).is_empty())
-            .map(|(thread_id, _)| ThreadId::new(thread_id))
+            .map(|(thread_id, _)| thread_id)
             .collect())
     }
 
@@ -5775,7 +5776,7 @@ impl Journal for SqliteJournal {
                         COALESCE(SUM(CASE WHEN followed THEN size ELSE 0 END), 0) AS bytes
                    FROM (SELECT octet_length(event_json) AS size,
                                 {} AS followed
-                           FROM daemon_wire_with_headers
+                           FROM daemon_wire_events LEFT JOIN daemon_event_headers h USING (seq)
                           WHERE seq > ? AND seq <= ?
                           ORDER BY seq ASC
                           LIMIT ?)",
@@ -5844,7 +5845,7 @@ impl Journal for SqliteJournal {
                 }
                 Some(followed) => {
                     let sql = format!(
-                        "SELECT seq, thread_id, event_json FROM daemon_wire_with_headers
+                        "SELECT seq, thread_id, event_json FROM daemon_wire_events LEFT JOIN daemon_event_headers h USING (seq)
                       WHERE seq > ? AND seq <= ? AND {}
                       ORDER BY seq ASC LIMIT ?",
                         followed_rows_sql()
@@ -11596,6 +11597,12 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text, "question 1");
         assert!(journal.read_wire_since(&owner, 0).await.is_err());
+        assert!(
+            journal
+                .read_wire_of_types(&owner, &["item_completed"])
+                .await
+                .is_err()
+        );
         let events = journal.read_wire_since_global(0).await.unwrap();
         assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 4]);
         let page = journal.read_wire_global_page(1, 4, 1, None).await.unwrap();
