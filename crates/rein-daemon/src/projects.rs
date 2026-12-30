@@ -279,6 +279,7 @@ impl ProjectService {
     }
 
     async fn register(&self, path: PathBuf, name: Option<String>) -> Result<Project, ProtoError> {
+        picker_path(&path)?;
         self.refuse_chats_root(&path)?;
         let path_text = path.display().to_string();
         let mut projects = self.projects.lock().await;
@@ -373,7 +374,7 @@ impl ProjectService {
         &self,
         root: Option<&str>,
     ) -> Result<ProjectSettings, ProtoError> {
-        let root = match root.map(str::trim).filter(|root| !root.is_empty()) {
+        let root = match root.filter(|root| !root.trim().is_empty()) {
             Some(root) => Some(self.expand(root)?),
             None => None,
         };
@@ -429,10 +430,11 @@ impl ProjectService {
         submission_id: Option<String>,
     ) -> Result<ProjectClone, ProtoError> {
         let url = clone_url(url)?;
-        let parent = match parent.map(str::trim).filter(|parent| !parent.is_empty()) {
+        let parent = match parent.filter(|parent| !parent.trim().is_empty()) {
             Some(parent) => self.existing_parent(parent)?,
             None => {
                 let root = self.managed_root();
+                picker_path(&root)?;
                 std::fs::create_dir_all(&root).map_err(|error| {
                     ProtoError::new(
                         ProtoErrorCode::Internal,
@@ -440,11 +442,12 @@ impl ProjectService {
                         "Choose another folder for cloned repositories in Settings.",
                     )
                 })?;
+                let root = canonical(&root).map_err(|error| internal(error.to_string()))?;
+                picker_path(&root)?;
                 root
             }
         };
         let folder = folder
-            .map(str::trim)
             .filter(|folder| !folder.is_empty())
             .map(|folder| segment(folder).map(str::to_owned))
             .transpose()?;
@@ -812,7 +815,7 @@ impl ProjectService {
 
     /// Lists the folders inside one directory.
     pub fn browse(&self, path: Option<&str>) -> Result<DirectoryListing, ProtoError> {
-        let path = match path.map(str::trim).filter(|path| !path.is_empty()) {
+        let path = match path.filter(|path| !path.trim().is_empty()) {
             Some(path) => self.expand(path)?,
             None => self.home.clone(),
         };
@@ -822,6 +825,7 @@ impl ProjectService {
                 "Check the path, or start from your home folder.",
             )
         })?;
+        picker_path(&path)?;
         if !path.is_dir() {
             return Err(invalid(
                 format!("{} is not a folder", path.display()),
@@ -839,7 +843,9 @@ impl ProjectService {
             if entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
             if name.starts_with('.') {
                 continue;
             }
@@ -873,12 +879,18 @@ impl ProjectService {
                 "Pick an existing folder to create the project in.",
             ));
         }
+        let parent = canonical(&parent).map_err(|error| {
+            invalid(
+                format!("cannot resolve {}: {error}", parent.display()),
+                "Pick an existing folder.",
+            )
+        })?;
+        picker_path(&parent)?;
         Ok(parent)
     }
 
     /// Expands `~` and requires an absolute result.
     fn expand(&self, path: &str) -> Result<PathBuf, ProtoError> {
-        let path = path.trim();
         let expanded = if path == "~" {
             self.home.clone()
         } else if let Some(rest) = path.strip_prefix("~/") {
@@ -895,6 +907,7 @@ impl ProjectService {
                 "Start the path with / or ~.",
             ));
         }
+        picker_path(&expanded)?;
         Ok(expanded)
     }
 
@@ -910,6 +923,27 @@ impl ProjectService {
         crate::atomic_file::write_atomic(&self.path, &body)
             .map_err(|error| internal(format!("could not save projects: {error}")))
     }
+}
+
+/// Older clients trim workspace keys. Refuse ambiguous roots before
+/// browsing or registering them, including aliases and trailing separators.
+fn picker_path(path: &Path) -> Result<(), ProtoError> {
+    let Some(raw) = path.to_str() else {
+        return Err(invalid(
+            "The folder name is not valid UTF-8.",
+            "Choose another folder.",
+        ));
+    };
+    let ambiguous = |part: &str| part.trim_end() != part || (cfg!(windows) && part.ends_with('.'));
+    if raw.trim_start() != raw || path.components().any(|component| {
+        matches!(component, Component::Normal(name) if name.to_str().is_some_and(ambiguous))
+    }) {
+        return Err(invalid(
+            "This path contains a folder name that could open a different folder.",
+            "Choose a folder without trailing spaces or a Windows trailing dot.",
+        ));
+    }
+    Ok(())
 }
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1188,13 +1222,17 @@ fn is_empty_dir(path: &Path) -> bool {
 /// One plain folder name every platform accepts: no separators, no
 /// `.`/`..`, no leading dash, and nothing Windows refuses.
 fn segment(name: &str) -> Result<&str, ProtoError> {
-    let name = name.trim();
     let mut components = Path::new(name).components();
     let single = matches!(
         (components.next(), components.next()),
         (Some(Component::Normal(_)), None)
     );
-    if name.is_empty() || !single || name.starts_with('-') || name.contains(['/', '\\']) {
+    if name.trim() != name
+        || name.is_empty()
+        || !single
+        || name.starts_with('-')
+        || name.contains(['/', '\\'])
+    {
         return Err(invalid(
             format!("“{name}” is not a folder name"),
             "Use one folder name without slashes.",
@@ -2373,6 +2411,59 @@ mod tests {
             repo_owner("git@github.com:acme/api.git").as_deref(),
             Some("acme")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_picked_folder_cannot_be_trimmed_to_its_sibling() {
+        use std::os::unix::ffi::OsStrExt;
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let projects = service(data.path(), home.path());
+        for name in ["app", "app "] {
+            std::fs::create_dir(home.path().join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(home.path().join("app "), home.path().join("alias")).unwrap();
+        std::fs::create_dir(
+            home.path()
+                .join(std::ffi::OsStr::from_bytes(b"invalid\xff")),
+        )
+        .unwrap();
+        let listing = projects.browse(Some("  ")).unwrap();
+        assert!(!listing.entries.iter().any(|e| e.name.contains('�')));
+        let spaced = listing.entries.iter().find(|e| e.name == "app ").unwrap();
+        for path in [
+            spaced.path.as_str(),
+            "~/app ",
+            "~/app /",
+            "~/app /.",
+            "~/alias",
+        ] {
+            assert!(projects.browse(Some(path)).is_err(), "{path}");
+            assert!(
+                projects
+                    .add(ProjectSource::Existing { path: path.into() }, None)
+                    .await
+                    .is_err()
+            );
+            assert!(projects.existing_parent(path).is_err());
+        }
+        assert!(
+            projects
+                .add(
+                    ProjectSource::NewFolder {
+                        parent: "~/alias".into(),
+                        name: "new".into(),
+                        git_init: false
+                    },
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert!(!home.path().join("app /new").exists());
+        assert!(projects.list().await.is_empty());
+        assert!(projects.browse(Some("~/app")).is_ok());
     }
 
     #[test]
