@@ -115,7 +115,8 @@ pub struct ProjectService {
     managed_root: std::sync::Mutex<Option<PathBuf>>,
     clones: std::sync::Mutex<BTreeMap<String, CloneJob>>,
     // Serializes destination reservation with reclaim, never with Cancel.
-    destinations: std::sync::Mutex<()>,
+    // Inline AddProject clones have no background job in `clones`.
+    destinations: std::sync::Mutex<Vec<PathBuf>>,
     /// [`UNFINISHED_FILE`], as loaded and kept up to date.
     unfinished: std::sync::Mutex<Vec<Unfinished>>,
     clone_events: broadcast::Sender<ProjectCloneEvent>,
@@ -123,6 +124,16 @@ pub struct ProjectService {
     clone_config: Option<PathBuf>,
     stall_timeout: Duration,
     fs: Option<Arc<crate::fs::FsService>>,
+}
+
+/// An inline request can be dropped while Git is running. Release the
+/// reservation even in that case, retaining the durable recovery record.
+struct InlineClone<'a>(&'a ProjectService, PathBuf);
+
+impl Drop for InlineClone<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.destinations).retain(|path| path != &self.1);
+    }
 }
 
 fn invalid(message: impl Into<String>, hint: impl Into<String>) -> ProtoError {
@@ -163,7 +174,7 @@ impl ProjectService {
             unfinished: std::sync::Mutex::new(unfinished),
             managed_root: std::sync::Mutex::new(file.managed_root.map(PathBuf::from)),
             clones: std::sync::Mutex::new(BTreeMap::new()),
-            destinations: std::sync::Mutex::new(()),
+            destinations: Default::default(),
             clone_events: broadcast::channel(256).0,
             #[cfg(test)]
             clone_config: None,
@@ -349,23 +360,57 @@ impl ProjectService {
                 let path = parent.join(&folder);
                 self.refuse_chats_root(&path)?;
                 if path.is_symlink() || path.exists() && !is_empty_dir(&path) {
-                    return Err(invalid(
-                        format!("{} already exists", path.display()),
-                        "Choose another folder name, or open the existing folder instead.",
-                    ));
+                    let previous = self.unfinished_at(&path);
+                    let reclaimed = if let Some(record) = previous {
+                        matches!(
+                            occupant(&path, &url, Some(&record)).await,
+                            Occupant::Partial
+                        ) && self.reclaim_leftover(&record)
+                    } else {
+                        false
+                    };
+                    if !reclaimed {
+                        return Err(invalid(
+                            format!("{} already exists", path.display()),
+                            "Choose another folder name, or open the existing folder instead.",
+                        ));
+                    }
                 }
+                let _reservation = {
+                    let mut inline = lock(&self.destinations);
+                    if inline.contains(&path)
+                        || lock(&self.clones)
+                            .values()
+                            .any(|job| job.clone.state == CloneState::Running && job.path == path)
+                    {
+                        return Err(already_cloning(&path));
+                    }
+                    inline.push(path.clone());
+                    InlineClone(self, path.clone())
+                };
                 // No total deadline: only a clone that stops making progress
                 // is stopped. Background clones report the same progress.
                 let (_cancel, never) = watch::channel(false);
                 let owner = format!("cln_{}", uuid::Uuid::now_v7().simple());
-                if !path.exists() {
+                let fresh = !path.exists();
+                if fresh {
                     check_effect()?;
                     std::fs::create_dir(&path).map_err(|e| internal(e.to_string()))?;
                 }
                 let opened =
                     same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?;
                 check_destination(&path, &opened)?;
-                clone::run(
+                if !is_empty_dir(&path) {
+                    return Err(changed_folder());
+                }
+                check_effect()?;
+                let record = Unfinished {
+                    owner: owner.clone(),
+                    path: path.clone(),
+                    fresh,
+                };
+                self.note_unfinished(record.clone());
+                let result = clone::run(
                     &parent,
                     &url,
                     &path,
@@ -376,10 +421,19 @@ impl ProjectService {
                     never,
                     |_| {},
                 )
-                .await
-                .map_err(clone::CloneFailure::into_error)?;
+                .await;
+                check_destination(&path, &opened)?;
+                self.refuse_chats_root(&path)?;
+                check_effect()?;
+                if let Err(failure) = result {
+                    let mut error = failure.into_error();
+                    if !self.clean_failed_clone(&record) {
+                        error.hint = Some(incomplete_checkout(&path).message);
+                    }
+                    return Err(error);
+                }
+                self.forget_unfinished(&path, &owner);
                 finish_checkout(&path, &opened, &owner).await?;
-                self.forget_unfinished(&path, "");
                 cloned = Some(opened);
                 path
             }
@@ -452,13 +506,16 @@ impl ProjectService {
         Ok(self.describe(project))
     }
 
-    fn check_checkout(&self, path: &Path) -> Result<(), ProtoError> {
+    fn unfinished_at(&self, path: &Path) -> Option<Unfinished> {
         // Release the records lock before reading the selected drive.
-        let record = lock(&self.unfinished)
+        lock(&self.unfinished)
             .iter()
             .find(|r| r.path == path)
-            .cloned();
-        refuse_incomplete(path, record.as_ref())
+            .cloned()
+    }
+
+    fn check_checkout(&self, path: &Path) -> Result<(), ProtoError> {
+        refuse_incomplete(path, self.unfinished_at(path).as_ref())
     }
 
     /// All lookups on the selected drive happen here for startup recovery.
@@ -735,7 +792,10 @@ impl ProjectService {
         let (cancel, cancel_rx) = watch::channel(false);
         let (ended_tx, ended) = watch::channel(false);
         {
-            let _reservation = lock(&self.destinations);
+            let inline = lock(&self.destinations);
+            if inline.contains(&path) {
+                return Err(already_cloning(&path));
+            }
             let mut jobs = lock(&self.clones);
             prune(&mut jobs);
             // Checked again under the lock: two starts for one folder race.
@@ -852,19 +912,36 @@ impl ProjectService {
         if !holds_only_git(&leftover.path) {
             return false;
         }
-        let _reservation = lock(&self.destinations);
+        let inline = lock(&self.destinations);
         let running: Vec<_> = lock(&self.clones)
             .values()
             .filter(|job| job.clone.state == CloneState::Running)
             .map(|job| job.path.clone())
             .collect();
-        if running.iter().any(|path| same_folder(path, &leftover.path)) {
+        if inline
+            .iter()
+            .chain(&running)
+            .any(|path| same_folder(path, &leftover.path))
+        {
             return false;
         }
         if self.refuse_chats_root(&leftover.path).is_err() {
             return false;
         }
         discard_partial(leftover)
+    }
+
+    /// Called only after the child exited and the destination was checked.
+    fn clean_failed_clone(&self, record: &Unfinished) -> bool {
+        if is_empty_dir(&record.path) {
+            if record.fresh {
+                let _ = std::fs::remove_dir(&record.path);
+            }
+        } else if !discard_partial(record) {
+            return false;
+        }
+        self.forget_unfinished(&record.path, &record.owner);
+        true
     }
 
     /// Records a clone as started; it stays recorded until its folder is a
@@ -997,16 +1074,7 @@ impl ProjectService {
             }
             check_effect().map_err(Some)?;
             if let Err(failure) = result {
-                if is_empty_dir(&path) {
-                    if fresh {
-                        let _ = std::fs::remove_dir(&path);
-                    }
-                    self.forget_unfinished(&path, &clone_id);
-                } else if discard_partial(&record) {
-                    self.forget_unfinished(&path, &clone_id);
-                } else {
-                    kept = true;
-                }
+                kept = !self.clean_failed_clone(&record);
                 return Err(match failure {
                     clone::CloneFailure::Cancelled => None,
                     failure => Some(failure.into_error()),
@@ -3079,6 +3147,43 @@ mod tests {
             "the end comes as a frame"
         );
         assert!(*cancel_rx.borrow_and_update(), "git was told to stop");
+    }
+
+    #[tokio::test]
+    async fn an_inline_clone_is_recorded_and_protected_until_git_stops() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        if !origin_repo(&home.path().join("probe")) {
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/acme/api.git", listener.local_addr().unwrap());
+        let projects = service(data.path(), home.path());
+        let target = canonical(home.path()).unwrap().join("api");
+        let add = projects.add(
+            ProjectSource::Clone {
+                url,
+                parent: "~".into(),
+                name: None,
+            },
+            None,
+        );
+        tokio::pin!(add);
+        let (socket, _) = tokio::select! {
+            connected = listener.accept() => connected.unwrap(),
+            result = &mut add => panic!("Git ended before connecting: {result:?}"),
+        };
+        let recorded = service(data.path(), home.path())
+            .unfinished_at(&target)
+            .unwrap();
+        assert!(!recorded.owner.is_empty());
+        assert!(!projects.reclaim_leftover(&recorded));
+        assert!(target.join(".git").is_dir());
+        drop(socket);
+        drop(listener);
+        assert!(add.await.is_err());
+        assert!(!target.exists());
+        assert!(projects.unfinished_at(&target).is_none());
     }
 
     #[tokio::test]

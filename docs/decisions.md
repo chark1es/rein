@@ -3199,15 +3199,15 @@ followed by the final frame when cleanup ends. Failure and stall use the
 same cleanup rules.
 
 **Shutdown.** The daemon cancels all running clones and waits up to two
-seconds for cleanup alongside the rest of shutdown. Background clones
-record their destination and id in `unfinished-clones.json`. Git writes
+seconds for cleanup alongside the rest of shutdown. Background clones and
+clones started through Add Project record their destination and id in
+`unfinished-clones.json`. Git writes
 `rein.incomplete` in local config before checkout. A matching origin and a
 valid HEAD can precede both the files and the index. A marked checkout
 cannot be opened as a project or reused as a finished clone. The same
 applies to a destination recorded by an older daemon without an owner id,
 since those versions wrote no marker. Only success clears the marker,
-and registration checks the original directory identity
-again. A retry may reclaim a partial folder only when its marker matches
+and registration checks the original directory identity again. A retry may reclaim a partial folder only when its marker matches
 the saved id, it holds only `.git` and no running clone owns it. Other
 files stay in place. Startup drops records for folders known to be gone.
 
