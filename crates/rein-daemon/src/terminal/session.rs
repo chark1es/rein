@@ -1095,11 +1095,12 @@ impl Session {
             if query.bytes.is_empty() {
                 continue;
             }
-            if positioned && {
+            let answered = {
                 let answers = lock(&self.answers);
                 (0..query.count)
                     .all(|index| answers.is_answered(query.position, query.ordinal + index))
-            } {
+            };
+            if answered {
                 continue;
             }
             if positioned
@@ -1335,6 +1336,27 @@ impl Session {
         }
     }
 
+    fn retire_legacy_queries(&self, owner: &Viewer) {
+        let screen = lock(&self.screen);
+        let credit = lock(&owner.credit);
+        let replayed = lock(&owner.replayed);
+        let mut answers = lock(&self.answers);
+        for (end, query) in &screen.queries {
+            let delivered = credit.raw_contains(*end)
+                || replayed.iter().any(|(seq, ranges)| {
+                    *seq <= credit.snapshot_through
+                        && ranges.iter().any(|range| {
+                            range.position == query.position && range.ordinal == query.ordinal
+                        })
+                });
+            if delivered {
+                for index in 0..query.count {
+                    answers.accept(query.position, query.ordinal + index);
+                }
+            }
+        }
+    }
+
     /// Writes one queued input on the writer thread.
     ///
     /// Detach drops waiting viewer frames. An accepted paste still drains
@@ -1367,19 +1389,37 @@ impl Session {
                 writer.write_all(&item.data)?;
                 writer.flush()
             }
-            InputSource::Viewer { id, reply } => match write_input_locked(
-                writer,
-                &self.viewers,
-                &self.answers,
-                id,
-                &item.data,
-                reply,
-            ) {
-                Ok(()) | Err(ViewerInputError::NotAttached | ViewerInputError::Backpressure) => {
-                    Ok(())
+            InputSource::Viewer { id, reply } => {
+                let legacy = if reply == QueryReply::Unpositioned {
+                    lock(&self.viewers)
+                        .get(&id)
+                        .map(|entry| Arc::clone(&entry.viewer))
+                } else {
+                    None
+                };
+                match write_input_locked(
+                    writer,
+                    &self.viewers,
+                    &self.answers,
+                    id,
+                    &item.data,
+                    reply,
+                ) {
+                    Ok(true) => {
+                        // No ordinal came back. Any completed query delivered to
+                        // this owner could be the one it just answered. Retire
+                        // those before the writer accepts a recovered reply,
+                        // even if the owner disconnected during the PTY write.
+                        if let Some(owner) = legacy {
+                            self.retire_legacy_queries(&owner);
+                        }
+                        Ok(())
+                    }
+                    Ok(false)
+                    | Err(ViewerInputError::NotAttached | ViewerInputError::Backpressure) => Ok(()),
+                    Err(ViewerInputError::Io(error)) => Err(error),
                 }
-                Err(ViewerInputError::Io(error)) => Err(error),
-            },
+            }
         }
     }
 
@@ -2343,6 +2383,7 @@ fn terminal_exit(status: Option<portable_pty::ExitStatus>) -> TerminalExit {
 /// reach the shell in another. The record changes only after the bytes are
 /// written: a failed write must leave no answer claimed and no legacy owner,
 /// or the shell never sees the answer and no viewer may send it again.
+/// Returns whether the frame was written.
 fn write_input_locked(
     writer: &Mutex<Option<Box<dyn Write + Send>>>,
     viewers: &Mutex<HashMap<ViewerId, ViewerEntry>>,
@@ -2350,7 +2391,7 @@ fn write_input_locked(
     viewer_id: ViewerId,
     data: &[u8],
     reply: QueryReply,
-) -> Result<(), ViewerInputError> {
+) -> Result<bool, ViewerInputError> {
     let mut writer = lock(writer);
     let Some(writer) = writer.as_mut() else {
         return Err(ViewerInputError::Io(std::io::Error::other(
@@ -2368,7 +2409,7 @@ fn write_input_locked(
     } else {
         match accepts_reply(viewers, answers, viewer_id, &viewer, reply) {
             Some(accepted) => Some(accepted),
-            None => return Ok(()),
+            None => return Ok(false),
         }
     };
     writer.write_all(data).map_err(ViewerInputError::Io)?;
@@ -2376,7 +2417,7 @@ fn write_input_locked(
     if let Some(accepted) = accepted {
         commit_reply(viewers, answers, accepted);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A reply the arbitration accepted, committed once it is written.
@@ -5045,6 +5086,38 @@ mod tests {
             .unwrap();
         session.write_viewer_input(2, b"?", QueryReply::No).unwrap();
         wait_for_bytes(&written, b"\x1b[?1;2credgreen!?").await;
+    }
+
+    #[tokio::test]
+    async fn a_departed_legacy_owners_answer_is_not_recovered_again() {
+        for replay in [false, true] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+            let (old, _rx) = viewer();
+            let (slow, _slow_rx) = viewer();
+            session.add_viewer(1, 80, 24, false, Arc::clone(&old));
+            session.add_viewer(2, 80, 24, true, Arc::clone(&slow));
+            let _ = session.capture_for_attach();
+            session.push_output(b"\x1b[6");
+            session.push_output(b"n");
+            if replay {
+                old.record_snapshot_sent(session.resync(&old, 0).seq);
+            } else {
+                old.record_sent(1, 3);
+                old.record_sent(2, 1);
+            }
+            session
+                .write_viewer_input(1, b"legacy", QueryReply::Unpositioned)
+                .unwrap();
+            session.write_viewer_input(2, b"!", QueryReply::No).unwrap();
+            wait_for_bytes(&written, b"legacy!").await;
+            session.remove_viewer(1);
+            // One more request, never sent to the legacy owner, still needs an answer.
+            session.push_output(b"x\x1b[6n");
+            let _ = session.resync(&slow, 0);
+            session.write_viewer_input(2, b"?", QueryReply::No).unwrap();
+            wait_for_bytes(&written, b"legacy!\x1b[1;2R?").await;
+        }
     }
 
     #[tokio::test]
