@@ -16,7 +16,7 @@
  */
 
 import type { CacheBackend } from "./backend";
-import { Fence, isGeneration } from "./fence";
+import { Fence, isGeneration, type Pass, passOf } from "./fence";
 
 export type ImageCacheLimits = {
   /** Bytes kept in all. */
@@ -101,23 +101,43 @@ export class ImageCache {
         return null;
       }
       if (now - entry.usedAt > USE_AGAIN_MS) {
-        await this.fence.write([
-          { store: "imageIndex", row: { ...entry, usedAt: now } as IndexRow },
-        ]);
+        const row: IndexRow = { ...entry, usedAt: now };
+        // Only while it is still kept: another tab may have forgotten it.
+        await this.backend.change("imageIndex", (rows) =>
+          rows.some((other) => other.key === key) ? { put: [{ store: "imageIndex", row }] } : null,
+        );
       }
       return { bytes: row.bytes, mime: row.mime };
     });
   }
 
-  /**
-   * Keeps an image. `stillWanted` is asked when the write runs, and after it:
-   * a sign-out in between leaves nothing behind.
-   */
-  save(image: ImageKey, saved: SavedImage, stillWanted: () => boolean): Promise<void> {
-    if (saved.bytes.byteLength > this.limits.imageBytes) return Promise.resolve();
-    return this.serial(async () => {
+  /** A hello named the computer behind `target`: what other tabs forget from here on is seen. */
+  reach(target: string | null, hostKey: string): void {
+    this.passFor(target === null ? [hostKey] : [hostKey, target]);
+  }
+
+  /** Leave to keep images of a saved host, as of when this tab reached its computer. */
+  pass(hostKey: string): Pass {
+    return this.passFor([hostKey]);
+  }
+
+  private passFor(names: readonly string[]): Pass {
+    return passOf(() =>
+      this.serial(() => this.fence.take(names.flatMap((name) => this.fence.namesWith(name)))),
+    );
+  }
+
+  /** Keeps an image, unless its computer was forgotten since `pass` was taken. */
+  async save(
+    image: ImageKey,
+    saved: SavedImage,
+    pass: Pass = this.pass(image.hostKey),
+  ): Promise<void> {
+    if (saved.bytes.byteLength > this.limits.imageBytes) return;
+    const generations = await pass();
+    await this.serial(async () => {
       const key = rowKey(image);
-      if (!stillWanted() || (await this.backend.get("imageIndex", key))) return;
+      if (await this.backend.get("imageIndex", key)) return;
       const entry: IndexRow = {
         key,
         hostKey: image.hostKey,
@@ -128,15 +148,35 @@ export class ImageCache {
       await this.makeRoom(entry.bytes);
       // A copy of its own: storing a view would store the whole buffer under it.
       const row: ImageRow = { key, mime: saved.mime, bytes: saved.bytes.slice() };
-      const wrote = await this.fence.write([
-        { store: "imageIndex", row: entry },
-        { store: "images", row },
-      ]);
-      if (wrote && !stillWanted()) await this.drop([entry]);
+      await this.fence.write(
+        [
+          { store: "imageIndex", row: entry },
+          { store: "images", row },
+        ],
+        generations,
+      );
     });
   }
 
-  /** Forgets every image of one saved host. */
+  /**
+   * Forgets the images of computers by their targets and hosts, and refuses what
+   * any tab still downloads of them.
+   */
+  forget(names: readonly string[]): Promise<void> {
+    return this.serial(() =>
+      this.fence.forget((rows) => ({
+        names,
+        drop: (rows as readonly IndexRow[])
+          .filter((row) => !isGeneration(row) && names.includes(row.hostKey))
+          .flatMap(({ key }) => [
+            { store: "images", key },
+            { store: "imageIndex", key },
+          ]),
+      })),
+    );
+  }
+
+  /** Deletes every image of one saved host whose threads went for their age or for room. */
   clearHost(hostKey: string): Promise<void> {
     return this.serial(async () =>
       this.drop((await this.entries()).filter((entry) => entry.hostKey === hostKey)),

@@ -1,5 +1,5 @@
 import type { Attachment, ThreadId } from "@/gen";
-import { hostRefused, keptDataAccess } from "./refusals";
+import { hostRefused, refuses } from "./refusals";
 
 /**
  * Replies the outbox holds, kept on this device across reloads (ADR-093).
@@ -197,7 +197,7 @@ export function readAllHeldReplies(now = Date.now()): HeldThread[] {
         (reply) =>
           now - reply.since < HELD_REPLY_MAX_AGE_MS ||
           (target !== null && hostRefused(target.host)) ||
-          (reply.machine !== undefined && keptDataAccess(reply.machine) !== "use"),
+          (reply.machine !== undefined && refuses(reply.machine)),
       )
       .map((reply) =>
         reply.status === "waiting" && now - reply.since >= HELD_REPLY_RESEND_MS

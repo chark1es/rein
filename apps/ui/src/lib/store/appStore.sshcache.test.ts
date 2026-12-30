@@ -449,13 +449,8 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     await vi.waitFor(async () =>
       expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
     );
-    const { savedThreadsEpoch } = await import("./cache/instance");
     const image = { hostKey: "journal:jrn_laptop", id: "img", thumbnail: true };
-    await saveImage(
-      image,
-      { bytes: new Uint8Array(3), mime: "image/png" },
-      savedThreadsEpoch(image),
-    );
+    await saveImage(image, { bytes: new Uint8Array(3), mime: "image/png" });
     const descriptor = {
       connectUrl: "https://connect.example",
       machineId: "m_laptop",

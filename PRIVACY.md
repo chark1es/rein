@@ -313,6 +313,31 @@ after 30 days unused. When a computer refuses the device, its copy is hidden at 
 after 7 days, unless the computer accepts the device again before that. Replies and drafts you wrote
 for it are kept until you discard them or it accepts the device again.
 
+Each device also keeps, in its own storage and as you wrote it, what you typed and have not sent or
+saved: drafts of messages with their attachments, and from the IDE:
+
+- **unsaved file edits:** the whole text of the file as you changed it, the version it is based on,
+  the file's path and its git branch;
+- **review comments you have not sent,** with the lines they quote, the file's path and what you are
+  still typing.
+
+This work from the IDE never leaves the device and is not encrypted by the app. An edit goes when
+you save it or close the file without saving, a comment when you delete it or when it is in the
+draft of your message. Signing out deletes all of it, and removing a computer on this device deletes
+that computer's. If the browser refuses that deletion, what is left goes as old work does: anything
+unchanged for 30 days is deleted when the app starts, and once an hour while it is open. For a
+computer that refuses the device, or that left your account in another way than on this device, the
+version an edit is based on and the quoted lines are deleted with its saved threads, and your own
+text stays for those 30 days. The app then lists it for you to copy or discard, with the drafts and
+replies you did not send there. To name a computer that left your account, the device remembers its
+name and an id of it for 30 days. Nothing of this is kept for a computer you added over SSH.
+
+An edit or a comment that looks like it holds a secret is not stored. The app goes by the name of
+the file, the one from before a rename too when a diff shows it (such as `.env`, `.git-credentials`
+or a key file), and by the text (such as the first line of a private key, or a common kind of token
+or password). It cannot recognise every secret, so one in an unusual form can be stored with the
+rest. A comment you add to a message's draft is kept with that draft as it is.
+
 ## Retention and deletion
 
 - **Signing out** of the phone app ends that device's session and removes its

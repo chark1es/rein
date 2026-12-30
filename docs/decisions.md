@@ -22247,7 +22247,8 @@ state and back, and at launch showed one computer out of several.
   from its id, to look on this device only: nothing that asks a computer reads it.
 - **Signing out wins over every write.** It empties each database in one transaction that also names a new
   generation, and every write checks that generation inside its own transaction, so neither a tab left open nor
-  a write already under way puts anything back. A mark in `localStorage` tells the other tabs, which then keep
+  a write already under way puts anything back. A computer removed here ends its own writes the same way
+  (ADR-309). A mark in `localStorage` tells the other tabs, which then keep
   no thread, image or resume ticket until they are loaded again. This device lists the computers it keeps a
   ticket for, because a keychain cannot be listed and a switched-off computer is in no other list.
 - **A computer restored from a backup is read from the start.** Its journal ends below what this device has
@@ -22524,6 +22525,70 @@ An ambiguous diff within the original budget can need a second search. If the ca
 alone exceed the budget, both sides still count the whole middle as replaced. The shared
 fixture covers both limits. The wire format stays the same. With different versions, a
 file list can report a different total from the IDE bar, which counts the displayed diff.
+
+## ADR-309: Unsaved IDE work is kept on the device, as the person's words
+
+**Status:** Accepted (2026-12-30). Extends ADR-094, ADR-100 and ADR-297.
+
+### Context
+
+Unsaved file edits and review comments not sent yet lived in page memory. A reload, a restart or a
+phone ending the app's process dropped them without a word. A question before leaving would have
+covered only a browser tab, and not a process that is killed.
+
+### Decision
+
+1. **The work is kept, and the question is the fallback.** Edits and comments are stored as they are
+   typed. A browser tab asks before it is left only when something in it is not stored, and has no
+   `beforeunload` listener while nothing is unsaved.
+2. **It has an IndexedDB database of its own beside the saved threads** (`lib/store/cache/keptWork.ts`).
+   `localStorage` could still be written while a page closes, but has no transactions: another tab's
+   waiting write came back after a sign-out. What was typed in the last moment before a reload is
+   therefore asked about instead. It is rare: what usually comes before a reload or a close, the pointer
+   leaving the page, a shortcut's first key or the window losing the focus, stores what waits.
+3. **Forgetting wins over every write, by the fence of ADR-297.** `Fence` had one generation, for signing
+   out. It now also has one for each target and host key. A connection gets a pass at its hello: the
+   generations as they are then. Every write compares its pass inside its own transaction. Signing out,
+   and removing a computer, delete and name new generations in one transaction, so both end every pass
+   from before them, in this tab and in others. Saved threads, chat images and this work share the rule,
+   each in its own database, and it replaces the counters each page kept for itself. A tab keeps the
+   generations it read first, so a reconnect does not save again what another tab removed. A computer
+   that only refuses this device, or whose copy was deleted for its age, gets no new generation.
+4. **It is the person's words, so nothing else deletes it but a month without a change.** A row keeps the
+   words apart from what came from the computer: the text and etag an edit is based on, the lines a
+   comment quotes. `keptDataAccess` decides about a computer that refuses this device. `hide` shows
+   nothing in the IDE and changes nothing. `delete` drops only what came from the computer. A computer
+   that the account does not name any more, removed on another device, is on the same list with its own
+   reason (`noteLeft`) and is `delete` at once. Either way the words are offered with the drafts and
+   replies that were not sent (`HiddenComputers.tsx`). They go by their own age once the computer left.
+5. **An edit comes back as an unsaved tab with the etag it was based on.** The file is then read like any
+   other tab's, and the conflict checks that were there decide the rest. An edit whose base was dropped
+   carries an etag no file has, so its save is always a conflict. Only a whole text confirms an edit: a
+   file that turned binary has none, which is not the same as an empty one.
+6. **Windows do not overwrite each other.** A row carries a revision, and a window changes or removes only
+   the row it read or wrote. When two hold different text for one file, the first keeps the row and the
+   second asks before it is left. A comment is claimed in a transaction before it is sent, so only one
+   window sends it. Its row goes, by its id, once the draft that has it is stored.
+   Within a window a removal wins over every write asked for before it: an entry has one latest word, the
+   database hears them in order, and a row the window wrote is its own even when the answer to the write
+   was lost. Bringing work back is no change, so it does not start the month anew.
+7. **Work that may hold a secret is not kept** (`secretWork.ts`): one rule for edits, quotes and comments,
+   on every name a file has and on the text. Saved threads replace a secret and keep the rest, but an
+   edit with a part replaced would be saved over the real file. The rule leaves out more than it must.
+   It lets code that only names a secret through, or most work on sign-in code would be lost.
+8. **The browser's secret database is opened again when its connection was closed.** Its writes and deletes
+   take a number shared by all tabs when they are asked for, and check it in their transaction: a try
+   that comes late yields to a newer sign-in or sign-out. The generations above could not decide this,
+   as they name sign-outs only, and a late sign-out must yield to a newer sign-in too.
+
+### Consequences
+
+- Code a person is editing lies unencrypted in the browser's storage until it is saved, up to 30 days.
+  `PRIVACY.md` says so.
+- A tab left open while another one removed a computer saves nothing more of it, also once it is added
+  back, until the tab is loaded again or learns itself that the computer left.
+- Undo history does not survive a reload; a phone still does not apply an update over an unsaved edit.
+- An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
 
 ## ADR-310: Writing a message never loses, changes or sends something by accident
 

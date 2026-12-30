@@ -12,10 +12,11 @@ import {
   undeliveredReplies,
   useApp,
 } from "@/lib/store/appStore";
+import { useUnsentWork } from "@/lib/store/cache/keptWork";
 import { keptDataAccess, type Refusal, useRefusals } from "@/lib/store/refusals";
 import type { Unsent } from "./UnsentDialog";
 
-function useUnsent(refusal: Refusal): { unsent: Unsent[]; changed: () => void } {
+function useUnsent(target: string, refusal: Refusal): { unsent: Unsent[]; changed: () => void } {
   const { computer, host } = refusal;
   const [changes, changed] = useReducer((count: number) => count + 1, 0);
   useEffect(() => subscribeDraftChanges(changed), []);
@@ -28,6 +29,7 @@ function useUnsent(refusal: Refusal): { unsent: Unsent[]; changed: () => void } 
       (key) => keptDataAccess(key) === "use" && sliceFor(key, state)?.localHostId === host,
     ),
   );
+  const { unsent: work, discard } = useUnsentWork(target);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `changes` says the words are others now.
   const unsent = useMemo(() => {
     const kept = JSON.parse(replies) as ReturnType<typeof undeliveredReplies>;
@@ -51,14 +53,24 @@ function useUnsent(refusal: Refusal): { unsent: Unsent[]; changed: () => void } 
             discard: () => void drafts.slots.clearIfRevision(draft, draft.revision),
           }),
         ),
+      ...work.map(
+        ({ id, kind, about, text }): Unsent => ({
+          id,
+          kind: kind === "ide-edit" ? "edit" : "comment",
+          about,
+          text,
+          discard: () => discard(id),
+        }),
+      ),
     ];
-  }, [replies, shared, host, computer, changes]);
+  }, [replies, shared, host, computer, changes, work, discard]);
   return { unsent, changed };
 }
 
 /**
  * The computers that refuse this device (ADR-297): that their threads are
- * hidden and why, and the way to what was written for them and never sent.
+ * hidden and why, and the way to what was written for them and never sent. One
+ * that left the account stands here only for such words (ADR-309).
  * The one in front is named by the connection notice already, so here it
  * stands only for such words. It sits after the thread list, with the other
  * late notices (ADR-299).
@@ -68,19 +80,20 @@ export function HiddenComputers() {
   return (
     <>
       {Object.entries(refusals).map(([target, refusal]) => (
-        <HiddenComputer key={target} refusal={refusal} />
+        <HiddenComputer key={target} target={target} refusal={refusal} />
       ))}
     </>
   );
 }
 
-function HiddenComputer({ refusal }: { refusal: Refusal }) {
+function HiddenComputer({ target, refusal }: { target: string; refusal: Refusal }) {
   const { t } = useTranslation("shell");
-  const { unsent, changed } = useUnsent(refusal);
+  const { unsent, changed } = useUnsent(target, refusal);
   const [open, setOpen] = useState(false);
   const front = useApp((state) => state.focus === refusal.computer);
   const kept = useApp((state) => connectedMachines(state).includes(refusal.computer));
-  if (unsent.length === 0 && (front || !kept) && !open) return null;
+  const left = refusal.left === true;
+  if (unsent.length === 0 && (left || front || !kept) && !open) return null;
   const name = machineName(refusal.computer, refusal.name || undefined);
   const gone = keptDataAccess(refusal.computer) === "delete";
   return (
@@ -89,8 +102,8 @@ function HiddenComputer({ refusal }: { refusal: Refusal }) {
         <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       </span>
       <span className="grow">
-        <b>{t("connection.headline.authExpired", { name })}</b>{" "}
-        {t(gone ? "hiddenComputer.deleted" : "hiddenComputer.hidden")}
+        <b>{t(left ? "hiddenComputer.left" : "connection.headline.authExpired", { name })}</b>{" "}
+        {t(`hiddenComputer.${left ? "leftKept" : gone ? "deleted" : "hidden"}`)}
       </span>
       {unsent.length > 0 ? (
         <button
@@ -107,7 +120,7 @@ function HiddenComputer({ refusal }: { refusal: Refusal }) {
         open={open}
         title={t("hiddenComputer.title", { name })}
         onClose={() => setOpen(false)}
-        props={{ open, onOpenChange: setOpen, name, unsent, onDiscarded: changed }}
+        props={{ open, onOpenChange: setOpen, name, left, unsent, onDiscarded: changed }}
       />
     </div>
   );

@@ -939,6 +939,9 @@
   "hiddenComputer": {
     "hidden": "Sus hilos están ocultos hasta que lo acepte.",
     "deleted": "Sus hilos guardados se borraron a los 7 días.",
+    "left": "{{name}} ya no está en tu cuenta",
+    "leftKept": "Lo que escribiste para ese equipo y no enviaste se queda aquí hasta 30 días.",
+    "leftBody": "{{name}} no llegó a recibir esto. Copia lo que aún necesites. Se queda aquí hasta 30 días, hasta que lo descartes o {{name}} vuelva a tu cuenta.",
     "unsent_one": "{{count, number}} sin enviar",
     "unsent_many": "{{count, number}} sin enviar",
     "unsent_other": "{{count, number}} sin enviar",
@@ -947,6 +950,8 @@
     "empty": "Aquí ya no queda nada.",
     "reply": "Respuesta",
     "draft": "Borrador",
+    "edit": "Edición sin guardar",
+    "comment": "Comentario de revisión",
     "discard": "Descartar"
   }
 }

@@ -39,12 +39,12 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import { glyphForAgentState, glyphForThread } from "@/lib/agent";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
+import { drafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { machineSeed } from "@/lib/entities";
 import { monogram } from "@/lib/grouping";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { goUp } from "@/lib/platform/goBack";
-import { isTouchPrimary } from "@/lib/softwareKeyboard";
+import { isImeKey, isTouchPrimary } from "@/lib/softwareKeyboard";
 import {
   ensureThread,
   openNewThread,
@@ -56,14 +56,23 @@ import {
   toggleTerminal,
   useApp,
 } from "@/lib/store/appStore";
+import { useWorkOwner } from "@/lib/store/cache/keptWork";
+import type { MachineKey } from "@/lib/store/machines";
 import { latestRealTurn } from "@/lib/store/projection";
 import { activeThread } from "@/lib/thread-selection";
 import { cn } from "@/lib/utils";
 import { CodeEditor, type CursorPosition, type EditorSnapshots } from "./CodeEditor";
 import { DiffView } from "./DiffView";
 import { computeDiff } from "./diff";
+import { otherBranchOf } from "./keptEdits";
 import { languageLabel } from "./language";
-import { deleteReviewComment, type ReviewComment, sendCommentsToDraft } from "./reviewComments";
+import {
+  claimReviewComments,
+  deleteReviewComment,
+  type ReviewComment,
+  sendCommentsToDraft,
+  useKeptReviewComments,
+} from "./reviewComments";
 import { SearchPanel } from "./SearchPanel";
 import {
   baseOptions,
@@ -81,11 +90,17 @@ function workspaceName(path: string): string {
   return path.split("/").filter(Boolean).at(-1) ?? path;
 }
 
-function workspaceFor(thread: ThreadSummary | null, turnId: string | null): WorkspaceOption | null {
+function workspaceFor(
+  thread: ThreadSummary | null,
+  turnId: string | null,
+  computer: MachineKey | null,
+): WorkspaceOption | null {
   if (!thread?.workspace_path) return null;
   return {
+    computer,
     path: thread.workspace_path,
     host: thread.host,
+    branch: thread.branch ?? null,
     threadId: thread.thread_id,
     threadTitle: thread.title,
     turnId,
@@ -156,7 +171,13 @@ export function IdePane() {
   const latestTurn = useApp((state) =>
     threadId ? (latestRealTurn(state.logs[threadId]?.turns)?.id ?? null) : null,
   );
-  const workspace = useMemo(() => workspaceFor(thread, latestTurn), [thread, latestTurn]);
+  // An open thread is always the computer in front's.
+  const computer = useApp((state) => state.focus);
+  const workspace = useMemo(
+    () => workspaceFor(thread, latestTurn, computer),
+    [thread, latestTurn, computer],
+  );
+  const reviewComputer = useKeptReviewComments(computer, useWorkOwner(computer), threadId);
 
   const [panel, setPanel] = useState<"search" | "diff" | null>(null);
   const session = useIdeSession(workspace, panel === "diff");
@@ -387,26 +408,43 @@ export function IdePane() {
 
   /** Adds every pending comment to the thread's draft; sending stays manual. */
   const sendReviewComments = useCallback(
-    (comments: ReviewComment[]) => {
-      if (!workspace?.threadId || comments.length === 0) return;
-      sendCommentsToDraft({
-        host: workspace.host,
-        threadId: workspace.threadId,
-        comments,
-        read: readThreadDraft,
-        write: writeThreadDraft,
-        remove: deleteReviewComment,
-      });
-      pushToast({
-        title: i18n.t("ide:comments.added", { count: comments.length }),
-        description: i18n.t("ide:comments.addedBody"),
-      });
+    (asked: ReviewComment[]) => {
+      const { host, threadId: target } = workspace ?? {};
+      if (!host || !target || asked.length === 0) return;
+      const send = (comments: ReviewComment[]) => {
+        if (comments.length === 0) {
+          pushToast({
+            title: i18n.t("ide:comments.sentElsewhere"),
+            description: i18n.t("ide:comments.sentElsewhereBody"),
+          });
+          return;
+        }
+        sendCommentsToDraft({
+          host,
+          threadId: target,
+          comments,
+          read: readThreadDraft,
+          write: writeThreadDraft,
+          stored: (_host, _thread, revision) =>
+            drafts.slots.kept({ scope: "thread", host, target }, revision),
+          remove: deleteReviewComment,
+        });
+        pushToast({
+          title: i18n.t("ide:comments.added", { count: comments.length }),
+          description: i18n.t("ide:comments.addedBody"),
+        });
+      };
+      const mine = claimReviewComments(asked);
+      if (Array.isArray(mine)) send(mine);
+      else void mine.then(send);
     },
     [workspace],
   );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // The Escape that closes an input method's list does not close the pane.
+      if (isImeKey(event)) return;
       const mod = event.metaKey || event.ctrlKey;
       if (mod && event.key.toLowerCase() === "s") {
         event.preventDefault();
@@ -454,6 +492,7 @@ export function IdePane() {
     );
   }
   const external = active ? state.external[active.path] : undefined;
+  const begunOn = active ? otherBranchOf(state.workspaceKey, active.path, workspace.branch) : null;
   const readOnly = offline || !active || active.binary || active.truncated;
   const editor = (() => {
     if (!active) {
@@ -798,6 +837,18 @@ export function IdePane() {
           ) : null}
         </div>
 
+        {begunOn !== null ? (
+          <div
+            role="status"
+            className="flex flex-none items-center gap-2 border-b border-line bg-warn-soft px-4 py-1.5 text-xs text-warn"
+          >
+            <GitBranchIcon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
+            <span className="min-w-0 break-words">
+              {t("file.otherBranch", { from: begunOn, to: workspace.branch })}
+            </span>
+          </div>
+        ) : null}
+
         {external && active ? (
           <div
             style={{
@@ -854,6 +905,7 @@ export function IdePane() {
                 host={workspace.host}
                 harness={workspace.harness}
                 threadId={workspace.threadId}
+                computer={reviewComputer}
                 scopeLabel={state.diff?.label ?? state.diffFiles?.label ?? null}
                 changeTitle={workspace.threadTitle}
                 changeAt={

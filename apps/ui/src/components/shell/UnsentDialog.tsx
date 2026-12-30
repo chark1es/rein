@@ -13,19 +13,29 @@ import {
 } from "@/components/ui/dialog";
 
 /** Words the person wrote for a computer that never got them. */
-export type Unsent = { id: string; kind: "reply" | "draft"; text: string; discard: () => void };
+export type Unsent = {
+  id: string;
+  kind: "reply" | "draft" | "edit" | "comment";
+  /** The file it is about. */
+  about?: string;
+  text: string;
+  discard: () => void;
+};
 
-/** What was written for a computer that refuses this device, to copy or discard (ADR-297). */
+/** What was written for a computer that refuses this device, or left the account, to copy or discard. */
 export function UnsentDialog({
   open,
   onOpenChange,
   name,
+  left,
   unsent,
   onDiscarded,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   name: string;
+  /** It is no longer in the account. */
+  left: boolean;
   unsent: Unsent[];
   onDiscarded: () => void;
 }) {
@@ -36,7 +46,9 @@ export function UnsentDialog({
         <DialogHeader>
           <DialogTitle>{t("hiddenComputer.title", { name })}</DialogTitle>
           <DialogDescription>
-            {t(unsent.length > 0 ? "hiddenComputer.body" : "hiddenComputer.empty", { name })}
+            {t(`hiddenComputer.${unsent.length === 0 ? "empty" : left ? "leftBody" : "body"}`, {
+              name,
+            })}
           </DialogDescription>
         </DialogHeader>
         <DialogBody>
@@ -74,7 +86,10 @@ function UnsentRow({ words, onDiscard }: { words: Unsent; onDiscard: () => void 
   };
   return (
     <li className="flex flex-col gap-1.5 rounded-lg border border-line p-3">
-      <span className="text-small text-fg-2">{t(`hiddenComputer.${words.kind}`)}</span>
+      <span className="text-small break-words text-fg-2">
+        {t(`hiddenComputer.${words.kind}`)}
+        {words.about ? <bdi className="font-mono"> · {words.about}</bdi> : null}
+      </span>
       <p className="max-h-48 overflow-y-auto text-sm break-words whitespace-pre-wrap" dir="auto">
         {words.text}
       </p>

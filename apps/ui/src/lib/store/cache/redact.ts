@@ -146,3 +146,36 @@ export function redactSecrets(text: string): string {
     )
     .replace(RANDOM, (word) => (isRandom(word) ? REDACTED : word));
 }
+
+/** The first line of a private key, in every format tools write; its end may be missing. */
+const KEY_HEADER = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY|PuTTY-User-Key-File-|AGE-SECRET-KEY-1/;
+
+/** Code around a value, as in `token = readToken(...)`, rather than the value itself. */
+const CODE = /[(){}[\]<>.]/;
+
+/**
+ * Whether `text` holds something shaped like a credential, by the rules above.
+ * For text that must be kept as it is or not at all (`secretWork.ts`). An
+ * assignment counts only with a value written out, or code could not be kept.
+ */
+export function holdsSecret(text: string): boolean {
+  const has = (pattern: RegExp, isReal: (match: RegExpMatchArray) => boolean = () => true) => {
+    for (const match of text.matchAll(pattern)) if (isReal(match)) return true;
+    return false;
+  };
+  const isValue = ([, , value = ""]: RegExpMatchArray) => /\d/.test(value) && !isPlaceholder(value);
+  return (
+    KEY_HEADER.test(text) ||
+    has(PREFIXED) ||
+    has(JWT) ||
+    has(URL_PASSWORD, ([, , password = ""]) => !isPlaceholder(password)) ||
+    has(AUTHORIZATION, isValue) ||
+    has(TOKEN_HEADER, isValue) ||
+    has(ASSIGNMENT, ([, head = "", value = ""]) =>
+      /["']$/.test(head)
+        ? looksLikeSecretValue(value)
+        : /\d/.test(value) && !CODE.test(value) && looksLikeSecretValue(value),
+    ) ||
+    has(RANDOM, ([word]) => isRandom(word))
+  );
+}

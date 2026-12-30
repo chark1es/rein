@@ -758,7 +758,7 @@ describe("ThreadCache", () => {
         ]);
       return { cache, other, rows };
     };
-    // Each has passed `stillWanted` when the sign-out lands.
+    // Each has begun when the sign-out lands.
     const writes: Array<[string, (cache: ThreadCache) => Promise<unknown>]> = [
       ["a list", (cache) => cache.saveHost("machine:m_1", snapshot("journal:jrn_a"))],
       ["a cursor", (cache) => cache.saveCursor("journal:jrn_a", 99)],
@@ -780,6 +780,59 @@ describe("ThreadCache", () => {
       expect(rows()).toEqual([]);
       await other.saveHost("machine:m_2", snapshot("journal:jrn_b"));
       expect(await other.loadTarget("machine:m_2")).not.toBeNull();
+    });
+  });
+
+  describe("a computer removed in another tab while this one is connected to it", () => {
+    const tabs = () => {
+      const idb = fakeIndexedDb();
+      const open = () => new ThreadCache(indexedDbBackend(idb.factory) ?? memoryBackend());
+      return { here: open(), there: open() };
+    };
+    const saved = snapshot("journal:jrn_a", { machineId: "m_1" });
+    const opened = [{ threadId: "t1", log: log([turn("a", "hi")]) }];
+
+    it.each([
+      ["with something saved", true],
+      ["before anything was saved", false],
+    ])("is not saved again, %s", async (_when, first) => {
+      const { here, there } = tabs();
+      const pass = here.reach("machine:m_1", "journal:jrn_a");
+      const other = here.reach("machine:m_2", "journal:jrn_b");
+      await pass();
+      if (first) await here.saveHost("machine:m_1", saved, pass);
+      await there.clearTarget("machine:m_1");
+
+      expect(await here.saveHost("machine:m_1", saved, pass)).toBe(false);
+      expect(await here.saveCursor("journal:jrn_a", 99, pass)).toBe(false);
+      expect(await here.saveLogs("journal:jrn_a", opened, pass)).toBe(false);
+      // Nor after a reconnect, which the person did not ask for.
+      const again = here.reach("machine:m_1", "journal:jrn_a");
+      expect(await here.saveHost("machine:m_1", saved, again)).toBe(false);
+      expect(await there.loadHost("journal:jrn_a")).toBeNull();
+      expect(await there.loadTarget("machine:m_1")).toBeNull();
+      expect(await here.saveHost("machine:m_2", snapshot("journal:jrn_b"), other)).toBe(true);
+    });
+
+    it("is saved again by both once both know it left the account, and it is back", async () => {
+      const { here, there } = tabs();
+      await here.reach("machine:m_1", "journal:jrn_a")();
+      await there.reach("machine:m_1", "journal:jrn_a")();
+      await there.keepMachines(new Set());
+      await here.keepMachines(new Set());
+      for (const tab of [there, here]) {
+        const pass = tab.reach("machine:m_1", "journal:jrn_a");
+        expect(await tab.saveHost("machine:m_1", saved, pass)).toBe(true);
+      }
+    });
+
+    it("goes on being saved when its copy was only deleted, not forgotten", async () => {
+      const { here, there } = tabs();
+      const pass = here.reach("machine:m_1", "journal:jrn_a");
+      await here.saveHost("machine:m_1", saved, pass);
+      await there.leaveTargets((target) => target === "machine:m_1");
+      expect(await there.loadTarget("machine:m_1")).toBeNull();
+      expect(await here.saveHost("machine:m_1", saved, pass)).toBe(true);
     });
   });
 
@@ -806,6 +859,16 @@ describe("ThreadCache", () => {
       await cache.keepMachines(new Set(["m_mine"]));
     }
     expect((await cache.loadTarget("paired:key_a"))?.hostKey).toBe("journal:jrn_p");
+  });
+
+  it("keeps an older daemon reached by address whose host is named like a machine", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    // It names no journal, only the machine of an account that is not this one.
+    const pass = cache.reach(null, "machine:m_elsewhere");
+    await cache.saveHost(null, snapshot("machine:m_elsewhere"), pass);
+    await cache.keepMachines(new Set(["m_mine"]));
+    expect(await cache.loadHost("machine:m_elsewhere")).not.toBeNull();
+    expect(await cache.saveHost(null, snapshot("machine:m_elsewhere"), pass)).toBe(true);
   });
 
   it("keeps a host another target still points at when its machine leaves", async () => {

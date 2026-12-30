@@ -24,7 +24,7 @@ import { MEMORY_PRESSURE_EVENT } from "@/lib/platform/memoryPressure";
 import {
   loadSavedImage,
   savedImageHost,
-  savedThreadsEpoch,
+  savedImagePass,
   saveImage,
 } from "@/lib/store/cache/instance";
 
@@ -133,7 +133,7 @@ async function readBlob(
 ): Promise<Blob> {
   const image = { hostKey, id, thumbnail };
   // Taken before the download: a sign-out or a removal during it stores nothing.
-  const epoch = savedThreadsEpoch({ hostKey });
+  const pass = savedImagePass(hostKey);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<null>((resolve) => {
     timer = setTimeout(() => resolve(null), SAVED_IMAGE_WAIT_MS);
@@ -143,7 +143,7 @@ async function readBlob(
   if (signal.aborted) throw aborted();
   if (saved) return new Blob([new Uint8Array(saved.bytes).buffer], { type: saved.mime });
   const { bytes, mime } = await downloadBlob(client, id, { thumbnail, signal });
-  if (mime.startsWith("image/")) void saveImage(image, { bytes, mime }, epoch);
+  if (mime.startsWith("image/")) void saveImage(image, { bytes, mime }, pass);
   return new Blob([new Uint8Array(bytes).buffer], { type: mime });
 }
 
