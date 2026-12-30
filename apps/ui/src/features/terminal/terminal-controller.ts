@@ -982,6 +982,31 @@ export class TerminalController {
       this.scheduleResize();
     });
     if (resizeDisposable) this.track(resizeDisposable);
+
+    // Observe the SDK's divider even when pointer capture puts the
+    // release outside the handle. Fit after the layout commit, before paint.
+    let drag: number | null = null;
+    const start = (event: PointerEvent) => {
+      const node = event.target as Element | null;
+      if (node?.closest?.('[data-slot="resizable-handle"]')) drag = event.pointerId;
+    };
+    const finish = (event: PointerEvent) => {
+      if (event.pointerId !== drag) return;
+      drag = null;
+      window.requestAnimationFrame(() => {
+        if (this.disposed || !this.element?.clientWidth || !this.element.clientHeight) return;
+        this.fitNow();
+        if (this.resizePending && this.status.phase === "attached") this.sendResize(false);
+      });
+    };
+    window.addEventListener("pointerdown", start, true);
+    window.addEventListener("pointerup", finish, true);
+    window.addEventListener("pointercancel", finish, true);
+    this.disposers.push(() => {
+      window.removeEventListener("pointerdown", start, true);
+      window.removeEventListener("pointerup", finish, true);
+      window.removeEventListener("pointercancel", finish, true);
+    });
   }
 
   private fitNow(): void {

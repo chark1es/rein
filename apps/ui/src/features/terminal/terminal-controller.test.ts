@@ -162,7 +162,12 @@ vi.mock("@/lib/toast", () => ({
     return input.title;
   },
 }));
-vi.mock("@xterm/addon-fit", () => ({ FitAddon: class {} }));
+const fit = vi.hoisted(() => vi.fn());
+vi.mock("@xterm/addon-fit", () => ({
+  FitAddon: class {
+    fit = fit;
+  },
+}));
 const search = vi.hoisted(() => ({
   results: null as null | ((results: { resultIndex: number; resultCount: number }) => void),
   asked: [] as Array<{ query: string; incremental: boolean | undefined }>,
@@ -1781,7 +1786,7 @@ describe("terminal controller query replies", () => {
       Reflect.deleteProperty(globalThis, "ResizeObserver");
     });
 
-    async function startSized() {
+    async function startSized(element = surface()) {
       const { client, link } = linkedClient([]);
       const controller = new TerminalController();
       await controller.start({
@@ -1789,12 +1794,43 @@ describe("terminal controller query replies", () => {
         threadId: null,
         host: "host_test",
         cwd: "/tmp",
-        element: surface(),
+        element,
       });
       const term = fakes.FakeTerminal.last;
       if (!term) throw new Error("xterm was not created");
       return { controller, term, link };
     }
+
+    it.each(["pointerup", "pointercancel"])("fits and sends once on divider %s", async (end) => {
+      const element = Object.assign(surface(), { clientWidth: 800, clientHeight: 400 });
+      const { controller, term, link } = await startSized(element);
+      Object.assign(window, {
+        requestAnimationFrame: (frame: FrameRequestCallback) => setTimeout(() => frame(1), 16),
+      });
+      const pointer = (type: string) =>
+        window.dispatchEvent(Object.assign(new Event(type), { pointerId: 1 }));
+      const resizes = () => link.requests.filter((request) => request.type === "terminal_resize");
+      term.cols = 72;
+      term.resizeHandler?.();
+      pointer("pointerdown");
+      pointer(end);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(resizes()).toEqual([]);
+      Object.assign(window, {
+        closest: (selector: string) => selector.includes("resizable-handle"),
+      });
+      fit.mockImplementationOnce(() => {
+        term.cols = 64;
+        term.resizeHandler?.();
+      });
+      pointer("pointerdown");
+      pointer(end);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(resizes().map((request) => request.cols)).toEqual([64]);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(resizes()).toHaveLength(1);
+      controller.dispose();
+    });
 
     it.each(["secure resume", "pending attach"])(
       "flushes the latest grid after a %s",
