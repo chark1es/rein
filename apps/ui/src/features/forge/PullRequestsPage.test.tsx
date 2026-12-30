@@ -2905,6 +2905,19 @@ describe("acting only on what was read", () => {
     expect(sent("forge_rerun_checks")[0]).not.toHaveProperty("expected_head");
   });
 
+  it("re-runs nothing for a commit that came while the button was down", async () => {
+    await openPr();
+    await usable("Re-run failed");
+    fireEvent.pointerDown(button("Re-run failed"));
+    forge.head = "def456";
+    forge.checksHead = "def456";
+    await reconnect();
+    await usable("Re-run failed");
+    fireEvent.click(button("Re-run failed"), { detail: 1 });
+    await settle();
+    expect(sent("forge_rerun_checks")).toEqual([]);
+  });
+
   it("re-runs no checks of another commit", async () => {
     forge.checksHead = "9999999";
     await openPr();

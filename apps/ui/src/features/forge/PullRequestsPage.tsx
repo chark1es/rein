@@ -529,6 +529,7 @@ function ChecksActions({
   const log = showLog ? logCheck(checks) : null;
   const rerun = rerunAction(checks);
   const blocked = rerun.kind !== "ready";
+  const press = usePress();
   return (
     <>
       <div className="flex gap-1.5 mt-2">
@@ -547,7 +548,10 @@ function ChecksActions({
             className="q-btn ghost"
             disabled={blocked || held}
             busy={busy}
-            onClick={onRerun}
+            // A yes to the failures of the commit that is shown, not of a later one.
+            {...press.button(JSON.stringify([checks.head_sha, checks.failed]), {
+              onClick: onRerun,
+            })}
           >
             <SwapLabel
               on={busy ? 1 : 0}
