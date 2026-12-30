@@ -559,7 +559,12 @@ export class AttachmentUploader {
     }
 
     if (this.cancelled) return null;
-    await this.transfer(streamId, chunkBytes(this.bytes, chunkSize), this.snapshot.nextSeq, chunkSize);
+    await this.transfer(
+      streamId,
+      chunkBytes(this.bytes, chunkSize),
+      this.snapshot.nextSeq,
+      chunkSize,
+    );
     if (this.cancelled) return null;
 
     this.transition({ type: "commit_started" });
@@ -628,7 +633,8 @@ export class AttachmentUploader {
         }, ACK_TIMEOUT_MS);
       };
       const enqueue = () => {
-        if (!done && !paused && next < chunks.length) window.add(send, chunks[next]?.byteLength ?? 0);
+        if (!done && !paused && next < chunks.length)
+          window.add(send, chunks[next]?.byteLength ?? 0);
       };
       const send: SendChunk = (release) => {
         const seq = next++;

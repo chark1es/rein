@@ -1190,7 +1190,8 @@ impl TransportEngine {
                     && let Some(runtime) = self.paths.get_mut(&path)
                     && runtime.spec.kind == TransportPathKind::Relay
                     && let Some((_, sent)) = runtime.pending_ping
-                    && now_ms.saturating_sub(sent) >= self.config.path_timeout_for(runtime.spec.kind)
+                    && now_ms.saturating_sub(sent)
+                        >= self.config.path_timeout_for(runtime.spec.kind)
                 {
                     runtime.pending_ping = None;
                 }
@@ -1221,7 +1222,11 @@ impl TransportEngine {
                 if let Some(flight) = &mut self.relay_flight {
                     let advanced = incoming.ack > self.session.peer_ack();
                     if self.active == Some(path) || advanced {
-                        let bits = if self.active == Some(path) { incoming.ack_bits } else { 0 };
+                        let bits = if self.active == Some(path) {
+                            incoming.ack_bits
+                        } else {
+                            0
+                        };
                         flight.on_ack(incoming.ack, bits, now_ms, advanced);
                     }
                 }
@@ -1400,7 +1405,9 @@ impl TransportEngine {
             return batch;
         }
         if all {
-            let relay = self.active.and_then(|id| self.paths.get(&id))
+            let relay = self
+                .active
+                .and_then(|id| self.paths.get(&id))
                 .is_some_and(|path| path.spec.kind == TransportPathKind::Relay);
             self.session.begin_client_replay(relay);
         }
@@ -1412,7 +1419,8 @@ impl TransportEngine {
         if let Some(flight) = &self.relay_flight {
             return flight.next_deadline(&self.session, self.config.ack_delay_ms);
         }
-        self.session.next_deadline(self.config.rto_ms, self.config.ack_delay_ms)
+        self.session
+            .next_deadline(self.config.rto_ms, self.config.ack_delay_ms)
     }
 
     fn flush(&mut self, now_ms: u64, all: bool, effects: &mut Vec<Effect>) {
@@ -1587,13 +1595,12 @@ impl TransportEngine {
             // has arrived. At 64 kbit/s a full record takes over 8 s
             // (11 s with base64). Keep the early ping and explicit wake
             // deadline, but give a queued Pong time to follow that record.
-            let silence_limit = if self.native_relay_pacing
-                && runtime.spec.kind == TransportPathKind::Relay
-            {
-                path_limit.max(15_000)
-            } else {
-                path_limit
-            };
+            let silence_limit =
+                if self.native_relay_pacing && runtime.spec.kind == TransportPathKind::Relay {
+                    path_limit.max(15_000)
+                } else {
+                    path_limit
+                };
             let heard = runtime
                 .last_packet_ms
                 .max(runtime.active_since_ms)
@@ -1898,7 +1905,9 @@ impl TransportEngine {
         self.active = Some(path);
         #[cfg(feature = "native")]
         {
-            self.relay_flight = self.paths.get(&path)
+            self.relay_flight = self
+                .paths
+                .get(&path)
                 .filter(|p| self.native_relay_pacing && p.spec.kind == TransportPathKind::Relay)
                 .map(|p| Box::new(crate::server_session::Retransmit::native_relay(p.rtt_ms)));
         }
@@ -2230,7 +2239,10 @@ mod tests {
         engine.seed_path_rtt(relay, 1_500);
         engine.enable_native_relay_pacing();
         engine.switch_to(relay, 0, &mut Vec::new(), "test");
-        engine.session.enqueue(AppFrame::binary(vec![7; 128 * 1024]), 0).unwrap();
+        engine
+            .session
+            .enqueue(AppFrame::binary(vec![7; 128 * 1024]), 0)
+            .unwrap();
         let mut now = 0;
         let mut bytes = 0;
         while engine.session.unacked_records() > 0 {
@@ -2573,7 +2585,9 @@ mod tests {
 
         // A fully grown browser upload on a fast direct path.
         for _ in 0..16 {
-            engine.send(AppFrame::binary(vec![7; 32 * 1024 + 16]), 35).unwrap();
+            engine
+                .send(AppFrame::binary(vec![7; 32 * 1024 + 16]), 35)
+                .unwrap();
         }
         let fragments = engine.session.unacked_records() as u64;
         assert_eq!(fragments, 16);

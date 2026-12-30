@@ -14,6 +14,8 @@
 #
 # CI runs `check`; to install the CLI locally:
 #   cargo install wasm-bindgen-cli --version "$(scripts/wasm.sh version)" --locked
+# Install it that way, from source: the prebuilt binary of the same version
+# writes different bytes, so `check` would fail in CI on what it built.
 set -euo pipefail
 
 # Keep in step with the `wasm-bindgen` crate in Cargo.lock (checked below) and
