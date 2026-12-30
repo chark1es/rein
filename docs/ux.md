@@ -605,6 +605,11 @@ the per-machine policy is Settings → Auto-resume.
   waited on the person, no usage limit holds the thread, it is not snoozed or settled, and fewer than
   four restarts in a row cut the same work short. The continuation is a short message from rein in
   the transcript, never a repeat of the person's prompt.
+- **A question can still be answered.** When the interrupted turn was waiting
+  for its agent's own question, the card keeps this device's choices and notes.
+  **Send answer** starts a new message with the questions and answers. **Dismiss**
+  leaves Continue available. A new turn retires the card on every device.
+  Permission requests, secret requests and questions from child agents stay closed.
 - **Otherwise it waits for Continue.** A strip above the composer says rein restarted while the turn
   ran, with **Continue**. For an agent that cannot resume, it says Continue sends the thread so far.
 - **Once.** Whoever continues first (rein, any device) wins; every other ask answers with that

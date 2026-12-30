@@ -23553,3 +23553,42 @@ it or takes it over like any other.
   threads start in, and the last project drafted in, follow the same rule.
 - **Which folders are closed in the sidebar, and their own order, still go by host name and path.** That is how the
   list looks, not words, and a name shared by two computers only folds a folder on both.
+
+## ADR-313: A scheduled prompt and its receipt reach disk together
+
+A task's clock cannot tell whether a message arrived. SQLite records a launch
+on the task before dispatch and changes it in the same transaction that accepts
+the thread, message or queue entry. Each clock launch names the task, revision,
+schedule, zone and UTC slot. Each manual request or webhook has its own id.
+A task keeps its last started thread even after the last hundred runs are skips.
+
+| Step | Durable state | After a crash |
+| --- | --- | --- |
+| Waiting for a place | Original task and due time | The clock still owes that slot. No manual request has been accepted yet. |
+| Admitted | Launch id and intent, including the webhook prompt when applicable, and any Once reservation in one transaction | Give back a matching unaccepted clock slot and derive the same key again. Resume a current manual request or webhook with its saved key. |
+| Edited, paused or deleted before acceptance | The edit cancels the outstanding admission or deletion removes it | The old append cannot claim the launch. Only the current task can run. |
+| Prompt append in progress | Until commit, only admission survives | SQLite rolls back the whole append and recovery follows admission. |
+| Prompt accepted, including while queued | The append and the thread, turn and optional queue id are committed together | Finish history and binding from the receipt. The normal thread delivery rules govern the message, including uncertain delivery. |
+| Recording history | The receipt stays until history, previous thread, compatible binding and next clock commit together | Retry only bookkeeping. Preserve newer settings. Compute the next time after at least the original slot, even if the clock went back. |
+| Finished | The receipt is retired in that transaction | The next clock slot or another explicit request can run. |
+
+Unreadable receipts and missing thread records hold dispatch. An older spent
+marker with no launch record stays spent. The guarantee ends at acceptance by
+rein. A provider can lose the connection after taking a message.
+
+An interrupted question uses the same principle. The interruption names the
+original journaled question while withdrawing the old request. Only the main
+agent's own question qualifies. With `hello.restart_questions`, an app sends
+`answer_interrupted_question` with the thread, turn and approval ids and an
+ordered list of pairs of picked keys and typed text. An empty list dismisses.
+The ordinary message append consumes the mark under the thread lock. Racing
+answers cannot both succeed. An ordinary Codex steer waits for the matching
+user item to confirm delivery.
+
+For `hello.schedule_revision`, send the exact `updated_at` the editor merged
+against in `update_schedule.expected_updated_at`. For
+`hello.project_override_fields`, send the changed keys in
+`set_project_config_overrides.fields` and the previous values in
+`expected_overrides`. A selected key omitted from `overrides` inherits again.
+The daemon compares only the selected values under the write lock. Older apps
+can omit these fields and older daemons still receive a complete merged edit.
