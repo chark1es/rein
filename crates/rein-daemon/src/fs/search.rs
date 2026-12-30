@@ -87,15 +87,34 @@ pub fn spawn(
 struct LineMatcher {
     inner: RegexMatcher,
     regex: bool,
+    explicit_cr: bool,
 }
 
 impl LineMatcher {
-    fn text<'a>(&self, haystack: &'a [u8]) -> &'a [u8] {
-        if self.regex {
-            haystack.strip_suffix(b"\r").unwrap_or(haystack)
-        } else {
-            haystack
+    // Use the same line for matching and for finding the preview column.
+    // Only retry with the ending intact when the pattern asks for it.
+    fn on_line<T>(
+        &self,
+        haystack: &[u8],
+        at: usize,
+        find: impl Fn(&[u8], usize) -> Result<Option<T>, NoError>,
+    ) -> Result<Option<T>, NoError> {
+        if at > haystack.len() {
+            return Ok(None);
         }
+        if self.regex
+            && let Some(line) = haystack.strip_suffix(b"\r")
+        {
+            let found = if at <= line.len() {
+                find(line, at)?
+            } else {
+                None
+            };
+            if found.is_some() || !self.explicit_cr {
+                return Ok(found);
+            }
+        }
+        find(haystack, at)
     }
 }
 
@@ -104,11 +123,7 @@ impl Matcher for LineMatcher {
     type Error = NoError;
 
     fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, NoError> {
-        let text = self.text(haystack);
-        if at > text.len() {
-            return Ok(None);
-        }
-        self.inner.find_at(text, at)
+        self.on_line(haystack, at, |line, at| self.inner.find_at(line, at))
     }
 
     fn new_captures(&self) -> Result<NoCaptures, NoError> {
@@ -116,11 +131,9 @@ impl Matcher for LineMatcher {
     }
 
     fn shortest_match_at(&self, haystack: &[u8], at: usize) -> Result<Option<usize>, NoError> {
-        let text = self.text(haystack);
-        if at > text.len() {
-            return Ok(None);
-        }
-        self.inner.shortest_match_at(text, at)
+        self.on_line(haystack, at, |line, at| {
+            self.inner.shortest_match_at(line, at)
+        })
     }
 
     fn non_matching_bytes(&self) -> Option<&ByteSet> {
@@ -144,6 +157,10 @@ fn matcher(options: &SearchOptions) -> Result<LineMatcher, FsError> {
         .map(|inner| LineMatcher {
             inner,
             regex: options.regex,
+            explicit_cr: options.regex && (options.query.contains('\r')
+                || options.query.contains(r"\r")
+                || options.query.contains(r"\x0d")
+                || options.query.contains(r"\x0D")),
         })
         .map_err(|error| FsError::Invalid(format!("invalid search pattern: {error}")))
 }
@@ -538,6 +555,10 @@ mod tests {
             assert_eq!(hit.column, 3);
             assert!(hit.preview.ends_with("1;"));
         }
+        for query in [r"1;\r$", r"1;\x0d$", r"1;\x0D$", "1;\r$"] {
+            assert_eq!(find(query), &hits[..1], "{query:?}");
+        }
+        assert!(find(r"\s$").is_empty());
         assert!(find("1;.$").is_empty());
         // Without an anchor the whole buffer is searched at once.
         assert!(find("1;.").is_empty());
