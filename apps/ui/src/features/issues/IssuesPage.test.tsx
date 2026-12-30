@@ -3682,14 +3682,98 @@ describe("a second visit", () => {
     );
   });
 
-  it("goes on with the account that another window chooses while the page is open", async () => {
-    resetTracker({ accounts: [account(), account({ account_id: "acct_2", username: "bob" })] });
-    await openIssue();
-    hold("forge_list_issues");
-    const key = chosenElsewhere("acct_2");
+  const TWO_ACCOUNTS = [account(), account({ account_id: "acct_2", username: "bob" })];
+  /** Another window picks an account while this page is open. */
+  const chooseElsewhere = (accountId: string) => {
+    const key = chosenElsewhere(accountId);
     act(() => {
       window.dispatchEvent(new StorageEvent("storage", { key }));
     });
+  };
+
+  it("never writes as an account that was replaced while the issue's project was hidden", async () => {
+    resetTracker({ accounts: TWO_ACCOUNTS });
+    await openIssue();
+    const box = await screen.findByLabelText("New comment");
+    fireEvent.change(box, { target: { value: "As alice" } });
+    const toggle = async () => {
+      if (!screen.queryByRole("menuitemcheckbox", { name: "widget" })) {
+        fireEvent.pointerDown(screen.getByRole("button", { name: "Projects", hidden: true }), {
+          button: 0,
+          pointerType: "mouse",
+        });
+      }
+      fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "widget" }));
+    };
+    const post = () =>
+      screen.queryByRole<HTMLButtonElement>("button", { name: "Comment", hidden: true });
+    expect(post()?.disabled).toBe(false);
+
+    // Hidden, it stays to be read: nothing on the page reads there any more.
+    await toggle();
+    expect(screen.getByText("Reproduced.")).toBeTruthy();
+    expect(post()?.disabled).toBe(true);
+    chooseElsewhere("acct_2");
+    expect(post()?.disabled).toBe(true);
+
+    await toggle();
+    await waitFor(() => expect(screen.queryByText("Reproduced.")).toBeNull());
+    expect(post()).toBeNull();
+    expect(requestsOfType("forge_comment_issue")).toHaveLength(0);
+  });
+
+  it("counts a project without a choice for the account it is read with", async () => {
+    const [first] = mock.state.projects;
+    if (!first) throw new Error("no project");
+    // The second project reads the same repository with the first account, bob's.
+    resetTracker({
+      projects: [first, { ...first, id: "proj_2", path: "/work/copy", name: "copy" }],
+      repos: { "/work/widget": repo, "/work/copy": repo },
+      accounts: [...TWO_ACCOUNTS].reverse(),
+    });
+    chosenElsewhere("acct_1");
+    render(<IssuesPage />);
+    const alice = await screen.findByRole("region", { name: "GitHub · alice" });
+    fireEvent.click(within(alice).getByRole("button", { name: /Dark mode flickers/ }));
+    await screen.findByLabelText("New comment");
+    chooseElsewhere("acct_2");
+    expect(screen.queryByLabelText("New comment")).toBeNull();
+    expect(screen.queryByText("GitHub · alice")).toBeNull();
+  });
+
+  it("does not open an issue that was filed as the account before", async () => {
+    resetTracker({ accounts: TWO_ACCOUNTS });
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_create_issue") await answered;
+      return mock.defaultRequest(request);
+    });
+    render(<IssuesPage />);
+    await screen.findByText("GitHub · alice");
+    fireEvent.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Overlap" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create issue" }));
+    await waitFor(() => expect(requestsOfType("forge_create_issue")).toHaveLength(1));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    chooseElsewhere("acct_2");
+    await screen.findByText("GitHub · bob");
+
+    const lists = requestsOfType("forge_list_issues").length;
+    await act(async () => answer());
+    // It is on the tracker, so the list is read again. It is alice's to open, not bob's.
+    await waitFor(() => expect(requestsOfType("forge_list_issues").length).toBeGreaterThan(lists));
+    expect(requestsOfType("forge_get_issue")).toHaveLength(0);
+  });
+
+  it("goes on with the account that another window chooses while the page is open", async () => {
+    resetTracker({ accounts: TWO_ACCOUNTS });
+    await openIssue();
+    hold("forge_list_issues");
+    chooseElsewhere("acct_2");
     expect(screen.queryByText("#12")).toBeNull();
     expect(screen.queryByLabelText("Issue title")).toBeNull();
     await waitFor(() =>
