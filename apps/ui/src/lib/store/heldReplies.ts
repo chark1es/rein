@@ -193,6 +193,19 @@ function readKey(store: HeldReplyStorage, key: string): unknown {
   return raw === null ? undefined : (JSON.parse(raw) as unknown);
 }
 
+/** Whether a key holds the mark, asked twice: a read that fails once does not say no. */
+function holdsAccepted(store: HeldReplyStorage, key: string): boolean {
+  try {
+    return isAccepted(readKey(store, key));
+  } catch {
+    try {
+      return isAccepted(readKey(store, key));
+    } catch {
+      return false;
+    }
+  }
+}
+
 /** A thread's old list, all of it. Throws unless it could be read whole. */
 function readList(store: HeldReplyStorage, key: string): unknown[] {
   const list = readKey(store, key);
@@ -216,13 +229,15 @@ function asItWas(there: HeldReply, { maybeSent, maybeSentUnkeyed, status }: Held
 /**
  * Writes (or rewrites) one held reply. False when the browser refused: the
  * reply is then only in memory, and goes when the app closes. False as well when it may
- * have left, and the old list still says to an older build that it never did.
+ * have left, and the old list still says to an older build that it never did. False, with
+ * nothing written, where a daemon has it by now: that note is not written over.
  */
 export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply): boolean {
   try {
     const store = openStorage();
     if (!store) return true;
     const key = recordKey(host, threadId, reply.clientMessageId);
+    if (holdsAccepted(store, key)) return false;
     try {
       store.setItem(key, JSON.stringify(reply));
     } catch (error) {
@@ -306,7 +321,7 @@ export function noteHeldReplyAccepted(host: string, threadId: ThreadId, id: stri
 export function isHeldReplyAccepted(host: string, threadId: ThreadId, id: string): boolean {
   try {
     const store = openStorage();
-    return store !== null && isAccepted(readKey(store, recordKey(host, threadId, id)));
+    return store !== null && holdsAccepted(store, recordKey(host, threadId, id));
   } catch {
     return false;
   }

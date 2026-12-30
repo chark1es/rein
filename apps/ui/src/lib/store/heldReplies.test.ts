@@ -283,6 +283,24 @@ describe("held replies (ADR-093)", () => {
     expect(store.length).toBe(0);
   });
 
+  it("knows that note after a read that failed once, and writes no reply over it", () => {
+    const store = memoryStorage();
+    const getItem = store.getItem;
+    setHeldReplyStorageForTests(store);
+    noteHeldReplyAccepted("h", "th", "a");
+    const failOnce = () => {
+      store.getItem = () => {
+        store.getItem = getItem;
+        throw new Error("the disk is busy");
+      };
+    };
+    failOnce();
+    expect(isHeldReplyAccepted("h", "th", "a")).toBe(true);
+    failOnce();
+    expect(saveHeldReply("h", "th", { ...reply("a"), maybeSent: true })).toBe(false);
+    expect(isHeldReplyAccepted("h", "th", "a")).toBe(true);
+  });
+
   it("keeps that note when it is discarded while the old list cannot be read", () => {
     const store = memoryStorage();
     const getItem = store.getItem;
