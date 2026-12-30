@@ -234,7 +234,10 @@
     "addedBody": "They send when you press Send in the composer.",
     "notClaimed_one": "{{count, number}} review comment was not added",
     "notClaimed_other": "{{count, number}} review comments were not added",
-    "notClaimedBody": "This device’s storage didn’t answer, so another window may be sending the same ones. They stay here.",
+    "notClaimedBody": "This device’s storage didn’t confirm that no other window is adding them too. They stay here: press Send to agent to try again. Added anyway, they may be in two drafts.",
+    "addAnyway": "Add anyway",
+    "changedElsewhere": "These comments changed in another window",
+    "changedElsewhereBody": "Their new words are shown now. Press Send to agent again to add them.",
     "sentElsewhere": "Already sent from another window",
     "sentElsewhereBody": "These comments are in that window's draft, or were deleted there."
   },

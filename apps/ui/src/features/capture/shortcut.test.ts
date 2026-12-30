@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   applyRebind,
   bindingFor,
-  defaultTakenBy,
+  chordTakenFrom,
   globalShortcut,
   resetAllBindings,
   resetBinding,
@@ -77,7 +77,7 @@ describe("the capture chord in rein's own shortcuts", () => {
     // Reset: the picker does not land on the chord the OS now takes first.
     resetBinding("composer.modelPicker");
     expect(bindingFor("composer.modelPicker")).not.toBe("mod+alt+m");
-    expect(defaultTakenBy("composer.modelPicker")).toEqual({
+    expect(chordTakenFrom("composer.modelPicker")).toEqual({
       binding: "mod+alt+m",
       by: "windowCapture",
     });

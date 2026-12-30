@@ -733,7 +733,7 @@
     },
     "unread": {
       "title": "A message kept on this device can’t be read.",
-      "behind": "It stays here. What was waiting after it in the same thread was not sent, so nothing goes out of order: Retry sends it.",
+      "behind": "It stays here, and rein tries to read it again the next time it opens. What was waiting after it in the same thread was not sent, so nothing goes out of order: Retry sends it.",
       "alone": "It stays here. rein tries again the next time it opens."
     },
     "notSent": {

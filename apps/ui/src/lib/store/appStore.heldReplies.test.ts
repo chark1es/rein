@@ -360,6 +360,36 @@ describe("a daemon that takes a repeat as a second message", () => {
     expect(second.sent()).toEqual([]);
   });
 
+  it("is not sent to while the stored copy cannot be read, also not by hand", async () => {
+    vi.stubGlobal("indexedDB", undefined);
+    fake.daemon.answer = () => new Promise(() => undefined);
+    keep({ status: "gaveUp" });
+    const first = await openWindow();
+    const second = await openWindow();
+    for (const page of [first, second]) page.connect("jrn_a");
+    first.app.retryUnsentMessage("t_1", first.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(first.sent()).toHaveLength(1));
+    const getItem = Storage.prototype.getItem;
+    const busy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      if (key.startsWith(HELD)) throw new Error("the disk is busy");
+      return getItem.call(this, key);
+    });
+    second.app.retryUnsentMessage("t_1", second.rows()[0]?.id ?? "");
+    await settled();
+    expect(second.sent()).toEqual([]);
+    busy.mockRestore();
+    // What the first window noted there is still there, and decides.
+    expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toContain('"maybeSentUnkeyed":true');
+    await vi.waitFor(
+      () => expect(second.rows()).toMatchObject([{ unsent: true, uncertain: true }]),
+      { timeout: 4_000 },
+    );
+    expect(second.sent()).toEqual([]);
+  });
+
   it("gets a reply that only this window has, though no storage takes anything", async () => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");

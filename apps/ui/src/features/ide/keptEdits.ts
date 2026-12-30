@@ -40,8 +40,8 @@ const edits = createKeptWork<KeptEdit>("ide-edit", {
   sizeOf: ({ content, savedContent }) => content.length + savedContent.length,
   // A file for secrets, or a text with one in it, stays in the page, which then
   // asks before it is closed.
-  mayKeep: ({ content, savedContent }, parts) =>
-    !secretFiles.has(fileOf(parts)) &&
+  mayKeep: ({ content, savedContent }, parts, hostKey) =>
+    !secretFiles.has(fileOf(hostKey, parts)) &&
     !mayHoldSecret([parts.at(-1)], [content]) &&
     !baseIsSecret(savedContent),
   split: ({ content, savedContent, etag, encoding, lineEnding, branch }, parts) => ({
@@ -61,6 +61,16 @@ const edits = createKeptWork<KeptEdit>("ide-edit", {
       ? (edit as KeptEdit)
       : null;
   },
+  // Another window saved or closed the same edit. This one still has it open, unsaved.
+  onElsewhere(hostKey, [host = "", path = "", file = ""], value, { isRemoved = false }) {
+    if (value !== null || !isRemoved) return false;
+    for (const [key, { owner, place }] of bound) {
+      if (owner.hostKey !== hostKey || place.host !== host || place.path !== path) continue;
+      const tab = unsavedTabs(key).find((each) => each.path === file);
+      if (tab) keepEdit(key, owner, place, tab);
+    }
+    return false;
+  },
   onDiscard: (hostKey, [host = "", path = "", file = ""]) => {
     for (const [key, { owner, place }] of bound) {
       if (owner.hostKey === hostKey && place.host === host && place.path === path) {
@@ -70,9 +80,9 @@ const edits = createKeptWork<KeptEdit>("ide-edit", {
   },
 });
 
-/** Files by {@link fileOf} that hold a secret by a name they had, which a later diff may not say. */
+/** Files by {@link fileOf}, each on its computer, that hold a secret by a name they had, which a later diff may not say. */
 const secretFiles = new Set<string>();
-const fileOf = (parts: readonly string[]) => parts.join("\u0000");
+const fileOf = (hostKey: string, parts: readonly string[]) => [hostKey, ...parts].join("\u0000");
 
 /** The last base text looked at: it stays the same while its file is typed in. */
 let lastBase = { text: "", isSecret: false };
@@ -228,13 +238,15 @@ export function noteOldName(key: string, path: string, oldPath: string | null | 
   const binding = bound.get(key);
   if (!binding || !oldPath || !mayHoldSecret([oldPath], [])) return;
   const parts = partsOf(binding.place, path);
-  if (secretFiles.has(fileOf(parts))) return;
-  secretFiles.add(fileOf(parts));
+  const file = fileOf(binding.owner.hostKey, parts);
+  if (secretFiles.has(file)) return;
+  secretFiles.add(file);
   // What was stored before the name was known goes now, not with the next letter.
   edits.purge(binding.owner, parts);
 }
 
 let dropTab: (key: string, path: string) => void = () => undefined;
+let unsavedTabs: (key: string) => readonly IdeTab[] = () => [];
 
 /**
  * Lets the IDE follow what happens to kept edits elsewhere: `drop` for a
@@ -248,6 +260,7 @@ export function followKeptEdits(
   discard: (key: string, path: string) => void,
 ): void {
   dropTab = discard;
+  unsavedTabs = unsaved;
   onWorkForgotten((how, which) => {
     for (const [key, { owner }] of [...bound]) {
       if (!which(owner) || (how === "stripped" && !editsAreKept(key, unsaved(key)))) continue;

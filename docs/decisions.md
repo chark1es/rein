@@ -23061,14 +23061,18 @@ covered only a browser tab, and not a process that is killed.
    the row it read or wrote. When two hold different text for one file, the first keeps the row and the
    second asks before it is left. A comment is claimed in a transaction before it is sent, so only one
    window sends it. Its row goes, by its id, once the draft that has it is stored. A claim that storage
-   refuses, does not answer, or that a newer generation ends is nobody's: the comment stays in the pane and
-   can be sent again. Only one whose row was never read or written here goes without a claim, as no other
-   window can know it. The draft a comment goes to is named at the press, before the claim is asked for.
+   refuses, does not answer within five seconds, or that a newer generation ends is nobody's: the comment stays
+   in the pane, the same press asks again, and **Add anyway** adds it at the person's word, who is told that
+   another window may add it too. After a sign-out in another window that is the only way. Only one whose row
+   was never read or written here goes without a claim, as no other window can know it. The draft a comment
+   goes to is named at the press, before the claim is asked for.
+   A missing row says nothing: the comment may have run out, or be in a draft. So a claim, and the end of a
+   comment, are a mark of its own beside the rows, by a print of its key. The table below is the whole life.
    Within a window a removal wins over every write asked for before it: an entry has one latest word, the
    database hears them in order, and a row the window wrote is its own even when the answer to the write
    was lost. Bringing work back is no change, so it does not start the month anew.
 7. **Work that may hold a secret is not kept** (`secretWork.ts`): one rule for edits, quotes and comments,
-   on every name a file has and on the text. Saved threads replace a secret and keep the rest, but an
+   on every name a file has, on its own computer, and on the text. Saved threads replace a secret and keep the rest, but an
    edit with a part replaced would be saved over the real file. The rule leaves out more than it must.
    It lets code that only names a secret through, or most work on sign-in code would be lost.
 8. **The browser's secret database is opened again when its connection was closed.** Its writes and deletes
@@ -23083,6 +23087,35 @@ covered only a browser tab, and not a process that is killed.
 - A tab left open while another one removed a computer saves nothing more of it, also once it is added
   back, until the tab is loaded again or learns itself that the computer left.
 - Undo history does not survive a reload; a phone still does not apply an update over an unsaved edit.
+- Of a comment that was sent or deleted a print of its key and of its words stays for a month (`textPrint`). It
+  shows neither, and would not hide a guess that somebody with this device's storage tries, as in ADR-321.
+
+### The life of a review comment, in two windows
+
+`A` acts, `B` shows the same comment. Rows and marks are in `rein-kept-work`; each step is one transaction.
+
+| What happens in A | What is stored | What B does |
+| --- | --- | --- |
+| Typed (new) | after a pause, a row for its place | nothing; it is A's box |
+| Added | a row for the comment | shows it |
+| Its edit is typed | a row for the edit, and the comment's month starts anew | nothing. Its own edit of the same comment is not stored beside A's: B asks before it is left |
+| Its edit is saved | the comment's row, by its revision | shows the new words, or keeps its open edit |
+| Claimed (Send to agent) | a mark: A has it, renewed every few seconds | hides the comment, unless its edit is open here. Can neither claim nor change it |
+| Claimed by both at once | the mark of the first one | is told that it is taken |
+| A's claim gets no answer | nothing, or a mark that A can use | nothing changes |
+| In A's draft, which is not stored | the mark goes on being renewed | still hides it |
+| Delivered: A's draft is stored | the comment and its edit go, and the mark says that it is over, with a print of the words | drops it. Other words typed here that were not stored go on as a comment of their own, in the same box. Nothing it still writes for the old one is stored |
+| Delivered, while B had stored an edit A never saw | the rows stay and the mark goes | keeps the comment with its edit |
+| Deleted by the person | as delivered | as delivered |
+| A ends before its draft is stored | the mark is not renewed, and is over ten seconds later | shows the comment again, with its edit |
+| A restarts within those ten seconds | the same | A shows neither the comment nor its edit until then, and removes nothing |
+| Ran out after a month | the rows go, without a mark | drops it, unless its edit is open here. The next letter stores both again |
+| Both still have it after that, and both send | the mark of the first one | is told that it is taken |
+| Turned out to hold a secret | its rows go, without a mark | drops it, unless its edit is open here |
+| Sign-out, or the computer is removed | rows and marks go, and older passes end | keeps it in the page; a claim is not answered, see 6 |
+
+A file's edit has no claim. Where one window closes or saves the same edit, another that still has it open and
+unsaved stores it again.
 - An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
 
 ## ADR-310: Writing a message never loses, changes or sends something by accident
@@ -23175,7 +23208,11 @@ turn, because every place rein keeps is a row, and a turn is one row.
   that comes back late goes before those written after it. If a reply is still unreadable after that half minute, the
   hold ends: what waited in that thread is kept as Not sent, a notice says why, and Retry sends it. Sending it by
   itself would have put it before the missing one, and holding it on would have stopped the thread for good. What the
-  person writes from then on goes. The unreadable reply stays stored, and the next start asks for it again. Where the
+  person writes from then on goes. The unreadable reply stays stored, and the next start asks for it again. The
+  notice says so, as it is sent by itself then. A stored copy that cannot be read at the moment of a send is not
+  taken for one that never left, by a press on Retry neither: another window may have noted there that it went. It is
+  not written over, and a daemon that takes repeats twice gets nothing until it can be read. After two minutes the
+  reply is May have been delivered, and only Send again sends it. Where the
   browser cannot even list what is stored, every thread is held for the same time, and then goes on. A browser that
   keeps the page from its storage altogether kept nothing there, so nothing is held.
 - **A refusal asks the box, not the caller.** That somebody waits for the answer says nothing about what the
@@ -23187,8 +23224,8 @@ turn, because every place rein keeps is a row, and a turn is one row.
 - **A message in the transcript is sent.** Its item carries the id it was sent with, on its own computer and
   thread, so the wait for the answer ends there, and what the answer says later changes nothing. Equal words
   prove nothing. A steer still waits for its answer: it can be in the transcript while the computer does not
-  know whether the agent read it. A message that goes to the queue waits too, since a queue row does not say
-  which send it came from.
+  know whether the agent read it. A message that goes to the queue is settled by its queue row in the same way,
+  since that names the send it came from (ADR-325). An older daemon's row does not, and there it waits.
 - **An answered question keeps its answer as it was read,** labels and typed words, in its place in the turn.
   The raw answer names suggestions by opaque ids and is not kept. The saved copy goes through the same
   redaction as the question. Nothing of a permission or a withdrawn question is kept.
@@ -23249,7 +23286,9 @@ page one.
   counts as unsaved until it is empty or gone, unless it says that its words are kept (`typedWords.ts`):
   asking each form would miss one. What says so answers for it: the stores of drafts, chips, stashed prompts, answers,
   forms and waiting replies store what waits, and count as unsaved while storage refuses any of it, or while a thread
-  that is still starting has a draft. So does a recalled prompt, in every message box.
+  that is still starting has a draft. So does a recalled prompt, in every message box,
+  and whatever a browser tab would ask about before it is left (`leaveGuard.ts`): the box that a review comment was
+  written in can be gone by then.
   The screen then offers Retry, and the browser asks before that reloads.
   A phone's downloaded interface waits for the same. A start that fails has its own guard in `theme-boot.js`, a plain script, since nothing of
   the app is there to help. The bundle stays the page's own module script: a loader before it would
@@ -23352,7 +23391,11 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   refuses is not made in memory either. The editor stays open and says why. A read the browser refuses counts as
   that too: it says nothing about what is stored, and taken for an empty key it had one new comment replace every
   other review. Whatever changes a part of what one key holds goes through `sharedKey.ts`, which writes nothing then.
-  Choices that are not all or nothing apply for the session, and go on top of the stored ones once those can be read.
+  Choices that are not all or nothing apply for the session, and go on top of the stored ones once those can be read
+  and written. What waits for that is kept as the change it makes, never as the value it made: another window can
+  store something else meanwhile, and it runs on that. A rule between entries that held when the change was made may
+  not hold there, so the owner of a key can look at the result before it is stored. A shortcut chosen then gives way
+  to the command that has its chord by now, and Settings says which. A chord that two commands have runs neither.
   Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
   it is left. That question now covers everything of a started review that is not stored.
@@ -23376,8 +23419,7 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
 
 - Where the control shows only a glyph, the mode in force is named by its tip and menu alone while a change is
   on its way. The phone's one-row composer has no control, so there only the menu says it.
-- A comment kept until reload is also lost when another tab stores a change to a review, as any setting
-  storage refused is.
+- A comment kept until reload is stored after all if storage takes it before the page goes.
 - The forges' own trimming of a review's text, and a guest's, are the daemon's and stay as they are.
 
 ## ADR-311: Git writes use the checkout and branch the person confirmed

@@ -1426,7 +1426,24 @@ describe("comments sent while another computer comes to the front", () => {
     expect(draftOn("machine:b")).toBe("");
   });
 
-  it("stay, and can be sent again, when they could not be claimed", async () => {
+  it("are said to be elsewhere only when they are", async () => {
+    twoComputers();
+    await mount();
+    await openDiff();
+    act(() => void comment());
+    // Pressed again while the first press is still asking.
+    const send = screen.getByRole("button", { name: "Send to agent" });
+    fireEvent.click(send);
+    fireEvent.click(send);
+    await waitFor(() => expect(listReviewComments(thread, "journal:a")).toHaveLength(0));
+    expect(mock.toasts).toEqual(["1 review comment added to the draft"]);
+    expect(draftOn("machine:a").split("Only for A.")).toHaveLength(2);
+  });
+
+  it.each([
+    ["the same press once storage works again", true],
+    ["the person's own word while it does not", false],
+  ])("stay when they could not be claimed, and go with %s", async (_what, isRepaired) => {
     twoComputers();
     await mount();
     await openDiff();
@@ -1440,8 +1457,10 @@ describe("comments sent while another computer comes to the front", () => {
     await waitFor(() => expect(mock.toasts).toContain("1 review comment was not added"));
     expect(listReviewComments(thread, "journal:a")).toHaveLength(1);
     expect(draftOn("machine:a")).toBe("");
-    idb.allowWrites("rein-kept-work", "workIndex");
-    act(() => mock.toastActions.at(-1)?.());
+    if (isRepaired) {
+      idb.allowWrites("rein-kept-work", "workIndex");
+      fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
+    } else act(() => mock.toastActions.at(-1)?.());
     await waitFor(() => expect(listReviewComments(thread, "journal:a")).toHaveLength(0));
     expect(draftOn("machine:a")).toContain("Only for A.");
   });

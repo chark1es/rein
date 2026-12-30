@@ -10,7 +10,13 @@ import {
 import { getProjectsState, setProjectSort, setThreadSort } from "@/features/projects/store";
 import { removeMachineHere } from "@/features/remote/removedMachines";
 import { toggleGroup } from "@/features/threads/groups";
-import { applyRebind, bindingFor, reloadKeybindings } from "@/lib/keybindings";
+import {
+  applyRebind,
+  bindingFor,
+  chordTakenFrom,
+  commandRunBy,
+  reloadKeybindings,
+} from "@/lib/keybindings";
 import { changeKey, readKey } from "@/lib/sharedKey";
 import { noteKeptComputer } from "@/lib/store/keptComputers";
 import { writeMachineColor } from "@/lib/store/machines";
@@ -155,6 +161,42 @@ describe("a store that does not say what it holds", () => {
       "palette.toggle": "mod+shift+y",
       "theme.toggle": "mod+alt+y",
     });
+  });
+
+  it("gives a shortcut chosen then to the command that has it, and never runs both", () => {
+    otherTabWrites("rein.keybindings", { "approval.approve": "mod+shift+y" });
+    const busy = refuse("getItem");
+    expect(applyRebind("thread.pin", "mod+shift+y")).toEqual({ ok: true });
+    busy.mockRestore();
+    expect(applyRebind("theme.toggle", "mod+alt+y")).toEqual({ ok: true });
+    expect(stored("rein.keybindings")).toEqual({
+      "approval.approve": "mod+shift+y",
+      "theme.toggle": "mod+alt+y",
+    });
+    expect(commandRunBy("mod+shift+y")).toBe("approval.approve");
+    expect(bindingFor("thread.pin")).not.toBe("mod+shift+y");
+    // Settings says why the one chosen is not there.
+    expect(chordTakenFrom("thread.pin")).toEqual({
+      binding: "mod+shift+y",
+      by: "approval.approve",
+    });
+    // Stored by two windows at one moment, it runs neither.
+    otherTabWrites("rein.keybindings", {
+      "approval.approve": "mod+shift+y",
+      "thread.pin": "mod+shift+y",
+    });
+    window.dispatchEvent(new StorageEvent("storage", { key: "rein.keybindings" }));
+    expect(commandRunBy("mod+shift+y")).toBeNull();
+  });
+
+  it("runs a refused change on what another tab stored since", () => {
+    const setting = storedSetting({ key: "test.late", parse: numbers, onChange: () => undefined });
+    const full = refuse("setItem");
+    setting.update((latest) => ({ ...latest, a: (latest.a ?? 0) + 1 }));
+    full.mockRestore();
+    otherTabWrites("test.late", { a: 5, b: 2 });
+    expect(setting.save((latest) => ({ ...latest, c: 3 }))).toBe(true);
+    expect(stored("test.late")).toEqual({ a: 6, b: 2, c: 3 });
   });
 
   it("changes no key, also where access to the storage itself throws", () => {

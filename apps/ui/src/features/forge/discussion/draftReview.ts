@@ -2,6 +2,7 @@ import { useCallback, useMemo, useSyncExternalStore } from "react";
 
 import { leaveGuard } from "@/features/ide/leaveGuard";
 import type { ForgeDraftReviewVerdict, ForgeFileDiff, ForgeLineComment, ForgeRepoRef } from "@/gen";
+import { readKey } from "@/lib/sharedKey";
 import { storedSetting } from "@/lib/storedSetting";
 import { sameCommit } from "../reads";
 import { prKey } from "../review/key";
@@ -148,9 +149,10 @@ export function forgetReviews(
   const there = only && prKey({ ...only, owner: "", repo: "" }, 0).slice(0, -"/#0".length);
   const gone = (key: string) =>
     isOwned(key) ? ownerOf(key) === account : there !== null && key.startsWith(there);
-  // The page may not have been able to read them when it opened.
+  // The page may not have been able to read them when it opened. If it still cannot,
+  // they go as soon as storage says which there are.
   setting.sync();
-  if (!Object.keys(setting.get()).some(gone)) return;
+  if (readKey(REVIEWS_KEY) !== undefined && !Object.keys(setting.get()).some(gone)) return;
   setting.update((latest) =>
     Object.fromEntries(Object.entries(latest).filter(([key]) => !gone(key))),
   );

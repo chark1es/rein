@@ -245,7 +245,10 @@
     "notClaimed_one": "No se añadió {{count, number}} comentario de revisión",
     "notClaimed_many": "No se añadieron {{count, number}} comentarios de revisión",
     "notClaimed_other": "No se añadieron {{count, number}} comentarios de revisión",
-    "notClaimedBody": "El almacenamiento de este dispositivo no respondió, así que otra ventana podría estar enviando los mismos. Se quedan aquí.",
+    "notClaimedBody": "El almacenamiento de este dispositivo no confirmó que ninguna otra ventana los esté añadiendo también. Se quedan aquí: pulsa Enviar al agente para volver a intentarlo. Si los añades igualmente, pueden quedar en dos borradores.",
+    "addAnyway": "Añadir igualmente",
+    "changedElsewhere": "Estos comentarios cambiaron en otra ventana",
+    "changedElsewhereBody": "Ahora se muestra su nuevo texto. Vuelve a pulsar Enviar al agente para añadirlos.",
     "sentElsewhere": "Ya se enviaron desde otra ventana",
     "sentElsewhereBody": "Estos comentarios están en el borrador de esa ventana o se eliminaron allí."
   },
