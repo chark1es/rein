@@ -22715,8 +22715,9 @@ content, and a broken interface update may never draw at all.
   incoming links stays in setup. A link opened very early may still reach a previous handler.
 - On desktop a saved environment for the same shell is usable immediately unless shell capture
   was disabled. Drop temporary AppImage paths before saving and when reading earlier files.
-  Refresh once with the longer deadline. A change to any effective override may restart a ready,
-  idle sidecar. A busy daemon keeps its environment until the next start.
+  Refresh once with the longer deadline. Compare effective overrides for a ready, idle sidecar,
+  ignoring fnm's per-shell PATH entries and a change of SSH agent while the old socket exists.
+  Keep the fresh answer for the next start even when no restart is needed or the daemon is busy.
 - One wall-clock watcher serves every desktop window running rein and all SSH forwards. A clock
   adjustment can cause an extra connection check. Embedded browser pages receive no wake event.
 - The phone starts in the system appearance. A page that has painted its first screen can release
