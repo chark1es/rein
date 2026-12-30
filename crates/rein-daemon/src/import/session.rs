@@ -525,6 +525,9 @@ impl ImportService {
         {
             warnings.extend(add_project(&self.projects, project.path.clone(), &project.name).await);
         }
+        if warnings.is_empty() {
+            registration::finished(self.journal.as_ref(), &project.path).await;
+        }
         Ok(ImportedSession {
             thread_id,
             created,

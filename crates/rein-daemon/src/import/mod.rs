@@ -15,6 +15,7 @@ mod codex;
 mod input;
 mod names;
 mod record;
+pub(crate) mod registration;
 mod session;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1039,6 +1040,7 @@ impl ImportService {
             progress: progress.clone(),
         });
         let service = ImportRunner {
+            journal: Arc::clone(&self.journal),
             cache: self.cache.clone(),
             projects: Arc::clone(&self.projects),
             threads: Arc::clone(&self.threads),
@@ -1069,6 +1071,7 @@ async fn owned_keys(journal: &dyn Journal) -> HashSet<String> {
 }
 
 struct ImportRunner {
+    journal: Arc<dyn Journal>,
     cache: cache::HeadCache,
     projects: Arc<ProjectService>,
     threads: Arc<ThreadManager>,
@@ -1091,7 +1094,7 @@ impl ImportRunner {
         // Every progress update copies its warnings. Report a repeated
         // failure once from the start, while counting each skipped file.
         let mut reported = HashSet::new();
-        let mut registered = self
+        let registered = self
             .projects
             .list()
             .await
@@ -1103,6 +1106,9 @@ impl ImportRunner {
             self.publish(&progress).await;
             let mut remaining = MAX_PROJECT_BYTES;
             let mut failed = false;
+            let root = group.path.display().to_string();
+            let mut created = false;
+            let mut saved = registered.contains(&root);
             for file in group.files {
                 if file.already_imported {
                     progress.conversations_done += 1;
@@ -1132,13 +1138,16 @@ impl ImportRunner {
                 match result {
                     Ok(Imported::Created) => {
                         progress.imported += 1;
-                        let root = file.project.root.display().to_string();
-                        if registered.insert(root.clone())
-                            && let Some(warning) =
-                                add_project(&self.projects, root, &group.name).await
-                        {
-                            progress.warnings.push(warning);
+                        if !created && !saved {
+                            if let Some(warning) =
+                                add_project(&self.projects, root.clone(), &group.name).await
+                            {
+                                progress.warnings.push(warning);
+                            } else {
+                                saved = true;
+                            }
                         }
+                        created = true;
                     }
                     Ok(Imported::AlreadyClaimed) => progress.skipped += 1,
                     Ok(Imported::Nothing) => progress.skipped += 1,
@@ -1157,6 +1166,9 @@ impl ImportRunner {
                     }
                 }
                 self.publish(&progress).await;
+            }
+            if created && saved {
+                registration::finished(self.journal.as_ref(), &root).await;
             }
             if !failed && !group.limited_count && !group.limited_bytes {
                 Arc::make_mut(&mut retry_last).remove(&group.key);

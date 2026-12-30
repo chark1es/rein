@@ -22,12 +22,20 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_database(None).await
+    }
+
+    async fn with_database(path: Option<&Path>) -> Self {
         let dir = tempfile::tempdir().expect("home");
         let home = std::fs::canonicalize(dir.path()).expect("canonical home");
         let workspace = home.join("code/api");
         std::fs::create_dir_all(&workspace).expect("workspace");
         let host = HostId::new("host_import");
-        let sqlite = SqliteJournal::in_memory().await.expect("journal");
+        let sqlite = match path {
+            Some(path) => SqliteJournal::connect(path).await,
+            None => SqliteJournal::in_memory().await,
+        }
+        .expect("journal");
         let journal: Arc<dyn Journal> = Arc::new(sqlite.clone());
         let catalog = StaticHarnessCatalog::with(Arc::new(FakeHarness::new()))
             .and(Arc::new(FakeHarness::new().with_kind(HarnessKind::Codex)));
@@ -1260,4 +1268,63 @@ async fn named_lookup_uses_the_newer_renamed_copy_shown_in_the_picker() {
     let meta = f.manager.thread_meta(&imported.thread_id).await.unwrap();
     assert_eq!(meta.title, "Updated");
     f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restart_finishes_the_registration_after_the_import_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("import.db");
+    let mut f = Fixture::with_database(Some(&db)).await;
+    std::fs::create_dir_all(f.workspace.join(".git")).unwrap();
+    let subfolder = f.workspace.join("src");
+    std::fs::create_dir_all(&subfolder).unwrap();
+    let path = f.claude_in(&subfolder, "one", Some("one"), "Help", 10);
+    let found = f.find(Some("one")).await.unwrap();
+    let mut remaining = MAX_PROJECT_BYTES;
+    let request = prepare(
+        &found.file,
+        &f.import.host,
+        &f.home,
+        &mut remaining,
+        &f.import.cache,
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap();
+    assert!(f.manager.import_thread(request).await.unwrap());
+    // Stop between the journal commit and the separate project-list write.
+    assert!(f.projects.list().await.is_empty());
+    f.manager.shutdown().await;
+    std::fs::remove_file(path).unwrap();
+    f.import.journal = Arc::new(SqliteJournal::connect(&db).await.unwrap());
+    f.import.recover_projects().await;
+    let projects = f.projects.list().await;
+    assert_eq!(projects.len(), 1);
+    assert_eq!(Path::new(&projects[0].path), f.workspace);
+    assert_eq!(f.import.journal.list_threads().await.unwrap().len(), 1);
+    f.projects.remove(&projects[0].id).await.unwrap();
+    f.import.recover_projects().await;
+    assert!(
+        f.projects.list().await.is_empty(),
+        "the user removed this project"
+    );
+}
+
+#[tokio::test]
+async fn completed_imports_never_restore_a_removed_project_on_startup() {
+    for batch in [true, false] {
+        let f = Fixture::new().await;
+        f.claude("one", Some("one"), "Help", 10);
+        if batch {
+            f.import_project().await;
+        } else {
+            f.import(Some("one")).await;
+        }
+        let projects = f.projects.list().await;
+        f.projects.remove(&projects[0].id).await.unwrap();
+        f.import.recover_projects().await;
+        assert!(f.projects.list().await.is_empty());
+        f.manager.shutdown().await;
+    }
 }

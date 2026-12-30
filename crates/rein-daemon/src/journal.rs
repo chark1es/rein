@@ -3330,6 +3330,7 @@ impl SqliteJournal {
         // session id that looked like a path key was read as one. Store the
         // kind on rows written before that, once, in one write transaction.
         self.migrate_import_claims().await?;
+        crate::import::registration::ensure(&self.pool).await?;
 
         Ok(())
     }
@@ -6572,6 +6573,7 @@ impl SqliteJournal {
             return Ok(None);
         }
         let row = write_thread_row_on(&mut tx, previous, meta, plan).await?;
+        crate::import::registration::remember(&mut tx, meta).await?;
         if !domain.is_empty() {
             SqliteEventStore::append_in(&mut tx, &meta.thread_id, domain).await?;
         }
