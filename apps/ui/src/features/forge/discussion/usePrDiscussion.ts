@@ -95,6 +95,7 @@ async function textNow(
   number: number,
   accountId: string | null,
   change: ForgePrWrite,
+  readFailed: (cause: unknown) => void,
 ): Promise<string | null> {
   try {
     if (change.type === "edit") {
@@ -110,7 +111,8 @@ async function textNow(
         ? page.comments
         : page.threads.flatMap((thread) => thread.comments);
     return comments.find((item) => item.comment_id === subject.comment_id)?.body ?? null;
-  } catch {
+  } catch (cause) {
+    readFailed(cause);
     return null;
   }
 }
@@ -131,6 +133,7 @@ export function usePrDiscussion({
   press,
   can,
   onWritten,
+  onReadFailed,
 }: {
   repo: ForgeRepoRef;
   number: number;
@@ -147,6 +150,8 @@ export function usePrDiscussion({
   can: (act: PrAct) => boolean;
   /** A change was made, or may have been; the page should read what it changed. */
   onWritten: (type: ForgePrWrite["type"]) => void;
+  /** Why the text that a refused edit was held against could not be read. */
+  onReadFailed: (cause: unknown) => void;
 }): PrDiscussion {
   const api = usePrApi();
   const [tools, setTools] = useState<ForgePrReviewTools | null>(null);
@@ -211,7 +216,7 @@ export function usePrDiscussion({
         if (!wasRefused(cause)) onWritten(change.type);
         // Asked of the same computer and account that refused it.
         const theirs = isConflict(cause)
-          ? await textNow(go.api, repo, number, accountId, change)
+          ? await textNow(go.api, repo, number, accountId, change, onReadFailed)
           : null;
         throw theirs === null ? cause : new EditedMeanwhile(theirs, cause);
       } finally {
@@ -219,7 +224,7 @@ export function usePrDiscussion({
         reload();
       }
     },
-    [repo, number, accountId, onWritten, reload],
+    [repo, number, accountId, onWritten, onReadFailed, reload],
   );
   const scope = useMemo(() => prScope(account, repo, number), [account, repo, number]);
   return {

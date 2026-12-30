@@ -121,6 +121,7 @@ import {
   trackerKey,
 } from "./store";
 import { notifyThreadIssueLinks } from "./threadLinks";
+import { useIssueReading } from "./useIssueReading";
 import { useReadAgain, useTrackerReads } from "./useTrackerReads";
 
 const HIDDEN_PROJECTS = "rein:issues:hidden-projects";
@@ -274,6 +275,19 @@ function sameProjects(a: Project[], b: Project[]): boolean {
     })
   );
 }
+
+/** The groups without those rows; one that had no others goes. */
+function withoutRows(groups: Group[], isGone: (row: IssueRow) => boolean): Group[] {
+  return groups.flatMap((group) => {
+    const rows = group.rows.filter((row) => !isGone(row));
+    if (rows.length === group.rows.length) return [group];
+    return rows.length > 0 ? [{ ...group, rows }] : [];
+  });
+}
+
+/** Whether `row` is one that `source` lists. */
+const isListed = (source: Source, row: IssueRow): boolean =>
+  row.accountId === source.accountId && isFrom(source, row.scope);
 
 const NO_LINKS: ReadonlySet<string> = new Set();
 
@@ -453,6 +467,24 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   const listingSession = useRef(0);
   const shown = useLatest({ groups, landed });
 
+  // A read can end when this page is left and the next one is there.
+  const onScreen = useRef(false);
+  useEffect(() => {
+    onScreen.current = true;
+    const hear = (source: Source | null) => {
+      const isGone = (row: IssueRow) => source === null || isListed(source, row);
+      setGroups((current) => withoutRows(current, isGone));
+      setSelected((now) => (now && isGone(now.row) ? null : now));
+      // What was asked for before that is dropped, and this page hears for itself.
+      setRefresh((value) => value + 1);
+    };
+    memory.onLateSource.add(hear);
+    return () => {
+      onScreen.current = false;
+      memory.onLateSource.delete(hear);
+    };
+  }, [memory]);
+
   // Choosing the filter or search already applied is not a new query: it
   // must leave the list alone instead of blanking it with no effect to rerun.
   const applyQuery = (next: ForgeIssueFilter, term: string) => {
@@ -480,7 +512,10 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       apis.jira.overview(),
     ]).then(([forge, linear, teams, jiraRead]) => {
       // This device may not read the accounts any more, so neither what they read.
-      if (forge.status === "rejected" && mayNotRead(forge.reason)) memory.forgetRead();
+      if (forge.status === "rejected" && mayNotRead(forge.reason)) {
+        memory.forgetRead();
+        if (!onScreen.current) for (const tell of [...memory.onLateSource]) tell(null);
+      }
       if (cancelled) return;
       const failed = [forge, linear, teams, jiraRead].some((read) => read.status === "rejected");
       if (failed && interrupted()) return;
@@ -638,12 +673,9 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       for (const { source, cause } of pages) {
         if (cause === undefined || !mayNotRead(cause)) continue;
         memory.forgetSource(source);
+        if (!onScreen.current) for (const tell of [...memory.onLateSource]) tell(source);
         // The issue that is open from there goes as well, and its reads with it.
-        setSelected((now) =>
-          now && now.row.accountId === source.accountId && isFrom(source, now.row.scope)
-            ? null
-            : now,
-        );
+        setSelected((now) => (now && isListed(source, now.row) ? null : now));
       }
     },
     [memory],
@@ -1056,16 +1088,16 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   const threadId = selectedThreadId;
   const chooseAccount = (projectId: string, accountId: string) => {
     setAccountChoices((current) => ({ ...current, [projectId]: accountId }));
-    // The issue that is open was read by the account before, and would be changed as it.
+    // What the account before read there goes at once, the rows as well as the issue
+    // that is open: a comment on it would go out as that account.
     const repo = repos[projectId];
-    setSelected((now) =>
-      now?.row.scope.tracker === "forge" &&
-      now.row.accountId !== accountId &&
-      repo &&
-      sameRepo(repo, now.row.scope.repo)
-        ? null
-        : now,
-    );
+    const isBefore = (row: IssueRow) =>
+      row.scope.tracker === "forge" &&
+      row.accountId !== accountId &&
+      repo !== undefined &&
+      sameRepo(repo, row.scope.repo);
+    setGroups((current) => withoutRows(current, isBefore));
+    setSelected((now) => (now && isBefore(now.row) ? null : now));
     // A blocked storage still leaves the choice working for this session.
     changeKey(PROJECT_ACCOUNTS, (stored) =>
       JSON.stringify({ ...recordIn(stored), [projectId]: accountId }),
@@ -1794,11 +1826,6 @@ function IssueDetail({
   const edits = useIssueEdits({ host, row, tracker: saved, editable });
   const { savedElsewhere } = edits;
 
-  /** Every read of it goes through here, so that a refused one is remembered nowhere. */
-  const reading = useCallback(
-    <T,>(read: Promise<T>) => memory.reading(detailKey, read),
-    [memory, detailKey],
-  );
   /** Not to be read any more. */
   const forgetIssue = useCallback(() => {
     setForge(null);
@@ -1807,6 +1834,11 @@ function IssueDetail({
     setCommentsCursor(null);
     setLinearCommentsCursor(null);
   }, []);
+  const reading = useIssueReading(memory, detailKey, mayNotRead, () => {
+    forgetIssue();
+    setAnswers(false);
+    setRetries((value) => value + 1);
+  });
   useEffect(() => {
     void again;
     void savedElsewhere;

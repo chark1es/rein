@@ -65,6 +65,7 @@ export function GuidePanel({
   held = false,
   thread,
   onJump,
+  onReadFailed,
 }: {
   repo: ForgeRepoRef;
   number: number;
@@ -78,6 +79,8 @@ export function GuidePanel({
   held?: boolean;
   thread: AgentOf | null;
   onJump: (path: string) => void;
+  /** Why the pull request could not be read for a guide. */
+  onReadFailed?: (cause: unknown) => void;
 }) {
   const { t } = useTranslation("pullRequests");
   const key = guideKey(repo, number, source);
@@ -86,7 +89,7 @@ export function GuidePanel({
   const api = usePrApi();
   const writing = work?.state === "writing";
   const start = () => {
-    if (writer) void writeGuide(getClient(), repo, number, source, writer, api());
+    if (writer) void writeGuide(getClient(), repo, number, source, writer, api(), onReadFailed);
   };
 
   const failure =

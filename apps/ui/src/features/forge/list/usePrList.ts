@@ -212,6 +212,15 @@ export function usePrList({
     interrupted,
   ]);
 
+  // A page of Load more is no longer the last read of the effect above, whose cleanup
+  // then leaves it alone: once this list is gone, it lands nowhere either.
+  useEffect(
+    () => () => {
+      read.current += 1;
+    },
+    [],
+  );
+
   // Rows count for the client and the account that read them, and for no other.
   const now = live();
   const fresh = rows.read !== null && sameSource(rows.read, now);

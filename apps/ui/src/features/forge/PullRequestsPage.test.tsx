@@ -3167,6 +3167,36 @@ describe("acting only on what was read", () => {
     },
   );
 
+  it("does not load for ever when Load more is refused to the visit before", async () => {
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    let refuse: () => void = () => {};
+    const refused = new Promise<void>((resolve) => {
+      refuse = resolve;
+    });
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      const body = await served(request);
+      if (request.type !== "forge_list_prs" || body.type !== "forge_prs") return body;
+      if (request.page === 1) return { ...body, has_more: true };
+      await refused;
+      throw new ReinRequestError(protoError("forbidden", "no access"));
+    });
+    const first = render(<PullRequestsPage />);
+    await usable("Load more");
+    fireEvent.click(button("Load more"));
+    await waitFor(() => expect(sent("forge_list_prs").some(({ page }) => page === 2)).toBe(true));
+    first.unmount();
+
+    const go = hold("forge_list_prs");
+    const before = requestsOfType("forge_list_prs");
+    render(<PullRequestsPage />);
+    await waitFor(() => expect(requestsOfType("forge_list_prs")).toBe(before + 1));
+    await act(async () => refuse());
+    await waitFor(() => expect(requestsOfType("forge_list_prs")).toBeGreaterThan(before + 1));
+    await go();
+    expect(await screen.findByRole("button", { name: /Fix the widget/ })).toBeTruthy();
+    await usable("Load more");
+  });
+
   it("reads the list again when a pull request that was closed is refused", async () => {
     const refuse = refuseLater("forge_get_pr");
     render(<PullRequestsPage />);

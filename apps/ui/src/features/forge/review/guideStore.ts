@@ -148,11 +148,14 @@ export async function writeGuide(
   writer: GuideWriter,
   /** Reads the pull request; `client` always writes the guide. */
   api: ForgeApi = new ForgeApi((request, options) => client.request(request, options)),
+  /** Why the pull request could not be read for it; the page may be gone by then. */
+  readFailed: (cause: unknown) => void = () => undefined,
 ): Promise<void> {
   const { accountId } = source;
   const key = guideKey(repo, number, source);
   if (work[key]?.state === "writing") return;
   setWork(key, { state: "writing" });
+  let isReading = true;
   try {
     const pr = await api.getPr(repo, number, accountId);
     let files: ForgeFileDiff[] = [];
@@ -169,6 +172,7 @@ export async function writeGuide(
     if (after.summary.head_sha !== pr.summary.head_sha) {
       throw new Error(i18n.t("pullRequests:guide.moved"));
     }
+    isReading = false;
     const draft = guideDraft(pr, files, more);
     const reply = await client.request(
       {
@@ -188,6 +192,7 @@ export async function writeGuide(
     saveGuide(key, newGuide(pr, files, draft, reply.text, writer.label));
     setWork(key, null);
   } catch (cause) {
+    if (isReading) readFailed(cause);
     setWork(key, {
       state: "failed",
       message: cause instanceof Error ? cause.message : String(cause),

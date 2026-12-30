@@ -274,6 +274,23 @@ describe("the guide", () => {
     },
   );
 
+  it("says why the pull request could not be read, and nothing of a model that failed", async () => {
+    const readFailed = vi.fn();
+    const refusal = new Error("no access");
+    const refused = { request: vi.fn(() => Promise.reject(refusal)) };
+    await writeGuide(refused, repo, 7, local, writer, undefined, readFailed);
+    expect(readFailed.mock.calls).toEqual([[refusal]]);
+
+    const { client } = serve(["one"]);
+    const model = {
+      request: vi.fn((body: ClientRequest) =>
+        body.type === "enhance_prompt" ? Promise.reject(refusal) : client.request(body),
+      ),
+    };
+    await writeGuide(model, repo, 7, local, writer, undefined, readFailed);
+    expect(readFailed).toHaveBeenCalledTimes(1);
+  });
+
   it.each([otherAccount, elsewhere])(
     "allows a concurrent guide for $machine / $accountId",
     async (source) => {

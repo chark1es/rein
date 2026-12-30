@@ -6,7 +6,7 @@ import type { ForgeAccount, ForgeRepoRef } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { clientFor, connectedMachines, getClient, useApp } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
-import { prMemory } from "../pageMemory";
+import { mayNotRead, prMemory } from "../pageMemory";
 import type { ForgeApi } from "../store";
 import {
   type Access,
@@ -96,14 +96,24 @@ function useOtherAccess(keys: string, nonce: number): Record<MachineKey, Access 
       const settle = (access: Access | "failed") => {
         if (!cancelled) setRead((current) => ({ ...current, [key]: access }));
       };
+      const client = clientFor(key);
+      const memory = client && prMemory(client);
+      const era = memory?.era ?? 0;
       computerApi(key, key)
         .accounts()
         .then(
           (access) => {
-            const client = clientFor(key);
-            settle(client ? prMemory(client).keepAccess(access) : access);
+            // What another page keeps by now is not this answer's to change.
+            if (!cancelled) settle(memory ? memory.keepAccess(access) : access);
           },
-          () => settle("failed"),
+          (cause: unknown) => {
+            if (memory && mayNotRead(cause)) {
+              // As with the computer in front: what its accounts read goes with them.
+              if (cancelled) memory.forgetLateAccess(era);
+              else memory.forgetAccess();
+            }
+            settle("failed");
+          },
         );
     }
     return () => {

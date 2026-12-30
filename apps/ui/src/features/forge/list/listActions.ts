@@ -55,13 +55,15 @@ const FULL_SHA = /^[0-9a-f]{40,64}$/i;
  * be another account's, or the pull request another commit's than the row says.
  *
  * A close whose reply was lost, or that someone else did first, is read back:
- * a closed pull request is what was asked for, not a failure.
+ * a closed pull request is what was asked for, not a failure. `readFailed` is told
+ * why such a read, or the one of the commit, did not answer.
  */
 export async function actFromRow(
   press: () => Pick<Press, "api"> | null,
   pr: ForgePrSummary,
   accountId: string | null,
   action: RowAction,
+  readFailed: (cause: unknown) => void,
 ): Promise<void> {
   const refuse = (why: "notReadYet" | "rows.moved") =>
     new NotSentError(i18n.t(`pullRequests:${why}`));
@@ -74,6 +76,7 @@ export async function actFromRow(
       const now = await go.api
         .prLifecycle(pr.repo, pr.number, accountId)
         .catch((cause: unknown) => {
+          readFailed(cause);
           // Only looked up: whatever went wrong, nothing was asked for yet.
           throw new NotSentError(cause instanceof Error ? cause.message : String(cause), { cause });
         });
@@ -89,7 +92,10 @@ export async function actFromRow(
     } as ForgePrLifecycleAction);
   } catch (cause) {
     if (action === "close" && go) {
-      const now = await go.api.getPr(pr.repo, pr.number, accountId).catch(() => null);
+      const now = await go.api.getPr(pr.repo, pr.number, accountId).catch((lost: unknown) => {
+        readFailed(lost);
+        return null;
+      });
       if (now?.summary.state === "closed") return;
     }
     throw cause;

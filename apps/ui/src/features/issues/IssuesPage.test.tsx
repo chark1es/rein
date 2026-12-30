@@ -2078,6 +2078,14 @@ describe("issue paging", () => {
     await openIssue();
     const box = await screen.findByLabelText<HTMLTextAreaElement>("New comment");
     fireEvent.change(box, { target: { value: "As alice" } });
+    let releaseList = () => {};
+    mock.state.page1Gate = {
+      repo: "widget",
+      account: "acct_2",
+      promise: new Promise<void>((resolve) => {
+        releaseList = resolve;
+      }),
+    };
     fireEvent.pointerDown(screen.getByRole("button", { name: "Projects" }), {
       button: 0,
       pointerType: "mouse",
@@ -2085,6 +2093,9 @@ describe("issue paging", () => {
     fireEvent.click(await screen.findByRole("menuitemradio", { name: "bob" }));
     // At once: a comment from it would go out as alice.
     expect(screen.queryByLabelText("New comment")).toBeNull();
+    // Nor can it be opened as alice again until bob's rows are there.
+    expect(screen.queryByText("#12")).toBeNull();
+    releaseList();
     await screen.findByText("GitHub · bob");
     const row = screen.getByRole("button", { name: /Dark mode flickers/, hidden: true });
     expect(row.getAttribute("aria-current")).toBeNull();
@@ -3586,6 +3597,63 @@ describe("a second visit", () => {
     expect(screen.getByRole<HTMLButtonElement>("button", { name: /Link/ }).disabled).toBe(true);
     await go();
     expect(await screen.findByLabelText("Issue title")).toBeTruthy();
+  });
+
+  /** From now on `type` is refused, but only once that is let go. */
+  function refuseLater(type: ClientRequest["type"]) {
+    let refuse = () => {};
+    const refused = new Promise<void>((resolve) => {
+      refuse = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type !== type) return mock.defaultRequest(request);
+      await refused;
+      throw new ReinRequestError(protoError("forbidden", "No access."));
+    });
+    return () => act(async () => refuse());
+  }
+
+  it("takes an issue off the screen that the visit before is refused, and asks again", async () => {
+    await openIssue();
+    cleanup();
+    const row = () => screen.getByRole("button", { name: /Dark mode flickers/ });
+    const refuse = refuseLater("forge_get_issue");
+    const before = requestsOfType("forge_get_issue").length;
+    render(<IssuesPage />);
+    fireEvent.click(row());
+    await waitFor(() => expect(requestsOfType("forge_get_issue")).toHaveLength(before + 1));
+    cleanup();
+
+    // This visit's own read does not answer, so nothing else would take it away.
+    hold("forge_get_issue");
+    render(<IssuesPage />);
+    fireEvent.click(row());
+    expect(screen.getByText("The list flashes.")).toBeTruthy();
+    await waitFor(() => expect(requestsOfType("forge_get_issue")).toHaveLength(before + 2));
+    await refuse();
+    expect(screen.queryByText("The list flashes.")).toBeNull();
+    await waitFor(() => expect(requestsOfType("forge_get_issue")).toHaveLength(before + 3));
+  });
+
+  it("takes the rows off the screen that the visit before is refused, and asks again", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("#12");
+    cleanup();
+    const refuse = refuseLater("forge_list_issues");
+    const before = requestsOfType("forge_list_issues").length;
+    render(<IssuesPage />);
+    await waitFor(() => expect(requestsOfType("forge_list_issues")).toHaveLength(before + 1));
+    cleanup();
+
+    const go = hold("forge_list_issues");
+    render(<IssuesPage />);
+    expect(screen.getByText("#12")).toBeTruthy();
+    await waitFor(() => expect(requestsOfType("forge_list_issues")).toHaveLength(before + 2));
+    await refuse();
+    expect(screen.queryByText("#12")).toBeNull();
+    await waitFor(() => expect(requestsOfType("forge_list_issues")).toHaveLength(before + 3));
+    await go();
+    expect(await screen.findByText("#12")).toBeTruthy();
   });
 
   it("opens an issue never read before with its row's title", async () => {
