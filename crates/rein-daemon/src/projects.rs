@@ -2923,7 +2923,11 @@ mod tests {
         let before_fetch = bytes
             .strip_suffix(b"\tfetch = +refs/heads/*:refs/remotes/origin/*\n")
             .unwrap();
-        std::fs::write(config, before_fetch).unwrap();
+        // As Git 2.56 leaves it, until it knows the remote's hash.
+        let started = std::str::from_utf8(before_fetch)
+            .unwrap()
+            .replace("repositoryformatversion = 0", "repositoryformatversion = 1");
+        std::fs::write(config, started).unwrap();
         let record = Unfinished {
             checked_out: false,
             owner: "cln_fixture".into(),

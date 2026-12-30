@@ -3214,7 +3214,7 @@ and registration checks the directory identity again. A retry reclaims only
 an otherwise empty folder whose marked `.git` matches a fresh local Git
 initialization with the same templates, saved id and requested origin URL.
 Compare the bytes of HEAD, config, description, info/exclude and each hook.
-Allow Git's temporary unborn HEAD, the optional standard fetch refspec and the pack
+Allow Git's temporary unborn HEAD and format number, the optional standard fetch refspec and the pack
 files of a download that was cut off, which nothing can point into yet. A clone that
 failed or was cancelled is checked the same way before its files go.
 Keep anything else and try the alternate name or ask for a different destination

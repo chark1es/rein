@@ -221,7 +221,8 @@ fn matches_template(root: &Path, expected: &Layout) -> bool {
         return false;
     };
     // Before the remote advertises its refs, newer Git writes a temporary
-    // HEAD and just the refs directory. No actual branch or tag is allowed.
+    // HEAD and format, and just the refs directory. No actual branch or tag
+    // is allowed.
     if let Some(Some(head)) = got.get_mut(Path::new("HEAD"))
         && head.as_slice() == b"ref: refs/heads/.invalid\n"
     {
@@ -232,6 +233,12 @@ fn matches_template(root: &Path, expected: &Layout) -> bool {
         if !got.contains_key(Path::new("refs/heads")) && !got.contains_key(Path::new("refs/tags")) {
             got.insert("refs/heads".into(), None);
             got.insert("refs/tags".into(), None);
+        }
+        const STARTED: &[u8] = b"[core]\n\trepositoryformatversion = 1\n";
+        if let Some(Some(config)) = got.get_mut(Path::new("config"))
+            && config.starts_with(STARTED)
+        {
+            config[STARTED.len() - 2] = b'0';
         }
     }
     // Git writes the standard fetch refspec later than the origin URL.
