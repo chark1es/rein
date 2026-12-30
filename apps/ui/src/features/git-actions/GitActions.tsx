@@ -312,13 +312,13 @@ function ThreadGitActions({
       // The one-click chain always gets words: a model's, or plain ones from
       // the change when no model can write them (generation off, an agent
       // rein does not run for text). The toast says which.
-      generateCommitMessage: (id, includeUnstaged) =>
-        git.writeCommitMessage(id, includeUnstaged, null, true),
-      commit: (id, message, includeUnstaged, expect, paths) =>
-        git.commit(id, message, includeUnstaged, paths ?? null, expect),
+      generateCommitMessage: (id, includeUnstaged, expect, paths, whole) =>
+        git.writeCommitMessage(id, includeUnstaged, paths ?? null, true, expect, whole),
+      commit: (id, message, includeUnstaged, expect, paths, whole) =>
+        git.commit(id, message, includeUnstaged, paths ?? null, expect, whole),
       push: (id, setUpstream, expect) => git.push(id, setUpstream, expect),
-      generatePullRequest: (id, base, baseRemote) =>
-        git.generatePullRequest(id, base, true, baseRemote),
+      generatePullRequest: (id, base, baseRemote, expect) =>
+        git.generatePullRequest(id, base, true, baseRemote, expect),
       findOpenPr: (repo, branch, headOwner, base) =>
         findOpenPullRequest(forgeApi(), repo, branch, headOwner, base),
       openPr: (id, repo, title, body, base, expect) =>
@@ -546,6 +546,7 @@ function ThreadGitActions({
         message?: string;
         includeUnstaged?: boolean;
         paths?: string[] | null;
+        whole?: string[];
         confirmed?: boolean;
         pinned?: GitThreadStatus;
         pinnedForge?: ForgeContext;
@@ -584,7 +585,7 @@ function ThreadGitActions({
             ...(options.includeUnstaged === undefined
               ? {}
               : { includeUnstaged: options.includeUnstaged }),
-            ...(options.paths ? { paths: options.paths } : {}),
+            ...(options.paths ? { paths: options.paths, whole: options.whole ?? [] } : {}),
           },
           (next) => setGitStep(thread, next),
         );
@@ -881,6 +882,13 @@ function ThreadGitActions({
       ? (confirmTarget.repo ?? null)
       : null;
 
+  /** Where the chain opens a pull request once it has pushed; null when it opens none. */
+  const confirmInto =
+    confirming && confirmTarget && CHAIN_STEPS[confirming.action].includes("pr")
+      ? pullRequestBase(confirmTarget, confirming.forge).repo
+      : null;
+  const into = confirmInto && `${confirmInto.owner}/${confirmInto.repo}`;
+
   // The question can be on screen before the forge has answered; the new
   // branch is offered as soon as it says a pull request can be opened.
   const confirmForge = confirming?.forge.kind === "ready" ? confirming.forge : forge;
@@ -892,6 +900,21 @@ function ThreadGitActions({
     confirmTarget && !confirmTarget.counts_unknown && confirmTarget.remote_branch_exists
       ? confirmTarget.ahead
       : 0;
+
+  // Unlike an action without a commit, opening a PR on a new branch also commits the worktree.
+  // Count a partly staged file once, using the latest list while the question is open.
+  let commitsFiles: string | null = null;
+  const isCommitNew = confirming !== null && !CHAIN_STEPS[confirming.action].includes("commit");
+  if (branchFrom && isCommitNew && !confirmMoved) {
+    const work = status ?? confirming.status;
+    const lists = [work.staged, work.unstaged, work.untracked];
+    if (lists.some((list) => list.truncated || list.count !== list.paths.length)) {
+      commitsFiles = t("gitButton.confirm.commitFilesUnknown");
+    } else if (hasChanges(work)) {
+      const count = new Set(lists.flatMap((list) => list.paths)).size;
+      commitsFiles = t("gitButton.confirm.commitFiles", { count });
+    }
+  }
 
   const unread = !status && statusError === null;
   if (notRepository || (unread && notRepositories.has(thread)) || status?.missing_worktree) {
@@ -944,7 +967,12 @@ function ThreadGitActions({
                           });
                         },
                       }),
-                run: (message: string, includeUnstaged: boolean, paths: string[] | null) => {
+                run: (
+                  message: string,
+                  includeUnstaged: boolean,
+                  paths: string[] | null,
+                  whole: string[],
+                ) => {
                   const { action, status: pinned, forge: pinnedForge } = panelChain;
                   setPanelChain(null);
                   onPanelOpenChange(false);
@@ -953,6 +981,7 @@ function ThreadGitActions({
                     message,
                     includeUnstaged,
                     paths,
+                    whole,
                     confirmed: true,
                     pinned,
                     pinnedForge,
@@ -986,14 +1015,16 @@ function ThreadGitActions({
         title={t("gitButton.confirm.title", { branch: confirmBranch })}
         description={
           confirmUnknownRepo
-            ? t("gitButton.confirm.bodyUnknown", {
+            ? t(into ? "gitButton.confirm.bodyUnknownPr" : "gitButton.confirm.bodyUnknown", {
                 branch: confirmBranch,
                 repo: `${confirmUnknownRepo.owner}/${confirmUnknownRepo.repo}`,
+                into,
               })
             : confirmRepo
-              ? t("gitButton.confirm.bodyFork", {
+              ? t(into ? "gitButton.confirm.bodyForkPr" : "gitButton.confirm.bodyFork", {
                   branch: confirmBranch,
                   repo: `${confirmRepo.owner}/${confirmRepo.repo}`,
+                  into,
                 })
               : t("gitButton.confirm.body", { branch: confirmBranch })
         }
@@ -1011,14 +1042,15 @@ function ThreadGitActions({
                 onType: (name: string) => branchName.type({ name }),
                 fieldLabel: t("gitButton.confirm.newBranch"),
                 actionLabel: t("gitButton.confirm.createBranch"),
-                ...(unpushed > 0
-                  ? {
-                      note: t("gitButton.confirm.localCommits", {
+                note: joinSentences([
+                  commitsFiles,
+                  unpushed > 0
+                    ? t("gitButton.confirm.localCommits", {
                         branch: confirmBranch,
                         count: unpushed,
-                      }),
-                    }
-                  : {}),
+                      })
+                    : null,
+                ]),
                 onCreate: (name: string) => {
                   setConfirming(null);
                   void continueOnNewBranch({ ...confirming, forge: branchFrom }, name);

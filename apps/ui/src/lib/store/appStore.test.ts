@@ -81,7 +81,7 @@ import { inboxForState, threadSection } from "@/lib/inbox";
 import { buildListItems, planDrop, resolveDropTarget } from "@/lib/threadDrop";
 import { currentUndoNotice, resetThreadUndo, undoLatestThreadAction } from "@/lib/threadUndo";
 import { longThreadEvents } from "@/test/longThread";
-import { lastToast, shownToasts } from "@/test/toasts";
+import { clearToasts, lastToast, shownToasts, toastsOnScreen } from "@/test/toasts";
 import {
   applyEvent,
   archiveThread,
@@ -1158,6 +1158,37 @@ describe("idempotent starts (ADR-062)", () => {
       expect(creates()).toHaveLength(1);
       expect(getState().pendingCreates).toEqual([]);
       expect(getState().threads.th_listed).toBeDefined();
+    });
+
+    it.each([
+      ["the run that got it", "run_1", 1],
+      ["another run", "run_2", 0],
+    ])(
+      "settles a saved one only once the first hello says that %s is there",
+      async (_, run, copies) => {
+        setConnection("offline");
+        fake.client.history = "";
+        fake.request.mockImplementation(async () => created("th_early", "start-early"));
+        const started = startThread({ ...input, startId: "start-early", sentTo: "run_1" });
+        // However long that takes, nothing is given up.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(creates()).toEqual([]);
+        expect(getState().pendingCreates).toMatchObject([{ startId: "start-early" }]);
+        fake.client.history = run;
+        setConnection("online");
+        expect(await started).toMatchObject({ ok: copies === 1 });
+        expect(creates()).toHaveLength(copies);
+      },
+    );
+
+    it("only looks for one that an older build saved, which names no run", async () => {
+      const saved = { ...input, startId: "start-older-build", sentTo: "" };
+      const { summary } = created("th_older_build", "start-older-build");
+      store.setState({ ...getState(), threads: { th_older_build: summary } });
+      expect(await startThread(saved)).toEqual({ ok: true });
+      store.setState({ ...getState(), threads: {} });
+      expect(await startThread(saved)).toMatchObject({ ok: false });
+      expect(creates()).toEqual([]);
     });
 
     it("sends one that was saved with its draft only to the run that got it", async () => {
@@ -2357,10 +2388,19 @@ describe("queued messages", () => {
       fake.request
         .mockRejectedValueOnce(new ReinRequestError(protoError("conflict", "changed"), null))
         .mockResolvedValueOnce(queueNow(versioned("mine", 1)));
-      const before = shownToasts().length;
-      const answer = await editQueuedMessage("queue_thread", "qm_one", "mine ", [], 0);
+      clearToasts();
+      const answer = await editQueuedMessage("queue_thread", "qm_one", "mine", [], 0);
       expect(answer).toMatchObject({ text: "mine", revision: 1 });
-      expect(shownToasts()).toHaveLength(before);
+      expect(toastsOnScreen()).toEqual([]);
+    });
+
+    it("says so where another device's words differ in their indentation alone", async () => {
+      fake.request
+        .mockRejectedValueOnce(new ReinRequestError(protoError("conflict", "changed"), null))
+        .mockResolvedValueOnce(queueNow(versioned("go()", 1)));
+      clearToasts();
+      await editQueuedMessage("queue_thread", "qm_one", "  go()", [], 0);
+      expect(toastsOnScreen()).toEqual(["This message was changed somewhere else."]);
     });
 
     it("is read first for a row from before the computer named versions", async () => {
@@ -2369,8 +2409,11 @@ describe("queued messages", () => {
       expect(actions().map((body) => body.expected_revision)).toEqual([7]);
     });
 
-    it("holds an action back where that row turns out to be another one", async () => {
-      fake.request.mockResolvedValueOnce(queueNow(versioned("their newer words", 7)));
+    it.each([
+      ["one with other words", versioned("their newer words", 7)],
+      ["one that may have arrived", { ...versioned("first", 7), delivery_unknown: true }],
+    ])("holds an action back where that row turns out to be %s", async (_, row) => {
+      fake.request.mockResolvedValueOnce(queueNow(row));
       expect(await sendQueuedNow("queue_thread", "qm_one")).toBe(false);
       expect(actions()).toEqual([]);
       expect(lastToast()?.title).toBe("This message was changed somewhere else.");
@@ -3447,6 +3490,42 @@ describe("the send outbox (ADR-093)", () => {
     expect(sends()).toEqual([]);
     expect(pending()).toMatchObject([{ text: "during the wait", unsent: true }]);
     expect(lastToast()?.description).toContain("Retry sends it");
+  });
+
+  it("leaves a message to its own answer that was on its way when it gave up", async () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage();
+    storage.setItem("rein.heldReplies.v1.host.other_thread.c_other", "{}");
+    let isLost = false;
+    setHeldReplyStorageForTests({
+      ...storage,
+      getItem: (key) => {
+        if (key.includes("other_thread")) throw new Error("the disk is busy");
+        return storage.getItem(key);
+      },
+      get length(): number {
+        if (isLost) throw new Error("the disk is gone");
+        return storage.length;
+      },
+    });
+    let answer: (value: unknown) => void = () => undefined;
+    fake.request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    restoreHeldReplies();
+    const sending = sendMessage(threadId, "on its way");
+    await settle();
+    expect(sends()).toHaveLength(1);
+    isLost = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(lastToast()?.title).toBe("Messages kept on this device can’t be read.");
+    expect(pending()).toMatchObject([{ text: "on its way", sending: true }]);
+    expect(pending()[0]?.unsent).not.toBe(true);
+    answer(accepted);
+    expect(await sending).toBe("sent");
   });
 
   it("knows its own waiting message by its id, never by its words (ADR-325)", async () => {

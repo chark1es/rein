@@ -7604,6 +7604,7 @@ async fn git_actions_answer_on_the_wire_and_never_block_the_socket() {
             message: "Change a".into(),
             include_unstaged: false,
             paths: None,
+            whole: None,
             expect: None,
         })
         .await;
@@ -8251,6 +8252,7 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
             message: "Feature work, part two".into(),
             include_unstaged: true,
             paths: None,
+            whole: None,
             expect: Some(pinned.clone()),
         })
         .await
@@ -8363,20 +8365,33 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
     .await;
     client.wait_for_turn_completed().await;
 
-    let commit_text = |fallback: bool| ClientRequest::GenerateGitCommitMessage {
+    let commit_text = |fallback: bool, expect| ClientRequest::GenerateGitCommitMessage {
         thread_id: summary.thread_id.clone(),
         include_unstaged: true,
         paths: None,
+        whole: None,
         fallback,
+        expect,
     };
-    match client.request(commit_text(true)).await.expect("fallback") {
+    let pr_text = |expect| ClientRequest::GeneratePullRequestText {
+        thread_id: summary.thread_id.clone(),
+        base: Some("main".into()),
+        base_remote: None,
+        fallback: true,
+        expect,
+    };
+    match client
+        .request(commit_text(true, None))
+        .await
+        .expect("fallback")
+    {
         ResponseBody::GeneratedCommitMessage { message, fallback } => {
             assert_eq!(message, "Update b.txt");
             assert!(fallback, "the reply says the words are plain");
         }
         other => panic!("unexpected response: {other:?}"),
     }
-    match client.request(commit_text(false)).await.expect("off") {
+    match client.request(commit_text(false, None)).await.expect("off") {
         ResponseBody::GeneratedCommitMessage { message, fallback } => {
             assert_eq!(message, "", "the panel's Generate still leaves it empty");
             assert!(!fallback);
@@ -8384,16 +8399,7 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         other => panic!("unexpected response: {other:?}"),
     }
 
-    match client
-        .request(ClientRequest::GeneratePullRequestText {
-            thread_id: summary.thread_id.clone(),
-            base: Some("main".into()),
-            base_remote: None,
-            fallback: true,
-        })
-        .await
-        .expect("fallback")
-    {
+    match client.request(pr_text(None)).await.expect("fallback") {
         ResponseBody::GeneratedPullRequestText {
             title,
             body,
@@ -8424,8 +8430,39 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         })
         .await
         .expect("use the generator");
+    // Even a branch at the same commit can have another working diff.
+    let pin = rein_protocol::GitTarget {
+        branch: "feature".into(),
+        head_commit: Some(git_in(repo.path(), &["rev-parse", "HEAD"])),
+        push_remote: None,
+        push_url: None,
+        fetch_url: None,
+        base_repo: None,
+    };
+    let before = server.received_requests().await.unwrap().len();
+    git_in(repo.path(), &["switch", "-c", "private"]);
+    for request in [commit_text(true, Some(pin.clone())), pr_text(Some(pin))] {
+        let error = client.request(request).await.unwrap_err();
+        assert_eq!(error.code, rein_protocol::ProtoErrorCode::Conflict);
+    }
+    git_in(repo.path(), &["switch", "feature"]);
+    // A selected file with unstaged edits the panel never warned about
+    // must not reach the provider, even on the expected branch.
+    let error = client
+        .request(ClientRequest::GenerateGitCommitMessage {
+            thread_id: summary.thread_id.clone(),
+            include_unstaged: false,
+            paths: Some(vec!["b.txt".into()]),
+            whole: Some(vec![]),
+            fallback: false,
+            expect: None,
+        })
+        .await
+        .expect_err("unseen unstaged edits");
+    assert_eq!(error.code, rein_protocol::ProtoErrorCode::Conflict);
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
     let refused = client
-        .request(commit_text(true))
+        .request(commit_text(true, None))
         .await
         .expect_err("the provider refused its key");
     assert!(
@@ -8434,12 +8471,7 @@ async fn git_text_falls_back_to_plain_words_only_when_no_model_can_write() {
         refused.message
     );
     let refused = client
-        .request(ClientRequest::GeneratePullRequestText {
-            thread_id: summary.thread_id.clone(),
-            base: Some("main".into()),
-            base_remote: None,
-            fallback: true,
-        })
+        .request(pr_text(None))
         .await
         .expect_err("the provider refused its key");
     assert!(

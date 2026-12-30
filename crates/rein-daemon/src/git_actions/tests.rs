@@ -426,6 +426,76 @@ fn a_path_limited_commit_leaves_other_staged_paths_alone() {
 }
 
 #[test]
+fn a_staged_selection_refuses_unseen_edits_before_adding_anything() {
+    let repo = Repo::new();
+    repo.write("a.txt", "staged a\n");
+    repo.write("b.txt", "staged b\n");
+    repo.git(&["add", "a.txt", "b.txt"]);
+    let head = repo.head();
+    let index = repo.git(&["write-tree"]);
+    repo.write("a.txt", "newer a\n");
+    repo.write("b.txt", "newer b\n");
+
+    let paths = ["a.txt".to_owned(), "b.txt".to_owned()];
+    // The panel chose only a, or named both and warned only about b.
+    for (chosen, whole) in [(&paths[..1], &paths[..0]), (&paths[..], &paths[1..])] {
+        let error = commit_pinned(
+            repo.path(),
+            "Only what I saw",
+            false,
+            Some(chosen),
+            Some(whole),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+        assert!(error.to_string().contains("a.txt"), "{error}");
+        assert_eq!(repo.head(), head);
+        assert_eq!(repo.git(&["write-tree"]), index);
+    }
+
+    // A file that was only touched has nothing new in it: what is staged of it goes.
+    // Git names a touched binary file even where it counts lines.
+    for (content, message) in [("staged a\n", "Text"), ("\0\u{1}\n", "Binary")] {
+        repo.write("a.txt", content);
+        repo.git(&["add", "a.txt"]);
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("a.txt"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        commit_pinned(
+            repo.path(),
+            message,
+            false,
+            Some(&paths[..1]),
+            Some(&paths[..0]),
+            None,
+            None,
+        )
+        .expect("nothing new in it");
+        assert_eq!(repo.git(&["log", "-1", "--format=%s"]), message);
+    }
+    repo.write("a.txt", "newer a\n");
+
+    // Once warned, the person can take a whole, keeping b staged as it was.
+    commit_pinned(
+        repo.path(),
+        "All of a",
+        false,
+        Some(&paths[..1]),
+        Some(&paths[..1]),
+        None,
+        None,
+    )
+    .expect("confirmed whole file");
+    assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "newer a");
+    assert_eq!(repo.git(&["show", ":b.txt"]), "staged b");
+}
+
+#[test]
 fn a_path_limited_commit_ignores_a_change_staged_elsewhere() {
     let repo = Repo::new();
     repo.write("b.txt", "b staged\n");
@@ -2779,6 +2849,52 @@ fn a_message_for_named_paths_works_before_the_first_commit() {
 }
 
 #[test]
+fn generation_discards_unseen_edits_to_a_staged_selection() {
+    let repo = Repo::new();
+    repo.write("a.txt", "staged\n");
+    repo.git(&["add", "a.txt"]);
+    let paths = ["a.txt".to_owned()];
+    let staged = Some((paths.as_slice(), &[][..]));
+    let result = generation_input(repo.path(), None, staged, || {
+        repo.write("a.txt", "private edit\n");
+        commit_input_blocking(repo.path(), false, Some(&paths))
+    });
+    assert!(matches!(result, Err(GitActionError::Conflict(_))));
+    let result = generation_input::<()>(repo.path(), None, staged, || {
+        panic!("an unseen edit must be refused before collecting the diff")
+    });
+    assert!(matches!(result, Err(GitActionError::Conflict(_))));
+    let warned = Some((paths.as_slice(), paths.as_slice()));
+    let input = generation_input(repo.path(), None, warned, || {
+        commit_input_blocking(repo.path(), false, Some(&paths))
+    })
+    .expect("the whole file was requested");
+    assert!(input.diff.contains("private edit"));
+}
+
+#[test]
+fn generation_discards_input_if_the_checkout_moves_during_collection() {
+    let repo = Repo::new();
+    let pin = GitTarget {
+        branch: "main".into(),
+        head_commit: Some(repo.head()),
+        push_remote: None,
+        push_url: None,
+        fetch_url: None,
+        base_repo: None,
+    };
+    let result = generation_input(repo.path(), Some(&pin), None, || {
+        repo.git(&["switch", "-c", "private"]);
+        Ok("other branch")
+    });
+    assert!(matches!(result, Err(GitActionError::Conflict(_))));
+    let result = generation_input::<()>(repo.path(), Some(&pin), None, || {
+        panic!("a stale request must not collect anything")
+    });
+    assert!(matches!(result, Err(GitActionError::Conflict(_))));
+}
+
+#[test]
 fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
     let (repo, _bare) = repo_with_remote();
     repo.git(&["switch", "-c", "feature"]);
@@ -3675,6 +3791,7 @@ exec git "$@"
                 repo.path(),
                 "Rejected",
                 true,
+                None,
                 None,
                 None,
                 Some(scratch.path()),
@@ -4609,6 +4726,7 @@ fn staged_only_rejection_offers_the_empty_blob_a_hook_replaced_with_intent_to_ad
         false,
         None,
         None,
+        None,
         Some(backups.path()),
     )
     .unwrap_err();
@@ -4640,6 +4758,7 @@ fn a_rejected_commit_that_resets_head_keeps_the_original_partial_staging() {
             include_unstaged,
             None,
             None,
+            None,
             Some(backups.path()),
         )
         .unwrap_err();
@@ -4667,6 +4786,7 @@ fn recovery_for_an_unborn_branch_compares_with_the_empty_tree() {
         repo.path(),
         "First",
         false,
+        None,
         None,
         None,
         Some(backups.path()),
@@ -4716,6 +4836,7 @@ fn a_filtered_rejected_commit_keeps_the_original_partial_staging_for_inspection(
         repo.path(),
         "Rejected",
         true,
+        None,
         None,
         None,
         Some(backups.path()),
@@ -5969,7 +6090,7 @@ fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
     repo.git(&["commit", "--allow-empty", "-m", "other"]);
     repo.write("a.txt", "change");
     assert!(matches!(
-        commit_pinned(repo.path(), "wrong", true, None, Some(&pin), None),
+        commit_pinned(repo.path(), "wrong", true, None, None, Some(&pin), None),
         Err(GitActionError::Conflict(_))
     ));
     assert!(repo.git(&["diff", "--cached", "--name-only"]).is_empty());

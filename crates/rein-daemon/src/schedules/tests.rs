@@ -1147,6 +1147,69 @@ fn event(secret: &str, action: &str) -> WebhookRequest {
 }
 
 #[tokio::test]
+async fn a_disconnected_sender_does_not_strand_a_webhook_launch() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let (task, secret) = opened_only(&f).await;
+    // Hold the in-memory journal's only connection. Admission can take
+    // its place but cannot yet write the launch.
+    let connection = f.journal.sql_pool().unwrap().acquire().await.unwrap();
+    let service = f.service.clone();
+    let sender = tokio::spawn(async move {
+        let request = axum::http::Request::post(format!("{WEBHOOK_PREFIX}{secret}"))
+            .body(axum::body::Body::from(r#"{"action":"opened"}"#))
+            .unwrap();
+        crate::server::serve_webhook_request(&service, secret, request).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lock(&f.service.inner.in_flight).contains(&task.task_id) {
+            tokio::task::yield_now().await;
+        }
+        sender.abort();
+        assert!(sender.await.unwrap_err().is_cancelled());
+        drop(connection);
+        while lock(&f.service.inner.in_flight).contains(&task.task_id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the launch should finish and release its place after disconnect");
+    let runs = f.service.runs(&task.task_id).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+}
+
+#[tokio::test]
+async fn an_agent_that_goes_away_does_not_strand_the_run_it_asked_for() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let task = draft(
+        &f.workspace_path,
+        every_minute(),
+        ScheduleDestination::NewThread,
+    );
+    let task = f.service.create(task).await.expect("create");
+    // As for the webhook above: the place is taken, the launch cannot be saved yet.
+    let connection = f.journal.sql_pool().unwrap().acquire().await.unwrap();
+    let (service, task_id) = (f.service.clone(), task.task_id.clone());
+    let caller = tokio::spawn(async move { service.run_now_to_its_end(task_id).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lock(&f.service.inner.in_flight).contains(&task.task_id) {
+            tokio::task::yield_now().await;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        drop(connection);
+        while lock(&f.service.inner.in_flight).contains(&task.task_id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the run should finish and release its place without its caller");
+    let runs = f.service.runs(&task.task_id).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+}
+
+#[tokio::test]
 async fn an_unsaved_webhook_launch_is_retryable() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let (task, secret) = opened_only(&f).await;
@@ -4040,6 +4103,127 @@ async fn a_paused_wakeup_recovers_its_slot_when_the_failure_is_saved() {
     let restarted = reopen_dispatch(&f).await;
     let resumed = restarted.set_enabled(&task.task_id, true).await.unwrap();
     assert_eq!(resumed.next_run_at, task.next_run_at);
+}
+
+#[tokio::test]
+async fn a_manual_run_binding_the_first_thread_spends_the_returned_once_slot() {
+    let (harness, gate) = FakeHarness::new().with_completion_gate();
+    let f = fixture(
+        harness,
+        Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+    )
+    .await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            once_at_half_past_two(),
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(task.next_run_at.unwrap() - f.clock.now());
+    f.manager.fail_next_append("prompt refused");
+    f.service.run_due_settled().await;
+    let deadline = f.clock.now() + backoff_for(1);
+    assert_eq!(f.service.next_due().await, Some(deadline));
+
+    f.clock.advance(chrono::Duration::seconds(5));
+    let manual = f.service.run_now(&task.task_id).await.unwrap();
+    let thread = manual.thread_id.unwrap();
+    let saved = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+    assert_eq!(saved.thread_id.as_ref(), Some(&thread));
+    assert!(saved.once_consumed);
+    assert_eq!(
+        saved.once_consumed_slot,
+        task.schedule.once_slot(&task.timezone)
+    );
+    assert!(saved.next_run_at.is_none());
+    assert!(saved.once_retry.is_none());
+    assert!(saved.once_retry_at.is_none());
+    assert!(!lock(&f.service.inner.admission_retry).contains_key(&task.task_id));
+
+    let restarted = reopen_dispatch(&f).await;
+    f.clock.advance(deadline - f.clock.now());
+    for service in [&f.service, &restarted] {
+        assert!(service.next_due().await.is_none());
+        service.run_due_settled().await;
+        assert_eq!(f.manager.thread_queue_len(&thread).await, Some(0));
+        let runs = service.runs(&task.task_id).await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+        assert!(runs[0].scheduled_for.is_none());
+        assert_eq!(runs[1].outcome, ScheduleRunOutcome::Failed);
+    }
+    gate.release();
+}
+
+#[tokio::test]
+async fn a_returned_slot_is_not_due_while_a_manual_run_is_starting() {
+    let f = fixture(
+        FakeHarness::new(),
+        Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+    )
+    .await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            once_at_half_past_two(),
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(task.next_run_at.unwrap() - f.clock.now());
+    f.manager.fail_next_append("prompt refused");
+    f.service.run_due_settled().await;
+    let gate = f.service.stall_starts(HarnessKind::ClaudeCode);
+    let (service, id) = (f.service.clone(), task.task_id.clone());
+    let manual = tokio::spawn(async move { service.run_now(&id).await });
+    while !lock(&f.service.inner.in_flight).contains(&task.task_id) {
+        tokio::task::yield_now().await;
+    }
+    // Past the retry's deadline the runner would else come back at once, again and again.
+    f.clock.advance(backoff_for(2));
+    assert_eq!(f.service.next_due().await, None);
+    gate.add_permits(1);
+    manual.await.unwrap().unwrap();
+    f.service.run_due_settled().await;
+    assert_eq!(f.service.runs(&task.task_id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_manual_wakeup_keeps_the_original_retry_deadline() {
+    let f = fixture(
+        FakeHarness::new(),
+        Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+    )
+    .await;
+    let thread = a_finished_thread(&f).await;
+    let task = wakeup_for(&f, &thread, 10).await;
+    f.clock.advance(task.next_run_at.unwrap() - f.clock.now());
+    f.manager.fail_next_append("clock prompt refused");
+    f.service.run_due_settled().await;
+    let deadline = f.clock.now() + backoff_for(1);
+    f.clock.advance(chrono::Duration::seconds(5));
+    f.manager.fail_next_append("manual prompt refused");
+    assert!(f.service.run_now(&task.task_id).await.is_err());
+    let saved = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+    assert_eq!(saved.next_run_at, task.next_run_at);
+    assert_eq!(saved.once_retry, task.next_run_at.map(|due| (due, 1)));
+    assert_eq!(saved.once_retry_at, Some(deadline));
+    assert_eq!(f.service.next_due().await, Some(deadline));
+    f.service.run_due_settled().await;
+    assert_eq!(f.service.runs(&task.task_id).await.unwrap().len(), 2);
+
+    f.clock.advance(deadline - f.clock.now());
+    f.service.run_due_settled().await;
+    let runs = f.service.runs(&task.task_id).await.unwrap();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+    assert_eq!(runs[0].scheduled_for, task.next_run_at);
+    assert_eq!(runs[1].outcome, ScheduleRunOutcome::Failed);
+    assert!(runs[1].scheduled_for.is_none());
 }
 
 #[tokio::test]

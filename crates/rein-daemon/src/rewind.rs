@@ -360,6 +360,7 @@ struct RestoreOp {
     /// Path relative to the repository root, as the journal records it.
     path: String,
     absolute: PathBuf,
+    mode_unknown: bool,
     change: RestoreChange,
 }
 
@@ -629,6 +630,8 @@ pub(crate) fn prepare_restore(
         }
     }
 
+    #[cfg(unix)]
+    let mut modes = HashMap::new();
     let mut ops = Vec::with_capacity(targets.len());
     for (path, value) in targets {
         let relative = normalize_relative(&path)
@@ -640,7 +643,19 @@ pub(crate) fn prepare_restore(
         if inside.as_os_str().is_empty() {
             return Err(format!("{path} names the worktree itself"));
         }
-        preflight_target(&root, inside, &path)?;
+        let parent = preflight_target(&root, inside, &path)?;
+        #[cfg(unix)]
+        let mode_unknown = parent.metadata().is_ok_and(|meta| {
+            use std::os::unix::fs::MetadataExt;
+            *modes
+                .entry(meta.dev())
+                .or_insert_with(|| ignores_file_mode(&parent).unwrap_or(false))
+        });
+        #[cfg(not(unix))]
+        let mode_unknown = {
+            let _ = parent;
+            true
+        };
         let change = match value {
             Some(crate::worktrees::git::CheckpointValue::File { bytes, executable }) => {
                 RestoreChange::File {
@@ -657,6 +672,7 @@ pub(crate) fn prepare_restore(
         ops.push(RestoreOp {
             path,
             absolute,
+            mode_unknown,
             change,
         });
     }
@@ -1074,9 +1090,6 @@ fn write_record(
     ops: &[RestoreOp],
     backups: &[(PathBuf, Backup)],
 ) -> Result<RestoreRecord, String> {
-    // Use the same cached filesystem probe as the worktree checks. On
-    // Unix an inconclusive probe keeps the strict comparison.
-    let mode_unknown = !crate::worktrees::git::mode_config(root).contains(&"core.fileMode=true");
     let mut entries = Vec::with_capacity(backups.len());
     for (index, (_, backup)) in backups.iter().enumerate() {
         let backup = match backup {
@@ -1123,7 +1136,7 @@ fn write_record(
         };
         entries.push(RestoreRecordEntry {
             path: ops[index].path.clone(),
-            mode_unknown,
+            mode_unknown: ops[index].mode_unknown,
             stage: Some(uuid::Uuid::now_v7()),
             applied: Some(applied),
             backup,
@@ -1297,8 +1310,8 @@ fn rollback_record(
 /// `create_dir_all` would otherwise follow a symlinked parent out of the
 /// worktree, or fail after earlier files had already changed. With no link on
 /// the way, the nearest folder the write or remove goes through must still
-/// canonicalise inside the root.
-fn preflight_target(root: &Path, relative: &Path, label: &str) -> Result<(), String> {
+/// canonicalise inside the root. Return that folder for the mode probe.
+fn preflight_target(root: &Path, relative: &Path, label: &str) -> Result<PathBuf, String> {
     // The root itself is checked too: a journal's recorded root that has since
     // become a link would otherwise canonicalise to its target, and every
     // check below would pass inside the wrong folder.
@@ -1370,7 +1383,7 @@ fn preflight_target(root: &Path, relative: &Path, label: &str) -> Result<(), Str
         match existing.canonicalize() {
             Ok(real) => {
                 return if real.starts_with(&real_root) {
-                    Ok(())
+                    Ok(real)
                 } else {
                     Err(format!(
                         "{label} is outside the worktree root; refusing to restore through it"
@@ -1399,7 +1412,25 @@ fn preflight_recorded_target(root: &Path, absolute: &Path, label: &str) -> Resul
     if relative.as_os_str().is_empty() {
         return Err(format!("{label} names the restore journal's root itself"));
     }
-    preflight_target(root, relative, label)
+    preflight_target(root, relative, label).map(|_| ())
+}
+
+/// Git forces mode comparisons when its admin folder is on another drive.
+/// Probe an anonymous file on each destination device once per restore.
+/// Only a successful chmod that fails to toggle the owner bit permits
+/// content-only recovery.
+#[cfg(unix)]
+fn ignores_file_mode(parent: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = tempfile::tempfile_in(parent)?;
+    let before = is_executable(&file.metadata()?);
+    let mode = if before { 0o600 } else { 0o700 };
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    #[cfg(test)]
+    if crate::worktrees::git::FORCE_NO_MODE_SUPPORT.with(std::cell::Cell::get) {
+        return Ok(true);
+    }
+    Ok(is_executable(&file.metadata()?) == before)
 }
 
 #[cfg(unix)]
@@ -2598,6 +2629,31 @@ mod tests {
             assert_eq!(fs::read_to_string(edited).unwrap(), "unrelated edit");
             assert_eq!(read(&fixture.repo, "a.txt"), "after");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_worktree_on_a_mode_ignoring_drive_recreates_a_deleted_file() {
+        use crate::worktrees::git::{FORCE_FOREIGN_FILESYSTEM, FORCE_NO_MODE_SUPPORT};
+
+        let fixture = Fixture::new(&[("nested/a.txt", "before")]);
+        let linked = fixture.dir.path().join("linked");
+        git(&fixture.repo, &["worktree", "add", "--detach", "../linked"]);
+        fixture.checkpoint_in(&linked, "turn_1");
+        fs::remove_dir_all(linked.join("nested")).unwrap();
+        FORCE_FOREIGN_FILESYSTEM.with(|flag| flag.set(true));
+        FORCE_NO_MODE_SUPPORT.with(|flag| flag.set(true));
+        let prepared = fixture.prepare_in(&linked, &["turn_1"]);
+        FORCE_NO_MODE_SUPPORT.with(|flag| flag.set(false));
+        FORCE_FOREIGN_FILESYSTEM.with(|flag| flag.set(false));
+        let prepared = prepared.unwrap();
+        assert!(prepared.record.entries[0].mode_unknown);
+        apply_restore(&prepared).unwrap();
+        assert_eq!(read(&linked, "nested/a.txt"), "before");
+        chmod(&linked.join("nested/a.txt"), 0o777);
+        let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        recover_restore(&fixture.store, &pending, false).unwrap();
+        assert!(!linked.join("nested/a.txt").exists());
     }
 
     #[cfg(unix)]

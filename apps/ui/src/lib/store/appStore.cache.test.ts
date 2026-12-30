@@ -68,6 +68,7 @@ const fake = vi.hoisted(() => {
     onMachineAppearance: () => () => undefined,
     start: () => undefined,
     stop: () => undefined,
+    renewSession: vi.fn(),
     seedCursor: (seed: Promise<unknown>) => seeds.push(seed),
     cursor: () => ({ ...cursor }),
   };
@@ -429,6 +430,39 @@ describe("the first frame (ADR-297)", () => {
     answer(saved);
     await primed;
     expect(titles(app)).toEqual([]);
+  });
+
+  it("shows none of a computer that refused another tab while they were read", async () => {
+    const cache = await savedCache();
+    const saved = await cache.loadTarget("machine:m_1", "machine:m_1");
+    let answer: (value: typeof saved) => void = () => undefined;
+    vi.spyOn(cache, "loadTarget").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const app = await import("./appStore");
+    const { noteRefusal } = await import("./refusals");
+    app.setThreadCacheForTests(cache);
+    const primed = app.primeSavedThreads();
+    noteRefusal("machine:m_1", { name: "atlas", host: null });
+    answer(saved);
+    await primed;
+    expect(titles(app)).toEqual([]);
+  });
+
+  it("takes them off again where another tab was refused before the app connects", async () => {
+    const app = await import("./appStore");
+    const { noteRefusal } = await import("./refusals");
+    app.setThreadCacheForTests(await savedCache());
+    await app.primeSavedThreads();
+    expect(titles(app)).toEqual(["Saved one", "Saved two"]);
+    noteRefusal("machine:m_1", { name: "atlas", host: null });
+    app.startConnection();
+    await flush();
+    expect(titles(app)).toEqual([]);
+    expect(app.getState().savedData).toBeNull();
   });
 
   it("takes them off again where the app then connects to another computer", async () => {
@@ -1092,6 +1126,23 @@ describe("saving a live view", () => {
     // This tab is let in: what the other one was told is over, here and there.
     connect(ready());
     expect(refuses("machine:m_1")).toBe(false);
+  });
+
+  it("hides what came before the first list too, and starts a session that may come back anew", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    live(app, {
+      seq: 41,
+      event: { type: "thread_upserted", ...summary("t1", "Came early") } as Event,
+    });
+    const { connection } = app.getState();
+    app.store.setState({ ...app.getState(), connection: { ...connection, status: "degraded" } });
+    expect(app.getState().lastSyncAt).toBeNull();
+    expect(Object.keys(app.getState().threads)).toEqual(["t1"]);
+    fake.client.renewSession.mockClear();
+    const { noteRefusal } = await import("./refusals");
+    noteRefusal("machine:m_1", { name: "atlas", host: null });
+    expect(app.getState().threads).toEqual({});
+    expect(fake.client.renewSession).toHaveBeenCalledTimes(1);
   });
 
   it("keeps a daemon that revoked this device hidden at the next start, until it accepts it", async () => {

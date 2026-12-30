@@ -41,6 +41,11 @@ export function closeGroupDialog(): void {
   set(null);
 }
 
+/** Closes `dialog` once its save came through, and none that was opened since. */
+export function closeSavedDialog(dialog: GroupDialog): void {
+  if (open?.value === dialog) set(null);
+}
+
 export function useGroupDialog(): GroupDialog {
   return useSyncExternalStore(
     (listener) => {

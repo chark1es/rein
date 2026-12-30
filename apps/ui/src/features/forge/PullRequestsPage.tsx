@@ -793,6 +793,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     let cancelled = false;
     setLoadingAccounts(true);
     const asked = getClient();
+    const { era } = memory;
     frontApi()
       .accounts()
       .then((result) => {
@@ -803,14 +804,13 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
         setLoadingAccounts(false);
       })
       .catch((cause: unknown) => {
-        if (mayNotRead(cause)) {
-          // This device may not read them any more, so neither what they read. Also
-          // when the page was left: another visit would start with it.
-          memory.forgetRead();
-          memory.access = null;
+        if (cancelled) {
+          // Another visit would start with what was read.
+          if (mayNotRead(cause)) memory.forgetLateAccess(era);
+          return;
         }
-        if (cancelled) return;
         if (mayNotRead(cause)) {
+          memory.forgetAccess();
           setAccess(null);
         } else if (interrupted()) {
           return;
@@ -907,9 +907,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
   });
   const onRefused = useLatest((late?: LateRefusal) => {
     if (late) {
-      // What is on screen may be of the same repository. It is all read again, and
-      // says for itself whether it may stay.
-      if (late.memory.forgetLate(late.era, late.account, late.repo)) reload();
+      late.memory.forgetLate(late.era, late.account, late.repo);
       return;
     }
     if (repo) store?.forgetRepo(accountId, repo);
@@ -950,7 +948,16 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     [memory],
   );
 
-  const reload = () => setReloadNonce((value) => value + 1);
+  const reload = useCallback(() => setReloadNonce((value) => value + 1), []);
+  // The refused read may be of a visit before this one. What is on screen is all read
+  // again, and says for itself whether it may stay.
+  useEffect(() => {
+    if (!store) return;
+    store.onLateEra.add(reload);
+    return () => {
+      store.onLateEra.delete(reload);
+    };
+  }, [store, reload]);
   useRouteReturn(route.online, () => {
     if (list.error) reload();
   });
@@ -1021,6 +1028,9 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     onUnconfirmed: (prs) => {
       for (const pr of prs) store?.forgetDetail(placeOf(pr));
       reload();
+    },
+    onReadFailed: (pr, account, cause) => {
+      if (mayNotRead(cause)) store?.forgetLate(store.era, account, pr.repo);
     },
     onChanged: (changed, state) => {
       store?.forgetDetail(placeOf(changed));
@@ -2766,6 +2776,18 @@ function PrDetail({
     pr?.summary.head_sha ?? "",
     pr?.summary.base_branch ?? "",
   ]);
+  /**
+   * A read beside the page's own ones ended: for a refused edit, or a guide. Refused,
+   * it takes what is remembered along, whether or not this page is still there, and
+   * the page on screen reads again and says for itself what may stay.
+   */
+  const readBeside = useCallback(
+    (cause: unknown) => {
+      const memory = store.current;
+      if (memory && mayNotRead(cause)) memory.forgetLate(memory.era, accountId, repo);
+    },
+    [accountId, repo],
+  );
   const discussionAccount = fresh && caps?.pull_request_review ? accountId : null;
   const discussion = usePrDiscussion({
     repo,
@@ -2777,6 +2799,7 @@ function PrDetail({
     press: (what) => press(what),
     can: (what) => can(what),
     onWritten: onDiscussionWritten,
+    onReadFailed: readBeside,
   });
   const draftReview = useDraftReview(prKey(repo, number), accountId);
   /**
@@ -3954,6 +3977,7 @@ function PrDetail({
                   held={!lines}
                   thread={agentThread}
                   onJump={openFile}
+                  onReadFailed={readBeside}
                 />
               ) : (
                 <p className="q-muted" role="status">

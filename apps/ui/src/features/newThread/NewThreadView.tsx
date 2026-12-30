@@ -1295,6 +1295,14 @@ export function NewThreadView() {
                     ? t("newThread.describeFirst")
                     : null);
   const canStart = !starting && disabledReason === null;
+  // What a press of a Start button is for: the draft that was there as it began, where
+  // it was to run, by which agent and with which permissions. A probe can change the
+  // last, and another device the folder an agent is fixed to.
+  const startPress = JSON.stringify([
+    [slotHost, workspace, effectiveWorkspace, preset?.machine, savedStart?.startId],
+    [worktree, fromOrigin, pull],
+    [harness, agentId, runtimeMode],
+  ]);
 
   /**
    * Sends one start and settles the draft when the daemon answers. A start
@@ -1354,8 +1362,8 @@ export function NewThreadView() {
   const resendSaved = useCallback(
     async (pending: PendingDraftStart) => {
       setSavedStart(null);
-      const { sentTo } = pending;
-      const again = { ...pending.input, ...(sentTo === undefined ? {} : { sentTo }) };
+      // An older build did not note who got it: then it is only looked for.
+      const again = { ...pending.input, sentTo: pending.sentTo ?? "" };
       const result = await runStart(pending, again, pending.startId);
       if (result.ok) settleStarted(pending);
       else if (result.error.code === "origin_unavailable") setOriginError(result.error);
@@ -1381,6 +1389,8 @@ export function NewThreadView() {
 
   const submit = async (options: { fromOrigin?: boolean; background?: boolean } = {}) => {
     if (starting) return;
+    // Before the computer's first answer the button is off, and so are the keys.
+    if (clientFor(preset?.machine ?? getState().focus)?.history === "") return;
     if (savedStart) {
       // Sent again exactly as saved: the draft's current chips do not gate it.
       await resendSaved(savedStart);
@@ -2165,10 +2175,19 @@ export function NewThreadView() {
               <span className="text-fg-2">{originError.message}</span>
             </p>
             <div ref={originActionsRef} className="flex shrink-0 scroll-mb-4 gap-1.5">
-              <Button size="sm" variant="ghost" onClick={() => void submit()}>
+              <Button
+                size="sm"
+                variant="ghost"
+                {...press.button(startPress, { onClick: () => void submit() })}
+              >
                 {t("newThread.origin.retry")}
               </Button>
-              <Button size="sm" onClick={() => void submit({ fromOrigin: false })}>
+              <Button
+                size="sm"
+                {...press.button(startPress, {
+                  onClick: () => void submit({ fromOrigin: false }),
+                })}
+              >
                 {t("newThread.origin.local")}
               </Button>
             </div>
@@ -2435,11 +2454,7 @@ export function NewThreadView() {
               type="button"
               className={cn("q-send", canStart && "ready")}
               disabled={!canStart}
-              // For the draft that was there as the press began, and its computer.
-              {...press.button(
-                JSON.stringify([slotHost, workspace, preset?.machine, savedStart?.startId]),
-                { onClick: () => void submit() },
-              )}
+              {...press.button(startPress, { onClick: () => void submit() })}
               aria-description={disabledReason ?? undefined}
               aria-label={
                 starting

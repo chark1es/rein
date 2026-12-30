@@ -2520,6 +2520,10 @@ include_unstaged: boolean,
  */
 paths: Array<string> | null, 
 /**
+ * Chosen files the panel said would be taken whole in a staged-only commit. Older apps omit this.
+ */
+whole?: Array<string>, 
+/**
  * The branch and remote the client decided from; the daemon refuses
  * the write when the workspace no longer matches. `None` skips the
  * check (the panel's own buttons act on whatever is checked out).
@@ -2601,11 +2605,19 @@ include_unstaged: boolean,
  */
 paths: Array<string> | null, 
 /**
+ * Chosen files the panel said would be taken whole in a staged-only commit. Older apps omit this.
+ */
+whole?: Array<string>, 
+/**
  * When no model can write the text (generation is off, the thread's
  * agent is not supported, or none is installed), write a plain one
  * from the change instead of answering empty. The reply says so.
  */
-fallback: boolean, } | { "type": "generate_pull_request_text", 
+fallback: boolean, 
+/**
+ * The target to check before and after collecting the input. Older apps omit it.
+ */
+expect?: GitTarget, } | { "type": "generate_pull_request_text", 
 /**
  * Thread whose branch is summarised.
  */
@@ -2626,7 +2638,11 @@ base_remote?: string,
  * agent is not supported, or none is installed), write a plain one
  * from the change instead of answering empty. The reply says so.
  */
-fallback: boolean, } | { "type": "forge_hand_pr_to_agent", 
+fallback: boolean, 
+/**
+ * The target to check before and after collecting the input. Older apps omit it.
+ */
+expect?: GitTarget, } | { "type": "forge_hand_pr_to_agent", 
 /**
  * Account to use.
  */

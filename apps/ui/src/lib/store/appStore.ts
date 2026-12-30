@@ -2804,8 +2804,10 @@ export function startConnection(): void {
   const app = getClient();
   const focus = needsComputer(readBootConfig()) ? null : (clientKeys.get(app) ?? LOCAL_MACHINE);
   // It dials the computer that is selected now, which may not be the one the first
-  // render was made of.
-  const isOther = primedView !== null && primedView !== (focus && cacheTargetFor(focus));
+  // render was made of, or which may have refused another tab since.
+  const isOther =
+    primedView !== null &&
+    (focus === null || primedView !== cacheTargetFor(focus) || keptDataAccess(focus) !== "use");
   primedView = null;
   if (isOther) {
     dropShownView();
@@ -5166,8 +5168,8 @@ export async function primeSavedThreads(): Promise<void> {
   });
   const saved = await Promise.race([read, late]);
   clearTimeout(timer);
-  // Another tab may have picked another computer while it was read.
-  if (!saved || started || cacheTarget() !== target) return;
+  // Another tab may have picked another computer while it was read, or was refused by it.
+  if (!saved || started || cacheTarget() !== target || keptDataAccess(key) !== "use") return;
   putSavedInFront(saved);
   primedView = target;
 }
@@ -5438,13 +5440,16 @@ function noteRefusedBy(key: MachineKey): void {
 function followRefusals(): void {
   for (const key of connectedMachines()) {
     if (!refuses(key)) continue;
-    const slice = sliceFor(key);
+    const connection = sliceFor(key)?.connection;
     const app = clientFor(key);
-    if (slice?.connection.status === "online") noteAccepted(key);
-    else if (app && slice && slice.lastSyncAt !== null) {
+    if (connection?.status === "online") noteAccepted(key);
+    // One that refused this tab itself is hidden already.
+    else if (app && !deviceRefused(connection)) {
       dropQueuedOf(app);
       if (app === client) hideRefusedHost(app);
       else hideRefusedBackground(key, app);
+      // A path can come back to the same session, and nothing would be read again.
+      app.renewSession();
     }
   }
 }
@@ -8765,6 +8770,8 @@ type OutboxEntry = {
    * while the daemon does not know yet whether the agent read it.
    */
   arrived?: (() => void) | undefined;
+  /** An attempt is out, and its answer decides. */
+  inFlight?: boolean;
 };
 
 /** What one attempt learned. */
@@ -8890,10 +8897,13 @@ function persistHeld(
   // over, and a copy that cannot be read stays as it is.
   const isAsked = entry.known && !entry.marked;
   const there = isAsked ? copyOf(entry) : "over";
-  if (there === "unread") return false;
+  // One that stops is written all the same: left as waiting, it would go by itself after
+  // a restart. As nobody can say what another window noted, it may have arrived.
+  const isBlind = there === "unread";
+  if (isBlind && status === "waiting") return false;
   // Another window is done with it: written again, it would come back and go twice.
   if (isAsked && entry.stored && there === "over") return false;
-  if (there !== "over") takeNoted(entry, there);
+  if (there !== "over" && there !== "unread") takeNoted(entry, there);
   const stored = saveHeldReply(entry.host, entry.threadId, {
     clientMessageId: entry.clientMessageId,
     text: entry.text,
@@ -8904,7 +8914,7 @@ function persistHeld(
     daemonMachineId: entry.daemonMachineId,
     ...(entry.machine !== null ? { machine: entry.machine } : {}),
     identity: entry.identity,
-    maybeSent: entry.maybeSent || inFlight !== undefined,
+    maybeSent: entry.maybeSent || inFlight !== undefined || isBlind,
     maybeSentUnkeyed: entry.maybeSentUnkeyed || (inFlight !== undefined && !inFlight.deduplicates),
     ...(entry.sentTo === undefined ? {} : { sentTo: entry.sentTo }),
     status,
@@ -9157,7 +9167,9 @@ async function answerOrArrival(
   const arrival = new Promise<null>((resolve) => {
     if (!entry.steer) entry.arrived = () => resolve(null);
   });
+  entry.inFlight = true;
   const attempt = await Promise.race([attemptSend(entry, deduplicates), arrival]);
+  entry.inFlight = false;
   entry.arrived = undefined;
   return attempt;
 }
@@ -9931,7 +9943,10 @@ function wakeRecovery(): void {
  * kept as Not sent, for the person to decide. What they write from now on goes.
  */
 function stopAfterUnread(threadId: ThreadId | null): void {
-  const behind = outbox.filter((entry) => threadId === null || entry.threadId === threadId);
+  // One on its way already waits for its own answer.
+  const behind = outbox.filter(
+    (entry) => !entry.inFlight && (threadId === null || entry.threadId === threadId),
+  );
   for (const entry of behind) {
     report(entry, "queued");
     const deduplicates = outboxClient(entry.machine)?.clientMessageIds ?? false;
@@ -10093,11 +10108,12 @@ async function runQueueAction(
   let expected = app?.queueRevisions ? revision : undefined;
   const rowNow = () =>
     sliceFor(key)?.queues[own]?.queued.find((row) => row.message_id === messageId);
-  const wordsOf = ({ text, attachments }: QueuedMessage) =>
-    JSON.stringify([text, attachments.map(({ id }) => id)]);
+  // Send means Send again on one that may have arrived meanwhile.
+  const wordsOf = ({ text, attachments, delivery_unknown }: QueuedMessage) =>
+    JSON.stringify([text, attachments.map(({ id }) => id), delivery_unknown === true]);
   const refuse = (now: QueuedMessage): QueuedMessage => {
     // One's own words, whose first Save was not answered, are no news.
-    if (action.type !== "edit" || trimMessage(action.text) !== trimMessage(now.text)) {
+    if (action.type !== "edit" || action.text !== now.text) {
       pushToast({
         variant: "info",
         title: i18n.t("shell:composerToasts.queueChanged.title"),
@@ -10448,7 +10464,8 @@ export type CreateThreadInput = {
   fixedWorkspace?: boolean;
   /**
    * It was sent before, to this run of the daemon (`ReinClient.history`): a start
-   * saved with its draft. Only one that goes on from there is sent it again.
+   * saved with its draft. Only one that goes on from there is sent it again. Empty
+   * where nobody noted the run: it is only looked for.
    */
   sentTo?: string;
   /**
@@ -10909,6 +10926,10 @@ async function runStart(
       waitsForItsComputer();
       if (await untilStartCanResend(key, tempId, false, isItsComputer)) return done();
       continue;
+    }
+    // Nobody has answered yet, so nobody can say which run it is: the first hello does.
+    if (sentTo !== null && app.history === "") {
+      if (await untilStartCanResend(key, tempId, true)) return done();
     }
     if (isForgotten()) return lookForIt(lastError);
     try {

@@ -266,6 +266,22 @@ describe("a request belongs to the computer it was made for", () => {
     client.stop();
   });
 
+  it("forgets the runs of long ago", async () => {
+    const runs = Array.from({ length: 40 }, (_, index) => `run_${index}`);
+    const sockets = runs.map((name) => new Socket(run(name), true, 90));
+    const client = through(...sockets);
+    await pass();
+    for (const socket of sockets.slice(0, -1)) {
+      socket.drop();
+      client.reconnectNow();
+      await pass();
+    }
+    expect(client.history).toBe("run_39:");
+    const known = runs.filter((name) => client.goesOnFrom(`${name}:`));
+    expect(known).toEqual(runs.slice(40 - 33));
+    client.stop();
+  });
+
   it("is not trusted to a restart that only says late that it goes on", async () => {
     const first = new Socket(run("one"), true, 90);
     const second = new Socket(run("two"), true, null);

@@ -30,7 +30,7 @@ import { usePress } from "@/hooks/use-press";
 import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
 import { i18n } from "@/lib/i18n";
-import { getClient, useApp } from "@/lib/store/appStore";
+import { clientMachineKey, getClient, sliceFor, useApp } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 import { runProjectAction } from "./ProjectActionsItems";
 import {
@@ -211,14 +211,14 @@ export function ProjectConfigReviewDialog() {
     null,
     reviewing?.client ?? null,
   );
-  // Settings names the computer it approves through; a thread's review is that of the
-  // computer in front as it opened, whose host table named it then.
-  const frontHostName = useApp((state) =>
-    reviewing ? (state.hosts[reviewing.host]?.name ?? reviewing.host) : "",
-  );
-  const [named, setNamed] = useState({ reviewing, name: frontHostName });
-  if (named.reviewing !== reviewing) setNamed({ reviewing, name: frontHostName });
-  const hostName = reviewing?.computer ?? named.name;
+  // Settings names the computer it approves through. For a thread's review its own
+  // computer does: another one can be in front already when the review opens.
+  const ownHostName = useApp((state) => {
+    if (!reviewing) return "";
+    const own = sliceFor(clientMachineKey(reviewing.client), state);
+    return own?.hosts[reviewing.host]?.name ?? reviewing.host;
+  });
+  const hostName = reviewing?.computer ?? ownHostName;
   const [busy, setBusy] = useState(false);
   const open = reviewing !== null;
 

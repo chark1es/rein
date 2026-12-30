@@ -184,6 +184,7 @@ export class GitActionsApi {
     includeUnstaged: boolean,
     paths: string[] | null = null,
     expect: GitTarget | null = null,
+    whole: string[] = [],
   ): Promise<GitCommitResult> {
     const response = await this.call(
       {
@@ -192,6 +193,7 @@ export class GitActionsApi {
         message,
         include_unstaged: includeUnstaged,
         paths,
+        ...(paths && !includeUnstaged ? { whole } : {}),
         ...(expect ? { expect } : {}),
       },
       "git_committed",
@@ -222,8 +224,11 @@ export class GitActionsApi {
     threadId: string,
     includeUnstaged: boolean,
     paths: string[] | null = null,
+    expect: GitTarget | null = null,
+    whole: string[] = [],
   ): Promise<string> {
-    return (await this.writeCommitMessage(threadId, includeUnstaged, paths, false)).message;
+    return (await this.writeCommitMessage(threadId, includeUnstaged, paths, false, expect, whole))
+      .message;
   }
 
   /**
@@ -235,6 +240,8 @@ export class GitActionsApi {
     includeUnstaged: boolean,
     paths: string[] | null,
     fallback: boolean,
+    expect: GitTarget | null = null,
+    whole: string[] = [],
   ): Promise<CommitText> {
     const response = await this.call(
       {
@@ -242,7 +249,9 @@ export class GitActionsApi {
         thread_id: threadId,
         include_unstaged: includeUnstaged,
         paths,
+        ...(paths && !includeUnstaged ? { whole } : {}),
         fallback,
+        ...(expect ? { expect } : {}),
       },
       "generated_commit_message",
       { timeoutMs: GENERATE_TIMEOUT_MS },
@@ -255,6 +264,7 @@ export class GitActionsApi {
     base: string | null,
     fallback = false,
     baseRemote: string | null = null,
+    expect: GitTarget | null = null,
   ): Promise<PullRequestText> {
     const response = await this.call(
       {
@@ -262,6 +272,7 @@ export class GitActionsApi {
         thread_id: threadId,
         base,
         fallback,
+        ...(expect ? { expect } : {}),
         ...(baseRemote ? { base_remote: baseRemote } : {}),
       },
       "generated_pull_request_text",

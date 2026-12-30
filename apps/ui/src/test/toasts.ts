@@ -23,3 +23,16 @@ export function shownToasts(): ShownToast[] {
 export function lastToast(): ShownToast | undefined {
   return shownToasts().at(-1);
 }
+
+/**
+ * Takes every toast off the screen. The same words raised again replace what is on it,
+ * so only on an empty one does a repeated toast show.
+ */
+export function clearToasts(): void {
+  toast.dismiss();
+}
+
+/** The titles on screen now. */
+export function toastsOnScreen(): string[] {
+  return toast.getToasts().map((entry) => ("title" in entry ? String(entry.title ?? "") : ""));
+}

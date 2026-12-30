@@ -2319,6 +2319,28 @@ describe("NewThreadView drafts", () => {
     expect(readPendingDraftStart("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBeNull();
   });
 
+  it("takes no Start by key before the computer's first answer, as the button is off then", async () => {
+    mock.createThread.mockResolvedValue(true);
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    const client = mock.client as { history?: string };
+    client.history = "";
+    try {
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      fireEvent.change(textarea(), { target: { value: "too early" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", ctrlKey: true });
+      await act(async () => undefined);
+      expect(mock.createThread).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("too early");
+      client.history = "run_1:";
+      fireEvent.keyDown(textarea(), { key: "Enter", ctrlKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    } finally {
+      delete client.history;
+    }
+  });
+
   it("shows a start saved before a reload, and sends it again only on Start", async () => {
     mock.createThread.mockResolvedValue(true);
     writeNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE, "saved prompt");
@@ -4729,6 +4751,24 @@ describe("NewThreadView drafts", () => {
       });
       expect(handled).toBe(true);
       expect(checked()).toBe("Where the agent works: New worktree");
+    });
+
+    it("does not start in another checkout than the one chosen as Start was pressed", async () => {
+      mock.createThread.mockResolvedValue(true);
+      mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
+      fireEvent.pointerDown(start);
+      act(() => void requestComposerPicker("workspaceMode"));
+      expect(workspaceTrigger()?.getAttribute("aria-label")).toBe(
+        "Where the agent works: New worktree",
+      );
+      mock.pushToast.mockClear();
+      fireEvent.click(start, { detail: 1 });
+      // Said at once, and no start is on its way.
+      expect(mock.pushToast).toHaveBeenCalledTimes(1);
+      expect(start.disabled).toBe(false);
     });
 
     it("leaves the workspace and branch chords alone while a start runs", async () => {

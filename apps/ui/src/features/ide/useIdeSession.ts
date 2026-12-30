@@ -21,6 +21,7 @@ import type {
 import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { workspaceChanges } from "@/lib/client/fsChanges";
 import { retainWorkspaceWatch } from "@/lib/client/fsWatch";
+import { computerOwner, frontWay } from "@/lib/keptHost";
 import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import { getClient, onAppEvent } from "@/lib/store/appStore";
 import { useWorkOwner } from "@/lib/store/cache/keptWork";
@@ -75,7 +76,7 @@ export type WorkspaceOption = {
    * computers can have the same one, and the same path on it.
    */
   computer?: MachineKey | null;
-  /** Whose the folder is (`frontPane`): what is asked of it goes to that computer alone. */
+  /** Whose the folder is ({@link folderOwner}): what is asked of it goes to that computer alone. */
   owner?: string;
   /** The git branch the folder is on, when that is known. */
   branch?: string | null;
@@ -420,6 +421,17 @@ export function ideCacheForTests(): IdeWorkspaceCache {
   return IDE_CACHE;
 }
 /**
+ * Whose the folders of the computer in front are. By its lasting name: signing out ends
+ * every {@link frontPane}, and the edits of a person's own computer are not the account's.
+ */
+export function folderOwner(): string {
+  const way = frontWay();
+  const owner = way === null ? null : computerOwner(way);
+  // A daemon that says nothing of itself gets a new name with each hello, and what is
+  // typed there would be out of sight after every one.
+  return owner?.startsWith("once:") ? (way ?? owner) : (owner ?? frontPane());
+}
+/**
  * The key of a workspace in this page. Its owner, once a view says it, is one computer
  * also after another pairing took its way in over.
  */
@@ -433,7 +445,7 @@ const projectKey = ({ owner, computer, host, path }: WorkspaceOption) =>
  */
 type Ask = ReturnType<typeof getClient>["request"];
 const askOf = (target: WorkspaceOption): Ask => {
-  if (target.owner === undefined || target.owner === frontPane()) {
+  if (target.owner === undefined || target.owner === folderOwner()) {
     const client = getClient();
     return client.request.bind(client);
   }

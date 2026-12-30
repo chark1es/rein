@@ -62,7 +62,6 @@ import {
 } from "@/lib/store/appStore";
 import { useWorkOwner } from "@/lib/store/cache/keptWork";
 import type { MachineKey } from "@/lib/store/machines";
-import { frontPane } from "@/lib/store/pageOwner";
 import { latestRealTurn } from "@/lib/store/projection";
 import { activeThread } from "@/lib/thread-selection";
 import { cn } from "@/lib/utils";
@@ -93,7 +92,7 @@ import {
 } from "./sources";
 import { TabStrip } from "./TabStrip";
 import type { IdeTab } from "./tabs";
-import { useIdeSession, type WorkspaceOption } from "./useIdeSession";
+import { folderOwner, useIdeSession, type WorkspaceOption } from "./useIdeSession";
 
 function workspaceName(path: string): string {
   return path.split("/").filter(Boolean).at(-1) ?? path;
@@ -184,7 +183,7 @@ export function IdePane() {
   );
   // An open thread is always the computer in front's.
   const computer = useApp((state) => state.focus);
-  const owner = useApp(frontPane);
+  const owner = useApp(folderOwner);
   const workspace = useMemo(
     () => workspaceFor(thread, latestTurn, computer, owner),
     [thread, latestTurn, computer, owner],

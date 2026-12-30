@@ -73,6 +73,10 @@ function fakeBridge(initial: CaptureStatus) {
   return bridge;
 }
 
+/** The page hears the shell only once it listens, which can be after its first status is shown. */
+const listening = (bridge: ReturnType<typeof fakeBridge>) =>
+  waitFor(() => expect(bridge.onStatus).toHaveBeenCalled());
+
 afterEach(() => {
   cleanup();
   shell.bridge = null;
@@ -191,6 +195,7 @@ describe("Settings → Window capture", () => {
       await screen.findByText(/Waiting for your desktop to confirm the shortcut/),
     ).toBeTruthy();
     expect(globalShortcut()).toBeNull();
+    await listening(bridge);
     act(() =>
       bridge.shellSays({
         ...wayland,
@@ -211,6 +216,7 @@ describe("Settings → Window capture", () => {
     });
     expect(button.textContent).toBe("Ctrl+Shift+Alt+C");
     await waitFor(() => expect(globalShortcut()).toBe("mod+shift+alt+c"));
+    await listening(bridge);
     act(() => bridge.shellSays({ ...wayland, portal: null, shortcut_error: "declined" }));
     expect(await screen.findByText(/Your desktop didn't bind this shortcut/)).toBeTruthy();
     expect(screen.getByText("rein --capture-window")).toBeTruthy();
@@ -232,6 +238,7 @@ describe("Settings → Window capture", () => {
       "Your desktop set Ctrl+Alt+M, which rein uses for Choose the model. That command won't work while it does, so change the shortcut in your desktop's keyboard settings.",
     );
     expect(globalShortcut()).toBeNull();
+    await listening(bridge);
     act(() =>
       bridge.shellSays({
         ...wayland,

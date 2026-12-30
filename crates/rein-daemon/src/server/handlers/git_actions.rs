@@ -232,6 +232,7 @@ async fn run(
             message,
             include_unstaged,
             paths,
+            whole,
             expect,
         } => {
             let result = git_actions::commit(
@@ -240,6 +241,7 @@ async fn run(
                 message,
                 include_unstaged,
                 paths,
+                whole,
                 expect,
                 Some(naming(state)),
                 state.worktrees.staging_backups(),
@@ -374,7 +376,9 @@ async fn run(
             thread_id,
             include_unstaged,
             paths,
+            whole,
             fallback,
+            expect,
         } => {
             let enabled = state.text_generation.source_control_enabled().await;
             if !enabled && !fallback {
@@ -388,6 +392,8 @@ async fn run(
                 &thread_id,
                 include_unstaged,
                 paths.clone(),
+                whole.clone(),
+                expect.clone(),
             )
             .await?;
             let generated = if enabled {
@@ -412,6 +418,8 @@ async fn run(
                         &thread_id,
                         include_unstaged,
                         paths,
+                        whole,
+                        expect,
                     )
                     .await?
                     .unwrap_or_default(),
@@ -440,6 +448,7 @@ async fn run(
             base,
             base_remote,
             fallback,
+            expect,
         } => {
             let enabled = state.text_generation.source_control_enabled().await;
             if !enabled && !fallback {
@@ -449,9 +458,14 @@ async fn run(
                     fallback: false,
                 });
             }
-            let input =
-                git_actions::pull_request_input(&state.manager, &thread_id, base, base_remote)
-                    .await?;
+            let input = git_actions::pull_request_input(
+                &state.manager,
+                &thread_id,
+                base,
+                base_remote,
+                expect,
+            )
+            .await?;
             let generated = if enabled {
                 let harness = thread_harness(state, &thread_id).await?;
                 match state

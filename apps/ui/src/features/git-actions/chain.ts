@@ -55,6 +55,9 @@ export type ChainDeps = {
   generateCommitMessage(
     threadId: string,
     includeUnstaged: boolean,
+    expect: GitTarget,
+    paths?: string[],
+    whole?: string[],
   ): Promise<{ message: string; fallback: boolean }>;
   commit(
     threadId: string,
@@ -63,6 +66,7 @@ export type ChainDeps = {
     expect: GitTarget,
     /** The files to commit; absent commits them all. */
     paths?: string[],
+    whole?: string[],
   ): Promise<GitCommitResult>;
   push(threadId: string, setUpstream: boolean, expect: GitTarget): Promise<GitPushResult>;
   /** `baseRemote` is the remote whose copy of `base` is compared (a fork's main project). */
@@ -70,6 +74,7 @@ export type ChainDeps = {
     threadId: string,
     base: string,
     baseRemote: string | null,
+    expect: GitTarget,
   ): Promise<{ title: string; body: string; fallback?: boolean }>;
   /**
    * The pull request already open on `repo` for `branch`, asked right before
@@ -79,7 +84,7 @@ export type ChainDeps = {
     repo: ForgeRepoRef,
     branch: string,
     headOwner: string | null,
-    base: string,
+    base?: string,
   ): Promise<ForgePrSummary | null>;
   openPr(
     threadId: string,
@@ -112,6 +117,8 @@ export type ChainInput = {
   includeUnstaged?: boolean;
   /** The files the person chose for `message`; absent commits them all. */
   paths?: string[];
+  /** Chosen files the panel said would be taken whole. */
+  whole?: string[];
 };
 
 /** Steps that finished before the chain ended. */
@@ -197,10 +204,19 @@ export function isConflict(cause: unknown): boolean {
  * could not decide. It would refuse or choose by itself, so nothing is sent.
  */
 export function chainTarget(status: GitThreadStatus, action: GitChainAction): GitTarget | null {
-  if (status.branch === null || status.index_lock) return null;
-  const target = status.push_target ?? null;
+  if (status.index_lock) return null;
   const pushes = CHAIN_STEPS[action].some((step) => step !== "commit");
   if (pushes && lacksDestination(status)) return null;
+  return generationTarget(status, pushes);
+}
+
+/** Even when a write is unavailable, Generate must still name the branch on screen. */
+export function generationTarget(
+  status: GitThreadStatus | null,
+  pushes: boolean,
+): GitTarget | null {
+  if (!status || status.branch === null) return null;
+  const target = status.push_target ?? null;
   return {
     ...(status.head_commit === undefined ? {} : { head_commit: status.head_commit }),
     branch: status.branch,
@@ -269,11 +285,20 @@ export async function runGitChain(
   });
 
   if (steps.includes("commit")) {
+    // Describe and commit the same selection, including any whole-file warning.
+    const files: [paths?: string[], whole?: string[]] = input.paths
+      ? [input.paths, input.whole ?? []]
+      : [];
     let message = input.message?.trim() ?? "";
     if (!message) {
       onPhase("generating_message");
       try {
-        const written = await deps.generateCommitMessage(input.threadId, includeUnstaged);
+        const written = await deps.generateCommitMessage(
+          input.threadId,
+          includeUnstaged,
+          target,
+          ...files,
+        );
         message = written.message.trim();
         if (written.fallback) done.plainText = { ...done.plainText, message: true };
       } catch (cause) {
@@ -283,9 +308,7 @@ export async function runGitChain(
     }
     onPhase("committing");
     try {
-      done.commit = input.paths
-        ? await deps.commit(input.threadId, message, includeUnstaged, target, input.paths)
-        : await deps.commit(input.threadId, message, includeUnstaged, target);
+      done.commit = await deps.commit(input.threadId, message, includeUnstaged, target, ...files);
     } catch (cause) {
       return failed("commit", cause, target);
     }
@@ -318,19 +341,20 @@ export async function runGitChain(
     onPhase("generating_pr");
     let text: { title: string; body: string; fallback?: boolean };
     try {
-      text = await deps.generatePullRequest(input.threadId, base, prBase?.remote ?? null);
+      text = await deps.generatePullRequest(input.threadId, base, prBase?.remote ?? null, target);
     } catch (cause) {
       return failed("pr", cause);
     }
     if (!text.title.trim()) return { kind: "needs_pr_details", done, status };
     if (text.fallback) done.plainText = { ...done.plainText, pr: true };
     // Generating the text takes a while; a request opened meanwhile (in a
-    // browser, by an agent) is viewed, not opened twice. Asked right before
-    // the open, and again if the open fails, since a forge refuses a second
-    // request for the same branch.
+    // browser, by an agent) is viewed, not opened twice, whatever it merges into.
+    // Asked right before the open, and again if the open fails, since a forge
+    // refuses a second request for the same branch; then only one into the same
+    // base can be what was asked for.
     onPhase("checking_pr");
     try {
-      const existing = await deps.findOpenPr(repo, target.branch, headOwner, base);
+      const existing = await deps.findOpenPr(repo, target.branch, headOwner);
       if (existing) {
         done.existingPr = existing;
         return { kind: "done", done };

@@ -17,6 +17,11 @@ vi.mock("@/lib/store/appStore", () => ({
   getState: () => ({ focus: null, elsewhere: {}, connection: { status: "offline" } }),
   restartConnection: () => undefined,
 }));
+const reload = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/platform/staleChunks", async (original) => ({
+  ...(await original<typeof import("@/lib/platform/staleChunks")>()),
+  reloadPage: reload,
+}));
 vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
 const keys = vi.hoisted(() => ({ made: 0 }));
 vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
@@ -211,6 +216,7 @@ async function expectEmpty(window: Window): Promise<void> {
 beforeEach(() => {
   localStorage.clear();
   keys.made = 0;
+  reload.mockClear();
   refusal = null;
   idb = fakeIndexedDb();
   vi.stubGlobal("indexedDB", idb.factory);
@@ -254,6 +260,8 @@ describe("a window whose session ends after somebody else signed in", { timeout:
     await two.signOut();
     await signIn(two, "b");
     await store(two, "b");
+    // It ended the session itself, so it knows what is stored.
+    expect(reload).not.toHaveBeenCalled();
     const before = await stored();
     expect(before).toMatchObject({
       account: "user_b",
@@ -292,8 +300,10 @@ describe("a window whose session ends after somebody else signed in", { timeout:
     expect(after).toEqual({ ...before, local: expect.objectContaining(before.local) });
   });
 
-  it("stores for an account again once somebody signs in there", async () => {
+  it("stores for an account again once somebody signs in there and the page is loaded anew", async () => {
     const one = await signedIn("a");
+    // It knows the databases as they were for the first account.
+    await store(one, "a");
     const two = await openWindow();
     await two.loadConnectClient();
     await two.signOut();
@@ -302,7 +312,17 @@ describe("a window whose session ends after somebody else signed in", { timeout:
 
     await signIn(one, "b");
     expect(one.signedOutElsewhere()).toBe(false);
-    await store(one, "b");
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    // Until then, or where the person stays on the page, nothing counts as kept.
+    const owner = reachDaemon("journal:b", "machine:m_b", undefined, one);
+    one.edits.write(owner, ["a.ts"], "typed before the reload");
+    await one.edits.flush();
+    expect(one.edits.holds(owner, ["a.ts"])).toBe(false);
+    expect((await stored()).edits).toEqual([]);
+
+    const again = await openWindow();
+    await again.loadConnectClient();
+    await store(again, "b");
     expect(await stored()).toMatchObject({
       account: "user_b",
       edits: ["b's edit"],

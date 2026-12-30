@@ -394,6 +394,36 @@ describe("a daemon that takes a repeat as a second message", () => {
     expect(second.sent()).toEqual([]);
   });
 
+  it("gets nothing by itself after a restart when a reply stopped while its copy could not be read", async () => {
+    keep();
+    const page = await openWindow();
+    await settled();
+    const getItem = Storage.prototype.getItem;
+    const busy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      if (key.startsWith(HELD)) throw new Error("the disk is busy");
+      return getItem.call(this, key);
+    });
+    // Its time is up by when the computer answers.
+    const later = Date.now() + page.app.OUTBOX_GIVE_UP_MS + 60_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(later);
+    page.connect("jrn_a");
+    await vi.waitFor(() => expect(page.rows()).toMatchObject([{ unsent: true }]));
+    clock.mockRestore();
+    busy.mockRestore();
+    expect(page.sent()).toEqual([]);
+    const copy = JSON.parse(localStorage.getItem(`${HELD}host.t_1.c_1`) ?? "{}");
+    expect(copy).toMatchObject({ status: "gaveUp", maybeSent: true });
+
+    const next = await openWindow();
+    next.connect("jrn_a");
+    await settled();
+    expect(next.rows()).toMatchObject([{ unsent: true }]);
+    expect(next.sent()).toEqual([]);
+  });
+
   it("does not get a reply that another window's Retry settled while this one could not read it", async () => {
     vi.stubGlobal("indexedDB", undefined);
     let answer: (value: unknown) => void = () => undefined;

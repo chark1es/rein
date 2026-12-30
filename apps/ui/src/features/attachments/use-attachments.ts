@@ -711,7 +711,8 @@ function check(task: DraftTask, client: ReinClient): Promise<void> {
   task.checking = blobExists(client, id)
     .then(async (exists) => {
       task.checkedAt = Date.now();
-      if (exists) return;
+      // Removed meanwhile, it goes nowhere any more.
+      if (exists || trayOf(task) === null) return;
       if (await uploadAgain(task, client)) return;
       task.invalid = {
         kind: "error",

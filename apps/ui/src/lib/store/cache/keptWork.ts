@@ -27,7 +27,14 @@ import { textPrint } from "@/lib/textPrint";
 import { storedReplyIds } from "../heldReplies";
 import { LOCAL_MACHINE, type MachineKey, sshIdOf } from "../machines";
 import { keptDataAccess, onRefusalsChange, targetExpired } from "../refusals";
-import { type CacheBackend, type CacheRow, indexedDbBackend, WORK } from "./backend";
+import {
+  areDatabasesClosed,
+  type CacheBackend,
+  type CacheRow,
+  guarded,
+  indexedDbBackend,
+  WORK,
+} from "./backend";
 import {
   allows,
   type Began,
@@ -174,7 +181,15 @@ const isExpired = (row: { updatedAt: number }) => Date.now() - row.updatedAt > D
 // The database, and the other windows
 // ---------------------------------------------------------------------------
 
-type Database = { backend: CacheBackend; fence: Fence };
+type Database = {
+  backend: CacheBackend;
+  /**
+   * For {@link ReplyClaim}s alone, also in a window left over from a session that ended:
+   * the reply stays on the device, and what became of it here keeps others from sending it.
+   */
+  forClaims: CacheBackend;
+  fence: Fence;
+};
 
 let database: Database | null | undefined;
 let queue: Promise<unknown> = Promise.resolve();
@@ -197,8 +212,9 @@ function rowsChanged(): void {
 
 function openDatabase(): Database | null {
   if (database !== undefined) return database;
-  const backend = indexedDbBackend(undefined, WORK);
-  database = backend && { backend, fence: new Fence(backend, "workIndex") };
+  const forClaims = indexedDbBackend(undefined, WORK);
+  const backend = forClaims && guarded(forClaims);
+  database = backend && { backend, forClaims, fence: new Fence(backend, "workIndex") };
   if (database && typeof window !== "undefined") {
     void dropExpired();
     setInterval(() => void dropExpired(), KEPT_WORK_EXPIRY_MS);
@@ -458,13 +474,19 @@ export async function forgetAllWork(): Promise<void> {
  * Forgets the work of one target and of one daemon: the person removed that
  * computer here. Deletes it, and refuses what other tabs still write for it. The
  * daemon of a target goes with it, whichever way it was reached, all in one
- * transaction: a computer added again after that is a new one.
+ * transaction: a computer added again after that is a new one. `isHereOnly` leaves what
+ * is stored alone.
  */
-export async function forgetWorkOf(target: string | null, hostKey: string | null): Promise<void> {
+export async function forgetWorkOf(
+  target: string | null,
+  hostKey: string | null,
+  isHereOnly = false,
+): Promise<void> {
   const hostKeys = new Set(hostKey === null ? [] : [hostKey]);
   for (const owner of owners.values()) if (owner.target === target) hostKeys.add(owner.hostKey);
   const gone = (owner: Whose) => owner.target === target || hostKeys.has(owner.hostKey);
   tellForgotten(gone, gone);
+  if (isHereOnly) return;
   const at = Date.now();
   let deleted: string[] = [];
   await inTurn(({ fence }) =>
@@ -592,7 +614,9 @@ export function useUnsentWork(target: string): {
         (found) => {
           if (live) setUnsent(found.filter(({ text }) => text.trim() !== ""));
         },
-        () => undefined,
+        () => {
+          if (live && areDatabasesClosed()) setUnsent([]);
+        },
       );
     };
     windows();
@@ -604,6 +628,7 @@ export function useUnsentWork(target: string): {
     };
   }, [target]);
   const discard = useCallback(({ id, revision }: UnsentWork) => {
+    if (areDatabasesClosed()) return;
     for (const store of stores) store.discarded(id);
     void inTurn(({ backend }) =>
       backend.change("workIndex", (rows) => {
@@ -646,9 +671,9 @@ export type ReplyLeave = "mine" | "taken" | "over";
  */
 export async function mayReplyGo(id: string, isOnce: boolean): Promise<ReplyLeave> {
   const answer: { leave?: ReplyLeave } = {};
-  await inTurn(async ({ backend, fence }) => {
+  await inTurn(async ({ forClaims, fence }) => {
     const account = await fence.take([]);
-    return backend.change("workIndex", (rows) => {
+    return forClaims.change("workIndex", (rows) => {
       const claim = claims(rows).find((row) => row.key === claimKey(id));
       if (claim) answer.leave = claim.over ? "over" : claim.takenBy === page ? "mine" : "taken";
       else if (!isOnce) answer.leave = "mine";
@@ -677,12 +702,19 @@ export async function endReply(id: string, how: "discarded" | "accepted"): Promi
     over: true,
     ...(how === "accepted" ? { accepted: true } : {}),
   };
-  await inTurn(({ backend }) => backend.put("workIndex", row)).catch(() => undefined);
+  await inTurn(({ forClaims }) =>
+    forClaims.change("workIndex", (rows) => {
+      // A window that did not hear of the answer discards its row: a daemon has it still.
+      const there = claims(rows).find(({ key }) => key === row.key);
+      if (there?.accepted && !row.accepted) return null;
+      return { put: [{ store: "workIndex", row }] };
+    }),
+  ).catch(() => undefined);
 }
 
 /** Whether {@link endReply} was called for it. False where storage does not say. */
 export function isReplyOver(id: string): Promise<boolean> {
-  return inTurn(({ backend }) => backend.get<ReplyClaim>("workIndex", claimKey(id))).then(
+  return inTurn(({ forClaims }) => forClaims.get<ReplyClaim>("workIndex", claimKey(id))).then(
     (claim) => claim?.over === true,
     () => false,
   );
@@ -699,8 +731,8 @@ export async function unclaimReply(id: string): Promise<void> {
 }
 
 async function dropClaim(id: string, isIt: (claim: ReplyClaim) => boolean): Promise<void> {
-  await inTurn(({ backend }) =>
-    backend.change("workIndex", (rows) => {
+  await inTurn(({ forClaims }) =>
+    forClaims.change("workIndex", (rows) => {
       const claim = claims(rows).find((row) => row.key === claimKey(id));
       return claim && isIt(claim) ? { drop: [{ store: "workIndex", key: claim.key }] } : null;
     }),
@@ -724,8 +756,8 @@ export type KeptEntry<T> = {
  * - `taken`: another window is handing it on right now.
  * - `gone`: it came to its end in another window ({@link KeptWork.end}), which was told
  *   to `onElsewhere`.
- * - `changed`: another window changed it, and nothing was changed here. This one
- *   shows those words in a moment.
+ * - `changed`: another window changed it or a part of it, and nothing was changed here.
+ *   This one shows those words in a moment.
  * - `unsure`: storage did not answer, or refused the claim, and another window can
  *   have the entry. It must not be handed on without asking the person.
  */
@@ -788,6 +820,12 @@ type Options<T> = {
    * anew; the part is out of reach while the whole is claimed, and ends with it.
    */
   partOf?: (parts: readonly string[]) => readonly string[] | null;
+  /**
+   * Whether an entry has words of this window that are not stored, which a claim then
+   * hands on beside another window's. Else it gives way to those. Unless given, whatever
+   * waits to be stored has.
+   */
+  hasOwnWords?: (parts: readonly string[]) => boolean;
   /** A value of this window is stored, or another one had stored the same. */
   onStored?: (hostKey: string, parts: string[], value: T) => void;
   /** The claim of another window on an entry ran out, and it is still there. */
@@ -813,6 +851,7 @@ export function createKeptWork<T>(
     join,
     onElsewhere,
     partOf,
+    hasOwnWords,
     onStored,
     onReleased,
     onDiscard,
@@ -895,6 +934,11 @@ export function createKeptWork<T>(
     const whole = at && partOf?.(at.parts);
     return whole ? JSON.stringify([at.hostKey, kind, ...whole]) : null;
   };
+
+  /** The parts of an entry that this page read or wrote ({@link Options.partOf}). */
+  const partsHere = (key: string) => [...seen.keys()].filter((part) => wholeOf(part) === key);
+
+  const isOwn = (key: string) => hasOwnWords?.(partsOf(key)?.parts ?? []) ?? pending.has(key);
 
   /** The entry came to its end elsewhere; what this page has of it is told so. */
   function ended(key: string, mark: Mark): void {
@@ -1183,7 +1227,7 @@ export function createKeptWork<T>(
         try {
           return await readAll(owner, parts);
         } catch {
-          if (openDatabase() === null) return [];
+          if (openDatabase() === null || areDatabasesClosed()) return [];
           await new Promise((resolve) => setTimeout(resolve, wait));
         }
       }
@@ -1242,7 +1286,13 @@ export function createKeptWork<T>(
               const row = all.find((each) => each.key === key);
               // Words of its own that could not be stored beside the other window's: those
               // stay that window's to claim.
-              if (row && !isSeen(row)) return pending.has(key) ? "mine" : "changed";
+              if (row && !isSeen(row)) return isOwn(key) ? "mine" : "changed";
+              // Nor is it as this window shows it where a part of it is another one by now.
+              const isStale = (part: string) => {
+                const there = all.find((each) => each.key === part);
+                return !pending.has(part) && !(there && isSeen(there));
+              };
+              if (row && partsHere(key).some(isStale)) return "changed";
               if (row) seen.set(key, { revision: row.revision, owner });
               // Without a row it ran out, or was never stored. Then nobody knows of it.
               if (row || shared.has(key)) given.put.push(key);
@@ -1271,7 +1321,14 @@ export function createKeptWork<T>(
       for (const [key, mark] of ends) ended(key, mark);
       // This window may not have been told: it shows what is there now, for the next press.
       for (const [place, key] of keys.entries()) {
-        if (answers[place] === "changed") void changedElsewhere(key).catch(() => undefined);
+        if (answers[place] !== "changed") continue;
+        // The parts first: one that is gone would else go in place of the new words.
+        for (const part of partsHere(key)) {
+          void changedElsewhere(part, true).catch(() => undefined);
+        }
+        // What waits here was made on the older words.
+        if (!isOwn(key)) pending.delete(key);
+        void changedElsewhere(key).catch(() => undefined);
       }
       return answers;
     },

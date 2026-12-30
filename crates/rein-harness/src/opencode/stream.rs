@@ -373,6 +373,19 @@ impl EventStream {
             }
             for line in complete {
                 if let Some(probe) = &gap
+                    && (line.contains("session.execution.started")
+                        || line.contains("session.inbox.delivered"))
+                    && let Ok(value) = serde_json::from_str::<Value>(
+                        line.trim().strip_prefix("data:").unwrap_or(&line),
+                    )
+                    && let Some(session) = value["data"]["sessionID"].as_str()
+                {
+                    let recovered = self.ctx.before_steer(session, probe, &value).await;
+                    if !self.send_all(recovered).await {
+                        return Followed::Stop;
+                    }
+                }
+                if let Some(probe) = &gap
                     && line.contains("session.execution.")
                     && let Ok(value) = serde_json::from_str::<Value>(
                         line.trim().strip_prefix("data:").unwrap_or(&line),
@@ -428,9 +441,13 @@ pub(super) async fn reconcile(ctx: StreamContext, delay: Duration) -> Vec<Harnes
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
+    let deadline = tokio::time::Instant::now() + RECONCILE_TIMEOUT;
+    // One cutoff across all sessions and retries. Leave the final second
+    // for applying the lists and history we already have.
+    let lists_until = deadline - Duration::from_secs(1);
     let catch_up = async {
         let probe = lock(&ctx.parser).turn_probe();
-        let mut result = reconcile_now(&ctx).await;
+        let mut result = reconcile_once(&ctx, lists_until).await;
         for backoff in [1, 2] {
             if result.is_ok() || probe.is_none() {
                 break;
@@ -439,11 +456,11 @@ pub(super) async fn reconcile(ctx: StreamContext, delay: Duration) -> Vec<Harnes
             if lock(&ctx.parser).turn_probe() != probe {
                 break;
             }
-            result = reconcile_now(&ctx).await;
+            result = reconcile_once(&ctx, lists_until).await;
         }
         result
     };
-    match tokio::time::timeout(RECONCILE_TIMEOUT, catch_up).await {
+    match tokio::time::timeout_at(deadline, catch_up).await {
         Ok(Ok(events)) => events,
         Ok(Err(reason)) => {
             tracing::warn!(
@@ -460,7 +477,10 @@ pub(super) async fn reconcile(ctx: StreamContext, delay: Duration) -> Vec<Harnes
     }
 }
 
-async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String> {
+async fn reconcile_once(
+    ctx: &StreamContext,
+    lists_until: tokio::time::Instant,
+) -> Result<Vec<HarnessEvent>, String> {
     let Some(own) = lock(&ctx.parser).session_id().map(str::to_owned) else {
         return Ok(Vec::new());
     };
@@ -544,19 +564,35 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
         }
     }
 
-    let mut listed = Vec::new();
+    // Start both lists for every live session together. A stalled list
+    // cannot spend another session's time or prevent a question appearing.
+    let mut reads = Vec::new();
     for session in std::iter::once(&own).chain(
         children
             .iter()
             .filter(|child| !child_ends.iter().any(|(ended, _)| ended == *child)),
     ) {
+        if tokio::time::Instant::now() >= lists_until {
+            break;
+        }
+        reads.push(async move {
+            let (permissions, questions) = tokio::join!(
+                ctx.requests_until(session, "permission", lists_until),
+                ctx.requests_until(session, "form", lists_until),
+            );
+            (session, permissions, questions)
+        });
+    }
+
+    let mut events = Vec::new();
+    for (session, permissions, questions) in futures::future::join_all(reads).await {
         let mut asks = Vec::new();
         let mut ids = HashSet::new();
-        for (event_type, list, forms) in [
-            ("permission.asked", "permission", false),
-            ("form.created", "form", true),
+        for (event_type, list, result) in [
+            ("permission.asked", "permission", permissions),
+            ("form.created", "form", questions),
         ] {
-            match ctx.requests(session, list).await {
+            match result {
                 Ok(requests) => {
                     ids.extend(
                         requests
@@ -578,17 +614,12 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
                             .iter()
                             .chain(child_before.iter().map(|(id, _)| id))
                             .chain(&declining_before)
-                            .filter(|id| is_form_id(id) == forms)
+                            .filter(|id| is_form_id(id) == (list == "form"))
                             .cloned(),
                     );
                 }
             }
         }
-        listed.push((session.clone(), asks, ids));
-    }
-
-    let mut events = Vec::new();
-    for (session, asks, ids) in listed {
         for (event_type, request) in asks {
             let Some(id) = request["id"].as_str() else {
                 continue;
@@ -612,15 +643,15 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
                 },
             ));
         }
-        lock(&ctx.parser).note_declined_missing(&session, &declining_before, &ids);
-        if session == own {
+        lock(&ctx.parser).note_declined_missing(session, &declining_before, &ids);
+        if session == &own {
             events.extend(lock(&ctx.parser).withdraw_missing(&own_before, &ids));
         } else {
             let mut withdrawn = Vec::new();
             let mut tracker = lock(&ctx.subagents);
             let mut gone: Vec<&String> = child_before
                 .iter()
-                .filter(|(id, asker)| *asker == session && !ids.contains(id))
+                .filter(|(id, asker)| asker == session && !ids.contains(id))
                 .map(|(id, _)| id)
                 .collect();
             gone.sort();
@@ -695,6 +726,32 @@ impl StreamContext {
             return Err("GET /api/session/active had no data".into());
         };
         Ok(active.keys().cloned().collect())
+    }
+
+    // The stream may send only heartbeats until the person answers.
+    // Retry a missing list independently within the shared time budget.
+    async fn requests_until(
+        &self,
+        session: &str,
+        list: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<Value>, String> {
+        let read = async {
+            let mut result = self.requests(session, list).await;
+            for backoff in [1, 2] {
+                if result.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(self.timing.retry.saturating_mul(backoff)).await;
+                result = self.requests(session, list).await;
+            }
+            result
+        };
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => Err("list deadline reached".to_owned()),
+            result = read => result,
+        }
     }
 
     /// What a session waits for the person on: its pending permission
@@ -850,12 +907,7 @@ impl StreamContext {
                 return Ok(Vec::new());
             }
         }
-        let history = self
-            .get_json(
-                &format!("/api/session/{session}/message"),
-                &[("order", "desc"), ("limit", &HISTORY_PAGE.to_string())],
-            )
-            .await?;
+        let history = self.message_page(session).await?;
         let messages = history["data"]
             .as_array()
             .ok_or("the message list had no data")?;
@@ -909,6 +961,43 @@ impl StreamContext {
         Ok(None)
     }
 
+    // Routing the live start clears the original prefix. Retry one failed
+    // read here while that prefix still belongs to the same turn.
+    async fn before_steer(
+        &self,
+        session: &str,
+        probe: &TurnProbe,
+        value: &Value,
+    ) -> Vec<HarnessEvent> {
+        for attempt in 0..2 {
+            if attempt != 0 {
+                tokio::time::sleep(self.timing.retry).await;
+            }
+            if !lock(&self.parser).steer_boundary(probe, value) {
+                return Vec::new();
+            }
+            if let Ok(page) = self.message_page(session).await
+                && let Some(messages) = page["data"].as_array()
+            {
+                return lock(&self.parser).before_steer(probe, value, messages);
+            }
+        }
+        if !lock(&self.parser).steer_boundary(probe, value) {
+            return Vec::new();
+        }
+        vec![HarnessEvent::Notice {
+            message: "Rein could not read OpenCode's reply before the steer. Some text or tool results may be missing.".into(),
+        }]
+    }
+
+    async fn message_page(&self, session: &str) -> Result<Value, String> {
+        self.get_json(
+            &format!("/api/session/{session}/message"),
+            &[("order", "desc"), ("limit", &HISTORY_PAGE.to_string())],
+        )
+        .await
+    }
+
     /// The newest execution end in a session's history, when it is no older
     /// than `since_ms`.
     async fn history_end(
@@ -916,13 +1005,7 @@ impl StreamContext {
         session: &str,
         since_ms: Option<i64>,
     ) -> Result<Option<HistoryEnd>, String> {
-        let limit = HISTORY_PAGE.to_string();
-        let value = self
-            .get_json(
-                &format!("/api/session/{session}/message"),
-                &[("order", "desc"), ("limit", limit.as_str())],
-            )
-            .await?;
+        let value = self.message_page(session).await?;
         let Some(messages) = value["data"].as_array() else {
             return Err("the message list had no data".into());
         };
@@ -1300,6 +1383,10 @@ mod tests {
         assert!(fake.count("/api/event") >= 2);
     }
 
+    async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String> {
+        reconcile_once(ctx, tokio::time::Instant::now() + RECONCILE_TIMEOUT).await
+    }
+
     async fn idle_history(parser: OpenCodeParser, history: Vec<Value>) -> StreamContext {
         let fake = fake(Arc::new(move |path, _| match path {
             "/api/session/active" => Reply::Json(200, json!({"data":{}})),
@@ -1445,6 +1532,106 @@ mod tests {
                 .collect();
             assert_eq!(visible, ["first", "tag", "second tail"]);
             assert_eq!(ended(&events), [TurnStatus::Completed]);
+        }
+    }
+
+    #[tokio::test]
+    async fn live_steer_after_a_gap_streams_and_finishes_with_its_own_result() {
+        for separate in [false, true] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_post(100, Some("prompt".into()));
+            parser.posted();
+            parser.push_value(&own("session.execution.started"));
+            let delta = |id: &str, text: &str| {
+                ev(
+                    "session.text.delta",
+                    json!({"sessionID":OWN,"assistantMessageID":id,"delta":text}),
+                )
+            };
+            let mut events = parser.push_value(&delta("early", "one"));
+            parser.admission.begin("follow".into(), "tag".into());
+            let gap = parser.reconnected().unwrap();
+            let mut history = vec![
+                idle("failed", 400),
+                json!({"type":"assistant","id":"late","content":[{"type":"text","text":"two"}]}),
+                json!({"type":"user","id":"follow"}),
+            ];
+            if separate {
+                history.push(json!({"type":"idle","id":"first-end","outcome":"succeeded","time":{"created":200}}));
+            }
+            history.extend([
+                json!({"type":"assistant","id":"early","content":[{"type":"text","text":"one tail"}]}),
+                json!({"type":"user","id":"prompt"}),
+            ]);
+            if separate {
+                let start = own("session.execution.started");
+                events.extend(parser.before_steer(&gap, &start, &history));
+                events.extend(parser.push_value(&start));
+            } else {
+                events.extend(parser.push_value(&delta("early", " tail")));
+            }
+            let delivered = ev(
+                "session.inbox.delivered",
+                json!({"sessionID":OWN,"inboxID":"follow"}),
+            );
+            events.extend(parser.before_steer(&gap, &delivered, &history));
+            events.extend(parser.push_value(&delivered));
+            let live = parser.push_value(&delta("late", "two"));
+            assert!(matches!(live.as_slice(), [HarnessEvent::TextDelta { text }] if text == "two"));
+            events.extend(live);
+            events.extend(parser.push_value(&own("session.execution.failed")));
+            let ctx = idle_history(parser, history).await;
+            events.extend(reconcile_now(&ctx).await.unwrap());
+            let visible: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::TextDelta { text } => Some(text.as_str()),
+                    HarnessEvent::SteerReceipt {
+                        steer_id,
+                        accepted: true,
+                    } => Some(steer_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(visible, ["one", " tail", "tag", "two"]);
+            assert_eq!(ended(&events), [TurnStatus::Failed]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_before_a_live_steer_gets_one_retry_then_warns() {
+        for recovers in [true, false] {
+            let server = fake(Arc::new(move |path, nth| match path {
+                "/api/session/ses_own/message" if recovers && nth == 2 => page(vec![
+                    idle("succeeded", 200),
+                    json!({"type":"assistant","id":"a","content":[{"type":"text","text":"one tail"}]}),
+                    json!({"type":"user","id":"prompt"}),
+                ]),
+                _ => Reply::Json(503, json!({})),
+            }))
+            .await;
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_post(100, Some("prompt".into()));
+            parser.posted();
+            parser.push_value(&ev(
+                "session.text.delta",
+                json!({"sessionID":OWN,"assistantMessageID":"a","delta":"one"}),
+            ));
+            parser.admission.begin("follow".into(), "tag".into());
+            let gap = parser.reconnected().unwrap();
+            let ctx = history_context(parser, &server);
+            let start = own("session.execution.started");
+            let events = ctx.before_steer(OWN, &gap, &start).await;
+            assert_eq!(server.count("/api/session/ses_own/message"), 2);
+            if recovers {
+                assert!(
+                    matches!(events.as_slice(), [HarnessEvent::TextDelta { text }] if text == " tail")
+                );
+            } else {
+                assert!(matches!(events.as_slice(), [HarnessEvent::Notice { .. }]));
+            }
         }
     }
 
@@ -1926,6 +2113,137 @@ mod tests {
         json!({ "id": id, "sessionID": OWN, "title": "Questions", "fields": [
             { "key": "q0", "type": "string", "title": "Color", "hidden": hidden, "custom": true },
         ] })
+    }
+
+    #[tokio::test]
+    async fn a_stalled_list_keeps_the_recovered_end_and_an_earlier_permission() {
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let started = waiting.clone();
+        let server = fake(Arc::new(move |path, _| match path {
+            "/api/session/active" => Reply::Json(200, json!({"data":{"ses_child":{}}})),
+            "/api/session/ses_own/message" => page(vec![idle("succeeded", 200)]),
+            "/api/session/ses_child/permission" => page(vec![json!({
+                "id":"per_new", "sessionID":"ses_child", "action":"edit", "resources":["a.rs"]
+            })]),
+            "/api/session/ses_child/form" => {
+                started.notify_one();
+                Reply::Hang
+            }
+            _ => page(vec![]),
+        }))
+        .await;
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let ctx = history_context(parser, &server);
+        route_value(
+            &ctx.parser,
+            &ctx.subagents,
+            &ev(
+                "session.created",
+                json!({"sessionID":"ses_child","parentID":OWN}),
+            ),
+        );
+        let mut recovery = std::pin::pin!(reconcile(ctx, Duration::ZERO));
+        tokio::select! {
+            _ = waiting.notified() => {},
+            _ = &mut recovery => panic!("the form list should still be pending"),
+        }
+        // Keep real time for the successful loopback requests, then let
+        // the stalled list run out of time under the outer deadline.
+        tokio::time::pause();
+        let events = recovery.await;
+        assert_eq!(ended(&events), [TurnStatus::Completed]);
+        assert!(events.iter().any(|event| matches!(event,
+            HarnessEvent::ApprovalRequested { approval_id, .. } if approval_id == "per_new"
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_permission_does_not_hide_parent_or_child_questions() {
+        let server = fake(Arc::new(|path, _| match path {
+            "/api/session/active" => Reply::Json(200, json!({"data":{OWN:{}, "ses_child":{}}})),
+            "/api/session/ses_own/permission" => Reply::Hang,
+            "/api/session/ses_own/form" => page(vec![question("frm_own", false)]),
+            "/api/session/ses_child/form" => {
+                let mut form = question("frm_child", false);
+                form["sessionID"] = json!("ses_child");
+                page(vec![form])
+            }
+            _ => page(vec![]),
+        }))
+        .await;
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let ctx = history_context(parser, &server);
+        route_value(
+            &ctx.parser,
+            &ctx.subagents,
+            &ev(
+                "session.created",
+                json!({"sessionID":"ses_child","parentID":OWN}),
+            ),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let events = reconcile_once(&ctx, deadline).await.unwrap();
+        assert_eq!(server.count("/api/session/ses_own/permission"), 1);
+        let questions: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalRequested { approval_id, .. } => Some(approval_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(questions, ["frm_own", "frm_child"]);
+    }
+
+    #[tokio::test]
+    async fn reconnect_retries_the_missing_lists_for_parent_and_child() {
+        let server = fake(Arc::new(|path, nth| match path {
+            "/api/session/active" => Reply::Json(200, json!({"data":{OWN:{}, "ses_child":{}}})),
+            "/api/session/ses_own/permission" | "/api/session/ses_child/form" if nth == 1 => {
+                Reply::Json(503, json!({}))
+            }
+            "/api/session/ses_own/permission" => page(vec![
+                json!({"id":"per_new","sessionID":OWN,"action":"edit","resources":["a.rs"]}),
+            ]),
+            "/api/session/ses_child/form" => {
+                let mut form = question("frm_new", false);
+                form["sessionID"] = json!("ses_child");
+                page(vec![form])
+            }
+            "/api/session/ses_own/form" => Reply::Json(503, json!({})),
+            _ => page(vec![]),
+        }))
+        .await;
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let ctx = history_context(parser, &server);
+        route_value(
+            &ctx.parser,
+            &ctx.subagents,
+            &ev(
+                "session.created",
+                json!({"sessionID":"ses_child","parentID":OWN}),
+            ),
+        );
+        let events = reconcile_now(&ctx).await.unwrap();
+        let asks: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalRequested {
+                    approval_id,
+                    native_subagent,
+                    ..
+                } => Some((approval_id.as_str(), native_subagent.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asks, [("per_new", None), ("frm_new", Some("ses_child"))]);
+        assert_eq!(server.count("/api/session/ses_own/form"), 3);
+        assert_eq!(server.count("/api/session/ses_child/permission"), 1);
     }
 
     /// A question OpenCode asked during the gap is raised; one shown that it
@@ -2768,6 +3086,54 @@ mod tests {
                 assert!(
                     matches!(events.as_slice(), [HarnessEvent::TextDelta { text }, HarnessEvent::TurnCompleted { .. }] if text == "start and end")
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_or_withdrawn_steer_keeps_the_tail_until_the_block_is_complete() {
+        for cancelled in [true, false] {
+            for source in ["live", "saved", "missing"] {
+                let mut parser = OpenCodeParser::new();
+                parser.adopt_session(OWN);
+                parser.begin_post(100, Some("original".into()));
+                parser.posted();
+                parser.admission.begin("steer".into(), "tag".into());
+                let probe = parser.reconnected().unwrap();
+                parser.push_value(&json!({
+                    "type":"session.text.delta","data":{"assistantMessageID":"a","delta":"tail"}
+                }));
+                let released = if cancelled {
+                    parser.push_value(&ev("session.inbox.cancelled", json!({"inboxID":"steer"})))
+                } else {
+                    parser.withdraw_steer("steer")
+                };
+                assert!(
+                    !released
+                        .iter()
+                        .any(|e| matches!(e, HarnessEvent::TextDelta { .. }))
+                );
+                let mut events = Vec::new();
+                if source == "live" {
+                    events.extend(parser.push_value(&json!({
+                        "type":"session.text.ended","data":{"assistantMessageID":"a","text":"beginning tail"}
+                    })));
+                }
+                if source == "saved" {
+                    events.extend(
+                        parser.settle_from_history(&probe, &saved_blocks("a", &["beginning tail"])),
+                    );
+                } else {
+                    events.extend(parser.push_value(&own("session.execution.succeeded")));
+                }
+                let expected = if source == "missing" {
+                    "tail"
+                } else {
+                    "beginning tail"
+                };
+                assert!(matches!(events.as_slice(), [
+                    HarnessEvent::TextDelta { text }, HarnessEvent::TurnCompleted { .. }
+                ] if text == expected));
             }
         }
     }

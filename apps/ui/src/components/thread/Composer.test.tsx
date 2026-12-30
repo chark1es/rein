@@ -3528,23 +3528,25 @@ describe("follow-up behaviour and queued messages", () => {
     expect(queuedEdits.read([HOST, THREAD])).toBeNull();
   });
 
-  it("keeps an edit that differs from what another device saved in its first indentation alone", async () => {
-    const row = { ...queuedMessage("qm_one", "queued words"), revision: 3 };
-    render(showQueued({}, [row]));
-    const input = textarea();
-    input.setSelectionRange(0, 0);
-    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
-    fireEvent.change(input, { target: { value: "    if ready:\n        go()" } });
-    mock.editQueuedMessage.mockResolvedValueOnce({
-      ...row,
-      text: "if ready:\n        go()",
-      revision: 5,
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(screen.getByText(/Changed elsewhere since/)).toBeTruthy());
-    expect(input.value).toBe("    if ready:\n        go()");
-    expect(queuedEdits.read([HOST, THREAD])).toMatchObject({ text: "    if ready:\n        go()" });
-  });
+  it.each([
+    ["one line", "    go()", "go()"],
+    ["several lines", "    if ready:\n        go()", "if ready:\n        go()"],
+  ])(
+    "keeps an edit of %s that differs from another device's in its indentation alone",
+    async (_what, mine, theirs) => {
+      const row = { ...queuedMessage("qm_one", "queued words"), revision: 3 };
+      render(showQueued({}, [row]));
+      const input = textarea();
+      input.setSelectionRange(0, 0);
+      fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+      fireEvent.change(input, { target: { value: mine } });
+      mock.editQueuedMessage.mockResolvedValueOnce({ ...row, text: theirs, revision: 5 });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.getByText(/Changed elsewhere since/)).toBeTruthy());
+      expect(input.value).toBe(mine);
+      expect(queuedEdits.read([HOST, THREAD])).toMatchObject({ text: mine });
+    },
+  );
 
   it("does not ask about its own words, saved before the computer was updated", async () => {
     const row = queuedMessage("qm_one", "queued words");
@@ -4122,6 +4124,37 @@ describe("follow-up behaviour and queued messages", () => {
     await settleSends();
     if (what === "Cancel") expect(queuedEdits.read([HOST, THREAD])).toEqual(theirs);
     else expect(stashed()).toEqual(["changed there"]);
+  });
+
+  it("stashes them also once that Save had no answer", async () => {
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.editQueuedMessage.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    render(showQueued({}, two()));
+    const input = editNewest("changed second");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.change(input, { target: { value: "second queued" } });
+    await act(async () => answer(false));
+    edit("qm_one", "first queued");
+    expect(stashed()).toEqual(["second queued"]);
+  });
+
+  it("leaves another window's words of the same message with Cancel, and takes its own", () => {
+    const view = render(showQueued({}, two()));
+    editNewest("changed here");
+    const theirs = { messageId: "qm_two", originalText: "second queued", text: "changed there" };
+    queuedEdits.write([HOST, THREAD], theirs);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(queuedEdits.read([HOST, THREAD])).toEqual(theirs);
+    view.unmount();
+    // Opened again, they are this box's.
+    render(showQueued({}, two()));
+    expect(textarea().value).toBe("changed there");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(queuedEdits.read([HOST, THREAD])).toBeNull();
   });
 
   it("keeps an edit that reopened while the draft's send was on its way", async () => {

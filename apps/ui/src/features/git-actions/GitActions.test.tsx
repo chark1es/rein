@@ -289,7 +289,7 @@ describe("GitActions button", () => {
     const generate = request.mock.calls.find(
       ([body]) => body.type === "generate_git_commit_message",
     )?.[0];
-    expect(generate).toMatchObject({ include_unstaged: true, fallback: true });
+    expect(generate).toMatchObject({ include_unstaged: true, fallback: true, expect: pinned });
     const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
     expect(commit).toMatchObject({
       message: "Add the widget",
@@ -350,6 +350,24 @@ describe("GitActions button", () => {
     { branch: "main", remote_branch_exists: true, ahead: 2, ahead_of_default: null },
   );
 
+  it.each([true, false])("warns of the extra commit from Push (truncated %s)", async (cut) => {
+    // The same file is staged and unstaged. It counts once beside the new file.
+    const untracked = cut
+      ? { ...ON_MAIN.untracked, count: 300, truncated: true }
+      : ON_MAIN.untracked;
+    const words = cut
+      ? "also commits your changed and new files"
+      : "also commits your 2 changed and new files";
+    daemon({ status: { ...ON_MAIN, staged: ON_MAIN.unstaged, untracked } });
+    renderButton();
+    await screen.findByRole("button", { name: "Commit & push" });
+    fireEvent.click(screen.getByRole("button", { name: "Git action options" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^Push/ }));
+    await screen.findByRole("button", { name: "Create branch & open PR" });
+    expect(screen.getByText(/Your 2 unpushed commits go along/).textContent).toContain(words);
+    expect(writes()).toEqual([]);
+  });
+
   it("takes work off the default branch: new branch, commit, push and PR", async () => {
     daemon({ status: ON_MAIN });
     renderButton();
@@ -357,6 +375,7 @@ describe("GitActions button", () => {
     const name = (await screen.findByLabelText(/New branch/)) as HTMLInputElement;
     expect(name.value).toBe("rein/add-the-widget");
     expect(screen.getByText(/Your 2 unpushed commits go along/)).toBeTruthy();
+    expect(screen.queryByText(/also commits your/)).toBeNull();
     fireEvent.change(name, { target: { value: " widget " } });
     fireEvent.click(screen.getByRole("button", { name: "Create branch & open PR" }));
 
@@ -561,7 +580,7 @@ describe("GitActions button", () => {
     expect(writes()).toEqual(["git_push", "generate_pull_request_text"]);
   });
 
-  it("opens its own PR beside one that merges the same branch into another", async () => {
+  it("opens no second PR beside one that an agent just opened into another base", async () => {
     let lookups = 0;
     daemon({
       status: COMMITTED_STATUS,
@@ -569,9 +588,30 @@ describe("GitActions button", () => {
     });
     renderButton();
     fireEvent.click(await screen.findByRole("button", { name: "Push & create PR" }));
-    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
-    expect(pushToast).not.toHaveBeenCalledWith(
-      expect.objectContaining({ title: "acme/widget#13 is already open." }),
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "acme/widget#13 is already open." }),
+      ),
+    );
+    expect(writes()).not.toContain("forge_open_pr");
+  });
+
+  it("says why the open failed when what is open merges into another base", async () => {
+    let lookups = 0;
+    daemon({
+      status: COMMITTED_STATUS,
+      prs: () => (++lookups < 3 ? [] : [{ ...OPEN_PR, number: 13, base_branch: "release" }]),
+      fail: { forge_open_pr: "you may not open pull requests here" },
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Push & create PR" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Could not open the pull request",
+          description: expect.stringContaining("you may not open pull requests here"),
+        }),
+      ),
     );
   });
 
@@ -736,6 +776,40 @@ describe("GitActions button", () => {
     renderButton();
     fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
     expect(await screen.findByText(/default branch of your fork, alice\/fork/)).toBeTruthy();
+    expect(writes()).toEqual([]);
+  });
+
+  it("says that a pull request follows the push of a fork's default branch", async () => {
+    const FORK = { ...REPO, owner: "alice", repo: "fork" };
+    daemon({
+      status: retarget(
+        { ...DIRTY, branch: "main" },
+        {
+          branch: "main",
+          repo: FORK as GitPushTarget["repo"],
+          ahead_of_default: null,
+          pr_candidates: [
+            {
+              remote: "upstream",
+              repo: REPO as GitPushTarget["repo"] & object,
+              default_branch: "main",
+              ahead_of_default: 2,
+            },
+          ],
+        },
+      ),
+      repoInfo: {
+        repo: FORK,
+        default_branch: "main",
+        parent: { repo: REPO, default_branch: "main" },
+      },
+    });
+    renderButton();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Commit, push & PR into acme/widget" }),
+    );
+    expect(await screen.findByText(/then opens a pull request into acme\/widget/)).toBeTruthy();
+    expect(screen.queryByText(/without a pull request/)).toBeNull();
     expect(writes()).toEqual([]);
   });
 
@@ -1012,7 +1086,8 @@ describe("only what the person saw goes out", () => {
       .map(([body]) => body as Body)
       .filter((body) => body.expect)
       .map((body) => (body.expect as { head_commit: string }).head_commit);
-    expect(pins).toEqual([SEEN, "abc1234def"]);
+    // The message, the commit, and the push of that commit.
+    expect(pins).toEqual([SEEN, SEEN, "abc1234def"]);
     const toast = pushToast.mock.calls.at(-1)?.[0];
     expect(toast.description).toContain("feature/widget has another latest commit now");
     expect(toast.description).toContain("Committed abc1234; it was not pushed.");
@@ -1089,8 +1164,12 @@ describe("only what the person saw goes out", () => {
     await waitFor(() =>
       expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Commit failed" })),
     );
-    const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
-    expect(commit.expect).toMatchObject({ branch: "rein/widget", head_commit: SEEN });
+    const generate = request.mock.calls.find(
+      ([body]) => body.type === "generate_git_commit_message",
+    )?.[0];
+    expect(generate?.expect).toMatchObject({ branch: "rein/widget", head_commit: SEEN });
+    // It is refused already: nothing is described to a model, committed or pushed.
+    expect(writes()).not.toContain("git_commit");
     expect(writes()).not.toContain("git_push");
   });
 
@@ -1102,14 +1181,20 @@ describe("only what the person saw goes out", () => {
       });
     const file = () => screen.findByRole<HTMLInputElement>("checkbox", { name: /src\/new\.ts/ });
 
-    it("are not taken by the button, which opens the panel and goes on from there", async () => {
-      pinning({ ...DIRTY, head_commit: SEEN, staged_renames: [] });
+    it.each([true, false])("stay out through the button (include unstaged: %s)", async (all) => {
+      const staged = { count: 2, paths: ["src/widget.ts", "src/new.ts"], truncated: false };
+      const status = all ? DIRTY : { ...DIRTY, staged, untracked: EMPTY };
+      pinning({ ...status, head_commit: SEEN, staged_renames: [] });
       leaveOut("feature/widget");
       render(<WithPanel />);
       fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
       expect((await file()).checked).toBe(false);
       expect(screen.getByText(/this button takes them all/)).toBeTruthy();
       expect(writes()).toEqual([]);
+      if (!all) {
+        fireEvent.click(screen.getByLabelText("Include unstaged changes"));
+        expect(screen.getByText(/1 chosen file is partly staged/)).toBeTruthy();
+      }
 
       fireEvent.change(screen.getByLabelText("Commit message"), { target: { value: "Mine" } });
       const primary = within(screen.getByRole("dialog")).getByRole<HTMLButtonElement>("button", {
@@ -1120,6 +1205,7 @@ describe("only what the person saw goes out", () => {
       await waitFor(() => expect(writes()).toContain("git_commit"));
       const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
       expect(commit).toMatchObject({ message: "Mine", paths: ["src/widget.ts"] });
+      if (!all) expect(commit).toMatchObject({ include_unstaged: false, whole: ["src/widget.ts"] });
     });
 
     it("are not taken when they come back after the question was answered", async () => {

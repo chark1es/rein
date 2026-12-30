@@ -2652,6 +2652,10 @@ pub enum ClientRequest {
         /// folder's name chooses none of the files in it.
         #[serde(default)]
         paths: Option<Vec<String>>,
+        /// Chosen files the panel said would be taken whole in a staged-only commit. Older apps omit this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        whole: Option<Vec<String>>,
         /// The branch and remote the client decided from; the daemon refuses
         /// the write when the workspace no longer matches. `None` skips the
         /// check (the panel's own buttons act on whatever is checked out).
@@ -2766,11 +2770,19 @@ pub enum ClientRequest {
         /// `GitCommit`.
         #[serde(default)]
         paths: Option<Vec<String>>,
+        /// Chosen files the panel said would be taken whole in a staged-only commit. Older apps omit this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        whole: Option<Vec<String>>,
         /// When no model can write the text (generation is off, the thread's
         /// agent is not supported, or none is installed), write a plain one
         /// from the change instead of answering empty. The reply says so.
         #[serde(default)]
         fallback: bool,
+        /// The target to check before and after collecting the input. Older apps omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expect: Option<crate::git_actions::GitTarget>,
     },
     /// Write a pull request title and body from a thread's commits and diff.
     ///
@@ -2793,6 +2805,10 @@ pub enum ClientRequest {
         /// from the change instead of answering empty. The reply says so.
         #[serde(default)]
         fallback: bool,
+        /// The target to check before and after collecting the input. Older apps omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expect: Option<crate::git_actions::GitTarget>,
     },
     /// Hand a pull request's unresolved threads and failing checks to an agent.
     ///

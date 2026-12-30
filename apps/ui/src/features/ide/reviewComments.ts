@@ -113,9 +113,11 @@ const drafts = new Map<string, ReviewDraft>();
 const NO_EDITS: Readonly<Record<string, string>> = {};
 let edits = NO_EDITS;
 const listeners = new Set<() => void>();
-/** Comments and edits whose words were changed in this window, by id. */
-const writtenHere = new Set<string>();
-/** New comments that were typed at in this window, by their place. */
+/** Comments with words that were added or saved in this window and are not stored yet, by id. */
+const savedHere = new Set<string>();
+/** Open edits with words that were typed in this window and are not stored yet, by comment. */
+const editedHere = new Set<string>();
+/** New comments with words of this window that are not stored yet, by their place. */
 const typedHere = new Set<string>();
 /** Comments that go on under another id, by the one they had. */
 const became = new Map<string, string>();
@@ -190,13 +192,19 @@ const kept = createKeptWork<KeptReview>("ide-review", {
   onDiscard: (hostKey, parts) => void changedElsewhere(hostKey, parts, null, { isDiscarded: true }),
   // Without its comment an edit could not come back.
   partOf: ([threadId = "", part, id = ""]) => (part === "edit" ? [threadId, "comment", id] : null),
+  // A comment can wait for a new place in its file alone, which is found again.
+  hasOwnWords: ([, , id = ""]) => savedHere.has(id),
   // Words that are stored are not only this window's any more: whoever ends the comment
   // has seen them, or leaves it as it is.
-  onStored(_hostKey, [, , id = ""], value) {
-    if (value.kind === "edit" && edits[id] === value.text) writtenHere.delete(id);
-    if (value.kind === "comment" && !(id in edits)) {
+  onStored(hostKey, [threadId = "", , id = "", scope = ""], value) {
+    if (value.kind === "draft") {
+      const place = { computer: hostKey, threadId: threadId as ThreadId, path: id || null, scope };
+      if (drafts.get(placeKey(place)) === value.draft) typedHere.delete(placeKey(place));
+    }
+    if (value.kind === "edit" && edits[id] === value.text) editedHere.delete(id);
+    if (value.kind === "comment") {
       const [now] = commentsNow([{ id }]);
-      if (now?.text === value.comment.text) writtenHere.delete(id);
+      if (now?.text === value.comment.text) savedHere.delete(id);
     }
   },
   onReleased(hostKey, [threadId = ""]) {
@@ -484,10 +492,20 @@ function changedElsewhere(
     if (!leaving.has(id)) goneElsewhere(id, over);
     return false;
   }
-  if (discarded && kind === "edit") {
+  // Saved or given up in the window that has it, too: kept here, it would go in place of
+  // the comment's newer words. Words typed here since stay.
+  if (kind === "edit" && (discarded || (!value && isRemoved && !editedHere.has(id)))) {
     const { [id]: _edit, ...rest } = edits;
     edits = rest;
     emit();
+  }
+  // Typed on in that window, a copy that nobody changed here goes on with it.
+  if (kind === "edit" && value?.kind === "edit" && id in edits && !editedHere.has(id)) {
+    // One that was only opened here is not a copy.
+    if (edits[id] === commentsNow([{ id }])[0]?.text) return false;
+    edits = { ...edits, [id]: value.text };
+    emit();
+    return true;
   }
   if (kind === "draft" && !value) {
     const [, , path = "", scope = ""] = parts;
@@ -501,6 +519,8 @@ function changedElsewhere(
   }
   if (kind !== "comment") return false;
   if (leaving.has(id) || (value && value.kind !== "comment")) return false;
+  // Saved here and not stored: these words are nowhere else.
+  if (savedHere.has(id) && !discarded) return false;
   const comments = byThread.get(thread) ?? [];
   if (!value) {
     // Open for editing here: the words typed are not the other window's to drop.
@@ -534,10 +554,13 @@ function goneElsewhere(id: string, over: string): void {
   const comment = byThread.get(thread ?? "")?.find((other) => other.id === id);
   if (thread === null || !comment) return;
   const { [id]: edit, ...rest } = edits;
-  const words = (edit ?? comment.text).trim();
-  const isOwn = writtenHere.delete(id) && words !== "" && textPrint(words) !== over;
-  const own = { ...comment, id: newId(), shownAs: comment.shownAs ?? id, text: words };
-  edits = isOwn && edit !== undefined ? { ...rest, [own.id]: edit } : rest;
+  const isOther = (words: string) => words.trim() !== "" && textPrint(words.trim()) !== over;
+  const isSaved = savedHere.delete(id) && isOther(comment.text);
+  const typed = editedHere.delete(id) && edit !== undefined && isOther(edit) ? edit : null;
+  const isOwn = isSaved || typed !== null;
+  const text = isSaved || typed === null ? comment.text : typed.trim();
+  const own = { ...comment, id: newId(), shownAs: comment.shownAs ?? id, text };
+  edits = typed === null ? rest : { ...rest, [own.id]: typed };
   byThread.set(
     thread,
     (byThread.get(thread) ?? []).flatMap((other) =>
@@ -545,10 +568,11 @@ function goneElsewhere(id: string, over: string): void {
     ),
   );
   if (isOwn) {
-    writtenHere.add(own.id);
+    savedHere.add(own.id);
+    if (typed !== null && typed !== text) editedHere.add(own.id);
     became.set(id, own.id);
     keepComment(own);
-    if (edit !== undefined) keepEdit(own.id);
+    if (typed !== null) keepEdit(own.id);
   }
   emit();
 }
@@ -581,6 +605,7 @@ export function addReviewComment(input: ReviewCommentInput): ReviewComment {
   };
   const thread = threadKey(comment.computer, comment.threadId);
   byThread.set(thread, [...(byThread.get(thread) ?? []), comment]);
+  savedHere.add(comment.id);
   keepComment(comment);
   emit();
   return comment;
@@ -595,7 +620,7 @@ export function updateReviewComment(id: string, text: string): void {
     if (!current) return;
     const changed = { ...current, text: text.trim() };
     next[index] = changed;
-    writtenHere.add(id);
+    savedHere.add(id);
     byThread.set(threadId, next);
     keepComment(changed);
     emit();
@@ -681,7 +706,9 @@ export function useReviewEdit(id: string): string | undefined {
 export function editReviewComment(id: string, text: string | null): void {
   const { [id]: _before, ...rest } = edits;
   edits = text === null ? rest : { ...rest, [id]: text };
-  if (text !== null && text !== commentsNow([{ id }])[0]?.text) writtenHere.add(id);
+  // Closed, or as the comment is, it has no words of its own.
+  if (text === null || text === commentsNow([{ id }])[0]?.text) editedHere.delete(id);
+  else editedHere.add(id);
   keepEdit(id);
   emit();
 }
@@ -713,7 +740,8 @@ export function deleteReviewComment(id: string, once?: Promise<unknown>): void {
   } else forget();
   const { [id]: _edit, ...rest } = edits;
   edits = rest;
-  writtenHere.delete(id);
+  savedHere.delete(id);
+  editedHere.delete(id);
   byThread.set(
     thread,
     (byThread.get(thread) ?? []).filter((other) => other.id !== id),
@@ -765,7 +793,9 @@ export function claimReviewComments(
     .then(async (answers) => {
       for (const { id } of asked) claiming.delete(id);
       const answered = (answer: Claimed) => asked.filter((_, place) => answers[place] === answer);
-      const taken = new Set(answered("taken").flatMap(({ id }) => (id in edits ? [] : [id])));
+      // Words saved here and not stored stay, for when the other window is done with it.
+      const stays = (id: string) => id in edits || savedHere.has(id);
+      const taken = new Set(answered("taken").flatMap(({ id }) => (stays(id) ? [] : [id])));
       if (taken.size > 0) {
         const left = (byThread.get(thread) ?? []).filter(({ id }) => !taken.has(id));
         byThread.set(thread, left);
@@ -795,7 +825,8 @@ export function resetReviewComments(): void {
   owners.clear();
   leaving.clear();
   claiming.clear();
-  writtenHere.clear();
+  savedHere.clear();
+  editedHere.clear();
   typedHere.clear();
   became.clear();
   byThread.clear();

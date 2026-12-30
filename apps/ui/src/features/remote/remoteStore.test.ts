@@ -1323,7 +1323,9 @@ describe("since when the account is here, for words an older build kept", () => 
     const device = { ...(before.device ?? {}), id: "phone", created_at: created } as ConnectDevice;
     try {
       remoteStore.setState({ ...before, phase: "signed_in", device });
-      expect(hereSince()).toBe(Date.parse(created));
+      // rein-connect's time; this device's clock can have been ahead of it.
+      const here = hereSince() ?? 0;
+      expect(here - Date.parse(created)).toBe(60 * 60_000);
       const out = { ...before, phase: "signed_out" as const, device: null };
       remoteStore.setState({ ...out, verified: null });
       expect(hereSince()).toBeNull();

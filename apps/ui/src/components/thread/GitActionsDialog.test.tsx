@@ -111,12 +111,14 @@ describe("GitActionsDialog", () => {
     renderActions();
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("detached HEAD");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Generate" }).disabled).toBe(true);
   });
 
   it("Generate fills the message only and never commits", async () => {
     respond((body) => {
       if (body.type === "git_status") return { type: "git_status", status: STATUS };
       if (body.type === "generate_git_commit_message") {
+        expect(body.expect).toMatchObject({ branch: STATUS.branch });
         return { type: "generated_commit_message", message: "Add the widget\n\nIt helps." };
       }
       throw new Error(`unexpected ${body.type}`);
@@ -192,7 +194,7 @@ describe("GitActionsDialog", () => {
       target: { value: "  Add the widget  " },
     });
     fireEvent.click(primary);
-    expect(run).toHaveBeenCalledWith("Add the widget", true, null);
+    expect(run).toHaveBeenCalledWith("Add the widget", true, null, []);
     expect(request.mock.calls.some(([body]) => body.type === "git_commit")).toBe(false);
   });
 
@@ -602,6 +604,9 @@ describe("what the panel sends is what it shows", () => {
     push.mockReset().mockImplementation(() => ({ status: now }));
     respond((body) => {
       if (body.type === "git_status") return { type: "git_status", status: now };
+      if (body.type === "generate_git_commit_message") {
+        return { type: "generated_commit_message", message: "Mine" };
+      }
       if (body.type === "git_commit") {
         now = { ...now, head_commit: MADE, staged: { count: 0, paths: [], truncated: false } };
         const result = { commit: MADE, short_commit: "bbbbbbb", subject: "s", status: now };
@@ -653,7 +658,7 @@ describe("what the panel sends is what it shows", () => {
     await screen.findByText(/another latest commit now/);
     // What was looked at is still there, and nothing goes out for it.
     expect(screen.getByText("src/widget.ts")).toBeTruthy();
-    for (const name of ["Commit", "Commit & push", "Push", "Create pull request…"]) {
+    for (const name of ["Commit", "Commit & push", "Push", "Create pull request…", "Generate"]) {
       expect(button(name).disabled).toBe(true);
     }
     const field = screen.getByLabelText("Commit message");
@@ -852,7 +857,21 @@ describe("what the panel sends is what it shows", () => {
       expect(box("Staged", "private.env").checked).toBe(false);
       fireEvent.click(button("Commit"));
       await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
-      expect(sent("git_commit")[0].paths).toEqual(["src/widget.ts"]);
+      expect(sent("git_commit")[0]).toMatchObject({ paths: ["src/widget.ts"], whole: [] });
+    });
+
+    it("protects every staged path when the excluded file is now only unstaged", async () => {
+      await without({ staged: list("src/widget.ts"), unstaged: list("private.env") });
+      await waitFor(() => expect(box("Unstaged", "private.env").disabled).toBe(true));
+      fireEvent.click(button("Generate"));
+      await waitFor(() => expect(sent("generate_git_commit_message")).toHaveLength(1));
+      expect(sent("generate_git_commit_message")[0]).toMatchObject({
+        paths: ["src/widget.ts"],
+        whole: [],
+      });
+      fireEvent.click(button("Commit & push"));
+      await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
+      expect(sent("git_commit")[0]).toMatchObject({ paths: ["src/widget.ts"], whole: [] });
     });
 
     it("holds the commit and Generate where it cannot, and goes back to the staged files", async () => {
@@ -996,6 +1015,7 @@ describe("CreatePullRequestDialog", () => {
         return { type: "forge_repos", repos: [{ remote: "origin", repo: REPO }] };
       }
       if (body.type === "generate_pull_request_text") {
+        expect(body.expect).toMatchObject({ branch: STATUS.branch });
         return {
           type: "generated_pull_request_text",
           title: "Add the widget",
@@ -1277,8 +1297,12 @@ describe("CreatePullRequestDialog", () => {
     const view = render(dialog(null));
     const open = () => screen.getByRole("button", { name: "Open pull request" });
     await waitFor(() => expect((open() as HTMLButtonElement).disabled).toBe(false));
+    const generate = () => screen.getByRole<HTMLButtonElement>("button", { name: "Generate" });
+    expect(generate().disabled).toBe(false);
     view.rerender(dialog("commit"));
     await screen.findByText(/another latest commit now/);
+    // It would send what is checked out by now to a model.
+    expect(generate().disabled).toBe(true);
     fireEvent.click(open());
     expect(request.mock.calls.some(([body]) => body.type === "forge_open_pr")).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Look again" }));

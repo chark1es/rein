@@ -153,7 +153,7 @@ pub struct OpenCodeParser {
     reply: Vec<TextBlock>,
     // A gap can hide a pending steer's delivery and the execution boundary.
     // Keep new replies out of the original's prefix and retired ids until
-    // history places them. If history never does, publish them at the end.
+    // history or a receipt places them, or no more steers are pending.
     unplaced: Option<Vec<TextBlock>>,
     may_have_missed_start: bool,
     touched: Vec<String>,
@@ -416,8 +416,10 @@ impl OpenCodeParser {
         if event_type == "session.inbox.enqueued" && !inbox.is_empty() {
             self.messages.insert(inbox.to_owned());
         }
+        let mut before_receipt = Vec::new();
         let receipts = match event_type {
             "session.inbox.delivered" if own_steer => {
+                before_receipt = self.resume_after_steer(Some(inbox));
                 if self.turn_done && self.admission.holds() {
                     // The next execution can lose its start and end too.
                     self.reset_turn();
@@ -442,6 +444,12 @@ impl OpenCodeParser {
         }
         events.extend(self.on_event(event_type, data, created));
         self.admission.observe(receipts, &mut events);
+        if own_steer && event_type == "session.inbox.cancelled" {
+            before_receipt = self.resume_after_steer(None);
+        }
+        if !before_receipt.is_empty() {
+            events.splice(..0, before_receipt);
+        }
         self.flush_at_completion(&mut events);
         events
     }
@@ -764,6 +772,51 @@ impl OpenCodeParser {
         true
     }
 
+    // A live start resets the reply and a delivery changes the prompt
+    // we look for. First recover any separate, completed original.
+    pub(super) fn steer_boundary(&self, gap: &TurnProbe, value: &Value) -> bool {
+        let data = &value["data"];
+        self.unplaced.is_some()
+            && self.prompt_id.is_some()
+            && self.turn_probe().as_ref() == Some(gap)
+            && data["sessionID"].as_str() == self.session_id()
+            && !self.stale(value)
+            && match value["type"].as_str() {
+                Some("session.execution.started") => {
+                    (self.execution_seen || !self.reply.is_empty())
+                        && self.admission.pending_ids().next().is_some()
+                }
+                Some("session.inbox.delivered") => data["inboxID"]
+                    .as_str()
+                    .is_some_and(|id| self.admission.is_pending(id)),
+                _ => false,
+            }
+    }
+
+    pub(super) fn before_steer(
+        &mut self,
+        gap: &TurnProbe,
+        value: &Value,
+        messages: &[Value],
+    ) -> Vec<HarnessEvent> {
+        if !self.steer_boundary(gap, value) {
+            return Vec::new();
+        }
+        for segment in saved_executions(messages) {
+            if segment.iter().any(|m| self.pending_user(m))
+                || !segment
+                    .iter()
+                    .any(|m| m["type"] == "user" && m["id"].as_str() == self.prompt_id.as_deref())
+            {
+                continue;
+            }
+            if let Some(end) = super::stream::history_end(segment, None) {
+                return self.settle_from_history(gap, &end);
+            }
+        }
+        Vec::new()
+    }
+
     /// Pin the current revision of a live end across the history reads.
     /// A previous ambiguous end may already have changed it since reconnect.
     pub(super) fn mark_gap_end(
@@ -815,6 +868,45 @@ impl OpenCodeParser {
             last.resumed.push(String::new());
         }
         Some(probe)
+    }
+
+    // A live delivery puts these fragments before the steer. If the last
+    // steer went away without delivery, they belong to the original prompt.
+    fn resume_after_steer(&mut self, delivered: Option<&str>) -> Vec<HarnessEvent> {
+        if delivered.is_none() && (!self.turn_open || self.admission.pending_ids().next().is_some())
+        {
+            return Vec::new();
+        }
+        let Some(blocks) = self.unplaced.take() else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        for block in blocks {
+            events.extend(self.flush_resumed_text());
+            self.messages.insert(block.message.clone());
+            self.reply.push(block);
+        }
+        // Without a delivery the last block can still be in progress.
+        // Keep its tail in resumed until a full copy can fill the gap.
+        if delivered.is_some() || self.reply.last().is_some_and(|block| block.ended) {
+            events.extend(self.flush_resumed_text());
+        }
+        self.may_have_missed_start = false;
+        if let Some(inbox) = delivered {
+            // An idle read begun before delivery can only describe the
+            // previous execution. Look up this delivery instead.
+            self.end_revision = self.end_revision.wrapping_add(1);
+            self.prompt_id = Some(inbox.to_owned());
+        }
+        events
+    }
+
+    pub(super) fn withdraw_steer(&mut self, id: &str) -> Vec<HarnessEvent> {
+        let end = self.admission.withdraw(id);
+        let mut events = self.resume_after_steer(None);
+        events.extend(end);
+        self.flush_at_completion(&mut events);
+        events
     }
 
     pub(super) fn flush_unplaced(&mut self) -> Option<HarnessEvent> {
@@ -2448,6 +2540,42 @@ mod tests {
             "type": event_type,
             "data": data,
         }))
+    }
+
+    #[test]
+    fn only_the_last_cancellation_releases_the_original_reply_after_a_gap() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session("ses");
+        parser.begin_post(100, Some("original".into()));
+        parser.posted();
+        parser.admission.begin("one".into(), "first".into());
+        parser.admission.begin("two".into(), "second".into());
+        let gap = parser.reconnected().unwrap();
+        let cancel = |id: &str| json!({"type":"session.inbox.cancelled","data":{"inboxID":id}});
+        let delta = |id: &str, text: &str| json!({"type":"session.text.delta","data":{"assistantMessageID":id,"delta":text}});
+        parser.push_value(&delta("a", "held"));
+        let complete = json!({
+            "type":"session.text.ended","data":{"assistantMessageID":"a","text":"held"}
+        });
+        parser.push_value(&complete);
+        assert!(matches!(
+            parser.push_value(&cancel("one")).as_slice(),
+            [HarnessEvent::SteerReceipt {
+                accepted: false,
+                ..
+            }]
+        ));
+        let released = parser.push_value(&cancel("two"));
+        assert!(matches!(released.as_slice(), [
+            HarnessEvent::TextDelta { text },
+            HarnessEvent::SteerReceipt { accepted: false, .. }
+        ] if text == "held"));
+        assert_eq!(parser.prompt_id.as_deref(), Some("original"));
+        assert_eq!(parser.turn_probe(), Some(gap));
+        assert!(parser.messages.contains("a"));
+        assert!(parser.push_value(&complete).is_empty());
+        let next = parser.push_value(&delta("b", "live"));
+        assert!(matches!(next.as_slice(), [HarnessEvent::TextDelta { text }] if text == "live"));
     }
 
     /// A direct OpenCode session (no proxy) learns each model's window from

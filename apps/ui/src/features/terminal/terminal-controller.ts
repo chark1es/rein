@@ -21,7 +21,7 @@ import { ReinRequestError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
 import { leavesTerminal } from "./focus-controls";
-import { TerminalClipboard } from "./terminal-clipboard";
+import { pasteCancelled, TerminalClipboard } from "./terminal-clipboard";
 import { controlCode, terminalKeyAction, terminalPlatform } from "./terminal-keys";
 import type { TerminalQueryReply } from "./terminal-reply";
 import { registerTerminalQueryHooks, TerminalQueryTracker } from "./terminal-reply";
@@ -728,7 +728,7 @@ export class TerminalController {
     // Keep earlier keystrokes and answers owed to the program. The next
     // pump sends any abort before the interrupt, without waiting for an ack.
     this.input = this.input.filter((item, index) => index < start || item.seq);
-    pushToast({ title: i18n.t("thread:terminal.pasteCancelled") });
+    pushToast(pasteCancelled());
   }
 
   /** Never send the rest of a refused paste or a queued Enter behind it. */

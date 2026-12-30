@@ -168,9 +168,13 @@ export function planForward(
   };
 }
 
-/** Whether `threadId` is the thread open on screen. */
+/**
+ * Whether `threadId` is the thread open on screen. Not under a new-thread draft,
+ * whose route is still the thread's: moving on from there would close the draft.
+ */
 export function isOpenThread(threadId: string, state: State = getState()): boolean {
-  return state.ui.route.kind === "thread" && state.ui.route.threadId === threadId;
+  const { route, newThreadOpen } = state.ui;
+  return !newThreadOpen && route.kind === "thread" && route.threadId === threadId;
 }
 
 /**
@@ -277,7 +281,7 @@ export async function settleManyAndAdvance(threadIds: readonly string[]): Promis
   const openId = state.ui.route.kind === "thread" ? state.ui.route.threadId : null;
   const openFixed = openId === null ? null : fixedThreadId(openId, state);
   const openAsked = threadIds.find((id) => fixedThreadId(id, state) === openFixed);
-  if (!openId || openAsked === undefined || !advancesHere()) {
+  if (!openId || openAsked === undefined || !isOpenThread(openId, state) || !advancesHere()) {
     await settleThreads(threadIds);
     return;
   }

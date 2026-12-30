@@ -869,6 +869,23 @@ describe("two accounts on one host", () => {
     expect(accountsNamed()).toEqual(["acct_2"]);
   });
 
+  it("keeps the rows when the account in use is picked again", async () => {
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    const trigger = await picker("alice");
+    fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(trigger);
+    const [current] = await screen.findAllByRole("option");
+    await act(async () => {
+      fireEvent.click(current as HTMLElement);
+    });
+    // It was a pick, which is kept as any other.
+    expect(parseAccountChoices(window.localStorage.getItem(ACCOUNTS_KEY))).toEqual({
+      [choiceKey]: "acct_1",
+    });
+    expect(screen.getByRole("button", { name: /Fix the widget/ })).toBeTruthy();
+  });
+
   it("asks for no pull requests before the accounts are known", async () => {
     let answer: () => void = () => {};
     const serve = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
@@ -3126,6 +3143,58 @@ describe("acting only on what was read", () => {
     await waitFor(() => expect(requestsOfType("forge_list_pr_comments")).toBe(before + 3));
     await go();
     expect(await screen.findByRole("button", { name: "Reply" })).toBeTruthy();
+  });
+
+  it.each(["forge_list_prs", "forge_list_accounts"] as const)(
+    "does not load for ever when %s is refused to the visit before",
+    async (type) => {
+      const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+      const refuse = refuseLater(type);
+      const first = render(<PullRequestsPage />);
+      await waitFor(() => expect(requestsOfType(type)).toBe(1));
+      first.unmount();
+
+      // This visit's own list is on its way when the refusal of the first one comes.
+      mock.client.request.mockImplementation(served);
+      const go = hold("forge_list_prs");
+      render(<PullRequestsPage />);
+      const lists = type === "forge_list_prs" ? 2 : 1;
+      await waitFor(() => expect(requestsOfType("forge_list_prs")).toBe(lists));
+      await refuse();
+      await waitFor(() => expect(requestsOfType("forge_list_prs")).toBeGreaterThan(lists));
+      await go();
+      expect(await screen.findByRole("button", { name: /Fix the widget/ })).toBeTruthy();
+    },
+  );
+
+  it("does not load for ever when Load more is refused to the visit before", async () => {
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    let refuse: () => void = () => {};
+    const refused = new Promise<void>((resolve) => {
+      refuse = resolve;
+    });
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      const body = await served(request);
+      if (request.type !== "forge_list_prs" || body.type !== "forge_prs") return body;
+      if (request.page === 1) return { ...body, has_more: true };
+      await refused;
+      throw new ReinRequestError(protoError("forbidden", "no access"));
+    });
+    const first = render(<PullRequestsPage />);
+    await usable("Load more");
+    fireEvent.click(button("Load more"));
+    await waitFor(() => expect(sent("forge_list_prs").some(({ page }) => page === 2)).toBe(true));
+    first.unmount();
+
+    const go = hold("forge_list_prs");
+    const before = requestsOfType("forge_list_prs");
+    render(<PullRequestsPage />);
+    await waitFor(() => expect(requestsOfType("forge_list_prs")).toBe(before + 1));
+    await act(async () => refuse());
+    await waitFor(() => expect(requestsOfType("forge_list_prs")).toBeGreaterThan(before + 1));
+    await go();
+    expect(await screen.findByRole("button", { name: /Fix the widget/ })).toBeTruthy();
+    await usable("Load more");
   });
 
   it("reads the list again when a pull request that was closed is refused", async () => {

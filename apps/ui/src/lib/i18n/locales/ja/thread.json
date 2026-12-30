@@ -467,6 +467,7 @@
     "pasteUnconfirmed": "貼り付けを確認できなかったため、その後の入力を破棄しました。",
     "pasteCleaned": "貼り付けるテキストから制御文字を削除しました",
     "pasteCancelled": "貼り付けをキャンセルしました",
+    "pasteCancelledHint": "その後に入力した内容があれば、それも破棄しました。",
     "pasteFailed": "クリップボードを読み取れません",
     "pasteFailedHint": "rein にクリップボードの使用を許可するか、キーボードのクリップボードから貼り付けてください。"
   },

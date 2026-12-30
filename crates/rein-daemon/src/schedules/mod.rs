@@ -854,6 +854,24 @@ impl ScheduleService {
         }
     }
 
+    /// [`Self::run_now`] for a caller that can go away while the launch is being
+    /// saved: dropped between taking the task's place and its reservation, it
+    /// would leave the task marked as starting until the daemon restarts.
+    pub(crate) async fn run_now_to_its_end(
+        &self,
+        task_id: ScheduleTaskId,
+    ) -> Result<ScheduleRun, ScheduleServiceError> {
+        let service = self.clone();
+        let run = crate::server::checked_task(crate::server::current_permission(), async move {
+            service.run_now(&task_id).await
+        });
+        tokio::spawn(run).await.unwrap_or_else(|error| {
+            Err(ScheduleServiceError::Internal(format!(
+                "the run ended early: {error}"
+            )))
+        })
+    }
+
     /// The first half of a webhook delivery.
     ///
     /// This checks the secret path and takes a rate-limit slot before the
@@ -1076,7 +1094,6 @@ impl ScheduleService {
             });
         }
         let admission_retry = lock(&self.inner.admission_retry).clone();
-        let starting = lock(&self.inner.starting).clone();
         let due: Vec<(ScheduleTaskId, DateTime<Utc>)> = {
             let tasks = self.inner.tasks.lock().await;
             tasks
@@ -1086,10 +1103,10 @@ impl ScheduleService {
                         && !task.schedule.is_webhook()
                         && task.next_run_at.is_some_and(|at| at <= now)
                         && admission_retry.get(&task.task_id).is_none_or(|deadline|*deadline<=now)
+                        // A slot whose run is still starting is that run's to record.
+                        && !self.is_starting(task)
                 })
                 .filter_map(|task| task.next_run_at.map(|at| (task.task_id.clone(), at)))
-                // A slot whose run is still starting is that run's to record.
-                .filter(|(task_id, at)| starting.get(task_id) != Some(at))
                 .collect()
         };
         // Finished runs leave the set as they go.
@@ -1156,6 +1173,23 @@ impl ScheduleService {
             }
         }
         counts
+    }
+
+    /// Whether a run is starting that decides about the armed slot: the slot's
+    /// own, or one by hand while a returned slot waits for its retry.
+    fn is_starting(&self, task: &ScheduleTask) -> bool {
+        let slot = lock(&self.inner.starting).get(&task.task_id).copied();
+        let any = lock(&self.inner.in_flight).contains(&task.task_id);
+        (slot.is_some() && slot == task.next_run_at) || (any && task.once_retry.is_some())
+    }
+
+    /// Takes back a place that no reservation holds yet. The runner can have
+    /// passed over a returned slot meanwhile, so it looks again.
+    fn let_go(&self, task_id: &ScheduleTaskId, trigger: Trigger) {
+        lock(&self.inner.in_flight).remove(task_id);
+        if trigger == Trigger::Manual {
+            self.inner.wake.notify_one();
+        }
     }
 
     fn held(
@@ -1276,7 +1310,6 @@ impl ScheduleService {
             )
         };
         let admission_retry = lock(&self.inner.admission_retry).clone();
-        let starting = lock(&self.inner.starting).clone();
         let previous = self.inner.started_threads.lock().await.clone();
         let scheduled = self
             .inner
@@ -1288,9 +1321,7 @@ impl ScheduleService {
             .filter(|task| !pending_ids.contains(&task.task_id) && !self.held(task, &previous))
             // A slot whose run is still starting is not due again; the run
             // wakes the runner when it records.
-            .filter(|task| {
-                task.next_run_at.is_none() || starting.get(&task.task_id) != task.next_run_at.as_ref()
-            })
+            .filter(|task| !self.is_starting(task))
             .filter_map(|task| task.next_run_at.map(|at|admission_retry.get(&task.task_id).copied().unwrap_or(at).max(at)))
             .min();
         scheduled.into_iter().chain(pending_deadline).min()
@@ -1683,8 +1714,11 @@ impl ScheduleService {
                 return Err(AdmissionError::Held);
             }
             if !in_flight.insert(task_id.clone()) {
+                // A manual start can still spend this retry. A busy skip
+                // would lose the slot if the manual prompt is refused.
                 if trigger == Trigger::Scheduled
-                    && lock(&self.inner.starting).get(task_id) == slot.as_ref()
+                    && (task.once_retry.is_some()
+                        || lock(&self.inner.starting).get(task_id) == slot.as_ref())
                 {
                     return Err(AdmissionError::StaleSlot);
                 }
@@ -1698,7 +1732,7 @@ impl ScheduleService {
         // has no run in flight. Check it under the same admission so a webhook
         // answer can say "skipped" instead of "accepted".
         if let Some(blocked) = self.blocked_by(&task, trigger).await {
-            lock(&self.inner.in_flight).remove(task_id);
+            self.let_go(task_id, trigger);
             return Err(AdmissionError::Busy(blocked));
         }
         let started_at = self.inner.clock.now();
@@ -1723,7 +1757,11 @@ impl ScheduleService {
         // arms a new slot and the repeated fall-back hour is still one slot.
         // A wake-up run by hand spends its one slot too: it already woke the
         // thread, and its clock run must not wake it a second time.
-        let manual_wakeup = matches!(trigger, Trigger::Manual) && is_wakeup(&task);
+        // A returned slot waits for the manual run's receipt instead.
+        // Refusing the prompt must leave the original deadline intact.
+        let manual_wakeup = trigger == Trigger::Manual
+            && is_wakeup(&task)
+            && (task.once_retry.is_none() || task.once_consumed);
         let mut once_spent = None;
         if (matches!(trigger, Trigger::Scheduled) || manual_wakeup)
             && let Some(slot_id) = task.schedule.once_slot(&task.timezone)
@@ -1746,7 +1784,7 @@ impl ScheduleService {
                 self.inner.announce(ScheduleEvent::Upserted {
                     task: Box::new(task.clone()),
                 });
-                lock(&self.inner.in_flight).remove(task_id);
+                self.let_go(task_id, trigger);
                 return Err(AdmissionError::StaleSlot);
             }
             task.once_retry_at = None;
@@ -1763,14 +1801,18 @@ impl ScheduleService {
             });
         }
         if let Err(error) = self.persist_intent(&task, &intent, &launch).await {
-            lock(&self.inner.in_flight).remove(task_id);
+            self.let_go(task_id, trigger);
             tracing::warn!(%task_id,%error,"could not persist the dispatch intent");
             if matches!(trigger, Trigger::Scheduled) {
                 self.defer_admission(task_id);
             }
             return Err(AdmissionError::Storage);
         }
-        lock(&self.inner.admission_retry).remove(task_id);
+        // Run now leaves the clock's retry deadline alone unless it
+        // spends the slot itself (a wake-up on an existing thread).
+        if trigger != Trigger::Manual || once_spent.is_some() {
+            lock(&self.inner.admission_retry).remove(task_id);
+        }
         if once_spent.is_some() {
             self.inner
                 .tasks
@@ -2560,11 +2602,23 @@ impl ScheduleService {
                 "test: the journal commit failed".into(),
             )));
         }
-        // Only the failed prompt's own unaccepted launch can give back
-        // a Once slot. Do not publish this copy before the receipt guard,
-        // history and clock have committed, including on a history retry.
-        let mut refunded = None;
-        if run.outcome == ScheduleRunOutcome::Failed
+        // Stage the slot change with history, including on a write retry.
+        // A Once run without a clock time is manual. Its accepted prompt
+        // satisfies a returned slot, even if it bound the first thread.
+        let mut once_update = None;
+        if run.outcome == ScheduleRunOutcome::Started
+            && run.scheduled_for.is_none()
+            && task.once_retry.is_some()
+            && let Some(slot) = task.schedule.once_slot(&task.timezone)
+        {
+            let mut candidate = task.clone();
+            candidate.once_consumed_slot = Some(slot);
+            candidate.once_consumed = true;
+            candidate.next_run_at = None;
+            candidate.once_retry = None;
+            candidate.once_retry_at = None;
+            once_update = Some(candidate);
+        } else if run.outcome == ScheduleRunOutcome::Failed
             && task.once_consumed
             && let Some(key) = launch
         {
@@ -2591,25 +2645,26 @@ impl ScheduleService {
                 {
                     candidate.once_retry_at = Some(self.inner.clock.now() + backoff_for(failures));
                 }
-                refunded = Some(candidate);
+                once_update = Some(candidate);
             }
         }
         self.inner
             .journal
             .commit_schedule_run(
                 run,
-                refunded.as_ref().unwrap_or(task),
+                once_update.as_ref().unwrap_or(task),
                 HISTORY_LIMIT,
                 launch,
             )
             .await?;
-        if let Some(saved) = refunded {
+        if let Some(saved) = once_update {
             *task = saved;
             if let (Some((_, failures)), Some(at)) = (task.once_retry, task.once_retry_at) {
                 lock(&self.inner.retries).insert(task.task_id.clone(), failures);
                 lock(&self.inner.admission_retry).insert(task.task_id.clone(), at);
                 return Ok(());
             }
+            lock(&self.inner.admission_retry).remove(&task.task_id);
         }
         lock(&self.inner.retries).remove(&task.task_id);
         Ok(())

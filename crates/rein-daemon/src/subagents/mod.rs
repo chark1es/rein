@@ -1176,7 +1176,9 @@ impl Inner {
         {
             let mut records = self.records.lock().await;
             for run in reserved {
-                records.quarantined.insert(run.id, None);
+                if let Some(id) = run.id {
+                    records.quarantined.insert(id, None);
+                }
                 match run.request {
                     Some(Some(request)) => {
                         records.reserved_requests.insert((run.parent, request));
@@ -1215,7 +1217,7 @@ impl Inner {
                 {
                     records
                         .reserved_requests
-                        .insert((stored.view.parent_thread_id, request));
+                        .insert((Some(stored.view.parent_thread_id), request));
                 }
                 continue;
             }

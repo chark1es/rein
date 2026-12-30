@@ -454,6 +454,198 @@ describe("review comments kept on this device", () => {
     await vi.waitFor(() => expect(other.readReviewDraft(place)).toBeNull());
   });
 
+  it("show their saved words where another window had read the edit half done", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    editReviewComment(id, "Half of the new words");
+    await settled();
+    const other = await otherWindow();
+    const edit = () => renderHook(() => other.useReviewEdit(id)).result.current;
+    expect(edit()).toBe("Half of the new words");
+    updateReviewComment(id, "All of the new words");
+    editReviewComment(id, null);
+    await vi.waitFor(() => expect(edit()).toBeUndefined(), { timeout: 2_000 });
+    const texts = () => other.listReviewComments(thread, HOST).map(({ text }) => text);
+    await vi.waitFor(() => expect(texts()).toEqual(["All of the new words"]), { timeout: 2_000 });
+  });
+
+  describe("read by another window while their edit was half done, which then hears nothing", () => {
+    const half = "Half of the new words";
+    /** The other window has the half-done edit, and is not told of anything after it. */
+    async function deafWindow() {
+      await open();
+      const { id } = addReviewComment(input);
+      editReviewComment(id, half);
+      await settled();
+      vi.stubGlobal("BroadcastChannel", undefined);
+      const other = await otherWindow();
+      const edit = () => renderHook(() => other.useReviewEdit(id)).result.current;
+      expect(edit()).toBe(half);
+      return { id, other, edit };
+    }
+    const stored = () =>
+      [...(idb.rows("rein-kept-work", "work")?.values() ?? [])].map((row) => row.text);
+    const moveTo7 = (other: Awaited<ReturnType<typeof otherWindow>>) =>
+      other.moveReviewComments(
+        other
+          .listReviewComments(thread, HOST)
+          .map((comment) => ({ ...comment, startLine: 7, endLine: 7 })),
+      );
+    const shown = (other: Awaited<ReturnType<typeof otherWindow>>) =>
+      other.listReviewComments(thread, HOST).map((comment) => comment.text);
+    /** Presses Send to agent in that window: what is told, and what would go. */
+    async function press(other: Awaited<ReturnType<typeof otherWindow>>) {
+      const claimed = await other.claimReviewComments(other.listReviewComments(thread, HOST));
+      const text = other.sendCommentsToDraft({
+        host: "host",
+        threadId: thread,
+        comments: claimed.mine,
+        read: () => "",
+        write: () => undefined,
+        remove: () => undefined,
+      });
+      return { changed: claimed.changed, text };
+    }
+
+    it.each([
+      ["saved", "All of the new words"],
+      ["given up", input.text],
+    ])("go as they are once it was %s", async (_how, text) => {
+      const { id, other, edit } = await deafWindow();
+      if (text !== input.text) updateReviewComment(id, text);
+      editReviewComment(id, null);
+      await vi.waitFor(() => expect(stored()).toEqual([text]), { timeout: 2_000 });
+      // The file changes there as well, and the comment goes along with its lines.
+      moveTo7(other);
+      expect(await press(other)).toEqual({ changed: 1, text: "" });
+      await vi.waitFor(() => expect(edit()).toBeUndefined());
+      await vi.waitFor(() => expect(shown(other)).toEqual([text]));
+      // The view finds the lines again for what was read.
+      moveTo7(other);
+      const again = await press(other);
+      expect(again.text).toContain("line 7");
+      expect(again.text).toContain(`Comment: ${text}`);
+      expect(again.text).not.toContain(half);
+    });
+
+    it("are sent as they were saved there since, though storage has other ones", async () => {
+      const { id, other } = await deafWindow();
+      updateReviewComment(id, "All of the new words");
+      editReviewComment(id, null);
+      await vi.waitFor(() => expect(stored()).toEqual(["All of the new words"]), {
+        timeout: 2_000,
+      });
+      other.updateReviewComment(id, "Saved there");
+      other.editReviewComment(id, null);
+      moveTo7(other);
+      const { changed, text } = await press(other);
+      expect(changed).toBe(0);
+      expect(text).toContain("Comment: Saved there");
+    });
+
+    /** Saves the comment where it was begun, unheard by the other window. */
+    async function finish(id: string) {
+      updateReviewComment(id, "All of the new words");
+      editReviewComment(id, null);
+      await vi.waitFor(() => expect(stored()).toEqual(["All of the new words"]), {
+        timeout: 2_000,
+      });
+    }
+
+    it("are sent as they were saved there, also after another edit was stored and given up", async () => {
+      const { id, other } = await deafWindow();
+      await finish(id);
+      other.updateReviewComment(id, "Saved there");
+      other.editReviewComment(id, null);
+      // Storing the next edit stores nothing of what was saved.
+      other.editReviewComment(id, "Saved there, and then some");
+      await vi.waitFor(() => expect(stored()).toContain("Saved there, and then some"), {
+        timeout: 2_000,
+      });
+      other.editReviewComment(id, null);
+      expect(shown(other)).toEqual(["Saved there"]);
+      const { changed, text } = await press(other);
+      expect(changed).toBe(0);
+      expect(text).toContain("Comment: Saved there");
+      expect(text).not.toContain("and then some");
+    });
+
+    it("are read again where a new place waited when words were typed there, and given up", async () => {
+      const { id, other } = await deafWindow();
+      await finish(id);
+      moveTo7(other);
+      other.editReviewComment(id, "Not these after all");
+      other.editReviewComment(id, null);
+      expect(await press(other)).toEqual({ changed: 1, text: "" });
+      await vi.waitFor(() => expect(shown(other)).toEqual(["All of the new words"]));
+    });
+
+    it("stay there as they were saved while this window hands the comment on, and after it", async () => {
+      const { id, other } = await deafWindow();
+      expect((await claimReviewComments(listReviewComments(thread, HOST))).mine).toHaveLength(1);
+      other.updateReviewComment(id, "Saved there");
+      other.editReviewComment(id, null);
+      expect((await press(other)).text).toBe("");
+      expect(shown(other)).toEqual(["Saved there"]);
+      deleteReviewComment(id, Promise.resolve());
+      await vi.waitFor(() => expect(stored()).toEqual([]));
+      expect((await press(other)).text).toContain("Comment: Saved there");
+    });
+
+    it("are read again also where words were typed there, and given up", async () => {
+      const { id, other } = await deafWindow();
+      updateReviewComment(id, "All of the new words");
+      editReviewComment(id, null);
+      await vi.waitFor(() => expect(stored()).toEqual(["All of the new words"]), {
+        timeout: 2_000,
+      });
+      other.editReviewComment(id, "Not these after all");
+      other.editReviewComment(id, null);
+      moveTo7(other);
+      expect(await press(other)).toEqual({ changed: 1, text: "" });
+      await vi.waitFor(() => expect(shown(other)).toEqual(["All of the new words"]));
+    });
+
+    it("keep what was typed there since", async () => {
+      const { id, other, edit } = await deafWindow();
+      updateReviewComment(id, "All of the new words");
+      editReviewComment(id, null);
+      await vi.waitFor(() => expect(stored()).toEqual(["All of the new words"]), {
+        timeout: 2_000,
+      });
+      other.editReviewComment(id, "Typed there");
+      expect(await press(other)).toEqual({ changed: 1, text: "" });
+      await vi.waitFor(() => expect(shown(other)).toEqual(["All of the new words"]));
+      expect((await press(other)).text).toContain("Comment: Typed there");
+      expect(edit()).toBe("Typed there");
+    });
+  });
+
+  it("show how their edit goes on where another window had read it, untouched", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    editReviewComment(id, "Half of it");
+    await settled();
+    const other = await otherWindow();
+    const edit = () => renderHook(() => other.useReviewEdit(id)).result.current;
+    expect(edit()).toBe("Half of it");
+    editReviewComment(id, "Half of it, and more");
+    await vi.waitFor(() => expect(edit()).toBe("Half of it, and more"), { timeout: 2_000 });
+  });
+
+  it("being written go from the window they were begun in when another gives them up", async () => {
+    await open();
+    type("Begun here, and stored");
+    await settled();
+    await vi.waitFor(() => expect(rows()).toHaveLength(1), { timeout: 2_000 });
+    const other = await otherWindow();
+    const { result } = renderHook(() => other.useReviewDraft(place));
+    act(() => result.current[1](() => null));
+    await vi.waitFor(() => expect(readReviewDraft(place)).toBeNull());
+    await settled();
+    expect(rows()).toEqual([]);
+  });
+
   it("stay with the edit that another window stored since, when the comment is sent", async () => {
     await open();
     const { id } = addReviewComment(input);

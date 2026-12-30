@@ -161,7 +161,7 @@ describe("runGitChain", () => {
       // The push goes to the fork, pinned to its remote and URL.
       `push(true,${JSON.stringify(forkPin)})`,
       // The text is written against the main project's default branch.
-      "generatePullRequest(trunk,upstream)",
+      `generatePullRequest(trunk,upstream,${JSON.stringify(forkPin)})`,
       // The open request is looked up on the main project by the fork's head.
       "findOpenPr(acme/widget,alice:feature/widget)",
       `openPr(${JSON.stringify(REPO)},Add the widget,It helps.,trunk,${JSON.stringify({ ...forkPin, base_repo: REPO })})`,
@@ -224,10 +224,10 @@ describe("runGitChain", () => {
     expect(outcome.kind).toBe("done");
     expect(outcome.done).toEqual({ commit: COMMITTED, push: PUSHED, pr: OPENED });
     expect(api.calls).toEqual([
-      "generateCommitMessage(true)",
+      `generateCommitMessage(true,${pinned})`,
       `commit(Add the widget,true,${pinned})`,
       `push(true,${pinned})`,
-      "generatePullRequest(main,null)",
+      `generatePullRequest(main,null,${pinned})`,
       // Asked right before the open, after the slow generation.
       "findOpenPr(acme/widget,feature/widget)",
       `openPr(${JSON.stringify(REPO)},Add the widget,It helps.,main,${prPinned})`,
@@ -473,22 +473,26 @@ describe("runGitChain", () => {
     });
   });
 
-  it("commits only the files the person chose", async () => {
+  it("describes and commits only the files the person chose", async () => {
     const commit = vi.fn(async () => COMMITTED);
-    await runGitChain(deps({ commit }), {
+    const generateCommitMessage = vi.fn(async () => ({ message: "x", fallback: false }));
+    await runGitChain(deps({ commit, generateCommitMessage }), {
       threadId: "th_1",
       action: "commit",
       status: STATUS,
-      message: "x",
-      paths: ["a.ts"],
+      includeUnstaged: false,
+      paths: ["a.ts", "b.ts"],
+      whole: ["a.ts"],
     });
-    expect(commit).toHaveBeenCalledWith(
+    const target = { branch: "feature/widget", push_remote: null, push_url: null };
+    expect(generateCommitMessage).toHaveBeenCalledWith(
       "th_1",
-      "x",
-      true,
-      { branch: "feature/widget", push_remote: null, push_url: null },
+      false,
+      target,
+      ["a.ts", "b.ts"],
       ["a.ts"],
     );
+    expect(commit).toHaveBeenCalledWith("th_1", "x", false, target, ["a.ts", "b.ts"], ["a.ts"]);
   });
 
   describe("the commit the person saw", () => {
@@ -505,8 +509,12 @@ describe("runGitChain", () => {
         // What the status says after the commit is not what was asked for.
         status: { ...STATUS, head_commit: SEEN },
       });
+      expect(pins(api.calls, "generateCommitMessage")).toEqual([JSON.stringify(pin(SEEN))]);
       expect(pins(api.calls, "commit")).toEqual([JSON.stringify(pin(SEEN))]);
       expect(pins(api.calls, "push")).toEqual([JSON.stringify(pin(COMMITTED.commit))]);
+      expect(pins(api.calls, "generatePullRequest")).toEqual([
+        JSON.stringify(pin(COMMITTED.commit)),
+      ]);
       expect(api.calls.at(-1)).toContain(`"head_commit":"${COMMITTED.commit}"`);
     });
 

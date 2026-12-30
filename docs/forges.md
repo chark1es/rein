@@ -1569,7 +1569,7 @@ wrote them, not the user.
 When several PRs change together, the agent gets one message per thread
 and grant, including its permission ceiling. The first result waits up to
 200 ms for the others. Other threads can still get news while one waits.
-Stopping or replacing a watch or removing its account retires the affected
+Stopping a watch, changing its grant or removing its account retires the affected
 update, including any private remarks. A push retires old CI results.
 A change to the tested merge keeps a failure the forge still reports for
 the same attempt. If the queue drops an outdated pass before delivery,
@@ -1580,6 +1580,8 @@ message. Reviews and comments can still reach the agent after a push.
 
 Accepting the message and recording what the watch reported happen together.
 A queued merge or close survives a restart even though its watch has ended.
+Queued reviews and comments stay in the queue after a merge, a close or the
+tenth comment-only message, even if you watch again with the same account and grant.
 Editing a queued message makes it yours and keeps it out of this automatic
 cleanup.
 

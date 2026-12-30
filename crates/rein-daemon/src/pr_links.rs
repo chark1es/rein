@@ -582,7 +582,7 @@ pub trait PrWakeSink: Send + Sync {
         self.wake(thread_id, message, grant).await.map(|()| false)
     }
 
-    /// A final notice needs its identity only until it leaves the queue.
+    /// Keep a finished watch's identity until its last message leaves the queue.
     async fn waiting(&self, _thread: &ThreadId, _instance: DateTime<Utc>) -> bool {
         false
     }
@@ -2004,11 +2004,9 @@ impl PrLinkService {
         let pending = self.source.recent_pending(&record.account_id, repo, number);
         let (generation, known) = {
             let mut watches = self.lock_watches();
-            watches.finished.retain(|row| {
-                &row.thread_id != thread_id || &row.repo != repo || row.number != number
-            });
             let fresh = watches.allocate_generation();
-            let watched = watches.prs.entry(key.clone()).or_default();
+            let WatchRegistry { prs, finished, .. } = &mut *watches;
+            let watched = prs.entry(key.clone()).or_default();
             let watch = watched
                 .watchers
                 .entry(thread_id.as_str().to_owned())
@@ -2036,6 +2034,13 @@ impl PrLinkService {
             // a caller with none (the person) leaves the existing grant in
             // place, so a wake turn that lost the triple cannot clear it.
             watch.grant = grant.or_else(|| watch.grant.clone());
+            // An earlier watch can still have messages in this thread's queue.
+            finished.retain(|row| {
+                &row.thread_id != thread_id
+                    || &row.repo != repo
+                    || row.number != number
+                    || (row.account_id == record.account_id && row.grant == watch.grant)
+            });
             (
                 watch.generation,
                 watch.seen.baseline.is_some() || watch.seen.pending_head.is_some(),
@@ -2114,10 +2119,7 @@ impl PrLinkService {
                         let ended = is_over(&snapshot);
                         let owes = watch.watch_again(snapshot, viewer.as_deref(), tells_agent, now);
                         if ended && !owes {
-                            watched.watchers.remove(thread_id.as_str());
-                            if watched.watchers.is_empty() {
-                                prs.remove(&key);
-                            }
+                            watches.end_watch(&key, thread_id, true);
                         }
                     } else {
                         return Ok(start);
@@ -2721,14 +2723,19 @@ impl PrLinkService {
             };
             watched.outages = 0;
             watched.retry_at = None;
-            watched.observe(
+            let (wakes, ended) = watched.observe(
                 snapshot,
                 viewer.as_deref(),
                 generations,
                 &busy,
                 next_generation,
                 now,
-            )
+            );
+            for thread in ended {
+                tracing::debug!(thread, "PR watch ended without a final message");
+                watches.end_watch(key, &ThreadId::new(thread), true);
+            }
+            wakes
         };
         ready(wakes)
     }
@@ -2835,11 +2842,13 @@ impl PrLinkService {
                 let key = row.lease.1;
                 let generation = row.wake.generation;
                 match &result {
-                    Ok(queued) => {
+                    Ok(_) => {
                         if row.wake.ends_watch {
                             // Move to the receipt under one lock. Never expose
-                            // a live terminal watch with its ticket cleared.
-                            self.end_watch_if(key, &thread, generation, *queued);
+                            // a live terminal watch with its ticket cleared. A
+                            // notice that starts at once can leave earlier remarks
+                            // in the queue; the next poll drops an unused receipt.
+                            self.end_watch_if(key, &thread, generation, true);
                         }
                         self.note_wake_delivered(key, &thread, generation);
                     }
@@ -2867,7 +2876,7 @@ impl PrLinkService {
         self.end_watch_if(key, thread_id, generation, false);
     }
 
-    fn end_watch_if(&self, key: &PrKey, thread_id: &ThreadId, generation: u64, queued: bool) {
+    fn end_watch_if(&self, key: &PrKey, thread_id: &ThreadId, generation: u64, delivered: bool) {
         let mut watches = self.lock_watches();
         let Some(watched) = watches.prs.get_mut(key) else {
             return;
@@ -2884,24 +2893,7 @@ impl PrLinkService {
             );
             return;
         }
-        let Some(ended) = watched.watchers.remove(thread_id.as_str()) else {
-            return;
-        };
-        if watched.watchers.is_empty() {
-            watches.prs.remove(key);
-        }
-        if queued {
-            watches.finished.push(StoredPrWatch {
-                thread_id: thread_id.clone(),
-                account_id: key.account_id.clone(),
-                repo: key.repo.clone(),
-                number: key.number,
-                watched_at: ended.instance,
-                grant: ended.grant,
-                told: Some(FINAL_NOTICE.into()),
-                dispatch: None,
-            });
-        }
+        watches.end_watch(key, thread_id, delivered);
     }
 
     fn pause(&self, key: &PrKey, retry_after: Option<u64>) {
@@ -3340,7 +3332,7 @@ struct WatchRegistry {
     loaded: bool,
     prs: HashMap<PrKey, WatchedPr>,
     quarantined: Vec<StoredPrWatch>,
-    /// Dormant receipts for final notices queued behind other work. They
+    /// Dormant receipts for messages that outlive their watch. They
     /// confer no grant and never enter the polling or auto-settle sets.
     finished: Vec<StoredPrWatch>,
     polling: HashSet<PrKey>,
@@ -3354,6 +3346,32 @@ struct WatchRegistry {
 }
 
 impl WatchRegistry {
+    /// A natural end can leave earlier remarks queued even when there is
+    /// no final message to send. Revocation and removal leave no receipt.
+    fn end_watch(&mut self, key: &PrKey, thread_id: &ThreadId, keep_receipt: bool) {
+        let Some(watched) = self.prs.get_mut(key) else {
+            return;
+        };
+        let Some(ended) = watched.watchers.remove(thread_id.as_str()) else {
+            return;
+        };
+        if watched.watchers.is_empty() {
+            self.prs.remove(key);
+        }
+        if keep_receipt {
+            self.finished.push(StoredPrWatch {
+                thread_id: thread_id.clone(),
+                account_id: key.account_id.clone(),
+                repo: key.repo.clone(),
+                number: key.number,
+                watched_at: ended.instance,
+                grant: ended.grant,
+                told: Some(FINAL_NOTICE.into()),
+                dispatch: None,
+            });
+        }
+    }
+
     fn paused(&self, key: &PrKey) -> bool {
         self.limits
             .get(&key.account_id)
@@ -3756,7 +3774,7 @@ impl WatchedPr {
         self.retry_at.is_some_and(|until| until > Instant::now())
     }
 
-    /// Applies one successful snapshot and returns the wakes for every watcher.
+    /// Returns the wakes and the threads whose watches ended quietly.
     ///
     /// Each watcher compares the snapshot with its own baseline, so a watcher
     /// hears every change since it started watching exactly once, whatever
@@ -3773,7 +3791,7 @@ impl WatchedPr {
         busy: &HashSet<String>,
         next_generation: &AtomicU64,
         now: DateTime<Utc>,
-    ) -> Vec<Wake> {
+    ) -> (Vec<Wake>, Vec<String>) {
         let terminal = is_over(&snapshot);
 
         let mut wakes = Vec::new();
@@ -3978,15 +3996,7 @@ impl WatchedPr {
                 grant: watch.grant.clone(),
             });
         }
-        for thread in ended {
-            tracing::debug!(
-                thread,
-                "PR watch ended (PR finished or repeated comment-only wakes)"
-            );
-            self.watchers.remove(&thread);
-        }
-
-        wakes
+        (wakes, ended)
     }
 }
 
@@ -4780,10 +4790,8 @@ impl crate::threads::LinkFactsSource for PrLinkService {
             .prs
             .get_mut(&part.key)
             .and_then(|pr| pr.watchers.get_mut(thread.as_str()))
+            .filter(|watch| watch.instance == part.instance)
         {
-            if watch.instance != part.instance {
-                return false;
-            }
             if part.remark {
                 return true;
             }
@@ -4828,7 +4836,7 @@ impl crate::threads::LinkFactsSource for PrLinkService {
             }
             return false;
         }
-        part.terminal
+        (part.terminal || part.remark)
             && watches.finished.iter().any(|row| {
                 row.thread_id == *thread
                     && row.watched_at == part.instance
@@ -5336,6 +5344,7 @@ pub(crate) mod tests {
         titles: Mutex<HashMap<String, String>>,
         wakes: Mutex<Vec<(String, String)>>,
         last_news: Mutex<Vec<PrNews>>,
+        queue_news: Mutex<bool>,
         /// The grant each delivered wake carried.
         wake_grants: Mutex<Vec<Option<WatchGrant>>>,
         fail_wakes: Mutex<usize>,
@@ -5512,7 +5521,7 @@ pub(crate) mod tests {
         ) -> Result<bool, WakeError> {
             self.wake(thread_id, message, grant).await?;
             *self.last_news.lock().unwrap() = news;
-            Ok(false)
+            Ok(*self.queue_news.lock().unwrap())
         }
 
         async fn wake(
@@ -7114,10 +7123,94 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn queued_review_survives_a_merge_before_the_first_poll_after_restart() {
+        use crate::threads::LinkFactsSource;
+        let (service, source, sink) = service().await;
+        let id = thread("th_merged_at_restart");
+        let review = queue_review(&service, &source, &sink, &id).await;
+        let (restored, source, sink) = service_with_journal(service.journal.clone());
+        sink.add(&id);
+        restored.restore_watches().await;
+        assert!(restored.current_news(&id, &review));
+        source.set(|s| s.pr.summary.state = ForgePrState::Merged);
+        restored.poll_once().await;
+        assert!(!restored.is_watched(&id));
+        assert!(sink.wakes().is_empty());
+        assert!(restored.current_news(&id, &review));
+    }
+
+    #[tokio::test]
+    async fn queued_review_survives_an_agent_rewatch_that_sees_the_merge() {
+        use crate::threads::LinkFactsSource;
+        let (service, source, sink) = service().await;
+        let id = thread("th_merged_at_rewatch");
+        let review = queue_review(&service, &source, &sink, &id).await;
+        source.set(|s| s.pr.summary.state = ForgePrState::Merged);
+        service
+            .watch_with_grant(&id, &repo(), 7, None)
+            .await
+            .unwrap();
+        assert!(!service.is_watched(&id));
+        assert!(service.current_news(&id, &review));
+    }
+
+    async fn queue_review(
+        service: &Arc<PrLinkService>,
+        source: &MockSource,
+        sink: &Arc<MockSink>,
+        id: &ThreadId,
+    ) -> PrNews {
+        watched(service, sink, id).await;
+        *sink.queue_news.lock().unwrap() = true;
+        source.set(|s| {
+            s.comments.reviews.push(ForgeReview {
+                author: "bob".into(),
+                state: ForgeReviewState::ChangesRequested,
+                submitted_at: Some(at(5)),
+                body: Some("Please add a test".into()),
+            });
+        });
+        service.poll_once().await;
+        let review = sink.last_news.lock().unwrap()[0].clone();
+        assert!(review.remark && !review.terminal);
+        review
+    }
+
+    #[tokio::test]
+    async fn queued_remarks_survive_merge_or_close_until_explicit_unwatch() {
+        use crate::threads::LinkFactsSource;
+        // The last notice waits behind the remark, or starts a turn at once.
+        for (state, waits) in [
+            (ForgePrState::Merged, true),
+            (ForgePrState::Merged, false),
+            (ForgePrState::Closed, true),
+        ] {
+            let (service, source, sink) = service().await;
+            let id = thread("th_queued_merge");
+            watched(&service, &sink, &id).await;
+            *sink.queue_news.lock().unwrap() = true;
+            alice_commented(&source);
+            service.poll_once().await;
+            let remark = sink.last_news.lock().unwrap()[0].clone();
+            assert!(remark.remark && !remark.terminal);
+            *sink.queue_news.lock().unwrap() = waits;
+            source.set(|s| s.pr.summary.state = state);
+            service.poll_once().await;
+            assert!(!service.is_watched(&id));
+            assert!(service.current_news(&id, &remark));
+            service.unwatch(&id, &repo(), 7).await.unwrap();
+            assert!(!service.current_news(&id, &remark));
+        }
+    }
+
+    #[tokio::test]
     async fn ten_comment_only_wakes_end_the_watch() {
+        use crate::threads::LinkFactsSource;
         let (service, source, sink) = service().await;
         let thread_id = thread("th_comments_end");
         watched(&service, &sink, &thread_id).await;
+        *sink.queue_news.lock().unwrap() = true;
+        let mut queued = Vec::new();
 
         for index in 0..MAX_COMMENT_ONLY_WAKES {
             source.set(|state| {
@@ -7131,9 +7224,16 @@ pub(crate) mod tests {
                 );
             });
             service.poll_once().await;
+            queued.extend(sink.last_news.lock().unwrap().clone());
         }
         assert_eq!(sink.wakes().len(), MAX_COMMENT_ONLY_WAKES as usize);
         assert!(service.watching_threads(&repo(), 7).is_empty());
+        assert_eq!(queued.len(), MAX_COMMENT_ONLY_WAKES as usize);
+        let current = |part: &PrNews| service.current_news(&thread_id, part);
+        assert!(queued.iter().all(current));
+        service.watch(&thread_id, &repo(), 7).await.unwrap();
+        assert!(service.is_watched(&thread_id));
+        assert!(queued.iter().all(current));
     }
 
     #[tokio::test]

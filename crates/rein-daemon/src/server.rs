@@ -843,7 +843,15 @@ pub(crate) async fn serve_webhook_request(
         body,
         secret: Some(secret),
     };
-    match schedules.deliver_webhook(admission, request).await {
+    // Once the body is complete, a disconnect must not cancel admission
+    // between reserving the task and saving its launch. Dropping this
+    // handle leaves the delivery running through dispatch or refusal.
+    let schedules = schedules.clone();
+    let delivery = tokio::spawn(async move { schedules.deliver_webhook(admission, request).await });
+    match delivery.await.unwrap_or_else(|error| {
+        tracing::error!(%error, "webhook delivery task failed");
+        crate::schedules::WebhookOutcome::Unavailable
+    }) {
         crate::schedules::WebhookOutcome::Accepted => {
             (StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))).into_response()
         }
@@ -9761,6 +9769,7 @@ mod tests {
             message: "done".into(),
             include_unstaged: false,
             paths: None,
+            whole: None,
             expect: None,
         };
         let push = ClientRequest::GitPush {

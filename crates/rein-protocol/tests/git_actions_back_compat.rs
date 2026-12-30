@@ -24,12 +24,14 @@ fn git_commit_without_optional_fields_keeps_its_defaults() {
             message,
             include_unstaged,
             paths,
+            whole,
             expect,
         } => {
             assert_eq!(thread_id.as_str(), "th_1");
             assert_eq!(message, "Fix it");
             assert!(!include_unstaged);
             assert_eq!(paths, None);
+            assert_eq!(whole, None);
             assert_eq!(expect, None, "an older client pins nothing");
         }
         other => panic!("unexpected request: {other:?}"),
@@ -173,7 +175,20 @@ fn an_older_git_request_has_no_pinned_target_or_fallback() {
     match request(
         r#"{"id":1,"body":{"type":"generate_git_commit_message","thread_id":"th_1","include_unstaged":true}}"#,
     ) {
-        ClientRequest::GenerateGitCommitMessage { fallback, .. } => assert!(!fallback),
+        ClientRequest::GenerateGitCommitMessage {
+            fallback,
+            expect,
+            whole,
+            ..
+        } => {
+            assert!(!fallback);
+            assert_eq!(whole, None);
+            assert_eq!(expect, None);
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+    match request(r#"{"id":1,"body":{"type":"generate_pull_request_text","thread_id":"th_1"}}"#) {
+        ClientRequest::GeneratePullRequestText { expect, .. } => assert_eq!(expect, None),
         other => panic!("unexpected request: {other:?}"),
     }
 }

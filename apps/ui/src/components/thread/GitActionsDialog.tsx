@@ -40,6 +40,7 @@ import {
   atPin,
   chainTarget,
   describeError,
+  generationTarget,
   isConflict,
   NO_MESSAGE,
   pinAfterCommit,
@@ -261,7 +262,12 @@ export function GitActionsDialog({
     /** Why the commit failed the last time. */
     error?: string;
     /** `paths` is `null` for a commit of everything. */
-    run: (message: string, includeUnstaged: boolean, paths: string[] | null) => void;
+    run: (
+      message: string,
+      includeUnstaged: boolean,
+      paths: string[] | null,
+      whole: string[],
+    ) => void;
     /** Opens Settings → Source control, where generation is switched on. */
     openSettings?: () => void;
   };
@@ -305,6 +311,7 @@ export function GitActionsDialog({
     ? commitSelection(status, includeUnstaged, excluded)
     : null;
   const paths = selection?.paths ?? null;
+  const whole = selection?.whole ?? [];
   /**
    * Files left out that this status gives no way to keep out. `paths` says
    * "everything" then, and before any status, so nothing goes by it.
@@ -466,7 +473,13 @@ export function GitActionsDialog({
     setError(null);
     setGenerationOff(false);
     try {
-      const generated = await api.generateCommitMessage(threadId, includeUnstaged, paths);
+      const generated = await api.generateCommitMessage(
+        threadId,
+        includeUnstaged,
+        paths,
+        generationTarget(status, false),
+        whole,
+      );
       if (generated) write(generated);
       // Off never touches what the person typed; it only says why nothing
       // was written.
@@ -535,7 +548,7 @@ export function GitActionsDialog({
     setError(null);
     statusSeq.current += 1;
     try {
-      const result = await api.commit(threadId, message, includeUnstaged, paths, pin);
+      const result = await api.commit(threadId, message, includeUnstaged, paths, pin, whole);
       committed(result, atPin(seen, pinAfterCommit(pin, result)), sent);
     } catch (cause) {
       failed("commit", cause);
@@ -573,7 +586,7 @@ export function GitActionsDialog({
     statusSeq.current += 1;
     let step: "commit" | "push" = "commit";
     try {
-      const result = await api.commit(threadId, message, includeUnstaged, paths, pin);
+      const result = await api.commit(threadId, message, includeUnstaged, paths, pin, whole);
       pin = pinAfterCommit(pin, result);
       committed(result, atPin(seen, pin), sent);
       step = "push";
@@ -624,7 +637,7 @@ export function GitActionsDialog({
       return;
     }
     dropCommitMessage(thread);
-    chain?.run(message.trim(), includeUnstaged, paths);
+    chain?.run(message.trim(), includeUnstaged, paths, whole);
   };
 
   const choice = (offered: boolean) =>
@@ -845,8 +858,15 @@ export function GitActionsDialog({
                   type="button"
                   className="q-btn ghost"
                   onClick={() => void generate()}
+                  // It would describe what is checked out by now, and send that to a model.
                   disabled={
-                    generating || loading || busy !== null || unchosen !== null || lost.length > 0
+                    generating ||
+                    loading ||
+                    status === null ||
+                    busy !== null ||
+                    newer !== null ||
+                    unchosen !== null ||
+                    lost.length > 0
                   }
                 >
                   <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -1169,6 +1189,7 @@ export function CreatePullRequestDialog({
         base.trim() || null,
         false,
         prBase?.remote ?? null,
+        generationTarget(status, true),
       );
       if (!text.title && !text.body) {
         setGenerationOff(true);
@@ -1311,7 +1332,8 @@ export function CreatePullRequestDialog({
                 type="button"
                 className="q-btn ghost"
                 onClick={() => void generate()}
-                disabled={generating || busy}
+                // It would describe what is checked out by now, and send that to a model.
+                disabled={generating || busy || moved !== null}
               >
                 <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 <SwapLabel labels={[t("git.generate"), t("git.generating")]} on={generating} />

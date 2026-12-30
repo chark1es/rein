@@ -325,7 +325,8 @@ saved: drafts of messages with their attachments, and from the IDE:
 This work from the IDE never leaves the device and is not encrypted by the app. An edit goes when
 you save it or close the file without saving, a comment when you delete it or when it is in the
 draft of your message. A short code made from the comment and its words, which shows neither, stays for
-30 days, so that another window does not add it a second time. Signing out deletes all of it, and removing a computer on this device deletes
+30 days, so that another window does not add it a second time. Signing out deletes all of it. What is still
+open in the page of this device's own computer, or of one paired with it, is kept anew from then on. Removing a computer on this device deletes
 that computer's. If the browser refuses that deletion, what is left goes as old work does: anything
 unchanged for 30 days is deleted when the app starts, and once an hour while it is open. For a
 computer that refuses the device, that left your account in another way than on this device, or whose

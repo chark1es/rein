@@ -50,6 +50,7 @@ export function useRowActions({
   },
   onChanged,
   onUnconfirmed,
+  onReadFailed,
 }: {
   /** The rows as shown, so a run covers what the person sees. */
   rows: ForgePrSummary[];
@@ -62,6 +63,8 @@ export function useRowActions({
   onChanged: (pr: ForgePrSummary, state: ForgePrState) => void;
   /** Nobody knows whether these were changed: the list has to be read again. */
   onUnconfirmed: (prs: readonly ForgePrSummary[]) => void;
+  /** Why something an action had to read of `pr` did not answer, for the account it is as. */
+  onReadFailed: (pr: ForgePrSummary, accountId: string, cause: unknown) => void;
 }) {
   const { t } = useTranslation("pullRequests");
   const [run, setRun] = useState<{ from: number; to: number } | null>(null);
@@ -124,7 +127,7 @@ export function useRowActions({
       const key = markKey(pr, actor);
       mark(key, { state: "working" });
       try {
-        await actFromRow(press, pr, actor, action);
+        await actFromRow(press, pr, actor, action, (cause) => onReadFailed(pr, actor, cause));
         mark(key, null);
         // The rows on screen may be another account's by the time it answered.
         if (press()) onChanged(pr, STATE_AFTER[action]);

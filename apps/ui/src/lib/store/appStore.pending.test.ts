@@ -610,6 +610,18 @@ describe("settle and next", () => {
     expect(routeId()).toBe("a");
   });
 
+  it("leaves a draft that is open over the thread, at the press and when it is refused", async () => {
+    seed(three());
+    open("a");
+    openNewThread({ host: "atlas", workspace: "/work/api" });
+    const done = settleAndAdvance("a");
+    expect(getState().ui.newThreadOpen).toBe(true);
+    settleOf("a")?.refuse();
+    await done;
+    expect(getState().ui.newThreadOpen).toBe(true);
+    expect(routeId()).toBe("a");
+  });
+
   it("leaves the person in a draft they opened meanwhile", async () => {
     seed(three());
     open("a");

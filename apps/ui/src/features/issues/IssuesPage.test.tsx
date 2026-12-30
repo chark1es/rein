@@ -2071,6 +2071,41 @@ describe("issue paging", () => {
     await waitFor(() => expect(screen.queryByText("GitHub · alice")).toBeNull());
   });
 
+  it("closes the issue that the account before had open", async () => {
+    resetTracker({
+      accounts: [account(), account({ account_id: "acct_2", username: "bob" })],
+    });
+    await openIssue();
+    const box = await screen.findByLabelText<HTMLTextAreaElement>("New comment");
+    fireEvent.change(box, { target: { value: "As alice" } });
+    let releaseList = () => {};
+    mock.state.page1Gate = {
+      repo: "widget",
+      account: "acct_2",
+      promise: new Promise<void>((resolve) => {
+        releaseList = resolve;
+      }),
+    };
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Projects" }), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "bob" }));
+    // At once: a comment from it would go out as alice.
+    expect(screen.queryByLabelText("New comment")).toBeNull();
+    // Nor can it be opened as alice again until bob's rows are there.
+    expect(screen.queryByText("#12")).toBeNull();
+    releaseList();
+    await screen.findByText("GitHub · bob");
+    const row = screen.getByRole("button", { name: /Dark mode flickers/, hidden: true });
+    expect(row.getAttribute("aria-current")).toBeNull();
+    fireEvent.click(row);
+    await waitFor(() =>
+      expect(requestsOfType("forge_get_issue").at(-1)).toMatchObject({ account_id: "acct_2" }),
+    );
+    expect(row.getAttribute("aria-current")).toBe("true");
+  });
+
   it("drops a page that arrives after the Linear team changed", async () => {
     const mapping = (team_id: string, team_key: string, team_name: string) => ({
       project_id: "proj_1",
@@ -3562,6 +3597,209 @@ describe("a second visit", () => {
     expect(screen.getByRole<HTMLButtonElement>("button", { name: /Link/ }).disabled).toBe(true);
     await go();
     expect(await screen.findByLabelText("Issue title")).toBeTruthy();
+  });
+
+  /** From now on `type` is refused, but only once that is let go. */
+  function refuseLater(type: ClientRequest["type"]) {
+    let refuse = () => {};
+    const refused = new Promise<void>((resolve) => {
+      refuse = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type !== type) return mock.defaultRequest(request);
+      await refused;
+      throw new ReinRequestError(protoError("forbidden", "No access."));
+    });
+    return () => act(async () => refuse());
+  }
+
+  it("takes an issue off the screen that the visit before is refused, and asks again", async () => {
+    await openIssue();
+    cleanup();
+    const row = () => screen.getByRole("button", { name: /Dark mode flickers/ });
+    const refuse = refuseLater("forge_get_issue");
+    const before = requestsOfType("forge_get_issue").length;
+    render(<IssuesPage />);
+    fireEvent.click(row());
+    await waitFor(() => expect(requestsOfType("forge_get_issue")).toHaveLength(before + 1));
+    cleanup();
+
+    // This visit's own read does not answer, so nothing else would take it away.
+    hold("forge_get_issue");
+    render(<IssuesPage />);
+    fireEvent.click(row());
+    expect(screen.getByText("The list flashes.")).toBeTruthy();
+    await waitFor(() => expect(requestsOfType("forge_get_issue")).toHaveLength(before + 2));
+    await refuse();
+    expect(screen.queryByText("The list flashes.")).toBeNull();
+    await waitFor(() => expect(requestsOfType("forge_get_issue")).toHaveLength(before + 3));
+  });
+
+  it("takes an issue off the screen whose comments are refused after its own read failed", async () => {
+    await openIssue();
+    cleanup();
+    const refuse = refuseLater("forge_list_issue_comments");
+    const served = mock.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_get_issue") throw new Error("The tracker is busy.");
+      return served(request);
+    });
+    render(<IssuesPage />);
+    fireEvent.click(screen.getByRole("button", { name: /Dark mode flickers/ }));
+    // A failure in passing leaves what was read before.
+    expect(await screen.findByText(/The tracker is busy/)).toBeTruthy();
+    expect(screen.getByText("The list flashes.")).toBeTruthy();
+    await refuse();
+    expect(screen.queryByText("The list flashes.")).toBeNull();
+    expect(screen.getByText(/No access/)).toBeTruthy();
+  });
+
+  /** What another window stores as the project's account. */
+  const chosenElsewhere = (accountId: string) => {
+    const key = "rein:issues:project-accounts";
+    window.localStorage.setItem(key, JSON.stringify({ proj_1: accountId }));
+    return key;
+  };
+
+  it("shows nothing of an account that another window replaced since, rows or open issue", async () => {
+    resetTracker({ accounts: [account(), account({ account_id: "acct_2", username: "bob" })] });
+    await openIssue();
+    // The same visit, so that the open issue is remembered as well.
+    mock.state.ui.route = { kind: "placeholder", surface: "issues" };
+    cleanup();
+    chosenElsewhere("acct_2");
+    const go = hold("forge_list_issues");
+    render(<IssuesPage />);
+    expect(screen.queryByText("#12")).toBeNull();
+    expect(screen.queryByText("The list flashes.")).toBeNull();
+    await waitFor(() =>
+      expect(requestsOfType("forge_list_issues").at(-1)).toMatchObject({ account_id: "acct_2" }),
+    );
+    await go();
+    fireEvent.click(await screen.findByRole("button", { name: /Dark mode flickers/ }));
+    await waitFor(() =>
+      expect(requestsOfType("forge_get_issue").at(-1)).toMatchObject({ account_id: "acct_2" }),
+    );
+  });
+
+  const TWO_ACCOUNTS = [account(), account({ account_id: "acct_2", username: "bob" })];
+  /** Another window picks an account while this page is open. */
+  const chooseElsewhere = (accountId: string) => {
+    const key = chosenElsewhere(accountId);
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key }));
+    });
+  };
+
+  it("never writes as an account that was replaced while the issue's project was hidden", async () => {
+    resetTracker({ accounts: TWO_ACCOUNTS });
+    await openIssue();
+    const box = await screen.findByLabelText("New comment");
+    fireEvent.change(box, { target: { value: "As alice" } });
+    const toggle = async () => {
+      if (!screen.queryByRole("menuitemcheckbox", { name: "widget" })) {
+        fireEvent.pointerDown(screen.getByRole("button", { name: "Projects", hidden: true }), {
+          button: 0,
+          pointerType: "mouse",
+        });
+      }
+      fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "widget" }));
+    };
+    const post = () =>
+      screen.queryByRole<HTMLButtonElement>("button", { name: "Comment", hidden: true });
+    expect(post()?.disabled).toBe(false);
+
+    // Hidden, it stays to be read: nothing on the page reads there any more.
+    await toggle();
+    expect(screen.getByText("Reproduced.")).toBeTruthy();
+    expect(post()?.disabled).toBe(true);
+    chooseElsewhere("acct_2");
+    expect(post()?.disabled).toBe(true);
+
+    await toggle();
+    await waitFor(() => expect(screen.queryByText("Reproduced.")).toBeNull());
+    expect(post()).toBeNull();
+    expect(requestsOfType("forge_comment_issue")).toHaveLength(0);
+  });
+
+  it("counts a project without a choice for the account it is read with", async () => {
+    const [first] = mock.state.projects;
+    if (!first) throw new Error("no project");
+    // The second project reads the same repository with the first account, bob's.
+    resetTracker({
+      projects: [first, { ...first, id: "proj_2", path: "/work/copy", name: "copy" }],
+      repos: { "/work/widget": repo, "/work/copy": repo },
+      accounts: [...TWO_ACCOUNTS].reverse(),
+    });
+    chosenElsewhere("acct_1");
+    render(<IssuesPage />);
+    const alice = await screen.findByRole("region", { name: "GitHub · alice" });
+    fireEvent.click(within(alice).getByRole("button", { name: /Dark mode flickers/ }));
+    await screen.findByLabelText("New comment");
+    chooseElsewhere("acct_2");
+    expect(screen.queryByLabelText("New comment")).toBeNull();
+    expect(screen.queryByText("GitHub · alice")).toBeNull();
+  });
+
+  it("does not open an issue that was filed as the account before", async () => {
+    resetTracker({ accounts: TWO_ACCOUNTS });
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_create_issue") await answered;
+      return mock.defaultRequest(request);
+    });
+    render(<IssuesPage />);
+    await screen.findByText("GitHub · alice");
+    fireEvent.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Overlap" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create issue" }));
+    await waitFor(() => expect(requestsOfType("forge_create_issue")).toHaveLength(1));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    chooseElsewhere("acct_2");
+    await screen.findByText("GitHub · bob");
+
+    const lists = requestsOfType("forge_list_issues").length;
+    await act(async () => answer());
+    // It is on the tracker, so the list is read again. It is alice's to open, not bob's.
+    await waitFor(() => expect(requestsOfType("forge_list_issues").length).toBeGreaterThan(lists));
+    expect(requestsOfType("forge_get_issue")).toHaveLength(0);
+  });
+
+  it("goes on with the account that another window chooses while the page is open", async () => {
+    resetTracker({ accounts: TWO_ACCOUNTS });
+    await openIssue();
+    hold("forge_list_issues");
+    chooseElsewhere("acct_2");
+    expect(screen.queryByText("#12")).toBeNull();
+    expect(screen.queryByLabelText("Issue title")).toBeNull();
+    await waitFor(() =>
+      expect(requestsOfType("forge_list_issues").at(-1)).toMatchObject({ account_id: "acct_2" }),
+    );
+  });
+
+  it("takes the rows off the screen that the visit before is refused, and asks again", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("#12");
+    cleanup();
+    const refuse = refuseLater("forge_list_issues");
+    const before = requestsOfType("forge_list_issues").length;
+    render(<IssuesPage />);
+    await waitFor(() => expect(requestsOfType("forge_list_issues")).toHaveLength(before + 1));
+    cleanup();
+
+    const go = hold("forge_list_issues");
+    render(<IssuesPage />);
+    expect(screen.getByText("#12")).toBeTruthy();
+    await waitFor(() => expect(requestsOfType("forge_list_issues")).toHaveLength(before + 2));
+    await refuse();
+    expect(screen.queryByText("#12")).toBeNull();
+    await waitFor(() => expect(requestsOfType("forge_list_issues")).toHaveLength(before + 3));
+    await go();
+    expect(await screen.findByText("#12")).toBeTruthy();
   });
 
   it("opens an issue never read before with its row's title", async () => {

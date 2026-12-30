@@ -41,6 +41,7 @@ vi.mock("@/components/ui/menu", () => ({
   ),
 }));
 
+import { setKeptDataTarget } from "@/lib/store/refusals";
 import { noteWorktreeStatus } from "./missingWorktree";
 import { RunSetupDialog } from "./RunSetup";
 import { RunSetupItem } from "./RunSetupItem";
@@ -56,10 +57,10 @@ function Shell() {
   return asked ? <RunSetupDialog asked={asked} /> : null;
 }
 
-function show() {
+function show(threadId = "th") {
   return render(
     <>
-      <RunSetupItem threadId="th" />
+      <RunSetupItem threadId={threadId} />
       <Shell />
     </>,
   );
@@ -129,6 +130,41 @@ describe("Run setup", () => {
     fireEvent.click(confirm);
     await waitFor(() => expect(daemon.request).toHaveBeenCalled());
     expect(daemon.request.mock.calls[0]?.[1]).toBe("studio");
+  });
+
+  describe("from the row of a thread on another computer than the one in front", () => {
+    const row = "th@@studio";
+    afterEach(() => {
+      setKeptDataTarget((key) => key);
+      act(() => noteWorktreeStatus(row, status()));
+    });
+
+    it("goes to that computer, by the thread's own id there", async () => {
+      noteWorktreeStatus(row, status(true));
+      daemon.request.mockResolvedValue({ type: "git_status", status: status() });
+      daemon.state = { focus: "laptop" };
+      show(row);
+      fireEvent.click(item() as HTMLElement);
+      fireEvent.click(await screen.findByRole("button", { name: "Run setup" }));
+      await waitFor(() => expect(daemon.toasts).toHaveLength(1));
+      expect(daemon.request.mock.calls).toEqual([
+        [{ type: "set_up_worktree", thread_id: "th" }, "studio"],
+      ]);
+      // What was held there is not any more.
+      expect(item()).toBeNull();
+    });
+
+    it("runs nowhere once another computer has its place", async () => {
+      noteWorktreeStatus(row, status(true));
+      daemon.state = { focus: "laptop" };
+      show(row);
+      fireEvent.click(item() as HTMLElement);
+      const confirm = await screen.findByRole("button", { name: "Run setup" });
+      setKeptDataTarget((key) => (key === "studio" ? "studio paired anew" : key));
+      fireEvent.click(confirm);
+      await waitFor(() => expect(daemon.toasts[0]?.variant).toBe("error"));
+      expect(daemon.request).not.toHaveBeenCalled();
+    });
   });
 
   it("stays offered when it fails, with the reason", async () => {
