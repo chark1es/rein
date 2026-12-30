@@ -385,6 +385,26 @@ describe("the run that issued a cursor (ADR-325)", () => {
     client.stop();
   });
 
+  it("keeps the run of a saved cursor whose first subscribe was never answered", async () => {
+    // The same run says hello, and its socket goes before it answers.
+    const lost = run("boot_A", () => replayed(0));
+    lost.send = (data) => {
+      const frame = JSON.parse(String(data)) as ClientFrame;
+      if (frame.body.type === "hello") Daemon.prototype.send.call(lost, data);
+      else setTimeout(() => lost.drop(), 1);
+    };
+    const next = restored();
+    const { client } = boot([lost, next]);
+    client.seedCursor(
+      Promise.resolve<CursorSeed>({ journalId: "jrn_a", seq: 90, bootId: "boot_A" }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    client.start();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(next.subscribes.at(-1)).toMatchObject({ since_seq: 90, since_boot_id: "boot_A" });
+    client.stop();
+  });
+
   it("says when the journal ends before the cursor", async () => {
     const next = run("boot_B", () => ({
       type: "subscribed",

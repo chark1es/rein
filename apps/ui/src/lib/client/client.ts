@@ -3142,6 +3142,8 @@ export class ReinClient {
           ) {
             this.lastSeq = pipelinedSubscribe.sinceSeq;
             this.ackSeq = pipelinedSubscribe.sinceSeq;
+            // Until this run has answered, the cursor is the one's that issued it.
+            this.cursorBootId = pipelinedSubscribe.bootId;
             resumeFrom = pipelinedSubscribe.sinceSeq;
           } else {
             resumeFrom = pipelinedSubscribe.sinceSeq ?? 0;
