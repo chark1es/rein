@@ -32753,10 +32753,7 @@ impl Inner {
         });
     }
 
-    /// One compaction pass below the horizon, in batches: replaced summaries,
-    /// then the streamed text of settled replies (ADR-229), then the rows
-    /// finished tool calls replaced (ADR-263).
-    async fn compact_journal(&self) {
+    fn compaction_holds(&self) -> HashSet<ThreadId> {
         // Keep each damaged thread and the records it points at. Global
         // cursors still advance past skipped rows so other threads make progress.
         let mut protected = HashSet::new();
@@ -32773,7 +32770,18 @@ impl Inner {
                 protected.insert(run.parent.clone());
             }
         }
-        self.journal.set_compaction_holds(protected);
+        for (parent, child) in self.unknown_runs.get().into_iter().flatten() {
+            protected.insert(parent.clone());
+            protected.extend(child.iter().cloned());
+        }
+        protected
+    }
+
+    /// One compaction pass below the horizon, in batches: replaced summaries,
+    /// then the streamed text of settled replies (ADR-229), then the rows
+    /// finished tool calls replaced (ADR-263).
+    async fn compact_journal(&self) {
+        self.journal.set_compaction_holds(self.compaction_holds());
         let head = match self.journal.head().await {
             Ok(head) => head,
             Err(error) => {
@@ -34520,6 +34528,9 @@ mod tests {
         manager
             .hold_unknown_runs(vec![(parent.clone(), Some(id.clone()))])
             .await;
+        let protected = manager.inner.compaction_holds();
+        assert!(protected.contains(&id));
+        assert!(protected.contains(&parent));
         let all = ThreadFilter {
             include_children: true,
             ..Default::default()
