@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { ThreadGroupBlock } from "@/components/inbox/ThreadGroupBlock";
 import { type RowDragActions, ThreadRow } from "@/components/inbox/ThreadRow";
 import { type DragView, type SweepView, useThreadDrag } from "@/components/inbox/useThreadDrag";
+import { UnreadableRoom } from "@/components/shell/UnreadableThreads";
 import { settleManyAndAdvance } from "@/features/threads/flow";
 import {
   groupOfRow,
@@ -525,6 +526,7 @@ function ThreadSectionsView({
           ? unitList(activeUnits, "active", "q-inbox-active")
           : rows(parts.active, "active", "q-inbox-active"))}
       {afterActive}
+      {variant === "side" ? <UnreadableRoom /> : null}
       <div className="q-shelves">
         {parts.working.length > 0 ? (
           <section aria-label={t("sections.working")}>

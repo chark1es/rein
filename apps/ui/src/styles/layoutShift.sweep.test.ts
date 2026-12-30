@@ -419,6 +419,45 @@ sweepOrSkip("layout shifts", { concurrent: true, timeout: LONGEST_MS }, () => {
       }
     }));
 
+  // The number comes with a computer's answer, long after the list is drawn (ADR-302).
+  for (const { name, viewport, held } of [
+    { name: "a sidebar with free room", viewport: DESKTOP, held: ".q-side .q-row, .q-shelf" },
+    {
+      name: "a full sidebar",
+      viewport: { width: 1280, height: 360 },
+      held: ".q-side .q-row, .q-shelf",
+    },
+    { name: "the phone's inbox", viewport: PHONE, held: ".q-row, .q-ph-shelf, .q-ph-fab" },
+  ]) {
+    it(`moves nothing in ${name} when some conversations could not be read`, () =>
+      onPage(
+        "/",
+        async (page) => {
+          await page.locator(held).first().waitFor({ timeout: 15_000 });
+          await settle(page, held);
+          const before = await places(page, held);
+          expect(before.length).toBeGreaterThan(1);
+          const count = (number: number) =>
+            inApp(
+              page,
+              `store.store.setState({ ...store.getState(), damagedThreads: ${number} });
+              await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));`,
+            );
+          await count(1);
+          expect(await page.locator(".q-unreadable").count()).toBe(1);
+          expect(await places(page, held)).toEqual(before);
+          const [line] = await places(page, ".q-unreadable");
+          await count(1200);
+          expect(await places(page, held)).toEqual(before);
+          expect((await places(page, ".q-unreadable"))[0]).toBe(line);
+          await count(0);
+          expect(await page.locator(".q-unreadable").count()).toBe(0);
+          expect(await places(page, held)).toEqual(before);
+        },
+        { viewport },
+      ));
+  }
+
   it("keeps the header and the thread list still when the link drops and returns", () =>
     onPage("/t/thr_a", async (page) => {
       const HELD_HERE = ".q-th-head button, .q-side .q-row, .q-side-search";

@@ -583,6 +583,12 @@ export type AppState = {
   threadGroups: boolean | null;
   threadMoves: boolean | null;
   /**
+   * How many saved threads the daemon could not read and set apart (ADR-302):
+   * `null` when it does not say so to this device (an older daemon, a guest, a
+   * device without full access).
+   */
+  damagedThreads: number | null;
+  /**
    * The connect machine the connected daemon owns, from its `hello`.
    *
    * A direct socket reaches exactly this daemon, so this is the machine the
@@ -649,6 +655,7 @@ export const SLICE_KEYS = [
   "continueAfterRestart",
   "threadGroups",
   "threadMoves",
+  "damagedThreads",
   "daemonMachineId",
   "pendingCreates",
   "pendingActions",
@@ -724,6 +731,7 @@ function createInitialState(): AppState {
     continueAfterRestart: null,
     threadGroups: null,
     threadMoves: null,
+    damagedThreads: null,
     daemonMachineId: null,
     pendingCreates: [],
     pendingActions: {},
@@ -3528,6 +3536,7 @@ function readyFields(
     continueAfterRestart: info.continueAfterRestart ?? null,
     threadGroups: info.threadGroups ?? null,
     threadMoves: info.threadMoves ?? null,
+    damagedThreads: info.damagedThreads ?? null,
     daemonMachineId: info.daemonMachineId,
   };
 }
@@ -3773,13 +3782,12 @@ function dropSliceView(slice: MachineSlice): Partial<MachineSlice> {
   };
 }
 
-/** Retry the list for the computer named in the phone's status popover. */
-export function retryThreadList(key: MachineKey | null): void {
-  if (key === getState().focus) {
-    void loadThreads();
-  } else if (key !== null) {
+/** Reads one computer's list again, wherever it is. A failure is said where the list is. */
+export async function retryThreadList(key: MachineKey | null): Promise<void> {
+  if (key === getState().focus) await loadThreads();
+  else if (key !== null) {
     const entry = background.get(key);
-    if (entry) void listBackground(key, entry.client);
+    if (entry) await listBackground(key, entry.client);
   }
 }
 
@@ -3843,6 +3851,7 @@ function applyBackgroundList(
       response.head_seq,
       slice.pendingCreates.map((pending) => pending.tempId),
     ),
+    damagedThreads: response.damaged_thread_count ?? null,
     loadingThreads: false,
     threadsError: null,
     lastSyncAt: Date.now(),
@@ -5322,7 +5331,12 @@ function hideRefusedBackground(key: MachineKey, app: ReinClient): void {
   } satisfies Partial<BackgroundMachine>);
   patchBackground(app, (slice) => {
     const empty = dropSliceView(slice);
-    return { ...empty, logs: withHeldRows(key, empty.logs ?? {}), loadingThreads: false };
+    return {
+      ...empty,
+      logs: withHeldRows(key, empty.logs ?? {}),
+      damagedThreads: null,
+      loadingThreads: false,
+    };
   });
 }
 
@@ -5332,7 +5346,7 @@ function hideRefusedHost(app: ReinClient): void {
   dropShownView();
   resetCacheSession();
   const state = getState();
-  setState({ ...state, logs: withHeldRows(state.focus, state.logs) });
+  setState({ ...state, logs: withHeldRows(state.focus, state.logs), damagedThreads: null });
 }
 
 /**
@@ -5626,6 +5640,7 @@ function applyFrontList(
   setState({
     ...current,
     threads,
+    damagedThreads: response.damaged_thread_count ?? null,
     loadingThreads: false,
     threadsError: null,
     lastSyncAt: Date.now(),

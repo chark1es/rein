@@ -842,5 +842,48 @@
     "moveNote": "文件保留在原处，包括该会话创建的工作树。下一轮会带着目前的对话在那里开启新会话。",
     "moveChatNote": "聊天的文件夹会保留在原处。如果想把它作为项目继续使用，请改选“转为项目”。",
     "move": "移动"
+  },
+  "unreadable": {
+    "body": "rein 启动时无法读取这些对话，因此把它们单独放在一边。它们原样保留，其他一切照常工作。",
+    "list": "对话",
+    "loading": "正在加载对话",
+    "empty": "所有对话都可以读取",
+    "emptyBody": "这里没有需要处理的内容了。",
+    "hidden": "此设备无法再查看它们",
+    "hiddenBody": "此设备不再拥有对其所在电脑的完全访问权限。对话仍保留在那台电脑上。",
+    "failed": "无法读取列表",
+    "offline": "目前无法连接 {{name}}。恢复连接后即可导出或再试一次。",
+    "offlineEmpty": "目前无法连接 {{name}}。恢复连接后，它的对话会显示在这里。",
+    "isOffline": "目前无法连接 {{name}}",
+    "gone": "这台电脑已不再连接。",
+    "untitled": "无标题对话",
+    "active": "上次活动：{{when}}",
+    "reasons": {
+      "lifecycle": "无法读取它保存的历史记录。",
+      "queue": "无法读取它的未发送消息队列。",
+      "claims": "rein 无法判断它的哪些排队消息已经送达。",
+      "metadata": "无法读取它的设置或待处理的工作。"
+    },
+    "holding": "随它一起等待：{{things}}。",
+    "holds": {
+      "queued_other": "{{count, number}} 条排队消息",
+      "schedules_other": "{{count, number}} 次计划运行",
+      "watches_other": "{{count, number}} 个关注的拉取请求",
+      "children_other": "{{count, number}} 个属于它的对话",
+      "worktree": "它的 worktree"
+    },
+    "export": "导出",
+    "exporting": "正在导出…",
+    "exported": "已导出。所有行都可以读取。",
+    "exportedWithout_other": "已导出。有 {{count, number}} 行无法读取，未包含在文件中。",
+    "exportLost": "与 {{name}} 的连接已断开，因此没有保存文件。恢复连接后请重新导出。",
+    "exportFailed": "没有保存文件。{{why}}",
+    "exportStuck": "电脑两次发送了同一部分。",
+    "notSaved": "此设备无法保存文件。请重新导出。",
+    "trying": "正在重试…",
+    "still": "仍然无法读取。没有任何更改，对话依然保留。",
+    "readable": "现在可以重新阅读了。rein 下次启动后，它就能正常使用。",
+    "readableOn": "现在可以重新阅读了。{{name}} 上的 rein 下次启动后，它就能正常使用。",
+    "open": "打开"
   }
 }

@@ -12,6 +12,7 @@ import { SavedDrafts } from "@/components/inbox/SavedDrafts";
 import { ThreadRows, ThreadSections } from "@/components/inbox/ThreadSections";
 import { HiddenComputers } from "@/components/shell/HiddenComputers";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
+import { UnreadableDialogHost, UnreadableEnd } from "@/components/shell/UnreadableThreads";
 import { LoadingState } from "@/components/ui/skeleton";
 import { PhoneLoadGate } from "@/features/hostLoad/LoadGate";
 import { useGroupColors, useGroupPlace } from "@/features/projects/SidebarProjects";
@@ -89,6 +90,7 @@ export function PhoneInbox() {
   // "No projects yet" waits for every computer's project list too.
   const projectsLoading = useProjectListsLoading();
   const allEmpty = all.length === 0 && !anyProject && !loading && !projectsLoading;
+  const isWaiting = (loading || projectsLoading) && !anyProject && all.length === 0;
   usePhoneDrawn(noComputer || all.length > 0 || anyProject || allEmpty);
   // Back on the Inbox nothing is open, so a closed section or folder reveals
   // nothing; the selection alone only highlights a row that already shows.
@@ -106,7 +108,7 @@ export function PhoneInbox() {
           {noComputer ? null : <SavedDrafts projectNames={projectNames} />}
           {noComputer ? (
             <NoComputer />
-          ) : (loading || projectsLoading) && !anyProject && all.length === 0 ? (
+          ) : isWaiting ? (
             <LoadingState label={t("loadingThreads")} bodyClassName="q-ph-pg">
               {[68, 52, 76, 60].map((width) => (
                 <div key={width} className="q-row">
@@ -177,8 +179,11 @@ export function PhoneInbox() {
             />
           )}
           <HiddenComputers />
-          <div className={noComputer ? "h-4" : "q-ph-fab-gap"} />
+          <div className={noComputer ? "h-4" : "q-ph-fab-gap"}>
+            <UnreadableEnd isListed={!isWaiting} />
+          </div>
         </div>
+        <UnreadableDialogHost />
         {noComputer ? null : <NewThreadFab />}
       </div>
     </>

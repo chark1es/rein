@@ -106,6 +106,8 @@ const fake = vi.hoisted(() => {
   const lists: Record<string, unknown[]> = {};
   /** The journal head each computer's list names (ADR-204); none for an older daemon. */
   const heads: Record<string, number> = {};
+  /** The number of unreadable threads each computer's list names (ADR-302). */
+  const damaged: Record<string, number> = {};
   const projects: Record<string, unknown[]> = {};
   const homes: Record<string, string> = {};
   /** One-off answers to `list_projects`, in order, before the usual one. */
@@ -114,7 +116,12 @@ const fake = vi.hoisted(() => {
     (name: string): Answer =>
     (body) => {
       if (body.type === "list_threads") {
-        return { type: "threads", threads: lists[name] ?? [], head_seq: heads[name] };
+        return {
+          type: "threads",
+          threads: lists[name] ?? [],
+          head_seq: heads[name],
+          damaged_thread_count: damaged[name],
+        };
       }
       if (body.type === "set_machine_appearance") {
         return { type: "machine_appearance", appearance: body.appearance };
@@ -138,7 +145,7 @@ const fake = vi.hoisted(() => {
       }
       return { type: "ok" };
     };
-  return { made, makeClient, lists, heads, projects, homes, projectAnswers, answerFor };
+  return { made, makeClient, lists, heads, damaged, projects, homes, projectAnswers, answerFor };
 });
 
 vi.mock("@/lib/client/config", () => ({
@@ -486,12 +493,12 @@ describe("every computer at once (ADR-115)", () => {
     vi.mocked(laptop.request as () => Promise<unknown>).mockRejectedValueOnce(
       new Error("list failed"),
     );
-    store.retryThreadList(LAPTOP);
+    void store.retryThreadList(LAPTOP);
     await settle();
     expect(store.getState().elsewhere[LAPTOP]?.threadsError).toBeTruthy();
     expect(store.getState().elsewhere[LAPTOP]?.threads.t_1?.title).toBe("On the laptop");
     fake.lists.laptop = [thread("t_1", "host_laptop", "Refreshed")];
-    store.retryThreadList(LAPTOP);
+    void store.retryThreadList(LAPTOP);
     expect(store.getState().elsewhere[LAPTOP]?.loadingThreads).toBe(true);
     await settle();
     expect(store.getState().elsewhere[LAPTOP]?.threadsError).toBeNull();
@@ -601,6 +608,33 @@ describe("every computer at once (ADR-115)", () => {
       for (const listener of laptop.handlers.status) listener(online());
       expect(loads.getHostLoads()[LAPTOP]).toBeUndefined();
     });
+  });
+
+  it("keeps each computer's number of unreadable threads, from its hello and its list (ADR-302)", async () => {
+    const laptop = clientNamed("laptop");
+    const numbers = () => [
+      store.getState().damagedThreads,
+      store.getState().elsewhere[LAPTOP]?.damagedThreads,
+    ];
+    // Neither says so: an older daemon, a guest, a device without full access.
+    expect(numbers()).toEqual([null, null]);
+    fake.damaged.local = 2;
+    fake.damaged.laptop = 1;
+    for (const listener of laptop.handlers.ready) {
+      listener({ ...ready("host_laptop", "m_laptop", false), damagedThreads: 1 });
+    }
+    expect(numbers()).toEqual([null, 1]);
+    await store.retryThreadList("local");
+    expect(numbers()).toEqual([2, 1]);
+    // One was repaired there: its next list says so, and the front's stays.
+    fake.damaged.laptop = 0;
+    await store.retryThreadList(LAPTOP);
+    expect(numbers()).toEqual([2, 0]);
+    // This device lost its full access: nothing is told any more.
+    delete fake.damaged.local;
+    await store.retryThreadList("local");
+    expect(numbers()).toEqual([null, 0]);
+    delete fake.damaged.laptop;
   });
 
   it("follows each computer's own Thread groups switch, on every device (ADR-145)", async () => {

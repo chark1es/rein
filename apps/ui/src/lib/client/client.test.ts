@@ -281,7 +281,7 @@ describe("ReinClient", () => {
     expect((await readyWith(older as ResponseBody)).daemonMachineId).toBeNull();
   });
 
-  it("reports the thread-lifecycle model from hello, 1 when an older daemon omits it", async () => {
+  it("reports the thread-lifecycle model and unreadable threads from hello, and what an older daemon omits", async () => {
     const hello: ResponseBody = {
       type: "hello",
       protocol_version: 1,
@@ -307,6 +307,11 @@ describe("ReinClient", () => {
     };
     expect((await readyWith(hello)).threadLifecycle).toBe(1);
     expect((await readyWith({ ...hello, thread_lifecycle: 2 })).threadLifecycle).toBe(2);
+    // The number of unreadable threads counts only where this device may see them.
+    const damaged = { ...hello, damaged_thread_count: 2 };
+    expect((await readyWith(damaged)).damagedThreads).toBeNull();
+    expect((await readyWith({ ...damaged, thread_recovery: true })).damagedThreads).toBe(2);
+    expect((await readyWith({ ...hello, thread_recovery: true })).damagedThreads).toBe(0);
   });
 
   it("refuses account-limit requests at once when the daemon predates them", async () => {

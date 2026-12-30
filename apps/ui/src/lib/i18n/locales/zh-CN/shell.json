@@ -860,5 +860,9 @@
     "side": "旁聊消息",
     "form": "表单中填写的内容",
     "discard": "丢弃"
+  },
+  "unreadable": {
+    "line_other": "{{count, number}} 个对话无法读取",
+    "title": "无法读取的对话"
   }
 }
