@@ -3020,6 +3020,20 @@ impl InputQueue {
             reply: QueryReply::No,
         } = item.source
         {
+            // Older clients cut at 32 KiB, backing up by up to three
+            // UTF-8 bytes. An apparent end there could be clipboard text.
+            // Reject the entire transfer and drain to an unambiguous end.
+            if (state.legacy.contains_key(&id) || item.data.starts_with(PASTE_START))
+                && (32765..=32768).contains(&item.data.len())
+                && item.data.ends_with(PASTE_END)
+            {
+                if let Some(index) = state.pending_paste(id) {
+                    state.discard(index);
+                    self.ready.notify_one();
+                }
+                state.legacy.insert(id, 0);
+                return Err(ViewerInputError::Backpressure);
+            }
             if let Some(part) = state.legacy_part(id, &item.data) {
                 let result = state.paste(id, 0, part, &item.data, Instant::now());
                 self.ready.notify_one();
@@ -5082,6 +5096,27 @@ mod tests {
             assert!(send(PastePart::End, b"late").is_err());
             assert_eq!(queue.queued_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn an_embedded_end_at_a_legacy_frame_boundary_refuses_the_whole_transfer() {
+        let queue = InputQueue::default();
+        let send = |data: &[u8]| {
+            queue.push(InputItem {
+                source: InputSource::Viewer {
+                    id: 1,
+                    reply: QueryReply::No,
+                },
+                data: data.to_vec(),
+            })
+        };
+        let frame = [PASTE_START, &vec![b'x'; 32756], PASTE_END].concat();
+        assert!(send(&frame).is_err());
+        assert!(send(b"\rcommand\r").is_err());
+        assert!(send(PASTE_END).is_err());
+        assert_eq!(queue.queued_bytes(), 0);
+        send(b"k").unwrap();
+        assert_eq!(queue.next().unwrap().data, b"k");
     }
 
     #[test]
