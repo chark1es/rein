@@ -14,6 +14,7 @@ import { useTranslation } from "react-i18next";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { PhoneBackBar } from "@/components/shell/PhoneBack";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { Tip } from "@/components/ui/tooltip";
 import { CopyCommand } from "@/features/harnesses/CopyCommand";
 import { ImportPanel } from "@/features/projects/ImportPanel";
 import { vouchedForByAccount } from "@/features/remote/accountTrust";
@@ -348,24 +349,25 @@ function SignInPromptView({
           <span className="q-welcome-runs">{t("signIn.enterCode")}</span>
           <span className="q-welcome-code-row">
             <code className="q-mono">{prompt.user_code}</code>
-            <button
-              type="button"
-              className="q-btn ghost q-harness-copy"
-              aria-label={copied ? t("copied") : t("signIn.copyCode")}
-              title={copied ? t("copied") : t("signIn.copyCode")}
-              onClick={() => {
-                void navigator.clipboard?.writeText(prompt.user_code ?? "").then(
-                  () => setCopied(true),
-                  () => undefined,
-                );
-              }}
-            >
-              {copied ? (
-                <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              ) : (
-                <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              )}
-            </button>
+            <Tip lazy label={copied ? t("copied") : t("signIn.copyCode")}>
+              <button
+                type="button"
+                className="q-btn ghost q-harness-copy"
+                aria-label={copied ? t("copied") : t("signIn.copyCode")}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(prompt.user_code ?? "").then(
+                    () => setCopied(true),
+                    () => undefined,
+                  );
+                }}
+              >
+                {copied ? (
+                  <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                ) : (
+                  <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                )}
+              </button>
+            </Tip>
           </span>
         </div>
       ) : null}

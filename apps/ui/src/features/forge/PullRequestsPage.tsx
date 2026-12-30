@@ -53,7 +53,7 @@ import {
   SkeletonText,
 } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
-import { Tip } from "@/components/ui/tooltip";
+import { HeldButton, Tip } from "@/components/ui/tooltip";
 import { PrActions } from "@/features/forge/actions/PrActions";
 import { hasNoActions, PANEL_ACTIONS } from "@/features/forge/actions/plan";
 import { PrArtifacts } from "@/features/forge/artifacts";
@@ -1480,15 +1480,14 @@ function OpenPrButton({
 
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? undefined : close())}>
-      <button
-        type="button"
+      <HeldButton
         className="q-btn secondary"
-        disabled={refused !== null || !first || !mayOpen(first.workspace_path)}
-        title={refused ?? undefined}
+        disabled={!first || !mayOpen(first.workspace_path)}
+        reason={refused}
         onClick={start}
       >
         <GitPullRequestIcon className="q-icon s14" aria-hidden /> {t("open.button")}
-      </button>
+      </HeldButton>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t("open.title", { branch: head?.branch ?? "" })}</DialogTitle>

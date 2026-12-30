@@ -515,6 +515,9 @@ function Breakdown({
                 byModel &&
                 overrides !== undefined &&
                 (members ?? [group.key]).some((model) => Object.hasOwn(overrides, model));
+              const pricesLabel = members
+                ? t("merge.pricesFor", { row: group.key })
+                : t("prices.editFor", { model: group.key });
               return (
                 <tr key={group.key} className="hov">
                   <td>
@@ -532,24 +535,17 @@ function Breakdown({
                   </td>
                   <td className="r num" data-label={t("breakdown.cost")}>
                     {groupBy === "model" && editRow && priceable(group.key) ? (
-                      <button
-                        type="button"
-                        className={cn("q-usage-cost", group.totals.cost_micros <= 0 && "q-faint")}
-                        aria-label={
-                          members
-                            ? t("merge.pricesFor", { row: group.key })
-                            : t("prices.editFor", { model: group.key })
-                        }
-                        title={
-                          members
-                            ? t("merge.pricesFor", { row: group.key })
-                            : t("prices.editFor", { model: group.key })
-                        }
-                        // Prices stay per model, so a merged row opens them all.
-                        onClick={() => editRow(members ? null : group.key)}
-                      >
-                        {formatCost(group.totals.cost_micros)}
-                      </button>
+                      <Tip lazy label={pricesLabel}>
+                        <button
+                          type="button"
+                          className={cn("q-usage-cost", group.totals.cost_micros <= 0 && "q-faint")}
+                          aria-label={pricesLabel}
+                          // Prices stay per model, so a merged row opens them all.
+                          onClick={() => editRow(members ? null : group.key)}
+                        >
+                          {formatCost(group.totals.cost_micros)}
+                        </button>
+                      </Tip>
                     ) : (
                       <span className={cn(group.totals.cost_micros <= 0 && "q-faint")}>
                         {formatCost(group.totals.cost_micros)}

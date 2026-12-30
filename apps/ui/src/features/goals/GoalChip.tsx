@@ -9,6 +9,7 @@ import { CheckIcon, GoalIcon, PauseIcon, PlayIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { Tip } from "@/components/ui/tooltip";
 import type { GoalCommand, ThreadGoal, ThreadId } from "@/gen";
 import { goalCanPause, goalHaltLabel, goalStateLabel, sendGoalCommand } from "./goals";
 
@@ -69,39 +70,42 @@ export function GoalChip({
       {why ? <span className="why">{why}</span> : null}
       {turns ? <span className="turns">{turns}</span> : null}
       {pausable && goal.status === "active" ? (
-        <button
-          type="button"
-          className="q-ibtn q-goal-btn"
-          disabled={off}
-          onClick={() => void run({ kind: "pause" })}
-          aria-label={t("goal.pause")}
-          title={t("goal.pause")}
-        >
-          <PauseIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        </button>
+        <Tip lazy label={t("goal.pause")}>
+          <button
+            type="button"
+            className="q-ibtn q-goal-btn"
+            disabled={off}
+            onClick={() => void run({ kind: "pause" })}
+            aria-label={t("goal.pause")}
+          >
+            <PauseIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
       ) : null}
       {pausable && (goal.status === "paused" || goal.status === "stopped") ? (
+        <Tip lazy label={t("goal.resume")}>
+          <button
+            type="button"
+            className="q-ibtn q-goal-btn"
+            disabled={off}
+            onClick={() => void run({ kind: "resume" })}
+            aria-label={t("goal.resume")}
+          >
+            <PlayIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
+      ) : null}
+      <Tip lazy label={t("goal.clear")}>
         <button
           type="button"
           className="q-ibtn q-goal-btn"
           disabled={off}
-          onClick={() => void run({ kind: "resume" })}
-          aria-label={t("goal.resume")}
-          title={t("goal.resume")}
+          onClick={() => void run({ kind: "clear" })}
+          aria-label={t("goal.clear")}
         >
-          <PlayIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         </button>
-      ) : null}
-      <button
-        type="button"
-        className="q-ibtn q-goal-btn"
-        disabled={off}
-        onClick={() => void run({ kind: "clear" })}
-        aria-label={t("goal.clear")}
-        title={t("goal.clear")}
-      >
-        <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-      </button>
+      </Tip>
     </section>
   );
 }

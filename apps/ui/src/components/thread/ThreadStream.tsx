@@ -9,6 +9,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useTranslation } from "react-i18next";
 
 import { SwapLabel } from "@/components/common/SwapLabel";
+import { Tip } from "@/components/ui/tooltip";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { TimelineNav } from "@/features/timeline/TimelineNav";
 import { type TimelinePlace, TimelineReader } from "@/features/timeline/timeline";
@@ -102,15 +103,16 @@ export function PendingTurn({ threadId, message }: { threadId: string; message: 
           <span className={uncertain ? undefined : "q-unsent"}>
             {uncertain ? tc("queue.maybeDelivered") : t("stream.notSent")}
           </span>
-          <button
-            type="button"
-            className="q-btn ghost q-edit-here"
-            onClick={() => retryUnsentMessage(threadId, message.id)}
-            title={uncertain ? tc("queue.sendAgainTitle") : undefined}
-          >
-            <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            <SwapLabel labels={[t("stream.retry"), tc("queue.sendAgain")]} on={uncertain} />
-          </button>
+          <Tip lazy label={tc("queue.sendAgainTitle")} disabled={!uncertain}>
+            <button
+              type="button"
+              className="q-btn ghost q-edit-here"
+              onClick={() => retryUnsentMessage(threadId, message.id)}
+            >
+              <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              <SwapLabel labels={[t("stream.retry"), tc("queue.sendAgain")]} on={uncertain} />
+            </button>
+          </Tip>
           <button
             type="button"
             className="q-btn ghost q-edit-here"

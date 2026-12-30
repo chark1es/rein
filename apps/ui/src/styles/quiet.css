@@ -2012,7 +2012,7 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   color: var(--fg-3);
   text-align: left;
 }
-.q-fork-link span {
+.q-fork-link bdi {
   color: var(--fg-2);
 }
 @media (hover: hover) {
@@ -3112,6 +3112,18 @@ textarea.q-ask-q-in {
 }
 .q-send[disabled] {
   cursor: not-allowed;
+}
+/* Around a button whose tip is wanted most while it is disabled (SpotTip): some
+   browsers give a disabled button no pointer, so the spot takes it instead. */
+.q-tip-spot {
+  display: inline-flex;
+  flex: none;
+}
+.q-tip-spot:has(> :disabled) {
+  cursor: not-allowed;
+}
+.q-tip-spot > :disabled {
+  pointer-events: none;
 }
 /* Stop takes Send's place while a turn runs: a filled disc with a solid
    square, like T3 Code's, so it never reads as a disabled Send. */

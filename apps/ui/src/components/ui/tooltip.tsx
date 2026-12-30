@@ -54,20 +54,116 @@ type TipProps = {
   side?: React.ComponentProps<typeof TooltipContentPrimitive>["side"];
   /** Whether the tooltip names the control or only adds to its own name. */
   type?: "label" | "description";
-  disabled?: boolean;
+  disabled?: boolean | undefined;
+  /**
+   * Mounted only while it shows: for a control that repeats down a list, or whose
+   * own words are the tip's. It needs a name of its own. A screen reader hears a
+   * tip in plain words all the same, when it says more than the name.
+   */
+  lazy?: boolean;
+  /** With `lazy`: the tip only repeats, uncut, what the control already reads. */
+  silent?: boolean;
   /** The control. It keeps its own element, props and children. */
   children: React.ReactElement;
 };
 
 /** A tooltip on an existing control, with its shortcut when it has one. */
-function Tip({ label, command, keys, side = "bottom", type, disabled, children }: TipProps) {
+function Tip({
+  label,
+  command,
+  keys,
+  side = "bottom",
+  type,
+  disabled,
+  lazy = false,
+  silent = false,
+  children,
+}: TipProps) {
+  const [open, setOpen] = React.useState(false);
+  const own = children.props as { "aria-label"?: string; "aria-description"?: string };
+  const said =
+    lazy && !silent && !disabled && typeof label === "string" && !own["aria-label"]?.includes(label)
+      ? (own["aria-description"] ?? label)
+      : undefined;
   return (
-    <Tooltip {...(type ? { type } : {})} {...(disabled ? { disabled } : {})}>
-      <TooltipTrigger render={children} />
-      <TooltipContent side={side}>
-        <span className="min-w-0">{label}</span>
-        {command ? <ShortcutCaps command={command} /> : keys ? <KeyCaps value={keys} /> : null}
-      </TooltipContent>
+    <Tooltip
+      {...(type ? { type } : lazy ? { type: "description" as const } : {})}
+      {...(disabled ? { disabled } : {})}
+      {...(lazy ? { onOpenChange: setOpen } : {})}
+    >
+      <TooltipTrigger render={children} {...(said ? { "aria-description": said } : {})} />
+      {!lazy || open ? (
+        <TooltipContent side={side}>
+          <span className="min-w-0">{label}</span>
+          {command ? <ShortcutCaps command={command} /> : keys ? <KeyCaps value={keys} /> : null}
+        </TooltipContent>
+      ) : null}
+    </Tooltip>
+  );
+}
+
+/**
+ * A button that says why it does nothing now. With a `reason` it is
+ * `aria-disabled` and ignores presses: a natively disabled button takes no focus
+ * and, in some browsers, no pointer, so nobody would find the reason. Without one
+ * it is an ordinary button, with `tip` for what it does.
+ */
+function HeldButton({
+  reason,
+  tip,
+  command,
+  side,
+  disabled,
+  onClick,
+  ...props
+}: React.ComponentProps<"button"> & {
+  reason: string | null;
+  tip?: string | undefined;
+  command?: CommandId | undefined;
+  side?: TipProps["side"];
+}) {
+  const held = reason !== null;
+  return (
+    <Tip
+      lazy
+      label={reason ?? tip}
+      command={held ? undefined : command}
+      disabled={!held && !tip}
+      {...(side ? { side } : {})}
+    >
+      <button
+        type="button"
+        {...props}
+        disabled={!held && disabled}
+        aria-disabled={held || undefined}
+        onClick={(event) => {
+          if (held) event.preventDefault();
+          else onClick?.(event);
+        }}
+      />
+    </Tip>
+  );
+}
+
+/**
+ * A tooltip on a button that is natively disabled much of the time and still has
+ * something to say then (Send, off until there is something to send). The spot
+ * around it takes the pointer; the button keeps its own description.
+ */
+function SpotTip({
+  label,
+  side = "top",
+  children,
+}: {
+  label: string | null;
+  side?: TipProps["side"];
+  children: React.ReactElement;
+}) {
+  const [open, setOpen] = React.useState(false);
+  return (
+    <Tooltip type="description" onOpenChange={setOpen} {...(label ? {} : { disabled: true })}>
+      <TooltipTrigger render={<span className="q-tip-spot" />}>{children}</TooltipTrigger>
+      {open && label ? <TooltipContent side={side}>{label}</TooltipContent> : null}
     </Tooltip>
   );
 }
@@ -144,6 +240,8 @@ function CollapsedLabelTip({
 
 export {
   CollapsedLabelTip,
+  HeldButton,
+  SpotTip,
   Tip,
   type TipProps,
   Tooltip,

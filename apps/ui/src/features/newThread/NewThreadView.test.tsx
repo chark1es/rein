@@ -432,7 +432,7 @@ function modelValue(): string {
 
 /** The harness (or agent) the draft will start on, as the trigger names it. */
 function providerShown(): string {
-  return modelTrigger().getAttribute("title")?.split(" · ")[0] ?? "";
+  return modelTrigger().getAttribute("aria-description")?.split(" · ")[0] ?? "";
 }
 
 /** The open model panel, or null. */
@@ -1139,7 +1139,7 @@ describe("NewThreadView drafts", () => {
     fireEvent.change(textarea(), { target: { value: "build it" } });
     const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
     expect(start.disabled).toBe(true);
-    expect(start.title).toBe("Install a harness to start a thread.");
+    expect(start.getAttribute("aria-description")).toBe("Install a harness to start a thread.");
     // Nothing to choose: the picker says why and does not open.
     expect(modelTrigger().textContent).toContain("No harness detected");
     expect((modelTrigger() as HTMLButtonElement).disabled).toBe(true);
@@ -1156,7 +1156,7 @@ describe("NewThreadView drafts", () => {
     fireEvent.change(textarea(), { target: { value: "build it" } });
     const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
     expect(start.disabled).toBe(true);
-    expect(start.title).toBe("Detecting harnesses…");
+    expect(start.getAttribute("aria-description")).toBe("Detecting harnesses…");
     // The picker shows a skeleton, not words, while the harnesses are read.
     expect(document.querySelector("[data-model-selector-loading]")).not.toBeNull();
     expect(modelTrigger().textContent).not.toContain("Detecting");
@@ -1178,7 +1178,7 @@ describe("NewThreadView drafts", () => {
     fireEvent.change(textarea(), { target: { value: "build it" } });
     const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
     expect(start.disabled).toBe(true);
-    expect(start.title).toBe("Detecting harnesses…");
+    expect(start.getAttribute("aria-description")).toBe("Detecting harnesses…");
     expect(document.querySelector("[data-model-selector-loading]")).not.toBeNull();
     expect(modelTrigger().textContent).not.toContain("No harness detected");
 
@@ -2631,7 +2631,7 @@ describe("NewThreadView drafts", () => {
     expect(modelValue()).toBe("");
     const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
     expect(start.disabled).toBe(true);
-    expect(start.title).toBe("Choose a model first.");
+    expect(start.getAttribute("aria-description")).toBe("Choose a model first.");
 
     await chooseModel("my-model");
     await waitFor(() => expect(start.disabled).toBe(false));
@@ -3506,7 +3506,7 @@ describe("NewThreadView drafts", () => {
     fireEvent.change(textarea(), { target: { value: "build it" } });
     const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
     expect(start.disabled).toBe(true);
-    expect(start.title).toBe("Choose a project first.");
+    expect(start.getAttribute("aria-description")).toBe("Choose a project first.");
   });
 
   it("puts the cursor in the task box once the chooser has closed", async () => {

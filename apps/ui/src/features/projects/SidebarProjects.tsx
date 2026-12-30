@@ -194,42 +194,43 @@ export function ProjectGroupSection({
             }}
           />
         ) : (
-          <button
-            type="button"
-            className="q-pg-tog"
-            aria-expanded={!closed}
-            title={group.chat ? undefined : folder}
-            onClick={() => toggleProject(group.key)}
-          >
-            {group.chat ? (
-              <span className="q-pmono" aria-hidden="true">
-                <MessageSquareDashedIcon className="q-icon s12" strokeWidth={1.5} />
-              </span>
-            ) : (
-              <span className="q-pmono" aria-hidden="true">
-                {monogram(group.name)}
-              </span>
-            )}
-            <span className="nm">{group.name}</span>
-            {groupColors.length > 0 ? (
-              <span className="q-pg-mcs">
-                {groupColors.map((color) => (
-                  <MachineMark key={color} color={color} />
-                ))}
-              </span>
-            ) : null}
-            <span className="hn">{hostName}</span>
-            <span className="grow" />
-            {closed ? (
-              <>
-                {you ? (
-                  <span className="q-dot you" role="img" aria-label={t("projects.needsYou")} />
-                ) : null}
-                <span className="ct q-num">{formatNumber(group.threads.length)}</span>
-              </>
-            ) : null}
-            <ChevronDownIcon className="q-icon s14 chev" strokeWidth={1.5} aria-hidden />
-          </button>
+          <Tip lazy label={folder} disabled={group.chat}>
+            <button
+              type="button"
+              className="q-pg-tog"
+              aria-expanded={!closed}
+              onClick={() => toggleProject(group.key)}
+            >
+              {group.chat ? (
+                <span className="q-pmono" aria-hidden="true">
+                  <MessageSquareDashedIcon className="q-icon s12" strokeWidth={1.5} />
+                </span>
+              ) : (
+                <span className="q-pmono" aria-hidden="true">
+                  {monogram(group.name)}
+                </span>
+              )}
+              <span className="nm">{group.name}</span>
+              {groupColors.length > 0 ? (
+                <span className="q-pg-mcs">
+                  {groupColors.map((color) => (
+                    <MachineMark key={color} color={color} />
+                  ))}
+                </span>
+              ) : null}
+              <span className="hn">{hostName}</span>
+              <span className="grow" />
+              {closed ? (
+                <>
+                  {you ? (
+                    <span className="q-dot you" role="img" aria-label={t("projects.needsYou")} />
+                  ) : null}
+                  <span className="ct q-num">{formatNumber(group.threads.length)}</span>
+                </>
+              ) : null}
+              <ChevronDownIcon className="q-icon s14 chev" strokeWidth={1.5} aria-hidden />
+            </button>
+          </Tip>
         )}
         {renaming ? null : (
           <>

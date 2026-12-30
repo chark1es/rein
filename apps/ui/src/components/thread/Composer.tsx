@@ -25,6 +25,7 @@ import { useTranslation } from "react-i18next";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { KeyCaps, TAB } from "@/components/ui/kbd";
 import { Menu, MenuContent, MenuContextTrigger, MenuItem } from "@/components/ui/menu";
+import { HeldButton, SpotTip, Tip } from "@/components/ui/tooltip";
 import { AttachMenu, offersCamera } from "@/features/attachments/AttachMenu";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import {
@@ -112,7 +113,7 @@ import {
 } from "@/lib/drafts";
 import { harnessLabel } from "@/lib/entities";
 import { formatList, useActiveLocale } from "@/lib/i18n";
-import { chordFromEvent, matchCommand, useShortcutTitle } from "@/lib/keybindings";
+import { chordFromEvent, matchCommand } from "@/lib/keybindings";
 import { openPhonePanel } from "@/lib/phonePanels";
 import {
   isOccupied,
@@ -1579,31 +1580,29 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // focus from the box, so a click lands the words where the caret is.
   const suggestionButton =
     suggestion.text !== null ? (
-      <button
-        type="button"
-        className={isPhone ? "q-suggest-use" : "q-suggest-tab"}
-        tabIndex={-1}
-        onPointerDown={(event) => event.preventDefault()}
-        onClick={() => acceptSuggestion()}
-        aria-label={isPhone ? undefined : t("suggestion.use")}
-        title={isPhone ? undefined : t("suggestion.useTitle")}
-      >
-        {isPhone ? (
-          <span className="truncate">{t("suggestion.use")}</span>
-        ) : (
-          <span aria-hidden>
-            <KeyCaps value={TAB} />
-          </span>
-        )}
-      </button>
+      <Tip lazy side="top" disabled={isPhone} label={t("suggestion.useTitle")}>
+        <button
+          type="button"
+          className={isPhone ? "q-suggest-use" : "q-suggest-tab"}
+          tabIndex={-1}
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={() => acceptSuggestion()}
+          aria-label={isPhone ? undefined : t("suggestion.use")}
+        >
+          {isPhone ? (
+            <span className="truncate">{t("suggestion.use")}</span>
+          ) : (
+            <span aria-hidden>
+              <KeyCaps value={TAB} />
+            </span>
+          )}
+        </button>
+      </Tip>
     ) : null;
 
   // The button does what the chord does in an empty box: bring back the
   // newest. With text in the box the chord stashes instead, so the button
   // waits until the box is empty.
-  const stashTitle = useShortcutTitle(t("stash.restoreTitle"), "composer.stash");
-  const attachTitle = useShortcutTitle(t("attach.label"), "composer.attach");
-  const stopTitle = useShortcutTitle(t("thread:header.stop"), "turn.interrupt");
   const boxOccupied = isOccupied({ text, attachments: attachments.tasks, references });
   const stashLabels = [
     t("stash.stashed"),
@@ -1611,17 +1610,18 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   ];
   const stashButton =
     stashes.length > 0 && !editing ? (
-      <button
-        type="button"
-        className="q-stash"
-        onClick={toggleStash}
-        disabled={boxOccupied}
-        title={stashTitle}
-        aria-label={t("stash.restoreTitle")}
-      >
-        <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        <SwapLabel labels={stashLabels} on={stashes.length > 1} />
-      </button>
+      <Tip lazy side="top" label={t("stash.restoreTitle")} command="composer.stash">
+        <button
+          type="button"
+          className="q-stash"
+          onClick={toggleStash}
+          disabled={boxOccupied}
+          aria-label={t("stash.restoreTitle")}
+        >
+          <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          <SwapLabel labels={stashLabels} on={stashes.length > 1} />
+        </button>
+      </Tip>
     ) : null;
   // A phone has no chord and no hover: the button is a tap target beside the
   // suggestion's, above the box. With something in the box a tap says what it
@@ -1716,26 +1716,26 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // other of queue and steer, the way the opposite chord does on a keyboard.
   const offersChoice =
     isPhone && running && canSteer && reachable && canSend && !editing && goalAction === null;
-  const sendButton = (
+  // What the button does, or why it cannot yet.
+  const sendTitle = editing
+    ? (heldReason ?? t("send.saveTitle"))
+    : (attachments.sendBlockedReason ??
+      (waitingForUploads ? t("send.waiting") : null) ??
+      disabledReason ??
+      goalTitle ??
+      (defaultAction === "steer"
+        ? t(restart ? "queue.restart" : "send.steerTitle")
+        : running
+          ? t("send.queueTitle")
+          : t("send.sendTitle")));
+  const sendAction = (
     <button
       type="button"
       className={cn("q-send", canSend && "ready")}
       disabled={!canSend}
       aria-describedby={offersChoice ? choiceHoldId : undefined}
       onClick={() => void (editing ? saveEdit() : submit())}
-      title={
-        editing
-          ? (heldReason ?? t("send.saveTitle"))
-          : (attachments.sendBlockedReason ??
-            (waitingForUploads ? t("send.waiting") : null) ??
-            disabledReason ??
-            goalTitle ??
-            (defaultAction === "steer"
-              ? t(restart ? "queue.restart" : "send.steerTitle")
-              : running
-                ? t("send.queueTitle")
-                : t("send.sendTitle")))
-      }
+      aria-description={sendTitle}
       aria-label={
         editing ? t("send.saveLabel") : goalAction ? (goalTitle ?? "") : t("send.sendLabel")
       }
@@ -1754,6 +1754,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       )}
     </button>
   );
+
+  const sendButton = isPhone ? sendAction : <SpotTip label={sendTitle}>{sendAction}</SpotTip>;
 
   const goalChip = summary.goal ? (
     <GoalChip
@@ -1782,16 +1784,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         {t("common:cancel")}
       </button>
-      <button
-        type="button"
+      <HeldButton
         className="q-btn ghost"
         disabled={!sendable || editSaving}
-        title={heldReason ?? undefined}
+        reason={heldReason}
+        side="top"
         onClick={() => void saveEdit()}
       >
         <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         {t("common:save")}
-      </button>
+      </HeldButton>
     </div>
   ) : null;
 
@@ -1835,19 +1837,25 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     !hasContent && !editing && stopNow && canStopTurn(summary, { stale, hostOnline });
   const stopLabel = stopping ? t("thread:header.stopping") : t("thread:header.stop");
   const stopButton = showStop ? (
-    <button
-      type="button"
-      className="q-send q-stop"
-      // Like T3: the click leaves the caret in the box, so typing goes on.
-      onPointerDown={(event) => event.preventDefault()}
-      disabled={stopping}
-      onClick={() => void interruptThread(summary.thread_id)}
-      aria-label={stopLabel}
-      title={isPhone || stopping ? stopLabel : stopTitle}
-      data-action="stop"
+    <Tip
+      lazy
+      side="top"
+      label={stopLabel}
+      command={isPhone || stopping ? undefined : "turn.interrupt"}
     >
-      <SquareIcon className="q-icon q-stop-icon" strokeWidth={2} aria-hidden />
-    </button>
+      <button
+        type="button"
+        className="q-send q-stop"
+        // Like T3: the click leaves the caret in the box, so typing goes on.
+        onPointerDown={(event) => event.preventDefault()}
+        disabled={stopping}
+        onClick={() => void interruptThread(summary.thread_id)}
+        aria-label={stopLabel}
+        data-action="stop"
+      >
+        <SquareIcon className="q-icon q-stop-icon" strokeWidth={2} aria-hidden />
+      </button>
+    </Tip>
   ) : null;
 
   // The draft's files, not a queued message's: they wait with its text.
@@ -1958,16 +1966,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
                 <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
               </AttachMenu>
             ) : (
-              <button
-                type="button"
-                disabled={!canAttach}
+              <HeldButton
                 onClick={attachments.openPicker}
                 aria-label={t("attach.label")}
-                title={attachReason ?? t("attach.label")}
+                reason={attachReason}
+                tip={t("attach.label")}
+                side="top"
                 className="q-ibtn q-ph-plus"
               >
                 <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-              </button>
+              </HeldButton>
             )}
             {/* Rein's own: the prompt rewrite has no room in the one row. */}
             {phoneExpanded ? <span className="q-ph-enhance">{enhanceButton}</span> : null}
@@ -2050,27 +2058,29 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </AttachMenu>
           ) : (
-            <button
-              type="button"
-              disabled={!canAttach}
+            <HeldButton
               onClick={attachments.openPicker}
               aria-label={t("attach.label")}
-              title={attachReason ?? attachTitle}
+              reason={attachReason}
+              tip={t("attach.label")}
+              command="composer.attach"
+              side="top"
               className="q-ibtn"
             >
               <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-            </button>
+            </HeldButton>
           )}
-          <button
-            type="button"
-            disabled={!reachable}
-            onClick={editor.insertMention}
-            aria-label={t("mention")}
-            title={t("mention")}
-            className="q-ibtn"
-          >
-            <AtSignIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-          </button>
+          <Tip lazy side="top" label={t("mention")}>
+            <button
+              type="button"
+              disabled={!reachable}
+              onClick={editor.insertMention}
+              aria-label={t("mention")}
+              className="q-ibtn"
+            >
+              <AtSignIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            </button>
+          </Tip>
           <DictationButton
             scope={`${summary.host}/${summary.thread_id}`}
             draft={editing?.messageId ?? null}

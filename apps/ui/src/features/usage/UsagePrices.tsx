@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
+import { Tip } from "@/components/ui/tooltip";
 import type { ModelPriceOverride, UsagePrices } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { trimModelId } from "@/lib/model-id";
@@ -481,45 +482,49 @@ export function UsagePricesDialog({
                             ))
                           )}
                           <td className="q-price-act">
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              disabled={!editable || saving}
-                              aria-label={
-                                row.isNew
-                                  ? t("prices.discardRow", { model: name })
-                                  : row.removed
-                                    ? t("prices.undoReset", { model: name })
-                                    : t("prices.reset", { model: name })
-                              }
-                              title={
+                            <Tip
+                              lazy
+                              label={
                                 row.isNew
                                   ? t("prices.discardRowShort")
                                   : row.removed
                                     ? t("prices.undoResetShort")
                                     : t("prices.resetShort")
                               }
-                              onClick={() => {
-                                if (row.isNew) {
-                                  setRows((current) =>
-                                    current.filter((item) => item.id !== row.id),
-                                  );
-                                } else {
-                                  update(row.id, (current) => ({
-                                    ...current,
-                                    removed: !current.removed,
-                                  }));
-                                }
-                              }}
                             >
-                              {row.isNew ? (
-                                <XIcon aria-hidden />
-                              ) : row.removed ? (
-                                <Undo2Icon aria-hidden />
-                              ) : (
-                                <RotateCcwIcon aria-hidden />
-                              )}
-                            </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                disabled={!editable || saving}
+                                aria-label={
+                                  row.isNew
+                                    ? t("prices.discardRow", { model: name })
+                                    : row.removed
+                                      ? t("prices.undoReset", { model: name })
+                                      : t("prices.reset", { model: name })
+                                }
+                                onClick={() => {
+                                  if (row.isNew) {
+                                    setRows((current) =>
+                                      current.filter((item) => item.id !== row.id),
+                                    );
+                                  } else {
+                                    update(row.id, (current) => ({
+                                      ...current,
+                                      removed: !current.removed,
+                                    }));
+                                  }
+                                }}
+                              >
+                                {row.isNew ? (
+                                  <XIcon aria-hidden />
+                                ) : row.removed ? (
+                                  <Undo2Icon aria-hidden />
+                                ) : (
+                                  <RotateCcwIcon aria-hidden />
+                                )}
+                              </Button>
+                            </Tip>
                           </td>
                         </tr>
                       );

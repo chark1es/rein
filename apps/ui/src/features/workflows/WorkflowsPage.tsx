@@ -29,6 +29,7 @@ import { PhoneBackButton, PhoneLargeTitle, PhoneSettingsBack } from "@/component
 import { Markdown } from "@/components/thread/Markdown";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { Tip } from "@/components/ui/tooltip";
 import { describeSchedule } from "@/features/schedules/scheduleForm";
 import type {
   ProtoError,
@@ -1003,25 +1004,26 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
                 </button>
               ) : null}
               {summary.subject ? (
-                <button
-                  type="button"
-                  className="q-wf-link"
-                  title={t("filter.showSame")}
-                  onClick={() => show({ tags: [], subject: summary.subject ?? null })}
-                >
-                  {summary.subject}
-                </button>
+                <Tip lazy label={t("filter.showSame")}>
+                  <button
+                    type="button"
+                    className="q-wf-link"
+                    onClick={() => show({ tags: [], subject: summary.subject ?? null })}
+                  >
+                    {summary.subject}
+                  </button>
+                </Tip>
               ) : null}
               {summary.tags?.map((tag) => (
-                <button
-                  key={tag}
-                  type="button"
-                  className="q-wf-link"
-                  title={t("filter.showSame")}
-                  onClick={() => show({ tags: [tag], subject: null })}
-                >
-                  #{tag}
-                </button>
+                <Tip lazy key={tag} label={t("filter.showSame")}>
+                  <button
+                    type="button"
+                    className="q-wf-link"
+                    onClick={() => show({ tags: [tag], subject: null })}
+                  >
+                    #{tag}
+                  </button>
+                </Tip>
               ))}
             </div>
           ) : null}

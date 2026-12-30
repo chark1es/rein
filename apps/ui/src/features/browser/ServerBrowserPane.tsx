@@ -220,32 +220,33 @@ export function ServerBrowserPane({
             const Icon = item.owner === "agent" ? BotIcon : item.profile ? UserRoundIcon : null;
             return (
               <div key={item.id} className={cn("q-bw-tab", item === tab && "on")}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={item === tab}
-                  className="q-bw-tab-b"
-                  title={item.url}
-                  onClick={() => {
-                    setBlank(false);
-                    setEditing(false);
-                    setRefused(null);
-                    setPicked(item.id);
-                  }}
-                >
-                  {Icon ? (
-                    <Icon
-                      className="q-icon s12 q-faint"
-                      strokeWidth={1.5}
-                      aria-label={
-                        item.owner === "agent"
-                          ? t("browser:agentTab")
-                          : (profileName(item.profile) ?? undefined)
-                      }
-                    />
-                  ) : null}
-                  <span className="q-bw-tab-t">{label(item)}</span>
-                </button>
+                <Tip lazy side="top" label={item.url}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={item === tab}
+                    className="q-bw-tab-b"
+                    onClick={() => {
+                      setBlank(false);
+                      setEditing(false);
+                      setRefused(null);
+                      setPicked(item.id);
+                    }}
+                  >
+                    {Icon ? (
+                      <Icon
+                        className="q-icon s12 q-faint"
+                        strokeWidth={1.5}
+                        aria-label={
+                          item.owner === "agent"
+                            ? t("browser:agentTab")
+                            : (profileName(item.profile) ?? undefined)
+                        }
+                      />
+                    ) : null}
+                    <span className="q-bw-tab-t">{label(item)}</span>
+                  </button>
+                </Tip>
                 <button
                   type="button"
                   className="q-bw-tab-x"

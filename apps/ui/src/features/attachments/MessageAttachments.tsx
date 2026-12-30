@@ -109,30 +109,31 @@ function Thumbnail({ attachment, onOpen }: { attachment: Attachment; onOpen: () 
   }
 
   return (
-    <button
-      type="button"
-      onClick={onOpen}
-      aria-label={t("attachments.open", { name: attachment.name })}
-      title={`${attachment.name} · ${formatBytes(attachment.size)}`}
-      className="group relative aspect-[4/3] min-h-24 w-full overflow-hidden rounded-lg border border-line bg-bg-side focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
-    >
-      {loading || !url ? (
-        // The image's own frame, filled after the shared 180 ms wait.
-        <span className="q-skel-wait absolute inset-0" aria-hidden>
-          <Skeleton shape="block" className="size-full rounded-none" />
+    <Tip lazy label={`${attachment.name} · ${formatBytes(attachment.size)}`}>
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-label={t("attachments.open", { name: attachment.name })}
+        className="group relative aspect-[4/3] min-h-24 w-full overflow-hidden rounded-lg border border-line bg-bg-side focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
+      >
+        {loading || !url ? (
+          // The image's own frame, filled after the shared 180 ms wait.
+          <span className="q-skel-wait absolute inset-0" aria-hidden>
+            <Skeleton shape="block" className="size-full rounded-none" />
+          </span>
+        ) : (
+          <img
+            src={url}
+            alt={attachment.name}
+            loading="lazy"
+            className="size-full object-cover transition-transform duration-popup ease-enter group-hover:scale-[1.015]"
+          />
+        )}
+        <span className="absolute inset-x-0 bottom-0 truncate border-t border-line bg-bg-raised px-2 py-1 text-start text-small text-fg">
+          {attachment.name}
         </span>
-      ) : (
-        <img
-          src={url}
-          alt={attachment.name}
-          loading="lazy"
-          className="size-full object-cover transition-transform duration-popup ease-enter group-hover:scale-[1.015]"
-        />
-      )}
-      <span className="absolute inset-x-0 bottom-0 truncate border-t border-line bg-bg-raised px-2 py-1 text-start text-small text-fg">
-        {attachment.name}
-      </span>
-    </button>
+      </button>
+    </Tip>
   );
 }
 

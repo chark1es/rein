@@ -209,7 +209,9 @@ function SubagentNode({
           <span className="gl">{rowGlyph(row)}</span>
           <span className="bd">
             <span className="t">
-              <span title={row.title}>{row.title}</span>
+              <span dir="auto" title={row.title}>
+                {row.title}
+              </span>
               <span className="q-faint q-num" style={{ fontSize: 12 }}>
                 {elapsedLabel(row, now)}
               </span>
@@ -760,7 +762,9 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
                 </span>
                 <div className="bd">
                   <div className="t">
-                    <span title={thread.title}>{thread.title}</span>
+                    <span dir="auto" title={thread.title}>
+                      {thread.title}
+                    </span>
                     <span className="q-faint q-num" style={{ fontSize: 12 }}>
                       {t("subagents.parent")}
                     </span>

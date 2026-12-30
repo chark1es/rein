@@ -1315,9 +1315,8 @@ describe("Composer drafts and history", () => {
 
     // The box takes text, and files that wait for the daemon.
     expect(input.disabled).toBe(false);
-    expect(screen.getByRole("button", { name: "Attach files" }).hasAttribute("disabled")).toBe(
-      false,
-    );
+    const attach = screen.getByRole("button", { name: "Attach files" });
+    expect(attach.hasAttribute("disabled") || attach.hasAttribute("aria-disabled")).toBe(false);
     fireEvent.change(input, { target: { value: "written on the train" } });
     fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
 
@@ -2257,7 +2256,7 @@ describe("Composer @ file picker", () => {
     const mention = screen.getByRole("button", {
       name: "Mention a file, thread, project or model",
     });
-    expect(attach.hasAttribute("disabled")).toBe(false);
+    expect(attach.hasAttribute("disabled") || attach.hasAttribute("aria-disabled")).toBe(false);
     expect(mention.hasAttribute("disabled")).toBe(true);
     expect(attach.getAttribute("title")).toBeTruthy();
     expect(mention.getAttribute("title")).toBe("Mention a file, thread, project or model");
@@ -3341,9 +3340,10 @@ describe("follow-up behaviour and queued messages", () => {
 
     expect(screen.queryByText("draft-file.txt")).toBeNull();
     expect(screen.getByText(/Keeps its file: wrong\.png/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Attach files" }).hasAttribute("disabled")).toBe(
-      true,
-    );
+    const attach = screen.getByRole("button", { name: "Attach files" });
+    // Not natively disabled, so its tip can say why.
+    expect(attach.getAttribute("aria-disabled")).toBe("true");
+    expect(attach.getAttribute("aria-description")).toBeTruthy();
     const shot = new File(["x"], "image.png", { type: "image/png" });
     fireEvent.paste(input, { clipboardData: { files: [shot], getData: () => "" } });
     const composer = input.closest("fieldset") as HTMLElement;

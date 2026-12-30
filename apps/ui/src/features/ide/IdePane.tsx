@@ -683,7 +683,9 @@ export function IdePane() {
             <Tip label={t("header.backToThread")} command="view.toggle">
               <button type="button" className="q-tchip" onClick={backToThread}>
                 <AgentGlyph glyph={glyph} size={14} />
-                <span className="t">{thread.title}</span>
+                <span className="t" dir="auto">
+                  {thread.title}
+                </span>
                 {thread.needs_attention ? (
                   <span className="s">{t("header.needsApproval")}</span>
                 ) : null}
@@ -712,13 +714,21 @@ export function IdePane() {
         />
 
         <div className="q-ebar">
-          <Tip label={pathCopied ? t("common:copied") : t("workspace.copyPath")}>
+          <Tip
+            lazy
+            label={
+              // The path is cut in a narrow pane.
+              <span className="grid gap-0.5">
+                <span className="q-mono">{shownPath}</span>
+                <span>{pathCopied ? t("common:copied") : t("workspace.copyPath")}</span>
+              </span>
+            }
+          >
             <button
               type="button"
               className="q-mono -mx-1 inline-flex min-w-0 items-center gap-1.5 rounded-sm px-1 text-left transition-colors hover:bg-hover"
               // The bar names what the main area shows: the diff's file while the
               // diff is open (it can outlive its tab), the editor's file otherwise.
-              title={shownPath}
               style={{
                 fontSize: 12,
                 color: "var(--fg)",

@@ -15,31 +15,10 @@ const files = readdirSync(root, { recursive: true, encoding: "utf8" })
   .map((file) => file.replace(/\\/g, "/"))
   .filter((file) => file.endsWith(".tsx") && !file.endsWith(".test.tsx"));
 
-/** Screens with their own round of work. Take one off when it is done; add none. */
+/** Buttons that keep the browser's own, each with its reason. */
 const TITLES_ALLOWED = [
   // One per row of a list with hundreds of models: a tooltip each is not worth it.
   "features/models/ModelSelector.tsx",
-  "components/hosts/",
-  "components/panel/",
-  "components/thread/",
-  "features/attachments/",
-  "features/browser/",
-  "features/forge/",
-  "features/goals/",
-  "features/hostLoad/",
-  "features/ide/",
-  "features/issues/",
-  "features/newThread/",
-  "features/projects/SidebarProjects.tsx",
-  "features/secrets/SecretCard.tsx",
-  "features/terminal/",
-  "features/text-generation/EnhancePromptButton.tsx",
-  "features/threads/ComputerMoveBanner.tsx",
-  "features/usage/AutoResumeCard.tsx",
-  "features/usage/UsagePage.tsx",
-  "features/usage/UsagePrices.tsx",
-  "features/welcome/",
-  "features/workflows/",
 ];
 const ENTER_ALLOWED = [
   // Not a field: Enter presses the focused row, option, swatch or line.
