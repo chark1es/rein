@@ -190,6 +190,8 @@ const kept = createKeptWork<KeptReview>("ide-review", {
   onDiscard: (hostKey, parts) => void changedElsewhere(hostKey, parts, null, { isDiscarded: true }),
   // Without its comment an edit could not come back.
   partOf: ([threadId = "", part, id = ""]) => (part === "edit" ? [threadId, "comment", id] : null),
+  // A comment can wait for a new place in its file alone, which is found again.
+  hasOwnWords: ([, , id = ""]) => writtenHere.has(id),
   // Words that are stored are not only this window's any more: whoever ends the comment
   // has seen them, or leaves it as it is.
   onStored(hostKey, [threadId = "", , id = "", scope = ""], value) {
@@ -696,6 +698,10 @@ export function editReviewComment(id: string, text: string | null): void {
   const { [id]: _before, ...rest } = edits;
   edits = text === null ? rest : { ...rest, [id]: text };
   if (text !== null && text !== commentsNow([{ id }])[0]?.text) writtenHere.add(id);
+  // Given up, and the comment is stored as it is: nothing here is this window's own.
+  if (text === null && isKept({ thread: threadOf(id), parts: ["comment", id] })) {
+    writtenHere.delete(id);
+  }
   keepEdit(id);
   emit();
 }
