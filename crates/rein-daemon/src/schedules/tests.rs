@@ -3944,10 +3944,17 @@ async fn a_once_slot_whose_marker_cannot_be_written_runs_only_after_it_is_durabl
         "the in-memory marker was rolled back"
     );
     assert!(
-        blocked
-            .next_run_at
+        fixture
+            .service
+            .next_due()
+            .await
             .is_some_and(|at| at > fixture.clock.now()),
         "the refused slot is retried on a backoff instead of spinning"
+    );
+
+    assert_eq!(
+        blocked.next_run_at, task.next_run_at,
+        "a backoff cannot rename a slot"
     );
 
     // A restart forgets the refused admission; the slot is still unspent, so it
@@ -4149,6 +4156,7 @@ async fn a_late_skip_does_not_erase_the_busy_thread() {
             Trigger::Webhook,
             fixture.clock.now(),
             AfterRun::Advance,
+            None,
         )
         .await
         .expect("record the late skip");
@@ -4792,4 +4800,248 @@ async fn shutdown_lets_a_run_that_is_starting_record_itself() {
         stored.next_run_at > Some(slot),
         "a restart does not start the same slot again"
     );
+}
+
+async fn reopen_dispatch(f: &Fixture) -> ScheduleService {
+    ScheduleService::open(
+        f.journal.clone(),
+        f.manager.clone(),
+        HostId::new("host_schedule_test"),
+        f.clock.clone(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_unaccepted_once_slot_returns_with_the_same_dispatch_key() {
+    let f = fixture(
+        FakeHarness::new(),
+        Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+    )
+    .await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            once_at_half_past_two(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(chrono::Duration::minutes(12 * 60 + 31));
+    let (_, reservation) = f
+        .service
+        .admit(&task.task_id, Trigger::Scheduled, task.next_run_at)
+        .await
+        .unwrap();
+    let key = reservation.launch.clone();
+    drop(reservation);
+    let restarted = reopen_dispatch(&f).await;
+    let (admitted, reservation) = restarted
+        .admit(&task.task_id, Trigger::Scheduled, task.next_run_at)
+        .await
+        .unwrap();
+    assert_eq!(reservation.launch, key);
+    restarted
+        .execute(
+            reservation,
+            admitted,
+            Trigger::Scheduled,
+            task.prompt.clone(),
+        )
+        .await
+        .unwrap();
+    let again = reopen_dispatch(&f).await;
+    again.run_due_settled().await;
+    assert_eq!(again.runs(&task.task_id).await.unwrap().len(), 1);
+    assert_eq!(f.manager.list_threads(&Default::default()).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_first_recurring_receipt_binds_its_thread_after_a_crash_before_history() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            every_minute(),
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(chrono::Duration::seconds(61));
+    f.service.fail_next_commit();
+    f.service.run_due_settled().await;
+    assert!(f.service.runs(&task.task_id).await.unwrap().is_empty());
+    let restarted = reopen_dispatch(&f).await;
+    let live = restarted.task(&task.task_id).await.unwrap();
+    let id = live.thread_id.unwrap();
+    assert!(live.next_run_at.unwrap() > f.clock.now());
+    restarted.run_due_settled().await;
+    assert_eq!(f.manager.list_threads(&Default::default()).await.len(), 1);
+    let runs = restarted.runs(&task.task_id).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].thread_id.as_ref(), Some(&id));
+    assert!(wait_idle(&f.manager, &id).await);
+    // The next acceptance goes into an existing idle conversation.
+    f.clock.advance(chrono::Duration::seconds(61));
+    restarted.fail_next_commit();
+    restarted.run_due_settled().await;
+    let again = reopen_dispatch(&f).await;
+    assert_eq!(again.runs(&task.task_id).await.unwrap().len(), 2);
+    assert_eq!(again.task(&task.task_id).await.unwrap().thread_id, Some(id));
+}
+
+#[tokio::test]
+async fn a_queued_manual_dispatch_is_recorded_but_never_enqueued_twice_on_reopen() {
+    let (harness, gate) = FakeHarness::new().with_completion_gate();
+    let f = fixture(harness, Arc::new(ManualClock::at(Utc::now()))).await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            every_minute(),
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .unwrap();
+    let id = f
+        .service
+        .run_now(&task.task_id)
+        .await
+        .unwrap()
+        .thread_id
+        .unwrap();
+    f.service.fail_next_commit();
+    assert!(f.service.run_now(&task.task_id).await.is_err());
+    let restarted = reopen_dispatch(&f).await;
+    assert_eq!(f.manager.thread_queue_len(&id).await, Some(1));
+    let runs = restarted.runs(&task.task_id).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].detail.as_deref(), Some(RUN_WAITS));
+    assert_eq!(
+        restarted.task(&task.task_id).await.unwrap().next_run_at,
+        task.next_run_at
+    );
+    gate.release();
+}
+
+#[tokio::test]
+async fn an_accepted_launch_with_a_damaged_receipt_cannot_be_repeated() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            every_minute(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(chrono::Duration::seconds(61));
+    f.service.fail_next_commit();
+    f.service.run_due_settled().await;
+    let pool = f.journal.sql_pool().unwrap();
+    assert_eq!(
+        sqlx::query(
+            "UPDATE daemon_schedules SET launch_receipt=NULL WHERE launch_state='accepted'"
+        )
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    let restarted = reopen_dispatch(&f).await;
+    assert!(restarted.next_due().await.is_none());
+    assert!(restarted.run_now(&task.task_id).await.is_err());
+    restarted.run_due_settled().await;
+    assert_eq!(f.manager.list_threads(&Default::default()).await.len(), 1);
+}
+
+#[tokio::test]
+async fn skips_cannot_evict_the_overlap_guard() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            every_minute(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    let mut run = f.service.run_now(&task.task_id).await.unwrap();
+    let id = run.thread_id.take().unwrap();
+    run.outcome = ScheduleRunOutcome::Skipped;
+    for _ in 0..=HISTORY_LIMIT {
+        f.journal
+            .append_schedule_run(&mut run, HISTORY_LIMIT)
+            .await
+            .unwrap();
+    }
+    let restarted = reopen_dispatch(&f).await;
+    assert_eq!(restarted.busy_thread(&task).await, Some(id));
+}
+
+#[tokio::test]
+async fn an_unaccepted_manual_request_survives_without_spending_the_clock_slot() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            every_minute(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    let (_, reservation) = f
+        .service
+        .admit(&task.task_id, Trigger::Manual, None)
+        .await
+        .unwrap();
+    drop(reservation);
+    let restarted = reopen_dispatch(&f).await;
+    restarted.run_due_settled().await;
+    let runs = restarted.runs(&task.task_id).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].scheduled_for, None);
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+    assert_eq!(
+        restarted.task(&task.task_id).await.unwrap().next_run_at,
+        task.next_run_at
+    );
+}
+
+#[tokio::test]
+async fn a_pause_after_admission_rejects_the_old_append_inside_the_transaction() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            every_minute(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(chrono::Duration::seconds(61));
+    let (old, reservation) = f
+        .service
+        .admit(&task.task_id, Trigger::Scheduled, task.next_run_at)
+        .await
+        .unwrap();
+    f.service.set_enabled(&task.task_id, false).await.unwrap();
+    assert!(
+        f.service
+            .start_thread(&old, old.prompt.clone(), &reservation.launch)
+            .await
+            .is_err()
+    );
+    let restarted = reopen_dispatch(&f).await;
+    restarted.run_due_settled().await;
+    assert!(f.manager.list_threads(&Default::default()).await.is_empty());
+    assert!(!restarted.task(&task.task_id).await.unwrap().enabled);
 }

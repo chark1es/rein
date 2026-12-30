@@ -3457,11 +3457,11 @@ impl SqliteJournal {
                 ("once_slot", "TEXT"),
                 ("tuning_json", "TEXT"),
                 ("webhook_filters", "TEXT"),
-                ("launch","TEXT"),
-                ("launch_state","TEXT"),
-                ("launch_json","TEXT"),
-                ("launch_receipt","TEXT"),
-                ("previous_thread_id","TEXT"),
+                ("launch", "TEXT"),
+                ("launch_state", "TEXT"),
+                ("launch_json", "TEXT"),
+                ("launch_receipt", "TEXT"),
+                ("previous_thread_id", "TEXT"),
             ],
         )
         .await?;
@@ -3836,14 +3836,19 @@ async fn insert_send_receipt_on(
     thread_id: &ThreadId,
     receipt: &SendReceipt,
 ) -> Result<(), JournalError> {
-    if receipt.client_message_id.starts_with(crate::schedules::LAUNCH_PREFIX) {
+    if receipt
+        .client_message_id
+        .starts_with(crate::schedules::LAUNCH_PREFIX)
+    {
         // Compare and claim inside the append. A concurrent edit, delete or
         // earlier acceptance rolls the entire prompt back.
         let claimed = sqlx::query("UPDATE daemon_schedules SET launch_receipt=?, launch_state='accepted' WHERE launch=? AND launch_state='admitted' AND launch_receipt IS NULL")
             .bind(serde_json::to_string(&(thread_id,&receipt.turn_id,&receipt.queued_message_id))?)
             .bind(&receipt.client_message_id).execute(&mut *conn).await?;
-        if claimed.rows_affected()!=1 {
-            return Err(JournalError::Migration("This scheduled launch is no longer current.".into()));
+        if claimed.rows_affected() != 1 {
+            return Err(JournalError::Migration(
+                "This scheduled launch is no longer current.".into(),
+            ));
         }
         return Ok(());
     }
@@ -6714,11 +6719,13 @@ impl Journal for SqliteJournal {
         launch: Option<&str>,
     ) -> Result<(), JournalError> {
         let mut tx = self.pool.begin().await?;
-        if let Some(launch)=launch {
+        if let Some(launch) = launch {
             let retired=sqlx::query("UPDATE daemon_schedules SET launch=NULL,launch_json=NULL,launch_state=NULL,launch_receipt=NULL WHERE task_id=? AND launch=? AND (launch_receipt IS NOT NULL)=?")
                 .bind(task.task_id.as_str()).bind(launch).bind(run.outcome==ScheduleRunOutcome::Started).execute(&mut *tx).await?;
-            if retired.rows_affected()!=1 {
-                return Err(JournalError::Migration("The scheduled launch receipt changed.".into()));
+            if retired.rows_affected() != 1 {
+                return Err(JournalError::Migration(
+                    "The scheduled launch receipt changed.".into(),
+                ));
             }
         }
         insert_schedule_run(&mut tx, run).await?;
