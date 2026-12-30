@@ -31,6 +31,7 @@ import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
 import { clientFor, type MachineSlice, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
 import { type MachineKey, readAlwaysOn } from "@/lib/store/machines";
+import { isRetired, onOwnerRetired, pageOwner } from "@/lib/store/pageOwner";
 
 import { type ResolvedSettingsScope, type ScopeComputer, useResolvedSettingsScope } from "./scope";
 
@@ -69,6 +70,8 @@ export type ResourceEntry<T> = {
 
 type Store<T> = {
   entries: Record<MachineKey, ResourceEntry<T>>;
+  /** Whose each entry is (`pageOwner.ts`): another computer can come to have the key. */
+  owners: Map<MachineKey, string>;
   listeners: Set<() => void>;
 };
 
@@ -79,11 +82,25 @@ let nextRead = 1;
 function storeOf<T extends object>(resource: ScopedResource<T>): Store<T> {
   let store = stores.get(resource.id);
   if (!store) {
-    store = { entries: {}, listeners: new Set() };
+    store = { entries: {}, owners: new Map(), listeners: new Set() };
     stores.set(resource.id, store);
   }
   return store as unknown as Store<T>;
 }
+
+// What a computer said goes with it. A read still on its way then finds no entry
+// that waits for it.
+onOwnerRetired(() => {
+  for (const store of stores.values()) {
+    const gone = [...store.owners].flatMap(([key, owner]) => (isRetired(owner) ? [key] : []));
+    if (gone.length === 0) continue;
+    for (const key of gone) store.owners.delete(key);
+    store.entries = Object.fromEntries(
+      Object.entries(store.entries).filter(([key]) => !gone.includes(key)),
+    );
+    for (const listener of store.listeners) listener();
+  }
+});
 
 const EMPTY: ResourceEntry<never> = {
   base: null,
@@ -139,6 +156,7 @@ export async function loadScoped<T extends object>(
   const client = clientFor(key);
   if (!client) return;
   const read = nextRead++;
+  store.owners.set(key, pageOwner(key));
   patchEntry(store, key, () => ({ loading: true, read, reading: client }));
   const current = () => entryOf(store, key).read === read && clientFor(key) === client;
   try {
@@ -294,11 +312,17 @@ export async function saveScoped<T extends object>(
         return;
       }
       const id = nextWrite++;
-      patchEntry(store, computer.key, (latest) => ({
+      const owner = pageOwner(computer.key);
+      store.owners.set(computer.key, owner);
+      // What it answers once it has gone says nothing of the one that has its key.
+      const patchOwn = (change: (latest: ResourceEntry<T>) => Partial<ResourceEntry<T>>) => {
+        if (!isRetired(owner)) patchEntry(store, computer.key, change);
+      };
+      patchOwn((latest) => ({
         pending: [...latest.pending, { id, patch: patchFor(shownValue(latest), computer) ?? {} }],
       }));
       if (!(await reachable(computer.key, client))) {
-        patchEntry(store, computer.key, (latest) => ({
+        patchOwn((latest) => ({
           pending: latest.pending.filter((write) => write.id !== id),
         }));
         failed.push({ computer, error: notReached() });
@@ -322,7 +346,7 @@ export async function saveScoped<T extends object>(
             // Its daemon turns out not to have the field, or not to let this
             // device change it: nothing is sent, and the page names it beside
             // the field from this answer.
-            patchEntry(store, computer.key, (latest) => ({
+            patchOwn((latest) => ({
               base,
               error: null,
               source: client,
@@ -333,7 +357,7 @@ export async function saveScoped<T extends object>(
           const patch = patchFor(base, computer);
           if (patch === null) {
             // Not for this computer after all (it lacks what the change names).
-            patchEntry(store, computer.key, (latest) => ({
+            patchOwn((latest) => ({
               base,
               source: client,
               pending: latest.pending.filter((write) => write.id !== id),
@@ -345,7 +369,7 @@ export async function saveScoped<T extends object>(
           // computer is named not reached instead, with nothing sent.
           if (!online(client)) throw NOT_REACHED;
           const stored = await resource.write(client, { ...base, ...patch }, patch, computer.key);
-          patchEntry(store, computer.key, (latest) => ({
+          patchOwn((latest) => ({
             base: stored,
             error: null,
             source: client,
@@ -353,7 +377,7 @@ export async function saveScoped<T extends object>(
           }));
           resource.saved?.(computer.key, stored);
         } catch (error) {
-          patchEntry(store, computer.key, (latest) => ({
+          patchOwn((latest) => ({
             pending: latest.pending.filter((write) => write.id !== id),
           }));
           failed.push({

@@ -47,6 +47,7 @@ import {
   openInIde,
   useApp,
 } from "@/lib/store/appStore";
+import { dropWithOwner, isRetired, ownedKey, pageOwner } from "@/lib/store/pageOwner";
 import { cn } from "@/lib/utils";
 
 type Row = { entry: FileEntry; depth: number };
@@ -108,11 +109,13 @@ type KeptTree = {
 /**
  * The panel unmounts a tab that is not open, so the tree waits here for the
  * next visit. It is shown at once and read again behind, since nobody watched
- * the folder in between.
+ * the folder in between. It goes with the computer it is of (`pageOwner.ts`).
  */
 const keptTrees = new Map<string, KeptTree>();
+dropWithOwner(keptTrees);
 
 function keepTree(key: string, tree: KeptTree): void {
+  if (isRetired(key)) return;
   keptTrees.delete(key);
   keptTrees.set(key, tree);
   const oldest = keptTrees.keys().next().value;
@@ -385,9 +388,10 @@ let filterFocused = 0;
  * screen, and opens files in the IDE's project tabs.
  */
 export function WorkspaceFiles(props: WorkspaceFilesProps) {
-  const machine = useApp(frontMachine);
-  const treeKey = JSON.stringify([machine, props.host, props.workspace]);
-  // Another workspace is another tree, never the last one's rows for a frame.
+  const owner = useApp((state) => pageOwner(frontMachine(state)));
+  const treeKey = ownedKey(owner, props.host, props.workspace);
+  // Another workspace or computer is another tree, never the last one's rows for
+  // a frame.
   return <WorkspaceTree key={treeKey} treeKey={treeKey} {...props} />;
 }
 

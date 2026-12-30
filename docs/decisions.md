@@ -22079,6 +22079,7 @@ That accident was also the only thing that kept the tab current.
 7. **The Files tab watches its workspace while it is on screen.** A change reads the open folder it is in,
    300 ms apart at the least and three folders at a time; a closed folder is forgotten and read when it
    opens. The last six workspaces' trees are kept in memory, shown at once and read again behind.
+8. **What is kept in memory belongs to a computer**, not to its machine key, and goes with it (ADR-321).
 
 ### Consequences
 
@@ -23350,6 +23351,12 @@ deletes reads it again and decides.
   has to do. Newer daemons answer a repeat with the first
   answer and need no claim of their own, but an earlier one counts, since they do not know what they took before
   their update. Without IndexedDB only the stored copy is looked at, right before the send.
+- **What a page keeps in memory only names its computer too** (`pageOwner.ts`): folders, diffs, menus, project
+  lists, settings, import scans and the logs of agent updates. A machine key is no identity. `local` is also the
+  key of the computer paired directly, and the next one paired takes it over without a reload, often with the
+  same host name and paths. The key is one name for each computer, by what is pinned of it. When the account or
+  the computer goes, that name is retired: what is kept under it is dropped, and an answer that comes later is
+  not kept.
 - **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
   start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
   written over is put back first, and its copy goes only once all of it is there.

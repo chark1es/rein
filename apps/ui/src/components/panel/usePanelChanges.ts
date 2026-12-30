@@ -27,6 +27,7 @@ import {
   sliceFor,
   useApp,
 } from "@/lib/store/appStore";
+import { pageOwner } from "@/lib/store/pageOwner";
 import { isRealTurn, latestRealTurn, type StreamTurn } from "@/lib/store/projection";
 
 export type ChangeMode = "agent" | "head";
@@ -193,6 +194,7 @@ export function usePanelChanges(
     [threadId, host, workspace],
   );
   const machine = useApp(frontMachine);
+  const keeper = useApp((state) => pageOwner(frontMachine(state)));
   // Strings, so a streamed token, which makes a new log, draws nothing here.
   const turnIds = useApp((state) =>
     threadId
@@ -378,7 +380,7 @@ export function usePanelChanges(
   );
 
   // The diffs on screen belong to one comparison: its thread, turn and mode.
-  const scope = JSON.stringify([machine, threadId, host, workspace, turnId, mode]);
+  const scope = JSON.stringify([keeper, machine, threadId, host, workspace, turnId, mode]);
   /** `versions`: what each of these diffs was read for, by {@link versionOf}. */
   const [kept, setKept] = useState({ scope: "", diffs: NO_DIFFS, versions: NO_VERSIONS });
   const diffs = kept.scope === scope ? kept.diffs : NO_DIFFS;
@@ -434,7 +436,7 @@ export function usePanelChanges(
       file && !isRead(file) && failed.get(file.path) !== round ? [file.path] : [],
     );
     const keyOf = (file: FsTurnFile) =>
-      mode === "agent" ? turnDiffKey(machine, place, listed.turn_id, file) : null;
+      mode === "agent" ? turnDiffKey(keeper, place, listed.turn_id, file) : null;
     // A diff shown before stands in until the daemon's answer lands.
     const lately = stale.flatMap((path) => {
       const file = files.get(path);
@@ -525,7 +527,7 @@ export function usePanelChanges(
     return () => {
       cancelled = true;
     };
-  }, [owner, machine, place, listed, mode, wantedKey, near, round, scope]);
+  }, [owner, keeper, place, listed, mode, wantedKey, near, round, scope]);
 
   const reload = useCallback(() => setNonce((value) => value + 1), []);
 

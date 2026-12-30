@@ -39,6 +39,7 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey, scopedHostId, splitThreadId } from "@/lib/store/machines";
+import { isRetired, onOwnerRetired, pageOwner } from "@/lib/store/pageOwner";
 import { storedSetting } from "@/lib/storedSetting";
 
 export type ProjectSort = "activity" | "added" | "name" | "manual";
@@ -124,6 +125,8 @@ const NO_PROJECTS: MachineProjects = {
 };
 
 let byMachine: Record<MachineKey, MachineProjects> = {};
+/** Whose each list is (`pageOwner.ts`): another computer can come to have the key. */
+const listOwners = new Map<MachineKey, string>();
 const listeners = new Set<() => void>();
 
 function emit(): void {
@@ -346,6 +349,7 @@ function current(key: MachineKey, host: HostId, generation: number): boolean {
 }
 
 async function readProjects(key: MachineKey, host: HostId, generation: number): Promise<void> {
+  listOwners.set(key, pageOwner(key));
   // Another host on the same key (a new pairing, another daemon) starts over.
   const known = byMachine[key];
   const sameHost = known?.host === host;
@@ -404,6 +408,21 @@ function scheduleRetry(key: MachineKey, host: HostId): void {
   }, delay);
   retries.set(key, { timer, attempt });
 }
+
+// The computer was removed, its pairing replaced or the account left: the next one
+// with the same key and host name starts without its projects.
+onOwnerRetired(() => {
+  const gone = [...listOwners].flatMap(([key, owner]) => (isRetired(owner) ? [key] : []));
+  for (const key of gone) {
+    listOwners.delete(key);
+    nextGeneration(key);
+    loading.delete(key);
+    cancelRetry(key);
+  }
+  if (!gone.some((key) => key in byMachine)) return;
+  byMachine = Object.fromEntries(Object.entries(byMachine).filter(([key]) => !gone.includes(key)));
+  emit();
+});
 
 let syncing: (() => void) | null = null;
 let syncedFrom: { focus: MachineKey | null; elsewhere: unknown } | null = null;

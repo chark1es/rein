@@ -1,5 +1,5 @@
 import type { FsDiff, FsTurnFile, TurnId } from "@/gen";
-import type { MachineKey } from "@/lib/store/machines";
+import { isRetired, onOwnerRetired, ownedKey } from "@/lib/store/pageOwner";
 import type { ChangesThread } from "./store";
 
 /**
@@ -12,6 +12,8 @@ import type { ChangesThread } from "./store";
  * something to show, never a base for Revert, and the Changes tab reads its
  * files again behind it. One read while an agent worked is marked `passing`:
  * whoever shows it reads again. A diff against HEAD has no such key and is not kept.
+ *
+ * An entry belongs to a computer (`pageOwner.ts`) and goes with it.
  */
 const ENTRIES_MAX = 60;
 /** Characters of both sides together, over all entries. */
@@ -26,14 +28,22 @@ function size(diff: FsDiff): number {
   return (diff.before?.length ?? 0) + (diff.after?.length ?? 0);
 }
 
+onOwnerRetired(() => {
+  for (const [key, { diff }] of [...entries]) {
+    if (!isRetired(key)) continue;
+    entries.delete(key);
+    chars -= size(diff);
+  }
+});
+
 export function turnDiffKey(
-  machine: MachineKey,
+  owner: string,
   thread: ChangesThread,
   turnId: TurnId,
   file: Pick<FsTurnFile, "path" | "before_etag" | "after_etag">,
 ): string {
-  return JSON.stringify([
-    machine,
+  return ownedKey(
+    owner,
     thread.host,
     thread.workspace_path,
     thread.thread_id,
@@ -41,10 +51,12 @@ export function turnDiffKey(
     file.path,
     file.before_etag,
     file.after_etag,
-  ]);
+  );
 }
 
 export function rememberTurnDiff(key: string, diff: FsDiff, passing: boolean): void {
+  // Asked of a computer that has gone since.
+  if (isRetired(key)) return;
   const before = entries.get(key);
   // Read with nothing changing, it is the better witness of what the key names.
   if (before && !before.passing && passing) return;

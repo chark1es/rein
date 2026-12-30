@@ -10,6 +10,7 @@
  */
 
 import type { HarnessKind } from "@/gen";
+import { dropWithOwner, ownedKey, pageOwner } from "@/lib/store/pageOwner";
 
 import type { HarnessResult } from "./harnessStore";
 
@@ -28,9 +29,13 @@ export const MAX_LOGS = 24;
 export const MAX_LOG_LINES = 200;
 
 const logs = new Map<string, HarnessLog>();
+dropWithOwner(logs);
+
+/** What the keys of one machine's runs begin with: the computer it leads to now. */
+const prefixOf = (machine: string): string => `${ownedKey(pageOwner(machine), machine)}\u0000`;
 
 function keyOf(machine: string, harness: HarnessKind): string {
-  return `${machine}\u0000${harness}`;
+  return `${prefixOf(machine)}${harness}`;
 }
 
 function trim(): void {
@@ -92,7 +97,7 @@ export function harnessLog(machine: string, harness: HarnessKind): HarnessLog | 
 
 /** Every kept run on one machine. */
 export function logsOn(machine: string): Partial<Record<HarnessKind, HarnessLog>> {
-  const prefix = `${machine}\u0000`;
+  const prefix = prefixOf(machine);
   const found: Partial<Record<HarnessKind, HarnessLog>> = {};
   for (const [key, log] of logs) {
     if (key.startsWith(prefix)) found[key.slice(prefix.length) as HarnessKind] = log;
