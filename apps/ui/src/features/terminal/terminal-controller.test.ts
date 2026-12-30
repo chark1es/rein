@@ -718,6 +718,47 @@ describe("terminal controller query replies", () => {
     }
   });
 
+  it.each(["cancelled", "pasted"])(
+    "ignores the browser's late event of a paste that was %s, whatever is typed before it",
+    async (outcome) => {
+      vi.useFakeTimers();
+      vi.stubGlobal("navigator", {
+        platform: "Win32",
+        clipboard: { readText: async () => "rm once\n" },
+      });
+      try {
+        const sent: BinaryFrame[] = [];
+        const input = surface();
+        const { controller, term } = await startController(sent, 0, { view: { element: input } });
+        Object.assign(term, { textarea: input });
+        const native = () =>
+          input.dispatchEvent(
+            Object.assign(new Event("paste", { cancelable: true }), {
+              clipboardData: { getData: () => "rm once\n" },
+            }),
+          );
+        const press = () =>
+          term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+        press();
+        if (outcome === "pasted") await vi.advanceTimersByTimeAsync(151);
+        const key = outcome === "pasted" ? "\r" : "\x03";
+        window.dispatchEvent(Object.assign(new Event("keydown"), { key: "Enter" }));
+        term.input(key);
+        native();
+        const before = outcome === "pasted" ? ["rm once\n", key] : [key];
+        expect(sent.map(payload)).toEqual(before);
+        // Another press is another paste.
+        press();
+        native();
+        expect(sent.map(payload)).toEqual([...before, "rm once\n"]);
+        controller.dispose();
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it.each(["blur", "window", "hide", "interrupt", "dispose"])(
     "invalidates a slow paste on %s even if the terminal comes back",
     async (reason) => {

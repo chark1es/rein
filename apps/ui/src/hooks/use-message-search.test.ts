@@ -181,6 +181,20 @@ describe("useMessageSearch", () => {
     mock.client = { computer: 1 };
   });
 
+  it("is for the computer it was typed on, not one that answers there within the pause", async () => {
+    mock.client = { computer: 1 };
+    mock.request.mockRejectedValue(new Error("not connected"));
+    const { result } = renderHook(() => useMessageSearch("typed before", true));
+    mock.client.computer = 2;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(MESSAGE_SEARCH_DELAY_MS);
+    });
+    // The client writes it to no other one (`guards.test.ts`).
+    expect(mock.request.mock.calls.map(([, options]) => options)).toEqual([{ computer: 1 }]);
+    expect(result.current).toMatchObject({ hits: [], failed: true, loading: false });
+    mock.client = { computer: 1 };
+  });
+
   it("asks one computer for every page, whichever is in front by the next", async () => {
     const other = vi.fn(async () => ({ hits: [] }));
     const first = mock.request;

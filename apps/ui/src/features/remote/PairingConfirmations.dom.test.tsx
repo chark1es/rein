@@ -87,10 +87,15 @@ describe("a device that waits for its digits to be compared", () => {
     );
   });
 
-  it("names nothing to an older daemon that named nothing", async () => {
+  it("can only be turned away on an older daemon, which would let in whichever key it has by then", async () => {
     pending = [phone("1111 1111 1111")];
     render(<PairingConfirmations />);
-    fireEvent.click(await screen.findByTestId("reject-pairing"));
+    const confirm = await screen.findByTestId<HTMLButtonElement>("confirm-pairing");
+    expect(confirm.disabled).toBe(true);
+    expect(screen.getByText(/too old to confirm a device safely/)).toBeTruthy();
+    fireEvent.click(confirm);
+    expect(decisions()).toEqual([]);
+    fireEvent.click(screen.getByTestId("reject-pairing"));
     await waitFor(() => expect(decisions()).toHaveLength(1));
     expect(decisions()[0]).not.toHaveProperty("confirmation_id");
   });
@@ -116,18 +121,17 @@ describe("a device that waits for its digits to be compared", () => {
   });
 
   it.each([
-    ["with a name for them", "second"],
-    ["from an older daemon", undefined],
-  ])("takes no press that began on other digits, %s", async (_from, id) => {
+    ["with a name for them", "second", "confirm-pairing"],
+    ["from an older daemon", undefined, "reject-pairing"],
+  ])("takes no press that began on other digits, %s", async (_from, id, button) => {
     pending = [phone("1111 1111 1111", id && "first")];
     render(<PairingConfirmations />);
-    const confirm = await screen.findByTestId("confirm-pairing");
-    fireEvent.pointerDown(confirm, { pointerId: 3 });
+    fireEvent.pointerDown(await screen.findByTestId(button), { pointerId: 3 });
     pending = [phone("2222 2222 2222", id)];
     await poll();
     await waitFor(() => expect(digits()).toBe("2222 2222 2222"));
     expect(screen.getByRole("alert").textContent).toContain("code changed");
-    fireEvent.click(screen.getByTestId("confirm-pairing"), { detail: 1 });
+    fireEvent.click(screen.getByTestId(button), { detail: 1 });
     expect(decisions()).toEqual([]);
   });
 

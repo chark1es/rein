@@ -16,7 +16,7 @@
     "failed": "无法在 {{host}} 上开始对话。",
     "nothingRunning": "没有任何任务在运行。",
     "unknown": "对话可能已在 {{host}} 上启动。",
-    "unknownHint": "那台电脑回到了较早的状态，无法再确认。你的草稿仍在这里：再次启动之前，请先查看它的对话列表。",
+    "unknownHint": "在收到回复之前连接已断开，那边的 rein 已无法确认。你的草稿仍在这里：再次启动之前，请先查看它的对话列表。",
     "stillStarting": "仍在 {{host}} 上启动。",
     "stillStartingHint": "获取分支可能需要几分钟。准备好后线程会在这里打开，无需再次启动。",
     "stillStartingOfflineHint": "启动时连接断开了。重新连接后 rein 会再次询问服务器，无需再次启动。",

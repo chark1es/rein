@@ -2345,6 +2345,7 @@ describe("NewThreadView drafts", () => {
       },
       attachmentKeys: ["att-saved"],
       at: Date.now(),
+      sentTo: "run_before_reload",
     });
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
@@ -2373,6 +2374,7 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
     expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
       startId: "start-before-reload",
+      sentTo: "run_before_reload",
       runtimeMode: "full_access",
       prompt: "saved prompt",
       fromDraft: true,

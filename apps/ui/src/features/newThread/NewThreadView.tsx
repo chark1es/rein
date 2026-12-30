@@ -1301,7 +1301,11 @@ export function NewThreadView() {
    * that is already running in this window is joined, not sent twice.
    */
   const runStart = useCallback(
-    async (pending: PendingDraftStart | null, input: PendingDraftStart["input"], key: string) => {
+    async (
+      pending: PendingDraftStart | null,
+      input: PendingDraftStart["input"] & Pick<PendingDraftStart, "sentTo">,
+      key: string,
+    ) => {
       setActiveStart({ id: key, mode: input.runtimeMode ?? "approval_required" });
       setOriginError(null);
       const result = await startThread({
@@ -1350,7 +1354,9 @@ export function NewThreadView() {
   const resendSaved = useCallback(
     async (pending: PendingDraftStart) => {
       setSavedStart(null);
-      const result = await runStart(pending, pending.input, pending.startId);
+      const { sentTo } = pending;
+      const again = { ...pending.input, ...(sentTo === undefined ? {} : { sentTo }) };
+      const result = await runStart(pending, again, pending.startId);
       if (result.ok) settleStarted(pending);
       else if (result.error.code === "origin_unavailable") setOriginError(result.error);
     },
@@ -1499,7 +1505,12 @@ export function NewThreadView() {
     // Saved with the draft's slot before it is sent, so a lost answer is
     // asked for again under the same id instead of starting twice.
     const pending: PendingDraftStart | null = startIdsSupported()
-      ? { ...start, startId: newStartId(), at: Date.now() }
+      ? {
+          ...start,
+          startId: newStartId(),
+          at: Date.now(),
+          ...(computer?.history === undefined ? {} : { sentTo: computer.history }),
+        }
       : null;
     if (pending) writePendingDraftStart(pending);
     const result = await runStart(pending, input, pending?.startId ?? "local");

@@ -1005,7 +1005,8 @@
       "terminalNote": "Los comandos se ejecutan con el usuario de ese ordenador, así que también pueden cambiar sus archivos",
       "adminNote": "El dispositivo vinculado puede cambiar los ajustes de {{host}} y añadir o quitar otros dispositivos.",
       "changedTitle": "Los códigos han cambiado",
-      "changed": "El código de este dispositivo ha cambiado, así que no se decidió nada. Compara el nuevo."
+      "changed": "El código de este dispositivo ha cambiado, así que no se decidió nada. Compara el nuevo.",
+      "outdated": "rein en este equipo es demasiado antiguo para confirmar un dispositivo con seguridad: el código podría cambiar mientras lo comparas. Actualízalo, inícialo de nuevo y vuelve a comparar. Aún puedes rechazar el dispositivo."
     },
     "previousInstall": "Instalación anterior",
     "includesApp": "Incluye la app de rein",

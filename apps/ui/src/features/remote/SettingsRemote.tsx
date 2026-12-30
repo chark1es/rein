@@ -684,7 +684,7 @@ function usePairingConfirmations(enabled: boolean): {
         type: "confirm_pairing",
         device_id: deviceId,
         confirm,
-        // The yes is to these digits. An older daemon names none, and decides by the device alone.
+        // The yes is to these digits. An older daemon names none, and is only told no.
         ...(confirmationId === undefined ? {} : { confirmation_id: confirmationId }),
       });
       // Decided: paired again later, it is compared afresh and nothing changed.
@@ -763,6 +763,9 @@ export function PairingConfirmations() {
               {t("devices.pairing.changed")}
             </p>
           ) : null}
+          {entry.confirmation_id === undefined ? (
+            <p className="m-0 text-xs">{t("devices.pairing.outdated")}</p>
+          ) : null}
           <div className="q-acts">
             <button
               type="button"
@@ -778,6 +781,8 @@ export function PairingConfirmations() {
               type="button"
               className="q-btn primary"
               data-testid="confirm-pairing"
+              // It would take the yes for whichever key the device has by then.
+              disabled={entry.confirmation_id === undefined}
               {...press.button(JSON.stringify(["confirm", entry.device_id, comparedBy(entry)]), {
                 onClick: () => void decidePairing(entry, true),
               })}

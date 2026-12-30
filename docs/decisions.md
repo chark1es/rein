@@ -5836,8 +5836,9 @@ shows a second copy that could be sent again.
 
 The resend rule tracks every attempt: each attempt that may have arrived
 records whether its daemon deduplicated. A reply is sent again under its id
-only if the daemon reached now deduplicates and every such attempt went to a
-deduplicating daemon; an older daemon may have appended it under an id of its
+only if the daemon reached now deduplicates, every such attempt went to a
+deduplicating daemon, and the run reached now is that one or confirmed to go
+on from it (ADR-321); an older daemon may have appended it under an id of its
 own that no later daemon can recognise.
 
 Rejected: a receipts table written after the append (a crash between the two
@@ -23641,12 +23642,22 @@ deletes reads it again and decides.
   every request but the hello, the subscribe and the list asked for along with them. One that may have gone has an
   unknown outcome, any other was not sent. What another computer is, one rule says (`reached.ts`): another
   rein-connect machine or another journal, and without journals another host id. A restart, an update, a sign-in and
-  another host name change nothing. A copied disk names the same journal. Where it says that it does not go on from
-  what this device read, nothing with an id is sent to it again, as the ids are in the history it lacks. That holds
-  beyond one request: a waiting reply and a start note how many histories the connection had lost before their first
-  copy (`historiesLost`). A reply then stays as May have been delivered, and a start looks for its thread in the list
-  and else says that nobody knows. A gap that was only too long looks the same, so a few more replies ask the person.
-  Work of more than one request passes the computer it began with to each (`client.computer`).
+  another host name change nothing. Work of more than one request passes the computer it began with to each (`client.computer`).
+- **What may have arrived goes again only to a daemon that still has it.** That is the run it went to, or one that is
+  confirmed to go on from it. Another run can stand on a restored backup, or on a copied disk, without the id.
+  `ReinClient.history` names the run. A request with an id, a waiting reply (also one of an earlier page) and a start
+  (also one saved with its draft) keep the name their first copy went to, and `goesOnFrom` decides about the next one.
+  A run is confirmed when it resumed from a cursor that the earlier one issued, in the same journal, and looked that
+  up (ADR-325). The runs which that one went on from count as well. So an ordinary restart or update sends again what
+  was on its way. It is settled before anything goes on after a hello. A journal that is behind, a gap that was
+  skipped, a resume that is not answered in time, no cursor (such as after a reload without a saved one) and an older
+  daemon that does not look the cursor up confirm nothing. A reply then stays as May have been delivered, unless the
+  thread shows it by then, and a start looks for its thread in the list and else says that nobody knows. An action
+  that the daemon remembers in memory only (ADR-210) goes to the very run alone. A daemon that does not name its run
+  counts as another one when it is behind the cursor or does not answer the subscribe in time, and one that names no
+  journal either, with every connection.
+  Accepted: a backup taken when this device had read everything up to its cursor, and before the message came, goes on
+  from there as well. Restored while the answer is still outstanding, it is sent the message a second time.
 - **A connection says which computer it is.** Its threads, images and unsaved edits are saved under the journal its
   hello named and the owner of that computer (ADR-323). Two computers restored from one disk name the same journal.
   They share nothing, and removing one leaves the other's. What a released version saved, by the journal alone, goes
@@ -24332,7 +24343,7 @@ itself.
   edit on this device. After a save that was overtaken by more typing, the edit goes on from what was
   saved, the text and the revision together: typing the old words again is a change by then. An edit begun on an
   older daemon names no revision. Once the daemon names them, its text says whether the row is still the one it was
-  begun from. A refused save whose row has the very words that were sent is that save, its answer lost before.
+  begun from. Any other action on such a row reads the queue first, and goes on only if the message is the same. A refused save whose row has the very words that were sent is that save, its answer lost before.
 - **A waiting message is one's own by `client_message_id` alone.** Words decide only with a daemon that names none.
   A reply whose answer was lost is settled by its queue row, as it is by its transcript row.
 - **A side question has one id until the daemon answers it,** by computer, thread and words, together with the turn it
@@ -24363,7 +24374,7 @@ itself.
   occurrence in the quote. Until then no match is current, and none is chosen instead of a message that is gone.
   Another query, a step by hand, a rewind or another thread ends the jump. A thread that was read again from a later
   end after a gap does not: the old end is among the older pages. Where the message breaks the quoted words
-  over lines, Find looks for the longest part it has whole.
+  over lines, Find looks for its longest word there.
 - **What a person chooses among stays where it is.** While a list still fills, the best match may come first. From the
   first move of the highlight or the pointer the files on screen keep their places and new ones join after them. Under a
   highlighted thread, project or model nothing joins the files above it. What joined is held too, once it is chosen from. We did not freeze the list from the start:

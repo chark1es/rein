@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { signedOutElsewhere } from "@/lib/store/cache/instance";
 import {
@@ -9,7 +9,12 @@ import {
   readActiveRemote,
   writeActiveRemote,
 } from "./active";
-import { clearRemovedMachines, removedMachines, removeMachineHere } from "./removedMachines";
+import {
+  clearRemovedMachines,
+  onRemovedMachinesChange,
+  removedMachines,
+  removeMachineHere,
+} from "./removedMachines";
 import {
   clearSavedMachines,
   forgetSavedMachine,
@@ -45,6 +50,21 @@ beforeEach(() => {
   resetSwitchGate();
   clearRemovedMachines();
   forgetVerifiedForTests();
+});
+
+describe("a computer removed in another window", () => {
+  it("is removed in this one, which hears of it at once", () => {
+    const heard = vi.fn();
+    const stop = onRemovedMachinesChange(heard);
+    window.localStorage.setItem("rein.machines.removed", '["m_elsewhere"]');
+    window.dispatchEvent(new StorageEvent("storage", { key: "rein.machines.removed" }));
+    expect([...removedMachines()]).toEqual(["m_elsewhere"]);
+    expect(heard).toHaveBeenCalledTimes(1);
+    // Another key says nothing of it.
+    window.dispatchEvent(new StorageEvent("storage", { key: "rein.other" }));
+    expect(heard).toHaveBeenCalledTimes(1);
+    stop();
+  });
 });
 
 describe("the computers kept for the next launch (ADR-297)", () => {

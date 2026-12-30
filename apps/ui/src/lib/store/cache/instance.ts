@@ -17,6 +17,7 @@ import {
   noteLeft,
   noteReplaced,
   refusalOf,
+  setSignedOutElsewhere,
   targetExpired,
 } from "../refusals";
 import { IMAGES, indexedDbBackend } from "./backend";
@@ -76,6 +77,7 @@ export function signedOutElsewhere(): boolean {
   const mark = forgottenMark();
   return mark !== null && mark !== knownMark;
 }
+setSignedOutElsewhere(signedOutElsewhere);
 
 /** The last sign-out this tab knows of: what it keeps for the account is kept under it. */
 export function accountMark(): string | null {

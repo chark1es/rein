@@ -151,9 +151,10 @@ export function useMessageSearch(query: string, enabled: boolean): MessageSearch
     }
     const live = () => generation.current === mine;
     setState({ ...NONE, query: trimmed, loading: true });
+    // Typed for the computer of now, not for one that answers there before typing pauses.
+    const client = getClient();
+    const { computer } = client;
     const timer = setTimeout(() => {
-      const client = getClient();
-      const { computer } = client;
       collectMessageHits((request) => client.request(request, { computer }), trimmed, {
         live: () => live() && isSame(client, computer),
       })

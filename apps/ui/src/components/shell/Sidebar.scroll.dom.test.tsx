@@ -25,6 +25,7 @@ const fake = vi.hoisted(() => {
     followThreads: () => undefined,
     cursor: () => ({ journalId: null, seq: 0 }),
     clientMessageIds: true,
+    goesOnFrom: () => true,
     threadTail: false,
   };
   return { client, request };
