@@ -168,11 +168,13 @@ pub fn overall_percent(stage: CloneStage, percent: Option<u8>) -> Option<u8> {
 /// `on_tick` sees each progress line and stall change. Setting `cancel` to
 /// true stops git and every process it started. The caller removes a partial
 /// folder; git cannot tidy up after it is killed.
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 pub async fn run(
     parent: &Path,
     url: &str,
     target: &Path,
-    owner: Option<&str>,
+    owner: &str,
+    #[cfg(test)] config: Option<&Path>,
     stall_timeout: Duration,
     mut cancel: watch::Receiver<bool>,
     mut on_tick: impl FnMut(Tick),
@@ -180,11 +182,13 @@ pub async fn run(
     let target_text = target.display().to_string();
     let mut command = Command::new(crate::worktrees::git::program());
     command.args(["clone", "--progress"]);
-    if let Some(owner) = owner {
-        command
-            .arg("--config")
-            .arg(format!("rein.incomplete={owner}"));
+    #[cfg(test)]
+    if let Some(config) = config {
+        command.env("GIT_CONFIG_GLOBAL", config);
     }
+    command
+        .arg("--config")
+        .arg(format!("rein.incomplete={owner}"));
     command
         .args(["--", url, &target_text])
         .current_dir(parent)

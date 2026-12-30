@@ -3186,31 +3186,26 @@ for 20 seconds marks the clone stalled (the app says "Waiting for the server"
 before the download starts, as a big repository can take that long to pack,
 and drops the last speed during it); nothing for 5 minutes stops it.
 
-**Cancel.** git runs in its own process group (on Windows, `taskkill /T`), so
-`cancel_project_clone` also stops the transport helper and index-pack. The
-daemon then removes the folder the clone wrote into; a folder that was there
-before (empty) is left empty. The request answers within about 3 seconds, well
-inside a client's 10-second request timeout, with the snapshot as it is then:
-the final one when the folder is already gone, otherwise one still running,
-and the `Cancelled` frame follows once the folder is removed. A failed or
-stalled clone is cleaned up the same way.
+**Cancel.** Git runs in its own process group (on Windows, `taskkill /T`), so
+`cancel_project_clone` also stops the transport helper and index-pack.
+The daemon removes only its own marked Git metadata when it is the sole
+entry, and an empty directory it created. Files already checked out may
+include someone’s work. If they remain, the cancelled snapshot carries an
+error and the app shows the folder and suggests cloning elsewhere. The
+request answers within about three seconds. A still-running reply is
+followed by the final frame when cleanup ends. Failure and stall use the
+same cleanup rules.
 
-**Shutdown.** A daemon that stops cancels every running clone first and waits
-for their folders to go in the background, alongside the rest of the
-shutdown, for at most 2 seconds for all clones together, so the whole stop
-fits the desktop shell's 3.5-second quit budget. Each clone is recorded in
-`unfinished-clones.json` in the data folder from its start until its folder is
-a repository or gone again. A half-clone (this repository's `origin`, no
-commit) is never registered as the repository; when the record names it as
-rein's own leftover (the wait ran out, or the daemon was killed), the next
-clone into that folder removes it and clones there instead of moving to
-`<repository>-<owner>`. It is removed only while it holds nothing but
-`.git` (what git leaves when stopped before checking anything out) and no
-running clone owns it, checked under the lock a new clone registers under; a
-folder with any other file in it may be the person's and is left alone. A
-record whose folder no longer exists is dropped when the daemon starts, so a
-folder made there later is never taken for rein's. A half-clone rein did not
-record is left alone.
+**Shutdown.** The daemon cancels all running clones and waits up to two
+seconds for cleanup alongside the rest of shutdown. Background clones
+record their destination and id in `unfinished-clones.json`. Git writes
+`rein.incomplete` in local config before checkout. A matching origin and a
+valid HEAD can precede both the files and the index. A marked checkout
+cannot be opened as a project or reused as a finished clone. Only success
+clears the marker, and registration checks the original directory identity
+again. A retry may reclaim a partial folder only when its marker matches
+the saved id, it holds only `.git` and no running clone owns it. Other
+files stay in place. Startup drops records for folders known to be gone.
 
 **The managed folder.** Clones without an explicit parent go into one folder,
 `~/rein` unless the person sets another (`get_project_settings`,
