@@ -796,14 +796,9 @@ async fn a_message_sent_just_before_a_restart_still_reaches_the_agent() {
     )
     .await;
     let mut events = first.subscribe();
-    let created = first
-        .create_thread(new_thread(
-            host.clone(),
-            workspace.path(),
-            "build the parser",
-        ))
-        .await
-        .expect("create");
+    let mut request = new_thread(host.clone(), workspace.path(), "build the parser");
+    request.runtime_mode = RuntimeMode::FullAccess;
+    let created = first.create_thread(request).await.expect("create");
     tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
         .await
         .expect("first turn");
@@ -814,10 +809,11 @@ async fn a_message_sent_just_before_a_restart_still_reaches_the_agent() {
     let (fake, held) = fake.with_sent_prompts();
     let second = open_test_manager_with_journal(fake, host.clone(), Arc::clone(&journal)).await;
     second
-        .send_message(
+        .send_message_at_most(
             &created.thread_id,
             "now delete the old lexer".into(),
             Vec::new(),
+            Some(RuntimeMode::ApprovalRequired),
         )
         .await
         .expect("send");
@@ -828,6 +824,7 @@ async fn a_message_sent_just_before_a_restart_still_reaches_the_agent() {
     drop(gate);
 
     let (fake, prompts) = finishing_fake(HarnessKind::ClaudeCode, true).with_sent_prompts();
+    let (fake, settings) = fake.with_session_settings();
     let third = open_test_manager_with_journal(fake, host, Arc::clone(&journal)).await;
     let mut events = third.subscribe();
     assert_eq!(third.continue_restarted_threads().await, 1);
@@ -838,6 +835,17 @@ async fn a_message_sent_just_before_a_restart_still_reaches_the_agent() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].starts_with(RESTART_UNDELIVERED_PROMPT), "{sent:?}");
     assert!(sent[0].contains("now delete the old lexer"), "{sent:?}");
+    assert!(
+        settings.get().iter().any(|step| matches!(
+            step,
+            rein_harness::SettingChange::Started {
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                ..
+            }
+        )),
+        "the continued prompt keeps its own cap: {:?}",
+        settings.get()
+    );
     third.shutdown().await;
 }
 
@@ -845,6 +853,15 @@ async fn a_message_sent_just_before_a_restart_still_reaches_the_agent() {
 /// no agent was given it, so a planned stop puts it back in the queue.
 #[tokio::test]
 async fn a_queued_message_no_agent_was_given_waits_again_after_a_stop() {
+    check_promoted_before_delivery(false).await;
+}
+
+#[tokio::test]
+async fn only_the_queue_owns_a_promoted_message_after_a_crash_before_delivery() {
+    check_promoted_before_delivery(true).await;
+}
+
+async fn check_promoted_before_delivery(crash: bool) {
     let workspace = tempfile::tempdir().expect("tempdir");
     let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
     let host = HostId::new("host_test");
@@ -890,7 +907,24 @@ async fn a_queued_message_no_agent_was_given_waits_again_after_a_stop() {
     })
     .await
     .expect("the queued message's turn started");
-    first.shutdown().await;
+    if crash {
+        let second = open_test_manager_with_journal(
+            FakeHarness::new().with_kind(HarnessKind::ClaudeCode),
+            host,
+            journal.clone(),
+        )
+        .await;
+        assert!(
+            second
+                .restart_continuation(&created.thread_id)
+                .await
+                .is_none()
+        );
+        assert_eq!(second.continue_restarted_threads().await, 0);
+        second.shutdown().await;
+    } else {
+        first.shutdown().await;
+    }
     let meta = persisted_meta(&journal, &created.thread_id).await;
     let waiting: Vec<_> = meta
         .queued
@@ -904,5 +938,109 @@ async fn a_queued_message_no_agent_was_given_waits_again_after_a_stop() {
         .collect();
     assert_eq!(waiting, [("then the printer", false)]);
     assert!(meta.claimed.is_empty());
+    assert!(
+        meta.restart.interrupted.is_none(),
+        "only the queue owns the promoted item"
+    );
     drop(gate);
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_owners_question_for_exactly_one_message() {
+    for crash in [true, false] {
+        let workspace = tempfile::tempdir().unwrap();
+        let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let host = HostId::new("host_test");
+        let (fake, injector) = FakeHarness::with_events(running_script()).with_event_injector();
+        let first = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let mut events = first.subscribe();
+        let created = first
+            .create_thread(new_thread(host.clone(), workspace.path(), "color"))
+            .await
+            .unwrap();
+        let (thread, turn) = (&created.thread_id, &created.turn_id);
+        wait_for_running_turn(&mut events).await;
+        injector.emit(HarnessEvent::ApprovalRequested {
+            approval_id: "provider".into(),
+            kind: ApprovalKind::Question,
+            prompt: "Color".into(),
+            native_subagent: None,
+            options: vec![],
+            questions: vec![rein_protocol::ApprovalQuestion {
+                id: "q".into(),
+                header: None,
+                question: "Which colors?".into(),
+                multi_select: true,
+                options: ["Red", "Green"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, label)| rein_protocol::ApprovalQuestionOption {
+                        id: Some(format!("o{n}")),
+                        label: label.into(),
+                        description: None,
+                    })
+                    .collect(),
+            }],
+        });
+        let cue = approval_cue(&first.inner.handle(thread).await.unwrap(), "provider").await;
+        if !crash {
+            first.shutdown().await;
+        }
+        drop(first);
+        let (fake, gate) = FakeHarness::new().with_send_gate();
+        let manager = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let mark = summary(&manager, thread).await.restart_interrupted.unwrap();
+        assert_eq!(mark.question_id.as_ref(), Some(&cue));
+        assert_eq!(manager.continue_restarted_threads().await, 0);
+        let invalid = [(vec!["wrong".into()], String::new())];
+        assert!(
+            manager
+                .answer_interrupted_question(thread, turn, &cue, &invalid)
+                .await
+                .is_err()
+        );
+        let answers = [(vec!["o0".into(), "o1".into()], "muted".into())];
+        let answer = || manager.answer_interrupted_question(thread, turn, &cue, &answers);
+        manager.fail_next_append("disk full");
+        assert!(answer().await.is_err());
+        let (a, b) = tokio::join!(answer(), answer());
+        assert_ne!(a.is_ok(), b.is_ok(), "{a:?}, {b:?}");
+        drop(manager);
+        let last =
+            open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal.clone()).await;
+        assert!(
+            last.answer_interrupted_question(thread, turn, &cue, &answers)
+                .await
+                .is_err()
+        );
+        assert_eq!(journal.read_wire_since(thread,0).await.unwrap().iter().filter(|wire|
+            matches!(&wire.event,Event::ItemCompleted{item:Item::Message{role:MessageRole::User,text,..},..} if text=="Which colors?\nRed, Green, muted")).count(),1);
+        gate.release();
+        last.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn an_older_restart_mark_cannot_authorize_the_threads_full_mode() {
+    let stopped = cut_short(HarnessKind::ClaudeCode, true, true).await;
+    let mut meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
+    meta.restart.authority = None;
+    meta.runtime_mode = RuntimeMode::FullAccess;
+    stopped.journal.upsert_thread(&meta).await.unwrap();
+    let (fake, settings) = running_fake(HarnessKind::ClaudeCode, true).with_session_settings();
+    let manager = reopen(fake, &stopped, true).await;
+    let mut events = manager.subscribe();
+    manager
+        .continue_thread(&stopped.thread_id, &stopped.turn_id)
+        .await
+        .unwrap();
+    wait_for_running_turn(&mut events).await;
+    assert!(settings.get().iter().any(|step| matches!(
+        step,
+        rein_harness::SettingChange::Started {
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            ..
+        }
+    )));
+    manager.shutdown().await;
 }

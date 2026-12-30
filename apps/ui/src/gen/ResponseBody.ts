@@ -589,6 +589,18 @@ journal_space?: boolean,
  */
 schedule_filters?: boolean, 
 /**
+ * Schedule edits can require the last observed updated_at.
+ */
+schedule_revision?: boolean, 
+/**
+ * A question interrupted by a restart can be answered by message.
+ */
+restart_questions?: boolean, 
+/**
+ * Project override writes can name and compare individual fields.
+ */
+project_override_fields?: boolean, 
+/**
  * The daemon answers [`crate::ClientRequest::Ping`] ahead of
  * running requests (ADR-204). An older daemon omits it, and a
  * client keeps probing with `list_hosts`.

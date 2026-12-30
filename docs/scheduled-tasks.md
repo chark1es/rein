@@ -42,9 +42,9 @@ fall-back hour runs at the first occurrence only, so 02:30 in Berlin runs once
 on the fall-back day; the same clock time a week later is the next run. A cron
 expression with several jobs in that hour returns the earliest UTC instant
 among them, so 02:00 and 02:30 jobs in Berlin both run in the first pass. A
-**Once** slot is taken when it is admitted, before the harness is asked to
-start: it never matches again in the repeated hour, and neither an edit nor a
-pause during the run followed by a resume re-arms the same date and time.
+**Once** slot is reserved before a run starts. Once its prompt reaches the
+thread or queue, neither an edit nor a pause and resume can repeat the same
+slot, even in the repeated hour.
 Naming a different date, time or time zone in an edit does arm a new slot.
 A spent **Once** marker written by a daemon from before the time zone joined
 that identity is migrated when the task is opened, so an upgrade cannot arm the
@@ -135,8 +135,22 @@ the next due run waits unadmitted and spends nothing (a once task keeps its
 slot). A run admitted but not yet starting starts nothing if its task was
 deleted or paused meanwhile, and gives a spent once slot back. When the daemon
 stops, a run that is already starting gets two seconds to finish and record
-itself, so a restart never starts the same slot twice; a run admitted but not
-yet starting gives its once slot back, so it runs after the restart.
+itself. If that takes longer, or the computer loses power, rein checks the
+receipt saved with the message. A run already in a thread or its queue gets
+its history and next time back without another prompt. A clock run that never
+reached either gets its slot back. An outstanding **Run now** or webhook
+request still agreed by the task resumes separately. A pause, edit or deletion
+before the message arrives cancels the old request. A manual run explicitly
+requested on a paused task still runs and leaves the task paused.
+
+If rein cannot read the receipt or find the previous thread, it holds the
+task for repair. Trimming the list of recent runs keeps the previous thread's
+identity. An older daemon may have left a spent **Once** slot with no proof
+about the message. Rein logs the uncertainty and leaves that slot spent.
+Check the thread before using **Run now**.
+
+When two devices edit a task, saving can report that something changed
+after the editor's last read. Review the latest settings before saving again.
 
 A **One thread, continuing** task that comes due while you use its thread
 waits: its prompt queues behind the running turn, and the history says

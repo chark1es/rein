@@ -40,6 +40,7 @@ const NOT_REPEATABLE = [
   "compact_thread",
   "confirm_pairing",
   "continue_thread",
+  "answer_interrupted_question",
   "create_direct_pairing",
   "create_schedule",
   "create_thread",

@@ -719,6 +719,7 @@ mod recall;
 mod record_lock;
 mod recovery;
 mod resolved_approvals;
+mod restart_question;
 mod setup_gate;
 mod upkeep;
 mod watchdog;
@@ -943,8 +944,8 @@ struct SendWork {
     /// that turn, checked under the record lock in the append that starts
     /// it: a turn that started meanwhile refuses it rather than queuing a
     /// stale "continue". It goes ahead of a queue left by the restart, which
-    /// was waiting for the turn it continues.
-    restart_of: Option<TurnId>,
+    /// was waiting for the turn it continues. An answer also names its card.
+    restart_of: Option<(TurnId, Option<String>)>,
     /// The run the computer that owns this peer child started (ADR-157): its
     /// turn replaces the thread's peer binding as it starts. See
     /// [`StoredQueuedMessage::replaces_binding`].
@@ -2958,18 +2959,42 @@ fn restart_mark(
     if record.meta.parent_thread_id.is_none() && record.meta.subagent_id.is_some() {
         return None;
     }
+    if record.meta.restart.returned_to_queue.as_ref() == Some(turn_id)
+        || record.meta.claimed.iter().any(|claim| {
+            claim.promoted
+                && claim.from_queue
+                && &claim.turn_id == turn_id
+                && claim.state != QueuedClaimState::Delivered
+        })
+    {
+        return None;
+    }
     // A continuation that is itself cut short is the same work, one restart
     // further along.
     let chain = match record.meta.restart.continued.as_ref() {
         Some(continued) if &continued.turn_id == turn_id => continued.chain.saturating_add(1),
         _ => 1,
     };
+    // A crash during recovery may already have closed the old session's
+    // waits. Preserve the mark written with those resolutions.
+    let earlier = record
+        .meta
+        .restart
+        .interrupted
+        .as_ref()
+        .filter(|m| &m.turn_id == turn_id);
+    let question_id = earlier
+        .and_then(|m| m.question_id.clone())
+        .or_else(|| restart_question::outstanding(record, turn_id));
     Some(crate::journal::InterruptedTurn {
+        question_id,
         turn_id: turn_id.clone(),
         at,
         cause,
         chain,
-        awaiting_person: record.state.pending_approval || record.state.pending_question,
+        awaiting_person: record.state.pending_approval
+            || record.state.pending_question
+            || earlier.is_some_and(|m| m.awaiting_person),
     })
 }
 
@@ -5325,6 +5350,7 @@ impl ThreadRecord {
                     .filter(|_| self.active.is_none())
                     .map(|mark| {
                         Box::new(rein_protocol::RestartInterruption {
+                            question_id: mark.question_id.clone(),
                             turn_id: mark.turn_id.clone(),
                             at: mark.at,
                             native_resume: self.resumes_natively(),
@@ -5819,6 +5845,7 @@ impl ThreadRecord {
         // waiting: it is cleared in the append that records this one, so no
         // continuation can follow it (ADR-117).
         self.meta.restart.interrupted = None;
+        self.meta.restart.returned_to_queue = None;
         if self.meta.queued.is_empty() && self.meta.claimed.iter().all(|claim| claim.promoted) {
             self.meta.restart.queue_held = false;
         }
@@ -5836,6 +5863,13 @@ impl ThreadRecord {
             self.branch = branch;
         }
         let (ceiling, grant) = self.bind_peer_grant(ceiling, grant);
+        // Keep the cap even after the adapter takes the prompt and its
+        // queue claim disappears. A continuation is still this work.
+        self.meta.restart.authority = Some(crate::journal::TurnAuthority(
+            turn_id.clone(),
+            ceiling,
+            grant.clone(),
+        ));
         let item_id = assistant_item_id(&turn_id);
         let dispatch = Arc::new(TurnDispatch::new_for_work(
             turn_id.clone(),
@@ -6256,9 +6290,13 @@ impl ThreadRecord {
             .collect();
         let mut front = 0;
         for id in waiting {
-            // OpenCode can accept a POST even after Stop. Only its explicit
-            // inbox cancellation (handled above) permits automatic resend.
-            let uncertain = self.meta.harness == HarnessKind::Opencode;
+            // OpenCode can accept a POST even after Stop. Codex builds
+            // without client IDs may also have recorded a steer silently.
+            // Only an explicit negative receipt permits automatic resend.
+            let uncertain = matches!(
+                self.meta.harness,
+                HarnessKind::Opencode | HarnessKind::Codex
+            );
             if self.requeue_unread_steer_at(&id, front, uncertain) {
                 front += 1;
             }
@@ -6519,6 +6557,21 @@ impl ThreadRecord {
         true
     }
 
+    /// Persist alongside the recovered row, including if recovery dies
+    /// before HostLost. Its pending item still stays out of future handoffs.
+    fn queue_owns_prompt(&mut self, turn: &TurnId) {
+        self.meta.restart.returned_to_queue = Some(turn.clone());
+        if self
+            .meta
+            .restart
+            .interrupted
+            .as_ref()
+            .is_some_and(|mark| &mark.turn_id == turn)
+        {
+            self.meta.restart.interrupted = None;
+        }
+    }
+
     /// Puts every claim whose delivery is known not to have happened back in
     /// the queue, and keeps the ones that may have happened as visible rows.
     ///
@@ -6582,6 +6635,7 @@ impl ThreadRecord {
                     continue;
                 }
                 if claim.state == QueuedClaimState::Sending {
+                    self.queue_owns_prompt(&claim.turn_id);
                     if is_goal_control(&claim.message) {
                         self.restore_goal_control(claim.message, false);
                     } else {
@@ -6610,6 +6664,12 @@ impl ThreadRecord {
                     restored = true;
                 }
                 continue;
+            }
+            if claim.promoted
+                && claim.state != QueuedClaimState::Delivered
+                && (claim.from_queue || claim.state == QueuedClaimState::Sending)
+            {
+                self.queue_owns_prompt(&claim.turn_id);
             }
             let index = (claim.index as usize).min(self.meta.queued.len());
             match claim.state {
@@ -11182,6 +11242,19 @@ impl ThreadManager {
                 }
                 threads.insert(thread_id.as_str().to_owned(), handle.clone());
             }
+            if let Some(key) = start_id
+                .as_ref()
+                .filter(|id| id.starts_with(crate::schedules::LAUNCH_PREFIX))
+            {
+                record.next_receipt = Some(crate::journal::SendReceipt {
+                    client_message_id: key.clone(),
+                    turn_id: turn_id.clone(),
+                    seq: 0,
+                    queued_message_id: None,
+                    unrecorded: false,
+                    recorded_at: now,
+                });
+            }
             // The new thread's first message and its undelivered marker are one
             // commit: a thread whose row exists without either would be a
             // conversation with a turn nothing can ever deliver.
@@ -13071,6 +13144,7 @@ impl ThreadManager {
         text: String,
         ceiling: Option<RuntimeMode>,
         run: ScheduledRun,
+        launch: Option<String>,
     ) -> Result<AcceptedMessage, ManagerError> {
         let (waits, harness, meta_settings) = {
             let handle = self.inner.handle(thread_id).await?;
@@ -13104,6 +13178,7 @@ impl ThreadManager {
                 ceiling,
                 automatic: true,
                 scheduled: Some(run),
+                client_message_id: launch,
                 ..SendWork::default()
             },
         )
@@ -13118,6 +13193,7 @@ impl ThreadManager {
         text: String,
         ceiling: Option<RuntimeMode>,
         run: &ScheduledRun,
+        launch: &str,
     ) -> Result<AcceptedMessage, ManagerError> {
         let current = {
             let handle = self.inner.handle(thread_id).await?;
@@ -13125,7 +13201,8 @@ impl ThreadManager {
             ThreadSettings::of(&record.meta)
         };
         self.apply_run_settings(thread_id, &current, run).await?;
-        self.send_message_fresh(thread_id, text, ceiling).await
+        self.send_fresh_with_receipt(thread_id, text, ceiling, Some(launch.to_owned()))
+            .await
     }
 
     /// Makes an idle thread's settings match a scheduled run's.
@@ -13465,8 +13542,33 @@ impl ThreadManager {
         thread_id: &ThreadId,
         text: String,
         attachments: Vec<AttachmentId>,
-        work: SendWork,
+        mut work: SendWork,
     ) -> Result<AcceptedMessage, ManagerError> {
+        if let Some((turn, _)) = &work.restart_of {
+            // Explicit Continue, automatic restart and a recovered answer
+            // all take their authority from the interrupted turn. Do this
+            // before session checks, even for a native resume. The append
+            // rechecks the same turn id after every await.
+            let handle = self.inner.handle(thread_id).await?;
+            let record = handle.read().await;
+            let restart = &record.meta.restart;
+            if restart
+                .interrupted
+                .as_ref()
+                .is_none_or(|mark| &mark.turn_id != turn)
+            {
+                return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
+            }
+            match &restart.authority {
+                Some(crate::journal::TurnAuthority(id, ceiling, grant)) if id == turn => {
+                    work.ceiling = *ceiling;
+                    work.grant = grant.clone();
+                }
+                // A legacy turn or a missing association is never proof
+                // that the sender allowed the current thread mode.
+                _ => work.ceiling = Some(RuntimeMode::ApprovalRequired),
+            }
+        }
         let mut files_in_use = false;
         if attachments.is_empty() {
             return self
@@ -14310,18 +14412,19 @@ impl ThreadManager {
         // continues; the chain and whether the harness resumes are read under
         // this same lock (ADR-117).
         let continuation = match restart_of.as_ref() {
-            Some(turn_id) => match record
-                .meta
-                .restart
-                .interrupted
-                .as_ref()
-                .filter(|mark| &mark.turn_id == turn_id)
-            {
-                Some(mark) => Some((mark.chain, record.resumes_natively())),
-                None => {
-                    return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
+            Some((turn_id, question)) => {
+                match record.meta.restart.interrupted.as_ref().filter(|mark| {
+                    &mark.turn_id == turn_id
+                        && question
+                            .as_ref()
+                            .is_none_or(|id| mark.question_id.as_ref() == Some(id))
+                }) {
+                    Some(mark) => Some((mark.chain, record.resumes_natively())),
+                    None => {
+                        return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
+                    }
                 }
-            },
+            }
             None => None,
         };
 
@@ -15710,6 +15813,17 @@ impl ThreadManager {
         text: String,
         ceiling: Option<RuntimeMode>,
     ) -> Result<AcceptedMessage, ManagerError> {
+        self.send_fresh_with_receipt(thread_id, text, ceiling, None)
+            .await
+    }
+
+    async fn send_fresh_with_receipt(
+        &self,
+        thread_id: &ThreadId,
+        text: String,
+        ceiling: Option<RuntimeMode>,
+        launch: Option<String>,
+    ) -> Result<AcceptedMessage, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         // An edit, move, switch or newer session can invalidate the old
         // conversation while we wait for the detached process to exit.
@@ -15774,7 +15888,18 @@ impl ThreadManager {
             tracing::warn!(%thread_id, %error, "harness shutdown before a fresh scheduled run failed");
         }
         let sent = self
-            .send_automatic_message(thread_id, text, Vec::new(), ceiling, None)
+            .send_message_with_work(
+                thread_id,
+                text,
+                Vec::new(),
+                SendWork {
+                    mode: SendMode::Queue,
+                    ceiling,
+                    automatic: true,
+                    client_message_id: launch,
+                    ..SendWork::default()
+                },
+            )
             .await;
         if sent.is_err() {
             // Nothing started: the next message resumes the conversation this
@@ -18015,7 +18140,7 @@ impl ThreadManager {
             item_id: Some(client_item_id(&client_message_id)),
             automatic,
             client_message_id: Some(client_message_id.clone()),
-            restart_of: Some(turn_id.clone()),
+            restart_of: Some((turn_id.clone(), None)),
             ..SendWork::default()
         };
         let (text, files) = self
@@ -20389,19 +20514,43 @@ impl Inner {
         }
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            // A title job takes a place before it starts its model call, so a
-            // burst runs a few at a time next to the agents themselves, and
-            // the call's own timeout starts only once it really runs.
-            let result = if service.titles_enabled().await {
-                let _place = inner.title_places.acquire().await.ok();
-                rein_harness::agent_process::in_family(
-                    thread_id.to_string(),
-                    service.thread_title(&prompt, &workspace, harness),
-                )
-                .await
-            } else {
-                Err(TextGenerationError::Disabled)
-            };
+            // Automatic titles alone share a deadline for waiting, calls
+            // and backoff. Only the typed timeout is unambiguously transient.
+            // A provider refusal may be quota, authentication or policy.
+            let result = tokio::time::timeout(Duration::from_secs(45), async {
+                for delay in [0, 250, 1000] {
+                    if delay != 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    let Ok(_place) = inner.title_places.acquire().await else {
+                        return Err(TextGenerationError::Disabled);
+                    };
+                    if inner.closed.load(Ordering::Relaxed) || !service.titles_enabled().await {
+                        return Err(TextGenerationError::Disabled);
+                    }
+                    let Ok(handle) = inner.handle(&thread_id).await else {
+                        return Err(TextGenerationError::Disabled);
+                    };
+                    {
+                        let record = handle.read().await;
+                        if record.closed || record.meta.title_source != TitleSource::Prompt {
+                            return Err(TextGenerationError::Disabled);
+                        }
+                    }
+                    let result = rein_harness::agent_process::in_family(
+                        thread_id.to_string(),
+                        service.thread_title(&prompt, &workspace, harness),
+                    )
+                    .await;
+                    if !matches!(result, Err(TextGenerationError::Timeout)) {
+                        return result;
+                    }
+                    // The place drops before the next delay.
+                }
+                Err(TextGenerationError::Timeout)
+            })
+            .await
+            .unwrap_or(Err(TextGenerationError::Timeout));
             match result {
                 Ok(title) => {
                     inner.apply_generated_title(&thread_id, title).await;
@@ -23096,6 +23245,25 @@ impl Inner {
                         status: rein_protocol::SecretRequestStatus::Cancelled,
                     })
                     .collect();
+                // Publish the reference with the withdrawal. A second crash
+                // before TurnCompleted must not lose the unanswered card or
+                // make a human wait eligible for automatic continuation.
+                if let Some(latest) = newest.as_ref().filter(|latest| latest.is_open())
+                    && (waited_on_person || !open.approvals.is_empty() || !wire.is_empty())
+                    && let Some(mut mark) = restart_mark(
+                        &record,
+                        &latest.turn_id,
+                        crate::journal::RestartCause::Crashed,
+                        now,
+                    )
+                {
+                    mark.awaiting_person = true;
+                    if mark.question_id.is_none() {
+                        mark.question_id =
+                            restart_question::interrupted(&record, latest, &open.approvals);
+                    }
+                    record.meta.restart.interrupted = Some(mark);
+                }
                 wire.extend(open.approvals.into_iter().map(|approval_id| {
                     Event::ApprovalResolved {
                         thread_id: record.meta.thread_id.clone(),
@@ -23178,6 +23346,10 @@ impl Inner {
                     });
                 let hint = if mark.is_some() {
                     "Continue picks up where it left off"
+                } else if interrupted.is_some()
+                    && record.meta.restart.returned_to_queue == interrupted
+                {
+                    "Check the recovered message in the queue"
                 } else {
                     "Send the message again to resume the work"
                 };
@@ -28403,14 +28575,16 @@ impl Inner {
                             active.provider_inside = true;
                         }
                     } else {
+                        let ceiling = record.session.ceiling_for(generation);
+                        let grant = record.session.grant_for(generation);
                         let dispatch = record.begin_turn_for_work(
                             now,
                             UserInput {
                                 text: String::new(),
                                 attachments: Vec::new(),
                             },
-                            None,
-                            None,
+                            ceiling,
+                            grant,
                         );
                         // Nothing is written for this turn: the provider holds
                         // its prompt already, so the turn is on the wire and
@@ -30918,10 +31092,14 @@ impl Inner {
         // policy resume below is a new prompt, but it continues that turn and
         // must not run with more autonomy than it had. Captured before
         // `clear_pause` forgets the pause.
-        let ceiling = record
+        let live = record
             .scheduled_limit
             .as_ref()
             .and_then(|scheduled| scheduled.ceiling);
+        let ceiling = match (live, schedule.mode_ceiling) {
+            (Some(cap), Some(stored)) => Some(cap.clamped_to(stored)),
+            _ => live.or(schedule.mode_ceiling),
+        };
         let prompt = schedule.prompt.clone();
         let now = self.now();
         record.clear_pause();
@@ -35001,8 +35179,11 @@ mod tests {
             run: &mut rein_protocol::ScheduleRun,
             task: &rein_protocol::ScheduleTask,
             keep: usize,
+            launch: Option<&str>,
         ) -> Result<(), crate::journal::JournalError> {
-            self.inner.commit_schedule_run(run, task, keep).await
+            self.inner
+                .commit_schedule_run(run, task, keep, launch)
+                .await
         }
 
         async fn schedule_runs(
@@ -42455,6 +42636,48 @@ mod tests {
             }
         }
         assert!(saw_generated, "the generated title is a normal upsert");
+    }
+
+    #[tokio::test]
+    async fn only_an_automatic_timeout_gets_another_attempt() {
+        struct Once(std::sync::atomic::AtomicUsize, TextGenerationError);
+        #[async_trait::async_trait]
+        impl TextGeneration for Once {
+            async fn thread_title(
+                &self,
+                _: &str,
+                _: &str,
+                _: HarnessKind,
+            ) -> Result<String, TextGenerationError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(self.1.clone())
+                } else {
+                    Ok("Recovered".into())
+                }
+            }
+        }
+        for (error, calls) in [
+            (TextGenerationError::Timeout, 2),
+            (TextGenerationError::Unauthorized, 1),
+            (TextGenerationError::Provider("quota".into()), 1),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let host = HostId::new("titles");
+            let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+            let backend = Arc::new(Once(Default::default(), error));
+            manager.set_text_generation(backend.clone());
+            let thread = manager
+                .create_thread(new_thread(host, workspace.path(), "Original"))
+                .await
+                .unwrap();
+            manager.inner.wait_for_titles().await;
+            assert_eq!(backend.0.load(Ordering::SeqCst), calls);
+            assert_eq!(
+                manager.thread_meta(&thread.thread_id).await.unwrap().title,
+                if calls == 2 { "Recovered" } else { "Original" }
+            );
+            manager.shutdown().await;
+        }
     }
 
     #[tokio::test]
@@ -57424,32 +57647,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_opencode_does_not_make_an_unanswered_steer_sendable_again() {
-        let (manager, mut events, created, _steers, _injector, _workspace) =
-            pending_steer_for(HarnessKind::Opencode).await;
-        steer_now(&manager, &created, "go left").await;
-        manager.interrupt(&created.thread_id).await.unwrap();
-        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
-        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
-        assert_eq!(queued_texts(&page), ["go left"]);
-        assert!(page.queued[0].delivery_unknown && !page.queued[0].steerable);
+    async fn stopping_without_a_receipt_does_not_make_an_ambiguous_steer_sendable_again() {
+        for kind in [HarnessKind::Opencode, HarnessKind::Codex] {
+            let (manager, mut events, created, _steers, _injector, _workspace) =
+                pending_steer_for(kind).await;
+            steer_now(&manager, &created, "go left").await;
+            manager.interrupt(&created.thread_id).await.unwrap();
+            assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+            let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+            assert_eq!(queued_texts(&page), ["go left"]);
+            assert!(page.queued[0].delivery_unknown && !page.queued[0].steerable);
 
-        // A new message lifts the Stop hold. Only that message can run.
-        let next = manager
-            .send_message(&created.thread_id, "go right".into(), Vec::new())
-            .await
-            .unwrap();
-        assert!(next.queued_message_id.is_none());
-        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
-        assert_eq!(queued_texts(&page), ["go left"]);
-        assert!(page.queued[0].delivery_unknown);
-        manager.shutdown().await;
+            // A new message lifts the Stop hold. Only that message can run.
+            let next = manager
+                .send_message(&created.thread_id, "go right".into(), Vec::new())
+                .await
+                .unwrap();
+            assert!(next.queued_message_id.is_none());
+            let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+            assert_eq!(queued_texts(&page), ["go left"]);
+            assert!(page.queued[0].delivery_unknown);
+            manager.shutdown().await;
+        }
     }
 
     #[tokio::test]
     async fn a_stop_puts_an_unread_steer_back_at_the_front_of_the_held_queue() {
         let (manager, mut events, created, _steers, _injector, _workspace) =
-            pending_steer_thread().await;
+            pending_steer_for(HarnessKind::ClaudeCode).await;
         manager
             .send_message(&created.thread_id, "still queued".into(), Vec::new())
             .await
@@ -58922,6 +59147,13 @@ mod tests {
             [("never written", true)],
             "the crash lost the only copy of the promoted message"
         );
+        assert!(
+            restarted
+                .restart_continuation(&created.thread_id)
+                .await
+                .is_none()
+        );
+        assert_eq!(restarted.continue_restarted_threads().await, 0);
         assert_eq!(
             restarted_sends.get(),
             0,

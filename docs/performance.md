@@ -321,6 +321,15 @@ otherwise load it lazily (see below).
   final shape. A source-scan test (`crates/rein-core/tests/sqlite_reads_name_columns.rs`) fails
   on a new wildcard in the SQLite stores (WP66).
 
+### Bounded background retries
+
+Automatic thread titles retry a timeout at most twice. All three attempts,
+waiting for a place and the delays share 45 seconds. The delay frees the
+place for another thread. A title the person chose stays theirs. A checkout
+that missed two file checkpoint deadlines gets a single foreground probe
+after two minutes, or returns to normal when its background warm-up succeeds.
+The daemon keeps the last timeout for at most 128 checkout paths (ADR-313).
+
 ## Keeping the startup bundle small
 
 Follow these rules whenever you add a screen, dialog, viewer, library or translation namespace so

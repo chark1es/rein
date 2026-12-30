@@ -282,6 +282,10 @@ Cmd/Ctrl+Enter uses the other action. Add Shift when Enter inserts a new line.
   versions of Claude Code, OpenCode and Antigravity can read a follow-up while working.
   Claude slash commands wait for their own turn. For generic ACP and older agents,
   steering stops the current turn and starts a new one with the follow-up.
+  For an ordinary Codex steer, rein waits for Codex to report the message in
+  that turn. If the turn ends without confirmation, the queue shows the
+  message as possibly delivered. Check the conversation before sending it
+  again, especially with older Codex versions that omit the confirmation.
   Claude Code and OpenCode read a steer at their next step, which can be after a long
   tool call. Until then it shows as a row in the queue, and approvals and Stop still
   answer at once. Once the agent reads it, it joins the running turn's transcript.

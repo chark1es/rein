@@ -574,7 +574,23 @@ thread_id: ThreadId,
 /**
  * The cut-short turn, as `restart_interrupted` named it.
  */
-turn_id: TurnId, } | { "type": "set_thread_continue_after_restart", 
+turn_id: TurnId, } | { "type": "answer_interrupted_question", 
+/**
+ * Thread to continue.
+ */
+thread_id: ThreadId, 
+/**
+ * The interrupted turn.
+ */
+turn_id: TurnId, 
+/**
+ * Its question.
+ */
+approval_id: string, 
+/**
+ * Picks and text per question, in order. An empty list dismisses.
+ */
+answers: Array<[Array<string>, string]>, } | { "type": "set_thread_continue_after_restart", 
 /**
  * Thread to change.
  */
@@ -1597,7 +1613,11 @@ task_id: ScheduleTaskId,
 /**
  * New fields.
  */
-task: ScheduleDraft, } | { "type": "delete_schedule", 
+task: ScheduleDraft, 
+/**
+ * With hello.schedule_revision, the updated_at used to prepare this edit.
+ */
+expected_updated_at?: string, } | { "type": "delete_schedule", 
 /**
  * Task to delete.
  */
@@ -3174,7 +3194,15 @@ path: string,
 /**
  * The new overrides; `None` fields inherit.
  */
-overrides: ProjectConfigOverrides, } | { "type": "get_project_config_defaults", 
+overrides: ProjectConfigOverrides, 
+/**
+ * With hello.project_override_fields, only change these keys. Omitted values inherit.
+ */
+fields?: Array<string>, 
+/**
+ * Compare just the selected fields with what the editor read.
+ */
+expected_overrides?: ProjectConfigOverrides, } | { "type": "get_project_config_defaults", 
 /**
  * Host to ask.
  */

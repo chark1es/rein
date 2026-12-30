@@ -113,6 +113,11 @@ a complete pre-turn checkpoint. A thread in the project's main checkout rewinds
 its conversation only, because restoring a shared checkout would change files
 other work sees.
 
+After two slow captures in one checkout, rein lets further prompts through
+without another five-second wait. File rewind is unavailable for those turns.
+A successful background warm-up clears the pause. Otherwise the next prompt
+after two minutes tries a fresh capture. Other checkouts stay independent.
+
 A complete checkpoint is the git tree of the whole worktree captured just
 before the turn's prompt reaches the agent: every tracked file and every
 untracked file git does not ignore. It covers files a shell command changed even

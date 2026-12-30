@@ -748,6 +748,18 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         schedule_filters: bool,
+        /// Schedule edits can require the last observed updated_at.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        schedule_revision: bool,
+        /// A question interrupted by a restart can be answered by message.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        restart_questions: bool,
+        /// Project override writes can name and compare individual fields.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        project_override_fields: bool,
         /// The daemon answers [`crate::ClientRequest::Ping`] ahead of
         /// running requests (ADR-204). An older daemon omits it, and a
         /// client keeps probing with `list_hosts`.
@@ -3216,6 +3228,8 @@ mod tests {
                 fs_download,
                 journal_space,
                 schedule_filters,
+                schedule_revision,
+                project_override_fields,
                 daemon_now,
                 mcp_edits,
                 idempotent_actions,
@@ -3243,6 +3257,8 @@ mod tests {
                 assert!(!journal_space);
                 // ... and drops a webhook task's filters (ADR-268).
                 assert!(!schedule_filters);
+                assert!(!schedule_revision);
+                assert!(!project_override_fields);
                 // ... and ignores a delete's `base_etag` (ADR-222).
                 assert!(!guarded_delete);
                 assert!(!guarded_revert);

@@ -2206,16 +2206,16 @@ static WARMING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// starts from the same cold cache. One warm-up per checkout and at most
 /// [`WARM_AT_ONCE`] at a time, each bounded by [`WARM_LIMIT`]. Blocking; run it
 /// on the blocking pool after the prompt has gone.
-pub fn warm_checkpoint_cache(workspace: &Path) {
+pub fn warm_checkpoint_cache(workspace: &Path) -> bool {
     let Some(repo) = toplevel(workspace) else {
-        return;
+        return false;
     };
     {
         let mut warming = WARMING
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if warming.len() >= WARM_AT_ONCE || warming.contains(&repo) {
-            return;
+            return false;
         }
         warming.push(repo.clone());
     }
@@ -2233,8 +2233,12 @@ pub fn warm_checkpoint_cache(workspace: &Path) {
         deadline: Some(Instant::now() + WARM_LIMIT),
         step: Some(WARM_LIMIT),
     };
-    if let Err(error) = worktree_tree(&repo, bound) {
-        tracing::debug!(%error, "the checkpoint warm-up stopped early");
+    match worktree_tree(&repo, bound) {
+        Ok(tree) => tree.is_some(),
+        Err(error) => {
+            tracing::debug!(%error, "the checkpoint warm-up stopped early");
+            false
+        }
     }
 }
 
