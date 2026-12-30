@@ -11,6 +11,7 @@ import type {
   ThreadSummary,
 } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
+import { setBounded } from "@/lib/boundedMap";
 import { i18n } from "@/lib/i18n";
 import { clientFor, getClient } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
@@ -405,8 +406,64 @@ export function useGitStep(thread: string): GitStep | null | undefined {
   );
 }
 
+/**
+ * Pushes that landed while the status after them could not be read, counted for
+ * each thread. Whoever shows a status holds the count its last read began at
+ * against this one: until a later read is in, what it shows is from before the
+ * push, and is said to be.
+ */
+const unreadPushes = new Map<string, number>();
+const unreadListeners = new Set<() => void>();
+
+export function noteUnreadPush(thread: string): void {
+  setBounded(unreadPushes, thread, unreadPush(thread) + 1, 200);
+  for (const listener of [...unreadListeners]) listener();
+}
+
+/** How many there were; 0 for none. */
+export function unreadPush(thread: string): number {
+  return unreadPushes.get(thread) ?? 0;
+}
+
+export function useUnreadPush(thread: string): number {
+  const read = () => unreadPush(thread);
+  return useSyncExternalStore(
+    (listener) => {
+      unreadListeners.add(listener);
+      return () => unreadListeners.delete(listener);
+    },
+    read,
+    read,
+  );
+}
+
+/** How long after each failed read the status is asked for again. */
+export const READ_AGAIN_MS = [2_000, 6_000, 20_000] as const;
+
+/**
+ * Asks for a status until one is read, a few times; focus, the menu and the
+ * refresh button ask after that. Returns how to stop.
+ */
+export function readAgain(read: () => Promise<boolean>): () => void {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const attempt = async (at: number) => {
+    const done = await read();
+    const wait = READ_AGAIN_MS[at];
+    if (done || stopped || wait === undefined) return;
+    timer = setTimeout(() => void attempt(at + 1), wait);
+  };
+  void attempt(0);
+  return () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+  };
+}
+
 /** What a chain needs from the person to go on, with what it was decided from. */
 export type GitQuestion =
+  /** The daemon refused: the workspace is not as the person saw it. */
+  | { kind: "look" }
   | {
       kind: "message";
       action: GitChainAction;

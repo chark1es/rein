@@ -3,6 +3,7 @@ import type {
   ForgeRepoInfo,
   ForgeRepoRef,
   GitPushTarget,
+  GitTarget,
   GitThreadStatus,
 } from "@/gen";
 
@@ -108,7 +109,8 @@ export type QuickHint =
   | "ambiguousRemote"
   | "forgeLoading"
   | "noCommits"
-  | "upToDate";
+  | "upToDate"
+  | "unread";
 
 /** The button's one action. */
 export type QuickAction =
@@ -457,7 +459,8 @@ export type MenuReason =
   | "forgeError"
   | "forgeLoading"
   | "onDefault"
-  | "noCommits";
+  | "noCommits"
+  | "unread";
 
 /** The menu: each step on its own, with the reason a step is off. */
 export function buildMenuItems(
@@ -550,6 +553,72 @@ export function pushesToDefaultBranch(
   // branch might be it.
   if (target && pushDefaultUnknown(target, forge)) return true;
   return onDefaultBranch(status, forge);
+}
+
+/**
+ * The button after a push whose new status could not be read: it keeps its
+ * words, and offers nothing decided from what may not be true any more. A push
+ * that landed is never offered again as if it had not.
+ */
+export function unreadAction(action: QuickAction): QuickAction {
+  return action.kind === "view_pr" ? action : hint(action.label, "unread");
+}
+
+/** The menu for the same: Commit… stays, since its panel reads for itself. */
+export function unreadMenu(items: GitMenuItem[]): GitMenuItem[] {
+  return items.map((item) =>
+    item.id === "view_pr" || item.id === "commit" || item.disabledReason
+      ? item
+      : { ...item, disabledReason: "unread" as const },
+  );
+}
+
+/** What a workspace no longer has as a person saw it, as keys under `dialogs:git.moved`. */
+export type Moved = "branch" | "commit" | "remote";
+export const MOVES = ["branch", "commit", "remote"] as const satisfies readonly Moved[];
+
+/**
+ * What is different now from what a write was pinned to, or null. Only what the
+ * pin names is held against `now`, so a daemon that says no commit is compared
+ * by branch and remote, as before.
+ */
+export function movedFrom(pin: GitTarget, now: GitThreadStatus): Moved | null {
+  if (now.branch !== pin.branch) return "branch";
+  if (
+    pin.head_commit !== undefined &&
+    now.head_commit !== undefined &&
+    now.head_commit !== pin.head_commit
+  ) {
+    return "commit";
+  }
+  if (pin.push_remote === null) return null;
+  const target = pushTarget(now);
+  const same =
+    target?.remote === pin.push_remote && (pin.push_url === null || target.url === pin.push_url);
+  return same ? null : "remote";
+}
+
+/**
+ * What a newer status changes about the one a person is deciding from, or null
+ * when both are the same branch, commit and place to push to. Changed files are
+ * no difference: a commit takes them as they are when it is made.
+ */
+export function movedSince(seen: GitThreadStatus, now: GitThreadStatus): Moved | null {
+  if (now.branch !== seen.branch) return "branch";
+  if (
+    seen.head_commit !== undefined &&
+    now.head_commit !== undefined &&
+    now.head_commit !== seen.head_commit
+  ) {
+    return "commit";
+  }
+  return sameDestination(seen, now) ? null : "remote";
+}
+
+/** Whether both are on the same branch and push it to the same place. */
+export function sameDestination(a: GitThreadStatus, b: GitThreadStatus): boolean {
+  const [from, to] = [pushTarget(a), pushTarget(b)];
+  return a.branch === b.branch && from?.remote === to?.remote && from?.url === to?.url;
 }
 
 /** Which files the panel's next commit takes. */
