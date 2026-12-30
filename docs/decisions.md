@@ -23978,8 +23978,11 @@ it or takes it over like any other.
 
 ### Consequences
 
-- Old words from before a sign-out that are not offered stay unseen, also when the same person signs in again. Drafts
-  with their files, answers and forms go after 30 days. Stashed prompts and chips have no such limit and stay stored.
+- Old words from before a sign-out that are not offered stay unseen until the account that signed out last is back on
+  this device. The sign-out notes this device's row in that account, which stays the same and is never another
+  account's, and since when its words were its own. Once another account was here in between, or with an older build's
+  sign-out, they stay unseen. They carry no account, and an offer to whoever is there now would show them to another
+  person. Drafts with their files, answers and forms go after 30 days. Stashed prompts and chips have no such limit and stay stored.
   Chips alone do not say when they were written, and count as from before.
 - How far a clock was ahead while an older build ran is noted nowhere. If that build also made the sign-out, words
   dated more than an hour too late count as from after it, once that time has come.

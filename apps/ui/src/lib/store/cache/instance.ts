@@ -60,6 +60,10 @@ type Leaving = {
   mark: string;
   /** When the last of what an older build kept was written, by the clock of then ({@link newestOld}). */
   newest: number;
+  /** This device's row in the account that ended; null where that was not known. */
+  device: string | null;
+  /** What {@link hereSince} said for that account. */
+  since: number | null;
 };
 
 function forgottenMark(): string | null {
@@ -74,7 +78,7 @@ let knownMark = forgottenMark();
 
 function markForgotten(): void {
   const mark = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-  const leaving: Leaving = { mark, newest: newestOld() };
+  const leaving: Leaving = { mark, newest: newestOld(), device: row(), since: hereSince() };
   try {
     if (typeof window === "undefined") return;
     window.localStorage.setItem(FORGOTTEN_KEY, mark);
@@ -130,18 +134,27 @@ function signedOutAt(): number | null {
 }
 
 let arrival: () => number | null = () => null;
+let row: () => string | null = () => null;
 
-/** The account's store says since when nobody but the account of now can have been here. */
-export function setAccountArrival(read: () => number | null): void {
-  arrival = read;
+/**
+ * The account's store says since when nobody but the account of now can have been here,
+ * and which row this device has in it: the same one after a sign-out, and never another
+ * account's.
+ */
+export function setAccountArrival(came: () => number | null, device: () => string | null): void {
+  arrival = came;
+  row = device;
 }
 
 /**
  * From when on what is kept without a name can only be of whoever is here now; null
  * where nobody else is known to have been. The last sign-out says it, and for an account
- * also when this device came to it: a build from before that noted no sign-out.
+ * also when this device came to it: a build from before that noted no sign-out. Where the
+ * account that signed out last is back, that sign-out parts nobody's words.
  */
 export function hereSince(): number | null {
+  const last = lastLeaving();
+  if (last?.device && last.device === row()) return last.since ?? null;
   const [left, came] = [signedOutAt(), arrival()];
   return left === null || came === null ? (left ?? came) : Math.max(left, came);
 }

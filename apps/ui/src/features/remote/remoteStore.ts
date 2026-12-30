@@ -301,20 +301,34 @@ export type RemoteState = {
  */
 const CLOCK_AHEAD_MS = 60 * 60_000;
 
+/**
+ * This device's row in the account of now; undefined without one. As the app starts,
+ * threads can open before the account is read: the saved session says already whose it
+ * will be.
+ */
+function rowNow(): ConnectDevice | null | undefined {
+  const { phase, device } = getRemoteState();
+  return phase === "signed_in"
+    ? device
+    : phase === "loading"
+      ? peekCredentials()?.device
+      : undefined;
+}
+
 /** See `hereSince`: this device's row in the account dates from its sign-in. */
-setAccountArrival(() => {
-  const { phase, device, verified } = getRemoteState();
-  // As the app starts, threads can open before the account is read: the saved session
-  // says already whose it will be.
-  const saved = phase === "loading" ? peekCredentials() : null;
-  if (phase === "signed_in" || saved !== null) {
-    const came = Date.parse((saved?.device ?? device)?.created_at ?? "");
-    return Number.isNaN(came) ? null : came + CLOCK_AHEAD_MS;
-  }
-  // Computers were checked for an account that is gone, whoever's it was: also when a
-  // sign-in is on its way or failed, and when a revoked device emptied the record.
-  return verified !== null ? Date.now() : null;
-});
+setAccountArrival(
+  () => {
+    const row = rowNow();
+    if (row !== undefined) {
+      const came = Date.parse(row?.created_at ?? "");
+      return Number.isNaN(came) ? null : came + CLOCK_AHEAD_MS;
+    }
+    // Computers were checked for an account that is gone, whoever's it was: also when a
+    // sign-in is on its way or failed, and when a revoked device emptied the record.
+    return getRemoteState().verified !== null ? Date.now() : null;
+  },
+  () => rowNow()?.id ?? null,
+);
 
 /**
  * What the phone shows after claiming a pairing and before it trusts the

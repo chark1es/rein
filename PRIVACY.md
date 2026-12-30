@@ -343,8 +343,9 @@ It looks for such computers when the app starts, and once an hour while it is op
 
 Signing out does not delete message drafts, prompts you stashed, replies that were not sent, and
 comments you have not posted. They stay on that device until you send or discard them; all but
-stashed prompts and started reviews go after 30 days. Your recent thread searches are deleted when
-you sign out.
+stashed prompts and started reviews go after 30 days. To tell what an older version kept for you
+from another person's, the device remembers when you last signed out and its own id in that account.
+Your recent thread searches are deleted when you sign out.
 
 An edit or a comment that looks like it holds a secret is not stored. The app goes by the name of
 the file (such as `.env`, `.git-credentials` or a key file) and by the text (such as the first line
