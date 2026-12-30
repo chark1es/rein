@@ -3,6 +3,7 @@ import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 import type { ThreadId } from "@/gen";
 import type { DraftRevision } from "@/lib/drafts";
 import { createKeptWork, onWorkForgotten, type WorkOwner } from "@/lib/store/cache/keptWork";
+import { mayHoldSecret } from "@/lib/store/cache/secretWork";
 import type { MachineKey } from "@/lib/store/machines";
 import { leaveGuard } from "./leaveGuard";
 import { DIFF_SOURCES, type DiffSource, sourceDescription } from "./sources";
@@ -56,6 +57,8 @@ export type ReviewComment = {
    * `sourceDescription` in the draft block.
    */
   sourceLabel: string | null;
+  /** Its file may hold a secret, so nothing of the comment is written to this device. */
+  secret?: boolean;
   createdAt: number;
 };
 
@@ -75,7 +78,7 @@ export type SelectableLine = {
  * A comment being written. It holds the lines it quotes, not their place in
  * the pane, so a diff that is read again underneath moves it with its lines.
  */
-export type ReviewDraft = { quote: ReviewQuote; text: string };
+export type ReviewDraft = { quote: ReviewQuote; text: string; secret?: boolean };
 
 /** The diff a comment is written on: its thread, file and scope (`ReviewComment.scope`). */
 export type ReviewPlace = {
@@ -183,11 +186,19 @@ function keep(thread: string | null, parts: readonly string[], value: KeptReview
   else kept.remove(owner, [threadId, ...parts]);
 }
 
-const keepComment = (comment: ReviewComment) =>
-  keep(threadKey(comment.computer, comment.threadId), ["comment", comment.id], {
-    kind: "comment",
-    comment,
-  });
+/** The words and the lines they quote: both can show a secret. */
+const says = (text: string, quote: ReviewQuote) =>
+  [text, ...quote.lines.map((line) => line.text)].join("\n");
+
+function keepComment(comment: ReviewComment): void {
+  const { computer, threadId, id, path, secret, text } = comment;
+  const mayKeep = !secret && !mayHoldSecret([path], [says(text, comment)]);
+  keep(
+    threadKey(computer, threadId),
+    ["comment", id],
+    mayKeep ? { kind: "comment", comment } : null,
+  );
+}
 
 /** The thread a comment is filed under. */
 const threadOf = (id: string): string | null =>
@@ -204,7 +215,12 @@ const parsePlace = (key: string) => {
 function keepDraft(key: string): void {
   const { thread, path, scope } = parsePlace(key);
   const draft = drafts.get(key);
-  keep(thread, ["draft", path ?? "", scope], draft?.text.trim() ? { kind: "draft", draft } : null);
+  const mayKeep =
+    draft &&
+    draft.text.trim().length > 0 &&
+    !draft.secret &&
+    !mayHoldSecret([path], [says(draft.text, draft.quote)]);
+  keep(thread, ["draft", path ?? "", scope], mayKeep ? { kind: "draft", draft } : null);
 }
 
 type Work = { thread: string | null; parts: string[]; again: () => void };
@@ -239,7 +255,10 @@ function isKept({ thread, parts }: Work): boolean {
 
 function keepEdit(id: string): void {
   const text = edits[id];
-  keep(threadOf(id), ["edit", id], text === undefined ? null : { kind: "edit", text });
+  const thread = threadOf(id);
+  const comment = byThread.get(thread ?? "")?.find((other) => other.id === id);
+  const mayKeep = text !== undefined && !comment?.secret && !mayHoldSecret([comment?.path], [text]);
+  keep(thread, ["edit", id], mayKeep ? { kind: "edit", text } : null);
 }
 
 function holdsWork(): boolean {

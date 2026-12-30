@@ -129,6 +129,36 @@ describe("review comments kept on this device", () => {
     expect(words()).toEqual(["Keep it const."]);
   });
 
+  it("are never stored with a secret in them, and the page asks instead", async () => {
+    await open();
+    const key = `-----BEGIN ${"OPENSSH"} PRIVATE KEY-----`;
+    const cases: ReviewCommentInput[] = [
+      { ...input, path: ".env.local" },
+      { ...input, secret: true },
+      { ...input, text: `Drop this: ${key}` },
+      { ...input, lines: [{ number: 2, sign: "+", text: key }] },
+    ];
+    for (const secret of cases) {
+      const { id } = addReviewComment(secret);
+      editReviewComment(id, "Even its edit.");
+      await settled();
+      expect(rows(), secret.path).toEqual([]);
+      expect(leave()).toBe(true);
+      deleteReviewComment(id);
+    }
+    type(`Drop ${key}`);
+    await settled();
+    expect(rows()).toEqual([]);
+    expect(leave()).toBe(true);
+    type("Drop the key");
+    await settled();
+    expect(rows()).toHaveLength(1);
+    // One that got a secret later goes again.
+    type(`Drop the key ${key}`);
+    await settled();
+    expect(rows()).toEqual([]);
+  });
+
   it("stay gone once deleted", async () => {
     await open();
     const { id } = addReviewComment(input);

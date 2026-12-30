@@ -40,7 +40,14 @@ import {
   writeInTurn,
   writesEnded,
 } from "./fileWrites";
-import { bindEdits, editsAreKept, keepEdits, onEditsLeft, tabFromKept } from "./keptEdits";
+import {
+  bindEdits,
+  editsAreKept,
+  keepEdits,
+  noteOldName,
+  onEditsLeft,
+  tabFromKept,
+} from "./keptEdits";
 import { leaveGuard } from "./leaveGuard";
 import { dominantLineEnding, restoreLineEndings } from "./lineEndings";
 import { againstForScope, chooseCommit, type DiffSource, firstDiffPath } from "./sources";
@@ -322,8 +329,14 @@ const askBeforeLeaving = leaveGuard(() =>
 
 /** Remembers a workspace's state, and keeps its unsaved edits on this device. */
 function remember(key: string, state: IdeState): void {
-  const before = IDE_CACHE.get(key)?.tabs.tabs ?? [];
+  const known = IDE_CACHE.get(key);
+  const before = known?.tabs.tabs ?? [];
   IDE_CACHE.set(key, state);
+  const { diff, diffFiles } = state;
+  if (diff && diff !== known?.diff) noteOldName(key, diff.path, diff.old_path);
+  if (diffFiles && diffFiles !== known?.diffFiles) {
+    for (const { path, old_path } of diffFiles.files) noteOldName(key, path, old_path);
+  }
   if (before === state.tabs.tabs) return;
   keepEdits(key, before, state.tabs.tabs);
   askBeforeLeaving(IDE_CACHE.holdsEdits());

@@ -4,6 +4,7 @@ import {
   onWorkForgotten,
   type WorkOwner,
 } from "@/lib/store/cache/keptWork";
+import { mayHoldSecret } from "@/lib/store/cache/secretWork";
 import type { LineEnding } from "./lineEndings";
 import { createTab, type IdeTab, isDirty, nextDiskRevision } from "./tabs";
 
@@ -27,6 +28,12 @@ const LINE_ENDINGS: readonly LineEnding[] = ["\n", "\r\n", "\r"];
 const edits = createKeptWork<KeptEdit>("ide-edit", {
   maxChars: MAX_KEPT_EDIT_CHARS,
   sizeOf: ({ content, savedContent }) => content.length + savedContent.length,
+  // A file for secrets, or a text with one in it, stays in the page, which then
+  // asks before it is closed.
+  mayKeep: ({ content, savedContent }, parts) =>
+    !secretFiles.has(fileOf(parts)) &&
+    !mayHoldSecret([parts.at(-1)], [content]) &&
+    !baseIsSecret(savedContent),
   parse(value) {
     const edit = value as Partial<KeptEdit> | null;
     return typeof edit?.content === "string" &&
@@ -39,13 +46,16 @@ const edits = createKeptWork<KeptEdit>("ide-edit", {
   },
 });
 
-/**
- * Files that exist to hold a secret: `.env`, private keys, credential files.
- * No secret is written to web storage (ADR-038), so an edit to one stays in
- * the page, which asks before it is closed.
- */
-const SECRET_FILE =
-  /(^|\/)(\.env(\.[^/]*)?|[^/]*\.(env|pem|key|p12|pfx|jks|keystore)|id_(rsa|dsa|ecdsa|ed25519)|\.netrc|\.npmrc|\.pypirc|credentials(\.json)?)$/i;
+/** Files by {@link fileOf} that hold a secret by a name they had, which a later diff may not say. */
+const secretFiles = new Set<string>();
+const fileOf = (parts: readonly string[]) => parts.join("\u0000");
+
+/** The last base text looked at: it stays the same while its file is typed in. */
+let lastBase = { text: "", isSecret: false };
+function baseIsSecret(text: string): boolean {
+  if (lastBase.text !== text) lastBase = { text, isSecret: mayHoldSecret([], [text]) };
+  return lastBase.isSecret;
+}
 
 /** A workspace as its edits are stored: its host on the computer, and its path. */
 type Place = { host: string; path: string };
@@ -93,7 +103,6 @@ function isSameEdit(a: IdeTab, b: IdeTab): boolean {
 }
 
 function keepEdit(owner: WorkOwner, place: Place, tab: IdeTab): void {
-  if (SECRET_FILE.test(tab.path)) return;
   const { content, savedContent, etag, encoding, lineEnding } = tab;
   const edit = { content, savedContent, etag, encoding, lineEnding };
   edits.write(owner, partsOf(place, tab.path), edit);
@@ -140,6 +149,14 @@ export function editsAreKept(key: string, tabs: readonly IdeTab[]): boolean {
   for (const tab of missing) keepEdit(owner, place, tab);
   void edits.flush();
   return missing.length === 0;
+}
+
+/** Notes the name a file had before it was renamed: a key is one under any name. */
+export function noteOldName(key: string, path: string, oldPath: string | null | undefined): void {
+  const place = bound.get(key)?.place;
+  if (place && oldPath && mayHoldSecret([oldPath], [])) {
+    secretFiles.add(fileOf(partsOf(place, path)));
+  }
 }
 
 /** Tells `drop` the workspaces of computers this device left. */

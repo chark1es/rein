@@ -881,6 +881,27 @@ describe("a comment being written (ADR-260)", () => {
   });
 });
 
+describe("a comment on a file that holds a secret", () => {
+  it("is marked so, by the name before a rename and by the whole file's text", () => {
+    const key = `-----BEGIN ${"RSA"} PRIVATE KEY-----`;
+    const cases: Array<[FsDiff, boolean]> = [
+      [diff, false],
+      [{ ...diff, old_path: "id_rsa" }, true],
+      [{ ...diff, before: `a\nb\n${key}\n`, after: `a\nB\n${key}\n` }, true],
+    ];
+    for (const [shown, secret] of cases) {
+      const pane = render(view({ diff: shown }));
+      fireEvent.keyDown(screen.getByRole("button", { name: /Line 2: B/ }), { key: "Enter" });
+      fireEvent.change(screen.getByLabelText("Review comment"), { target: { value: "Why?" } });
+      fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+      const [comment] = listReviewComments(thread);
+      expect(comment?.secret === true).toBe(secret);
+      deleteReviewComment(comment?.id ?? "");
+      pane.unmount();
+    }
+  });
+});
+
 describe("a comment typed with an input method", () => {
   /** An input method's own key: while composing, or as WebKit reports the last one. */
   const composing = [{ isComposing: true }, { keyCode: 229 }];

@@ -286,6 +286,8 @@ type Options<T> = {
   /** All of the kind's rows stay under this many characters together. */
   maxChars: number;
   sizeOf: (value: T) => number;
+  /** False for a value that must not be written here; what was kept of it goes. */
+  mayKeep?: (value: T, parts: readonly string[]) => boolean;
   /** Refuses a stored value it cannot use. */
   parse: (value: unknown) => T | null;
   /**
@@ -301,7 +303,7 @@ type Options<T> = {
  */
 export function createKeptWork<T>(
   kind: string,
-  { maxChars, sizeOf, parse, onElsewhere }: Options<T>,
+  { maxChars, sizeOf, mayKeep = () => true, parse, onElsewhere }: Options<T>,
 ): KeptWork<T> {
   type Pending = { owner: WorkOwner; value: T | null };
   /** Values not stored yet, and entries not removed yet (null). */
@@ -324,7 +326,10 @@ export function createKeptWork<T>(
   };
 
   /** Whether the entry needs no further try: stored, removed, or not to be kept any more. */
-  function settle(key: string, { owner, value }: Pending): Promise<boolean> {
+  function settle(key: string, { owner, value: given }: Pending): Promise<boolean> {
+    // Asked here and not for every letter typed: it reads the whole text.
+    const isAllowed = given !== null && mayKeep(given, partsOf(key)?.parts ?? []);
+    const value = isAllowed ? given : null;
     return inTurn(async ({ backend, fence }) => {
       const names = namesOf(owner);
       await fence.openScopes(names);

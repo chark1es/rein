@@ -41,6 +41,7 @@ import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { isImeKey } from "@/lib/softwareKeyboard";
+import { mayHoldSecret } from "@/lib/store/cache/secretWork";
 import { cn } from "@/lib/utils";
 import {
   collapseDiff,
@@ -658,6 +659,7 @@ export function DiffView({
       scope: scopeKey,
       source,
       sourceLabel: scopeLabel,
+      ...(draft.secret ? { secret: true } : {}),
     });
     setDraft(() => null);
   };
@@ -721,7 +723,9 @@ export function DiffView({
     const quote = commentRange(visible, range.anchor, range.focus);
     if (!quote) return;
     setSelection(range);
-    setDraft((current) => ({ quote, text: current?.text ?? "" }));
+    // A key is one under its new name too, and any line quoted from it is part of it.
+    const secret = diff !== null && mayHoldSecret([path, diff.old_path], [diff.before, diff.after]);
+    setDraft((current) => ({ quote, text: current?.text ?? "", secret }));
     setDraftOpened((count) => count + 1);
   };
 

@@ -2902,6 +2902,13 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     await settled();
     expect(asks()).toBe(true);
     expect(rows()).toEqual([]);
+    // Nor is a key under another name.
+    const key = `-----BEGIN ${"EC"} PRIVATE KEY-----`;
+    await edit("notes.txt", `${key}\n`, `${key}\nmore\n`);
+    asks();
+    await settled();
+    expect(rows()).toEqual([]);
+    await act(async () => latest?.confirmClose("notes.txt"));
     await act(async () => expect(await latest?.saveTab(".env")).toBe(true));
     expect(asks()).toBe(false);
   });
