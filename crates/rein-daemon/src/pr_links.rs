@@ -3253,9 +3253,16 @@ impl CiRevision {
                         matches!(fact, CiFact::Approval(now) if watch_memory::same_hold(key, now))
                     });
                 }
-                // A fresh read still reports this very attempt. Moving
-                // the base is not another failure and will not reissue it.
-                Some(fact @ CiFact::Failure(_)) => return current.facts.contains(fact),
+                // A base change alone does not reissue these notices.
+                // Check the attempt or completion counts they describe.
+                Some(fact @ (CiFact::Failure(_) | CiFact::Finished(..))) => {
+                    return current.facts.contains(fact);
+                }
+                // The message can also name expected jobs from branch rules.
+                Some(CiFact::NoChecks) => {
+                    return current.facts.contains(&CiFact::NoChecks)
+                        && self.revision == current.revision;
+                }
                 _ => {}
             }
         }
@@ -6838,8 +6845,22 @@ pub(crate) mod tests {
         assert!(wakes[1].1.contains("other checks"));
         assert!(wakes[1].1.contains("1 passed, 1 failed"));
 
+        use crate::threads::LinkFactsSource;
+        let queued = sink.last_news.lock().unwrap()[0].clone();
+        source.set(|s| s.pr.base_sha = Some("new-base".into()));
         service.poll_once().await;
         assert_eq!(sink.wakes().len(), 2);
+        assert!(service.current_news(&thread_id, &queued));
+        source.set(|s| s.checks = checks("sha-1", vec![]));
+        service.poll_once().await;
+        assert!(service.current_news(&thread_id, &queued));
+        set_checks(
+            &source,
+            "sha-1",
+            vec![check("test", ForgeCheckStatus::InProgress, None, None)],
+        );
+        service.poll_once().await;
+        assert!(!service.current_news(&thread_id, &queued));
     }
 
     #[tokio::test]

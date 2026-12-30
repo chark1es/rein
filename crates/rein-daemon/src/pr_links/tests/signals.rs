@@ -524,7 +524,8 @@ async fn an_unknown_status_holds_a_pass_back_and_a_held_run_is_named_in_it() {
 
 #[tokio::test]
 async fn silence_is_reported_after_the_timeout_and_once() {
-    let (service, _source, sink) =
+    use crate::threads::LinkFactsSource;
+    let (service, source, sink) =
         watching(|state| state.checks = checks("sha-1", Vec::new())).await;
     let start = Utc::now();
     service
@@ -539,6 +540,15 @@ async fn silence_is_reported_after_the_timeout_and_once() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("No checks have reported"));
     assert!(told[0].contains("after 15 minutes"));
+    let queued = sink.last_news.lock().unwrap()[0].clone();
+    source.set(|s| s.pr.base_sha = Some("new-base".into()));
+    service.poll_at(start + NO_CHECKS_AFTER * 4).await;
+    assert!(service.current_news(&thread("th_signals"), &queued));
+    let mut expected = check("new rule", ForgeCheckStatus::Queued, Some(true), None);
+    expected.expected = Some(true);
+    set_checks(&source, "sha-1", vec![expected]);
+    service.poll_at(start + NO_CHECKS_AFTER * 5).await;
+    assert!(!service.current_news(&thread("th_signals"), &queued));
 }
 
 #[tokio::test]
