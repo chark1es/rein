@@ -15360,7 +15360,18 @@ impl ThreadManager {
         ceiling: Option<RuntimeMode>,
     ) -> Result<AcceptedMessage, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let (detached, previous) = {
+        // An edit, move, switch or newer session can invalidate the old
+        // conversation while we wait for the detached process to exit.
+        let conversation = |record: &ThreadRecord| {
+            (
+                record.session_gen,
+                record.meta.switch_generation,
+                record.compaction.rewinds,
+                record.meta.workspace_path.clone(),
+                record.meta.handoff_pending,
+            )
+        };
+        let (detached, previous, owner) = {
             let mut record = handle.lock().await;
             if record.closed {
                 return Err(ManagerError::NotFound(format!(
@@ -15404,7 +15415,7 @@ impl ThreadManager {
             // was given of the person's instructions carries over (ADR-242).
             record.meta.instructions.conversation_replaced();
             let detached = generation.and_then(|generation| record.detach_session(generation));
-            (detached, previous)
+            (detached, previous, conversation(&record))
         };
         if let Some(session) = detached
             && let Err(error) = session.lock().await.shutdown().await
@@ -15421,6 +15432,7 @@ impl ThreadManager {
             if record.active.is_none()
                 && record.meta.resume_id.is_none()
                 && matches!(record.session, SessionSlot::None)
+                && conversation(&record) == owner
             {
                 let (resume_id, agent_fingerprint, instructions) = previous;
                 record.meta.resume_id = resume_id;
@@ -38666,6 +38678,72 @@ mod tests {
         let reopened = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
         assert!(reopened.stopped_by_person(thread).await);
         reopened.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_fresh_run_cannot_give_back_a_conversation_an_edit_removed() {
+        let workspace = tempfile::tempdir().unwrap();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "keep"))
+            .await
+            .unwrap();
+        let thread = &created.thread_id;
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let later = manager
+            .send_message(thread, "cut".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &later.turn_id).await,
+            TurnStatus::Completed
+        );
+        assert!(thread_row(&manager, thread).await.resume_id.is_some());
+
+        // Hold the detached adapter just before shutdown. The edit saves
+        // the cleared id before the scheduled send can try its append.
+        let handle = manager.inner.handle(thread).await.unwrap();
+        let session = handle.lock().await.live_session().unwrap().clone();
+        let held = session.lock().await;
+        let run = tokio::spawn({
+            let manager = manager.clone();
+            let thread = thread.clone();
+            async move {
+                manager
+                    .send_message_fresh(&thread, "run".into(), None)
+                    .await
+            }
+        });
+        assert!(
+            wait_until(|| handle
+                .try_lock()
+                .is_ok_and(|record| record.live_session().is_none()))
+            .await
+        );
+        manager
+            .rewind_thread(thread, &user_item_id(&later.turn_id), false)
+            .await
+            .unwrap();
+        manager.fail_next_append("disk full");
+        drop(held);
+        assert!(run.await.unwrap().is_err());
+        let row = thread_row(&manager, thread).await;
+        assert_eq!(
+            row.pending_rewind,
+            Some(rein_protocol::PendingRewind::Handoff)
+        );
+        assert!(row.resume_id.is_none());
+        assert!(
+            manager
+                .thread_meta(thread)
+                .await
+                .unwrap()
+                .resume_id
+                .is_none()
+        );
+        manager.shutdown().await;
     }
 
     /// ADR-225: the person's message ends their Stop's hold only in the append
