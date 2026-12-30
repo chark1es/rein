@@ -1884,6 +1884,56 @@ async fn a_waiting_run_brings_its_model_only_when_it_starts() {
 }
 
 #[tokio::test]
+async fn a_new_thread_schedule_defers_while_its_previous_run_is_unreadable() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let first = fixture(FakeHarness::new(), clock.clone()).await;
+    let task = first
+        .service
+        .create(draft(
+            &first.workspace_path,
+            every_minute(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    clock.advance(chrono::Duration::seconds(61));
+    first.service.run_due_settled().await;
+    let runs = wait_runs(&first.service, &task.task_id, 1).await;
+    let previous = runs[0].thread_id.as_ref().unwrap();
+    assert!(wait_idle(&first.manager, previous).await);
+    first.manager.shutdown().await;
+    sqlx::query("UPDATE daemon_threads SET claimed_json='{' WHERE thread_id=?")
+        .bind(previous.as_str())
+        .execute(first.journal.sql_pool().unwrap())
+        .await
+        .unwrap();
+    let second = fixture_with_journal(
+        FakeHarness::new(),
+        clock.clone(),
+        Some(first.journal.clone()),
+    )
+    .await;
+    let saved = second.service.task(&task.task_id).await.unwrap();
+    assert!(saved.thread_id.is_none());
+    clock.advance(chrono::Duration::seconds(61));
+    second.service.run_due_settled().await;
+    assert_eq!(
+        second
+            .service
+            .task(&task.task_id)
+            .await
+            .unwrap()
+            .next_run_at,
+        saved.next_run_at
+    );
+    assert!(second.service.run_now(&task.task_id).await.is_err());
+    assert_eq!(
+        second.service.held_by_thread().await.get(previous),
+        Some(&1)
+    );
+}
+
+#[tokio::test]
 async fn an_unreadable_target_keeps_its_wakeup_slot() {
     let clock = Arc::new(ManualClock::at(Utc::now()));
     let first = fixture(FakeHarness::new(), clock.clone()).await;
