@@ -1133,9 +1133,9 @@ function foldInto(draft: Draft, event: Event, at: string): void {
           ...(event.option_id == null && event.by_device == null ? { withdrawn: true } : {}),
         },
       };
+      if (event.option_id != null || event.by_device != null) keepAnswers(draft, event);
       return;
     }
-      if (event.option_id != null || event.by_device != null) keepAnswers(draft, event);
 
     case "guest_requested": {
       // A guest message is not part of the transcript until the owner sends
@@ -1301,8 +1301,6 @@ function foldInto(draft: Draft, event: Event, at: string): void {
   }
 }
 
-/** The running turn, else the newest daemon turn: where a limit or error row goes. */
-function pickTurnForNotice(log: ThreadLog): number {
 /** An answered question keeps its answers in its place in the turn (ADR-315). */
 function keepAnswers(draft: Draft, event: Extract<Event, { type: "approval_resolved" }>): void {
   const itemId = `approval:${event.approval_id}`;
@@ -1323,6 +1321,8 @@ function keepAnswers(draft: Draft, event: Extract<Event, { type: "approval_resol
   if (isPartial(draft.log)) holdUnplaced(draft, itemId, event);
 }
 
+/** The running turn, else the newest daemon turn: where a limit or error row goes. */
+function pickTurnForNotice(log: ThreadLog): number {
   const running = latestRunningTurnIndex(log);
   return running >= 0 ? running : lastDaemonTurnIndex(log);
 }
