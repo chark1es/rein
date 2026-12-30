@@ -32,7 +32,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { errorWords } from "@/lib/client/errors";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { absoluteDateTime } from "@/lib/format";
-import { formatRelativeTime } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { cn } from "@/lib/utils";
 import { visibleInterval } from "@/lib/visibleInterval";
 import { CouncilReviewSettings } from "./CouncilSettings";

@@ -7,7 +7,7 @@ import { RefreshButton } from "@/components/common/RefreshButton";
 import { SwapLabel, SwapText } from "@/components/common/SwapLabel";
 import { useProjects } from "@/features/projects/store";
 import type { JiraAccount, JiraProject, JiraProjectBinding, Project } from "@/gen";
-import { formatRelativeTime } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { getClient, pushToast } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 

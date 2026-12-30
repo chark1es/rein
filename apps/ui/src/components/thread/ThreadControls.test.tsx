@@ -8,7 +8,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 import { ThreadControls } from "./ThreadControls";
 
-await ensureNamespaces(["composer", "dialogs", "settings"]);
+await ensureNamespaces(["composer", "dialogs", "settings", "thread"]);
 
 const mock = vi.hoisted(() => ({
   actions: {

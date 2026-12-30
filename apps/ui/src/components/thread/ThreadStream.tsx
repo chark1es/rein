@@ -17,7 +17,7 @@ import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { harnessLabel } from "@/lib/entities";
 import { absoluteTime, formatCost, formatTokens } from "@/lib/format";
-import { formatDuration } from "@/lib/i18n";
+import { formatDuration } from "@/lib/i18n/durations";
 import { isSettled, isWorking } from "@/lib/inbox";
 import {
   discardUnsentMessage,

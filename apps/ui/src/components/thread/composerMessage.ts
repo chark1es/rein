@@ -3,9 +3,10 @@
  * (ADR-119). The lines are written in the person's language, like the rest
  * of their message.
  */
-import { type ComposerReference, referenceKey, serializeMessage } from "@/lib/composerReferences";
+import { type ComposerReference, referenceKey } from "@/lib/composerReferences";
 import { harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
+import { serializeMessage } from "@/lib/referenceText";
 import { getState, type MachineSlice } from "@/lib/store/appStore";
 
 /**

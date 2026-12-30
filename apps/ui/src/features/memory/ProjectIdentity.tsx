@@ -26,13 +26,8 @@ import type {
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatNumber } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
-import {
-  applyProjectAction,
-  loadProjectNotes,
-  useMemory,
-  useMemoryCanWrite,
-  useMemoryProjects,
-} from "./store";
+import { applyProjectAction, loadProjectNotes } from "./changes";
+import { useMemory, useMemoryCanWrite, useMemoryProjects } from "./store";
 
 /**
  * Project identity on the Memory page (ADR-247): the suggestions rein makes

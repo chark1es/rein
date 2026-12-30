@@ -6,21 +6,9 @@
  */
 
 @media (max-width: 639px) {
-  /* The Settings scope line sits on the phone form's own 16 px gutter. */
-  .q-scope-bar {
-    padding: 12px 16px 0;
-  }
   .q-scope-bar > .row,
   .q-scope-bar > .q-scope-note {
     max-width: none;
-  }
-  .q-scope-bar .q-scope-pick {
-    height: 34px;
-    font-size: 14px;
-  }
-  /* Above the Settings list it lines up with the group headings. */
-  .q-ph-body > .q-scope-bar {
-    padding: 0 16px 20px;
   }
   /* Inbox line 2 (DESIGN.md: project, harness and status word). The status
      word and the harness logo keep their size; the branch takes only the room
@@ -50,20 +38,6 @@
 }
 
 @media (max-width: 639px) {
-  /* A banner with its own actions (.q-banner-stack): the text wraps beside
-     its icon and the buttons sit under it at the trailing edge, instead of
-     the sentence ellipsizing after three words. */
-  .q-banner.q-banner-stack {
-    flex-wrap: wrap;
-    align-items: flex-start;
-    height: auto;
-    min-height: 32px;
-    padding: 8px 10px;
-    row-gap: 8px;
-  }
-  .q-banner.q-banner-stack > .ic {
-    margin-top: 1px;
-  }
   .q-banner.q-banner-stack > .grow {
     flex: 1 1 calc(100% - 30px);
     white-space: normal;
@@ -72,24 +46,6 @@
   }
   .q-banner.q-banner-stack > .grow + * {
     margin-inline-start: auto;
-  }
-}
-
-@media (max-width: 639px) {
-  /* A pull request's meta line flows as text (DESIGN.md phone meta: 13/20),
-     so it wraps at word boundaries; the badge sits inline with the branch. */
-  .q-pr-meta-flow {
-    margin: 4px 0 0;
-    font-size: 13px;
-    line-height: 20px;
-  }
-  .q-pr-meta-flow > .q-badge {
-    display: inline-flex;
-    height: 18px;
-    vertical-align: 1px;
-  }
-  .q-pr-meta-flow > .mono {
-    font-size: 12px;
   }
 }
 
@@ -105,9 +61,6 @@
   .q-fb-bar .q-input,
   .q-ac-input.q-mono {
     font-size: 16px;
-  }
-  .q-ac-input.q-ac-boxed {
-    height: 44px;
   }
   input.q-input:not([type="checkbox"], [type="radio"]) {
     height: 44px;
@@ -129,53 +82,6 @@
 }
 
 @media (max-width: 639px) {
-  /* A table becomes a list of cards on a phone. Every stat takes a third of
-     the card, so a column sits at the same x in every row of one list, and
-     the row's actions (Update, Connect, Revoke, the enable switch) leave the
-     stats for one trailing line, right-aligned, after a line break. */
-  .q-ph .q-tbl tr {
-    align-items: flex-start;
-    gap: 6px 12px;
-  }
-  .q-ph .q-tbl td[data-label] {
-    flex: 0 0 calc((100% - 24px) / 3);
-    text-align: start;
-    overflow-wrap: anywhere;
-  }
-  /* A stat stays in its column even when it ends the row. */
-  .q-ph .q-tbl tr > td[data-label]:not(:first-child) {
-    margin-left: 0;
-  }
-  /* A stat wraps inside its third instead of running into the next one. */
-  .q-ph .q-tbl td[data-label] .q-health {
-    white-space: normal;
-  }
-  .q-ph .q-tbl td[data-label] .q-health > .q-dot {
-    align-self: auto;
-    flex: none;
-    translate: 0 -1px;
-  }
-  .q-ph .q-tbl td:not(:first-child, [data-label]) {
-    order: 2;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-left: 0;
-  }
-  .q-ph .q-tbl td:not(:first-child, [data-label]):empty {
-    display: none;
-  }
-  /* The first action pushes the line to the trailing edge; the actions
-     after it follow it, so the line reads as one group. */
-  .q-ph .q-tbl :is(td[data-label], td:first-child) + td:not([data-label]),
-  .q-ph .q-tbl td:not(:first-child, [data-label]):empty + td:not([data-label]) {
-    margin-left: auto;
-  }
-  .q-ph .q-tbl td:not(:first-child, [data-label]):not(:empty) + td:not(:first-child, [data-label]) {
-    margin-left: 0;
-  }
   .q-ph .q-tbl tr:has(> td:not(:first-child, [data-label]):not(:empty))::before {
     content: "";
     order: 1;
@@ -186,36 +92,10 @@
 }
 
 @media (max-width: 639px) {
-  /* A machine under "Other machines" starts on the section's content edge
-     like every other row; on a phone the stacked label already reads as
-     part of the field above. */
-  .q-field.q-field-sub > .lab > .t {
-    padding-inline-start: 0;
-  }
-}
-
-@media (max-width: 639px) {
-  /* Settings → Shortcuts: the keys start under the label on every row
-     (their 6 px hover pad hangs past the edge, like an inline action),
-     instead of right-aligning in a fixed box whose left edge jumps. */
-  .q-keybind,
-  .q-keybind.on {
-    justify-content: flex-start;
-    min-width: 0;
-    height: 34px;
-    margin-inline-start: -6px;
-  }
-}
-
-@media (max-width: 639px) {
   /* Pairing (DESIGN.md): the expiry line, then a full-width "Pair this
      phone". The code check's two answers share the row at full height. */
   .q-pair-foot > .q-btn.lg {
     width: 100%;
-  }
-  .q-pair-foot.q-pair-foot-row > .q-btn.lg {
-    flex: 1;
-    width: auto;
   }
 }
 
@@ -227,25 +107,6 @@
     line-height: 28px;
     letter-spacing: -0.015em;
     padding: 16px 16px 12px;
-  }
-}
-
-@media (max-width: 639px) {
-  /* A pull request is a pushed screen too: the same title, under the same
-     gap, as Settings pages. Its long title wraps instead of running off. */
-  .q-ph .q-pr-head {
-    padding-top: 16px;
-  }
-  .q-ph .q-pr-head h1 {
-    font-size: 20px;
-    line-height: 28px;
-    letter-spacing: -0.015em;
-    white-space: normal;
-  }
-  /* Keep the harness switcher at the same 14 px scale as its host and status
-     siblings in the phone thread header. */
-  .q-ph-th-meta .q-harness-switch {
-    font-size: 14px;
   }
 }
 
@@ -270,217 +131,6 @@
      heading centred in the space between the nav bar and the composer
      (a third above, two thirds below), and the workspace row over the
      composer at the bottom. */
-  /* The room for the heading: whatever the dock leaves. Its content is laid
-     out inside it absolutely, so it never sizes the room it is measured by. */
-  .q-draft-ph-room {
-    position: relative;
-    flex: 1 1 0;
-    min-height: 0;
-  }
-  .q-draft-ph-hero {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    overflow-y: auto;
-    padding: 24px 24px;
-  }
-  .q-draft-ph-hero::before {
-    content: "";
-    flex-grow: 1;
-  }
-  .q-draft-ph-hero::after {
-    content: "";
-    flex-grow: 2;
-  }
-  /* Compact: the heading stays, unseen, so its room can be measured. */
-  .q-draft-ph-hero.measuring {
-    visibility: hidden;
-  }
-  /* The dock fits the room it has: what does not fit gives way inside the
-     composer (the files scroll, then the box), so Start is always on screen. */
-  .q-draft-ph-dock {
-    flex: 0 1 auto;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 6px 12px max(12px, var(--safe-bottom));
-  }
-  .q-draft-ph-dock .q-draft-notes {
-    position: static;
-    padding: 0 4px;
-  }
-  .q-draft-ph-above:empty {
-    display: none;
-  }
-  .q-draft-ph-dock .q-draft-strip {
-    min-height: 44px;
-    padding: 0 4px;
-  }
-  /* The draft's dropdowns share the heading chips' 14 px text: 44 px tall in
-     the row over the box, and Send's 36 px inside it. */
-  .q-draft-ph-dock .q-draft-strip,
-  .q-draft-ph-dock .q-draft-strip > label {
-    font-size: 14px;
-    line-height: 20px;
-  }
-  .q-draft-ph-dock .q-model {
-    height: 36px;
-    padding: 0 10px;
-    border-radius: 12px;
-    font-size: 14px;
-    font-weight: 400;
-  }
-  .q-ph-hero {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 20px;
-    max-width: 100%;
-    text-align: center;
-  }
-  .q-ph-hero.chat {
-    gap: 8px;
-  }
-  .q-ph-hero-title {
-    margin: 0;
-    max-width: 100%;
-    font-size: 24px;
-    line-height: 32px;
-    font-weight: 500;
-    letter-spacing: -0.025em;
-    color: var(--fg);
-    overflow-wrap: anywhere;
-  }
-  /* The heading's measured block keeps to the screen's width; in a line
-     with a long project, the project gives way (ellipsized, as T3's phone
-     heading does), never the words of the sentence around it. */
-  .q-ph-hero-body {
-    width: 100%;
-    min-width: 0;
-  }
-  .q-ph-hero-line {
-    display: flex;
-    min-width: 0;
-    max-width: 100%;
-    align-items: baseline;
-    justify-content: center;
-  }
-  .q-ph-hero-line > * {
-    flex-shrink: 0;
-  }
-  .q-ph-hero-line > .q-hero-picker {
-    flex: 0 1 auto;
-    min-width: 0;
-  }
-  /* The project, underlined and tappable, as on T3's phone app. */
-  .q-ph-hero-title .q-hero-picker {
-    max-width: 250px;
-    text-decoration-color: var(--fg-3);
-    text-decoration-thickness: 1px;
-    text-underline-offset: 5px;
-  }
-  .q-ph-hero-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-    max-width: 100%;
-  }
-  .q-ph-hero-row .q-model,
-  .q-ph-hero-chip {
-    height: 44px;
-    max-width: 220px;
-    padding: 0 10px;
-    border-radius: 12px;
-    font-size: 14px;
-    font-weight: 400;
-    color: var(--fg-2);
-  }
-  .q-draft-ph-dock .q-draft-strip .q-model {
-    height: 44px;
-  }
-  .q-ph-hero-chip {
-    display: inline-flex;
-    min-width: 0;
-    align-items: center;
-    gap: 6px;
-  }
-  .q-ph-hero-chip:active {
-    background: var(--hover);
-  }
-  /* T3's phone composer is a rounder card; the text keeps the 16 px size
-     that stops iOS zooming on focus. */
-  .q-composer.q-draft-comp {
-    border-radius: 24px;
-  }
-  .q-draft-comp .q-comp-in {
-    padding: 12px 16px 4px;
-  }
-  /* The box grows to about a quarter of the screen, so Start and the
-     controls stay on a short screen too. */
-  .q-draft-comp textarea {
-    font-size: 16px;
-    line-height: 22px;
-    min-height: 44px;
-    max-height: min(208px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.28));
-  }
-  .q-draft-comp .q-comp-f {
-    flex-wrap: nowrap;
-    padding: 0 8px 8px;
-  }
-  /* On a phone the model's row scrolls sideways inside the group instead. */
-  .q-draft-comp .q-comp-r {
-    flex: 1;
-  }
-  .q-draft-comp .q-comp-r > .q-tctrls {
-    min-width: 0;
-  }
-  .q-draft-comp .q-send {
-    width: 36px;
-    height: 36px;
-  }
-  /* The dock's fit (see .q-draft-ph-dock): one scroll area over the box,
-     taking what the box and its controls row leave. Those never shrink
-     (the box keeps its two lines; its growth is capped above), so Start is
-     never covered; the area keeps at least 48 px, and below that the
-     heading's room gives way instead (it goes compact). */
-  .q-draft-ph-above {
-    flex: 0 1 auto;
-    min-height: 48px;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .q-draft-ph-above > * {
-    flex-shrink: 0;
-  }
-  /* Over the keyboard the box and Start come first: the area over them gives up
-     its last 48 px on a small screen, and what still does not fit runs up over
-     the nav bar, never down under the keyboard. */
-  :root[data-keyboard="open"] .q-draft-ph-dock {
-    justify-content: flex-end;
-  }
-  :root[data-keyboard-tight] .q-draft-ph-above {
-    min-height: 0;
-  }
-  .q-draft-ph-above > .q-att-tray {
-    margin: 0;
-    padding: 0 4px;
-  }
-  .q-draft-ph-dock > .q-draft-comp {
-    flex: none;
-  }
-  /* The controls row that scrolls sideways fades at its trailing edge while
-     more of it is hidden there, so a cut-off control reads as scrollable. */
-  .q-draft-comp .q-tctrls[data-overflow]:not([data-at-end]) {
-    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
-  }
   /* The start screen's way back is a touch-sized control. */
   .q-hero-pick {
     height: 36px;
@@ -489,49 +139,8 @@
 }
 
 @media (max-width: 639px) {
-  /* A subagent row's actions in the phone sheet (open, stop, review): they
-     wrap under each other instead of running past a nested row's edge, and
-     each takes the width its label needs, so Spanish fits as English does. */
-  .q-ph-sa-acts {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 10px;
-  }
   .q-ph-sa-acts > .q-btn {
     flex: 1 1 auto;
-  }
-}
-
-@media (max-width: 639px) {
-  /* A "Delegated …" line in the timeline: the title keeps the first line and
-     the status, model and time go under it, so the title is not cut to a
-     word while the meta takes the row. */
-  .q-sub-row {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    column-gap: 10px;
-    row-gap: 2px;
-    height: auto;
-    min-height: 32px;
-    padding: 6px 10px;
-  }
-  .q-sub-row > :first-child {
-    grid-row: 1 / 3;
-  }
-  .q-sub-row > .t {
-    grid-column: 2;
-    grid-row: 1;
-  }
-  .q-sub-row > .q-sub-row-meta {
-    grid-column: 2;
-    grid-row: 2;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .q-sub-row > .q-btn {
-    grid-column: 3;
-    grid-row: 1 / 3;
   }
 }
 
@@ -557,175 +166,6 @@
     background: linear-gradient(to bottom, transparent, var(--bg));
     pointer-events: none;
   }
-  /* Clear of the "Use suggestion" pill, which floats under it. */
-  .q-stream-jump-btn {
-    bottom: 32px;
-  }
-  .q-ph-pill {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    /* 12 px from the screen's edges, inside the dock's 16 px. */
-    margin-inline: -4px;
-    padding: 2px 0;
-    border: 1px solid var(--composer-line);
-    border-radius: 27px;
-    background: var(--bg-raised);
-    box-shadow: var(--composer-float);
-  }
-  .q-ph-pill > .q-att-tray {
-    margin: 0;
-    padding: 10px 14px 4px;
-  }
-  .q-ph-pill > .q-edit-bar {
-    padding-block: 4px 0;
-    padding-inline: 16px 8px;
-  }
-  /* One row: + | text | model, mic, send. Every control is a 44 px target
-     and sits on the last line while a ghost suggestion wraps. */
-  .q-ph-row {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    grid-template-areas: "plus text tools";
-    align-items: end;
-    min-width: 0;
-  }
-  /* Wrapped text: the text takes the whole width, the controls a row under it. */
-  .q-ph-pill[data-expanded] .q-ph-row {
-    grid-template-columns: auto auto minmax(0, 1fr);
-    grid-template-areas:
-      "text text text"
-      "plus enhance tools";
-  }
-  .q-ph-plus {
-    grid-area: plus;
-  }
-  .q-ph-enhance {
-    grid-area: enhance;
-    display: flex;
-  }
-  .q-ph-text {
-    grid-area: text;
-    min-width: 0;
-  }
-  .q-ph-tools {
-    grid-area: tools;
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    min-width: 0;
-  }
-  /* Only the model gives way (its name truncates); Send, the mic and the
-     rest keep their 44 px. */
-  .q-ph-tools > * {
-    flex: none;
-  }
-  /* The mic's own box, measured for the layout rule: it widens while it
-     listens. */
-  .q-ph-mic {
-    display: inline-flex;
-    align-items: center;
-  }
-  .q-ph-tools > .q-tctrls {
-    flex: 0 1 auto;
-    position: relative;
-  }
-  /* The one row's permission picker has no room: its trigger is out of
-     sight, there for the shortcut to open the menu from. */
-  .q-ph-tools .q-perm-anchor {
-    position: absolute;
-    inset-block-end: 0;
-    inset-inline-end: 0;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    border: 0;
-    overflow: hidden;
-    opacity: 0;
-    pointer-events: none;
-  }
-  .q-ph-row .q-ibtn {
-    width: 44px;
-    height: 44px;
-    border-radius: 22px;
-  }
-  .q-ph-text .q-comp-in {
-    display: flex;
-    flex-direction: column;
-  }
-  /* 16 px text (iOS never zooms), up to four lines, then it scrolls. */
-  .q-ph-text textarea {
-    display: block;
-    width: 100%;
-    min-width: 0;
-    padding: 11px 4px;
-    border: 0;
-    background: transparent;
-    resize: none;
-    font-size: 16px;
-    line-height: 22px;
-    color: var(--fg);
-  }
-  .q-ph-text textarea::placeholder {
-    color: var(--fg-3);
-  }
-  /* A plain placeholder ("Reply to Codex") stays on one line and ends in an
-     ellipsis, so the empty pill is one row in every language and at 320 px,
-     and so does an offered suggestion, which must not move the thread when it
-     comes. The reason the box can't send now wraps instead: offline, it says
-     the reply waits and sends when the computer is back. */
-  .q-ph-text textarea:placeholder-shown:not([data-reason]),
-  .q-ph-text textarea:not([data-reason])::placeholder {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  /* The caret shows the focus, as in the desktop composer. */
-  .q-ph-text textarea:focus-visible {
-    outline: none;
-  }
-  .q-ph-pill[data-expanded] .q-ph-text textarea {
-    padding: 10px 14px 4px;
-  }
-  /* The model: its harness's logo and a chevron in the one row; the name too
-     under wrapped text, truncating before anything else gives way. */
-  .q-ph-tools .q-tctrls {
-    gap: 0;
-    min-width: 0;
-  }
-  .q-ph-tools .q-model {
-    height: 44px;
-    min-width: 44px;
-    justify-content: center;
-    gap: 4px;
-    padding: 0 8px;
-    border-radius: 22px;
-    font-size: 14px;
-  }
-  .q-ph-tools .q-model > svg:first-of-type {
-    width: 16px;
-    height: 16px;
-  }
-  /* In the one row the model is a 44 px target like its neighbours (T3's is
-     a bare circle): its logo and a small chevron, so the text keeps 40% of
-     the row at 320 px. */
-  .q-ph-pill:not([data-expanded]) .q-ph-tools .q-model {
-    width: 44px;
-    padding-inline: 0;
-    gap: 2px;
-  }
-  .q-ph-pill:not([data-expanded]) .q-ph-tools .q-model > .lucide-chevron-down {
-    width: 10px;
-    height: 10px;
-  }
-  /* Send: a 30 px circle in a 44 px target, always there; faint until there
-     is something to send. Stop takes the same slot in ink, not red: red
-     means failure in rein. */
-  .q-ph-send-hold {
-    display: flex;
-    -webkit-touch-callout: none;
-    user-select: none;
-  }
   .q-ph-tools .q-send,
   .q-ph-tools .q-send.ready {
     position: relative;
@@ -733,31 +173,6 @@
     width: 44px;
     height: 44px;
     background: transparent;
-  }
-  .q-ph-tools .q-send::before {
-    content: "";
-    position: absolute;
-    inset: 7px;
-    z-index: -1;
-    border-radius: 50%;
-    background: var(--fill-2);
-  }
-  .q-ph-tools .q-send.ready::before {
-    background: var(--accent);
-  }
-  .q-ph-tools .q-stop {
-    color: var(--bg);
-  }
-  .q-ph-tools .q-stop::before {
-    background: var(--fg);
-  }
-  .q-ph-tools .q-stop > svg {
-    width: 12px;
-    height: 12px;
-    fill: currentColor;
-  }
-  .q-ph-tools .q-send:disabled > svg {
-    opacity: var(--disabled-opacity);
   }
 }
 

@@ -144,7 +144,7 @@ export function ThreadArrangementSheet() {
  * The card under the finger shows what the drop does, and each drop saves.
  */
 function ArrangementSheet() {
-  const { t } = useTranslation(["sidebar", "common"]);
+  const { t } = useTranslation(["sidebar", "dialogs", "common"]);
   const allThreads = useApp(shownThreads);
   const lifecycle = useApp((state) => threadArrangeSupported(state));
   const busy = useApp((state) => dropInFlight(state));
@@ -396,15 +396,15 @@ function ArrangementSheet() {
         <div className="flex h-11 shrink-0 items-center px-2">
           <span className="w-16 shrink-0" />
           <SheetTitle className="min-w-0 flex-1 truncate text-center text-lg font-semibold">
-            {t("arrange.title")}
+            {t("dialogs:arrange.title")}
           </SheetTitle>
           <SheetClose className="hit-area relative inline-flex h-11 min-w-16 shrink-0 items-center justify-end rounded-md ps-3 pe-2 text-lg text-accent-tx outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring">
             {t("common:done")}
           </SheetClose>
         </div>
         <p className="q-arrange-hint">
-          {t("arrange.hint")}
-          {workingSection ? ` ${t("arrange.timeOrdered")}` : ""}
+          {t("dialogs:arrange.hint")}
+          {workingSection ? ` ${t("dialogs:arrange.timeOrdered")}` : ""}
         </p>
         <div ref={listRef} className={cn("q-arrange", preview && "dragging")}>
           {rows.map((row) => {
@@ -436,7 +436,7 @@ function ArrangementSheet() {
                       <span className="q-num ct">{formatNumber(count)}</span>
                       <span className="q-arrange-fill" />
                       {row.section === "settled" && preview && preview.source !== "settled" ? (
-                        <span className="drop">{t("arrange.settledDrop")}</span>
+                        <span className="drop">{t("dialogs:arrange.settledDrop")}</span>
                       ) : null}
                       <ChevronDownIcon
                         className={cn(
@@ -454,8 +454,8 @@ function ArrangementSheet() {
                       {empty ? (
                         <span className="empty">
                           {row.section === "pinned"
-                            ? t("arrange.emptyPinned")
-                            : t("arrange.emptyActive")}
+                            ? t("dialogs:arrange.emptyPinned")
+                            : t("dialogs:arrange.emptyActive")}
                         </span>
                       ) : null}
                     </span>
@@ -491,8 +491,8 @@ function ArrangementSheet() {
                   type="button"
                   className="q-arrange-handle"
                   data-drawer-no-drag=""
-                  aria-label={t("arrange.handle", { title: thread.title })}
-                  aria-description={t("arrange.handleHint")}
+                  aria-label={t("dialogs:arrange.handle", { title: thread.title })}
+                  aria-description={t("dialogs:arrange.handleHint")}
                   disabled={!lifecycle || busy || moveClosed(thread)}
                   onPointerDown={(event) => onHandleDown(event, thread, row.section)}
                   onKeyDown={(event) => onHandleKey(event, thread, row.section)}

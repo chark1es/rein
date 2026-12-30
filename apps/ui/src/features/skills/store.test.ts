@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ResponseBody, SkillConflict, SkillInventory, SkillSource, SkillSummary } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { lastToast } from "@/test/toasts";
 import {
@@ -23,6 +24,8 @@ import {
   setSkillsRequesterForTests,
   skillNeedsAttention,
 } from "./store";
+
+await ensureNamespaces(["library"]);
 
 const source: SkillSource = { type: "local_folder", path: "/home/atlas/skills/review" };
 

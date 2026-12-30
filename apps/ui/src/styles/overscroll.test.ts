@@ -9,12 +9,12 @@ const sheet = (name: string) => readFileSync(join(here, name), "utf8");
 /** A trackpad's sideways scroll past a line's end is the browser's Back gesture. */
 describe("code and diffs that scroll sideways", () => {
   for (const [file, selector] of [
-    ["quiet.css", ".q-hunk"],
-    ["quiet.css", ".q-code"],
-    ["globals.css", ".stream-prose pre"],
+    ["viewParts.css", ".q-hunk"],
+    ["viewParts.css", ".q-code"],
+    ["viewParts.css", ".stream-prose pre"],
   ] as const) {
     it(`${selector} keeps the scroll to itself`, () => {
-      const rule = sheet(file).split(`\n${file === "globals.css" ? "  " : ""}${selector} {`)[1];
+      const rule = sheet(file).split(new RegExp(`\\n *${selector.replaceAll(".", "\\.")} \\{`))[1];
       expect(rule?.slice(0, rule.indexOf("}"))).toContain("overscroll-behavior-x: contain");
     });
   }

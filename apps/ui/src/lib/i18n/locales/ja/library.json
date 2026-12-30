@@ -194,7 +194,27 @@
       "hint": "MCP アプリ付きのツールは、ツール呼び出しの下にサンドボックスで表示されます。オフにすると、このコンピュータのスレッドには表示されません。ツールは引き続き実行されます。",
       "toggle": "スレッドに {{name}} のアプリを表示",
       "failed": "{{name}} のアプリ設定を変更できませんでした"
-    }
+    },
+    "saveFailed": "{{name}} を保存できませんでした。",
+    "nothingChanged": "このマシンでは何も変更されていません。",
+    "removeFailed": "{{name}} を削除できませんでした。",
+    "stillConfigured": "サーバーは設定されたままです。",
+    "turnOnFailed": "{{name}} をオンにできませんでした。",
+    "turnOffFailed": "{{name}} をオフにできませんでした。",
+    "switchBack": "スイッチは元に戻りました。デーモンは古い設定のままです。",
+    "importFailed": "インポートを適用できませんでした。",
+    "resolveFailed": "{{name}} の競合を解決できませんでした。",
+    "conflictOpen": "競合はまだ解決されていません。",
+    "shareFailed": "{{name}} を共有できませんでした。",
+    "stillLocal": "サーバーはローカル専用のままです。",
+    "unshareFailed": "{{name}} の共有を解除できませんでした。",
+    "stillReachable": "そのマシンからはまだサーバーにアクセスできます。",
+    "toolsFailed": "{{name}} のツールを一覧表示できませんでした。",
+    "stillStarting": "サーバーがまだ起動中の可能性があります。",
+    "callFailed": "{{tool}} を呼び出せませんでした。",
+    "checkServer": "サーバーの状態と引数を確認してください。",
+    "syncResolveFailed": "競合を解決できませんでした",
+    "syncConfirmFailed": "コンピューターを確認できませんでした"
   },
   "skills": {
     "findExisting": "既存のスキルを探す",
@@ -358,6 +378,37 @@
       "keepSelected": "選んだものを残す",
       "fixing": "修正中…",
       "twins": "{{names}} は名前が違うだけで同じファイルです。"
-    }
+    },
+    "addFailed": "そのスキルを追加できませんでした。",
+    "checkSkillFile": "SKILL.md が存在し、パスが読み取れることを確認してください。",
+    "updateFailed": "スキルを更新できませんでした。",
+    "unchanged": "現在のバージョンは変わっていません。",
+    "removeFailed": "スキルを削除できませんでした。",
+    "stillRegistered": "まだレジストリに残っています。",
+    "enableFailed": "{{harness}} で {{skill}} を有効にできませんでした。",
+    "disableFailed": "{{harness}} で {{skill}} を無効にできませんでした。",
+    "enableFailedUnnamed": "{{harness}} でスキルを有効にできませんでした。",
+    "disableFailedUnnamed": "{{harness}} でスキルを無効にできませんでした。",
+    "switchBack": "スイッチは元に戻りました。",
+    "scanFailed": "harness のスキルディレクトリをスキャンできませんでした。",
+    "checkDirectories": "harness のディレクトリが読み取れることを確認してください。",
+    "importFailed": "それらのスキルをインポートできませんでした。",
+    "rescan": "再スキャンして、もう一度お試しください。",
+    "resolveFailed": "{{name}} の競合を解決できませんでした。",
+    "stillOpen": "まだ解決されていません。",
+    "compareFailed": "それらのバージョンを比較できませんでした。",
+    "pickVersions": "レジストリに残っているバージョンを 2 つ選んでください。",
+    "restoreKept_other": "{{count, number}} 件のスキルは移動したままです",
+    "restoreKeptBody": "同じ名前のフォルダーがすでにあります。「移動したスキル」から元に戻すか削除してください。",
+    "manageFailed": "スキル管理をオンにできませんでした。",
+    "unmanageFailed": "スキル管理をオフにできませんでした。",
+    "disabledFailed": {
+      "restore": "{{name}} を元に戻せませんでした。",
+      "import": "{{name}} を取り込めませんでした。",
+      "delete": "{{name}} を削除できませんでした。"
+    },
+    "turnOnFailed": "{{name}} をオンにできませんでした。",
+    "turnOffFailed": "{{name}} をオフにできませんでした。",
+    "duplicateFailed": "重複している {{name}} を修正できませんでした。"
   }
 }

@@ -5,12 +5,15 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import type { SubagentView, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { createThreadLog, type ThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 
 import { SubagentsPanel } from "./SubagentsPanel";
 import { subagentStore } from "./subagentStore";
+
+await ensureNamespaces(["thread"]);
 
 // The answer fields load lazily in the app; here they are there at once.
 vi.mock(

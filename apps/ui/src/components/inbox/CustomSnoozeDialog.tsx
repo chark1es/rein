@@ -1,3 +1,5 @@
+import "@/styles/viewParts.css";
+
 import { Settings2Icon } from "lucide-react";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -18,12 +20,8 @@ import { closeCustomSnooze, useCustomSnooze } from "@/features/threads/customSno
 import type { ThreadId } from "@/gen";
 import { formatDateTime } from "@/lib/i18n";
 import { routePath } from "@/lib/router";
-import {
-  type CustomSnoozeInput,
-  localSnoozeDate,
-  localSnoozeTime,
-  resolveCustomSnooze,
-} from "@/lib/snooze";
+import type { CustomSnoozeInput } from "@/lib/snooze";
+import { localSnoozeDate, localSnoozeTime, resolveCustomSnooze } from "@/lib/snoozeChoices";
 import { navigate, runBulkThreadAction, snoozeThread } from "@/lib/store/appStore";
 
 type Unit = "minutes" | "hours" | "days";
@@ -42,7 +40,7 @@ export function CustomSnoozeDialog() {
  * when it is confirmed. A time the clocks skip for daylight saving is refused.
  */
 function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
-  const { t } = useTranslation(["sidebar", "common"]);
+  const { t } = useTranslation(["sidebar", "dialogs", "common"]);
   const id = useId();
   const [initial] = useState(() => new Date(Date.now() + 3_600_000));
   const [mode, setMode] = useState<CustomSnoozeInput["mode"]>("date");
@@ -58,7 +56,11 @@ function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
   const submit = () => {
     const wake = resolveCustomSnooze(input, new Date());
     if (!wake) {
-      setError(mode === "date" ? t("customSnooze.invalidDate") : t("customSnooze.invalidDuration"));
+      setError(
+        mode === "date"
+          ? t("dialogs:customSnooze.invalidDate")
+          : t("dialogs:customSnooze.invalidDuration"),
+      );
       return;
     }
     closeCustomSnooze();
@@ -70,7 +72,7 @@ function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
       for (const threadId of threadIds) void snoozeThread(threadId, wake.toISOString());
     }
   };
-  const unitLabel = (value: Unit) => t(`customSnooze.units.${value}`);
+  const unitLabel = (value: Unit) => t(`dialogs:customSnooze.units.${value}`);
 
   return (
     <Dialog
@@ -88,28 +90,30 @@ function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
           }}
         >
           <DialogHeader>
-            <DialogTitle>{t("customSnooze.title")}</DialogTitle>
-            <DialogDescription>{t("customSnooze.description")}</DialogDescription>
+            <DialogTitle>{t("dialogs:customSnooze.title")}</DialogTitle>
+            <DialogDescription>{t("dialogs:customSnooze.description")}</DialogDescription>
           </DialogHeader>
           <DialogBody className="gap-4">
             <SegmentedControl
               width="full"
-              aria-label={t("customSnooze.mode")}
+              aria-label={t("dialogs:customSnooze.mode")}
               value={mode}
               onValueChange={(value) => {
                 if (value === "date" || value === "duration") setMode(value);
                 setError(null);
               }}
             >
-              <SegmentedControlItem value="date">{t("customSnooze.dateMode")}</SegmentedControlItem>
+              <SegmentedControlItem value="date">
+                {t("dialogs:customSnooze.dateMode")}
+              </SegmentedControlItem>
               <SegmentedControlItem value="duration">
-                {t("customSnooze.durationMode")}
+                {t("dialogs:customSnooze.durationMode")}
               </SegmentedControlItem>
             </SegmentedControl>
             {mode === "date" ? (
               <div className="grid grid-cols-2 gap-3">
                 <label className="q-stack-label" htmlFor={`${id}-date`}>
-                  <span>{t("customSnooze.date")}</span>
+                  <span>{t("dialogs:customSnooze.date")}</span>
                   <input
                     id={`${id}-date`}
                     className="q-input"
@@ -124,7 +128,7 @@ function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
                   />
                 </label>
                 <label className="q-stack-label" htmlFor={`${id}-time`}>
-                  <span>{t("customSnooze.time")}</span>
+                  <span>{t("dialogs:customSnooze.time")}</span>
                   <input
                     id={`${id}-time`}
                     className="q-input"
@@ -141,7 +145,7 @@ function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
             ) : (
               <div className="grid grid-cols-2 gap-3">
                 <label className="q-stack-label" htmlFor={`${id}-amount`}>
-                  <span>{t("customSnooze.amount")}</span>
+                  <span>{t("dialogs:customSnooze.amount")}</span>
                   <input
                     id={`${id}-amount`}
                     className="q-input q-num"
@@ -158,10 +162,10 @@ function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
                   />
                 </label>
                 <div className="q-stack-label">
-                  <span id={`${id}-unit`}>{t("customSnooze.unit")}</span>
+                  <span id={`${id}-unit`}>{t("dialogs:customSnooze.unit")}</span>
                   <ChipSelect<Unit>
                     block
-                    label={t("customSnooze.unit")}
+                    label={t("dialogs:customSnooze.unit")}
                     value={unit}
                     options={(["minutes", "hours", "days"] as const).map((value) => ({
                       value,
@@ -182,7 +186,7 @@ function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
             ) : (
               <p className="q-field-note m-0" aria-live="polite">
                 {preview
-                  ? t("customSnooze.wakes", {
+                  ? t("dialogs:customSnooze.wakes", {
                       when: formatDateTime(preview, {
                         weekday: "short",
                         month: "short",
@@ -214,7 +218,7 @@ function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
               }}
             >
               <Settings2Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              {t("customSnooze.editOptions")}
+              {t("dialogs:customSnooze.editOptions")}
             </Button>
             <Button type="button" variant="ghost" onClick={closeCustomSnooze}>
               {t("common:cancel")}

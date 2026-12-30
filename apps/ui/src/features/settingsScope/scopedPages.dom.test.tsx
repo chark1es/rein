@@ -81,7 +81,15 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 });
 
 const { ensureNamespaces } = await import("@/lib/i18n");
-await ensureNamespaces(["settings", "common", "shell", "secrets", "pullRequests", "memory"]);
+await ensureNamespaces([
+  "settings",
+  "common",
+  "shell",
+  "secrets",
+  "pullRequests",
+  "memory",
+  "thread",
+]);
 const { WorktreeSettings } = await import("@/features/worktrees/WorktreeSettings");
 const { ManagedFolderSettings } = await import("@/features/projects/ManagedFolderSettings");
 const { SchedulesSettings } = await import("@/features/schedules/SchedulesSettings");

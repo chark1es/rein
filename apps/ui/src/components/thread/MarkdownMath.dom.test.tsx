@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ensureNamespaces } from "@/lib/i18n";
 import { copyMath, setMathRendering } from "@/lib/math/detect";
 
 const loads = vi.hoisted(() => ({ count: 0 }));
@@ -17,6 +18,8 @@ vi.mock("./MathMarkdownBlock", async (importOriginal) => {
 import { copyKeepingTex } from "@/lib/math/copy";
 
 import { Markdown } from "./Markdown";
+
+await ensureNamespaces(["thread"]);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

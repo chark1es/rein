@@ -28,7 +28,7 @@ vi.mock("./use-blob", () => ({
 
 import { MessageAttachments } from "./MessageAttachments";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "thread"]);
 
 afterEach(() => {
   cleanup();

@@ -5,18 +5,20 @@ import {
   canSnooze,
   firstSnoozePreset,
   hasQueuedTurnStart,
+  pickSnoozePreset,
+  resolveSnoozePreset,
+  resolveSnoozePresets,
+  type SnoozePresetSetting,
+} from "./snooze";
+import {
   insertSnoozeOption,
   localSnoozeDate,
   localSnoozeTime,
   orderSnoozeOptions,
-  pickSnoozePreset,
   previewSnoozeOptions,
   resolveCustomSnooze,
-  resolveSnoozePreset,
-  resolveSnoozePresets,
-  type SnoozePresetSetting,
   sameSnoozeOptions,
-} from "./snooze";
+} from "./snoozeChoices";
 
 // Local dates: the presets follow the person's own calendar.
 const at = (year: number, month: number, day: number, hour: number, minute = 0) =>

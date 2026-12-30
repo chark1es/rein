@@ -10,7 +10,7 @@ import {
 import { loadPreview, type PreviewLoad, type PreviewReader } from "./loadPreview";
 import { describePreviewFailure } from "./PreviewPanel";
 
-await ensureNamespaces(["ide", "preview"]);
+await ensureNamespaces(["ide", "preview", "thread"]);
 
 /** The failure as the panel words it, in English. */
 function words(load: PreviewLoad): { title: string; detail: string } | null {

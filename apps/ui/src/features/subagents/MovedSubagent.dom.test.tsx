@@ -4,6 +4,7 @@ import { cleanup, render } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import type { SubagentView, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { createThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
@@ -11,6 +12,8 @@ import { installPopupStubs } from "@/test/popups";
 import { landingOf, type SubagentLanding } from "./MovedSubagent";
 import { SubagentsPanel } from "./SubagentsPanel";
 import { subagentStore } from "./subagentStore";
+
+await ensureNamespaces(["thread"]);
 
 const initial = getState();
 const initialSubagents = subagentStore.getState();

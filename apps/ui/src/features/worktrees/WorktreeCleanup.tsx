@@ -6,7 +6,7 @@ import { useComputerSetting } from "@/features/settingsScope/resource";
 import type { ScopeComputer } from "@/features/settingsScope/scope";
 import type { ProtoError, WorktreeCleanupReport } from "@/gen";
 import { useVisibleInterval } from "@/hooks/use-visible-interval";
-import { formatRelativeTime } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import {
   cleanupDayOptions,
   cleanupNeedsConfirmation,

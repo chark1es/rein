@@ -66,7 +66,7 @@ vi.mock("./subagentActions", () => ({
 import { type HarnessState, resetHarnessStoreForTests } from "@/features/harnesses/harnessStore";
 import { DelegateDialog } from "./DelegateDialog";
 
-await ensureNamespaces(["dialogs"]);
+await ensureNamespaces(["dialogs", "thread"]);
 
 const emptyUsage: ThreadSummary["usage"] = {
   input_tokens: 0,

@@ -3,7 +3,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 
 import { inheritedModel, sentModel } from "./DelegateDialog";
 
-await ensureNamespaces(["dialogs"]);
+await ensureNamespaces(["dialogs", "thread"]);
 
 describe("inheritedModel", () => {
   it("keeps the parent's model when the child keeps the parent's harness", () => {

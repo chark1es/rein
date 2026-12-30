@@ -1,3 +1,6 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
+
 import { GitPullRequestIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";

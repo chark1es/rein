@@ -7993,25 +7993,25 @@ export function rewindRefusal(
   log: ThreadLog | undefined,
   queued?: QueuedMessage[] | undefined,
 ): string | null {
-  if (!summary) return i18n.t("thread:rewind.notLoaded");
+  if (!summary) return i18n.t("threadShell:rewind.notLoaded");
   if (summary.rewind === "unsupported") {
     // A generic agent gets its own sentence, not a name slotted into the
     // named one: "该智能体 无法" would carry the space a Latin name needs.
     const name = harnessName(summary.harness);
     return name
-      ? i18n.t("thread:rewind.unsupported", { harness: name })
-      : i18n.t("thread:rewind.unsupportedUnnamed");
+      ? i18n.t("threadShell:rewind.unsupported", { harness: name })
+      : i18n.t("threadShell:rewind.unsupportedUnnamed");
   }
   if (summary.agent_state === "awaiting_approval" || pendingApprovalIn(log)) {
-    return i18n.t("thread:rewind.approval");
+    return i18n.t("threadShell:rewind.approval");
   }
   // A message the daemon is unsure it delivered may already be in the
   // provider conversation, and the rewind would remove the turn that holds it.
   if (queued?.some((message) => message.delivery_unknown)) {
-    return i18n.t("thread:rewind.delivery");
+    return i18n.t("threadShell:rewind.delivery");
   }
   if (summary.agent_state === "queued") {
-    return i18n.t("thread:rewind.queued");
+    return i18n.t("threadShell:rewind.queued");
   }
   if (
     summary.agent_state === "thinking" ||
@@ -8020,12 +8020,12 @@ export function rewindRefusal(
     summary.agent_state === "editing" ||
     summary.agent_state === "running_tool"
   ) {
-    return i18n.t("thread:rewind.running");
+    return i18n.t("threadShell:rewind.running");
   }
   // Only a real armed resume blocks the edit. A cancelled resume can leave the
   // thread's last state saying "rate_limited" with nothing scheduled.
   if (summary.resume_at != null || summary.agent_state === "scheduled") {
-    return i18n.t("thread:rewind.resume");
+    return i18n.t("threadShell:rewind.resume");
   }
   return null;
 }

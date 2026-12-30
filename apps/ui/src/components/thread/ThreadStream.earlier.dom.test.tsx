@@ -57,7 +57,7 @@ vi.mock("@tanstack/react-virtual", () => ({
 import { forgetStreamPlaces } from "@/lib/store/streamPlaces";
 import { ThreadStream } from "./ThreadStream";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 /** The callbacks of every IntersectionObserver the stream made. */
 const watchers: IntersectionObserverCallback[] = [];

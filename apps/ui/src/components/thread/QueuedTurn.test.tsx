@@ -6,7 +6,7 @@ import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { QueuedTurn, sendNowHint } from "./QueuedTurn";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "thread"]);
 
 const mock = vi.hoisted(() => ({
   sendQueuedNow: vi.fn(async () => true),

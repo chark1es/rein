@@ -79,7 +79,7 @@ export async function resolveMcpSync(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.syncResolveFailed"),
+      title: i18n.t("library:mcp.syncResolveFailed"),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
@@ -115,7 +115,7 @@ export async function confirmMcpMachine(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.syncConfirmFailed"),
+      title: i18n.t("library:mcp.syncConfirmFailed"),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
@@ -141,8 +141,8 @@ export type McpSaveResult =
 function saveFailedToast(name: string, error: unknown): void {
   const proto = toProtoError(error);
   pushToast({
-    title: i18n.t("shell:mcp.saveFailed", { name }),
-    description: joinSentences([proto.message, i18n.t("shell:mcp.nothingChanged"), proto.hint]),
+    title: i18n.t("library:mcp.saveFailed", { name }),
+    description: joinSentences([proto.message, i18n.t("library:mcp.nothingChanged"), proto.hint]),
     variant: "error",
   });
 }
@@ -327,8 +327,12 @@ export async function removeMcpServer(name: string): Promise<boolean> {
     const proto = toProtoError(error);
     hub.set({ servers: before });
     pushToast({
-      title: i18n.t("shell:mcp.removeFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.stillConfigured"), proto.hint]),
+      title: i18n.t("library:mcp.removeFailed", { name }),
+      description: joinSentences([
+        proto.message,
+        i18n.t("library:mcp.stillConfigured"),
+        proto.hint,
+      ]),
       variant: "error",
     });
     return false;
@@ -405,8 +409,8 @@ export async function setMcpEnabled(
     const proto = toProtoError(error);
     hub.set({ servers: replaceServer({ ...current, enabled: before }) });
     pushToast({
-      title: i18n.t(enabled ? "shell:mcp.turnOnFailed" : "shell:mcp.turnOffFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.switchBack"), proto.hint]),
+      title: i18n.t(enabled ? "library:mcp.turnOnFailed" : "library:mcp.turnOffFailed", { name }),
+      description: joinSentences([proto.message, i18n.t("library:mcp.switchBack"), proto.hint]),
       variant: "error",
     });
     return false;
@@ -629,7 +633,7 @@ export async function applyMcpImport(
     // Servers saved before the one that failed are not in the error reply.
     void loadMcpServers({ force: true });
     pushToast({
-      title: i18n.t("shell:mcp.importFailed"),
+      title: i18n.t("library:mcp.importFailed"),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
@@ -666,15 +670,15 @@ export async function resolveMcpConflict(
     pushToast(
       purpose === "import"
         ? {
-            title: i18n.t("shell:mcp.importFailed"),
+            title: i18n.t("library:mcp.importFailed"),
             description: joinSentences([proto.message, proto.hint]),
             variant: "error",
           }
         : {
-            title: i18n.t("shell:mcp.resolveFailed", { name }),
+            title: i18n.t("library:mcp.resolveFailed", { name }),
             description: joinSentences([
               proto.message,
-              i18n.t("shell:mcp.conflictOpen"),
+              i18n.t("library:mcp.conflictOpen"),
               proto.hint,
             ]),
             variant: "error",
@@ -702,8 +706,8 @@ export async function shareMcpServer(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.shareFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.stillLocal"), proto.hint]),
+      title: i18n.t("library:mcp.shareFailed", { name }),
+      description: joinSentences([proto.message, i18n.t("library:mcp.stillLocal"), proto.hint]),
       variant: "error",
     });
     return false;
@@ -720,8 +724,8 @@ export async function unshareMcpServer(name: string, machine: HostId): Promise<b
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.unshareFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.stillReachable")]),
+      title: i18n.t("library:mcp.unshareFailed", { name }),
+      description: joinSentences([proto.message, i18n.t("library:mcp.stillReachable")]),
       variant: "error",
     });
     return false;
@@ -742,8 +746,8 @@ export async function loadMcpTools(name: string): Promise<McpToolInfo[]> {
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.toolsFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.stillStarting"), proto.hint]),
+      title: i18n.t("library:mcp.toolsFailed", { name }),
+      description: joinSentences([proto.message, i18n.t("library:mcp.stillStarting"), proto.hint]),
       variant: "error",
     });
     return [];
@@ -768,8 +772,8 @@ export async function testMcpTool(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:mcp.callFailed", { tool: `${name}__${tool}` }),
-      description: joinSentences([proto.message, proto.hint ?? i18n.t("shell:mcp.checkServer")]),
+      title: i18n.t("library:mcp.callFailed", { tool: `${name}__${tool}` }),
+      description: joinSentences([proto.message, proto.hint ?? i18n.t("library:mcp.checkServer")]),
       variant: "error",
     });
     return null;

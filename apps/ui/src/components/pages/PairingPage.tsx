@@ -1,3 +1,6 @@
+import "@/styles/connect.css";
+import "@/styles/viewParts.css";
+
 import { CheckIcon, ChevronLeftIcon } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";

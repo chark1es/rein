@@ -1,5 +1,6 @@
 /** How Settings words a host's way in, round trip and last sighting. */
-import { formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatNumber, i18n } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 
 export function pathLabel(transport: string): string {
   if (transport === "tailscale") return "Tailscale";

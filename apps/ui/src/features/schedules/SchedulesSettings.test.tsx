@@ -22,7 +22,7 @@ import { installPopupStubs } from "@/test/popups";
 import { SchedulesSettings } from "./SchedulesSettings";
 import { resetSchedulesStore, setSchedulesRequesterForTests } from "./store";
 
-await ensureNamespaces(["dialogs", "settings"]);
+await ensureNamespaces(["dialogs", "settings", "thread"]);
 
 function task(patch: Partial<ScheduleTask> = {}): ScheduleTask {
   return {

@@ -1,3 +1,6 @@
+import "@/styles/connect.css";
+import "@/styles/viewParts.css";
+
 import {
   AlertCircleIcon,
   ChevronLeftIcon,
@@ -21,7 +24,8 @@ import { useNow } from "@/hooks/use-now";
 import { DEFAULT_WS_URL } from "@/lib/client/config";
 import { machineSeed } from "@/lib/entities";
 import { machineEnabled } from "@/lib/host-switch";
-import { formatRelativeTime, i18n } from "@/lib/i18n";
+import { i18n } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { leavePage } from "@/lib/platform/goBack";
 import { isHostedWeb } from "@/lib/platform/hosted";
