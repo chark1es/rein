@@ -3095,6 +3095,38 @@ fn a_commit_only_pin_ignores_the_remote() {
     check_target(repo.path(), &pinned, "committed").expect("a commit needs no remote");
 }
 
+#[test]
+fn passive_status_waits_for_the_linked_index_before_running_any_filter() {
+    let repo = Repo::new();
+    let trees = tempfile::tempdir().unwrap();
+    let linked = trees.path().join("linked");
+    repo.git(&["worktree", "add", "-b", "linked", linked.to_str().unwrap()]);
+    let nested = linked.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let index = git::index_path(&nested, STATUS_TIMEOUT).unwrap();
+    assert_ne!(index, repo.path().join(".git/index"));
+    let lock = index.with_file_name("index.lock");
+    std::fs::write(&lock, "held").unwrap();
+    let from = git::spawns_under(&linked);
+    assert!(matches!(
+        passive_status(&nested),
+        Err(GitActionError::Locked { .. })
+    ));
+    assert!(
+        !git::invocations(&linked)[from..]
+            .iter()
+            .any(|s| s.contains("update-index") || s.contains("diff-files"))
+    );
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), "held");
+    std::fs::remove_file(lock).unwrap();
+    let before = std::fs::read(&index).unwrap();
+    assert_eq!(
+        passive_status(&nested).unwrap().branch.as_deref(),
+        Some("linked")
+    );
+    assert_eq!(std::fs::read(index).unwrap(), before);
+}
+
 /// A burst of status requests for one workspace shares its reads, and each
 /// answer started after its request arrived (ADR-125).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

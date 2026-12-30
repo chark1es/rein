@@ -5214,26 +5214,42 @@ async fn git_backed_fs(
             path,
             against,
             ..
-        } => fs_block(fs, move |fs| fs.diff(&workspace, &path, &against))
+        } => review_block(fs, move |fs| fs.diff(&workspace, &path, &against))
             .await
             .map(|diff| ResponseBody::FsDiff { diff }),
         ClientRequest::FsDiffFiles {
             workspace, against, ..
-        } => fs_block(fs, move |fs| fs.diff_files(&workspace, &against))
+        } => review_block(fs, move |fs| fs.diff_files(&workspace, &against))
             .await
             .map(|files| ResponseBody::FsDiffFiles { files }),
         ClientRequest::FsDiffCommits {
             workspace, base, ..
-        } => fs_block(fs, move |fs| fs.diff_commits(&workspace, base.as_deref()))
+        } => review_block(fs, move |fs| fs.diff_commits(&workspace, base.as_deref()))
             .await
             .map(|commits| ResponseBody::FsDiffCommits { commits }),
         ClientRequest::FsBranches { workspace, .. } => {
-            fs_block(fs, move |fs| fs.branches(&workspace))
+            review_block(fs, move |fs| fs.branches(&workspace))
                 .await
                 .map(|branches| ResponseBody::FsBranches { branches })
         }
         other => Err(not_implemented(&other)),
     }
+}
+
+async fn review_block<T: Send + 'static>(
+    fs: Arc<FsService>,
+    work: impl FnOnce(&FsService) -> Result<T, FsError> + Send + 'static,
+) -> Result<T, ProtoError> {
+    let read = crate::git_actions::reads::admitted(false, move || work(&fs)).await;
+    tokio::task::spawn_blocking(checked_worker(read))
+        .await
+        .map_err(|error| {
+            ProtoError::plain(
+                ProtoErrorCode::Internal,
+                format!("Git review task failed: {error}"),
+            )
+        })?
+        .map_err(FsError::into_proto)
 }
 
 /// Runs one blocking filesystem operation off the async runtime.

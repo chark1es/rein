@@ -275,9 +275,14 @@ impl FsService {
                     move || {
                         let root = key.clone();
                         async move {
-                            tokio::task::spawn_blocking(move || Arc::new(git::status_map(&root)))
-                                .await
-                                .unwrap_or_default()
+                            tokio::task::spawn_blocking(
+                                crate::git_actions::reads::admitted(true, move || {
+                                    Arc::new(git::status_map(&root))
+                                })
+                                .await,
+                            )
+                            .await
+                            .unwrap_or_default()
                         }
                     },
                 )

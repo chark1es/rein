@@ -30,8 +30,8 @@ pub(crate) use held::{
 #[cfg(test)]
 pub(crate) use index_refresh::hold_swaps;
 pub(crate) use index_refresh::{
-    IndexBackup, NO_HOOKS, ReadIndex, Restore, content_changes, refresh_new_checkout,
-    refreshed_index,
+    IndexBackup, NO_HOOKS, ReadIndex, Restore, content_changes, index_path, private_index,
+    refresh_new_checkout, refreshed_index,
 };
 pub(crate) use repack::repack_fetched_objects_when_due;
 

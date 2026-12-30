@@ -337,7 +337,10 @@ pub async fn workspace(
         .await
         .map_err(|error| GitActionError::Local(error.to_string()))?;
     let path = PathBuf::from(meta.workspace_path);
-    if !path.is_dir() {
+    if !tokio::fs::metadata(&path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
         return Err(GitActionError::Local(format!(
             "the thread workspace {} is not a directory on this host",
             path.display()
@@ -352,7 +355,7 @@ pub async fn status(
     thread_id: &ThreadId,
 ) -> Result<GitThreadStatus, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || status_blocking(&workspace)).await
+    reads::read(true, move || passive_status(&workspace)).await
 }
 
 /// What naming a status's push target needs: the forge host table, and
@@ -405,7 +408,7 @@ async fn status_for(
         .await
         .map(|summary| summary.title)
         .unwrap_or_default();
-    blocking(move || {
+    reads::read(true, move || {
         status.suggested_branch = suggest_branch(&workspace, &status, &prefix, &title);
         Ok(status)
     })
@@ -580,9 +583,9 @@ async fn status_coalesced(
             let workspace = workspace.clone();
             let naming = naming.clone();
             async move {
-                blocking(move || {
+                reads::read(true, move || {
                     with_read_memo(|| {
-                        let mut status = status_blocking(&workspace)?;
+                        let mut status = passive_status(&workspace)?;
                         name_repo(&workspace, &mut status, Some(&naming));
                         Ok(status)
                     })
@@ -721,7 +724,10 @@ pub async fn commit_input(
     paths: Option<Vec<String>>,
 ) -> Result<CommitInput, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || commit_input_blocking(&workspace, include_unstaged, paths.as_deref())).await
+    reads::read(false, move || {
+        commit_input_blocking(&workspace, include_unstaged, paths.as_deref())
+    })
+    .await
 }
 
 /// A plain commit message naming what the commit would record, for when no
@@ -733,7 +739,7 @@ pub async fn fallback_commit_message(
     paths: Option<Vec<String>>,
 ) -> Result<Option<String>, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || {
+    reads::read(false, move || {
         let changes = commit_changes_blocking(&workspace, include_unstaged, paths.as_deref())?;
         Ok(fallback::commit_message(&changes))
     })
@@ -859,8 +865,10 @@ pub async fn pull_request_input(
     base_remote: Option<String>,
 ) -> Result<PullRequestInput, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || pull_request_input_with(&workspace, base.as_deref(), base_remote.as_deref()))
-        .await
+    reads::read(false, move || {
+        pull_request_input_with(&workspace, base.as_deref(), base_remote.as_deref())
+    })
+    .await
 }
 
 /// Pushes a branch before a pull request when the remote needs it.
@@ -901,7 +909,7 @@ pub async fn push_for_pull_request_until(
 /// an existing PR reuses it only when that PR's head is this commit.
 pub async fn head_commit(workspace: &Path) -> Option<String> {
     let workspace = workspace.to_path_buf();
-    blocking(move || {
+    reads::read(false, move || {
         git_text(
             &workspace,
             &["rev-parse", "--verify", "HEAD"],
@@ -1365,6 +1373,15 @@ pub(crate) fn default_branch(workspace: &Path) -> Option<String> {
 
 /// The status of one workspace, blocking.
 pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitActionError> {
+    read_status(workspace, false)
+}
+
+fn passive_status(workspace: &Path) -> Result<GitThreadStatus, GitActionError> {
+    reads::wait_for_index(workspace)?;
+    read_status(workspace, true)
+}
+
+fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitActionError> {
     if !workspace.is_dir() {
         return Err(GitActionError::Local(format!(
             "workspace {} is not a directory",
@@ -1413,7 +1430,11 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
                 // an agent's `git add` or `commit` then fails on that lock (ADR-207).
                 // Show changed submodule pointers even under ignore=all.
                 // Files inside a nested checkout are not part of this commit.
-                let read_index = git::refreshed_index(workspace, STATUS_TIMEOUT);
+                let read_index = if passive {
+                    git::private_index(workspace, STATUS_TIMEOUT)
+                } else {
+                    git::refreshed_index(workspace, STATUS_TIMEOUT)
+                };
                 let unstaged = match &read_index {
                     Some(index) => {
                         let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
@@ -1434,6 +1455,8 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
                     None => name_status_paths(git_bytes(
                         workspace,
                         &[
+                            "-c",
+                            "diff.autoRefreshIndex=false",
                             "diff",
                             "--ignore-submodules=dirty",
                             "--relative",
@@ -5169,6 +5192,7 @@ fn tail(value: &str) -> String {
 
 mod fallback;
 mod publish;
+pub(crate) mod reads;
 use publish::Publish;
 
 #[cfg(test)]

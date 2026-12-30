@@ -243,7 +243,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The checkout's index file, absolute.
-fn index_path(dir: &Path, limit: Duration) -> Option<PathBuf> {
+pub(crate) fn index_path(dir: &Path, limit: Duration) -> Option<PathBuf> {
     let mut lookup = command(dir);
     lookup.args(["rev-parse", "--path-format=absolute", "--git-path", "index"]);
     let (status, stdout, _) = run_raw_command(&mut lookup, limit).ok()?;
@@ -327,6 +327,15 @@ fn fault() -> Option<Fault> {
 /// index's mtime (a read-only mount, where git could not save a refresh
 /// either). The caller then reads the porcelain way.
 pub(crate) fn refreshed_index(dir: &Path, budget: Duration) -> Option<ReadIndex> {
+    refresh(dir, budget, true)
+}
+
+/// A passive read never contends with a writer for the real index lock.
+pub(crate) fn private_index(dir: &Path, budget: Duration) -> Option<ReadIndex> {
+    refresh(dir, budget, false)
+}
+
+fn refresh(dir: &Path, budget: Duration, publish: bool) -> Option<ReadIndex> {
     let started = Instant::now();
     let refresh_by = started + budget / 2;
     let left = || refresh_by.saturating_duration_since(Instant::now());
@@ -379,7 +388,7 @@ pub(crate) fn refreshed_index(dir: &Path, budget: Duration) -> Option<ReadIndex>
     if !read.refreshed {
         tracing::debug!("a status read's index refresh did not finish; reading unrefreshed");
     }
-    if let (true, Some(Some(stamp))) = (read.refreshed, linked) {
+    if publish && let (true, Some(Some(stamp))) = (read.refreshed, linked) {
         save_refresh(dir, &index, stamp, &read.path, left());
     }
     Some(read)
