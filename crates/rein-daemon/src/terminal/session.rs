@@ -292,6 +292,7 @@ pub struct Viewer {
     /// an inline (text) attach snapshot could not carry (ADR-197).
     lead: Mutex<Vec<u8>>,
     replayed: Mutex<VecDeque<ReplayedQueries>>,
+    legacy_seen: Mutex<AnsweredQueries>,
 }
 
 impl Viewer {
@@ -319,6 +320,7 @@ impl Viewer {
             exit: Mutex::new(None),
             lead: Mutex::new(Vec::new()),
             replayed: Mutex::default(),
+            legacy_seen: Mutex::default(),
         }
     }
 
@@ -1340,11 +1342,14 @@ impl Session {
         }
     }
 
-    fn retire_legacy_queries(&self, owner: &Viewer) {
+    // A legacy reply names no ordinal. Match the first compatible slot
+    // delivered to this viewer. Count its own replies separately so a
+    // late duplicate cannot claim the next same-shaped query.
+    fn legacy_answer(&self, owner: &Viewer, data: &[u8]) -> Option<QueryReply> {
         let screen = lock(&self.screen);
         let credit = lock(&owner.credit);
         let replayed = lock(&owner.replayed);
-        let mut answers = lock(&self.answers);
+        let mut seen = lock(&owner.legacy_seen);
         for (end, query) in &screen.queries {
             let delivered = credit.raw_contains(*end)
                 || replayed.iter().any(|(seq, ranges)| {
@@ -1353,12 +1358,16 @@ impl Session {
                             range.position == query.position && range.ordinal == query.ordinal
                         })
                 });
-            if delivered {
-                for index in 0..query.count {
-                    answers.accept(query.position, query.ordinal + index);
-                }
+            if delivered && let Some(index) = legacy_slot(query, data, &seen) {
+                let ordinal = query.ordinal + index;
+                seen.accept(query.position, ordinal);
+                return Some(QueryReply::At {
+                    position: query.position,
+                    ordinal,
+                });
             }
         }
+        None
     }
 
     /// Writes one queued input on the writer thread.
@@ -1407,6 +1416,14 @@ impl Session {
                 let Some(viewer) = owner.upgrade() else {
                     return Ok(());
                 };
+                let reply = if reply == QueryReply::Unpositioned {
+                    let Some(matched) = self.legacy_answer(&viewer, data) else {
+                        return Ok(());
+                    };
+                    matched
+                } else {
+                    reply
+                };
                 match write_from_viewer(
                     writer,
                     &self.viewers,
@@ -1416,17 +1433,7 @@ impl Session {
                     data,
                     reply,
                 ) {
-                    Ok(true) => {
-                        // No ordinal came back. Any completed query delivered to
-                        // this owner could be the one it just answered. Retire
-                        // those before the writer accepts a recovered reply,
-                        // even if the owner disconnected during the PTY write.
-                        if reply == QueryReply::Unpositioned {
-                            self.retire_legacy_queries(&viewer);
-                        }
-                        Ok(())
-                    }
-                    Ok(false)
+                    Ok(_)
                     | Err(
                         ViewerInputError::NotAttached
                         | ViewerInputError::Backpressure
@@ -1962,6 +1969,9 @@ impl Session {
         let Some(entry) = viewers.get(&viewer_id) else {
             return Err(ViewerInputError::NotAttached);
         };
+        if reply == QueryReply::Unpositioned && entry.reply_positions {
+            return Ok(());
+        }
         // Resolve an alias exactly once before queueing. The writer still
         // validates attachment and arbitrates against every raw answer.
         let reply = match reply {
@@ -2376,6 +2386,59 @@ fn query_answer(query: &rein_vt::Query) -> Option<Vec<u8>> {
             .map(|(col, row)| cursor_report(col, row).into_bytes()),
         _ => None,
     }
+}
+
+/// Match the shapes registered in terminal-reply.ts. A batched OSC
+/// has a separate ordinal for every requested colour, even repeated ones.
+fn legacy_slot(query: &rein_vt::Query, data: &[u8], seen: &AnsweredQueries) -> Option<u64> {
+    let free = |i| !seen.is_answered(query.position, query.ordinal + i);
+    let request = std::str::from_utf8(&query.bytes).ok()?;
+    let reply = std::str::from_utf8(data).ok()?;
+    if let Some(osc) = request.strip_prefix("\x1b]") {
+        let (resource, _) = reply
+            .strip_prefix("\x1b]")?
+            .strip_suffix("\x1b\\")?
+            .split_once(";rgb:")?;
+        if let Some(indices) = osc.strip_prefix("4;") {
+            let index = resource.strip_prefix("4;")?.parse::<u16>().ok()?;
+            return indices
+                .trim_end_matches('\x07')
+                .split(';')
+                .step_by(2)
+                .enumerate()
+                .find(|(i, slot)| slot.parse::<u16>() == Ok(index) && free(*i as u64))
+                .map(|(i, _)| i as u64);
+        }
+        return osc
+            .split("\x1b]")
+            .enumerate()
+            .find(|(i, word)| {
+                word.split_once(';')
+                    .is_some_and(|(slot, _)| slot == resource)
+                    && free(*i as u64)
+            })
+            .map(|(i, _)| i as u64);
+    }
+    if !free(0) {
+        return None;
+    }
+    if request.starts_with("\x1bP$q") {
+        return (reply.starts_with("\x1bP1$r") || reply.starts_with("\x1bP0$r")).then_some(0);
+    }
+    let question = request.strip_prefix("\x1b[")?;
+    let answer = reply.strip_prefix("\x1b[")?;
+    let fits = match question.as_bytes().last()? {
+        b'c' => answer.ends_with('c') && question.starts_with('>') == answer.starts_with('>'),
+        b'n' if question.starts_with('5') => answer == "0n",
+        b'n' => answer.ends_with('R') && question.starts_with('?') == answer.starts_with('?'),
+        b'p' => {
+            answer.ends_with("$y")
+                && question.strip_suffix("$p") == answer.split_once(';').map(|p| p.0)
+        }
+        b't' => answer.ends_with('t') && question.as_bytes().get(1) == answer.as_bytes().first(),
+        _ => false,
+    };
+    fits.then_some(0)
 }
 
 /// The reply to a cursor-position query for a zero-based `(column, row)`.
@@ -5488,6 +5551,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_legacy_reply_leaves_the_next_query_and_other_palette_slots_open() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        let (old, _rx) = viewer();
+        let (slow, _slow_rx) = viewer();
+        session.add_viewer(1, 80, 24, false, Arc::clone(&old));
+        session.add_viewer(2, 80, 24, true, Arc::clone(&slow));
+        let _ = session.capture_for_attach();
+        session.push_output(b"\x1b[6nx\x1b[6n\x1b]4;1;?;2;?\x07");
+        old.record_sent(1, 25);
+        session
+            .write_viewer_input(1, b"\x1b[1;1R", QueryReply::Unpositioned)
+            .unwrap();
+        session
+            .write_viewer_input(1, b"\x1b]4;2;rgb:0/0/0\x1b\\", QueryReply::Unpositioned)
+            .unwrap();
+        session.write_viewer_input(2, b"!", QueryReply::No).unwrap();
+        wait_for_bytes(&written, b"\x1b[1;1R\x1b]4;2;rgb:0/0/0\x1b\\!").await;
+        session.remove_viewer(1);
+        let cut = session.resync(&slow, 0).seq;
+        slow.record_snapshot_sent(cut);
+        session.write_viewer_input(2, b"red", at(cut, 0)).unwrap();
+        session
+            .write_viewer_input(2, b"duplicate", at(cut, 1))
+            .unwrap();
+        session.write_viewer_input(2, b"?", QueryReply::No).unwrap();
+        wait_for_bytes(&written, b"\x1b[1;1R\x1b]4;2;rgb:0/0/0\x1b\\!\x1b[1;2Rred?").await;
+    }
+
+    #[tokio::test]
+    async fn a_second_legacy_viewer_cannot_repeat_a_departed_owners_reply() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        for id in [1, 2] {
+            session.add_viewer(id, 80, 24, false, attached_viewer(1).0);
+        }
+        let _ = session.capture_for_attach();
+        session.push_output(b"\x1b[6n");
+        for id in [1, 2] {
+            session
+                .write_viewer_input(id, b"\x1b[1;1R", QueryReply::Unpositioned)
+                .unwrap();
+            session.write_viewer_input(2, b"!", QueryReply::No).unwrap();
+            if id == 1 {
+                wait_for_bytes(&written, b"\x1b[1;1R!").await;
+                session.remove_viewer(1);
+            }
+        }
+        wait_for_bytes(&written, b"\x1b[1;1R!!").await;
+    }
+
+    #[tokio::test]
     async fn a_departed_legacy_owners_answer_is_not_recovered_again() {
         for replay in [false, true] {
             let written = Arc::new(Mutex::new(Vec::new()));
@@ -5506,16 +5621,16 @@ mod tests {
                 old.record_sent(2, 1);
             }
             session
-                .write_viewer_input(1, b"legacy", QueryReply::Unpositioned)
+                .write_viewer_input(1, b"\x1b[1;1R", QueryReply::Unpositioned)
                 .unwrap();
             session.write_viewer_input(2, b"!", QueryReply::No).unwrap();
-            wait_for_bytes(&written, b"legacy!").await;
+            wait_for_bytes(&written, b"\x1b[1;1R!").await;
             session.remove_viewer(1);
             // One more request, never sent to the legacy owner, still needs an answer.
             session.push_output(b"x\x1b[6n");
             let _ = session.resync(&slow, 0);
             session.write_viewer_input(2, b"?", QueryReply::No).unwrap();
-            wait_for_bytes(&written, b"legacy!\x1b[1;2R?").await;
+            wait_for_bytes(&written, b"\x1b[1;1R!\x1b[1;2R?").await;
         }
     }
 
