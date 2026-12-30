@@ -89,6 +89,10 @@ pub struct LocalSpeechView {
     #[serde(default)]
     #[ts(as = "Option<bool>", optional)]
     pub choice_required: bool,
+    /// Changes when the host dictation choice changes or the host restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub speech_epoch: Option<String>,
     /// The spoken language, for a model that takes one; `None` detects it.
     pub language: Option<String>,
     /// The download running now.

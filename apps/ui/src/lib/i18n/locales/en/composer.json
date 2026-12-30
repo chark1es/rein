@@ -293,6 +293,7 @@
     "start": "Dictate",
     "stop": "Stop and transcribe",
     "transcribing": "Transcribing…",
+    "starting": "Starting",
     "listening": "Listening",
     "escDiscards": "Esc discards",
     "failed": "Couldn't transcribe",

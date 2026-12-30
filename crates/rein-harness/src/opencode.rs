@@ -772,6 +772,7 @@ impl HarnessSession for OpenCodeSession {
         // Order Stop and the start of the POST under the same lock. In
         // particular, a Stop during JSON encoding still wins. Never wait
         // for the HTTP reply with the parser locked.
+        let writing = Arc::new(());
         let mut write = std::pin::pin!(async move { request.send().await });
         let first = std::future::poll_fn(|cx| {
             let mut parser = lock(&self.parser);
@@ -791,6 +792,7 @@ impl HarnessSession for OpenCodeSession {
             }
             // Registered before the POST: the SSE receipt can precede its
             // reply.
+            parser.steer_write = Arc::downgrade(&writing);
             parser.admission.begin(id.clone(), steer_id.to_owned());
             std::task::Poll::Ready(Ok(write.as_mut().poll(cx)))
         })
@@ -800,7 +802,7 @@ impl HarnessSession for OpenCodeSession {
             std::task::Poll::Pending => write.await,
         };
         // The first poll can wait for a connection. A Stop can overtake
-        // the POST even after an unread steer was declined by the stream.
+        // the POST even after the stream released the held end.
         // The session still has the write lock, so this cannot stop a later
         // prompt. Never submit the steer twice, even on a lost reply.
         if self.stops.load(Ordering::SeqCst) != stops
@@ -988,7 +990,7 @@ impl HarnessSession for OpenCodeSession {
             async move {
                 interrupt_requested.store(true, Ordering::SeqCst);
                 // The execution already ended and only an unread steer held
-                // its end: a Stop declines the steer and settles the turn.
+                // its end. Settle without inventing a cancellation receipt.
                 let released = {
                     let mut parser = lock(&parser);
                     stops.fetch_add(1, Ordering::SeqCst);
@@ -2780,12 +2782,13 @@ mod tests {
         let mut parser = OpenCodeParser::new();
         parser.begin_send(100);
         parser.reconnected().unwrap();
-        assert!(
-            parser
-                .push_value(&json!({"type":"session.text.delta",
-            "data":{"assistantMessageID":"a","delta":"last words"}}))
-                .is_empty()
-        );
+        let buffered = parser.push_value(&json!({
+            "type":"session.text.delta",
+            "data":{"assistantMessageID":"a","delta":"last words"}
+        }));
+        // The watchdog hears from a live stream even while the words wait
+        // for history to fill a gap before them.
+        assert_eq!(buffered, [HarnessEvent::Progress]);
         let parser = Mutex::new(parser);
         let (tx, mut rx) = mpsc::channel(2);
         report_exit(&parser, &tx, "server exited".into()).await;
@@ -2858,6 +2861,10 @@ mod tests {
             &json!({"type":"session.inbox.delivered","data":{"sessionID":"ses_test","inboxID":id}}),
         );
         assert_eq!(delivered, vec![receipt(true)]);
+        assert!(
+            parser.turn_probe().is_some(),
+            "a gap can still be reconciled"
+        );
         let end = parser.push_value(
             &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
         );
@@ -2923,18 +2930,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_interrupted_execution_declines_an_unread_steer() {
+    async fn an_interrupted_execution_cannot_prove_the_inbox_refused_a_steer() {
         let mut session = test_session("http://127.0.0.1:9".into());
         pending_steer(&mut session).await;
         let mut parser = lock(&session.parser);
         let stopped = parser.push_value(
             &json!({"type":"session.execution.interrupted","data":{"sessionID":"ses_test"}}),
         );
-        assert_eq!(
-            stopped[0],
-            receipt(false),
-            "a Stop declines the unread steer"
-        );
+        assert!(!stopped.contains(&receipt(false)));
         assert!(completes(&stopped));
     }
 
@@ -2967,7 +2970,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stop_after_the_held_end_declines_the_steer_and_settles() {
+    async fn a_stop_releases_the_held_end_without_claiming_the_steer_was_refused() {
         let mut session = test_session("http://127.0.0.1:9".into());
         let (tx, mut rx) = mpsc::channel(8);
         session.completion = Some(tx.downgrade());
@@ -2980,7 +2983,6 @@ mod tests {
         session.base_url = url;
         let handle = session.interrupt_handle().unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(3), handle.interrupt()).await;
-        assert_eq!(rx.recv().await, Some(receipt(false)));
         assert!(matches!(
             rx.recv().await,
             Some(HarnessEvent::TurnCompleted { .. })

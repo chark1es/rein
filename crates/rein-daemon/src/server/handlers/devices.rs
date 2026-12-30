@@ -115,7 +115,7 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
                 .state
                 .device_hub
                 .input(&device_id, input, InputOrigin::Person);
-            tokio::spawn(async move {
+            crate::server::spawn_checked(async move {
                 let frame = match done.await {
                     Ok(()) => response_frame(id, ResponseBody::Ack, deferred.frame_limit),
                     Err(error) => error_frame(id, error),
@@ -124,7 +124,7 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
             });
         }
         DevicesRequest::Watch { device_id } => {
-            tokio::spawn(async move {
+            crate::server::spawn_checked(async move {
                 let limit = deferred.frame_limit;
                 let opened = deferred
                     .watches
@@ -142,7 +142,7 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
             });
         }
         request => {
-            tokio::spawn(async move {
+            crate::server::spawn_checked(async move {
                 let result = answer(&deferred, request).await;
                 let frame = match result {
                     Ok(body) => response_frame(id, body, deferred.frame_limit),

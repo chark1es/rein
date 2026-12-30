@@ -2852,6 +2852,10 @@ generator_id: TextGeneratorId | null, } | { "type": "transcribe_audio",
  */
 local_only?: boolean, 
 /**
+ * The host dictation choice when recording began.
+ */
+speech_epoch?: string, 
+/**
  * Content address of the uploaded recording.
  */
 blob: AttachmentId, 

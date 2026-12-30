@@ -646,19 +646,22 @@ impl LocalServerService {
             .get(&pid)
             .copied()
             .map(crate::host_load::kill::ProcessIdentity);
-        let outcome = tokio::task::spawn_blocking(move || stop::stop_server(pid, scanned, &guard))
-            .await
-            .map_err(|error| {
-                ProtoError::new(
-                    ProtoErrorCode::Internal,
-                    format!("the stop did not finish: {error}"),
-                    "Try again",
-                )
-            })?;
+        let outcome = tokio::task::spawn_blocking(crate::server::checked_worker(move || {
+            crate::server::check_effect()?;
+            stop::stop_server(pid, scanned, &guard).map_err(stop::StopError::into_proto)
+        }))
+        .await
+        .map_err(|error| {
+            ProtoError::new(
+                ProtoErrorCode::Internal,
+                format!("the stop did not finish: {error}"),
+                "Try again",
+            )
+        })?;
         // The list should drop the port now, not at the next interval.
         self.rescan.store(true, Ordering::SeqCst);
         self.wake.notify_one();
-        outcome.map_err(stop::StopError::into_proto)
+        outcome
     }
 
     /// Test seam: the last scan started longer ago than [`TRUSTED_AGE`].

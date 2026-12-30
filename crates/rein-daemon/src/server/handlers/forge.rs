@@ -71,12 +71,15 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
     )
 }
 
-/// Whether the request answers from its own task: each is several requests to
-/// the forge, and a merge can take the forge many seconds (ADR-266).
+/// Merges and rate-limited comments can take many seconds (ADR-266).
 pub(crate) fn defers_reply(request: &ClientRequest) -> bool {
     matches!(
         request,
-        ClientRequest::ForgeActOnPr { .. } | ClientRequest::ForgeOpenPr { .. }
+        ClientRequest::ForgeActOnPr { .. }
+            | ClientRequest::ForgeOpenPr { .. }
+            | ClientRequest::ForgeComment { .. }
+            | ClientRequest::ForgeCommentIssue { .. }
+            | ClientRequest::ForgeReply { .. }
     )
 }
 
@@ -87,6 +90,81 @@ pub(crate) async fn handle_deferred(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
+        ClientRequest::ForgeReply {
+            account_id,
+            repo,
+            number,
+            thread_id,
+            comment_id,
+            body,
+        } => {
+            let result = state
+                .forge
+                .reply(
+                    account_id.as_deref(),
+                    &repo,
+                    number,
+                    thread_id.as_deref(),
+                    &comment_id,
+                    &body,
+                )
+                .await;
+            if result.is_ok() {
+                record_audit(
+                    state,
+                    origin,
+                    "forge.reply",
+                    Some("forge_pr"),
+                    Some(&format!("{}#{number}", repo.full_name())),
+                    json!({"thread": thread_id, "comment": comment_id, "chars": body.len()}),
+                );
+            }
+            result
+                .map(|comment| ResponseBody::ForgeReviewCommentPosted { comment })
+                .map_err(ForgeServiceError::into_proto)
+        }
+        ClientRequest::ForgeComment {
+            account_id,
+            repo,
+            number,
+            body,
+        } => {
+            let result = state
+                .forge
+                .create_comment(account_id.as_deref(), &repo, number, &body)
+                .await;
+            if result.is_ok() {
+                record_audit(
+                    state,
+                    origin,
+                    "forge.comment",
+                    Some("forge_pr"),
+                    Some(&format!("{}#{number}", repo.full_name())),
+                    json!({"chars": body.len()}),
+                );
+            }
+            result
+                .map(|comment| ResponseBody::ForgeCommentPosted { comment })
+                .map_err(ForgeServiceError::into_proto)
+        }
+        // Issue writes are audited once, by the forge service that performs
+        // them.
+        ClientRequest::ForgeCommentIssue {
+            account_id,
+            repo,
+            number,
+            body,
+        } => {
+            if !repo_is_owned_fresh(state, &repo).await {
+                return Err(read_only_repo(&repo));
+            }
+            state
+                .forge
+                .comment_issue(account_id.as_deref(), &repo, number, &body)
+                .await
+                .map(|comment| ResponseBody::ForgeIssueCommentPosted { comment })
+                .map_err(ForgeServiceError::into_proto)
+        }
         ClientRequest::ForgeOpenPr {
             thread_id,
             repo,
@@ -204,8 +282,10 @@ pub(crate) fn independent_read(request: &ClientRequest) -> bool {
     )
 }
 
+#[derive(Clone)]
 pub(crate) enum Account {
     None,
+    Inferred(std::sync::Arc<std::sync::OnceLock<rein_protocol::ForgeAccount>>),
     Forge(rein_protocol::ForgeAccount),
     Linear(
         rein_protocol::LinearAccount,
@@ -234,6 +314,10 @@ impl Account {
         let valid = |ok: bool| ok.then_some(()).ok_or_else(changed);
         match self {
             Account::None => send(Ok(())),
+            Account::Inferred(selected) => match selected.get() {
+                Some(account) => Account::Forge(account.clone()).publish(state, send),
+                None => send(Ok(())),
+            },
             Account::Forge(a) => match state.forge.current_account(a) {
                 Ok(_current) => send(Ok(())),
                 Err(e) => send(Err(e.into_proto())),
@@ -265,6 +349,7 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
             .ok_or_else(changed)
     };
     match request {
+        ForgeOpenPr { repo: None, .. } => Ok(Account::Inferred(Default::default())),
         ForgeOpenPr {
             repo: Some(repo), ..
         } => state
@@ -292,7 +377,40 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
                 .map_err(crate::jira::into_proto)?;
             Ok(Account::Jira(jira(&project.account_id)?, Some(project)))
         }
-        ForgeGetPrStack {
+        ForgeReply {
+            account_id, repo, ..
+        }
+        | ForgeComment {
+            account_id, repo, ..
+        }
+        | ForgeCommentIssue {
+            account_id, repo, ..
+        }
+        | ForgeGetPrLifecycle {
+            account_id, repo, ..
+        }
+        | ForgeApplyPrLifecycle {
+            account_id, repo, ..
+        }
+        | ForgeListPrArtifacts {
+            account_id, repo, ..
+        }
+        | ForgeOpenPrArtifact {
+            account_id, repo, ..
+        }
+        | ForgeReadPrArtifact {
+            account_id, repo, ..
+        }
+        | ForgeGetPrReviewTools {
+            account_id, repo, ..
+        }
+        | ForgeListPrChoices {
+            account_id, repo, ..
+        }
+        | ForgeWritePr {
+            account_id, repo, ..
+        }
+        | ForgeGetPrStack {
             account_id, repo, ..
         }
         | ForgeMergePrStack {
@@ -401,14 +519,20 @@ pub(crate) async fn read(
             repo,
             number,
         } => {
+            let account = state
+                .forge
+                .account_for(account_id.as_deref(), &repo)
+                .map_err(ForgeServiceError::into_proto)?;
             let read = state
                 .forge
-                .get_pr(account_id.as_deref(), &repo, number)
+                .get_pr(Some(&account.account_id), &repo, number)
                 .await;
             if read.is_ok() {
                 // This connection now listens for the PR's pushed checks
                 // (ADR-123).
-                state.forge.note_reader_if(viewer, &repo, number, current);
+                state
+                    .forge
+                    .note_reader_if(viewer, &account.account_id, &repo, number, current);
             }
             read.map(|pr| ResponseBody::ForgePr { pr })
                 .map_err(ForgeServiceError::into_proto)
@@ -430,14 +554,20 @@ pub(crate) async fn read(
             repo,
             number,
         } => {
+            let account = state
+                .forge
+                .account_for(account_id.as_deref(), &repo)
+                .map_err(ForgeServiceError::into_proto)?;
             let read = state
                 .forge
-                .list_comments(account_id.as_deref(), &repo, number)
+                .list_comments(Some(&account.account_id), &repo, number)
                 .await;
             if read.is_ok() {
                 // This connection now listens for the PR's pushed checks
                 // (ADR-123).
-                state.forge.note_reader_if(viewer, &repo, number, current);
+                state
+                    .forge
+                    .note_reader_if(viewer, &account.account_id, &repo, number, current);
             }
             read.map(|page| ResponseBody::ForgeComments { page })
                 .map_err(ForgeServiceError::into_proto)
@@ -447,14 +577,20 @@ pub(crate) async fn read(
             repo,
             number,
         } => {
+            let account = state
+                .forge
+                .account_for(account_id.as_deref(), &repo)
+                .map_err(ForgeServiceError::into_proto)?;
             let read = state
                 .forge
-                .list_checks(account_id.as_deref(), &repo, number)
+                .list_checks(Some(&account.account_id), &repo, number)
                 .await;
             if read.is_ok() {
                 // This connection now listens for the PR's pushed checks
                 // (ADR-123).
-                state.forge.note_reader_if(viewer, &repo, number, current);
+                state
+                    .forge
+                    .note_reader_if(viewer, &account.account_id, &repo, number, current);
             }
             read.map(|checks| ResponseBody::ForgeChecks { checks })
                 .map_err(ForgeServiceError::into_proto)
@@ -616,75 +752,34 @@ pub(super) async fn handle(
             repo,
             number,
         } => {
+            let account = conn
+                .state
+                .forge
+                .account_for(account_id.as_deref(), &repo)
+                .map_err(ForgeServiceError::into_proto)?;
             let read = conn
                 .state
                 .forge
-                .rerun_checks(account_id.as_deref(), &repo, number)
+                .rerun_checks(Some(&account.account_id), &repo, number)
                 .await;
             if read.is_ok() {
                 // This connection now listens for the PR's pushed checks
                 // (ADR-123).
-                conn.state.forge.note_reader(conn.viewer_id, &repo, number);
+                conn.state.forge.note_reader_if(
+                    conn.viewer_id,
+                    &account.account_id,
+                    &repo,
+                    number,
+                    || true,
+                );
             }
             read.map(|checks| ResponseBody::ForgeChecks { checks })
                 .map_err(ForgeServiceError::into_proto)
         }
-        ClientRequest::ForgeReply {
-            account_id,
-            repo,
-            number,
-            thread_id,
-            comment_id,
-            body,
-        } => {
-            let result = conn
-                .state
-                .forge
-                .reply(
-                    account_id.as_deref(),
-                    &repo,
-                    number,
-                    thread_id.as_deref(),
-                    &comment_id,
-                    &body,
-                )
-                .await;
-            if result.is_ok() {
-                conn.audit(
-                    "forge.reply",
-                    Some("forge_pr"),
-                    Some(&format!("{}#{number}", repo.full_name())),
-                    json!({"thread": thread_id, "comment": comment_id, "chars": body.len()}),
-                );
-            }
-            result
-                .map(|comment| ResponseBody::ForgeReviewCommentPosted { comment })
-                .map_err(ForgeServiceError::into_proto)
-        }
-        ClientRequest::ForgeComment {
-            account_id,
-            repo,
-            number,
-            body,
-        } => {
-            let result = conn
-                .state
-                .forge
-                .create_comment(account_id.as_deref(), &repo, number, &body)
-                .await;
-            if result.is_ok() {
-                conn.audit(
-                    "forge.comment",
-                    Some("forge_pr"),
-                    Some(&format!("{}#{number}", repo.full_name())),
-                    json!({"chars": body.len()}),
-                );
-            }
-            result
-                .map(|comment| ResponseBody::ForgeCommentPosted { comment })
-                .map_err(ForgeServiceError::into_proto)
-        }
-        request @ ClientRequest::ForgeOpenPr { .. } => {
+        request @ (ClientRequest::ForgeOpenPr { .. }
+        | ClientRequest::ForgeComment { .. }
+        | ClientRequest::ForgeCommentIssue { .. }
+        | ClientRequest::ForgeReply { .. }) => {
             handle_deferred(&conn.state, &conn.origin, request).await
         }
         ClientRequest::LinkPullRequest {
@@ -747,24 +842,6 @@ pub(super) async fn handle(
             conn.state.pr_links.unwatch(&thread_id, &repo, number).await;
             Ok(ResponseBody::Ack)
         }
-        // Issue writes are audited once, by the forge service that performs
-        // them.
-        ClientRequest::ForgeCommentIssue {
-            account_id,
-            repo,
-            number,
-            body,
-        } => {
-            if !repo_is_owned_fresh(conn, &repo).await {
-                return Err(read_only_repo(&repo));
-            }
-            conn.state
-                .forge
-                .comment_issue(account_id.as_deref(), &repo, number, &body)
-                .await
-                .map(|comment| ResponseBody::ForgeIssueCommentPosted { comment })
-                .map_err(ForgeServiceError::into_proto)
-        }
         ClientRequest::ForgeUpdateIssue {
             account_id,
             repo,
@@ -774,7 +851,7 @@ pub(super) async fn handle(
             // One fresh ownership check per request: the write and the
             // read-only flag the response carries are the same answer, and a
             // cached read answer must never authorise the write.
-            let read_only = !repo_is_owned_fresh(conn, &repo).await;
+            let read_only = !repo_is_owned_fresh(&conn.state, &repo).await;
             if read_only {
                 return Err(read_only_repo(&repo));
             }
@@ -790,7 +867,7 @@ pub(super) async fn handle(
             repo,
             issue,
         } => {
-            if !repo_is_owned_fresh(conn, &repo).await {
+            if !repo_is_owned_fresh(&conn.state, &repo).await {
                 return Err(read_only_repo(&repo));
             }
             conn.state
@@ -1012,12 +1089,9 @@ async fn repo_is_owned(state: &AppState, repo: &rein_protocol::ForgeRepoRef) -> 
 ///
 /// Reads may reuse the brief cache, but a write must see a project that was
 /// just removed or whose `origin` just became a fork.
-async fn repo_is_owned_fresh(conn: &Connection, repo: &rein_protocol::ForgeRepoRef) -> bool {
-    let projects = conn.state.projects.list().await;
-    conn.state
-        .forge
-        .repo_is_designated_fresh(&projects, repo)
-        .await
+async fn repo_is_owned_fresh(state: &AppState, repo: &rein_protocol::ForgeRepoRef) -> bool {
+    let projects = state.projects.list().await;
+    state.forge.repo_is_designated_fresh(&projects, repo).await
 }
 
 /// The refusal for a write through a repository no project owns.
@@ -1070,6 +1144,10 @@ async fn project_is_known(state: &AppState, project_id: &str) -> bool {
 pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
     let listener = conn.state.forge.listen(conn.viewer_id);
     let forge = conn.state.forge.clone();
+    let viewer = conn.viewer_id;
+    let devices = conn.state.devices.clone();
+    let origin = conn.origin.clone();
+    let generation = conn.reads.generation.clone();
     let forward = forward_loop(
         conn.state.forge.subscribe(),
         ForwardContext::for_connection(conn),
@@ -1081,8 +1159,29 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             after_replay: false,
         },
         move |update: ForgeChecksUpdate, last| {
-            let _current = forge.current_account(&update.generation).ok()?;
-            Some(ForwardFrame::transient(ServerFrame::Event {
+            let forge = forge.clone();
+            let account = update.generation;
+            let repo = update.repo.clone();
+            let number = update.number;
+            let devices = devices.clone();
+            let origin = origin.clone();
+            let seen = generation.subscribe();
+            let permission = crate::server::Permission::new(move || {
+                crate::remote::authorize_scope(&devices, &origin, rein_protocol::PairScope::View)?;
+                if !matches!(seen.has_changed(), Ok(false))
+                    || !forge.has_reader(viewer, &account.account_id, &repo, number)
+                {
+                    return Err(changed());
+                }
+                drop(
+                    forge
+                        .current_account(&account)
+                        .map_err(ForgeServiceError::into_proto)?,
+                );
+                Ok(())
+            });
+            permission.check().ok()?;
+            let mut forward = ForwardFrame::transient(ServerFrame::Event {
                 // Checks updates are transient: they carry the durable sequence
                 // this connection has already reached, not a new journal row.
                 seq: last.load(Ordering::Relaxed),
@@ -1091,7 +1190,9 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
                     number: update.number,
                     checks: update.checks,
                 },
-            }))
+            });
+            forward.permission = Some(permission);
+            Some(forward)
         },
     );
     tokio::spawn(async move {
@@ -1104,6 +1205,41 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
 mod tests {
     use super::read_only_repo;
     use rein_protocol::{ForgeKind, ForgeRepoRef, ProtoErrorCode};
+
+    #[test]
+    fn rate_limited_comments_leave_the_connection_free() {
+        use super::ClientRequest;
+        let repo = ForgeRepoRef {
+            forge: ForgeKind::GitHub,
+            base_url: "https://github.com".into(),
+            owner: "parent".into(),
+            repo: "widget".into(),
+        };
+        for body in [
+            ClientRequest::ForgeReply {
+                account_id: None,
+                repo: repo.clone(),
+                number: 1,
+                thread_id: None,
+                comment_id: "2".into(),
+                body: "reply".into(),
+            },
+            ClientRequest::ForgeComment {
+                account_id: None,
+                repo: repo.clone(),
+                number: 1,
+                body: "comment".into(),
+            },
+            ClientRequest::ForgeCommentIssue {
+                account_id: None,
+                repo,
+                number: 1,
+                body: "comment".into(),
+            },
+        ] {
+            assert!(super::defers_reply(&body));
+        }
+    }
 
     #[test]
     fn a_repository_the_project_does_not_designate_is_refused_for_writes() {

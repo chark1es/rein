@@ -120,18 +120,39 @@ describe("network access store", () => {
     expect(getNetworkAccessState().revoking).toBeNull();
   });
 
-  it("keeps the device and shows why when a revoke fails", async () => {
-    const phone = {
-      key: "aa".repeat(32),
-      scopes: ["view"] as PairScope[],
-      paired_at: null,
-      connected: false,
-    };
+  it("drops a device removed in memory while keeping the save error and warning", async () => {
+    const phone = { key: "aa".repeat(32), scopes: ["view"], paired_at: null, connected: false };
+    request.mockResolvedValueOnce({ type: "direct_devices", devices: [phone] });
+    await loadDirectDevices();
+    let finishOldRead!: (value: unknown) => void;
+    request.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishOldRead = resolve;
+      }),
+    );
+    const oldRead = loadDirectDevices();
+    request.mockRejectedValueOnce(new Error("could not save the device list"));
+    request.mockResolvedValueOnce({ type: "network_access", error: "removal pending" });
+    request.mockResolvedValueOnce({ type: "direct_devices", devices: [] });
+    expect(await revokeDirectDevice(phone.key)).toBe(false);
+    finishOldRead({ type: "direct_devices", devices: [phone] });
+    await oldRead;
+    expect(getNetworkAccessState().devices).toEqual([]);
+    expect(getNetworkAccessState().revoking).toBeNull();
+    expect(getNetworkAccessState().devicesError).toBe("could not save the device list");
+    expect(getNetworkAccessState().access?.error).toBe("removal pending");
+  });
+
+  it("keeps the last list and removal error when the refresh fails too", async () => {
+    const phone = { key: "aa".repeat(32), scopes: ["view"], paired_at: null, connected: false };
     request.mockResolvedValueOnce({ type: "direct_devices", devices: [phone] });
     await loadDirectDevices();
     request.mockRejectedValueOnce(new Error("no device paired directly with that key"));
+    request.mockResolvedValueOnce({ type: "network_access", error: null });
+    request.mockRejectedValueOnce(new Error("offline"));
     expect(await revokeDirectDevice(phone.key)).toBe(false);
     expect(getNetworkAccessState().devices).toEqual([phone]);
     expect(getNetworkAccessState().devicesError).toContain("no device paired directly");
+    expect(request).toHaveBeenLastCalledWith({ type: "list_direct_devices" });
   });
 });
