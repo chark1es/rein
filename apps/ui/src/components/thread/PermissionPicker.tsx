@@ -13,6 +13,7 @@ import {
 import { type KeyboardEvent, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { BusyIcon } from "@/components/common/BusyIcon";
 import { Menu, MenuContent, MenuNote, MenuTrigger } from "@/components/ui/menu";
 import type { RuntimeMode } from "@/gen";
 import { type ModeChoice, modeLabel } from "@/lib/threadControls";
@@ -80,7 +81,11 @@ export function PermissionPicker({
   modes: readonly ModeChoice[];
   /** The mode in force: always the one that is named and checked. */
   value: RuntimeMode;
-  /** The mode asked for that the computer has not confirmed: shown as on its way. */
+  /**
+   * The mode asked for that the computer has not confirmed. The control keeps
+   * its width and the name in force: the busy mark takes the icon's place, a
+   * dashed line goes round it, and the tip and the menu name the mode.
+   */
   pending?: RuntimeMode | null;
   onChange: (mode: RuntimeMode) => void;
   /** Drafts can turn the checked fallback or default into an explicit choice. */
@@ -107,7 +112,6 @@ export function PermissionPicker({
   const [preview, setPreview] = useState<RuntimeMode | null>(null);
   const shown = preview ?? value;
   const Icon = MODE_ICONS[value] ?? HandIcon;
-  const PendingIcon = pending ? (MODE_ICONS[pending] ?? HandIcon) : null;
   const changing = pending ? t("controls.changingTo", { mode: modeLabel(pending) }) : null;
   const name = [`${t("controls.permissions")}: ${modeLabel(value)}`, changing]
     .filter(Boolean)
@@ -140,24 +144,15 @@ export function PermissionPicker({
         tabIndex={hiddenTrigger ? -1 : undefined}
         aria-hidden={hiddenTrigger ? true : undefined}
         data-permission-trigger=""
+        data-pending={pending ?? undefined}
       >
-        <Icon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
+        {/* The same size as the icon it stands in for: nothing beside it moves. */}
+        {pending ? (
+          <BusyIcon className="s14 shrink-0" />
+        ) : (
+          <Icon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
+        )}
         {showLabel ? <span className="truncate">{modeLabel(value)}</span> : null}
-        {PendingIcon ? (
-          <>
-            <ArrowRightIcon
-              className="q-icon s12 q-faint shrink-0 rtl:rotate-180"
-              strokeWidth={1.5}
-              aria-hidden
-            />
-            <PendingIcon
-              className="q-icon s14 q-faint shrink-0"
-              strokeWidth={1.5}
-              aria-hidden
-              data-pending-mode={pending}
-            />
-          </>
-        ) : null}
       </MenuTrigger>
       {pending === undefined ? null : (
         <span className="sr-only" aria-live="polite">
@@ -167,13 +162,26 @@ export function PermissionPicker({
       <MenuContent
         side={side}
         align={align}
-        className="w-64"
+        className="w-68"
         {...(hiddenTrigger ? { finalFocus: () => focusedBefore.current } : {})}
       >
         <div className="grid gap-1.5 px-2 pt-1 pb-1.5">
-          <div className="flex gap-2 text-xs font-medium text-muted-foreground">
-            <span className="grow">{t("controls.permissions")}</span>
-            {changing ? <span className="truncate font-normal">{changing}</span> : null}
+          {/* One line either way, so the row under it stays put. */}
+          <div className="flex h-4 items-center gap-1 text-xs font-medium text-muted-foreground">
+            {pending ? (
+              <>
+                <ArrowRightIcon
+                  className="size-3 shrink-0 rtl:rotate-180"
+                  strokeWidth={1.5}
+                  aria-hidden
+                />
+                <span className="truncate font-normal" data-asked-mode="">
+                  {modeLabel(pending)}
+                </span>
+              </>
+            ) : (
+              t("controls.permissions")
+            )}
           </div>
           {modes.length > 0 ? (
             <>
@@ -195,7 +203,7 @@ export function PermissionPicker({
                       value={mode.value}
                       label={mode.label}
                       aria-label={mode.label}
-                      aria-describedby={`${descriptionId}-${mode.value}`}
+                      aria-describedby={`${mode.value === pending ? `${descriptionId}-changing ` : ""}${descriptionId}-${mode.value}`}
                       closeOnSelect
                       onPointerEnter={() => setPreview(mode.value)}
                       onPointerLeave={() => setPreview(null)}
@@ -236,6 +244,7 @@ export function PermissionPicker({
               </div>
               {/* Every segment's description, for its aria-describedby. */}
               <div className="sr-only">
+                {changing ? <span id={`${descriptionId}-changing`}>{changing}</span> : null}
                 {modes.map((mode) => (
                   <span key={mode.value} id={`${descriptionId}-${mode.value}`}>
                     {t(`controls.modeHints.${mode.value}`)}

@@ -221,7 +221,7 @@ describe("ThreadControls", () => {
     // Also while its menu is open, which hides the page from the roles.
     const trigger = () => document.querySelector<HTMLElement>("[data-permission-trigger]");
     const named = () => trigger()?.getAttribute("aria-label");
-    const pendingMark = () => document.querySelector("[data-pending-mode]");
+    const pendingMark = () => trigger()?.getAttribute("data-pending") ?? null;
     const announced = () =>
       [...document.querySelectorAll('[aria-live="polite"]')].map((region) => region.textContent);
 
@@ -232,12 +232,22 @@ describe("ThreadControls", () => {
       // The stricter mode is not in force yet, and nothing says it is.
       expect(named()).toBe("Permissions: Full access · Changing to Plan…");
       expect(trigger()?.textContent).toBe("Full access");
-      expect(pendingMark()?.getAttribute("data-pending-mode")).toBe("plan");
+      expect(pendingMark()).toBe("plan");
+      // The busy mark stands in for the icon: one mark, never one more.
+      expect(trigger()?.querySelectorAll("svg")).toHaveLength(1);
+      expect(trigger()?.querySelector("svg.q-spin.s14")).not.toBeNull();
       expect(announced()).toContain("Changing to Plan…");
       press(permissionTrigger());
       const checked = (name: string) =>
         screen.getByRole("menuitemradio", { name }).getAttribute("aria-checked");
       expect([checked("Full access"), checked("Plan")]).toEqual(["true", "false"]);
+      expect(document.querySelector("[data-asked-mode]")?.textContent).toBe("Plan");
+      const described = screen
+        .getByRole("menuitemradio", { name: "Plan" })
+        .getAttribute("aria-describedby");
+      expect(described?.split(" ").map((id) => document.getElementById(id)?.textContent)).toContain(
+        "Changing to Plan…",
+      );
 
       // Taken, but the thread itself does not say so yet.
       await answer(true);

@@ -22759,14 +22759,17 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
 
 - **A permission mode is shown as asked for, not as taken.** ADR-296 shows an action at the press as if it had
   landed. For this one that could make somebody believe an agent asks before it runs commands when it does
-  not. So the control keeps the mode in force, and draws the other beside it, after an arrow, until the
-  thread's summary has it. The answer alone is not enough, since another device may have changed the mode
+  not. So the control goes on naming the mode in force until the thread's summary has the other. It keeps its
+  width, as nothing in the footer moves by itself: the busy mark takes the icon's place and a dashed line goes
+  round it, for when nothing moves. The picked mode is named in the tip, for a screen reader, and in the menu
+  after an arrow. The answer alone is not enough, since another device may have changed the mode
   since; four seconds after it the mark goes anyway. No store patch is made, so nothing else that reads the
   mode sees a guess.
 - **A message is not held for that answer.** Both leave at the press on one connection, and the computer runs
   a connection's requests one at a time, so the mode is applied or refused before the message is read. A mode
   change is still never sent again (ADR-210). Holding the message would make each first message after a pick
-  wait a round trip, to cover a refusal that the picker's own list of modes all but rules out.
+  wait a round trip. The cost is that a message sent before a refusal came back runs in the old mode, which may
+  be the looser one. That was so before; now the control at least never said otherwise.
 - **A line comment is saved or it is not.** `storedSetting` has `save` beside `update`: a change storage
   refuses is not made in memory either. The editor stays open and says why. Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
@@ -22789,7 +22792,8 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
 
 ### Consequences
 
-- The permission control is about 30 px wider while a change is on its way.
+- Where the control shows only a glyph, the mode in force is named by its tip and menu alone while a change is
+  on its way. The phone's one-row composer has no control, so there only the menu says it.
 - A comment kept until reload is also lost when another tab stores a change to a review, as any setting
   storage refused is.
 - The forges' own trimming of a review's text, and a guest's, are the daemon's and stay as they are.
