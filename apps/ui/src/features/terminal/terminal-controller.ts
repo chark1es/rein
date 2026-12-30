@@ -228,7 +228,13 @@ export function closeTerminal(
   client: TerminalControllerOptions["client"],
   terminalId: string,
 ): void {
-  void client.request({ type: "terminal_close", terminal_id: terminalId }).catch(() => undefined);
+  void client.request({ type: "terminal_close", terminal_id: terminalId }).catch((error) => {
+    if (!isNotFound(error)) endUnconfirmed();
+  });
+}
+
+function endUnconfirmed(): void {
+  pushToast({ title: i18n.t("thread:terminal.endUnconfirmed"), variant: "error" });
 }
 
 /** Find's highlights: xterm takes only `#rrggbb`. */
@@ -430,6 +436,7 @@ export class TerminalController {
       await this.attach(true);
     } catch (error) {
       this.pending = [];
+      if (this.closed && !this.terminalId) endUnconfirmed();
       if (this.disposed) return;
       this.failed = true;
       this.fail(error);
@@ -740,6 +747,7 @@ export class TerminalController {
     this.closed = true;
     // One still opening is closed when the daemon answers.
     if (this.client && this.terminalId) closeTerminal(this.client, this.terminalId);
+    else if (this.status.phase !== "opening") endUnconfirmed();
   }
 
   dispose(): void {

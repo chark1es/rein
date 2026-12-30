@@ -3257,6 +3257,7 @@ impl Connection {
                             terminal_paste: true,
                             terminal_paste_ack: true,
                             workspace_updates: true,
+                            long_push: true,
                             idempotent_actions: true,
                             subagent_launch: true,
                             pr_actions: true,
@@ -5293,26 +5294,42 @@ async fn git_backed_fs(
             path,
             against,
             ..
-        } => fs_block(fs, move |fs| fs.diff(&workspace, &path, &against))
+        } => review_block(fs, move |fs| fs.diff(&workspace, &path, &against))
             .await
             .map(|diff| ResponseBody::FsDiff { diff }),
         ClientRequest::FsDiffFiles {
             workspace, against, ..
-        } => fs_block(fs, move |fs| fs.diff_files(&workspace, &against))
+        } => review_block(fs, move |fs| fs.diff_files(&workspace, &against))
             .await
             .map(|files| ResponseBody::FsDiffFiles { files }),
         ClientRequest::FsDiffCommits {
             workspace, base, ..
-        } => fs_block(fs, move |fs| fs.diff_commits(&workspace, base.as_deref()))
+        } => review_block(fs, move |fs| fs.diff_commits(&workspace, base.as_deref()))
             .await
             .map(|commits| ResponseBody::FsDiffCommits { commits }),
         ClientRequest::FsBranches { workspace, .. } => {
-            fs_block(fs, move |fs| fs.branches(&workspace))
+            review_block(fs, move |fs| fs.branches(&workspace))
                 .await
                 .map(|branches| ResponseBody::FsBranches { branches })
         }
         other => Err(not_implemented(&other)),
     }
+}
+
+async fn review_block<T: Send + 'static>(
+    fs: Arc<FsService>,
+    work: impl FnOnce(&FsService) -> Result<T, FsError> + Send + 'static,
+) -> Result<T, ProtoError> {
+    let read = crate::git_actions::reads::admitted(false, move || work(&fs)).await;
+    tokio::task::spawn_blocking(checked_worker(read))
+        .await
+        .map_err(|error| {
+            ProtoError::plain(
+                ProtoErrorCode::Internal,
+                format!("Git review task failed: {error}"),
+            )
+        })?
+        .map_err(FsError::into_proto)
 }
 
 /// Runs one blocking filesystem operation off the async runtime.
@@ -9168,7 +9185,8 @@ mod tests {
         let tx = connection.replies();
         connection
             .git_view
-            .arrive(Some(path.clone()), &request, &tx);
+            .arrive(&state.fs, Some(path.clone()), &request, &tx)
+            .await;
         let other = connection.viewer_id + 1;
         state
             .fs
@@ -9248,14 +9266,10 @@ mod tests {
         // Registration returns to the ordered lane before the answer.
         for id in [1, 2] {
             assert!(first.handle_frame(&frame(id, watch())).await.is_none());
-            assert!(
-                matches!(within("first watch",first_rx.recv()).await,Some(Outbound::Text(text)) if text.contains("fs_watching"))
-            );
+            watching("first watch", &mut first_rx).await;
         }
         assert!(second.handle_frame(&frame(3, watch())).await.is_none());
-        assert!(
-            matches!(within("second watch",second_rx.recv()).await, Some(Outbound::Text(text)) if text.contains("fs_watching"))
-        );
+        watching("second watch", &mut second_rx).await;
         assert_eq!(state.fs.watched_roots(), 1, "one watcher for the root");
 
         first
@@ -9343,9 +9357,7 @@ mod tests {
         })
         .expect("frame");
         assert!(connection.handle_frame(&watch).await.is_none());
-        assert!(
-            matches!(within("batch watch",rx.recv()).await, Some(Outbound::Text(text)) if text.contains("fs_watching"))
-        );
+        watching("batch watch", &mut rx).await;
 
         let mut seen = std::collections::HashSet::new();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -10004,6 +10016,21 @@ mod tests {
         tokio::time::timeout(HANG_GUARD, future)
             .await
             .unwrap_or_else(|_| panic!("{what} never finished"))
+    }
+
+    /// Reads frames until the answer to a watch. The fixture's journal lies in
+    /// the watched folder, so a change can be told before a second watch is.
+    async fn watching(what: &str, rx: &mut mpsc::Receiver<Outbound>) {
+        within(what, async {
+            loop {
+                match rx.recv().await {
+                    Some(Outbound::Text(text)) if text.contains("fs_watching") => return,
+                    Some(_) => {}
+                    None => panic!("{what}: the connection closed"),
+                }
+            }
+        })
+        .await;
     }
 
     /// Reads event frames until one carries `seq`.
