@@ -9155,7 +9155,10 @@ was already connected. The `~` home folder was read once and kept across compute
   `host:port` when the URL names a port other than its scheme's usual one (two servers on one
   name are two forges). The host is always lower case; the path is lower-cased only on the
   hosted forges known to ignore its case (github.com, gitlab.com, bitbucket.org, codeberg.org),
-  since a self-hosted server may serve `Team/API` and `team/api` as two repositories. No
+  since a self-hosted server may serve `Team/API` and `team/api` as two repositories.
+  For a home-relative SSH path on other hosts, grouping and clone reuse prefix the key
+  with a digest of the explicit login. The conventional `git` login keeps the HTTPS key.
+  Memory keeps its existing host/path spelling so saved fork splits still apply. No
   `git` process runs; an older daemon sends none. Every project the daemon returns carries it (an
   add, a rename, a finished clone and a clone that reopened a folder), so a new checkout joins its
   group without a list. The sidebar groups folders by `repo:<repo>`, and
@@ -23103,10 +23106,17 @@ conversation. Keep the existing line, retained text and message limits.
 Charge decoded bytes, including rewind history, to the 4 GiB project budget.
 Check each predecessor's session id and declared base again when reading
 its prefix. If an inherited working folder is gone, keep its messages with
-a warning when the current checkout can be verified. Discovery looks for a
-replacement for a missing initial folder within the first 200 lines. Cache
-the preview until a missing folder returns, the chosen folder disappears or
-the transcript changes. Outside Git, keep the first usable folder as the
+a warning when the current checkout can be verified. If the initial folder
+is gone, share 256 MiB of decoded bytes per scan across both formats for
+folder searches beyond the first 200 lines. Start with the newest files.
+On exhaustion use the original preview without caching it. On the next scan
+give the interrupted file a full allowance, or move on if it already used
+one by itself. Keep examining previews in order so newer copies still win.
+Cache completed previews until a missing folder returns, the chosen folder
+disappears or the transcript changes. Allow one minute for the picker or a
+batch start to respond. Run at most two full scans at a time on dedicated
+threads and cancel discovery when the request ends.
+Outside Git, keep the first usable folder as the
 project when visiting its descendants.
 A nested Git checkout is still a different project. Check the Downloads
 exclusion before treating any visit as a subfolder of the project.

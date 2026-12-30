@@ -48,6 +48,10 @@ pub(super) struct RecordBudget {
 }
 
 impl RecordBudget {
+    pub(super) fn past_preview(&self) -> bool {
+        self.lines > 200
+    }
+
     pub(super) fn next<T: for<'de> Deserialize<'de>>(
         &mut self,
         records: &mut RecordReader<impl BufRead>,
@@ -55,7 +59,44 @@ impl RecordBudget {
         self.next_bounded(records, false)
     }
 
-    pub(super) fn next_bounded<T: for<'de> Deserialize<'de>>(
+    /// Charge only decoded bytes consumed past the head while looking for
+    /// a folder. Count blank and malformed lines, including at the boundary.
+    pub(super) fn next_preview<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        records: &mut RecordReader<io::Take<impl BufRead>>,
+        budget: &super::Budget,
+        found_folder: bool,
+        complete: bool,
+    ) -> Result<Option<T>, super::SkipReason> {
+        if found_folder {
+            return self.next_bounded(records, complete);
+        }
+        if self.lines < 200 {
+            let record = self.next_bounded(records, true)?;
+            if record.is_some() || self.lines < 200 {
+                return Ok(record);
+            }
+        }
+        let left = budget.search.get();
+        if left == 0 {
+            budget.deferred.set(true);
+            return Ok(None);
+        }
+        records.inner.set_limit(left);
+        let record = self.next(records);
+        let remaining = records.inner.limit();
+        budget.search.set(remaining);
+        records.inner.set_limit(u64::MAX);
+        // An artificial EOF can split a line even after a valid JSON
+        // prefix. Only a complete line can supply a working folder.
+        if remaining == 0 && records.eof {
+            budget.deferred.set(true);
+            return Ok(None);
+        }
+        record
+    }
+
+    fn next_bounded<T: for<'de> Deserialize<'de>>(
         &mut self,
         records: &mut RecordReader<impl BufRead>,
         head_only: bool,

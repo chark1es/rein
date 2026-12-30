@@ -81,6 +81,10 @@ let state: ImportState = {
 
 const listeners = new Set<() => void>();
 
+// Both requests scan the transcripts. On a cold cache a removed worktree
+// can require reading to the end to find a later working folder.
+const DISCOVERY_TIMEOUT_MS = 60_000;
+
 /**
  * The latest scan asked. An answer to an earlier one (the dialog moved to
  * another computer, or asked again) is dropped, like a folder listing in
@@ -230,10 +234,10 @@ export async function loadImportScan(machine?: MachineKey | null): Promise<void>
   const current = () => request === scanRequest && state.machine === ref.machine;
   set({ loading: true, error: null });
   try {
-    const response = (await ref.client.request({
-      type: "scan_session_imports",
-      host,
-    } as ClientRequest)) as ResponseBody;
+    const response = (await ref.client.request(
+      { type: "scan_session_imports", host } as ClientRequest,
+      { timeoutMs: DISCOVERY_TIMEOUT_MS },
+    )) as ResponseBody;
     if (!current()) return;
     if (response.type !== "session_imports") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
@@ -333,12 +337,15 @@ export async function startImport(): Promise<void> {
   set({ starting: true });
   let run: ImportProgress;
   try {
-    const response = (await ref.client.request({
-      type: "import_sessions",
-      host,
-      projects: state.selected,
-      submission_id: submission,
-    } as ClientRequest)) as ResponseBody;
+    const response = (await ref.client.request(
+      {
+        type: "import_sessions",
+        host,
+        projects: state.selected,
+        submission_id: submission,
+      } as ClientRequest,
+      { timeoutMs: DISCOVERY_TIMEOUT_MS },
+    )) as ResponseBody;
     if (response.type !== "session_import_status" || !response.progress) {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`Unexpected answer \`${response.type}\`.`);

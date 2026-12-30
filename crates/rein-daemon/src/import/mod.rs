@@ -45,6 +45,9 @@ pub const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// A single transcript larger than this is never imported.
 pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// Shared by both harnesses, only for looking beyond the ordinary preview.
+const FOLDER_SEARCH_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Kept text and metadata may not exceed this per conversation.
 pub const MAX_KEPT_BYTES: usize = 32 * 1024 * 1024;
 
@@ -889,6 +892,9 @@ pub struct ImportService {
     /// Held while one conversation is imported on its own, so a repeated call
     /// waits for the first and finds its thread instead of parsing again.
     single: Mutex<()>,
+    /// Full scans can be long. Keep their threads off the shared blocking
+    /// pool and bound them even if a mount stops answering.
+    scans: Arc<tokio::sync::Semaphore>,
     cache: cache::HeadCache,
 }
 
@@ -967,6 +973,7 @@ impl ImportService {
                 retry_last: Arc::default(),
             })),
             single: Mutex::new(()),
+            scans: Arc::new(tokio::sync::Semaphore::new(2)),
             cache: cache::HeadCache::default(),
         }
     }
@@ -998,6 +1005,12 @@ impl ImportService {
     }
 
     async fn scan_outcome(&self) -> ScanOutcome {
+        let slot = self
+            .scans
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("never closed");
         let imported = match self.journal.list_imported_sources().await {
             Ok(records) => ImportedSources::from_records(records),
             Err(error) => {
@@ -1010,13 +1023,7 @@ impl ImportService {
             retry_last: Arc::clone(&self.state.lock().await.retry_last),
             ..imported
         };
-        let registered: HashSet<PathBuf> = self
-            .projects
-            .list()
-            .await
-            .into_iter()
-            .map(|project| canonical(&project.path))
-            .collect();
+        let registered = self.projects.list().await;
         let home = self.home.clone();
         let claude_home = self.claude_home.clone();
         let codex_home = self.codex_home.clone();
@@ -1026,24 +1033,37 @@ impl ImportService {
             ..Heads::default()
         };
         let _stop = StopOnDrop(heads.cancel.clone());
-        let result = tokio::task::spawn_blocking(move || {
-            scan_blocking(
-                &home,
-                &claude_home,
-                &codex_home,
-                &imported,
-                &registered,
-                heads,
-            )
-        })
-        .await;
-        match result {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let worker = std::thread::Builder::new()
+            .name("rein-import-scan".into())
+            .spawn(move || {
+                let _slot = slot;
+                let registered = registered
+                    .into_iter()
+                    .take_while(|_| !heads.cancel.is_cancelled())
+                    .map(|project| canonical(&project.path))
+                    .collect();
+                if !heads.cancel.is_cancelled() {
+                    let _ = send.send(scan_blocking(
+                        &home,
+                        &claude_home,
+                        &codex_home,
+                        &imported,
+                        &registered,
+                        heads,
+                    ));
+                }
+            });
+        if let Err(error) = worker {
+            tracing::warn!(%error, "could not start an import scan");
+        }
+        match receive.await {
             Ok(mut outcome) => {
                 outcome.scan.warnings.splice(0..0, home_warnings);
                 outcome
             }
             Err(error) => {
-                tracing::error!(%error, "the import scan worker panicked");
+                tracing::error!(%error, "the import scan worker did not finish");
                 ScanOutcome {
                     scan: ImportScan {
                         projects: Vec::new(),
@@ -1650,6 +1670,9 @@ fn scan_blocking(
 ) -> ScanOutcome {
     let mut warnings = Vec::new();
     let candidates = discover_all(claude_home, codex_home, &mut warnings, &heads.cancel);
+    let search_start = heads.cache.search_start(&candidates);
+    let initial_spent = heads.search_spent;
+    let mut resume = None;
     let codex_names = Arc::new(names::CodexNames::new(codex_home));
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     // Claude keeps one folder per working directory, so once a project's quota
@@ -1659,7 +1682,7 @@ fn scan_blocking(
     let mut full_folders: HashMap<PathBuf, String> = HashMap::new();
     #[cfg(test)]
     let mut peeks = 0u64;
-    for candidate in candidates {
+    for (index, candidate) in candidates.into_iter().enumerate() {
         if heads.cancel.is_cancelled() {
             break;
         }
@@ -1692,7 +1715,20 @@ fn scan_blocking(
         {
             peeks += 1;
         }
-        let located = match examine(&candidate, home, imported, &mut heads) {
+        let before = heads.search_spent;
+        let examined = examine(
+            &candidate,
+            home,
+            imported,
+            &mut heads,
+            index >= search_start,
+        );
+        if before < FOLDER_SEARCH_BYTES && heads.search_spent == FOLDER_SEARCH_BYTES {
+            // Give a partial file a full allowance next time. If it took
+            // the entire allowance by itself, let older files go first.
+            resume = Some((revision(&candidate), before == initial_spent));
+        }
+        let located = match examined {
             Examined::Located(located) => *located,
             Examined::Hidden | Examined::Commands => continue,
             Examined::Unusable(warning) => {
@@ -1753,6 +1789,9 @@ fn scan_blocking(
             project,
         });
     }
+    if !heads.cancel.is_cancelled() {
+        heads.cache.resume_search(resume);
+    }
     for (key, history) in imported.retry_last.iter() {
         if let Some(group) = groups.get_mut(key) {
             let mut files = std::mem::take(&mut group.files);
@@ -1767,6 +1806,9 @@ fn scan_blocking(
     let recent = chrono::TimeDelta::days(RECOMMENDED_AGE_DAYS);
     let mut projects = Vec::with_capacity(groups.len());
     for group in groups.values() {
+        if heads.cancel.is_cancelled() {
+            break;
+        }
         let importable = group
             .files
             .iter()
@@ -1903,6 +1945,7 @@ enum Examined {
 #[derive(Default)]
 struct Heads {
     cache: cache::HeadCache,
+    search_spent: u64,
     identities: HashMap<PathBuf, Result<Checkout, SkipReason>>,
     cancel: Cancel,
     missing_decoder: bool,
@@ -1917,19 +1960,30 @@ fn examine(
     home: &Path,
     imported: &ImportedSources,
     heads: &mut Heads,
+    search: bool,
 ) -> Examined {
+    let allowance = if search {
+        FOLDER_SEARCH_BYTES - heads.search_spent
+    } else {
+        0
+    };
     let bytes = Budget {
         remaining: MAX_FILE_BYTES.into(),
         cancel: heads.cancel.clone(),
+        search: allowance.into(),
+        deferred: false.into(),
     };
-    let peek = heads.cache.preview(candidate, || match candidate.source {
-        _ if candidate.size > MAX_FILE_BYTES => Err(SkipReason::ByteLimit),
-        ImportSource::ClaudeCode => claude::peek(&candidate.path, &bytes),
-        ImportSource::Codex if heads.missing_decoder && input::compressed(&candidate.path) => {
-            Err(SkipReason::MissingDecoder)
-        }
-        ImportSource::Codex => codex::peek(&candidate.path, &bytes),
-    });
+    let peek = heads
+        .cache
+        .preview(candidate, &bytes, || match candidate.source {
+            _ if candidate.size > MAX_FILE_BYTES => Err(SkipReason::ByteLimit),
+            ImportSource::ClaudeCode => claude::peek(&candidate.path, &bytes),
+            ImportSource::Codex if heads.missing_decoder && input::compressed(&candidate.path) => {
+                Err(SkipReason::MissingDecoder)
+            }
+            ImportSource::Codex => codex::peek(&candidate.path, &bytes),
+        });
+    heads.search_spent += allowance - bytes.search.get();
     // Claude sidechains share the main transcript's id. An invisible
     // copy must not reserve it. Codex rewinds supersede even on failure.
     if candidate.source == ImportSource::ClaudeCode

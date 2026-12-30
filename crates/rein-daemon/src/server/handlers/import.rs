@@ -27,9 +27,14 @@ pub(in crate::server) async fn deferred(
     request: ClientRequest,
     check: impl FnOnce() -> Result<(), ProtoError>,
 ) -> Result<ResponseBody, ProtoError> {
+    // A client-side timeout doesn't close the connection. Drop discovery
+    // at the same deadline so its worker sees cancellation on the next read.
+    let limit = std::time::Duration::from_secs(60);
     match request {
         ClientRequest::ScanSessionImports { .. } => Ok(ResponseBody::SessionImports {
-            scan: import.scan().await,
+            scan: tokio::time::timeout(limit, import.scan())
+                .await
+                .map_err(|_| crate::server::reads::read_timeout())?,
         }),
         ClientRequest::ImportSessions {
             projects,
@@ -37,7 +42,10 @@ pub(in crate::server) async fn deferred(
             ..
         } => {
             let submission_id = super::submission_id(submission_id)?;
-            let progress = import.start_checked(projects, submission_id, check).await?;
+            let start = import.start_checked(projects, submission_id, check);
+            let progress = tokio::time::timeout(limit, start)
+                .await
+                .map_err(|_| crate::server::reads::read_timeout())??;
             Ok(ResponseBody::SessionImportStatus {
                 progress: Some(progress),
             })

@@ -1686,7 +1686,7 @@ fn same_repository(left: &str, right: &str) -> bool {
             (Err(a), Err(b)) => a.kind() == NotFound && b.kind() == NotFound,
         };
     }
-    repo::remote_key(left).is_some_and(|key| repo::remote_key(right).as_ref() == Some(&key))
+    repo::checkout_key(left).is_some_and(|key| repo::checkout_key(right).as_ref() == Some(&key))
 }
 
 /// `https://user:token@host/owner/repo` without the credentials.
@@ -3504,6 +3504,14 @@ mod tests {
 
     #[test]
     fn repository_urls_compare_across_forms() {
+        assert!(!same_repository(
+            "alice@host:repos/api",
+            "bob@host:repos/api"
+        ));
+        assert!(same_repository(
+            "alice@host:repos/api",
+            "alice@HOST:repos/api.git"
+        ));
         assert!(same_repository(
             "git@github.com:Acme/API.git",
             "https://github.com/acme/api"

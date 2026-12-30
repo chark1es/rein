@@ -70,8 +70,8 @@ GitHub repository appear separately, even when both display the same
 and a symbolic link to it count as one project. Outside Git, visits to
 subfolders keep the conversation in its original folder unless it enters a
 separate checkout. If the initial folder has disappeared, the picker looks
-for a usable folder in the first 200 lines and warns about the gap. If none
-is found there, the conversation stays out of the picker.
+for the first usable folder later in the transcript and warns about the gap.
+If none is found, the conversation stays out of the picker.
 
 Conversations that visit `~/Downloads` are excluded even if they started in
 the home folder. This includes a symlinked Downloads folder and paths with
@@ -159,15 +159,20 @@ Each import attempt reads at most 100 conversations and 4 GiB per project,
 newest first. Only conversations with a visible request or reply that have
 yet to be imported count toward these limits. Discovery
 looks past the first 200 lines when it has seen only setup or commands,
-or when a transcript has yet to name its session, unless all folders seen
-so far are missing. A renamed copy
-therefore appears under its original session ID when one is available.
+when a transcript has yet to name its session, or when it has yet to name
+a usable folder. A renamed copy therefore appears under its original
+session ID when one is available.
+
+Across both formats, one scan reads up to 256 MiB of additional decoded
+data to find missing folders, newest conversations first. If that runs
+out, the next scan gives unfinished searches priority. A folder more
+than 256 MiB beyond a single preview remains out of reach.
 
 Scans and starts run in the background so the connection can still handle
 other requests. The daemon keeps up to 4,096 small previews in memory and
 reuses them while each file's path, size and modification time match.
-It remembers missing folders too. If one returns or the chosen folder
-disappears, the next scan reads that preview again.
+It also remembers a transcript that names no folder. If a missing folder
+returns or the chosen folder disappears, the next scan reads that preview again.
 Import reads the transcript again and checks its identity before creating
 a thread. If the full read fails or reveals a different project or session,
 the next scan reads a fresh preview even if the size and time stayed the same.

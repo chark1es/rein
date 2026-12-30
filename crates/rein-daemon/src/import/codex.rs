@@ -72,17 +72,31 @@ struct RolloutHeader {
 /// Uses the same streaming record reader as the import, so a record with a
 /// multi-megabyte attachment beside a short prompt still shows its prompt.
 pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
-    let mut records = RecordReader::new(head.open(path)?);
+    let mut records = RecordReader::new(head.open(path)?.take(u64::MAX));
     let mut budget = RecordBudget::default();
     let mut cwd = super::HeadFolder::default();
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
     let mut first_prompt: Option<String> = None;
+    let mut preview = None;
     loop {
-        let head_only = cwd.unavailable() || (has_visible && session_id.is_some());
-        let Some(record) = budget.next_bounded::<TranscriptRecord>(&mut records, head_only)? else {
+        let Some(record) = budget.next_preview::<TranscriptRecord>(
+            &mut records,
+            head,
+            cwd.usable.is_some(),
+            has_visible && session_id.is_some(),
+        )?
+        else {
             break;
         };
+        if budget.past_preview() && cwd.usable.is_none() && preview.is_none() {
+            preview = Some((
+                cwd.missing.len(),
+                session_id.is_some(),
+                has_visible,
+                first_prompt.is_some(),
+            ));
+        }
         if let Some(value) = record.cwd() {
             cwd.observe(value);
         }
@@ -107,6 +121,18 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
         }
         if cwd.usable.is_some() && session_id.is_some() && first_prompt.is_some() {
             break;
+        }
+    }
+    if head.deferred.get()
+        && let Some((paths, named, visible, prompted)) = preview
+    {
+        cwd.missing.truncate(paths);
+        if !named {
+            session_id = None;
+        }
+        has_visible = visible;
+        if !prompted {
+            first_prompt = None;
         }
     }
     let (cwd, missing) = cwd.finish()?;
