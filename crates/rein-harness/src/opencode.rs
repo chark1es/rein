@@ -2780,12 +2780,13 @@ mod tests {
         let mut parser = OpenCodeParser::new();
         parser.begin_send(100);
         parser.reconnected().unwrap();
-        assert!(
-            parser
-                .push_value(&json!({"type":"session.text.delta",
-            "data":{"assistantMessageID":"a","delta":"last words"}}))
-                .is_empty()
-        );
+        let buffered = parser.push_value(&json!({
+            "type":"session.text.delta",
+            "data":{"assistantMessageID":"a","delta":"last words"}
+        }));
+        // The watchdog hears from a live stream even while the words wait
+        // for history to fill a gap before them.
+        assert_eq!(buffered, [HarnessEvent::Progress]);
         let parser = Mutex::new(parser);
         let (tx, mut rx) = mpsc::channel(2);
         report_exit(&parser, &tx, "server exited".into()).await;
