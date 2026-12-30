@@ -1804,29 +1804,33 @@ describe("terminal controller query replies", () => {
     }
 
     it.each(["pointerup", "pointercancel"])("fits and sends once on divider %s", async (end) => {
-      const element = Object.assign(surface(), { clientWidth: 800, clientHeight: 400 });
+      let dragging = false;
+      const element = Object.assign(surface(), {
+        clientWidth: 800,
+        clientHeight: 400,
+        closest: (selector: string) => dragging && selector.includes("data-dragging"),
+      });
       const { controller, term, link } = await startSized(element);
       Object.assign(window, {
         requestAnimationFrame: (frame: FrameRequestCallback) => setTimeout(() => frame(1), 16),
       });
-      const pointer = (type: string) =>
-        window.dispatchEvent(Object.assign(new Event(type), { pointerId: 1 }));
+      const release = () =>
+        window.dispatchEvent(Object.assign(new Event(end), { isPrimary: true }));
       const resizes = () => link.requests.filter((request) => request.type === "terminal_resize");
       term.cols = 72;
       term.resizeHandler?.();
-      pointer("pointerdown");
-      pointer(end);
+      release();
       await vi.advanceTimersByTimeAsync(20);
       expect(resizes()).toEqual([]);
-      Object.assign(window, {
-        closest: (selector: string) => selector.includes("resizable-handle"),
-      });
+      // The SDK's hit area extends beyond the divider. Neither pointer
+      // event needs to target the handle itself.
+      dragging = true;
       fit.mockImplementationOnce(() => {
         term.cols = 64;
         term.resizeHandler?.();
       });
-      pointer("pointerdown");
-      pointer(end);
+      release();
+      dragging = false;
       await vi.advanceTimersByTimeAsync(20);
       expect(resizes().map((request) => request.cols)).toEqual([64]);
       await vi.advanceTimersByTimeAsync(300);
