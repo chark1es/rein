@@ -100,12 +100,10 @@ pub(super) fn may_have_repo(workspace: &Path) -> bool {
         {
             return true;
         }
-        [".git", "HEAD"]
-            .iter()
-            .any(|name| match dir.join(name).symlink_metadata() {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                _ => true,
-            })
+        [".git", "HEAD"].iter().any(|name| {
+            !matches!(dir.join(name).symlink_metadata(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        })
     })
 }
 

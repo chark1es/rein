@@ -204,8 +204,10 @@ pub(crate) fn independent_read(request: &ClientRequest) -> bool {
     )
 }
 
+#[derive(Clone)]
 pub(crate) enum Account {
     None,
+    Inferred(std::sync::Arc<std::sync::OnceLock<rein_protocol::ForgeAccount>>),
     Forge(rein_protocol::ForgeAccount),
     Linear(
         rein_protocol::LinearAccount,
@@ -234,6 +236,10 @@ impl Account {
         let valid = |ok: bool| ok.then_some(()).ok_or_else(changed);
         match self {
             Account::None => send(Ok(())),
+            Account::Inferred(selected) => match selected.get() {
+                Some(account) => Account::Forge(account.clone()).publish(state, send),
+                None => send(Ok(())),
+            },
             Account::Forge(a) => match state.forge.current_account(a) {
                 Ok(_current) => send(Ok(())),
                 Err(e) => send(Err(e.into_proto())),
@@ -265,6 +271,7 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
             .ok_or_else(changed)
     };
     match request {
+        ForgeOpenPr { repo: None, .. } => Ok(Account::Inferred(Default::default())),
         ForgeOpenPr {
             repo: Some(repo), ..
         } => state
@@ -292,7 +299,31 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
                 .map_err(crate::jira::into_proto)?;
             Ok(Account::Jira(jira(&project.account_id)?, Some(project)))
         }
-        ForgeGetPrStack {
+        ForgeGetPrLifecycle {
+            account_id, repo, ..
+        }
+        | ForgeApplyPrLifecycle {
+            account_id, repo, ..
+        }
+        | ForgeListPrArtifacts {
+            account_id, repo, ..
+        }
+        | ForgeOpenPrArtifact {
+            account_id, repo, ..
+        }
+        | ForgeReadPrArtifact {
+            account_id, repo, ..
+        }
+        | ForgeGetPrReviewTools {
+            account_id, repo, ..
+        }
+        | ForgeListPrChoices {
+            account_id, repo, ..
+        }
+        | ForgeWritePr {
+            account_id, repo, ..
+        }
+        | ForgeGetPrStack {
             account_id, repo, ..
         }
         | ForgeMergePrStack {
@@ -401,14 +432,20 @@ pub(crate) async fn read(
             repo,
             number,
         } => {
+            let account = state
+                .forge
+                .account_for(account_id.as_deref(), &repo)
+                .map_err(ForgeServiceError::into_proto)?;
             let read = state
                 .forge
-                .get_pr(account_id.as_deref(), &repo, number)
+                .get_pr(Some(&account.account_id), &repo, number)
                 .await;
             if read.is_ok() {
                 // This connection now listens for the PR's pushed checks
                 // (ADR-123).
-                state.forge.note_reader_if(viewer, &repo, number, current);
+                state
+                    .forge
+                    .note_reader_if(viewer, &account.account_id, &repo, number, current);
             }
             read.map(|pr| ResponseBody::ForgePr { pr })
                 .map_err(ForgeServiceError::into_proto)
@@ -430,14 +467,20 @@ pub(crate) async fn read(
             repo,
             number,
         } => {
+            let account = state
+                .forge
+                .account_for(account_id.as_deref(), &repo)
+                .map_err(ForgeServiceError::into_proto)?;
             let read = state
                 .forge
-                .list_comments(account_id.as_deref(), &repo, number)
+                .list_comments(Some(&account.account_id), &repo, number)
                 .await;
             if read.is_ok() {
                 // This connection now listens for the PR's pushed checks
                 // (ADR-123).
-                state.forge.note_reader_if(viewer, &repo, number, current);
+                state
+                    .forge
+                    .note_reader_if(viewer, &account.account_id, &repo, number, current);
             }
             read.map(|page| ResponseBody::ForgeComments { page })
                 .map_err(ForgeServiceError::into_proto)
@@ -447,14 +490,20 @@ pub(crate) async fn read(
             repo,
             number,
         } => {
+            let account = state
+                .forge
+                .account_for(account_id.as_deref(), &repo)
+                .map_err(ForgeServiceError::into_proto)?;
             let read = state
                 .forge
-                .list_checks(account_id.as_deref(), &repo, number)
+                .list_checks(Some(&account.account_id), &repo, number)
                 .await;
             if read.is_ok() {
                 // This connection now listens for the PR's pushed checks
                 // (ADR-123).
-                state.forge.note_reader_if(viewer, &repo, number, current);
+                state
+                    .forge
+                    .note_reader_if(viewer, &account.account_id, &repo, number, current);
             }
             read.map(|checks| ResponseBody::ForgeChecks { checks })
                 .map_err(ForgeServiceError::into_proto)
@@ -616,15 +665,26 @@ pub(super) async fn handle(
             repo,
             number,
         } => {
+            let account = conn
+                .state
+                .forge
+                .account_for(account_id.as_deref(), &repo)
+                .map_err(ForgeServiceError::into_proto)?;
             let read = conn
                 .state
                 .forge
-                .rerun_checks(account_id.as_deref(), &repo, number)
+                .rerun_checks(Some(&account.account_id), &repo, number)
                 .await;
             if read.is_ok() {
                 // This connection now listens for the PR's pushed checks
                 // (ADR-123).
-                conn.state.forge.note_reader(conn.viewer_id, &repo, number);
+                conn.state.forge.note_reader_if(
+                    conn.viewer_id,
+                    &account.account_id,
+                    &repo,
+                    number,
+                    || true,
+                );
             }
             read.map(|checks| ResponseBody::ForgeChecks { checks })
                 .map_err(ForgeServiceError::into_proto)
@@ -1070,6 +1130,10 @@ async fn project_is_known(state: &AppState, project_id: &str) -> bool {
 pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
     let listener = conn.state.forge.listen(conn.viewer_id);
     let forge = conn.state.forge.clone();
+    let viewer = conn.viewer_id;
+    let devices = conn.state.devices.clone();
+    let origin = conn.origin.clone();
+    let generation = conn.reads.generation.clone();
     let forward = forward_loop(
         conn.state.forge.subscribe(),
         ForwardContext::for_connection(conn),
@@ -1081,8 +1145,29 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             after_replay: false,
         },
         move |update: ForgeChecksUpdate, last| {
-            let _current = forge.current_account(&update.generation).ok()?;
-            Some(ForwardFrame::transient(ServerFrame::Event {
+            let forge = forge.clone();
+            let account = update.generation;
+            let repo = update.repo.clone();
+            let number = update.number;
+            let devices = devices.clone();
+            let origin = origin.clone();
+            let seen = generation.subscribe();
+            let permission = crate::server::Permission::new(move || {
+                crate::remote::authorize_scope(&devices, &origin, rein_protocol::PairScope::View)?;
+                if !matches!(seen.has_changed(), Ok(false))
+                    || !forge.has_reader(viewer, &account.account_id, &repo, number)
+                {
+                    return Err(changed());
+                }
+                drop(
+                    forge
+                        .current_account(&account)
+                        .map_err(ForgeServiceError::into_proto)?,
+                );
+                Ok(())
+            });
+            permission.check().ok()?;
+            let mut forward = ForwardFrame::transient(ServerFrame::Event {
                 // Checks updates are transient: they carry the durable sequence
                 // this connection has already reached, not a new journal row.
                 seq: last.load(Ordering::Relaxed),
@@ -1091,7 +1176,9 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
                     number: update.number,
                     checks: update.checks,
                 },
-            }))
+            });
+            forward.permission = Some(permission);
+            Some(forward)
         },
     );
     tokio::spawn(async move {

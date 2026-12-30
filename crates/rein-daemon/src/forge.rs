@@ -399,6 +399,12 @@ impl ForgeAudit {
 /// A watched PR: the account that reads it, the repository and its number.
 type WatchKey = (String, ForgeRepoRef, u32);
 
+// An older client lets the checkout choose the repository. Keep the
+// actual account with this request, including its eventual queued reply.
+tokio::task_local! {
+    pub(crate) static OPEN_ACCOUNT: Arc<std::sync::OnceLock<ForgeAccount>>;
+}
+
 /// One watched PR's last observed checks and its own poll schedule.
 ///
 /// Each watch keeps its own backoff (ADR-123): a PR whose reads fail waits
@@ -513,7 +519,7 @@ fn take_due(
 #[derive(Default)]
 struct Listeners {
     live: std::collections::HashSet<u64>,
-    recent: HashMap<u64, std::collections::VecDeque<(ForgeRepoRef, u32)>>,
+    recent: HashMap<u64, std::collections::VecDeque<WatchKey>>,
 }
 
 /// Held by one connection's checks-update forwarder; dropping it (the
@@ -556,7 +562,7 @@ pub struct ForgeService {
     /// TanStack Source, a private beta, is turned on.
     tanstack_source: bool,
     tokens: SecretStore,
-    accounts: RwLock<Vec<ForgeAccount>>,
+    accounts: Arc<RwLock<Vec<ForgeAccount>>>,
     clients: RwLock<HashMap<String, Arc<dyn Forge>>>,
     audit: ForgeAudit,
     updates: broadcast::Sender<ForgeChecksUpdate>,
@@ -679,7 +685,7 @@ impl ForgeService {
             ssh_hosts: data_center::SshHosts::open(data_dir),
             tanstack_source,
             tokens: SecretStore::new(data_dir, KEYCHAIN_SERVICE, "forge-token-"),
-            accounts: RwLock::new(accounts),
+            accounts: Arc::new(RwLock::new(accounts)),
             clients: RwLock::new(HashMap::new()),
             audit: ForgeAudit::new(data_dir),
             updates,
@@ -1958,12 +1964,41 @@ impl ForgeService {
         expect: Option<&rein_protocol::GitTarget>,
         fork_prs: bool,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
+        self.open_pr_checked(
+            manager, thread_id, repo, title, body, base, draft, expect, fork_prs, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_pr_checked(
+        &self,
+        manager: &Arc<ThreadManager>,
+        thread_id: &ThreadId,
+        repo: Option<ForgeRepoRef>,
+        title: &str,
+        body: &str,
+        base: &str,
+        draft: bool,
+        expect: Option<&rein_protocol::GitTarget>,
+        fork_prs: bool,
+        destination: Option<crate::git_actions::RemotePin>,
+    ) -> Result<ForgePullRequest, ForgeServiceError> {
         let meta = crate::git_actions::thread_info(manager, thread_id).await?;
         let workspace = PathBuf::from(meta.workspace_path);
         if let Some(expect) = expect {
             return self
                 .open_pinned_pr(
-                    &workspace, thread_id, repo, title, body, base, draft, expect, fork_prs,
+                    &workspace,
+                    thread_id,
+                    repo,
+                    title,
+                    body,
+                    base,
+                    draft,
+                    expect,
+                    fork_prs,
+                    destination,
                 )
                 .await;
         }
@@ -2021,6 +2056,7 @@ impl ForgeService {
         draft: bool,
         expect: &rein_protocol::GitTarget,
         fork_prs: bool,
+        destination: Option<crate::git_actions::RemotePin>,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let mut expect = expect.clone();
         if expect.head_commit.is_none() {
@@ -2033,12 +2069,20 @@ impl ForgeService {
             );
         }
         let expect = &expect;
-        let pinned = {
+        let (pinned, destination) = {
             let workspace = workspace.to_path_buf();
             let expect = expect.clone();
             let hosts = self.hosts();
-            tokio::task::spawn_blocking(move || {
-                pinned_workspace(&workspace, &expect, &hosts, fork_prs)
+            tokio::task::spawn_blocking(move || -> Result<_, ForgeServiceError> {
+                let pinned = pinned_workspace(&workspace, &expect, &hosts, fork_prs)?;
+                let destination = match destination {
+                    Some(previous) => {
+                        previous.verify(&workspace, &pinned.push_remote)?;
+                        previous
+                    }
+                    None => crate::git_actions::RemotePin::read(&workspace, &pinned.push_remote)?,
+                };
+                Ok((pinned, destination))
             })
             .await
             .map_err(|error| ForgeServiceError::Local(format!("git check failed: {error}")))??
@@ -2066,7 +2110,7 @@ impl ForgeService {
                 plan.repo.clone(),
                 &plan.push_remote,
                 plan.head_repo.as_ref(),
-                Some(expect),
+                Some((expect, destination)),
                 title,
                 body,
                 base,
@@ -2151,7 +2195,7 @@ impl ForgeService {
         repo: ForgeRepoRef,
         remote: &str,
         head_repo: Option<&ForgeRepoRef>,
-        expect: Option<&rein_protocol::GitTarget>,
+        expect: Option<(&rein_protocol::GitTarget, crate::git_actions::RemotePin)>,
         title: &str,
         body: &str,
         base: &str,
@@ -2160,8 +2204,8 @@ impl ForgeService {
         generation: Option<&ForgeAccount>,
         deadline: crate::git_actions::Deadline,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
-        let branch = match expect {
-            Some(pin) => pin.branch.clone(),
+        let branch = match &expect {
+            Some((pin, _)) => pin.branch.clone(),
             None => {
                 let path = workspace.to_owned();
                 tokio::task::spawn_blocking(move || crate::fs::git::branch(&path))
@@ -2176,34 +2220,41 @@ impl ForgeService {
         };
         // One budget for the lookup, the push and the forge request, so the
         // whole open never outlives the dialog's wait (see OPEN_PR_BUDGET).
-        if let Some(account) = generation {
-            drop(self.current_account(account)?);
-        }
-        let (pushed, _writer) =
-            crate::git_actions::push_pr(workspace, remote, &branch, deadline, expect).await?;
-        if let Some(account) = generation {
-            drop(self.current_account(account)?);
-        }
-        // A retry after a timeout the forge had already committed, or a
-        // second click, reuses the open PR for this head and base, and only
-        // when its head is the commit just pushed (a fork's branch of the
-        // same name is someone else's).
-        rein_forge::open_pr_idempotent(
-            client,
-            &repo,
-            &ForgeNewPr {
-                title: title.to_owned(),
-                body: body.to_owned(),
-                head: branch,
-                base: base.to_owned(),
-                draft,
-                head_repo: head_repo.cloned(),
-            },
-            Some(&pushed),
-            deadline.remaining(),
-        )
+        let permission = generation.map_or_else(crate::server::current_permission, |account| {
+            let _ = OPEN_ACCOUNT.try_with(|selected| selected.set(account.clone()));
+            Some(self.open_permission(account))
+        });
+        crate::server::checked_task(permission, async {
+            if let Some(account) = generation {
+                drop(self.current_account(account)?);
+            }
+            let (pushed, _writer) =
+                crate::git_actions::push_pr(workspace, remote, &branch, deadline, expect).await?;
+            if let Some(account) = generation {
+                drop(self.current_account(account)?);
+            }
+            // A retry after a timeout the forge had already committed, or a
+            // second click, reuses the open PR for this head and base, and only
+            // when its head is the commit just pushed (a fork's branch of the
+            // same name is someone else's).
+            rein_forge::open_pr_idempotent(
+                client,
+                &repo,
+                &ForgeNewPr {
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                    head: branch,
+                    base: base.to_owned(),
+                    draft,
+                    head_repo: head_repo.cloned(),
+                },
+                Some(&pushed),
+                deadline.remaining(),
+            )
+            .await
+            .map_err(Into::into)
+        })
         .await
-        .map_err(Into::into)
     }
 
     /// Renders a PR's context and hands it to an existing or new agent thread.
@@ -2324,13 +2375,37 @@ impl ForgeService {
         Ok((account.account_id, client))
     }
 
+    // An agent may have no connection, and older clients can ask Git
+    // to choose the repo. Carry the resolved account through the blocking
+    // push and the forge's own rate-limit waits in both cases.
+    fn open_permission(&self, account: &ForgeAccount) -> crate::server::Permission {
+        let caller = crate::server::current_permission();
+        let generation = account.clone();
+        let accounts = Arc::clone(&self.accounts);
+        crate::server::Permission::new(move || {
+            if let Some(caller) = &caller {
+                caller.check()?;
+            }
+            Self::require_account(&accounts, &generation)
+                .map(drop)
+                .map_err(ForgeServiceError::into_proto)
+        })
+    }
+
     // The daemon creates a new account id and creation time on each add.
     // Hold this guard only across synchronous publication, never over network I/O.
     pub(crate) fn current_account(
         &self,
         generation: &ForgeAccount,
     ) -> Result<std::sync::RwLockReadGuard<'_, Vec<ForgeAccount>>, ForgeServiceError> {
-        let accounts = self.accounts.read().unwrap_or_else(|e| e.into_inner());
+        Self::require_account(&self.accounts, generation)
+    }
+
+    fn require_account<'a>(
+        accounts: &'a RwLock<Vec<ForgeAccount>>,
+        generation: &ForgeAccount,
+    ) -> Result<std::sync::RwLockReadGuard<'a, Vec<ForgeAccount>>, ForgeServiceError> {
+        let accounts = accounts.read().unwrap_or_else(|e| e.into_inner());
         if !accounts
             .iter()
             .any(|a| a.account_id == generation.account_id && a.created_at == generation.created_at)
@@ -2459,6 +2534,20 @@ impl ForgeService {
         }
     }
 
+    pub(crate) fn has_reader(
+        &self,
+        id: u64,
+        account: &str,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> bool {
+        self.watches
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(account.to_owned(), repo.clone(), number))
+            .is_some_and(|state| state.readers.contains(&id))
+    }
+
     pub(crate) fn forget_reads(&self, id: u64) {
         let mut listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
         listeners.recent.remove(&id);
@@ -2476,12 +2565,15 @@ impl ForgeService {
     /// while the connection does, polled slowly once its time to live passed.
     /// Only the connection's [`READS_PER_LISTENER`] most recent PRs count.
     pub fn note_reader(&self, id: u64, repo: &ForgeRepoRef, number: u32) {
-        self.note_reader_if(id, repo, number, || true);
+        if let Ok(account) = self.account_for(None, repo) {
+            self.note_reader_if(id, &account.account_id, repo, number, || true);
+        }
     }
 
     pub(crate) fn note_reader_if(
         &self,
         id: u64,
+        account: &str,
         repo: &ForgeRepoRef,
         number: u32,
         current: impl Fn() -> bool,
@@ -2494,26 +2586,18 @@ impl ForgeService {
             return;
         }
         let recent = listeners.recent.entry(id).or_default();
-        recent.retain(|(seen, seen_number)| !(seen == repo && *seen_number == number));
-        recent.push_front((repo.clone(), number));
-        let dropped = if recent.len() > READS_PER_LISTENER {
-            recent.pop_back()
-        } else {
-            None
-        };
-        let mut watches = self
-            .watches
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for ((_, watched, watched_number), state) in watches.iter_mut() {
-            if watched == repo && *watched_number == number {
-                state.readers.insert(id);
-            } else if dropped
-                .as_ref()
-                .is_some_and(|(old, old_number)| watched == old && watched_number == old_number)
-            {
-                state.readers.remove(&id);
-            }
+        let key = (account.to_owned(), repo.clone(), number);
+        recent.retain(|seen| *seen != key);
+        recent.push_front(key.clone());
+        let mut watches = self.watches.write().unwrap_or_else(|e| e.into_inner());
+        if recent.len() > READS_PER_LISTENER
+            && let Some(old) = recent.pop_back()
+            && let Some(watch) = watches.get_mut(&old)
+        {
+            watch.readers.remove(&id);
+        }
+        if let Some(watch) = watches.get_mut(&key) {
+            watch.readers.insert(id);
         }
     }
 
@@ -3303,7 +3387,7 @@ pub(crate) mod tests {
         for number in 1..=(READS_PER_LISTENER as u32 + 1) {
             let (_, repo, _) = watch_key(number);
             service.watch("acct", &repo, number);
-            service.note_reader(9, &repo, number);
+            service.note_reader_if(9, "acct", &repo, number, || true);
         }
         let readers = |number: u32| {
             service
@@ -3318,13 +3402,13 @@ pub(crate) mod tests {
         assert_eq!(readers(READS_PER_LISTENER as u32 + 1), Some(1));
 
         service.forget_reads(9);
-        service.note_reader_if(9, &watch_key(2).1, 2, || false);
+        service.note_reader_if(9, "acct", &watch_key(2).1, 2, || false);
         assert_eq!(
             readers(2),
             Some(0),
             "a replaced engine cannot resume a watch"
         );
-        service.note_reader_if(9, &watch_key(2).1, 2, || true);
+        service.note_reader_if(9, "acct", &watch_key(2).1, 2, || true);
         assert_eq!(readers(2), Some(1), "the new engine may subscribe");
 
         drop(listener);
@@ -3356,7 +3440,14 @@ pub(crate) mod tests {
         let (_, repo, number) = watch_key(7);
         service.watch("acct", &repo, number);
         service.watch("other", &repo, number);
+        let _listener = service.listen(19);
+        service.note_reader_if(19, "acct", &repo, number, || true);
+        assert!(service.has_reader(19, "acct", &repo, number));
+        assert!(!service.has_reader(19, "other", &repo, number));
+        let permission = service.open_permission(&account);
+        permission.check().unwrap();
         service.remove_account("acct").expect("remove");
+        assert!(permission.check().is_err());
         assert_eq!(
             service.watched_prs(),
             vec![("other".to_owned(), repo, number)]

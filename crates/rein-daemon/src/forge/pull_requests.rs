@@ -25,6 +25,7 @@ struct BranchPush {
     repo: ForgeRepoRef,
     default_branch: Option<String>,
     expect: GitTarget,
+    destination: crate::git_actions::RemotePin,
 }
 
 impl ForgeService {
@@ -241,7 +242,7 @@ impl ForgeService {
         };
         drop(self.current_account(&generation)?);
         let base = pr_base(&push.branch, base, default_branch.as_deref())?;
-        self.open_pr(
+        self.open_pr_checked(
             manager,
             thread_id,
             Some(repo.unwrap_or(&push.repo).clone()),
@@ -251,6 +252,7 @@ impl ForgeService {
             draft,
             Some(&push.expect),
             false,
+            Some(push.destination),
         )
         .await
     }
@@ -272,6 +274,8 @@ impl ForgeService {
                 .ok_or_else(|| {
                     ForgeError::NotConfigured(format!("{branch} has no remote to push to"))
                 })?;
+            let destination = crate::git_actions::RemotePin::read(&workspace, &target.remote)
+                .map_err(|error| ForgeError::Conflict(error.to_string()))?;
             crate::git_actions::resolve_push_repo(&workspace, &mut target, &hosts, false);
             let repo = target.repo.ok_or_else(|| {
                 ForgeError::NotConfigured(format!(
@@ -280,6 +284,7 @@ impl ForgeService {
                 ))
             })?;
             Ok(BranchPush {
+                destination,
                 expect: GitTarget {
                     head_commit: Some(head),
                     branch: branch.clone(),

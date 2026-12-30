@@ -495,20 +495,12 @@ async fn a_pull_never_moves_what_was_checked_out_during_its_fetch() {
         fork_prs: false,
         branch_prefix: "rein/".into(),
     };
-    for (behind, meanwhile, refusal) in [
-        (true, "git checkout -q main", "changed the branch"),
+    for (behind, meanwhile) in [
+        (true, "git checkout -q main"),
         // Nothing to pull is an answer about the branch that was asked for.
-        (false, "git checkout -q main", "changed the branch"),
-        (
-            true,
-            "git commit -q --allow-empty -m new",
-            "changed the branch",
-        ),
-        (
-            false,
-            "git rev-parse HEAD > .git/MERGE_HEAD",
-            "a merge started",
-        ),
+        (false, "git checkout -q main"),
+        (true, "git commit -q --allow-empty -m new"),
+        (false, "git rev-parse HEAD > .git/MERGE_HEAD"),
     ] {
         let workspace = worktree_repo();
         let dir = workspace.path();
@@ -527,7 +519,7 @@ async fn a_pull_never_moves_what_was_checked_out_during_its_fetch() {
         std::fs::write(
             &server,
             format!(
-                "(cd '{}' && {meanwhile}) || exit 1\nexec git upload-pack \"$@\"\n",
+                "(cd '{}' && {meanwhile} && git rev-parse HEAD > .git/during-fetch) || exit 1\nexec git upload-pack \"$@\"\n",
                 dir.display()
             ),
         )
@@ -555,7 +547,19 @@ async fn a_pull_never_moves_what_was_checked_out_during_its_fetch() {
         let error = crate::git_actions::pull(&manager, &id, Some(expect), naming())
             .await
             .expect_err(meanwhile);
-        assert!(error.to_string().contains(refusal), "{meanwhile}: {error}");
+        assert!(
+            matches!(error, crate::git_actions::GitActionError::Conflict(_)),
+            "{meanwhile}: {error}"
+        );
+        let during = std::fs::read_to_string(dir.join(".git/during-fetch")).expect("the fetch ran");
+        assert_eq!(
+            run(dir, &["rev-parse", "HEAD"]),
+            during.trim(),
+            "{meanwhile}"
+        );
+        if meanwhile.contains("MERGE_HEAD") {
+            assert!(dir.join(".git/MERGE_HEAD").is_file());
+        }
         assert_eq!(run(dir, &["rev-parse", "main"]), main, "{meanwhile}");
         if meanwhile.contains("checkout") {
             assert_eq!(run(dir, &["rev-parse", "feature"]), main, "{meanwhile}");

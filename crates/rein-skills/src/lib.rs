@@ -927,6 +927,17 @@ impl SkillsService {
         package: &str,
         skills: &[String],
     ) -> Result<(Vec<SkillSummary>, SkillPackageTool), SkillError> {
+        self.add_package_checked(package, skills, || Ok(())).await
+    }
+
+    /// Recheck the caller after a scan or download, before changing the
+    /// shared installation. Once the CLI writes, finish reconciling it.
+    pub async fn add_package_checked(
+        &self,
+        package: &str,
+        skills: &[String],
+        check: impl Fn() -> Result<(), SkillError>,
+    ) -> Result<(Vec<SkillSummary>, SkillPackageTool), SkillError> {
         let package = skillssh::validate_package(package)?;
         let skills: Vec<String> = skills
             .iter()
@@ -945,6 +956,7 @@ impl SkillsService {
                 // A scan that started before the count went up finishes
                 // first: taking the folder lock waits for it.
                 drop(self.fs.lock().await);
+                check()?;
                 cli.add(&package, &skills, &agents).await?
             };
             let _fs = self.fs.lock().await;
@@ -1037,6 +1049,7 @@ impl SkillsService {
                 },
             };
             let _ = name;
+            check()?;
             summaries.push(self.add_loaded(loaded, &detected).await?);
         }
         Ok((summaries, SkillPackageTool::Git))

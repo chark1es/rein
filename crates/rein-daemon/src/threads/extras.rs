@@ -137,6 +137,7 @@ impl ThreadManager {
                     "A new title is already being written for this thread.".into(),
                 ));
             }
+            crate::server::check_effect().map_err(|e| ManagerError::Conflict(e.message))?;
             record.title_generating = true;
             if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
                 record.title_generating = false;

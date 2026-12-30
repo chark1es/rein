@@ -335,13 +335,6 @@ async fn mount_github_pr(server: &MockServer) {
     .await;
     revalidating(
         server,
-        &format!("{base}/pulls/7/comments"),
-        json!([]),
-        "\"inline\"",
-    )
-    .await;
-    revalidating(
-        server,
         &format!("{base}/commits/abc123/check-runs"),
         json!({"total_count": 0, "check_runs": []}),
         "\"runs\"",
@@ -379,6 +372,36 @@ async fn mount_github_pr(server: &MockServer) {
         .await;
 }
 
+#[tokio::test]
+async fn a_watch_without_graphql_revalidates_inline_comments() {
+    let server = MockServer::start().await;
+    let base = "/api/v3/repos/acme/widget";
+    let inline = format!("{base}/pulls/7/comments");
+    for route in [
+        &inline,
+        &format!("{base}/pulls/7/reviews"),
+        &format!("{base}/issues/7/comments"),
+    ] {
+        revalidating(&server, route, json!([]), "\"comments\"").await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message":"Forbidden"})))
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), &token(), 120).unwrap();
+    let repo = repo(ForgeKind::GitHub, &server.uri());
+    for _ in 0..2 {
+        rein_forge::background(client.list_comments(&repo, 7))
+            .await
+            .unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    let reads: Vec<_> = requests.iter().filter(|r| r.url.path() == inline).collect();
+    assert_eq!(reads.len(), 2);
+    assert!(reads[1].headers.contains_key("if-none-match"));
+}
+
 /// One PR watch poll reads the PR, its reviews, its comments and its
 /// checks. The PR and the reviews are each fetched once, a later poll
 /// revalidates every list with its ETag, and a branch that has no
@@ -414,10 +437,14 @@ async fn a_watch_poll_reads_the_pr_and_reviews_once_and_revalidates_lists() {
     // A person opens the PR: everything is asked again, conditionally.
     poll().await;
     let requests = server.received_requests().await.unwrap_or_default();
+    assert_eq!(
+        count(&server, &format!("{base}/pulls/7/comments")).await,
+        0,
+        "complete GraphQL threads need no second REST read",
+    );
     let lists = [
         format!("{base}/pulls/7/reviews"),
         format!("{base}/issues/7/comments"),
-        format!("{base}/pulls/7/comments"),
         format!("{base}/rules/branches/main"),
     ];
     for list in &lists {

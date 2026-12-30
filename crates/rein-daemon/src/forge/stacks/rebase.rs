@@ -468,7 +468,8 @@ impl Git<'_> {
             })
             .collect();
         let args = push_args(self.remote, &moves);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut command = git::network_command(self.dir, true, git::uses_default_ssh(self.dir));
+        command.args(args);
         // Time to look at the branches again is kept back before the push, so
         // a push that uses up its own time can still be explained.
         let limit = self
@@ -480,9 +481,15 @@ impl Git<'_> {
         }
         // `Err` is a push nobody saw the end of.
         self.pin.verify(self.dir, self.remote).map_err(refused)?;
-        let answer = match git::run_network_once(self.dir, &args, limit) {
+        crate::server::check_effect().map_err(|e| refused(e.message))?;
+        let output = git::run_raw_command_with_input(&mut command, None, limit);
+        let verified = self.pin.after_push(self.dir, self.remote);
+        if output.as_ref().is_ok_and(|(status, _, _)| status.success()) {
+            self.unsee(&seen, &moves);
+        }
+        verified?;
+        let answer = match output {
             Ok((status, _, _)) if status.success() => {
-                self.unsee(&seen, &moves);
                 let published = report(&|_, _| Published::Moved);
                 return Ok(Restacked {
                     heads,

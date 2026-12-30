@@ -317,6 +317,7 @@ impl ConnectionTunnels {
             if endpoints.is_empty() {
                 return Err(not_listed(port));
             }
+            crate::server::check_effect()?;
             dial(port, &endpoints).await
         };
         let stream = tokio::select! {
@@ -333,6 +334,7 @@ impl ConnectionTunnels {
         if *self.gone.borrow() {
             return Err(connection_gone());
         }
+        crate::server::check_effect()?;
         let waiting = self.start_waiting(stream, enabled);
         drop(reservation);
         Ok(waiting)

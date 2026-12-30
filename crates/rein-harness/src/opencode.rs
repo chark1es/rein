@@ -749,6 +749,7 @@ impl HarnessSession for OpenCodeSession {
                 feature: "steering a running turn".into(),
             });
         }
+        let stops = self.stops.load(Ordering::SeqCst);
         let session_id = self
             .current_session_id()
             .ok_or_else(|| HarnessError::NotSent {
@@ -756,40 +757,47 @@ impl HarnessSession for OpenCodeSession {
                 message: "OpenCode session ended".into(),
             })?;
         let id = format!("msg_rein_{}", rein_protocol::QueuedMessageId::new_uuid_v7());
-        let stops = self.stops.load(Ordering::SeqCst);
         let (text, files) = prompt_parts(input.text, input.attachments).await?;
         let mut body = json!({"text":text,"delivery":"steer","id":id});
         if !files.is_empty() {
             body["files"] = Value::Array(files);
         }
-        {
-            let mut parser = lock(&self.parser);
-            if parser.turn_ended() {
-                return Err(HarnessError::NotSent {
-                    harness: self.kind,
-                    message: "OpenCode already ended the turn".into(),
-                });
-            }
-            // A Stop pressed while the images were read is ahead of this
-            // steer: sent now, OpenCode could run it as new work.
-            if self.stops.load(Ordering::SeqCst) != stops {
-                return Err(HarnessError::NotSent {
-                    harness: self.kind,
-                    message: "the turn was stopped".into(),
-                });
-            }
-            // Registered before the POST: the SSE receipt can precede its
-            // reply.
-            parser.admission.begin(id.clone(), steer_id.to_owned());
-        }
-        let response = self
+        let request = self
             .http
             .post(format!("{}/api/session/{session_id}/prompt", self.base_url))
             .basic_auth("opencode", Some(&self.password))
             .timeout(Duration::from_secs(8))
-            .json(&body)
-            .send()
-            .await;
+            .json(&body);
+        // Order Stop and the start of the POST under the same lock. In
+        // particular, a Stop during JSON encoding still wins. Never wait
+        // for the HTTP reply with the parser locked.
+        let mut write = std::pin::pin!(async move { request.send().await });
+        let first = std::future::poll_fn(|cx| {
+            let mut parser = lock(&self.parser);
+            if parser.turn_ended() {
+                return std::task::Poll::Ready(Err(HarnessError::NotSent {
+                    harness: self.kind,
+                    message: "OpenCode already ended the turn".into(),
+                }));
+            }
+            // A Stop pressed while the images were read is ahead of this
+            // steer: sent now, OpenCode could run it as new work.
+            if self.stops.load(Ordering::SeqCst) != stops {
+                return std::task::Poll::Ready(Err(HarnessError::NotSent {
+                    harness: self.kind,
+                    message: "the turn was stopped".into(),
+                }));
+            }
+            // Registered before the POST: the SSE receipt can precede its
+            // reply.
+            parser.admission.begin(id.clone(), steer_id.to_owned());
+            std::task::Poll::Ready(Ok(write.as_mut().poll(cx)))
+        })
+        .await?;
+        let response = match first {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => write.await,
+        };
         let kind = self.kind;
         let error = match response {
             Ok(response) if response.status().is_success() => {
@@ -967,11 +975,11 @@ impl HarnessSession for OpenCodeSession {
             let stops = stops.clone();
             async move {
                 interrupt_requested.store(true, Ordering::SeqCst);
-                stops.fetch_add(1, Ordering::SeqCst);
                 // The execution already ended and only an unread steer held
                 // its end: a Stop declines the steer and settles the turn.
                 let released = {
                     let mut parser = lock(&parser);
+                    stops.fetch_add(1, Ordering::SeqCst);
                     if parser.admission.holds() {
                         parser.admission.close()
                     } else {
@@ -4061,29 +4069,45 @@ mod tests {
     /// Reading images lets a Stop in before the steer is written; the steer
     /// must not start new work after it, whether or not an earlier Stop left
     /// its mark on the session.
-    #[tokio::test]
-    async fn a_stop_while_a_steers_images_are_read_declines_it() {
+    #[test]
+    fn a_stop_while_a_steers_images_are_read_declines_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("test runtime");
         for stopped_earlier in [false, true] {
-            let directory = tempfile::tempdir().expect("tempdir");
-            let (url, requests) = recording_server(|_, _| (200, json!({}))).await;
-            let mut session = test_session(url);
-            session
-                .interrupt_requested
-                .store(stopped_earlier, Ordering::SeqCst);
-            let stop = session.interrupt_handle().expect("a handle");
-            let input = UserInput {
-                text: "look".into(),
-                attachments: whole_and_cut_images(directory.path()),
-            };
-            let (steered, stopped) =
-                tokio::join!(session.steer_tagged(input, "qm_steer"), stop.interrupt());
-            stopped.expect("the stop went out");
-            assert!(
-                matches!(steered, Err(HarnessError::NotSent { .. })),
-                "{steered:?}"
-            );
-            assert_eq!(asked(&requests, "/prompt"), 0);
+            runtime.block_on(stop_during_image_read(stopped_earlier));
         }
+    }
+
+    async fn stop_during_image_read(stopped_earlier: bool) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (url, requests) = recording_server(|_, _| (200, json!({}))).await;
+        let mut session = test_session(url);
+        session
+            .interrupt_requested
+            .store(stopped_earlier, Ordering::SeqCst);
+        let stop = session.interrupt_handle().expect("a handle");
+        let input = UserInput {
+            text: "look".into(),
+            attachments: whole_and_cut_images(directory.path()),
+        };
+        // Occupy the only blocking worker until Stop is recorded. Even
+        // a tiny image cannot finish decoding in the steer's first poll.
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+        let mut steer = std::pin::pin!(session.steer_tagged(input, "qm_steer"));
+        assert!(futures::poll!(steer.as_mut()).is_pending());
+        stop.interrupt().await.expect("the stop went out");
+        release.send(()).expect("the worker was waiting");
+        blocker.await.unwrap().unwrap();
+        let steered = steer.await;
+        assert!(
+            matches!(steered, Err(HarnessError::NotSent { .. })),
+            "{steered:?}"
+        );
+        assert_eq!(asked(&requests, "/prompt"), 0);
     }
 
     /// A session whose hub OpenCode lists as failed, whatever rein does.
