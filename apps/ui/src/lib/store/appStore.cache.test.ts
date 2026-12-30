@@ -843,10 +843,37 @@ describe("saving a live view", () => {
     expect(await cache.loadTarget("machine:m_1")).toBeNull();
   });
 
-  it("forgets a daemon that refused this device", async () => {
+  it("stops showing a daemon that does not know this device, and deletes only on a revocation (ADR-297)", async () => {
     const cache = await savedCache();
     const app = await boot(cache);
     expect(app.getState().savedData).not.toBeNull();
+    const { clientProto } = await import("@/lib/client/errors");
+    const stopped = {
+      status: "offline",
+      attempt: 0,
+      transport: "mock",
+      lastConnectedAt: null,
+      lastEventAt: null,
+      latencyMs: null,
+    };
+    // Switched off for the account says nothing about this device.
+    fake.handlers.status?.({ ...stopped, error: clientProto("forbidden", "relayHostDisabled") });
+    await flush();
+    expect(app.getState().savedData).not.toBeNull();
+
+    fake.handlers.status?.({ ...stopped, error: clientProto("unauthorized", "unauthorized") });
+    await flush();
+    expect(app.getState().savedData).toBeNull();
+    expect(app.getState().threads).toEqual({});
+    expect(await cache.loadTarget("machine:m_1")).not.toBeNull();
+    expect(await cache.loadHost("journal:jrn_a")).not.toBeNull();
+  });
+
+  it("forgets a daemon that revoked this device", async () => {
+    const cache = await savedCache();
+    const app = await boot(cache);
+    expect(app.getState().savedData).not.toBeNull();
+    const { clientProto } = await import("@/lib/client/errors");
     fake.handlers.status?.({
       status: "offline",
       attempt: 0,
@@ -854,7 +881,7 @@ describe("saving a live view", () => {
       lastConnectedAt: null,
       lastEventAt: null,
       latencyMs: null,
-      error: { code: "unauthorized", message: "revoked", hint: null },
+      error: clientProto("forbidden", "forbidden"),
     });
     await flush();
     expect(app.getState().savedData).toBeNull();

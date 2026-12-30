@@ -2086,16 +2086,20 @@ describe("every computer at once (ADR-115)", () => {
     it("moves past every picked thread when the open one is among them", async () => {
       const { actOnPicked, pickedTargets } = await import("@/components/inbox/BulkThreadActions");
       const { planBulk } = await import("@/lib/threadBulk");
+      const { onManualPlacement } = await import("@/features/notifications/placement");
       addDesktopThread();
       store.upsertThreadOn("local", thread("t_3", "host_desk", "Third"));
       store.openThread("t_1");
+      // Named now: "t_1" is the laptop's own once that is in front.
+      const settled = ["t_1", "t_2"].map((id) => store.fixedThreadId(id));
+      const placed: string[] = [];
+      onManualPlacement((id) => placed.push(id));
       const selection = await import("@/features/threads/selection");
       // The first Cmd-click takes in the open thread with the clicked one.
       selection.toggleThreadPicked("t_2");
       expect([...selection.pickedThreadIds()].sort()).toEqual(["t_1", "t_2"]);
       // The settled projections come later, as a daemon's own frames do.
       actOnPicked("settle", planBulk(pickedTargets(), { now: Date.now() }));
-      const settled = ["t_1", "t_2"].map((id) => store.fixedThreadId(id));
       // The next unpicked row is the laptop's t_1: it comes to the front, so
       // its route reads "t_1" too, and only its computer tells the two apart.
       await vi.waitFor(() => expect(store.getState().focus).toBe(LAPTOP));
@@ -2103,6 +2107,29 @@ describe("every computer at once (ADR-115)", () => {
       expect(route).toEqual({ kind: "thread", threadId: "t_1" });
       expect(settled).not.toContain(store.fixedThreadId("t_1"));
       expect(store.fixedThreadId("t_1")).toBe(laptopT1);
+      // Only the desktop's two were settled, and they are named by their computer.
+      await vi.waitFor(() => expect(placed).toEqual(settled));
+      const settles = (name: string) => sent(clientNamed(name), "settle_thread");
+      expect(settles("local").map((body) => body.thread_id)).toEqual(["t_1", "t_2"]);
+      expect(settles("laptop")).toEqual([]);
+    });
+
+    it("never moves on to a thread the same press settles on another computer", async () => {
+      const { actOnPicked, pickedTargets } = await import("@/components/inbox/BulkThreadActions");
+      const { planBulk } = await import("@/lib/threadBulk");
+      addDesktopThread();
+      store.upsertThreadOn("local", thread("t_3", "host_desk", "Third"));
+      store.openThread("t_1");
+      const left = store.fixedThreadId("t_3");
+      const selection = await import("@/features/threads/selection");
+      for (const id of ["t_2", laptopT1]) selection.toggleThreadPicked(id);
+      expect([...selection.pickedThreadIds()].sort()).toEqual(["t_1", laptopT1, "t_2"].sort());
+      actOnPicked("settle", planBulk(pickedTargets(), { now: Date.now() }));
+      await settle();
+      // One row is left, and it is the one opened, on its own computer.
+      const { route } = store.getState().ui;
+      expect(route).toEqual({ kind: "thread", threadId: "t_3" });
+      expect(store.fixedThreadId("t_3")).toBe(left);
     });
 
     it.each([
@@ -2820,6 +2847,91 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
       await settle();
       expect(log()).toMatchObject({ cached: true, nextSeq: before });
     });
+  });
+
+  it("ends a read the computer came back from an older backup under, and reads from the start (ADR-297)", async () => {
+    store.focusMachine(LAPTOP);
+    store.openThread("t_2");
+    await settle();
+    const laptop = clientNamed("laptop");
+    const reads = () => laptop.requests.filter((body) => body.type === "get_thread");
+    const journal = { journalId: "j_laptop", daemonBootId: "boot_l1" };
+    for (const listener of laptop.handlers.event) {
+      listener({
+        seq: 50,
+        event: { type: "turn_started", thread_id: "t_2", turn_id: "u_lost" },
+      } as unknown as EventEnvelope);
+    }
+    await settle();
+    expect(store.getState().logs.t_2?.nextSeq).toBeGreaterThan(20);
+
+    // The catch-up after a drop is under way when the restored daemon answers.
+    const request = laptop.request as (body: unknown) => unknown;
+    let late: (value: unknown) => void = () => undefined;
+    laptop.request = ((body: { type: string }) => {
+      if (body.type !== "get_thread") return request(body);
+      laptop.request = request;
+      laptop.requests.push(body as never);
+      return new Promise((resolve) => {
+        late = resolve;
+      });
+    }) as never;
+    void store.loadThread("t_2", store.getState().logs.t_2?.nextSeq);
+    expect(store.getState().logs.t_2?.loading).toBe(true);
+    laptop.requests.length = 0;
+
+    fake.heads.laptop = 20;
+    connect(
+      "laptop",
+      { ...journal, reconnected: true, snapshotRequired: true, daemonBootId: "boot_l2" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    expect(reads()).toEqual([expect.objectContaining({ thread_id: "t_2", since_seq: 0 })]);
+    const whole = store.getState().logs.t_2;
+    expect(whole).toMatchObject({ loading: false, loaded: true, turns: [], nextSeq: 0 });
+
+    // What the ended read still answers changes nothing.
+    late({
+      type: "thread",
+      summary: thread("t_2", "host_laptop", "Late"),
+      events: [],
+      next_seq: 51,
+      more: false,
+    });
+    await settle();
+    expect(store.getState().logs.t_2).toBe(whole);
+  });
+
+  it("puts the list of a computer opened while it was read on its rows", async () => {
+    const laptop = clientNamed("laptop");
+    const request = laptop.request as (body: unknown) => unknown;
+    let answer: (value: unknown) => void = () => undefined;
+    laptop.request = ((body: { type: string }) => {
+      if (body.type !== "list_threads") return request(body);
+      laptop.request = request;
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    }) as never;
+    connect(
+      "laptop",
+      { reconnected: true, journalId: "j_laptop", daemonBootId: "boot_l9" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    // Between its hello and its list, the person opens it.
+    expect(store.focusMachine(LAPTOP)).toBe(true);
+    answer({
+      type: "threads",
+      threads: [thread("t_new", "host_laptop", "Made meanwhile")],
+      head_seq: 900,
+    });
+    await settle();
+    expect(Object.keys(store.getState().threads)).toEqual(["t_new"]);
+    expect(store.getState()).toMatchObject({ loadingThreads: false, savedData: null });
   });
 
   it("reads a background computer restored from an older backup again whole (ADR-297)", async () => {

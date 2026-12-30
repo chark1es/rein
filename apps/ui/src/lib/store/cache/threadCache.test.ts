@@ -721,9 +721,66 @@ describe("ThreadCache", () => {
     await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: log([turn("a", "hi")]) }]);
 
     await cache.clearAll();
-    for (const store of ["hosts", "lists", "logs", "targets"] as const) {
+    for (const store of ["hosts", "lists", "logs"] as const) {
       expect(await backend.getAll(store)).toEqual([]);
     }
+    // Only the name of the new generation, which other tabs' writes are checked against.
+    expect(await backend.getAll("targets")).toEqual([
+      { key: "generation", id: expect.any(String) },
+    ]);
+  });
+
+  describe("a sign-out in another tab while this one writes", () => {
+    /** This tab, whose read of the host row is overtaken by the other tab's sign-out. */
+    const overtaken = async () => {
+      const idb = fakeIndexedDb();
+      const open = () => indexedDbBackend(idb.factory) ?? memoryBackend();
+      const other = new ThreadCache(open());
+      const backend = open();
+      let leaving = false;
+      const cache = new ThreadCache({
+        ...backend,
+        get: async (store, key) => {
+          const row = await backend.get(store, key);
+          if (leaving && store === "hosts") {
+            leaving = false;
+            await other.clearAll();
+          }
+          return row as never;
+        },
+      });
+      await cache.saveHost("machine:m_1", snapshot("journal:jrn_a", { machineId: "m_1" }));
+      await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: log([turn("a", "hi")]) }]);
+      leaving = true;
+      const rows = () =>
+        ["hosts", "lists", "logs"].flatMap((store) => [
+          ...(idb.rows("rein-thread-cache", store)?.keys() ?? []),
+        ]);
+      return { cache, other, rows };
+    };
+    // Each has passed `stillWanted` when the sign-out lands.
+    const writes: Array<[string, (cache: ThreadCache) => Promise<unknown>]> = [
+      ["a list", (cache) => cache.saveHost("machine:m_1", snapshot("journal:jrn_a"))],
+      ["a cursor", (cache) => cache.saveCursor("journal:jrn_a", 99)],
+      [
+        "an open thread",
+        (cache) =>
+          cache.saveLogs("journal:jrn_a", [{ threadId: "t2", log: log([turn("b", "late")]) }]),
+      ],
+      ["the use of a thread", (cache) => cache.loadLog("journal:jrn_a", "t1")],
+    ];
+
+    it.each(writes)("keeps nothing of %s", async (_what, write) => {
+      const { cache, other, rows } = await overtaken();
+      await write(cache);
+      expect(rows()).toEqual([]);
+      expect(await other.loadTarget("machine:m_1")).toBeNull();
+      // Nor of what this tab writes later; the other one goes on.
+      await cache.saveHost("machine:m_1", snapshot("journal:jrn_a"));
+      expect(rows()).toEqual([]);
+      await other.saveHost("machine:m_2", snapshot("journal:jrn_b"));
+      expect(await other.loadTarget("machine:m_2")).not.toBeNull();
+    });
   });
 
   it("forgets a machine that left the account and keeps the others", async () => {

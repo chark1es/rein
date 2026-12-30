@@ -387,7 +387,10 @@ describe("TurnBlock", () => {
     );
     expect(feet(streaming)).toBe(1);
     expect(streaming).toMatch(/class="q-msg-foot"><div class="q-live-line q-live-state">/);
-    expect(streaming).not.toContain('aria-label="Copy message"');
+    // The reply's own: the prompt above it has a Copy from the start.
+    expect(streaming.slice(streaming.indexOf('data-find-item="item_2"'))).not.toContain(
+      'aria-label="Copy message"',
+    );
 
     const ended = show({ ...userOnlyTurn("completed"), items: [...cue, reply(false)] }, "done");
     expect(feet(ended)).toBe(1);

@@ -148,6 +148,7 @@ import {
   resetConnectSession,
   setConnectClient,
 } from "./session";
+import { clearTicketMachines, ticketMachineIds } from "./sessionTickets";
 import {
   noteMachineSwitch,
   noteMachines,
@@ -977,13 +978,15 @@ async function consumePendingDeepLinks(): Promise<void> {
 
 /**
  * Connect machines whose resume tickets were issued to the current key, also
- * before the account was read: the ones dialed from the last launch's record,
- * and the ones removed here since.
+ * before the account was read: the ones this device keeps a ticket for, the
+ * ones dialed from the last launch's record, and the ones removed here since.
  */
 function knownMachineIds(): string[] {
   const state = remoteStore.getState();
   const ids = new Set([...state.machines, ...state.linkedMachines].map((machine) => machine.id));
-  for (const id of [...savedMachineIds(), ...removedMachines()]) ids.add(id);
+  for (const id of [...ticketMachineIds(), ...savedMachineIds(), ...removedMachines()]) {
+    ids.add(id);
+  }
   const active = readActiveRemote();
   if (active) ids.add(active.machineId);
   return [...ids];
@@ -1209,6 +1212,7 @@ export async function refresh(): Promise<boolean> {
     // one of them, or a sign-out). Writing this answer now would put a
     // signed-out store back to signed in with no credentials behind it.
     if (currentConnectClient() !== client) return false;
+    if (read.seq <= lastClaimRead) return refresh();
     if (read.seq <= lastRemovalRead) return true;
     const device =
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
@@ -1234,6 +1238,7 @@ export async function refresh(): Promise<boolean> {
     }
     const [machines, linked] = await rest;
     if (currentConnectClient() !== client) return false;
+    if (read.seq <= lastClaimRead) return refresh();
     if (read.seq <= lastRemovalRead) return true;
     const fresh = machineReadIsFresh(read);
     if (fresh) {
@@ -1312,7 +1317,17 @@ let machineReadApplied = 0;
 // A full refresh also carries devices and pairings. Discard the whole answer
 // if it predates a confirmed removal, even if its machine list is ignored.
 let lastRemovalRead = 0;
+// The same for one asked for before a pairing was claimed: it does not know
+// that computer is linked, so it is read again instead (ADR-297).
+let lastClaimRead = 0;
+/** Computers claimed since the start, as the claim answered them. */
+const claimedMachines = new Map<string, MachineSummary>();
 let switchChanges = 0;
+
+function noteClaim(machine: MachineSummary): void {
+  lastClaimRead = machineReadsStarted;
+  claimedMachines.set(machine.id, machine);
+}
 
 /**
  * Presence pushes, numbered as they arrive (ADR-092). A machine read that
@@ -1584,6 +1599,7 @@ export async function refreshMachines(): Promise<boolean> {
       client.linkedMachines().catch(() => null as LinkedMachines | null),
     ]);
     if (currentConnectClient() !== client) return false;
+    if (read.seq <= lastClaimRead) return refreshMachines();
     // A newer read or a switch flipped here since this one started already
     // says more; this answer would only take it back.
     if (!machineReadIsFresh(read)) return true;
@@ -2169,6 +2185,8 @@ function endLocalSession(): void {
   // A recording kept for dictation's Try again was said in this account.
   dropFailedRecording();
   forgetMachineSessions(knownMachineIds());
+  clearTicketMachines();
+  claimedMachines.clear();
   resetConnectSession();
   clearActiveRemote();
   // Every computer of the account goes with it (ADR-115); removals were this
@@ -2877,6 +2895,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
     // its seed must never see a link this claim made.
     await ensureVerifiedBegun(client);
     const answer = await client.claimPairing(raw, await thisDeviceName());
+    noteClaim(answer.machine);
     const machine = answer.machine;
     const active: ActiveRemote = {
       connectUrl: client.connectUrl,
@@ -3042,6 +3061,7 @@ export async function pairByCode(code: string): Promise<boolean> {
     // its seed must never see a link this claim made.
     await ensureVerifiedBegun(client);
     const answer = await client.claimPairingCode(code, await thisDeviceName());
+    noteClaim(answer.machine);
     const machine = answer.machine;
     const daemonNoiseKey = base64UrlToHex(answer.daemon_noise_public_key);
     const active: ActiveRemote = {
@@ -3118,10 +3138,14 @@ export async function confirmPairingSas(): Promise<boolean> {
     return ours && state.activeMachineId === pending.active.machineId;
   };
   const { device, codeChecks, machines, linkedMachines } = remoteStore.getState();
-  // The claim linked this device on the relay; the list here is from before it.
-  const linked = machines.find((machine) => machine.id === pending.active.machineId);
-  if (linked && !linkedMachines.some((machine) => machine.id === linked.id)) {
-    patch({ linkedMachines: [...linkedMachines, linked] });
+  // The claim linked this device on the relay; the lists here may be from before it.
+  const claimedId = pending.active.machineId;
+  const linked =
+    machines.find((machine) => machine.id === claimedId) ?? claimedMachines.get(claimedId);
+  if (linked) {
+    const withIt = (list: MachineSummary[]) =>
+      list.some((machine) => machine.id === claimedId) ? list : [...list, linked];
+    patch({ machines: withIt(machines), linkedMachines: withIt(linkedMachines) });
   }
   // The demo must leave nothing behind that would outlive it (ADR-069).
   if (!mockFixtures && device) {
@@ -3424,6 +3448,7 @@ async function applyRemoval(receipt: RemovalReceipt): Promise<void> {
   const removed = new Set(receipt.revoked_device_ids);
   const machineId = receipt.machine_id;
   if (machineId) {
+    claimedMachines.delete(machineId);
     for (const claim of pendingClaims) claim.add(machineId);
     if (pendingPairing()?.payload.machineId === machineId) pendingPairingRaw = null;
   }

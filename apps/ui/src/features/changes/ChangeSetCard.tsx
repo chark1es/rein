@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { FileDiff } from "@/components/panel/FileDiff";
 import { Tip } from "@/components/ui/tooltip";
 import { recallTurnDiff, rememberTurnDiff, turnDiffKey } from "@/features/changes/diffCache";
@@ -129,9 +130,13 @@ export function ChangeSetCard({
             aria-expanded={allFiles}
             onClick={() => setAllFiles((open) => !open)}
           >
-            {allFiles
-              ? t("changes.card.showLess")
-              : t("changes.card.showAll", { count: changes.files.length })}
+            <SwapLabel
+              labels={[
+                t("changes.card.showAll", { count: changes.files.length }),
+                t("changes.card.showLess"),
+              ]}
+              on={allFiles}
+            />
           </button>
         </div>
       ) : null}

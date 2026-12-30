@@ -432,7 +432,13 @@ describe("dragging threads into and out of a group (ADR-145)", () => {
     // the thread and keeps it in its group, as the cue says.
     if (!getThreadSettings().openSections.settled) toggleSection("settled");
     renderList([
-      ...ROWS,
+      // Nothing waits for the person: the daemon refuses to settle a thread
+      // that does, so such a drop shows nothing before the answer (ADR-296).
+      ...ROWS.map((row) =>
+        row.thread_id === "r1"
+          ? { ...row, agent_state: "done" as const, needs_attention: false }
+          : row,
+      ),
       thread("done", {
         title: "Done thread",
         settled_override: "settled",

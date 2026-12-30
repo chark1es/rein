@@ -112,7 +112,9 @@ export function BrowserAgentSetting() {
           />
         </div>
       </div>
-      {value?.on && value.scripts !== null ? (
+      {/* Shown with agent access off too, and not usable: a row that came with the
+          answer would push the ones below. Only a computer without it has none. */}
+      {setting !== "unsupported" && value?.scripts !== null ? (
         <div className="q-field">
           <div className="lab">
             <div className="t">{t("labs.browserScripts")}</div>
@@ -120,9 +122,9 @@ export function BrowserAgentSetting() {
           </div>
           <div className="ctl">
             <Switch
-              checked={value.scripts}
+              checked={value?.on === true && value.scripts === true}
               aria-label={t("labs.browserScripts")}
-              disabled={!value.editable || saving}
+              disabled={!value?.on || !value.editable || saving}
               onCheckedChange={(enabled) => void save({ type: "set_agent_scripts", enabled })}
             />
           </div>

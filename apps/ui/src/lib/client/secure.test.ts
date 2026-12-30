@@ -1601,6 +1601,32 @@ describe("secure transport on resume (ADR-113)", () => {
   });
 });
 
+describe("secure transport when the daemon refuses the device", () => {
+  // 4401 and 4403 stop the client; only 4403 deletes what is saved (ADR-297).
+  it.each([
+    // The daemon's answer to too many opens at once, among others: tried again.
+    ["handshake failed", 1011],
+    ["device is not paired", 4401],
+    ["device was revoked", 4403],
+    // Its word for a session it ended: the next handshake says why.
+    ["the daemon closed the session (0)", 1011],
+  ])("closes %s with %i", async (reason, code) => {
+    await withSockets(async () => {
+      const { frames } = start({
+        remote: remote(
+          [{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }],
+          `test.refused-${code}`,
+        ),
+      });
+      await waitFor(() => cores.length === 1);
+      ((cores[0] as FakeCore).callbacks.closed as (reason: string) => void)(reason);
+      await flush();
+      expect(frames).toHaveLength(1);
+      expect(frames[0]?.code).toBe(code);
+    });
+  });
+});
+
 describe("secure transport when the daemon refuses the resume", () => {
   it("starts a fresh session at once, without closing, when nobody saw it open", async () => {
     await withSockets(async () => {
@@ -2152,6 +2178,30 @@ describe("secure transport and the stored ticket", () => {
       start(options);
       await waitFor(() => cores.length === 2);
       expect(cores[1]?.config.resumeToken).toBe("44".repeat(32));
+    });
+  });
+
+  it("keeps no ticket once its account left this device (ADR-297)", async () => {
+    await withSockets(async () => {
+      let signedIn = true;
+      start({
+        remote: {
+          ...remote([{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }], "test.left"),
+          keepTicket: () => signedIn,
+        },
+      });
+      await waitFor(() => cores.length === 1);
+      const ticket = (cores[0] as FakeCore).callbacks.ticket as (token: string) => void;
+      ticket("55".repeat(32));
+      await flush();
+      expect(secrets.store.get("test.left")).toContain("55".repeat(32));
+
+      // Signed out in another tab, which took the ticket; the session goes on here.
+      signedIn = false;
+      secrets.store.delete("test.left");
+      ticket("66".repeat(32));
+      await flush();
+      expect(secrets.store.has("test.left")).toBe(false);
     });
   });
 
