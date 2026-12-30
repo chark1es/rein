@@ -2459,6 +2459,20 @@ impl ForgeService {
         }
     }
 
+    pub(crate) fn has_reader(
+        &self,
+        id: u64,
+        account: &str,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> bool {
+        self.watches
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(account.to_owned(), repo.clone(), number))
+            .is_some_and(|state| state.readers.contains(&id))
+    }
+
     pub(crate) fn forget_reads(&self, id: u64) {
         let mut listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
         listeners.recent.remove(&id);

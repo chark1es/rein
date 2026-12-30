@@ -1510,6 +1510,27 @@ impl Sink<Message> for SecureSocket {
     }
 }
 
+/// A request's authority, rechecked after waits. Never capture the writer's
+/// sender here: an item in its own queue would keep the socket alive.
+#[derive(Clone)]
+pub struct Permission(Arc<dyn Fn() -> Result<(), ProtoError> + Send + Sync>);
+
+impl Permission {
+    fn new(check: impl Fn() -> Result<(), ProtoError> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    pub(crate) fn check(&self) -> Result<(), ProtoError> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Permission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Permission")
+    }
+}
+
 /// One WebSocket message queued for a connection.
 ///
 /// The writer task owns the socket and turns these into text or binary
@@ -1530,6 +1551,8 @@ pub enum Outbound {
     Bulk(String),
     /// A reply bound to the requesting engine, or a download announcement.
     Reply {
+        /// Recheck after waiting in the writer queue.
+        permission: Option<Permission>,
         /// The serialized response.
         text: String,
         /// The original engine, absent for a plain WebSocket.
@@ -1542,6 +1565,35 @@ pub enum Outbound {
 }
 
 impl Outbound {
+    fn guarded(self, permission: Option<Permission>) -> Self {
+        if permission.is_none() {
+            return self;
+        }
+        match self {
+            Self::Text(text) => Self::Reply {
+                text,
+                permission,
+                bulk: false,
+                written: None,
+                paired: None,
+            },
+            Self::Reply {
+                text,
+                paired,
+                bulk,
+                written,
+                ..
+            } => Self::Reply {
+                text,
+                paired,
+                bulk,
+                written,
+                permission,
+            },
+            other => other,
+        }
+    }
+
     /// A paired reply can be discarded after it enters the writer queue if
     /// its client was replaced. Start streaming only once the writer accepted
     /// the reply. Plain sockets keep their existing FIFO ordering.
@@ -3745,7 +3797,7 @@ impl Connection {
                         let rx = match result {
                             Ok((_, rx)) => rx,
                             Err(error) => {
-                                let _ = tx.send(error_frame(id, error)).await;
+                                let _ = gate.answer(id, error_frame(id, error)).await;
                                 return;
                             }
                         };
@@ -4490,7 +4542,7 @@ const DOWNLOAD_QUEUE_CAPACITY: usize = 1;
 
 /// Bind a paired reader to the engine that asked for the download. Carry
 /// that binding through the queue, including across a takeover between reads.
-type DownloadPiece = (SessionSender, Vec<u8>);
+type DownloadPiece = (SessionSender, Vec<u8>, Option<Permission>);
 
 #[derive(Clone)]
 enum DownloadQueue {
@@ -4511,6 +4563,7 @@ impl DownloadQueue {
 
     fn announcement(&self, text: String, written: oneshot::Sender<()>) -> Outbound {
         Outbound::Reply {
+            permission: None,
             text,
             paired: self.paired().map(Box::new),
             bulk: false,
@@ -4535,7 +4588,11 @@ impl DownloadQueue {
                 let room = queue.reserve().await.map_err(|_| ())?;
                 sender.check_engine().map_err(|_| ())?;
                 check()?;
-                room.send((sender.clone(), bytes));
+                room.send((
+                    sender.clone(),
+                    bytes,
+                    gate.and_then(reads::Gate::permission),
+                ));
             }
         }
         Ok(())
@@ -4554,6 +4611,7 @@ impl ReplySender {
     fn message(paired: Option<SessionSender>, text: String, bulk: bool) -> Outbound {
         match paired {
             Some(sender) => Outbound::Reply {
+                permission: None,
                 text,
                 paired: Some(Box::new(sender)),
                 bulk,
@@ -4595,7 +4653,13 @@ struct DownloadTurn {
 /// waiting piece; dropped, it withdraws that piece.
 async fn next_download(mut downloads: mpsc::Receiver<DownloadPiece>) -> DownloadTurn {
     let sent = match downloads.recv().await {
-        Some((sender, bytes)) => Some(sender.send_download(AppFrame::binary(bytes)).await),
+        Some((sender, bytes, permission)) => {
+            if permission.is_some_and(|p| p.check().is_err()) {
+                Some(Err(SecureError::Replaced))
+            } else {
+                Some(sender.send_download(AppFrame::binary(bytes)).await)
+            }
+        }
         None => None,
     };
     DownloadTurn { downloads, sent }
@@ -4699,9 +4763,17 @@ where
             paired,
             bulk,
             written,
+            permission,
         } => {
+            let revoked = || permission.as_ref().is_some_and(|p| p.check().is_err());
+            if revoked() {
+                return Ok(());
+            }
             if let Some(sender) = paired {
                 for frame in split(text) {
+                    if revoked() {
+                        return Ok(());
+                    }
                     match sender.send_reply(frame, bulk) {
                         Ok(()) => {}
                         Err(SecureError::Replaced) => return Ok(()),
@@ -4937,7 +5009,10 @@ async fn forward_search(
         if gate.as_ref().is_some_and(|g| g.check().is_err()) {
             return;
         }
-        room.send(Outbound::Text(text));
+        room.send(match &gate {
+            Some(gate) => gate.reply(text),
+            None => Outbound::Text(text),
+        });
     }
 }
 
@@ -5001,7 +5076,7 @@ async fn send_download(
         ));
         return;
     }
-    room.send(queue.announcement(text, written));
+    room.send(queue.announcement(text, written).guarded(gate.permission()));
     if announced.await.is_err() || gate.check().is_err() {
         return;
     }
@@ -6014,6 +6089,7 @@ mod tests {
         }
         let (written, announced) = oneshot::channel();
         tx.send(Outbound::Reply {
+            permission: None,
             text: "reply".into(),
             paired: None,
             bulk: false,
@@ -8478,6 +8554,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_revoked_device_never_gets_an_answer_or_search_batch_already_queued() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, mut rx) = replay_connection(&state, 4);
+        let request = ClientRequest::FsSearch {
+            host: rein_protocol::HostId::new("host_replay_test"),
+            workspace: "/somewhere".into(),
+            query: "needle".into(),
+            regex: false,
+            case_sensitive: false,
+            glob: None,
+            max_results: None,
+        };
+        let key = [97; 32];
+        state
+            .devices
+            .insert_scoped("queued", key, vec![request.required_scope()])
+            .unwrap();
+        conn.origin = SessionOrigin::secure(key);
+        let gate = reads::Gate::new(&conn, &request).unwrap();
+        gate.answer(1, "private".into()).await.unwrap();
+        let (batches, input) = mpsc::channel(1);
+        drop(batches);
+        forward_search("private".into(), input, conn.tx.clone(), 0, Some(gate)).await;
+        assert_eq!(rx.len(), 2);
+        state.devices.remove_key(&key).1.unwrap();
+        let recording = RecordingSink::default();
+        let (mut sink, _stream) = futures::StreamExt::split(recording.clone());
+        while let Ok(item) = rx.try_recv() {
+            write_outbound(&mut sink, item, false, None).await.unwrap();
+        }
+        assert!(recording.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn deferred_actions_hold_capacity_after_the_last_save() {
         let (_data, state, _) = replay_fixture().await;
         let (mut conn, _rx) = replay_connection(&state, 4);
@@ -8726,7 +8836,7 @@ mod tests {
             .send((connection.viewer_id, path.clone()))
             .unwrap();
         state.fs.git_changes.send((other, path.clone())).unwrap();
-        let Some(Outbound::Text(text)) = within("git invalidation", rx.recv()).await else {
+        let Some(Outbound::Reply { text, .. }) = within("git invalidation", rx.recv()).await else {
             panic!("no hint")
         };
         assert_eq!(

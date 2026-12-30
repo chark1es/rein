@@ -204,6 +204,7 @@ pub(crate) fn independent_read(request: &ClientRequest) -> bool {
     )
 }
 
+#[derive(Clone)]
 pub(crate) enum Account {
     None,
     Forge(rein_protocol::ForgeAccount),
@@ -1070,6 +1071,10 @@ async fn project_is_known(state: &AppState, project_id: &str) -> bool {
 pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
     let listener = conn.state.forge.listen(conn.viewer_id);
     let forge = conn.state.forge.clone();
+    let viewer = conn.viewer_id;
+    let devices = conn.state.devices.clone();
+    let origin = conn.origin.clone();
+    let generation = conn.reads.generation.clone();
     let forward = forward_loop(
         conn.state.forge.subscribe(),
         ForwardContext::for_connection(conn),
@@ -1081,8 +1086,29 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             after_replay: false,
         },
         move |update: ForgeChecksUpdate, last| {
-            let _current = forge.current_account(&update.generation).ok()?;
-            Some(ForwardFrame::transient(ServerFrame::Event {
+            let forge = forge.clone();
+            let account = update.generation;
+            let repo = update.repo.clone();
+            let number = update.number;
+            let devices = devices.clone();
+            let origin = origin.clone();
+            let seen = generation.subscribe();
+            let permission = crate::server::Permission::new(move || {
+                crate::remote::authorize_scope(&devices, &origin, rein_protocol::PairScope::View)?;
+                if !matches!(seen.has_changed(), Ok(false))
+                    || !forge.has_reader(viewer, &account.account_id, &repo, number)
+                {
+                    return Err(changed());
+                }
+                drop(
+                    forge
+                        .current_account(&account)
+                        .map_err(ForgeServiceError::into_proto)?,
+                );
+                Ok(())
+            });
+            permission.check().ok()?;
+            let mut forward = ForwardFrame::transient(ServerFrame::Event {
                 // Checks updates are transient: they carry the durable sequence
                 // this connection has already reached, not a new journal row.
                 seq: last.load(Ordering::Relaxed),
@@ -1091,7 +1117,9 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
                     number: update.number,
                     checks: update.checks,
                 },
-            }))
+            });
+            forward.permission = Some(permission);
+            Some(forward)
         },
     );
     tokio::spawn(async move {

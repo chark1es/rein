@@ -264,7 +264,7 @@ pub(super) struct Work {
     requests: Arc<Semaphore>,
     replies: Arc<Semaphore>,
     reviews: Arc<Semaphore>,
-    generation: watch::Sender<()>,
+    pub(super) generation: watch::Sender<()>,
 }
 
 impl Default for Work {
@@ -416,6 +416,38 @@ impl Gate {
         })
     }
 
+    // Local requests without an account have no revocable credentials.
+    pub(super) fn permission(&self) -> Option<Permission> {
+        if !self.origin.is_remote()
+            && self.tx.paired.is_none()
+            && matches!(self.account, handlers::forge::Account::None)
+        {
+            return None;
+        }
+        let state = self.state.clone();
+        let generation = self.generation.clone();
+        let origin = self.origin.clone();
+        let scope = self.scope;
+        let account = self.account.clone();
+        let paired = self.tx.paired.clone();
+        Some(Permission::new(move || {
+            if !matches!(generation.has_changed(), Ok(false))
+                || paired.as_ref().is_some_and(|s| s.check_engine().is_err())
+            {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::Forbidden,
+                    "this session has ended",
+                ));
+            }
+            crate::remote::authorize_scope(&state.devices, &origin, scope)?;
+            account.publish(&state, |result| result)
+        }))
+    }
+
+    pub(super) fn reply(&self, text: String) -> Outbound {
+        self.tx.reply(text).guarded(self.permission())
+    }
+
     pub(super) fn check(&self) -> Result<(), ProtoError> {
         if !matches!(self.generation.has_changed(), Ok(false))
             || self
@@ -463,7 +495,7 @@ impl Gate {
         }
         self.account.publish(&self.state, |result| match result {
             Ok(()) => {
-                room.send(self.tx.reply(text));
+                room.send(self.reply(text));
                 Ok(())
             }
             Err(error) => {
@@ -734,6 +766,7 @@ impl Connection {
                         return;
                     }
                     room.send(Outbound::Reply {
+                        permission: gate.permission(),
                         text,
                         paired: tx.paired.clone().map(Box::new),
                         bulk: matches!(kind, Kind::History),
@@ -788,6 +821,7 @@ impl Connection {
                     if tx
                         .tx
                         .try_send(Outbound::Reply {
+                            permission: gate.permission(),
                             text,
                             paired: tx.paired.clone().map(Box::new),
                             bulk: false,
