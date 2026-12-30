@@ -3209,10 +3209,10 @@ cannot be opened as a project or reused as a finished clone. The same
 applies to a destination recorded by an older daemon without an owner id,
 since those versions wrote no marker. Only success clears the marker.
 A recorded success lets the next open retry clearing that same marker,
-and registration checks the directory identity again. A retry
-may reclaim a partial folder only when its marker matches the saved id,
-it holds only the initial Git metadata and no running clone owns it. Other
-files stay in place. Startup drops records for folders known to be gone.
+and registration checks the directory identity again. A retry leaves a
+partial folder intact. Even regular Git files may have been edited since
+the interruption. Try the alternate name or ask for a different destination
+if the person chose this one. Startup drops records for folders known to be gone.
 
 **The managed folder.** Clones without an explicit parent go into one folder,
 `~/rein` unless the person sets another (`get_project_settings`,
@@ -4683,7 +4683,8 @@ it on the main project from `alice:feature` into `acme/parent:main`.
   repository; the status marks them `counts_unknown`, and the client never reads them as behind:
   the daemon's push probe decides. Unknown is never safe: while the forge has not answered, a
   request to another repository is off, the dialog will not open one, and every push asks first
-  until the fork's own default branch is known.
+  until the fork's own default branch is known. With unknown counts, even Create PR
+  asks about a possible push before the daemon checks the remote.
 - **The base is a parent the forge confirms.** Local configuration cannot prove a fork: an
   `upstream` may be unrelated, a branch's remote may be a collaborator's fork, and with `pushurl`
   the remote's `HEAD` is the fetch repository's default, not the fork's. The status therefore
@@ -19521,7 +19522,9 @@ staging.
 
 - **A new branch is one request, offered where it is needed.** `GitCreateBranch` runs `checkout
   --no-track -b` at `HEAD` and answers with the status. The client pins the rest of the chain to that
-  status, as ADR-077 has it, so nothing after the switch can reach the branch it left. The local
+  status, as ADR-077 has it, so nothing after the switch can reach the branch it left.
+  If checkout changes the file list or the list is incomplete, stop for review
+  before committing or pushing. The local
   default branch is not reset when its unpushed commits go along: moving a branch someone else may
   use is not the button's call, and the dialog says that both have them.
 - **The daemon names the branch.** `suggested_branch` in the status is the branch prefix and the
@@ -23551,7 +23554,9 @@ leaving it untouched can lose a person's earlier selection of hunks.
 Compare the captured branch, tip and applicable remote with the confirmation.
 When a dialog or an automatic chain asks for commit or pull request text,
 check that target before and after reading Git input. If it moved, discard
-the input before calling the model. Older apps can omit the target.
+the input before calling the model. Generate stays off without a branch
+to check. A held Generate press must still describe the same selection
+or pull request base on release. Older apps can omit the target.
 Status includes the redacted fetch address when it differs from the push
 address. Pull requires that separate confirmation before fetching, so an
 older client can only pull from a remote with one shared address. The button's
@@ -23562,7 +23567,9 @@ to the named branch. Never repeat a real push after an uncertain result.
 Record the original commit with a transaction-specific reflog action. Enable
 reflogs for that command even where logging is off. A hook can amend the
 commit, so a match on its parent alone is insufficient. The app pins any
-subsequent push to the original ID.
+subsequent push to the original ID. If Git times out during commit, look
+for that transaction before recovering the index. Report a recorded commit
+as usual, and an unverified result as uncertain.
 Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
 A forge request after a push retains its own time allowance. Closing the
 app after dispatch does not cancel either step. Revoking access still does.
@@ -23570,7 +23577,9 @@ app after dispatch does not cancel either step. Revoking access still does.
 For a staged-only selection, name the files the panel warned would be taken
 whole. Refuse other selected files with unstaged changes before and after
 reading the input for a commit message, before staging and before committing
-by name. Older clients omit this check.
+by name. Older clients omit this check. The app sends a named staged-only
+selection only when the current connection offers `staged_selections`.
+A daemon can check a branch without knowing how to check these files.
 
 Keep the original index before a staged-only commit too. A rejecting hook
 can reset it even when rein never ran add. Offer inspection if that index
@@ -24267,15 +24276,16 @@ Keep the older checkout intact and try another destination. Record Git's success
 exit before clearing the marker. If that step fails, opening the folder or retrying
 the clone can clear only the recorded owner's marker, even after a restart.
 Check the directory identity before and after clearing the marker
-and again at registration. Keep the checkout even if registration fails. A failed clone
-may remove its own marked Git metadata only in the initial unborn layout with no
+and again at registration. Keep the checkout even if registration fails. Only the
+original job at exit may remove its marked Git metadata in the initial unborn layout with no
 refs, logs or index, and an empty folder it created. Leave unmarked older partial
 clones and any folder with other entries for manual inspection. Compare remotes
 as the project list does (including non-default ports and case-sensitive paths).
 For local file URLs accept an optional `.git` suffix unless the two paths
 name different directories or the comparison fails.
-Keep the new folder's handle across Git initialization and verify it again
-at registration. Recheck Files access after waits and before creating,
+Use the new folder's open handle for Git initialization and for clearing
+a clone marker. On Unix the child changes directory by descriptor. On Windows
+hold the directory against renames. Verify it again at registration. Recheck Files access after waits and before creating,
 initializing or registering a project.
 
 Registry changes keep their arrival order. Clone cancellation has reserved capacity

@@ -3355,6 +3355,7 @@ impl Connection {
                             search_details: true,
                             long_push: true,
                             pinned_writes: Some(true),
+                            staged_selections: Some(true),
                             idempotent_actions: true,
                             subagent_launch: true,
                             pr_actions: true,
@@ -7507,10 +7508,12 @@ mod tests {
                 Ok(ResponseBody::Hello {
                     ping,
                     pinned_writes,
+                    staged_selections,
                     ..
                 }) => {
                     assert!(ping, "the hello offers ping");
                     assert_eq!(pinned_writes, Some(true));
+                    assert_eq!(staged_selections, Some(true));
                 }
                 other => panic!("expected the hello, got {other:?}"),
             }

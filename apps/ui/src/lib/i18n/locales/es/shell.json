@@ -467,6 +467,10 @@
       "message": "Este ordenador todavía no puede borrar con seguridad un archivo que creó un turno.",
       "hint": "Actualiza rein en ese ordenador y vuelve a revertir. No se borró nada."
     },
+    "stagedSelectionUnsupported": {
+      "message": "Actualiza rein en este equipo para que pueda comprobar si hay cambios nuevos sin preparar.",
+      "hint": "No se envió tu selección."
+    },
     "guardUnsupported": {
       "message": "Este ordenador ejecuta ahora una versión anterior de rein que no puede comprobar antes este cambio.",
       "hint": "No se cambió nada. Revísalo y vuelve a intentarlo."

@@ -368,6 +368,24 @@ describe("GitActions button", () => {
     expect(writes()).toEqual([]);
   });
 
+  it("asks again before committing a file added by a checkout hook", async () => {
+    daemon({ status: ON_MAIN });
+    const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
+    request.mockImplementation(async (body: Body) => {
+      const reply = (await answer(body)) as { status: GitThreadStatus };
+      if (body.type === "git_create_branch") {
+        reply.status.untracked = { count: 1, paths: ["hook.log"], truncated: false };
+      }
+      return reply;
+    });
+    render(<WithPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create branch & open PR" }));
+    await screen.findByText(/Review the files on the new branch/);
+    expect(screen.getByText("hook.log")).toBeTruthy();
+    expect(writes()).toEqual(["git_create_branch"]);
+  });
+
   it("takes work off the default branch: new branch, commit, push and PR", async () => {
     daemon({ status: ON_MAIN });
     renderButton();
@@ -666,7 +684,7 @@ describe("GitActions button", () => {
     expect(request.mock.calls.some(([body]) => body.type === "forge_detect_repo")).toBe(false);
   });
 
-  it("names the main project in the button, menu and open for a fork", async () => {
+  it.each([false, true])("asks about a possible push (counts unknown: %s)", async (unknown) => {
     // origin pushes to alice/fork; `upstream` fetches acme/parent, and the
     // forge confirms it is the fork's parent.
     const FORK = { ...REPO, owner: "alice", repo: "fork" };
@@ -674,6 +692,7 @@ describe("GitActions button", () => {
     const forkUrl = "https://github.com/alice/fork.git";
     daemon({
       status: retarget(PUSHED_STATUS, {
+        counts_unknown: unknown,
         repo: FORK as GitPushTarget["repo"],
         url: forkUrl,
         pr_candidates: [
@@ -704,6 +723,12 @@ describe("GitActions button", () => {
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
 
     fireEvent.click(button);
+    if (unknown) {
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(dialog.getByText(/may push feature\/widget/)).toBeTruthy();
+      expect(writes()).toEqual([]);
+      fireEvent.click(dialog.getByRole("button", { name: "Create PR into acme/parent" }));
+    }
     await waitFor(() => expect(writes()).toContain("forge_open_pr"));
     const open = request.mock.calls.find(([body]) => body.type === "forge_open_pr")?.[0];
     expect(open).toMatchObject({

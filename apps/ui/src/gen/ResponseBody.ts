@@ -688,6 +688,10 @@ long_push?: boolean,
  */
 pinned_writes?: boolean, 
 /**
+ * Checks for new unstaged edits before describing or committing selected staged files.
+ */
+staged_selections?: boolean, 
+/**
  * A thread action, a Stop or an approval answer may be sent again
  * after a dropped connection (ADR-210): the daemon runs a request
  * wrapped in `once` at most once per action id and answers later

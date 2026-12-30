@@ -368,6 +368,8 @@
       "bodyFork": "{{branch}} es la rama predeterminada de tu fork, {{repo}}. Esto envía los cambios directamente, sin pull request.",
       "bodyForkPr": "{{branch}} es la rama predeterminada de tu fork, {{repo}}. Esto envía los cambios directamente y después abre una pull request en {{into}}.",
       "bodyUnknown": "rein no pudo confirmar cuál es la rama predeterminada de {{repo}}, así que {{branch}} podría serlo. Esto envía los cambios directamente, sin pull request.",
+      "mayPush": "rein no sabe qué commits ya están en el remoto. Es posible que envíe {{branch}} antes de abrir la solicitud de cambios.",
+      "checkFiles": "Revisa los archivos de la nueva rama. rein no pudo confirmar que la lista siguiera igual.",
       "bodyUnknownPr": "rein no pudo confirmar cuál es la rama predeterminada de {{repo}}, así que {{branch}} podría serlo. Esto envía los cambios directamente y después abre una pull request en {{into}}.",
       "newBranch": "Rama nueva",
       "createBranch": "Crear rama y abrir PR",

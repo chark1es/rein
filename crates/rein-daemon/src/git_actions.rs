@@ -215,6 +215,9 @@ pub enum GitActionError {
     /// Git started publishing but could not confirm the remote result.
     #[error("{0}")]
     PushUnconfirmed(String),
+    /// Git timed out inside commit, possibly after updating the branch.
+    #[error("{0}")]
+    CommitUnconfirmed(String),
     /// A git command failed.
     #[error("{0}")]
     Git(String),
@@ -269,6 +272,10 @@ impl GitActionError {
                 ProtoErrorCode::DeliveryUnclear,
                 "Check the remote branch before trying again.",
             ),
+            Self::CommitUnconfirmed(_) => (
+                ProtoErrorCode::DeliveryUnclear,
+                "Check the latest commit before trying again.",
+            ),
             Self::Git(_) => (
                 ProtoErrorCode::Internal,
                 "Read the git message above, fix it in the workspace and try again.",
@@ -303,6 +310,7 @@ impl GitActionError {
             Self::Conflict(message) => Self::Conflict(add(message)),
             Self::Unauthorized(message) => Self::Unauthorized(add(message)),
             Self::PushUnconfirmed(message) => Self::PushUnconfirmed(add(message)),
+            Self::CommitUnconfirmed(message) => Self::CommitUnconfirmed(add(message)),
             Self::Git(message) => Self::Git(add(message)),
             Self::Local(message) => Self::Local(add(message)),
             Self::Locked { .. } => Self::Conflict(add(self.to_string())),
@@ -1273,10 +1281,15 @@ fn git_write_output(
             limit,
         )
         .map_err(|error| {
-            if git::timed_out(&error) {
-                budget.spent()
-            } else {
+            if !git::timed_out(&error) {
                 GitActionError::Git(error)
+            } else if reflog.is_some() {
+                GitActionError::CommitUnconfirmed(format!(
+                    "{}. Git may have recorded the commit before a hook stopped.",
+                    budget.spent()
+                ))
+            } else {
+                budget.spent()
             }
         })?;
         if !retry.again(retry_on(&output).is_some()) {
@@ -2198,15 +2211,15 @@ fn commit_pinned(
     };
     let action = format!("rein commit {}", uuid::Uuid::now_v7().simple());
     let mut attempted = false;
-    if let Err(error) = stage_and_commit(&plan, &mut backup, &action, &mut attempted) {
-        if !attempted {
-            return Err(error);
-        }
-        return Err(undo_staging(&plan, &backup, error, backups));
-    }
+    let interrupted = match stage_and_commit(&plan, &mut backup, &action, &mut attempted) {
+        Ok(()) => None,
+        Err(error @ GitActionError::CommitUnconfirmed(_)) => Some(error),
+        Err(error) if !attempted => return Err(error),
+        Err(error) => return Err(undo_staging(&plan, &backup, error, backups)),
+    };
 
-    // The commit landed. Nothing below may report it as failed: a retry would
-    // find nothing to commit, and a chain would not push it.
+    // Git updates the ref before running post-commit. Check our transaction
+    // before considering any index recovery, even if the hook timed out.
     let read = |args: &[&str]| git_opt(workspace, args, STATUS_TIMEOUT);
     // A hook can amend our commit, leaving a different tree with the
     // same parent. Name this transaction in Git's own reflog. A hook's
@@ -2236,10 +2249,14 @@ fn commit_pinned(
             && oid.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| oid.to_owned())
     };
-    let commit = landed().or_else(landed).unwrap_or_else(|| {
-        tracing::warn!("a commit landed, but its id could not be read");
-        String::new()
-    });
+    let commit = match (landed().or_else(landed), interrupted) {
+        (Some(oid), _) => oid,
+        (None, Some(error)) => return Err(undo_staging(&plan, &backup, error, backups)),
+        (None, None) => {
+            tracing::warn!("a commit landed, but its id could not be read");
+            String::new()
+        }
+    };
     let short_commit = read(&["rev-parse", "--short", &commit])
         .unwrap_or_else(|| commit.chars().take(SHORT_COMMIT_CHARS).collect());
     let [log, no_signatures, utf8] = git::LOG;

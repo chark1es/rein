@@ -857,12 +857,13 @@ export function GitActionsDialog({
                 <button
                   type="button"
                   className="q-btn ghost"
-                  onClick={() => void generate()}
+                  {...press.button(asked, { onClick: () => void generate() })}
                   // It would describe what is checked out by now, and send that to a model.
                   disabled={
                     generating ||
                     loading ||
                     status === null ||
+                    detached ||
                     busy !== null ||
                     newer !== null ||
                     unchosen !== null ||
@@ -1320,6 +1321,11 @@ export function CreatePullRequestDialog({
           ) : goesTo ? (
             <p className="q-git-note q-git-place">{goesTo}</p>
           ) : null}
+          {target?.counts_unknown && !moved ? (
+            <p className="q-git-note" role="status">
+              {t("gitButton.confirm.mayPush", { branch: target.branch })}
+            </p>
+          ) : null}
           {nowhere && status ? (
             <p className="q-git-note" role="status">
               <NoDestination status={status} />
@@ -1331,9 +1337,11 @@ export function CreatePullRequestDialog({
               <button
                 type="button"
                 className="q-btn ghost"
-                onClick={() => void generate()}
+                {...press.button(JSON.stringify([placeKey(status), base, prBase?.remote, moved]), {
+                  onClick: () => void generate(),
+                })}
                 // It would describe what is checked out by now, and send that to a model.
-                disabled={generating || busy || moved !== null}
+                disabled={generating || busy || moved !== null || !status?.branch}
               >
                 <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 <SwapLabel labels={[t("git.generate"), t("git.generating")]} on={generating} />
@@ -1412,7 +1420,16 @@ export function CreatePullRequestDialog({
           <ActButton
             className={buttonVariants()}
             {...press.button(
-              JSON.stringify([placeKey(status), moved, repo, title, body, base, draft]),
+              JSON.stringify([
+                placeKey(status),
+                moved,
+                repo,
+                title,
+                body,
+                base,
+                draft,
+                target?.counts_unknown,
+              ]),
               { onClick: () => void create() },
             )}
             disabled={

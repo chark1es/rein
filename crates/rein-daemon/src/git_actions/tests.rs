@@ -4114,6 +4114,23 @@ fn staging_and_committing_share_one_budget() {
     assert_ne!(repo.head(), head);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_commit_is_reported_when_post_commit_runs_out_the_clock() {
+    let repo = Repo::new();
+    install_hook(&repo, "post-commit", "sleep 60");
+    repo.write("a.txt", "after\n");
+    let parent = repo.head();
+    COMMIT_BUDGET.with(|budget| budget.set(Some(Duration::from_secs(3))));
+    let result = commit_blocking(repo.path(), "Recorded", true, None);
+    COMMIT_BUDGET.with(|budget| budget.set(None));
+    let made = result.expect("git recorded this commit before starting the hook");
+    assert_ne!(made.commit, parent);
+    assert_eq!(made.commit, repo.head());
+    assert_eq!(made.subject, "Recorded");
+    assert_eq!(made.status.staged.count, 0);
+}
+
 /// A post-commit hook that leaves a process holding git's output (a
 /// watcher started with `&`) does not turn a commit that landed into a
 /// timeout: the result comes back after the short output wait, with the
