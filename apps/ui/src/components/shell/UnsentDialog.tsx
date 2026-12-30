@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { SwapLabel } from "@/components/common/SwapLabel";
@@ -75,6 +75,8 @@ export function UnsentDialog({
 function UnsentRow({ words, onDiscard }: { words: Unsent; onDiscard: () => void }) {
   const { t } = useTranslation(["shell", "common"]);
   const [copied, setCopied] = useState(false);
+  // The buttons are the same in every row: said with what the row is.
+  const about = useId();
   useEffect(() => {
     if (!copied) return;
     const timer = setTimeout(() => setCopied(false), 1_500);
@@ -88,7 +90,7 @@ function UnsentRow({ words, onDiscard }: { words: Unsent; onDiscard: () => void 
   };
   return (
     <li className="flex flex-col gap-1.5 rounded-lg border border-line p-3">
-      <span className="text-small break-words text-fg-2">
+      <span id={about} className="text-small break-words text-fg-2">
         {t(`hiddenComputer.${words.kind}`)}
         {words.about ? <bdi className="font-mono"> · {words.about}</bdi> : null}
       </span>
@@ -96,10 +98,16 @@ function UnsentRow({ words, onDiscard }: { words: Unsent; onDiscard: () => void 
         {words.text}
       </p>
       <div className="flex justify-end gap-2">
-        <Button type="button" variant="ghost" size="sm" onClick={onDiscard}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-describedby={about}
+          onClick={onDiscard}
+        >
           {t("hiddenComputer.discard")}
         </Button>
-        <Button type="button" variant="secondary" size="sm" onClick={copy}>
+        <Button type="button" variant="secondary" size="sm" aria-describedby={about} onClick={copy}>
           <SwapLabel labels={[t("common:copy"), t("connection.copied")]} on={copied} />
         </Button>
       </div>

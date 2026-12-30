@@ -36,8 +36,11 @@ beforeEach(() => {
     elsewhere: { [ORION]: { connection: { status: "offline" }, logs: {}, localHostId: null } },
   } as never);
 });
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  vi.unstubAllGlobals();
+  // Work an earlier test kept is offered beside the next one's words.
+  await resetKeptWorkForTests();
   endRefusals(() => true);
   drafts.clearThreadDraft("host_orion", "t_1");
   drafts.flush();
@@ -102,7 +105,6 @@ describe("a computer that refuses this device (ADR-297)", () => {
     expect(screen.getByText(/src\/a\.ts/)).toBeTruthy();
     fireEvent.click(screen.getAllByRole("button", { name: "Discard" })[0] as HTMLElement);
     await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(1));
-    vi.unstubAllGlobals();
   });
 
   it("offers every other kind of words, and discards the one asked for", async () => {
@@ -132,6 +134,10 @@ describe("a computer that refuses this device (ADR-297)", () => {
       expect(await screen.findByText(text)).toBeTruthy();
     }
     expect(screen.getByText("Stashed prompt")).toBeTruthy();
+    // Every row has the same buttons; what each is about is said with it.
+    const [first] = screen.getAllByRole("button", { name: "Discard" });
+    const label = document.getElementById(first?.getAttribute("aria-describedby") ?? "");
+    expect(label?.textContent).toBe("Answer to a question");
 
     for (let left = 4; left >= 0; left -= 1) {
       fireEvent.click(screen.getAllByRole("button", { name: "Discard" })[0] as HTMLElement);
