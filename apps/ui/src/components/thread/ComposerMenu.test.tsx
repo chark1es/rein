@@ -417,13 +417,10 @@ describe("a long list and a resting pointer", () => {
     // What a browser sends when a row appears or scrolls under a still pointer.
     fireEvent.mouseEnter(row);
     fireEvent.mouseOver(row);
-    const still = new MouseEvent("mousemove", { bubbles: true });
-    Object.defineProperties(still, { movementX: { value: 0 }, movementY: { value: 0 } });
-    fireEvent(row, still);
+    fireEvent.mouseMove(row, { screenX: 40, screenY: 90 });
+    fireEvent.mouseMove(options()[2] as HTMLElement, { screenX: 40, screenY: 90 });
     expect(selected()).toBe(0);
-    const moved = new MouseEvent("mousemove", { bubbles: true });
-    Object.defineProperties(moved, { movementX: { value: 2 }, movementY: { value: 0 } });
-    fireEvent(row, moved);
+    fireEvent.mouseMove(row, { screenX: 42, screenY: 90 });
     expect(selected()).toBe(3);
   });
 
@@ -435,7 +432,9 @@ describe("a long list and a resting pointer", () => {
       const rows = skills(5);
       const view = render(<SteppedMenu rows={rows} />);
       scrolled.mockClear();
-      fireEvent.mouseMove(options()[3] as HTMLElement);
+      // Onto the row: a hand moves through more than one place.
+      fireEvent.mouseMove(options()[2] as HTMLElement, { screenX: 40, screenY: 80 });
+      fireEvent.mouseMove(options()[3] as HTMLElement, { screenX: 40, screenY: 96 });
       expect(selected()).toBe(3);
       expect(scrolled).not.toHaveBeenCalled();
       down();
