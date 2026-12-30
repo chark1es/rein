@@ -114,11 +114,13 @@ impl ForgeService {
         number: u32,
         merge: &MergeRequest,
     ) -> Result<MergeOutcome, ForgeServiceError> {
+        let generation = self.account_for(account_id, repo)?;
         let (account, outcome) = self
-            .with_client(account_id, repo, |client| async move {
+            .with_client(Some(&generation.account_id), repo, |client| async move {
                 client.merge_pr(repo, number, merge).await
             })
             .await?;
+        let _current = self.current_account(&generation)?;
         self.note_pr_state(&account, repo, number, ForgePrState::Merged);
         self.audit.record(
             "pr.merged",

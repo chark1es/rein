@@ -265,6 +265,13 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
             .ok_or_else(changed)
     };
     match request {
+        ForgeOpenPr {
+            repo: Some(repo), ..
+        } => state
+            .forge
+            .account_for(None, repo)
+            .map(Account::Forge)
+            .map_err(ForgeServiceError::into_proto),
         LinearListTeams { account_id } | LinearGetIssue { account_id, .. } => {
             Ok(Account::Linear(linear(account_id)?, None))
         }

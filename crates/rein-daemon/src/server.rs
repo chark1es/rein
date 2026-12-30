@@ -4519,14 +4519,26 @@ impl DownloadQueue {
     }
 
     async fn send(&self, bytes: Vec<u8>) -> Result<(), ()> {
+        self.send_checked(bytes, None).await
+    }
+
+    async fn send_checked(&self, bytes: Vec<u8>, gate: Option<&reads::Gate>) -> Result<(), ()> {
+        let check = || gate.map(|g| g.check()).transpose().map_err(|_| ());
         match self {
-            Self::Plain(queue) => queue.send(Outbound::Binary(bytes)).await.map_err(|_| ()),
+            Self::Plain(queue) => {
+                let room = queue.reserve().await.map_err(|_| ())?;
+                check()?;
+                room.send(Outbound::Binary(bytes));
+            }
             Self::Paired { sender, queue } => {
-                // Stop reading even if the replacement has yet to say hello.
                 sender.check_engine().map_err(|_| ())?;
-                queue.send((sender.clone(), bytes)).await.map_err(|_| ())
+                let room = queue.reserve().await.map_err(|_| ())?;
+                sender.check_engine().map_err(|_| ())?;
+                check()?;
+                room.send((sender.clone(), bytes));
             }
         }
+        Ok(())
     }
 }
 
@@ -4999,6 +5011,7 @@ async fn send_download(
         download,
         |file, len| file.next_chunk(len),
         &queue,
+        Some(&gate),
     )
     .await;
 }
@@ -5038,7 +5051,15 @@ async fn send_blob(
             return;
         }
     };
-    send_chunks(stream_id, size, reader, BlobReader::next_chunk, &queue).await;
+    send_chunks(
+        stream_id,
+        size,
+        reader,
+        BlobReader::next_chunk,
+        &queue,
+        None,
+    )
+    .await;
 }
 
 /// One piece of a download; an empty one says that the rest will not come.
@@ -5060,6 +5081,7 @@ async fn send_chunks<S, E>(
     mut source: S,
     next: fn(&mut S, usize) -> Result<Vec<u8>, E>,
     queue: &DownloadQueue,
+    gate: Option<&reads::Gate>,
 ) where
     S: Send + 'static,
     E: std::fmt::Display + Send + 'static,
@@ -5086,7 +5108,11 @@ async fn send_chunks<S, E>(
             }
         };
         left = left.saturating_sub(chunk.len() as u64);
-        if queue.send(blob_chunk(stream_id, seq, chunk)).await.is_err() {
+        if queue
+            .send_checked(blob_chunk(stream_id, seq, chunk), gate)
+            .await
+            .is_err()
+        {
             return;
         }
         seq += 1;
@@ -8456,12 +8482,10 @@ mod tests {
         let (_data, state, _) = replay_fixture().await;
         let (mut connection, mut rx) = replay_connection(&state, 4);
         let key = [78u8; 32];
-        let body = ClientRequest::ClearWorktrees {
-            paths: Some(vec![]),
-            force: false,
-            bulk: false,
-            seen: Default::default(),
-        };
+        let mut settings = state.worktree_settings.get();
+        let before = settings.branch_prefix.clone();
+        settings.branch_prefix = "must-not-apply/".into();
+        let body = ClientRequest::SetWorktreeSettings { settings };
         state
             .devices
             .insert_scoped("dev_wait", key, vec![body.required_scope()])
@@ -8470,14 +8494,12 @@ mod tests {
         let held = connection.reads.turn(true);
         let request = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
         assert!(connection.handle_text(&request).await.is_none());
-        state
-            .devices
-            .insert_scoped("dev_wait", key, vec![rein_protocol::PairScope::View])
-            .unwrap();
+        state.devices.remove_key(&key).1.unwrap();
         drop(held);
         let Some(Outbound::Text(text)) = rx.recv().await else {
             panic!("missing refusal")
         };
+        assert_eq!(state.worktree_settings.get().branch_prefix, before);
         assert!(
             matches!(serde_json::from_str::<ServerFrame>(&text).unwrap(),ServerFrame::Response{result:Err(error),..} if error.code==ProtoErrorCode::Forbidden),
             "{text}"

@@ -39,7 +39,8 @@ impl ForgeService {
         expected_head: &str,
         action: ForgePrLifecycleAction,
     ) -> Result<ForgePrActionOutcome, ForgeServiceError> {
-        let account = self.resolve_account_id(account_id, repo)?;
+        let generation = self.account_for(account_id, repo)?;
+        let account = generation.account_id.clone();
         let result = self
             .with_client(Some(&account), repo, |client| async move {
                 client
@@ -62,6 +63,7 @@ impl ForgeService {
             );
         }
         let outcome = result?;
+        let _current = self.current_account(&generation)?;
         // The checks poller stops for an ended PR and resumes for a reopened
         // one, without waiting for the next read to tell it.
         match action.kind() {
