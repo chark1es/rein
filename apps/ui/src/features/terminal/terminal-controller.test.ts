@@ -541,7 +541,7 @@ describe("terminal controller query replies", () => {
     expect(after).toEqual(["terminal_close"]);
   });
 
-  it("closes a terminal that opened after its view was gone", async () => {
+  it("leaves a late open running for another device when the view goes away", async () => {
     const requests: Array<Record<string, unknown>> = [];
     let answer: () => void = () => undefined;
     const base = fakeClient([], { handler: null }, 0, requests);
@@ -563,7 +563,7 @@ describe("terminal controller query replies", () => {
     controller.dispose();
     answer();
     await started;
-    expect(requests.map((request) => request.type)).toEqual(["terminal_open", "terminal_close"]);
+    expect(requests.map((request) => request.type)).toEqual(["terminal_open"]);
   });
 
   it("counts characters like the daemon and hands links to the app", async () => {
@@ -1179,12 +1179,13 @@ describe("terminal controller query replies", () => {
       controller.dispose();
     });
 
-    it("closes the daemon's terminal when the view goes away before the open answers", async () => {
+    it("honours a confirmed close before the open answers", async () => {
       const requests: Array<Record<string, unknown>> = [];
       const binary: BinarySink = { handler: null };
       const { client, answer } = slowOpenClient(requests, binary);
       const { controller, started } = begin(client);
       await Promise.resolve();
+      controller.close();
       controller.dispose();
       answer(true);
       await started;

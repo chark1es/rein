@@ -401,12 +401,11 @@ export class TerminalController {
           cols,
           rows,
         });
-        if (this.disposed) {
-          // The view went away while the terminal was being opened. Nobody
-          // saw or typed in it, so there is nothing to come back to.
-          closeTerminal(options.client, opened.terminal.terminal_id);
-          return;
-        }
+        // The shell is already listed on the daemon. Another device can
+        // have joined it before we even learn its id. Only a confirmed
+        // tab close may end it; otherwise normal idle cleanup applies.
+        if (this.closed) closeTerminal(options.client, opened.terminal.terminal_id);
+        if (this.disposed || this.closed) return;
         this.terminalId = opened.terminal.terminal_id;
         addView(options.client, this.terminalId);
         this.streamId = opened.terminal.stream_id;
