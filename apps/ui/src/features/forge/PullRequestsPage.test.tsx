@@ -2460,12 +2460,12 @@ describe("acting only on what was read", () => {
     mock.client.request.mockImplementation(async (request: ClientRequest) => {
       await forge.held[request.type];
       if (forge.fail === request.type) throw new Error(`${request.type} failed`);
+      // Not after the shared answers: those refuse every diff.
+      if (request.type === "forge_get_pr_diff") return forge.diff();
       const body = await mock.defaultRequest(request);
       switch (request.type) {
         case "forge_pr_actions":
           return offer(forge.head);
-        case "forge_get_pr_diff":
-          return forge.diff();
         case "forge_list_checks": {
           const checks = mock.checksPayload(request.repo);
           return {
@@ -2696,6 +2696,90 @@ describe("acting only on what was read", () => {
     }
   });
 
+  /** Somebody pushes, and the page hears of it from the checks its computer watches. */
+  const push = (head: string) => {
+    Object.assign(forge, { head, checksHead: head });
+    act(() => {
+      for (const listener of [...mock.state.listeners]) {
+        listener({
+          event: {
+            type: "forge_checks_updated",
+            repo,
+            number: 7,
+            checks: {
+              ...mock.checksPayload(repo),
+              head_sha: head,
+              state: "failing",
+              failed: 1,
+              rerun: { supported: true, reason: null },
+            },
+          },
+        });
+      }
+    });
+  };
+  const allUsable = async () => {
+    for (const name of ["Approve", "Squash and merge", "Close", "Re-run failed"]) {
+      await usable(name);
+    }
+  };
+
+  it("gives every action back over the new commits, each time somebody pushes", async () => {
+    await openPr();
+    await allUsable();
+    push("def456");
+    await screen.findByRole("button", { name: "Show them" });
+    // Once more before anybody looked, and again after.
+    push("fed7890");
+    fireEvent.click(await screen.findByRole("button", { name: "Show them" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Show them" })).toBeNull());
+    await allUsable();
+    push("bbb2222");
+    fireEvent.click(await screen.findByRole("button", { name: "Show them" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Show them" })).toBeNull());
+    await allUsable();
+    fireEvent.click(button("Approve"));
+    await waitFor(() => expect(sent("forge_act_on_pr")).toMatchObject([{ head_sha: "bbb2222" }]));
+  });
+
+  it("asks once about checks that stay at another commit, and holds only the re-run", async () => {
+    forge.checksHead = "9999999";
+    await openPr();
+    await waitFor(() => expect(requestsOfType("forge_list_checks")).toBe(2));
+    await usable("Approve");
+    await usable("Squash and merge");
+    await settle();
+    expect(button("Re-run failed").disabled).toBe(true);
+    expect(requestsOfType("forge_get_pr")).toBe(2);
+    expect(requestsOfType("forge_list_checks")).toBe(2);
+    // They catch up by themselves.
+    push("abc123");
+    await usable("Re-run failed");
+  });
+
+  it("asks no more than once for each part of a pull request nobody pushed to", async () => {
+    await openPr();
+    await allUsable();
+    await settle();
+    for (const type of ["forge_get_pr", "forge_get_pr_diff", "forge_list_checks"]) {
+      expect(requestsOfType(type), type).toBe(1);
+    }
+  });
+
+  it("decides over the files it has when the same commit's cannot be read again", async () => {
+    await openPr();
+    await usable("Approve");
+    push("def456");
+    const show = await screen.findByRole("button", { name: "Show them" });
+    // The push is taken back before anybody looked.
+    Object.assign(forge, { head: "abc123", checksHead: "abc123", fail: "forge_get_pr_diff" });
+    fireEvent.click(show);
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(2));
+    await usable("Approve");
+    tab(/Files/);
+    expect(screen.getByText("first")).toBeTruthy();
+  });
+
   it("reads everything again after a refusal and a reconnect, and nothing spins on", async () => {
     await openPr();
     const comments = hold("forge_list_pr_comments");
@@ -2739,6 +2823,7 @@ describe("acting only on what was read", () => {
           throw new ReinRequestError(protoError("forbidden", "no access"));
         }
         if (request.type === "forge_get_pr_review_tools") {
+          if (forge.fail === request.type) throw new Error("no tools");
           return {
             type: "forge_pr_review_tools",
             tools: {
@@ -2798,6 +2883,17 @@ describe("acting only on what was read", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Discard" }));
       expect(screen.queryByText("Half a thought")).toBeNull();
+    });
+
+    it("takes comments on lines again once the connection is back", async () => {
+      forge.fail = "forge_get_pr_review_tools";
+      await openPr();
+      tab(/Files/);
+      await screen.findByText("first");
+      expect(screen.queryByRole("button", { name: "Comment on line 2" })).toBeNull();
+      forge.fail = null;
+      await reconnect();
+      expect(await screen.findByRole("button", { name: "Comment on line 2" })).toBeTruthy();
     });
 
     it("lists a reply whose conversation is gone", async () => {
