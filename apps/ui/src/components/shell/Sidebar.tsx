@@ -54,8 +54,8 @@ import {
 import { SidebarHarnessPill } from "@/features/harnesses/SidebarHarnessPill";
 import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
 import { usePendingMcpApprovals } from "@/features/mcp/approvals";
+import { loadMcpServers, useMcp } from "@/features/mcp/inventory";
 import { serverStatus } from "@/features/mcp/status";
-import { loadMcpServers, useMcp } from "@/features/mcp/store";
 import { useMemory } from "@/features/memory/store";
 import {
   ProjectActions,
@@ -90,7 +90,7 @@ import {
   pickMachine,
   useRemote,
 } from "@/features/remote/remoteStore";
-import { loadSkills, useSkills } from "@/features/skills/store";
+import { loadSkills, useSkills } from "@/features/skills/inventory";
 import { useInGroups } from "@/features/threads/groups";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";

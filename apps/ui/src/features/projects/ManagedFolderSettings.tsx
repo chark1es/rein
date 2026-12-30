@@ -1,6 +1,6 @@
 import { useId, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { SwapLabel } from "@/components/common/SwapLabel";
+import { SwapLabel, TextRoom } from "@/components/common/SwapLabel";
 import { type ScopedResource, useComputerSetting } from "@/features/settingsScope/resource";
 import type { ScopeComputer } from "@/features/settingsScope/scope";
 import type { ProjectSettings, ResponseBody } from "@/gen";
@@ -104,6 +104,9 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
                   ? t("clonedRepos.saved", { computer: computer.name })
                   : ""}
             </span>
+            {loading ? (
+              <TextRoom text={t("clonedRepos.saved", { computer: computer.name })} />
+            ) : null}
           </div>
           {error ? (
             <div className="s q-danger" role="alert">

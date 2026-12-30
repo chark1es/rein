@@ -1,3 +1,5 @@
+import "@/styles/draftAttachments.css";
+
 import type { TFunction } from "i18next";
 import { CircleAlertIcon, FileTextIcon, PencilIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";

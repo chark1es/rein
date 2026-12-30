@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
-import { SwapLabel } from "@/components/common/SwapLabel";
+import { SwapLabel, TextRoom } from "@/components/common/SwapLabel";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { ManagedFolderSettings } from "@/features/projects/ManagedFolderSettings";
 import {
@@ -237,6 +237,9 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
                     ? t("worktrees.saved", { computer: computer.name })
                     : ""}
             </span>
+            {value === null && managedBy === null && !error ? (
+              <TextRoom text={t("worktrees.saved", { computer: computer.name })} />
+            ) : null}
           </div>
           {error ? (
             <div className="s q-danger" role="alert">

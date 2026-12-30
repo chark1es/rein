@@ -1,3 +1,5 @@
+import "@/styles/subagents.css";
+
 import {
   CheckIcon,
   ChevronRightIcon,

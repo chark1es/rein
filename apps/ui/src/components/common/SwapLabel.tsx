@@ -40,8 +40,21 @@ export function SwapLabel({
 /**
  * The same for words that wrap: a hint or a note that says something else once
  * an answer is in. It is as tall as the longest of `texts`, so nothing under it
- * moves when it changes.
+ * moves when it changes. `on` is `null` until it is known which one is true: the
+ * room of the same words stands empty, so it is right in every language, at every
+ * width and with a larger font, which bars are not.
  */
-export function SwapText({ texts, on }: { texts: readonly string[]; on: number | boolean }) {
-  return <SwapLabel labels={texts} on={on} className="q-swap-lines" />;
+export function SwapText({ texts, on }: { texts: readonly string[]; on: number | boolean | null }) {
+  return (
+    <SwapLabel
+      labels={on === null ? ["", ...texts] : texts}
+      on={on ?? 0}
+      className="q-swap-lines"
+    />
+  );
+}
+
+/** The room of words that will follow others on the same line once they are known. */
+export function TextRoom({ text }: { text: string }) {
+  return <span className="q-swap-i" data-text={text} aria-hidden />;
 }

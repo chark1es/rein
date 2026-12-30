@@ -1,0 +1,253 @@
+@media (hover: hover) {
+  .q-tool:hover {
+    background: var(--hover);
+  }
+}
+.q-tool .st {
+  width: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--fg-3);
+  flex: none;
+}
+/* The name and its target share one baseline and one sweep while running. */
+.q-tool .lbl {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  overflow: hidden;
+}
+.q-tool .verb {
+  flex: none;
+  max-width: 45%;
+  color: var(--fg-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-tool .tgt {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--fg-2);
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (hover: hover) {
+  .q-tool:hover .tgt {
+    color: var(--fg);
+  }
+}
+.q-tool .m {
+  font-size: 12px;
+  color: var(--fg-3);
+  flex: none;
+}
+/* A failed or denied call is a result the agent reads and carries on from,
+   as in T3, so it stays quiet: only its icon takes a faint danger tint, and
+   the meta names the failure in the usual meta colour. A real error of the
+   turn keeps its own loud row. */
+.q-tool[data-failed] .st {
+  color: color-mix(in srgb, var(--danger) 60%, transparent);
+}
+.q-tool .add {
+  color: var(--add-tx);
+}
+.q-tool .del {
+  color: var(--del-tx);
+}
+/* The chevron rests faint so it is never hover-only, and hangs into the
+   row's own padding, so the meta ends 14px in from the column: the same edge
+   as a changes card's file stats and actions. */
+.q-tool .q-icon.chev {
+  color: var(--fg-3);
+  opacity: 0.55;
+  transition:
+    opacity var(--duration-micro),
+    transform var(--duration-popup) var(--ease-enter);
+  flex: none;
+  margin: 0 -8px 0 -2px;
+}
+.q-tool:hover .q-icon.chev,
+.q-tool:focus-visible .q-icon.chev,
+.q-tool[aria-expanded="true"] .q-icon.chev {
+  opacity: 1;
+}
+.q-tool[aria-expanded="true"] .q-icon.chev {
+  transform: rotate(90deg);
+}
+/* A folded run of calls: the count, then what kinds ran, in the quieter
+   text colour so the agent's own words stay the loudest thing in the turn. */
+.q-tool-group .cnt {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+.q-tool-group .tgt.kinds {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--fg-3);
+  /* Narrow rows shrink the kinds first, then the count, each ending in an
+     ellipsis rather than being clipped mid-word. */
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* "running <tool>" can name a long MCP tool: it takes at most two fifths of the line
+   and ends in an ellipsis, so the count and the chevron always fit. */
+.q-tool-group .m {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* On the narrowest phones the running tool name gives up more room, so the
+   count and what kinds ran stay readable. */
+@media (max-width: 360px) {
+  .q-tool-group .m {
+    max-width: 30%;
+  }
+}
+/* The open fold hangs under its summary on a hairline, so the calls read as
+   that line's contents rather than as more of the turn. */
+.q-tool-list {
+  margin: 2px 0 4px 7px;
+  padding-left: 11px;
+  border-left: 1px solid var(--line);
+}
+.q-tool-list .q-tool {
+  margin: 0 -8px 0 -4px;
+  padding: 0 8px 0 4px;
+  width: calc(100% + 12px);
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .q-tool[data-running] .lbl {
+    position: relative;
+  }
+  .q-tool[data-running] .lbl > :not(.q-tool-shine) {
+    color: var(--fg-3);
+  }
+  .q-tool-shine {
+    --band: linear-gradient(90deg, transparent, #000 2.25rem, transparent 4.5rem);
+    display: block;
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+    -webkit-mask-image: var(--band);
+    mask-image: var(--band);
+    animation: q-tool-shine 2.2s steps(30) infinite;
+  }
+  .q-tool-shine-words {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    height: 100%;
+    animation: q-tool-shine-words 2.2s steps(30) infinite;
+  }
+  .q-tool[data-running] .q-tool-shine-words > * {
+    color: var(--fg);
+  }
+  .q-tool-shine-words > *::before {
+    content: attr(data-text);
+  }
+}
+/* An open call's input and output: one bounded mono well under the row,
+   aligned with its words. Field names are quiet, the output reads in full
+   colour, and a hairline separates the two. */
+.q-tool-detail {
+  margin: 2px 0 8px 24px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-sunk);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font: 12px / 18px var(--mono);
+  color: var(--fg-2);
+  max-height: min(20rem, 50dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.q-tool-detail:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-tool-io-name {
+  color: var(--fg-3);
+  overflow-wrap: anywhere;
+}
+.q-tool-io-in {
+  margin: 0;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+dl.q-tool-io-in {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+}
+.q-tool-io-in > div {
+  display: contents;
+}
+.q-tool-io-in dt {
+  color: var(--fg-3);
+}
+.q-tool-io-in dd {
+  margin: 0;
+}
+.q-tool-io-name + .q-tool-io-sec {
+  margin-top: 4px;
+}
+.q-tool-io-sec + .q-tool-io-sec {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.q-tool-io-out {
+  margin: 0;
+  font: inherit;
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.q-tool-io-out.q-tool-io-none {
+  color: var(--fg-3);
+}
+/* A command's own colours, in the page's inks so they read on every theme
+   (lib/ansiOutput.ts). */
+.q-ansi-red {
+  color: var(--danger);
+}
+.q-ansi-green {
+  color: var(--ok);
+}
+.q-ansi-yellow {
+  color: var(--warn);
+}
+.q-ansi-blue {
+  color: var(--accent-tx);
+}
+.q-ansi-magenta {
+  color: var(--syn-kw);
+}
+.q-ansi-cyan {
+  color: var(--syn-fn);
+}
+.q-ansi-b {
+  font-weight: 600;
+}
+.q-ansi-d {
+  color: var(--fg-3);
+}

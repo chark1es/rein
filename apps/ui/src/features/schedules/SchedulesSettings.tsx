@@ -1170,11 +1170,6 @@ function ComputerTasks({ computer }: { computer: MachineKey }) {
 
   return (
     <>
-      {error ? (
-        <p className="q-muted" role="alert">
-          {error.message}
-        </p>
-      ) : null}
       {saveError ? (
         <p role="alert" style={{ color: "var(--danger)" }}>
           {saveError}
@@ -1207,6 +1202,12 @@ function ComputerTasks({ computer }: { computer: MachineKey }) {
             </button>
           </div>
         </div>
+        {/* What failed stands where the list would, under a heading that stays. */}
+        {error ? (
+          <p className="q-muted" role="alert">
+            {error.message}
+          </p>
+        ) : null}
         {!loaded && online ? (
           <LoadingState label={t("common:loading")}>
             <SkeletonFields rows={3} />
@@ -1214,7 +1215,9 @@ function ComputerTasks({ computer }: { computer: MachineKey }) {
         ) : !online ? (
           <p className="q-muted">{t("worktrees.offline")}</p>
         ) : tasks.length === 0 ? (
-          <p className="q-muted">{t("schedules.empty")}</p>
+          error ? null : (
+            <p className="q-muted">{t("schedules.empty")}</p>
+          )
         ) : (
           tasks.map((task) => (
             <TaskRow
