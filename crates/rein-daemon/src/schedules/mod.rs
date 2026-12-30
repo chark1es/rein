@@ -393,7 +393,9 @@ impl ScheduleService {
                 }
             }
         }
-        let mut started_threads = HashMap::new();
+        // Older daemons still append history but never update the separate
+        // overlap guard. A surviving Started row is always newer evidence.
+        let mut started_threads = recovered.previous;
         for task in &stored {
             if let Some(thread_id) = histories
                 .get(&task.task_id)
@@ -406,7 +408,6 @@ impl ScheduleService {
                 started_threads.insert(task.task_id.clone(), thread_id);
             }
         }
-        started_threads.extend(recovered.previous);
         // A missing thread is no proof its work ended. A damaged row has
         // the manager's own live hold, which can clear after repair.
         for task in &stored {
@@ -1457,10 +1458,17 @@ impl ScheduleService {
             lock(&self.inner.in_flight).remove(task_id);
             return Err(AdmissionError::Busy(blocked));
         }
+        let started_at = self.inner.clock.now();
         let intent = dispatch::Intent {
             task: task.clone(),
             trigger,
-            started_at: self.inner.clock.now(),
+            started_at,
+            next: slot
+                .filter(|_| {
+                    trigger == Trigger::Scheduled
+                        && !matches!(task.schedule, ScheduleSpec::Once { .. })
+                })
+                .and_then(|slot| self.advance(&task, started_at.max(slot)).ok().flatten()),
             delivery,
         };
         let launch = intent.key();
@@ -2023,10 +2031,29 @@ impl ScheduleService {
         {
             return Ok(run);
         }
+        if run.outcome != ScheduleRunOutcome::Started
+            && task.updated_at != snapshot.updated_at
+            && let Some(key) = launch.as_deref()
+        {
+            dispatch::cancel(self.inner.journal.as_ref(), &mut task, key).await?;
+            self.inner
+                .tasks
+                .lock()
+                .await
+                .insert(task_id.clone(), task.clone());
+            self.inner.announce(ScheduleEvent::Upserted {
+                task: Box::new(task),
+            });
+            self.wake();
+            return Err(ScheduleServiceError::Conflict(
+                "The task changed before this run started.".into(),
+            ));
+        }
         // Bind the run's thread as the destination only while the destination
         // identity still matches the run's snapshot. A harness, agent or
         // workspace change during the run starts a fresh thread next time.
-        if task.destination != ScheduleDestination::NewThread
+        if run.outcome == ScheduleRunOutcome::Started
+            && task.destination != ScheduleDestination::NewThread
             && task.thread_id.is_none()
             && same_destination(&task, snapshot)
         {

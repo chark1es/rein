@@ -4874,6 +4874,10 @@ async fn a_first_recurring_receipt_binds_its_thread_after_a_crash_before_history
     f.service.fail_next_commit();
     f.service.run_due_settled().await;
     assert!(f.service.runs(&task.task_id).await.unwrap().is_empty());
+    // The previous daemon sees only the task row, before recovery.
+    let legacy = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+    assert!(legacy.next_run_at.unwrap() > f.clock.now());
+    assert!(legacy.thread_id.is_some());
     let restarted = reopen_dispatch(&f).await;
     let live = restarted.task(&task.task_id).await.unwrap();
     let id = live.thread_id.unwrap();
@@ -5075,4 +5079,103 @@ async fn an_edit_compares_what_was_seen_even_if_the_clock_stepped_back() {
         .await
         .unwrap();
     assert!(edited.updated_at > paused.updated_at);
+}
+
+#[tokio::test]
+async fn a_skip_cannot_attach_another_workspace_to_a_continuing_task() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            every_minute(),
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .unwrap();
+    let old = rein_protocol::ThreadId::new("thread_old_checkout");
+    let run = f
+        .service
+        .record_skip(
+            &task.task_id,
+            task.next_run_at,
+            Blocked {
+                thread_id: Some(old.clone()),
+                reason: ALREADY_STARTING,
+            },
+            Trigger::Scheduled,
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.thread_id, Some(old));
+    assert!(
+        f.service
+            .task(&task.task_id)
+            .await
+            .unwrap()
+            .thread_id
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_started_run_on_the_older_daemon_supersedes_the_stored_thread() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            every_minute(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    f.service.run_now(&task.task_id).await.unwrap();
+    // Simulate the old writer, which only changes history.
+    sqlx::query("UPDATE daemon_schedule_runs SET thread_id='thread_missing_after_downgrade' WHERE outcome='started'")
+        .execute(f.journal.sql_pool().unwrap()).await.unwrap();
+    let restarted = reopen_dispatch(&f).await;
+    assert!(restarted.next_due().await.is_none());
+    assert!(restarted.run_now(&task.task_id).await.is_err());
+}
+
+#[tokio::test]
+async fn a_rename_that_cancels_the_append_gives_back_the_once_slot() {
+    let f = fixture(
+        FakeHarness::new(),
+        Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+    )
+    .await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            once_at_half_past_two(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(chrono::Duration::minutes(12 * 60 + 31));
+    let (old, reservation) = f
+        .service
+        .admit(&task.task_id, Trigger::Scheduled, task.next_run_at)
+        .await
+        .unwrap();
+    let mut renamed = task.draft();
+    renamed.name = "Renamed".into();
+    f.service.update(&task.task_id, renamed).await.unwrap();
+    let prompt = old.prompt.clone();
+    assert!(
+        f.service
+            .execute(reservation, old, Trigger::Scheduled, prompt)
+            .await
+            .is_err()
+    );
+    let saved = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+    assert!(!saved.once_consumed);
+    assert_eq!(saved.next_run_at, task.next_run_at);
+    f.service.run_due_settled().await;
+    let runs = f.service.runs(&task.task_id).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
 }

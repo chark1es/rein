@@ -3861,8 +3861,16 @@ async fn insert_send_receipt_on(
     {
         // Compare and claim inside the append. A concurrent edit, delete or
         // earlier acceptance rolls the entire prompt back.
-        let claimed = sqlx::query("UPDATE daemon_schedules SET launch_receipt=?, launch_state='accepted' WHERE launch=? AND launch_state='admitted' AND launch_receipt IS NULL")
+        // An older daemon cannot see the receipt. Take the accepted
+        // slot off its clock too, and bind the first continuing thread.
+        let claimed = sqlx::query(
+            "UPDATE daemon_schedules SET launch_receipt=?, launch_state='accepted',
+             next_run_at=CASE WHEN json_extract(launch_json,'$.trigger')='Scheduled'
+                              THEN json_extract(launch_json,'$.next') ELSE next_run_at END,
+             thread_id=CASE WHEN destination='new_thread' THEN thread_id ELSE COALESCE(thread_id,?) END
+             WHERE launch=? AND launch_state='admitted' AND launch_receipt IS NULL")
             .bind(serde_json::to_string(&(thread_id,&receipt.turn_id,&receipt.queued_message_id))?)
+            .bind(thread_id.as_str())
             .bind(&receipt.client_message_id).execute(&mut *conn).await?;
         if claimed.rows_affected() != 1 {
             return Err(JournalError::Migration(
@@ -7546,7 +7554,10 @@ pub(crate) async fn upsert_schedule_row(
             webhook_secret = excluded.webhook_secret,
             once_consumed = excluded.once_consumed,
             once_slot = excluded.once_slot,
-            next_run_at = excluded.next_run_at,
+            next_run_at = CASE WHEN launch_state='accepted'
+                AND json_extract(launch_json,'$.trigger')='Scheduled'
+                AND julianday(excluded.next_run_at)=julianday(json_extract(launch_json,'$.task.next_run_at'))
+                THEN next_run_at ELSE excluded.next_run_at END,
             updated_at = excluded.updated_at,
             tuning_json = excluded.tuning_json,
             webhook_filters = excluded.webhook_filters",
