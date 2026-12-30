@@ -23419,7 +23419,8 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   to the command that has its chord by now, and Settings says which. A chord that two commands have runs neither.
   Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
-  it is left. That question now covers everything of a started review that is not stored.
+  it is left. That question now covers everything of a started review that is not stored. A changed comment that
+  waits for storage is a draft of its own once another window has submitted or removed the comment it changed.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.

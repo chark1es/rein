@@ -168,6 +168,58 @@ describe("a started review", () => {
     ).toEqual(["Of the other window", "Refused at first"]);
   });
 
+  it("keeps a changed comment that waits when another window submits the old one", () => {
+    const pull = prKey(github, 21);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    act(() => void result.current.add(comment));
+    const id = result.current.review.comments[0]?.id ?? "";
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    act(() => void result.current.edit(id, "Said better", true));
+    full.mockRestore();
+    // The other window's review went to the forge as it was.
+    window.localStorage.setItem(REVIEWS_KEY, "{}");
+    window.dispatchEvent(new Event("pagehide"));
+    act(() => reloadReviews());
+    expect(result.current.review.comments).toEqual([{ ...comment, id, body: "Said better" }]);
+    // Sent as it is now, it goes like any other.
+    act(() => result.current.submitted(result.current.review));
+    expect(result.current.review.comments).toEqual([]);
+  });
+
+  it("of an account that left goes also when storage answers only at the second look", () => {
+    const { result } = renderHook(() => useDraftReview(prKey(github, 22), "acct_1"));
+    act(() => result.current.setSummary("Private words"));
+    const read = Storage.prototype.getItem;
+    let refusals = Number.POSITIVE_INFINITY;
+    const busy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      refusals -= 1;
+      if (refusals >= 0) throw new Error("the disk is busy");
+      return read.call(this, key);
+    });
+    act(() => reloadReviews());
+    refusals = 1;
+    act(() => forgetReviews("acct_1"));
+    busy.mockRestore();
+    window.dispatchEvent(new Event("pagehide"));
+    expect(window.localStorage.getItem(REVIEWS_KEY)).toBe("{}");
+  });
+
+  it("has nothing to lose after an account without one left, though storage is full", () => {
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    act(() => forgetReviews("acct_nobody"));
+    const leaving = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(leaving);
+    expect(leaving.defaultPrevented).toBe(false);
+    full.mockRestore();
+  });
+
   it("of an account that left goes once storage can be read, when it could not then", () => {
     const { result } = renderHook(() => useDraftReview(prKey(github, 7), "acct_1"));
     act(() => result.current.setSummary("Theirs"));
