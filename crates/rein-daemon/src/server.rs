@@ -5697,6 +5697,9 @@ pub(crate) async fn serve_all(
 }
 
 #[cfg(test)]
+pub(crate) use tests::disconnected_forge_write;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -8796,6 +8799,79 @@ mod tests {
             write_outbound(&mut sink, item, false, None).await.unwrap();
         }
         assert!(recording.sent.lock().unwrap().is_empty());
+    }
+
+    /// Let the mock forge end a local session at a specific request.
+    /// Closing the last sender proves the dispatch task has finished.
+    pub(crate) async fn disconnected_forge_write(
+        forge: Arc<ForgeService>,
+        body: ClientRequest,
+        on_first_merge: impl FnOnce(watch::Sender<()>),
+    ) {
+        let (_data, mut state, _) = replay_fixture().await;
+        state.forge = forge;
+        let (conn, mut rx) = replay_connection(&state, 4);
+        on_first_merge(conn.reads.generation.clone());
+        assert!(conn.after_saves(1, 1, body).is_none());
+        drop(conn);
+        assert!(
+            rx.recv().await.is_none(),
+            "the expired session received an answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_and_open_pr_keep_the_grant_but_lose_the_reply_on_disconnect() {
+        let (_data, mut state, thread_id) = replay_fixture().await;
+        let (_server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let open = ClientRequest::ForgeOpenPr {
+            thread_id: thread_id.clone(),
+            repo: Some(repo),
+            title: "Open".into(),
+            body: String::new(),
+            base: "main".into(),
+            draft: false,
+            long_push: true,
+            expect: None,
+        };
+        for body in [
+            ClientRequest::GitPush {
+                thread_id,
+                set_upstream: true,
+                long_push: true,
+                expect: None,
+            },
+            open.clone(),
+        ] {
+            let (mut conn, mut rx) = replay_connection(&state, 4);
+            let key = [62; 32];
+            state
+                .devices
+                .insert_scoped("publish", key, vec![body.required_scope()])
+                .unwrap();
+            conn.origin = SessionOrigin::secure(key);
+            let gate = reads::Gate::new(&conn, &body).unwrap();
+            gate.ready().await.unwrap();
+            checked_task(gate.work_permission(&body), async {
+                check_effect().unwrap();
+                conn.reads.cancel();
+                check_effect().unwrap();
+                assert!(gate.permission().unwrap().check().is_err());
+                assert!(gate.answer(1, "private".into()).await.is_err());
+                assert!(rx.try_recv().is_err());
+                state.devices.remove_key(&key).1.unwrap();
+                assert!(check_effect().is_err());
+            })
+            .await;
+        }
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let gate = reads::Gate::new(&conn, &open).unwrap();
+        let work = gate.work_permission(&open).unwrap();
+        conn.reads.cancel();
+        work.check().unwrap();
+        state.forge.remove_account("acct_pr").unwrap();
+        assert!(work.check().is_err());
     }
 
     #[tokio::test]
