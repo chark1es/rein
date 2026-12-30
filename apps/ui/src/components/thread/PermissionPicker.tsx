@@ -17,6 +17,7 @@ import { BusyIcon } from "@/components/common/BusyIcon";
 import { Menu, MenuContent, MenuNote, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import type { RuntimeMode } from "@/gen";
+import { focusBack } from "@/lib/focus";
 import { type ModeChoice, modeLabel } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
 
@@ -167,7 +168,7 @@ export function PermissionPicker({
         side={side}
         align={align}
         className="w-68"
-        {...(hiddenTrigger ? { finalFocus: () => focusedBefore.current } : {})}
+        {...(hiddenTrigger ? { finalFocus: () => focusBack(focusedBefore.current) } : {})}
       >
         <div className="grid gap-1.5 px-2 pt-1 pb-1.5">
           {/* One line either way, so the row under it stays put. */}

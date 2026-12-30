@@ -31,6 +31,7 @@ import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
 import { closeGroupDialog, useGroupDialog } from "@/features/threads/groupDialogs";
 import { askToRunSetup, useSetupAsked } from "@/features/worktrees/worktreeSetup";
 import { useIsPhone } from "@/hooks/use-media-query";
+import { focusOpener } from "@/lib/focus";
 import { ensureNamespaces, type Namespace } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { loadAhead } from "@/lib/platform/staleChunks";
@@ -451,7 +452,7 @@ export function returnFocusIfLost(opener: HTMLElement | null): number | undefine
   return window.setTimeout(() => {
     const active = document.activeElement;
     if (opener.isConnected && (!active || active === document.body)) {
-      opener.focus({ preventScroll: true });
+      focusOpener(opener);
     }
   });
 }

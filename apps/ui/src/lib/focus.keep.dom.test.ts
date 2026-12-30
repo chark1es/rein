@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { keepFocus } from "./focus";
+import { focusBack, focusOpener, keepFocus } from "./focus";
 
 let stop: () => void;
 beforeEach(() => {
@@ -244,5 +244,40 @@ describe("keepFocus and what the person did since", () => {
     get("panel").remove();
     await settle();
     expect(document.activeElement).toBe(document.body);
+  });
+});
+
+describe("a key held while the focus moves", () => {
+  it("presses nothing where the focus comes to, until it is pressed there", () => {
+    document.body.innerHTML = `<main><button type="button" id="close">Close</button><button type="button" id="approve">Approve</button><input id="field"></main>`;
+    const held = (el: Element, name = "Enter") =>
+      key("keydown", el, name, { repeat: true, cancelable: true });
+    get("close").focus();
+    // Held on one control it goes on there, as the browser has it.
+    expect(key("keydown", get("close"), "Enter", { cancelable: true })).toBe(true);
+    expect(held(get("close"))).toBe(true);
+    get("approve").focus();
+    expect(held(get("approve"))).toBe(false);
+    get("field").focus();
+    expect(held(get("field"))).toBe(false);
+    key("keyup", get("field"));
+    expect(key("keydown", get("approve"), "Enter", { cancelable: true })).toBe(true);
+  });
+});
+
+describe("giving the focus back", () => {
+  it("never gives it to a button: its place takes it", () => {
+    document.body.innerHTML = `<main><section id="card"><button type="button" id="approve">Approve</button></section><input id="field"><button type="button" id="open">Open</button></main>`;
+    expect(focusBack(get("approve"))).toBe(get("card"));
+    expect(document.activeElement).toBe(get("card"));
+    expect(focusBack(get("field"))).toBe(get("field"));
+    get("field").remove();
+    expect(focusBack(null)).toBeNull();
+    // A dialog's opener is a button as a rule. Only one in a request's card is an answer.
+    focusOpener(get("open"));
+    expect(document.activeElement).toBe(get("open"));
+    get("card").className = "q-ask";
+    focusOpener(get("approve"));
+    expect(document.activeElement).toBe(get("card"));
   });
 });
