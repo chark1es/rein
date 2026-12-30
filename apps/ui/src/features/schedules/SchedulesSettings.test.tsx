@@ -8,6 +8,7 @@ import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage
 import type {
   AcpAgent,
   HarnessModelCatalog,
+  HarnessVersionInfo,
   ResponseBody,
   ScheduleDraft,
   ScheduleRun,
@@ -776,6 +777,12 @@ describe("scheduled tasks settings", () => {
     });
 
     it("keeps what is written while a new task is created, and saves it to that task", async () => {
+      const claude = { harness: "claude_code", installed: "1.0.0", update_available: false };
+      resetHarnessStoreForTests({
+        rows: [claude as unknown as HarnessVersionInfo],
+        loaded: true,
+        agentsLoaded: true,
+      });
       const computer = await open([]);
       await press("New task");
       type("Task name", "Triage");
@@ -794,6 +801,7 @@ describe("scheduled tasks settings", () => {
       await press("Save task");
       expect(computer.tasks).toHaveLength(1);
       expect(computer.tasks[0]?.prompt).toBe("First, and more.");
+      resetHarnessStoreForTests();
     });
   });
 });

@@ -1278,7 +1278,7 @@ describe("the Issues page", () => {
     expect(screen.getByText("Also on Linux.")).toBeTruthy();
 
     refuse("forge_get_issue");
-    edit("Mine again");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText(/briefly unavailable/)).toBeTruthy();
     expect(screen.getByText("Also on Linux.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
