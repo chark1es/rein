@@ -806,7 +806,7 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
     let daemon = boot_in(dir).await;
     let mut client = Client::connect(&daemon).await;
     client.hello().await;
-    for speech_epoch in [Some(epoch), None] {
+    for (speech_epoch, hint) in [(Some(epoch), "Settings → Voice"), (None, "Update the app")] {
         let upload = client
             .upload("dictation.webm", Some("audio/webm"), &audio)
             .await;
@@ -821,8 +821,37 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
             .await
             .expect_err("a fresh choice is required");
         assert_eq!(error.code, ProtoErrorCode::Conflict);
-        assert!(error.hint.unwrap().contains("Settings → Voice"));
+        assert!(error.hint.unwrap().contains(hint));
     }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_selected_model_that_left_the_catalogue_keeps_the_recording_retryable() {
+    let dir = tempfile::tempdir().unwrap();
+    let speech = dir.path().join("local-speech");
+    std::fs::create_dir_all(&speech).unwrap();
+    std::fs::write(speech.join("settings.json"), r#"{"model":"retired"}"#).unwrap();
+    let daemon = boot_in(dir).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    // One 16 kHz mono PCM sample. Invalid audio would fail before model lookup.
+    let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\
+                \0\x7d\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    let upload = client.upload("speech.wav", Some("audio/wav"), wav).await;
+    let blob = client.commit(&upload, &content_hash(wav)).await.unwrap();
+    let error = client
+        .request(ClientRequest::TranscribeAudio {
+            speech_epoch: Some("local".into()),
+            local_only: true,
+            blob: blob.id,
+            path: None,
+        })
+        .await
+        .expect_err("the selected model disappeared");
+    assert_eq!(error.code, ProtoErrorCode::Conflict);
+    assert!(error.hint.unwrap().contains("Settings → Voice"));
     daemon.stop().await;
 }
 

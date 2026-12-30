@@ -27,9 +27,7 @@ pub const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Largest reply read from the provider.
 const REPLY_MAX_BYTES: usize = 256 * 1024;
 
-/// Longest transcript returned; five minutes of speech is far below it.
-/// Longest transcript returned. Five minutes of speech is a few thousand
-/// characters; the cap keeps a broken provider's reply inside one secure
+/// Longest transcript returned. The cap keeps a broken provider's reply inside one secure
 /// frame (`MAX_RESPONSE_BYTES`, about 504 KiB) even when every character is
 /// a JSON `\uXXXX` escape (6 bytes): 50 000 × 6 = 300 000 bytes.
 const TRANSCRIPT_MAX_CHARS: usize = 50_000;
@@ -89,10 +87,7 @@ impl DictationError {
                 ProtoErrorCode::Conflict,
                 "Choose a local speech model in Settings → Voice, then try again.",
             ),
-            Self::InvalidAudio(_) => (
-                ProtoErrorCode::InvalidRequest,
-                "Record again; recordings stop after five minutes.",
-            ),
+            Self::InvalidAudio(_) => (ProtoErrorCode::InvalidRequest, "Record again."),
             Self::Unauthorized => (
                 ProtoErrorCode::Unauthorized,
                 "Replace the API key for this text generator in Settings → Providers.",
@@ -773,10 +768,9 @@ mod tests {
             service.transcribe(&audio, "video/webm").await,
             Err(DictationError::Off)
         ));
-        assert!(matches!(
-            service.transcribe(&[], "video/webm").await,
-            Err(DictationError::InvalidAudio(_))
-        ));
+        let invalid = service.transcribe(&[], "video/webm").await.unwrap_err();
+        assert!(matches!(invalid, DictationError::InvalidAudio(_)));
+        assert_eq!(invalid.into_proto().hint.as_deref(), Some("Record again."));
         assert!(matches!(
             service.transcribe(&audio, "image/png").await,
             Err(DictationError::InvalidAudio(_))
