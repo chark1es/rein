@@ -901,10 +901,11 @@ function ThreadGitActions({
       ? confirmTarget.ahead
       : 0;
 
-  // Unlike Push, opening a PR on a new branch also commits the worktree.
+  // Unlike an action without a commit, opening a PR on a new branch also commits the worktree.
   // Count a partly staged file once, using the latest list while the question is open.
   let commitsFiles: string | null = null;
-  if (branchFrom && confirming?.action === "push" && !confirmMoved) {
+  const isCommitNew = confirming !== null && !CHAIN_STEPS[confirming.action].includes("commit");
+  if (branchFrom && isCommitNew && !confirmMoved) {
     const work = status ?? confirming.status;
     const lists = [work.staged, work.unstaged, work.untracked];
     if (lists.some((list) => list.truncated || list.count !== list.paths.length)) {
