@@ -74,6 +74,12 @@ export function trayHost(key: string): string | null {
   return end < 0 ? null : key.slice(key.indexOf(":") + 1, end);
 }
 
+/** The thread a tray is for; null for a next thread's. */
+export function trayThread(key: string): string | null {
+  if (!key.startsWith(THREAD_TRAY_PREFIX)) return null;
+  return key.slice(key.indexOf(TRAY_SEPARATOR) + 1);
+}
+
 /** An optimistic thread's tray stays in memory: its temporary id may be reused. */
 export function isPersistentTrayKey(key: string): boolean {
   if (!key.startsWith(THREAD_TRAY_PREFIX)) return true;

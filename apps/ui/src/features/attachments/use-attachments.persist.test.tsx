@@ -407,6 +407,9 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
       ofThread: () => null,
       ofComputer: () => front,
       ofClient: () => front,
+      front: () => front,
+      countOf: () => 0,
+      hasThread: () => false,
       remember: () => undefined,
     });
     const tray = newThreadTrayKey(kept.ownedHost("host_a", "machine:a"), "~/code");
@@ -418,14 +421,17 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
       view.rerender(<Probe tray={tray} />);
       act(() => void latest?.addFiles([new File(["def"], "later.txt", { type: "text/plain" })]));
       expect(await latest?.prepareSubmit({ signal: new AbortController().signal })).toBeNull();
+      // Nor what comes from outside the box, such as a capture.
+      const captured = new File(["ghi"], "capture.txt", { type: "text/plain" });
+      act(() => void hook.addAttachmentFiles(tray, [captured], clientNumbered(0) as never));
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(daemon.requests).toEqual([]);
-      expect(latest?.tasks).toHaveLength(2);
-      // The first one is back: both go to it.
+      expect(latest?.tasks).toHaveLength(3);
+      // The first one is back: all go to it.
       front = "machine:a";
       view.rerender(<Probe tray={tray} />);
       await waitFor(
-        () => expect(daemon.requests.filter(({ type }) => type === "begin_upload")).toHaveLength(2),
+        () => expect(daemon.requests.filter(({ type }) => type === "begin_upload")).toHaveLength(3),
         SLOW,
       );
     } finally {

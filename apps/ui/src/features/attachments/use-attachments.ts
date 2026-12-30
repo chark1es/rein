@@ -9,7 +9,7 @@ import {
   onThreadDraftMoved,
 } from "@/lib/drafts";
 import { formatNumber, i18n } from "@/lib/i18n";
-import { mayGoTo } from "@/lib/keptHost";
+import { hasThread, mayGoTo } from "@/lib/keptHost";
 import { holdBusy } from "@/lib/platform/otaSafeApply";
 import { onSpareBytesForgotten } from "@/lib/spareBytes";
 import { clientMachineKey, getClient, machineRef } from "@/lib/store/appStore";
@@ -23,7 +23,6 @@ import {
   base64ToBytes,
   bytesToBase64,
   createAttachmentStore,
-  isNewThreadTrayKey,
   isPersistentTrayKey,
   MAX_STORED_FILE_BYTES,
   provideLiveTrays,
@@ -31,6 +30,7 @@ import {
   type StoredAttachment,
   threadTrayKey,
   trayHost,
+  trayThread,
 } from "./persistence";
 import { pickWithDesktop } from "./picker";
 import {
@@ -379,11 +379,11 @@ export function whenAttachmentKept(itemKey: string): Promise<void> {
  */
 function mayUpload(trayKey: string | null, client: ReinClient): boolean {
   const host = trayKey === null ? null : trayHost(trayKey);
-  if (trayKey === null || host === null) return true;
+  if (trayKey === null || host === null || mayGoTo(host, client)) return true;
   // A daemon that says nothing of itself gets a new name with each hello. A thread
-  // that is still listed is its own all the same.
-  if (host.includes("@@once:") && !isNewThreadTrayKey(trayKey)) return true;
-  return mayGoTo(host, client);
+  // that it listed since is its own all the same.
+  const thread = trayThread(trayKey);
+  return host.includes("@@once:") && thread !== null && hasThread(client, thread);
 }
 
 function trayOf(task: DraftTask): string | null {
@@ -580,6 +580,8 @@ function uploaderFor(
   file: File,
   client: ReinClient,
   onReadied: (ready: File) => void,
+  /** Whether the task's draft is for the computer behind a connection. */
+  mayGo: (client: ReinClient) => boolean,
 ): AttachmentUploader {
   const prepare = imagePreparation(file);
   return new AttachmentUploader(
@@ -591,6 +593,7 @@ function uploaderFor(
         if (ready !== file) onReadied(ready);
         return ready;
       }),
+    mayGo,
   );
 }
 
@@ -601,11 +604,16 @@ function uploaderFor(
 function startWaiting(task: DraftTask, client: ReinClient = getClient()): void {
   const given = task.waitsOn;
   // It goes on waiting: this computer is not the one its draft is for.
-  if (given && !mayUpload(trayOf(task), client)) return;
-  if (given) {
+  if (!mayUpload(trayOf(task), client)) return;
+  if (given || task.uploader.held) {
     delete task.waitsOn;
     if (client !== given) {
-      task.uploader = uploaderFor(task.file, client, (ready) => takeReadied(task, ready));
+      task.uploader = uploaderFor(
+        task.file,
+        client,
+        (ready) => takeReadied(task, ready),
+        (to) => mayUpload(trayOf(task), to),
+      );
       watchUpload(task);
       // A new array for the tray, so a mounted composer follows the new upload.
       const tray = trayOf(task);
@@ -626,7 +634,12 @@ function uploadTask(
   const task: DraftTask = {
     key: key ?? newItemKey("att"),
     file,
-    uploader: uploaderFor(file, client, (ready) => takeReadied(task, ready)),
+    uploader: uploaderFor(
+      file,
+      client,
+      (ready) => takeReadied(task, ready),
+      (to) => mayUpload(trayOf(task), to),
+    ),
     previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
     invalid: validateFile(file),
     ...(data !== undefined ? { data } : {}),
@@ -736,7 +749,7 @@ async function uploadAgain(task: DraftTask, client: ReinClient): Promise<boolean
   if (!file) return false;
   delete task.restored;
   task.file = file;
-  task.uploader = new AttachmentUploader(client, file);
+  task.uploader = new AttachmentUploader(client, file, null, (to) => mayUpload(trayOf(task), to));
   watchUpload(task);
   // A new array for the tray, so a mounted composer follows the new upload.
   const tray = trayOf(task);
@@ -765,11 +778,11 @@ function isUploading(task: DraftTask): boolean {
 }
 
 /** Resolves when one of the uploads ends (done, failed or removed), or `signal` aborts. */
-function oneSettled(tasks: DraftTask[], signal: AbortSignal): Promise<void> {
+function oneSettled(tasks: DraftTask[], signal: AbortSignal, isOwn: () => boolean): Promise<void> {
   return new Promise((resolve) => {
     const offs = tasks.map((task) =>
       task.uploader.subscribe(() => {
-        if (!isUploading(task)) settle();
+        if (!isUploading(task) || !isOwn()) settle();
       }),
     );
     const settle = () => {
@@ -823,8 +836,8 @@ export async function prepareSubmission(
       const uploading = tasks.filter(isUploading);
       // A failure ends the wait at once: the tray says what to do about it.
       if (uploading.length === 0 || !tasks.every((task) => ready(task) || isUploading(task))) break;
-      await oneSettled(uploading, signal);
-      if (signal.aborted) return null;
+      await oneSettled(uploading, signal, () => mayUpload(trayKey, client));
+      if (signal.aborted || !mayUpload(trayKey, client)) return null;
     }
   }
   if (!captured().every(ready)) return null;
@@ -905,12 +918,15 @@ export function addAttachmentFiles(
     uploadTask(file, undefined, undefined, client),
   );
   if (accepted.length === 0) return [];
+  // In the tray first: that says which computer each may go to.
+  putTray(trayKey, [...current, ...accepted]);
+  const isOwn = mayUpload(trayKey, client);
   for (const task of accepted) {
     if (task.invalid) continue;
-    void task.uploader.start();
+    if (isOwn) void task.uploader.start();
+    else task.waitsOn = client;
     keepBytes(task);
   }
-  putTray(trayKey, [...current, ...accepted]);
   schedulePersist(trayKey);
   notifyTrays();
   return accepted.map((task) => task.key);

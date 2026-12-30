@@ -31,6 +31,7 @@ export {
   type StoredTray,
   threadTrayKey,
   trayHost,
+  trayThread,
 } from "./trayIndex";
 
 /**
