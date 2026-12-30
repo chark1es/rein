@@ -22924,9 +22924,9 @@ cannot show a completed question the program is still waiting on.
   unfinished tail. It translates their snapshot ordinals back to the original ones. With a
   viewer that cannot name its replies, the single-owner rule still applies. Match each reply
   to one delivered question or palette slot for that viewer, then use the shared answer record
-  to suppress duplicates even after the owner leaves. Keep one alternative answer of at most
-  4 KiB per terminal. On ownership change, wake the writer to recheck that viewer, its grant and
-  the answer record before writing the alternative.
+  to suppress duplicates even after the owner leaves. Keep alternatives for up to 16 distinct
+  queries for five seconds, at most 4 KiB total per terminal. On ownership change, wake the writer
+  to recheck age, viewer, grant and answer record before writing each alternative.
 
 ### Consequences
 
