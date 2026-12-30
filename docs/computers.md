@@ -63,7 +63,9 @@ under its name. Two things can be done with each:
   larger conversation is exported in rein on the computer itself.
 - **Try again** reads the conversation once more, for example after the file was repaired. If that works,
   it is back in the thread list and can be read at once. It works normally after the next start of rein
-  on that computer: until then nothing in it runs or is sent. If it does not work, nothing changes.
+  on that computer: until then nothing in it runs or is sent, and a line over its message box says so in
+  the app that repaired it. **Open** in the list shows it, also a subagent's, which the thread list does not
+  have. If it does not work, nothing changes.
 
 rein also tries again by itself each time it starts. It never deletes such a conversation, and does not offer
 to. Only this computer's own app and devices with full access to it see the line. Guests never do.
