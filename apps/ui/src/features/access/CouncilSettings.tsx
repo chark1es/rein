@@ -7,13 +7,15 @@
  * has since gone never stands in the way. The computer's generators, agents
  * and models are read only while the panel is being edited.
  */
+
 import { PlusIcon, XIcon } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { Tip } from "@/components/ui/tooltip";
 import { type HarnessStore, useHarnessStoreOf } from "@/features/harnesses/harnessStore";
 import { ModelField, type RemoteModels } from "@/features/models/ModelField";
 import { useComputerClient } from "@/features/settingsScope/perComputer";
@@ -509,7 +511,7 @@ function PanelEditor({
             if (!blocked) void onSave(reviewers);
           }}
         >
-          {saving ? t("common:saving") : t("common:save")}
+          <SwapLabel labels={[t("common:save"), t("common:saving")]} on={saving} />
         </button>
       </div>
     </>
@@ -605,16 +607,17 @@ function SeatRow({
             onChange={(model) => onChange({ ...reviewer, model })}
           />
         ) : null}
-        <button
-          type="button"
-          className="q-ibtn"
-          disabled={disabled}
-          title={t("access.council.removeSeat", { number: seat })}
-          aria-label={t("access.council.removeSeat", { number: seat })}
-          onClick={onRemove}
-        >
-          <XIcon className="q-icon" aria-hidden />
-        </button>
+        <Tip label={t("access.council.removeSeat", { number: seat })}>
+          <button
+            type="button"
+            className="q-ibtn"
+            disabled={disabled}
+            aria-label={t("access.council.removeSeat", { number: seat })}
+            onClick={onRemove}
+          >
+            <XIcon className="q-icon" aria-hidden />
+          </button>
+        </Tip>
       </div>
     </div>
   );

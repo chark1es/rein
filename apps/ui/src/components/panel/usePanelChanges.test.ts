@@ -29,6 +29,7 @@ vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   frontMachine: () => "A",
   machineRef: () => ({ machine: "A", client: { request: vi.fn() } }),
+  onConnectionReady: () => () => undefined,
   pushToast: vi.fn(),
 }));
 
@@ -40,6 +41,8 @@ vi.mock("@/features/changes/store", () => ({
   loadTurnChanges: vi.fn(async () => ({ turn_id: "turn_b", files: [] })),
   revertFiles: vi.fn(),
   revertFile: vi.fn(),
+  takeChangesTurn: () => null,
+  waitingChangesTurn: () => null,
 }));
 
 describe("usePanelChanges", () => {

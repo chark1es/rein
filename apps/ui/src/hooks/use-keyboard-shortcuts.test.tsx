@@ -488,6 +488,57 @@ describe("flow commands (ADR-110)", () => {
   });
 });
 
+describe("a held shortcut", () => {
+  const press = (init: KeyboardEventInit) => fireEvent.keyDown(window, init);
+  const layoutNow = () => getState().ui.layout;
+
+  beforeEach(() => {
+    const threads = ["a1", "a2", "a3", "a4"].map((id, index) =>
+      row(id, { created_at: new Date(Date.UTC(2026, 0, 1, 10, 10 - index)).toISOString() }),
+    );
+    store.setState({
+      ...getState(),
+      threads: Object.fromEntries(threads.map((item) => [item.thread_id, item])),
+      ui: {
+        ...getState().ui,
+        route: { kind: "thread", threadId: "a1" },
+        selectedThreadId: "a1",
+        query: "",
+        paletteOpen: false,
+      },
+    });
+    render(<Shortcuts />);
+  });
+
+  it.each([
+    [
+      "the palette",
+      { key: "k", code: "KeyK", ctrlKey: true },
+      () => getState().ui.paletteOpen as unknown,
+    ],
+    ["the sidebar", { key: "b", code: "KeyB", ctrlKey: true }, () => layoutNow().sidebarOpen],
+    [
+      "a settle",
+      { key: "S", code: "KeyS", ctrlKey: true, shiftKey: true },
+      () => getState().pendingActions,
+    ],
+  ])("runs %s once and keeps its repeats from the page", (_label, chord, read) => {
+    press(chord);
+    const after = read();
+    // Consumed, so the browser does nothing with them either.
+    expect(press({ ...chord, repeat: true })).toBe(false);
+    expect(press({ ...chord, repeat: true })).toBe(false);
+    expect(read()).toBe(after);
+  });
+
+  it("still steps through the threads", () => {
+    const next = { key: "ArrowDown", code: "ArrowDown", ctrlKey: true, altKey: true };
+    press(next);
+    press({ ...next, repeat: true });
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "a3" });
+  });
+});
+
 describe("the appearance reset chord (ADR-150)", () => {
   it("brings Quiet back and turns custom CSS off from inside a text field", async () => {
     const appearance = await import("@/lib/theme/appearance");

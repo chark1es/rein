@@ -158,6 +158,66 @@ describe("ThreadCite", () => {
     expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
   });
 
+  describe("while something scrolls", () => {
+    /** Lets the action's frame run. */
+    const frame = () =>
+      act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+    const at = (top: number) => {
+      const box = { left: 10, top, right: 90, bottom: top + 16, width: 80, height: 16 } as DOMRect;
+      Range.prototype.getClientRects = () => [box] as unknown as DOMRectList;
+      Range.prototype.getBoundingClientRect = () => box;
+    };
+    const quote = () => screen.queryByRole("button", { name: "Quote in composer" });
+
+    beforeEach(() => {
+      pane.getBoundingClientRect = () => ({ top: 0, bottom: 400 }) as DOMRect;
+    });
+
+    it("stays for a tool's output that scrolls beside the selection", async () => {
+      const well = document.createElement("div");
+      pane.append(well);
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      select("reply", 4, 18);
+      await screen.findByRole("button", { name: "Quote in composer" });
+      const top = quote()?.style.top;
+      fireEvent.scroll(well);
+      await frame();
+      expect(quote()?.style.top).toBe(top);
+    });
+
+    it("goes with its words, out of the view and back into it", async () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      select("reply", 4, 18);
+      await screen.findByRole("button", { name: "Quote in composer" });
+      const top = Number.parseFloat(quote()?.style.top ?? "");
+      at(120);
+      fireEvent.scroll(pane);
+      await frame();
+      expect(Number.parseFloat(quote()?.style.top ?? "")).toBe(top + 100);
+      at(-60);
+      fireEvent.scroll(pane);
+      await frame();
+      expect(quote()).toBeNull();
+      at(20);
+      fireEvent.scroll(pane);
+      await frame();
+      expect(quote()).toBeTruthy();
+    });
+
+    it("does not come back after Escape", async () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      select("reply", 4, 18);
+      fireEvent.keyDown(await screen.findByRole("button", { name: "Quote in composer" }), {
+        key: "Escape",
+      });
+      fireEvent.scroll(pane);
+      await frame();
+      expect(quote()).toBeNull();
+    });
+  });
+
   /** A finger's long-press selection: no mouseup, only selection changes. */
   function touchSelect(id: string, start: number, end: number): void {
     document.dispatchEvent(

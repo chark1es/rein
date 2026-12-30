@@ -86,6 +86,9 @@
     "open": "開く"
   },
   "mcp": {
+    "later": "あとで",
+    "approvalArrived": "共有ツールの承認: {{machine}} が {{tool}} の実行を求めています",
+    "approvalsAway_other": "ツールの承認待ちが {{count, number}} 件",
     "saveFailed": "{{name}} を保存できませんでした。",
     "nothingChanged": "このマシンでは何も変更されていません。",
     "removeFailed": "{{name}} を削除できませんでした。",
@@ -720,6 +723,10 @@
   },
   "composerToasts": {
     "steerFallback": "エージェントがステアを拒否したため、キューの先頭に追加しました",
+    "steerOver": {
+      "title": "ステア先のターンは終了しました。",
+      "description": "メッセージはスレッドに「未送信」として残ります。再試行すると新しいメッセージとして送信されます。"
+    },
     "unrecorded": {
       "title": "配信されましたが、このスレッドに記録できませんでした。",
       "description": "{{host}} はメッセージを受け取りましたが、トランスクリプトの行がありません。",

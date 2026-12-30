@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import type { ForgeReviewer } from "@/gen";
+import { ActButton, SwapLabel } from "../SwapLabel";
 import { errorText } from "./usePrDiscussion";
 import "./discussion.css";
 
@@ -196,18 +197,18 @@ function PickerBody({
         </p>
       ) : null}
       <div className="q-cmt-a">
-        <button
-          type="button"
+        <ActButton
           className="q-btn primary"
-          disabled={busy || toggled.size === 0}
+          busy={busy}
+          disabled={toggled.size === 0}
           aria-describedby={error ? errorId : undefined}
           onClick={() => void submit()}
         >
-          {busy ? t("discussion.saving") : t("common:save")}
-        </button>
-        <button type="button" className="q-btn ghost" disabled={busy} onClick={onClose}>
+          <SwapLabel on={busy ? 1 : 0} labels={[t("common:save"), t("discussion.saving")]} />
+        </ActButton>
+        <ActButton className="q-btn ghost" disabled={busy} onClick={onClose}>
           {t("common:cancel")}
-        </button>
+        </ActButton>
       </div>
     </>
   );

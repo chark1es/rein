@@ -1,11 +1,12 @@
 import { CaseSensitiveIcon, RegexIcon, SearchIcon } from "lucide-react";
-import { type CSSProperties, useEffect, useMemo, useRef } from "react";
+import { type CSSProperties, memo, useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 
 import { Tip } from "@/components/ui/tooltip";
 import type { FsSearchMatch } from "@/gen";
 import { formatNumber } from "@/lib/i18n";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { cn } from "@/lib/utils";
 import type { SearchState } from "./useIdeSession";
 
@@ -49,10 +50,100 @@ function StatusText({ text, style }: { text: string; style?: CSSProperties }) {
   );
 }
 
+/**
+ * The matches by file. Memoised: up to 500 rows sit beside an editor whose
+ * every keystroke draws the pane again.
+ */
+const SearchResults = memo(function SearchResults({
+  results,
+  onOpen,
+}: {
+  results: FsSearchMatch[];
+  /** Keep it stable, or the memo is for nothing. */
+  onOpen: (path: string, line: number) => void;
+}) {
+  const groups = useMemo(() => group(results), [results]);
+  return (
+    <>
+      {groups.map((group) => (
+        <div key={group.path} style={{ borderBottom: "1px solid var(--line)" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              height: 28,
+              padding: "0 12px",
+              background: "var(--bg-sunk)",
+            }}
+          >
+            <span
+              className="q-mono"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                fontSize: 12,
+                color: "var(--fg-2)",
+              }}
+            >
+              {group.path}
+            </span>
+            <span className="q-num q-faint" style={{ fontSize: 12 }}>
+              {formatNumber(group.matches.length)}
+            </span>
+          </div>
+          <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
+            {group.matches.map((match) => (
+              <li key={`${match.line_number}-${match.column}`}>
+                <button
+                  type="button"
+                  onClick={() => onOpen(match.path, match.line_number)}
+                  style={{
+                    display: "flex",
+                    width: "100%",
+                    alignItems: "baseline",
+                    gap: 8,
+                    padding: "3px 12px",
+                    textAlign: "left",
+                  }}
+                  className="q-hover-row"
+                >
+                  <span
+                    className="q-mono q-faint"
+                    style={{ width: 32, flex: "none", textAlign: "right", fontSize: 12 }}
+                  >
+                    {formatNumber(match.line_number, { useGrouping: false })}
+                  </span>
+                  <span
+                    className="q-mono"
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      fontSize: 12,
+                      color: "var(--fg-2)",
+                    }}
+                  >
+                    {match.preview}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </>
+  );
+});
+
 export function SearchPanel({ search, onQuery, onOption, onRun, onOpen }: SearchPanelProps) {
   const { t } = useTranslation("ide");
   const input = useRef<HTMLInputElement | null>(null);
-  const groups = useMemo(() => group(search.results), [search.results]);
 
   useEffect(() => {
     input.current?.focus();
@@ -79,6 +170,8 @@ export function SearchPanel({ search, onQuery, onOption, onRun, onOpen }: Search
             value={search.query}
             onChange={(event) => onQuery(event.target.value)}
             onKeyDown={(event) => {
+              // The Enter that confirms a Japanese or Chinese word is not a search.
+              if (isImeKey(event)) return;
               if (event.key === "Enter") onRun();
               if (event.key === "Escape") onQuery("");
             }}
@@ -146,7 +239,6 @@ export function SearchPanel({ search, onQuery, onOption, onRun, onOpen }: Search
               padding: "0 6px",
               fontSize: 12,
               color: "var(--fg)",
-              outline: 0,
             }}
           />
           <button
@@ -168,7 +260,7 @@ export function SearchPanel({ search, onQuery, onOption, onRun, onOpen }: Search
       ) : null}
 
       <div className="q-scroll">
-        {groups.length === 0 && !search.running ? (
+        {search.results.length === 0 && !search.running ? (
           <p
             className="q-faint"
             style={{ margin: 0, padding: 16, fontSize: 12, lineHeight: "18px" }}
@@ -176,78 +268,7 @@ export function SearchPanel({ search, onQuery, onOption, onRun, onOpen }: Search
             {search.searchId ? t("search.noMatches") : t("search.intro")}
           </p>
         ) : null}
-        {groups.map((group) => (
-          <div key={group.path} style={{ borderBottom: "1px solid var(--line)" }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                height: 28,
-                padding: "0 12px",
-                background: "var(--bg-sunk)",
-              }}
-            >
-              <span
-                className="q-mono"
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  fontSize: 12,
-                  color: "var(--fg-2)",
-                }}
-              >
-                {group.path}
-              </span>
-              <span className="q-num q-faint" style={{ fontSize: 12 }}>
-                {formatNumber(group.matches.length)}
-              </span>
-            </div>
-            <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
-              {group.matches.map((match) => (
-                <li key={`${match.line_number}-${match.column}`}>
-                  <button
-                    type="button"
-                    onClick={() => onOpen(match.path, match.line_number)}
-                    style={{
-                      display: "flex",
-                      width: "100%",
-                      alignItems: "baseline",
-                      gap: 8,
-                      padding: "3px 12px",
-                      textAlign: "left",
-                    }}
-                    className="q-hover-row"
-                  >
-                    <span
-                      className="q-mono q-faint"
-                      style={{ width: 32, flex: "none", textAlign: "right", fontSize: 12 }}
-                    >
-                      {formatNumber(match.line_number, { useGrouping: false })}
-                    </span>
-                    <span
-                      className="q-mono"
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                        fontSize: 12,
-                        color: "var(--fg-2)",
-                      }}
-                    >
-                      {match.preview}
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ))}
+        <SearchResults results={search.results} onOpen={onOpen} />
       </div>
 
       <div

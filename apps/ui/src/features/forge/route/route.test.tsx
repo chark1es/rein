@@ -229,11 +229,9 @@ function Harness({ access }: { access: Access }) {
   return (
     <>
       <p data-testid="route">{`${route.name}|${route.away}|${accountId}`}</p>
-      <RoutePicker route={route} repo={repo} onChosen={() => {}} />
+      <RoutePicker route={route} repo={repo} />
       <AccountPicker route={route} repo={repo} />
-      {route.offers.length > 0 ? (
-        <RouteOffer route={route} repo={repo} onChosen={() => {}} />
-      ) : null}
+      {route.offers.length > 0 ? <RouteOffer route={route} repo={repo} /> : null}
       <RouteNote route={route} />
     </>
   );

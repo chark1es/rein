@@ -1,6 +1,7 @@
 import { ChevronDownIcon, ClockIcon } from "lucide-react";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 
 import {
   Menu,
@@ -114,7 +115,10 @@ export function AutoResumeCards({
                 disabled={state !== undefined}
                 onClick={() => void cancelResume(schedule.thread_id)}
               >
-                {state === "cancel" ? t("resume.cancelling") : t("resume.cancel")}
+                <SwapLabel
+                  labels={[t("resume.cancel"), t("resume.cancelling")]}
+                  on={state === "cancel"}
+                />
               </button>
               <button
                 type="button"
@@ -122,7 +126,10 @@ export function AutoResumeCards({
                 disabled={state !== undefined}
                 onClick={() => void resumeNow(schedule.thread_id)}
               >
-                {state === "resume" ? t("resume.resuming") : t("resume.resumeNow")}
+                <SwapLabel
+                  labels={[t("resume.resumeNow"), t("resume.resuming")]}
+                  on={state === "resume"}
+                />
               </button>
             </div>
           </div>

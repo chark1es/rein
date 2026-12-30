@@ -147,13 +147,29 @@ function placeKey({ threadId, path, scope }: ReviewPlace): string {
   return JSON.stringify([threadId, path, scope]);
 }
 
-/** The comment being written on one diff, and how to change it. */
+/** The comment being written on one diff, as it is now. */
+export function readReviewDraft(place: ReviewPlace): ReviewDraft | null {
+  return drafts.get(placeKey(place)) ?? null;
+}
+
+/** The text of the comment being written, for the box it is typed in alone. */
+export function useReviewDraftText(place: ReviewPlace): string {
+  const key = placeKey(place);
+  const read = () => drafts.get(key)?.text ?? "";
+  return useSyncExternalStore(subscribeReviewComments, read, read);
+}
+
+/**
+ * The lines the comment being written on one diff is about, and how to change
+ * the comment. Not its text: a letter typed must not draw the whole diff again
+ * (`useReviewDraftText`).
+ */
 export function useReviewDraft(
   place: ReviewPlace,
-): [ReviewDraft | null, (change: (draft: ReviewDraft | null) => ReviewDraft | null) => void] {
+): [ReviewQuote | null, (change: (draft: ReviewDraft | null) => ReviewDraft | null) => void] {
   const key = placeKey(place);
-  const read = () => drafts.get(key) ?? null;
-  const draft = useSyncExternalStore(subscribeReviewComments, read, read);
+  const read = () => drafts.get(key)?.quote ?? null;
+  const quote = useSyncExternalStore(subscribeReviewComments, read, read);
   const change = useCallback(
     (next: (draft: ReviewDraft | null) => ReviewDraft | null) => {
       const before = drafts.get(key) ?? null;
@@ -165,15 +181,15 @@ export function useReviewDraft(
     },
     [key],
   );
-  return [draft, change];
+  return [quote, change];
 }
 
-/** The text of each saved comment open for editing, by the comment's id. */
-export function useReviewEdits(): Readonly<Record<string, string>> {
+/** The text of a saved comment open for editing, or undefined while it is not. */
+export function useReviewEdit(id: string): string | undefined {
   return useSyncExternalStore(
     subscribeReviewComments,
-    () => edits,
-    () => NO_EDITS,
+    () => edits[id],
+    () => undefined,
   );
 }
 

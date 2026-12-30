@@ -7,13 +7,13 @@ import { MAX_ATTACHMENT_BYTES } from "./chunker";
 import { decodeFrame } from "./frames";
 import {
   AttachmentUploader,
-  UploadWindow,
   createUploadSnapshot,
   describeUploadFailure,
   formatBytes,
   reduceUpload,
   toAttachment,
   type UploadSnapshot,
+  UploadWindow,
   validateFile,
 } from "./upload";
 
@@ -289,6 +289,29 @@ describe("an upload holds off an automatic interface switch (WP39)", () => {
     return { Uploader, isBusy: safeApply.isBusy };
   }
 
+  it("asks for its computer's connection while it runs, and only then (ADR-297)", async () => {
+    const { Uploader } = await freshModules();
+    const { client, releaseBegin } = fakeDaemon(async () => ({
+      type: "upload_committed",
+      blob: blob({ name: "note.txt", size: 5 }),
+    }));
+    let users = 0;
+    Object.assign(client, {
+      needLink: () => {
+        users += 1;
+        return () => {
+          users -= 1;
+        };
+      },
+    });
+    const run = new Uploader(client, new File(["hello"], "note.txt")).start();
+    await vi.waitFor(() => expect(client.request).toHaveBeenCalled());
+    expect(users).toBe(1);
+    releaseBegin();
+    await run;
+    expect(users).toBe(0);
+  });
+
   it("is busy while it runs and lets go once it commits", async () => {
     const { Uploader, isBusy } = await freshModules();
     const { client, releaseBegin } = fakeDaemon(async () => ({
@@ -405,36 +428,35 @@ describe("an upload cut by a dropped connection", () => {
     { rate: 125, rtt: 50, minimum: 0.85 }, // 1 Mbit/s
     { rate: 625, rtt: 600, minimum: 0.7 }, // 5 Mbit/s
     { rate: 8, rtt: 1_500, minimum: 0.7 }, // 64 kbit/s
-  ])("accounts for serialized writes at $rate bytes/ms and $rtt ms RTT", async ({
-    rate,
-    rtt,
-    minimum,
-  }) => {
-    let now = 0;
-    let wire = 0;
-    let sent = 0;
-    let peak = 0;
-    const size = 32 * 1024;
-    const count = 160;
-    const acks: { at: number; release: (bytes: number) => void }[] = [];
-    const window = new UploadWindow(flakyDaemon([], size, rtt).client, () => now);
-    const send = (release: (bytes: number) => void) => {
-      wire = Math.max(wire, now) + size / rate;
-      acks.push({ at: wire + rtt, release });
-      peak = Math.max(peak, acks.length);
-      if (++sent < count) window.add(send, size);
-    };
-    window.add(send, size);
-    for (let i = 0; i < count; i++) {
-      await Promise.resolve();
-      const ack = acks.shift();
-      if (!ack) throw new Error("upload stopped");
-      now = ack.at;
-      ack.release(size);
-    }
-    expect((count * size) / (now * rate)).toBeGreaterThan(minimum);
-    expect(peak).toBeLessThanOrEqual(rate === 8 ? 1 : 16);
-  });
+  ])(
+    "accounts for serialized writes at $rate bytes/ms and $rtt ms RTT",
+    async ({ rate, rtt, minimum }) => {
+      let now = 0;
+      let wire = 0;
+      let sent = 0;
+      let peak = 0;
+      const size = 32 * 1024;
+      const count = 160;
+      const acks: { at: number; release: (bytes: number) => void }[] = [];
+      const window = new UploadWindow(flakyDaemon([], size, rtt).client, () => now);
+      const send = (release: (bytes: number) => void) => {
+        wire = Math.max(wire, now) + size / rate;
+        acks.push({ at: wire + rtt, release });
+        peak = Math.max(peak, acks.length);
+        if (++sent < count) window.add(send, size);
+      };
+      window.add(send, size);
+      for (let i = 0; i < count; i++) {
+        await Promise.resolve();
+        const ack = acks.shift();
+        if (!ack) throw new Error("upload stopped");
+        now = ack.at;
+        ack.release(size);
+      }
+      expect((count * size) / (now * rate)).toBeGreaterThan(minimum);
+      expect(peak).toBeLessThanOrEqual(rate === 8 ? 1 : 16);
+    },
+  );
 
   it("shares one upload window and leaves control requests ahead of queued files", async () => {
     let listener: (data: ArrayBuffer) => void = () => undefined;
@@ -466,8 +488,10 @@ describe("an upload cut by a dropped connection", () => {
         return { type: "ack" };
       },
     } as unknown as ConstructorParameters<typeof AttachmentUploader>[0];
-    const uploads = Array.from({ length: 10 }, (_, index) =>
-      new AttachmentUploader(client, new File([new Uint8Array(8 * 32768)], String(index))),
+    const uploads = Array.from(
+      { length: 10 },
+      (_, index) =>
+        new AttachmentUploader(client, new File([new Uint8Array(8 * 32768)], String(index))),
     );
     const results = uploads.map((upload) => upload.start());
     await vi.waitFor(() => expect(streams).toBe(10));

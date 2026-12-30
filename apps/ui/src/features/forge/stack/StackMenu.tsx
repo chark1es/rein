@@ -26,12 +26,15 @@ import { useStack } from "./useStack";
 export function StackMenu({
   summary,
   accountId,
+  allow,
   onOpenPr,
   onChanged,
 }: {
   summary: ForgePrSummary;
   /** The account the page reads this repository with. */
   accountId: string | null;
+  /** Asked when a change is sent: whether the page has read what it is about. */
+  allow?: () => boolean;
   onOpenPr: (number: number) => void;
   /** Layers were rebased or merged, this one perhaps among them. */
   onChanged: () => void;
@@ -75,6 +78,7 @@ export function StackMenu({
           stack={asked.stack}
           number={number}
           accountId={accountId}
+          {...(allow ? { allow } : {})}
           onOpenChange={setAsking}
           onSettled={() => {
             reload();

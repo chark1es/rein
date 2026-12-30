@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { TwoStepNote, useTwoStep } from "@/components/common/twoStep";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import { blockReason, forgeLabel, mergeBlock, mergeMethodLabel } from "@/features/forge/store";
 import type {
   ForgeActionBlock,
@@ -60,6 +61,7 @@ export function PrActionsPanel({
   actions,
   checks,
   error,
+  settling = false,
   moved,
   doubt,
   acting,
@@ -72,6 +74,8 @@ export function PrActionsPanel({
   actions: ForgePrActions | null;
   checks: ForgeChecks | null;
   error: string | null;
+  /** The page is on its way to newer commits: the buttons stay, and wait. */
+  settling?: boolean;
   /** The pull request has commits this page does not show. */
   moved: boolean;
   /** An action may have changed the pull request, and it was not read since. */
@@ -135,7 +139,7 @@ export function PrActionsPanel({
     );
   }
 
-  const busy = acting !== null;
+  const busy = settling || acting !== null;
   const cancel = (
     <button type="button" className="q-btn ghost" {...step.cancel}>
       {t("common:cancel")}
@@ -147,15 +151,15 @@ export function PrActionsPanel({
     words: [idle: string, working: string],
   ): ReactNode =>
     support.block === "not_applicable" ? null : (
-      <button
-        type="button"
+      <ActButton
         className="q-btn secondary"
+        busy={acting === actingName(action)}
         disabled={busy || !support.available}
         aria-describedby={support.available ? undefined : why}
         onClick={() => onAct(action)}
       >
-        {acting === actingName(action) ? words[1] : words[0]}
-      </button>
+        <SwapLabel on={acting === actingName(action) ? 1 : 0} labels={words} />
+      </ActButton>
     );
 
   const canMerge = block !== "not_applicable";
@@ -176,21 +180,22 @@ export function PrActionsPanel({
             />
           ) : null}
           <div className="q-pr-act-row">
-            <button
-              type="button"
+            <ActButton
               className="q-btn primary"
+              busy={acting === "merge"}
               disabled={busy || block !== null || !method}
               {...step.button("merge", () => method && onAct({ type: "merge", method }))}
               {...(block === null ? {} : { "aria-describedby": why })}
             >
-              {acting === "merge"
-                ? t("actions.merging")
-                : step.armed === "merge"
-                  ? t("actions.confirmMerge")
-                  : method
-                    ? mergeMethodLabel(method)
-                    : t("side.merge")}
-            </button>
+              <SwapLabel
+                on={acting === "merge" ? 2 : step.armed === "merge" ? 1 : 0}
+                labels={[
+                  method ? mergeMethodLabel(method) : t("side.merge"),
+                  t("actions.confirmMerge"),
+                  t("actions.merging"),
+                ]}
+              />
+            </ActButton>
             {step.armed === "merge" ? cancel : null}
           </div>
           <TwoStepNote id={step.noteId("merge")} className="q-pr-why">
@@ -212,21 +217,24 @@ export function PrActionsPanel({
             ])
           : null}
         {actions.close.block === "not_applicable" ? null : (
-          <button
-            type="button"
+          <ActButton
             className={step.armed === "close" ? "q-btn danger" : "q-btn ghost"}
+            busy={acting === "close"}
             disabled={busy || !actions.close.available}
             {...(closeIsFinal
               ? step.button("close", () => onAct({ type: "close" }))
               : { onClick: () => onAct({ type: "close" }) })}
             {...(actions.close.available ? {} : { "aria-describedby": why })}
           >
-            {acting === "close"
-              ? t("actions.closing")
-              : step.armed === "close"
-                ? t("actions.confirmClose")
-                : t("actions.close")}
-          </button>
+            <SwapLabel
+              on={acting === "close" ? 1 : step.armed === "close" ? 2 : 0}
+              labels={[
+                t("actions.close"),
+                t("actions.closing"),
+                ...(closeIsFinal ? [t("actions.confirmClose")] : []),
+              ]}
+            />
+          </ActButton>
         )}
         {step.armed === "close" ? cancel : null}
       </div>
@@ -273,24 +281,30 @@ export function ReviewButtons({
   const needsBody = request.available && body === "";
   return (
     <>
-      <button
-        type="button"
+      <ActButton
         className="q-btn ghost"
+        busy={acting === "request_changes"}
         disabled={disabled || acting !== null || !request.available || needsBody}
         aria-describedby={request.available && !needsBody ? undefined : why}
         onClick={() => onAct({ type: "review", verdict: "request_changes", body })}
       >
-        {acting === "request_changes" ? t("actions.requesting") : t("actions.requestChanges")}
-      </button>
-      <button
-        type="button"
+        <SwapLabel
+          on={acting === "request_changes" ? 1 : 0}
+          labels={[t("actions.requestChanges"), t("actions.requesting")]}
+        />
+      </ActButton>
+      <ActButton
         className="q-btn secondary"
+        busy={acting === "approve"}
         disabled={disabled || acting !== null || !approve.available}
         aria-describedby={approve.available ? undefined : why}
         onClick={() => onAct({ type: "review", verdict: "approve", body })}
       >
-        {acting === "approve" ? t("actions.approving") : t("actions.approve")}
-      </button>
+        <SwapLabel
+          on={acting === "approve" ? 1 : 0}
+          labels={[t("actions.approve"), t("actions.approving")]}
+        />
+      </ActButton>
     </>
   );
 }

@@ -87,6 +87,10 @@
     "open": "Open"
   },
   "mcp": {
+    "later": "Not now",
+    "approvalArrived": "Shared tool approval: {{machine}} wants to run {{tool}}",
+    "approvalsAway_one": "{{count, number}} tool approval waiting",
+    "approvalsAway_other": "{{count, number}} tool approvals waiting",
     "saveFailed": "Couldn't save {{name}}.",
     "nothingChanged": "Nothing changed on this machine.",
     "removeFailed": "Couldn't remove {{name}}.",
@@ -737,6 +741,10 @@
   },
   "composerToasts": {
     "steerFallback": "Queued first because the agent declined the steer",
+    "steerOver": {
+      "title": "The turn you steered is over.",
+      "description": "Your message stays in the thread, marked Not sent. Retry sends it as a new message."
+    },
     "unrecorded": {
       "title": "Delivered, but this thread couldn’t record it.",
       "description": "{{host}} has your message; its transcript row is missing.",

@@ -577,9 +577,13 @@ export function useScopedSettings<T extends object>(
   );
 
   // Every writable computer is read again when the page opens and whenever
-  // the set of reachable ones changes (a reconnect brings one back).
+  // the set of reachable ones changes (a reconnect brings one back). One that
+  // is reconnecting keeps the value it has until then.
   useEffect(() => {
-    refresh(resource, writable);
+    refresh(
+      resource,
+      writable.filter((computer) => computer.online),
+    );
   }, [writable, resource]);
 
   const candidates = writable.filter((computer) => !fieldless.includes(computer));

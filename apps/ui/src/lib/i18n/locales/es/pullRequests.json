@@ -23,6 +23,8 @@
   },
   "accountsFailed": "No se cargaron las cuentas de forja",
   "listFailed": "No se cargaron los pull requests",
+  "notReadAgain": "No se pudo volver a leer, así que puede estar desactualizado.",
+  "notReadYet": "Esta página aún se está leyendo, así que no se envió nada. Inténtalo de nuevo en un momento.",
   "empty": {
     "open": "No hay pull requests",
     "review": "No hay revisiones pendientes",
@@ -90,7 +92,6 @@
   "detail": {
     "label": "Pull request",
     "failed": "No se cargó este pull request",
-    "noDetail": "La forja no devolvió ningún detalle.",
     "notRead": "No se pudo volver a leer #{{number}}, así que esta página puede estar desactualizada.",
     "back": "Volver a la lista",
     "breadcrumb": "Ruta de navegación",
@@ -319,7 +320,10 @@
     "binary": "Archivo binario",
     "truncated": "Parche truncado por la forja",
     "noPatch": "Sin parche en línea",
-    "loadMore": "Cargar más archivos"
+    "loadMore": "Cargar más archivos",
+    "showMore_one": "Mostrar la última línea",
+    "showMore_many": "Mostrar más · {{count, number}} líneas sin mostrar",
+    "showMore_other": "Mostrar más · {{count, number}} líneas sin mostrar"
   },
   "side": {
     "merge": "Fusión",
@@ -657,5 +661,21 @@
       "approve": "Pull request aprobado.",
       "request_changes": "Cambios solicitados."
     }
+  },
+  "kept": {
+    "title": "Texto sin enviar",
+    "refused": "Esto no se puede leer ahora. Lo que escribiste se conserva en este dispositivo hasta que lo descartes.",
+    "kind": {
+      "line": "Comentario en una línea",
+      "reply": "Respuesta",
+      "comment": "Comentario",
+      "edit": "Edición",
+      "summary": "Resumen de la revisión"
+    },
+    "gone": "El commit, la línea o la conversación para la que se escribió ya no está aquí.",
+    "later": "Su archivo no está cargado.",
+    "open": "Abrir el archivo",
+    "discard": "Descartar",
+    "unread": "No se pudo leer aquello para lo que se escribió."
   }
 }

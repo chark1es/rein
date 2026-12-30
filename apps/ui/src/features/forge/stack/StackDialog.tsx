@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogBody,
@@ -23,6 +23,7 @@ import type {
 import { joinSentences } from "@/lib/i18n/sentences";
 import { pushToast } from "@/lib/store/appStore";
 import { usePrApi } from "../route/usePrRoute";
+import { ActButton } from "../SwapLabel";
 import { shortSha } from "../store";
 import { mergePath, pinsOf, stackMethods } from "./model";
 
@@ -38,6 +39,7 @@ export function StackDialog({
   stack,
   number,
   accountId,
+  allow = () => true,
   onOpenChange,
   onSettled,
 }: {
@@ -46,6 +48,8 @@ export function StackDialog({
   stack: ForgePrStack;
   number: number;
   accountId: string | null;
+  /** Whether the page has read what this changes; asked again when it is sent. */
+  allow?: () => boolean;
   onOpenChange: (open: boolean) => void;
   /** The change ended, well or not, so what the page shows may be old. */
   onSettled: () => void;
@@ -118,6 +122,10 @@ export function StackDialog({
   const ready = !merging || (rules !== null && method !== null && blocked === null);
 
   const run = async () => {
+    if (!allow()) {
+      setError(t("notReadYet"));
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -248,9 +256,14 @@ export function StackDialog({
           </Button>
           {outcome ? null : (
             // After a refusal the pins are old, so the question starts over.
-            <Button disabled={busy || !ready || error !== null} onClick={() => void run()}>
+            <ActButton
+              className={buttonVariants()}
+              busy={busy}
+              disabled={!ready || error !== null}
+              onClick={() => void run()}
+            >
               {confirm}
-            </Button>
+            </ActButton>
           )}
         </DialogFooter>
       </DialogContent>

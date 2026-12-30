@@ -22,6 +22,7 @@ import { absoluteDateTime, absoluteTime, formatCost, formatTokens } from "@/lib/
 import { formatList, formatNumber, i18n } from "@/lib/i18n";
 import { trimModelId } from "@/lib/model-id";
 import { navigate, useApp } from "@/lib/store/appStore";
+import { useLinkDown } from "@/lib/store/linkDown";
 import { cn } from "@/lib/utils";
 
 import { AccountLimits, AccountLimitsChecked, AccountLimitsRemoteNote } from "./AccountLimits";
@@ -901,7 +902,8 @@ function LoadingStatus({ loading }: { loading: boolean }) {
 function OfflineNote() {
   const { t } = useTranslation(["usage", "common"]);
   const status = useApp((state) => state.connection.status);
-  if (status === "online") return null;
+  // A blip, or the first connect, inserts nothing above the charts.
+  if (!useLinkDown() || status === "online") return null;
   return (
     <div className="q-resume mb-5">
       <span className="q-warn">

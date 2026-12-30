@@ -43,13 +43,16 @@ import {
 } from "@/features/threads/selection";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
 import type { RowMachine } from "@/hooks/use-inbox-input";
+import { useClockText } from "@/hooks/use-now";
+import { useRowLink } from "@/hooks/use-row-link";
 import { harnessLabel, machineSeed } from "@/lib/entities";
 import { moveRowFocus } from "@/lib/focusAreas";
 import { absoluteTime } from "@/lib/format";
 import { projectAbbreviation, projectName } from "@/lib/grouping";
 import { formatAge } from "@/lib/i18n";
-import { isSettled, isSnoozed, routeThreadId } from "@/lib/inbox";
+import { isSettled, routeThreadId } from "@/lib/inbox";
 import { type CommandId, isApplePlatform } from "@/lib/keybindings";
+import { haptic } from "@/lib/platform/haptic";
 import {
   openThread,
   prefetchThread,
@@ -60,9 +63,9 @@ import {
   wakeThread,
 } from "@/lib/store/appStore";
 import type { DropVerb } from "@/lib/threadDrop";
-import { threadMenuModel } from "@/lib/threadMenu";
+import { threadRowAction } from "@/lib/threadMenu";
 import { useThreadRowLayout } from "@/lib/threadRowLayout";
-import { statusFor } from "@/lib/threadStatus";
+import { saysRunning, statusFor } from "@/lib/threadStatus";
 import { cn } from "@/lib/utils";
 
 /**
@@ -118,7 +121,11 @@ type ThreadRowProps = {
   selected: boolean;
   tabStop?: boolean;
   resumeAt?: string | null;
-  now: number;
+  /**
+   * The thread is snoozed now. The list knows when that ends; the row keeps no
+   * clock, so half a minute passing redraws none (its times tick on their own).
+   */
+  snoozed?: boolean;
   /**
    * Line two's lead: the project in the one-list sidebar, or nothing under a
    * project folder (whose header already names it). The host follows when
@@ -235,10 +242,24 @@ export function sameRowProps(prev: ThreadRowProps, next: ThreadRowProps): boolea
   );
 }
 
+/** How long ago the thread was active, on the clock of the daemon that stamped it. */
+function RowAge({ threadId, at }: { threadId: string; at: string }) {
+  // Its words follow the language, not only the clock.
+  useTranslation("sidebar");
+  const age = useClockText((now) => formatAge(at, threadDaemonNow(threadId, now)));
+  return <span className="q-row-time q-num">{age}</span>;
+}
+
+/** "wakes in 5m". */
+function WakeTime({ until }: { until: string | null | undefined }) {
+  useTranslation("sidebar");
+  return useClockText((now) => snoozeWakeLabel(until, now));
+}
+
 /**
  * One thread in a list. Memoised (ADR-114): a row redraws when its own
- * thread, host, selection or drag part changes, or the list's clock ticks;
- * never because another thread, a token or a terminal chunk arrived.
+ * thread, host, selection or drag part changes; never because another thread,
+ * a token or a terminal chunk arrived, nor because time passed.
  */
 export const ThreadRow = memo(ThreadRowView, sameRowProps);
 
@@ -248,7 +269,7 @@ function ThreadRowView({
   selected,
   tabStop = false,
   resumeAt = null,
-  now,
+  snoozed: isAsleep = false,
   context = null,
   project: projectProp,
   showHost = false,
@@ -266,9 +287,6 @@ function ThreadRowView({
   // The row's own computer decides what it offers (ADR-115): another
   // computer's daemon may be older or newer than the one in front.
   const lifecycle = useApp((state) => threadLifecycleFor(thread.thread_id, state));
-  // The list's clock on this thread's own daemon's clock, for the times that
-  // daemon stamped (its last activity, the queued-turn window).
-  const daemonNow = useApp((state) => threadDaemonNow(thread.thread_id, now, state));
   // Picked for a bulk action (ADR-146); a row re-renders only when its own
   // answer changes.
   const picked = useThreadPicked(thread.thread_id);
@@ -280,17 +298,18 @@ function ThreadRowView({
   );
   const selectMode = useSelectMode();
   const bulkMenu = useThreadInBulk(thread.thread_id);
-  const status = statusFor(thread, host?.online ?? false);
+  // Only a row that says its agent runs follows the link to its computer.
+  const link = useRowLink(thread.thread_id, saysRunning(thread));
+  const status = statusFor(thread, host?.online ?? false, link);
   const limited = thread.agent_state === "scheduled" || thread.agent_state === "rate_limited";
   // A host that went away is said over a snooze's wake time: nothing else on
   // the row says so.
-  const snoozed = isSnoozed(thread, now) && status.key !== "unreachable";
-  const statusText = snoozed
-    ? snoozeWakeLabel(thread.snoozed_until, now)
-    : resumeAt && limited
+  const snoozed = isAsleep && status.key !== "unreachable";
+  const statusText =
+    resumeAt && limited
       ? t("row.resumes", { time: absoluteTime(resumeAt) })
       : t(`row.status.${status.key}`, { rate: status.rate, what: status.what });
-  const model = threadMenuModel(thread, { now, lifecycle, daemonNow });
+  const offered = threadRowAction(thread, { snoozed: isAsleep, lifecycle });
   // The harness shows as its logo at the end of line 2, so its name no longer
   // crowds out the project and branch.
   // The computer names itself already; its host is said only when it is
@@ -328,9 +347,9 @@ function ThreadRowView({
   const shortcut = (command: CommandId) => (selected ? command : undefined);
   // No hover action while the daemon would refuse it (a running turn).
   const rowAction =
-    model.rowAction === null
+    offered === null
       ? null
-      : model.rowAction === "wake"
+      : offered === "wake"
         ? {
             label: t("menu.wake"),
             title: t("row.wakeTitle", { title: thread.title }),
@@ -338,7 +357,7 @@ function ThreadRowView({
             command: "thread.snooze" as const,
             run: () => void wakeThread(thread.thread_id),
           }
-        : model.rowAction === "unsettle"
+        : offered === "unsettle"
           ? {
               label: t("menu.unsettle"),
               title: t("row.unsettleTitle", { title: thread.title }),
@@ -359,7 +378,19 @@ function ThreadRowView({
   const AlsoIcon = drag?.verb && drag.alsoVerb ? VERB_ICONS[drag.alsoVerb] : null;
 
   return (
-    <Menu>
+    <Menu
+      onOpenChange={(open, { event, source }) => {
+        // The context trigger opens from the held pointer or Android's
+        // contextmenu event. A tap on More and a keyboard open stay quiet.
+        if (
+          open &&
+          source === "touch" &&
+          (event?.type === "contextmenu" || event?.type === "pointerdown")
+        ) {
+          haptic("impact");
+        }
+      }}
+    >
       <div
         className={cn(
           "q-row",
@@ -466,7 +497,7 @@ function ThreadRowView({
                 />
               ) : null}
               <RowLoadMark rowId={thread.thread_id} />
-              <span className="q-row-time q-num">{formatAge(thread.last_activity, daemonNow)}</span>
+              <RowAge threadId={thread.thread_id} at={thread.last_activity} />
             </span>
             <span className="q-row-l2">
               {machine ? (
@@ -515,7 +546,7 @@ function ThreadRowView({
                   className={cn("q-row-status", !snoozed && status.tone)}
                   title={snoozed ? undefined : status.detail}
                 >
-                  {statusText}
+                  {snoozed ? <WakeTime until={thread.snoozed_until} /> : statusText}
                 </span>
               )}
               {layout.pullRequest && thread.pull_request ? (
@@ -540,8 +571,8 @@ function ThreadRowView({
                 tabIndex={tabStop ? 0 : -1}
                 onClick={rowAction.run}
                 onPointerDown={(event) => {
-                  if (model.rowAction && drag)
-                    drag.actions.onSweepPointerDown?.(event, thread, drag.section, model.rowAction);
+                  if (offered && drag)
+                    drag.actions.onSweepPointerDown?.(event, thread, drag.section, offered);
                 }}
               >
                 <RowActionIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />

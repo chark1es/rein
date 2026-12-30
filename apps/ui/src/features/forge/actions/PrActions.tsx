@@ -42,6 +42,7 @@ import type {
 import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
 import { usePrApi } from "../route/usePrRoute";
+import { ActButton } from "../SwapLabel";
 import { asksFirst, autoMerge, defaultMethod, type PrPrimary, prActionPlan } from "./plan";
 import { usePrLifecycle } from "./usePrLifecycle";
 
@@ -205,7 +206,6 @@ export function PrActions({
             className="q-ibtn"
             aria-label={t("lifecycle.more")}
             aria-busy={busy !== null || undefined}
-            disabled={locked}
           >
             <EllipsisIcon className="q-icon" strokeWidth={1.5} aria-hidden />
           </MenuTrigger>
@@ -218,6 +218,8 @@ export function PrActions({
                     key={item.id}
                     icon={ICONS[item.action.type]}
                     destructive={item.action.type === "delete_branch"}
+                    // The menu's button keeps the focus while an action runs.
+                    disabled={locked}
                     onSelect={() => start(item.action)}
                   >
                     {label(item.action)}
@@ -313,29 +315,27 @@ function PrimaryControl({
   }
   if (primary.kind === "mark_ready") {
     return (
-      <button
-        type="button"
+      <ActButton
         className="q-btn secondary"
         disabled={locked}
         onClick={() => onStart({ type: "mark_ready" })}
       >
         {icon(<CheckCheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {t("lifecycle.mark_ready")}
-      </button>
+      </ActButton>
     );
   }
   if (primary.kind === "join_merge_queue" || primary.kind === "disable_auto_merge") {
     const { kind } = primary;
     return (
-      <button
-        type="button"
+      <ActButton
         className="q-btn secondary"
         disabled={locked}
         onClick={() => onStart({ type: kind })}
       >
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {t(`lifecycle.${kind}`)}
-      </button>
+      </ActButton>
     );
   }
 
@@ -347,18 +347,18 @@ function PrimaryControl({
   };
   if (primary.methods.length < 2) {
     return (
-      <button type="button" className="q-btn secondary" disabled={locked} onClick={start}>
+      <ActButton className="q-btn secondary" disabled={locked} onClick={start}>
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {text}
-      </button>
+      </ActButton>
     );
   }
   return (
     <fieldset className="q-git-split" aria-label={t("lifecycle.group")}>
-      <button type="button" className="q-btn q-git-part main" disabled={locked} onClick={start}>
+      <ActButton className="q-btn q-git-part main" disabled={locked} onClick={start}>
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         <span className="q-clabel">{text}</span>
-      </button>
+      </ActButton>
       <Menu>
         <MenuTrigger
           className="q-btn q-git-part menu"

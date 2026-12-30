@@ -3,16 +3,16 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   KeyRoundIcon,
-  LoaderIcon,
   ScanLineIcon,
   TerminalSquareIcon,
 } from "lucide-react";
 import { type FormEvent, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Trans, useTranslation } from "react-i18next";
-
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import { BusyIcon } from "@/components/common/BusyIcon";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { ADD_SSH_ROUTE } from "@/features/ssh/routes";
@@ -306,6 +306,9 @@ function SignInCard() {
   const login = useRemote((state) => state.login);
   const { providers, providersError, probing, retry } = useConnectProviders(connectUrl);
   const primary = providers[0];
+  const signInLabel = primary
+    ? t("settings:connect.signInWith", { provider: providerLabel(primary) })
+    : t("settings:connect.signIn");
   const signingIn = phase === "signing_in" || busy !== null;
 
   if (login) {
@@ -333,7 +336,10 @@ function SignInCard() {
               />
             </span>
             <button type="button" className="q-btn secondary sm" disabled={probing} onClick={retry}>
-              {probing ? t("settings:connect.retrying") : t("common:retry")}
+              <SwapLabel
+                labels={[t("common:retry"), t("settings:connect.retrying")]}
+                on={probing}
+              />
             </button>
           </div>
         ) : null}
@@ -344,13 +350,11 @@ function SignInCard() {
           onClick={() => (primary ? void signIn(primary.id) : undefined)}
         >
           {signingIn ? (
-            <LoaderIcon className="q-icon q-spin" strokeWidth={1.5} aria-hidden />
+            <BusyIcon className="" />
           ) : (
             <KeyRoundIcon className="q-icon" strokeWidth={1.5} aria-hidden />
           )}
-          {primary
-            ? t("settings:connect.signInWith", { provider: providerLabel(primary) })
-            : t("settings:connect.signIn")}
+          {signInLabel}
         </button>
         {probing && !primary ? (
           <LoadingState label={t("settings:connect.checkingProviders")} className="q-ac-probe">
@@ -515,7 +519,7 @@ function MachineRow({
         </span>
       </span>
       {connecting ? (
-        <LoaderIcon className="q-icon q-spin q-ac-chev" strokeWidth={1.5} aria-hidden />
+        <BusyIcon className="q-ac-chev" />
       ) : tappable ? (
         <ChevronRightIcon className="q-icon q-ac-chev" strokeWidth={1.5} aria-hidden />
       ) : null}
@@ -903,7 +907,7 @@ function ScanSection({ scan }: { scan: Scan }) {
         >
           <span className="q-ac-glyph" aria-hidden>
             {scanning ? (
-              <LoaderIcon className="q-icon s20 q-spin" strokeWidth={1.5} />
+              <BusyIcon className="s20" />
             ) : (
               <ScanLineIcon className="q-icon s20" strokeWidth={1.5} />
             )}
@@ -1027,9 +1031,7 @@ function PasteSection({ inputRef }: { inputRef: RefObject<HTMLInputElement | nul
           className={cn("q-btn sm", ready ? "primary" : "secondary")}
           disabled={!ready || sending || busy !== null}
         >
-          {sending || busy?.kind === "claimingPairing" ? (
-            <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-          ) : null}
+          {sending || busy?.kind === "claimingPairing" ? <BusyIcon /> : null}
           {t("add.paste.submit")}
         </button>
       </form>
@@ -1129,7 +1131,7 @@ function AdvancedSection() {
             className="q-btn secondary lg q-ac-wide"
             disabled={saving || !daemon.trim() || !token.trim()}
           >
-            {saving ? t("add.advanced.saving") : t("add.advanced.connect")}
+            <SwapLabel labels={[t("add.advanced.connect"), t("add.advanced.saving")]} on={saving} />
           </button>
         </form>
         {error ? (

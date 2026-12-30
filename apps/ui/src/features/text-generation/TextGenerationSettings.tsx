@@ -1,11 +1,13 @@
 import { CircleCheckIcon, KeyRoundIcon, PlusIcon, TriangleAlertIcon } from "lucide-react";
-import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
+import { createContext, type ReactNode, useContext, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { storeGeneration } from "@/features/settingsScope/perComputer";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
+import { useReadWhileOnline } from "@/features/settingsScope/sectionLink";
 import type { TextGeneratorDraft, TextGeneratorId, TextGeneratorKind, TitleModelMode } from "@/gen";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
@@ -164,7 +166,10 @@ function GeneratorRow({ id, testable }: { id: TextGeneratorId; testable: boolean
           disabled={testing || !testable}
           onClick={() => void textGen.testTextGenerator(generator.id)}
         >
-          {testing ? t("textGeneration.testing") : t("textGeneration.test")}
+          <SwapLabel
+            labels={[t("textGeneration.test"), t("textGeneration.testing")]}
+            on={testing}
+          />
         </button>
         <div className="q-field-result">
           <TestResult generatorId={generator.id} />
@@ -332,7 +337,7 @@ export function AddGenerator({ onClose }: { onClose: () => void }) {
             });
           }}
         >
-          {saving ? t("common:saving") : t("textGeneration.saveGenerator")}
+          <SwapLabel labels={[t("textGeneration.saveGenerator"), t("common:saving")]} on={saving} />
         </button>
       </div>
     </div>
@@ -343,8 +348,6 @@ export function AddGenerator({ onClose }: { onClose: () => void }) {
 export function ComputerGenerators({ hostName }: { hostName: string }) {
   const textGen = useTextGenerationStore();
   const { t } = useTranslation(["settings", "common"]);
-  // Only an online computer has a section.
-  const connection = "online";
   const generators = textGen.useTextGeneration((state) => state.generators);
   const loaded = textGen.useTextGeneration((state) => state.loaded);
   const loading = textGen.useTextGeneration((state) => state.loading);
@@ -358,9 +361,7 @@ export function ComputerGenerators({ hostName }: { hostName: string }) {
   const [adding, setAdding] = useState(false);
   const canAdd = !error && (generators.length > 0 || (loaded && !loading));
 
-  useEffect(() => {
-    if (connection === "online") void textGen.loadTextGenerators();
-  }, [textGen]);
+  useReadWhileOnline(textGen.loadTextGenerators);
 
   return (
     <div className="q-group">

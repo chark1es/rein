@@ -19,7 +19,14 @@ export type RowMark =
   | { state: "failed"; action: RowAction; message: string };
 
 /** The account that acts, and the computer it is on. */
-type Actor = { accountId: string | null; openApi: () => ForgeApi };
+type Actor = {
+  accountId: string | null;
+  openApi: () => ForgeApi;
+  /** Whether the rows are still the ones the person decided over. */
+  still: () => boolean;
+};
+
+const always = () => () => true;
 
 /** A result belongs to the account that got it. */
 const markKey = (pr: ForgePrSummary, accountId: string | null) =>
@@ -36,6 +43,7 @@ export function useRowActions({
   rows,
   accountId,
   openApi = frontApi,
+  guard = always,
   onChanged,
 }: {
   /** The rows as shown, so a run covers what the person sees. */
@@ -44,6 +52,8 @@ export function useRowActions({
   accountId: string | null;
   /** Opens the computer that account is on. */
   openApi?: () => ForgeApi;
+  /** Holds on to what the rows were read with; asked again before each one is sent. */
+  guard?: () => () => boolean;
   onChanged: (pr: ForgePrSummary, state: ForgePrState) => void;
 }) {
   const { t } = useTranslation("pullRequests");
@@ -53,7 +63,7 @@ export function useRowActions({
   const [asking, setAsking] = useState(false);
   // What the question was asked for. The page may move to another account or
   // computer before it is answered.
-  const askedFor = useRef<Actor>({ accountId, openApi });
+  const askedFor = useRef<Actor>({ accountId, openApi, still: () => false });
   const [marks, setMarks] = useState<Record<string, RowMark>>({});
   const [busy, setBusy] = useState(false);
   const working = useRef(false);
@@ -84,17 +94,17 @@ export function useRowActions({
     (prs: ForgePrSummary[]) => {
       setRun(null);
       if (prs.length === 0 || working.current) return;
-      askedFor.current = { accountId, openApi };
+      askedFor.current = { accountId, openApi, still: guard() };
       setAsked(prs);
       setAsking(true);
     },
-    [accountId, openApi],
+    [accountId, openApi, guard],
   );
 
   const perform = async (
     prs: ForgePrSummary[],
     action: RowAction,
-    { accountId: actor, openApi: open }: Actor = { accountId, openApi },
+    { accountId: actor, openApi: open, still }: Actor = { accountId, openApi, still: guard() },
   ) => {
     if (actor === null || working.current) return;
     working.current = true;
@@ -109,6 +119,7 @@ export function useRowActions({
       const key = markKey(pr, actor);
       mark(key, { state: "working" });
       try {
+        if (!still()) throw new Error(t("notReadYet"));
         await actFromRow(api, pr, actor, action);
         mark(key, null);
         onChanged(pr, STATE_AFTER[action]);

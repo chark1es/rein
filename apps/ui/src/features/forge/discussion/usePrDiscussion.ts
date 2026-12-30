@@ -8,13 +8,21 @@ import type {
   ForgePrWritten,
   ForgeRepoRef,
 } from "@/gen";
+import { useLatest } from "@/hooks/use-latest";
 import { ReinRequestError } from "@/lib/client/errors";
+import { i18n } from "@/lib/i18n";
 import { hasNoActions } from "../actions/plan";
+import type { ReadStamp } from "../reads";
 import { usePrApi } from "../route/usePrRoute";
+import { prScope } from "./keptText";
 
 export type PrDiscussion = {
+  /** Whose and which pull request, for what is typed on it (`keptText.ts`). */
+  scope: readonly string[];
   /** What the account can do; null while unknown, and where it can do nothing. */
   tools: ForgePrReviewTools | null;
+  /** What they were read with, where the page says so. */
+  read: ReadStamp | null;
   /** Why the last read failed. */
   error: string | null;
   reload: () => void;
@@ -25,6 +33,9 @@ export type PrDiscussion = {
   /** A subject's text on the forge now, or null when it cannot be read. */
   latest: (subject: ForgePrSubject, field: "title" | "body") => Promise<string | null>;
 };
+
+const NO_STAMP = () => null;
+const ALWAYS = () => true;
 
 const keyOf = (subject: ForgePrSubject) =>
   subject.type === "pull_request" ? subject.type : `${subject.type}:${subject.comment_id}`;
@@ -48,19 +59,30 @@ export function usePrDiscussion({
   repo,
   number,
   accountId,
+  account = accountId,
   signal,
+  stamp = NO_STAMP,
+  allow = ALWAYS,
   onWritten,
 }: {
   repo: ForgeRepoRef;
   number: number;
   accountId: string | null;
+  /** The same account while nothing may be asked yet: what was typed is already there. */
+  account?: string | null;
   /** Changes when the page read the pull request or its comments again. */
   signal: string;
+  /** What a read that starts now is made with. */
+  stamp?: () => ReadStamp | null;
+  /** Asked when a change is sent: whether the page has read what it is about. */
+  allow?: (write: ForgePrWrite) => boolean;
   /** A change was made; the page should read what it changed. */
   onWritten: (type: ForgePrWrite["type"]) => void;
 }): PrDiscussion {
   const api = usePrApi();
   const [tools, setTools] = useState<ForgePrReviewTools | null>(null);
+  const [read, setRead] = useState<ReadStamp | null>(null);
+  const page = useLatest({ stamp, allow });
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
 
@@ -73,11 +95,13 @@ export function usePrDiscussion({
       return;
     }
     let cancelled = false;
+    const from = page.current.stamp();
     api()
       .prReviewTools(repo, number, accountId)
       .then((next) => {
         if (cancelled) return;
         setTools(next);
+        setRead(from);
         setError(null);
       })
       .catch((cause: unknown) => {
@@ -102,6 +126,7 @@ export function usePrDiscussion({
   );
   const write = useCallback(
     async (change: ForgePrWrite) => {
+      if (!page.current.allow(change)) throw new Error(i18n.t("pullRequests:notReadYet"));
       try {
         const written = await api().writePr(repo, number, accountId, change);
         onWritten(change.type);
@@ -133,8 +158,9 @@ export function usePrDiscussion({
     [api, repo, number, accountId],
   );
 
+  const scope = useMemo(() => prScope(account, repo, number), [account, repo, number]);
   return useMemo(
-    () => ({ tools, error, reload, subject, write, latest }),
-    [tools, error, reload, subject, write, latest],
+    () => ({ scope, tools, read, error, reload, subject, write, latest }),
+    [scope, tools, read, error, reload, subject, write, latest],
   );
 }

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type {
@@ -27,9 +27,12 @@ vi.mock("../route/usePrRoute", async () => {
   return { usePrApi: () => open };
 });
 
+import { forgetAccountDrafts } from "../commentDrafts";
 import { parsePatch } from "../store";
 import { DiffLines } from "./DiffLines";
 import { reloadReviews, useDraftReview } from "./draftReview";
+import { isOnRow, keptLines, prScope, useKeptLines } from "./keptText";
+import { LINE_PAGE } from "./linePages";
 import { ResolveThread } from "./ResolveThread";
 import { ReviewButton } from "./ReviewForm";
 import { LabelPicker, ReviewerPicker } from "./SidePickers";
@@ -139,7 +142,7 @@ function serve({
 
 const onWritten = vi.fn();
 
-function Page({ head = HEAD }: { head?: string }) {
+function Page({ head = HEAD, text = "Mine" }: { head?: string; text?: string }) {
   const discussion = usePrDiscussion({
     repo,
     number: 7,
@@ -147,17 +150,27 @@ function Page({ head = HEAD }: { head?: string }) {
     signal: "",
     onWritten,
   });
-  const draft = useDraftReview("acme#7");
+  const draft = useDraftReview("acme#7", "acct_1");
+  const unfinished = useKeptLines(discussion.scope);
   const target = { discussion, repo, number: 7, accountId: "acct_1" };
   return (
     <>
       <SubjectTitle discussion={discussion} title="Fix it" number={7} />
-      <SubjectText discussion={discussion} subject={COMMENT} text="Mine" />
+      <SubjectText discussion={discussion} subject={COMMENT} text={text} />
       <ResolveThread discussion={discussion} threadId="T1" />
       <ResolveThread discussion={discussion} threadId="T3" />
       <ReviewerPicker {...target} reviews={[]} />
       <LabelPicker {...target} labels={[{ name: "bug", color: null }]} />
-      <DiffLines file={file} rows={parsePatch(file.patch)} draft={draft} head={head} />
+      <DiffLines
+        file={file}
+        rows={parsePatch(file.patch)}
+        drafted={draft.review.comments}
+        draft={draft.lines}
+        scope={discussion.scope}
+        unfinished={unfinished}
+        head={head}
+        writable
+      />
       <ReviewButton
         discussion={discussion}
         draft={draft}
@@ -181,6 +194,7 @@ const type = (name: string, value: string) =>
 
 afterEach(() => {
   cleanup();
+  forgetAccountDrafts("acct_1");
   window.localStorage.clear();
   reloadReviews();
   mock.request.mockReset();
@@ -351,4 +365,167 @@ it("draws no controls on a forge that has none of this", async () => {
   for (const name of ["Edit title", "Edit comment", "Resolve", "Change labels", "Review"]) {
     expect(screen.queryByRole("button", { name })).toBeNull();
   }
+});
+
+describe("a long diff", () => {
+  const long: ForgeFileDiff = {
+    ...file,
+    path: "long.txt",
+    patch: `@@ -0,0 +1,10000 @@\n${Array.from({ length: 10_000 }, (_, n) => `+line ${n + 1}`).join("\n")}`,
+  };
+  const rows = parsePatch(long.patch);
+  const lines = () => document.querySelectorAll(".q-ln").length;
+  const fixed = {
+    draft: { add: vi.fn(), edit: vi.fn(), remove: vi.fn() },
+    scope: [],
+    unfinished: [],
+    head: HEAD,
+    writable: true,
+  };
+
+  it("mounts one page of lines, and the next one from a button that keeps the focus", () => {
+    render(<DiffLines file={long} rows={rows} drafted={[]} {...fixed} />);
+    // The hunk's own header is a row, too.
+    expect(lines()).toBe(LINE_PAGE - 1);
+    const more = screen.getByText(/^Show more/);
+    more.focus();
+    fireEvent.click(more);
+    expect(lines()).toBe(2 * LINE_PAGE - 1);
+    expect(document.activeElement).toBe(screen.getByText(/^Show more/));
+  });
+
+  it("mounts a drafted comment past the page, with the lines around it", () => {
+    const comment = {
+      id: "c",
+      path: "long.txt",
+      previousPath: null,
+      oldLine: null,
+      newLine: 9_000,
+      line: "line 9000",
+      head: HEAD,
+      body: "Look here",
+    };
+    render(<DiffLines file={long} rows={rows} drafted={[comment]} {...fixed} />);
+    expect(screen.getByText("Look here")).toBeTruthy();
+    expect(screen.getByText("line 9001")).toBeTruthy();
+    expect(screen.queryByText("line 5000")).toBeNull();
+    expect(lines()).toBeLessThan(LINE_PAGE + 50);
+    expect(screen.getAllByText(/^Show more/)).toHaveLength(2);
+  });
+});
+
+describe("the keyboard's place", () => {
+  it("goes back to the pencil when a title edit closes", async () => {
+    serve();
+    render(<Page />);
+    await press("Edit title");
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Title" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Title" }), { key: "Escape" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit title" }));
+  });
+
+  it("goes back to the line when its comment is written", async () => {
+    serve();
+    render(<Page />);
+    await press("Comment on line 2");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Comment on line 2" }));
+  });
+});
+
+describe("words that are not finished", () => {
+  const box = (name: string) => screen.getByRole<HTMLTextAreaElement>("textbox", { name });
+
+  it("stay on their line while another is written on, and through a new mount", async () => {
+    serve();
+    render(<Page />);
+    await press("Comment on line 2");
+    type("Comment on line 2", "Why?");
+    await press("Comment on line 1");
+    type("Comment on line 1", "And here");
+    expect(box("Comment on line 2").value).toBe("Why?");
+    cleanup();
+
+    render(<Page />);
+    expect(box("Comment on line 1").value).toBe("And here");
+    expect(box("Comment on line 2").value).toBe("Why?");
+    // Nobody opened them now, so they take no focus.
+    expect(document.activeElement).toBe(document.body);
+    // Emptied, it is still the box the person is typing in.
+    act(() => box("Comment on line 2").focus());
+    type("Comment on line 2", "");
+    expect(box("Comment on line 2").value).toBe("");
+  });
+
+  it("go once they are in the review, or when they are discarded", async () => {
+    serve();
+    render(<Page />);
+    await press("Comment on line 2");
+    type("Comment on line 2", "Why?");
+    await press("Add to review");
+    await press("Comment on line 1");
+    type("Comment on line 1", "Never mind");
+    await press("Cancel");
+    cleanup();
+    render(<Page />);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByText("Why?")).toBeTruthy();
+  });
+
+  it("are on no line of another commit, nor on one that says something else", async () => {
+    serve();
+    render(<Page />);
+    await press("Comment on line 2");
+    type("Comment on line 2", "Why?");
+    cleanup();
+    const [line] = keptLines(prScope("acct_1", repo, 7));
+    expect(line?.line).toMatchObject({ head: HEAD, path: "a.ts", newLine: 2 });
+    const row = { kind: "add" as const, oldLine: null, newLine: 2 };
+    expect(line && isOnRow(line.line, { ...row, text: "added" })).toBe(true);
+    expect(line && isOnRow(line.line, { ...row, text: "something else" })).toBe(false);
+  });
+
+  it("keep a change to a drafted comment", async () => {
+    serve();
+    render(<Page />);
+    await press("Comment on line 2");
+    type("Comment on line 2", "Why?");
+    await press("Add to review");
+    await press("Edit");
+    type("Comment", "Why so?");
+    cleanup();
+    render(<Page />);
+    expect(box("Comment").value).toBe("Why so?");
+    await press("Save");
+    expect(screen.getByText("Why so?")).toBeTruthy();
+  });
+
+  it("save an edit that came back against the text it was made from", async () => {
+    serve({ write: () => Promise.reject(new Error("offline")) });
+    render(<Page />);
+    await press("Edit comment");
+    type("Comment", "Better");
+    cleanup();
+    render(<Page />);
+    expect(box("Comment").value).toBe("Better");
+    await press("Save");
+    expect(await screen.findByText("offline")).toBeTruthy();
+    expect(sent().at(-1)?.write).toMatchObject({ text: { before: "Mine", after: "Better" } });
+    cleanup();
+    // The save had arrived after all: the forge has these very words.
+    render(<Page text="Better" />);
+    expect(screen.queryByRole("textbox", { name: "Comment" })).toBeNull();
+  });
+
+  it("go with the account they were typed for, and with no other", async () => {
+    serve();
+    render(<Page />);
+    await press("Comment on line 2");
+    type("Comment on line 2", "Why?");
+    cleanup();
+    forgetAccountDrafts("acct_2");
+    expect(keptLines(prScope("acct_1", repo, 7))).toHaveLength(1);
+    forgetAccountDrafts("acct_1");
+    expect(keptLines(prScope("acct_1", repo, 7))).toEqual([]);
+  });
 });

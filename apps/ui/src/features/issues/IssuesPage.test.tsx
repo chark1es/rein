@@ -117,7 +117,10 @@ const mock = vi.hoisted(() => {
     localHostId: "host_local",
     /** Whether the client in use finished its handshake. */
     handshaken: true,
-    ui: { selectedThreadId: "th_1" },
+    ui: {
+      selectedThreadId: "th_1",
+      route: { kind: "inbox" } as { kind: string; surface?: string },
+    },
     // The project list has been read; the page waits for it before listing.
     loaded: true,
     projects: [
@@ -596,6 +599,7 @@ const mock = vi.hoisted(() => {
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   getClient: () => mock.inUse.client,
+  getState: () => mock.state,
   onClientChange: (listener: () => void) => mock.follow(mock.changed, listener),
   currentConnectionReady: () =>
     mock.state.handshaken ? { machineId: null, daemonMachineId: null } : null,
@@ -610,6 +614,7 @@ vi.mock("@/features/projects/store", () => ({
 import { pushToast } from "@/lib/store/appStore";
 import { IssuesPage } from "./IssuesPage";
 import { forgetIssueEdits } from "./issueEdits";
+import { resetIssuesMemory } from "./pageMemory";
 import { issueCapabilitiesFor, linearIssueRow } from "./store";
 
 // The screen's own production preload list, not a hand-written superset.
@@ -679,6 +684,8 @@ beforeEach(() => {
   // Hidden projects and account choices are stored per browser; a test that
   // hides one must not change what the next test sees.
   window.localStorage.clear();
+  resetIssuesMemory();
+  mock.state.ui.route = { kind: "inbox" };
   mock.request.mockReset();
   mock.request.mockImplementation(mock.defaultRequest);
   resetTracker();
@@ -2520,6 +2527,60 @@ describe("filing an issue", () => {
     expect(requestsOfType("forge_create_issue")).toHaveLength(0);
   });
 
+  /** The project's Linear team, as it is mapped by now. */
+  const team = (id: string, name: string) => [
+    { ...ENG_TEAM.mappings[0], team_id: id, team_key: name.slice(0, 3), team_name: name },
+  ];
+  const openLinear = async () => {
+    render(<IssuesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Overlap" } });
+    return dialog;
+  };
+  const create = (dialog: HTMLElement) =>
+    within(dialog).getByRole<HTMLButtonElement>("button", { name: "Create issue" });
+
+  it("sends nothing to a team an earlier visit left, and asks about the one there is now", async () => {
+    resetTracker({ ...ENG_TEAM, repos: {} });
+    await openLinear();
+    cleanup();
+
+    mock.state.mappings = team("team_2", "Design");
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "linear_project_teams") await answered;
+      return mock.defaultRequest(request);
+    });
+    const dialog = await openLinear();
+    expect(create(dialog).disabled).toBe(true);
+    // Enter in the title goes the same way as the button.
+    fireEvent.keyDown(within(dialog).getByLabelText("Title"), { key: "Enter" });
+    await act(async () => answer());
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("has changed");
+    expect(create(dialog).disabled).toBe(true);
+    expect(requestsOfType("linear_create_issue")).toHaveLength(0);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Use / }));
+    await waitFor(() => expect(create(dialog).disabled).toBe(false));
+    fireEvent.click(create(dialog));
+    await waitFor(() => expect(requestsOfType("linear_create_issue")).toHaveLength(1));
+  });
+
+  it("asks again when the team changed while the dialog was open", async () => {
+    resetTracker({ ...ENG_TEAM, repos: {} });
+    const dialog = await openLinear();
+    await waitFor(() => expect(create(dialog).disabled).toBe(false));
+    mock.state.mappings = team("team_2", "Design");
+    fireEvent.click(create(dialog));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("nothing was sent");
+    expect(requestsOfType("linear_create_issue")).toHaveLength(0);
+    expect(within(dialog).getByLabelText<HTMLInputElement>("Title").value).toBe("Overlap");
+  });
+
   it("is not offered by a daemon or tracker that cannot file one", async () => {
     // An older daemon sends no `create` field at all.
     const older = issueCapabilities();
@@ -2636,5 +2697,104 @@ describe("Jira on the issues page", () => {
     expect(await screen.findByText("GitHub · alice")).toBeTruthy();
     expect(screen.queryByText("unknown request")).toBeNull();
     expect(screen.queryByText(/^Jira/)).toBeNull();
+  });
+});
+
+describe("a second visit", () => {
+  /** Holds one request type until it is let go. */
+  function hold(type: ClientRequest["type"]) {
+    const waiting: Array<() => void> = [];
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === type) await new Promise<void>((resolve) => waiting.push(resolve));
+      return mock.defaultRequest(request);
+    });
+    return () =>
+      act(async () => {
+        for (const go of waiting.splice(0)) go();
+      });
+  }
+
+  it("draws the last rows, filter and search at once, and says they are read again", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("#12");
+    fireEvent.click(screen.getByRole("radio", { name: "All" }));
+    await screen.findByText("#12");
+    cleanup();
+
+    const go = hold("forge_list_issues");
+    render(<IssuesPage />);
+    expect(screen.getByText("#12")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "All" }).getAttribute("aria-checked")).toBe("true");
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Refreshing…"));
+    await waitFor(() => expect(requestsOfType("forge_list_issues").length).toBeGreaterThan(2));
+    await go();
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    expect(screen.getByText("#12")).toBeTruthy();
+  });
+
+  it("shows an issue read before at once, with nothing to change until it is read again", async () => {
+    await openIssue();
+    cleanup();
+    const go = hold("forge_get_issue");
+    render(<IssuesPage />);
+    fireEvent.click(screen.getByRole("button", { name: /Dark mode flickers/ }));
+    expect(screen.getByText("The list flashes.")).toBeTruthy();
+    expect(screen.queryByLabelText("Issue title")).toBeNull();
+    expect(screen.queryByLabelText("New comment")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Close issue" })).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: /Link/ }).disabled).toBe(true);
+    await go();
+    expect(await screen.findByLabelText("Issue title")).toBeTruthy();
+  });
+
+  it("opens an issue never read before with its row's title", async () => {
+    render(<IssuesPage />);
+    const row = await screen.findByRole("button", { name: /Dark mode flickers/ });
+    hold("forge_get_issue");
+    fireEvent.click(row);
+    expect(screen.getByRole("heading", { name: "Dark mode flickers" })).toBeTruthy();
+  });
+
+  it("drops rows of an account that may do something else now", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("#12");
+    cleanup();
+    mock.state.accounts = [account({ scopes: ["read"] })];
+    hold("forge_list_issues");
+    render(<IssuesPage />);
+    expect(screen.getByText("#12")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText("#12")).toBeNull());
+  });
+
+  it.each([
+    ["keeps the open issue when only the layout changes", "issues", true],
+    ["starts at the list after a visit elsewhere", "usage", false],
+  ])("%s", async (_what, surface, kept) => {
+    await openIssue();
+    mock.state.ui.route = { kind: "placeholder", surface };
+    cleanup();
+    render(<IssuesPage />);
+    const title = () => screen.queryByRole("heading", { name: "Dark mode flickers" });
+    expect(title() !== null).toBe(kept);
+  });
+
+  it("asks at most four projects for their remote at once", async () => {
+    resetTracker({
+      projects: Array.from({ length: 9 }, (_, index) => ({
+        id: `proj_${index}`,
+        host: "host_local",
+        path: `/work/${index}`,
+        name: `p${index}`,
+        created_at: "2026-01-01T00:00:00Z",
+        git: true,
+      })),
+    });
+    const go = hold("forge_detect_repo");
+    render(<IssuesPage />);
+    await waitFor(() => expect(requestsOfType("forge_detect_repo")).toHaveLength(4));
+    await act(async () => undefined);
+    expect(requestsOfType("forge_detect_repo")).toHaveLength(4);
+    await go();
+    await waitFor(() => expect(requestsOfType("forge_detect_repo")).toHaveLength(8));
   });
 });

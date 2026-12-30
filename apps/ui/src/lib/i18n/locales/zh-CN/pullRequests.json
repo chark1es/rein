@@ -23,6 +23,8 @@
   },
   "accountsFailed": "平台账户未能加载",
   "listFailed": "拉取请求未能加载",
+  "notReadAgain": "无法重新读取，内容可能已过时。",
+  "notReadYet": "此页面仍在读取，因此未发送任何内容。请稍后重试。",
   "empty": {
     "open": "没有拉取请求",
     "review": "没有等待评审的拉取请求",
@@ -88,7 +90,6 @@
   "detail": {
     "label": "拉取请求",
     "failed": "此拉取请求未能加载",
-    "noDetail": "平台未返回详情。",
     "notRead": "无法重新读取 #{{number}}，此页面可能不是最新的。",
     "back": "返回列表",
     "breadcrumb": "面包屑导航",
@@ -305,7 +306,8 @@
     "binary": "二进制文件",
     "truncated": "补丁已被平台截断",
     "noPatch": "没有内联补丁",
-    "loadMore": "加载更多文件"
+    "loadMore": "加载更多文件",
+    "showMore_other": "显示更多 · 还有 {{count, number}} 行未显示"
   },
   "side": {
     "merge": "合并",
@@ -619,5 +621,21 @@
       "approve": "拉取请求已批准。",
       "request_changes": "已要求修改。"
     }
+  },
+  "kept": {
+    "title": "未发送的文字",
+    "refused": "目前无法读取。你写的内容会保留在此设备上，直到你将其丢弃。",
+    "kind": {
+      "line": "行评论",
+      "reply": "回复",
+      "comment": "评论",
+      "edit": "编辑",
+      "summary": "评审摘要"
+    },
+    "gone": "它所针对的提交、行或对话已不在这里。",
+    "later": "其文件尚未加载。",
+    "open": "打开文件",
+    "discard": "丢弃",
+    "unread": "无法读取它所针对的内容。"
   }
 }

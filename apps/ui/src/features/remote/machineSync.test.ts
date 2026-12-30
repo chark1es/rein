@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { MachineSummary } from "@/gen";
 import { machinePresence } from "@/lib/store/machines";
+import { trustWithdrawn } from "./machineReach";
 import { frontMachineGone, type WantedInput, wantedAccountMachines } from "./machineSync";
 
 function machine(id: string, patch: Partial<MachineSummary> = {}): MachineSummary {
@@ -122,6 +123,36 @@ describe("which computers stay connected (ADR-115)", () => {
     // The desktop's own daemon is connected directly already.
     expect(frontMachineGone({ ...base, ownMachineId: "orion" })).toBe(true);
     expect(frontMachineGone({ ...base, ownMachineId: "orion", localConnected: false })).toBe(false);
+  });
+});
+
+describe("a computer in front whose trust the account takes back (ADR-297)", () => {
+  const untrusted = machine("orion", { account_trusted: false });
+  const compared = (key: string) => ({ deviceId: "device-phone", machines: { orion: key } });
+  const gone = (patch: Partial<WantedInput>, subject = untrusted) =>
+    frontMachineGone({
+      machineId: "orion",
+      signedIn: true,
+      machinesRead: true,
+      machines: [subject],
+      removed: new Set(),
+      ownMachineId: null,
+      localConnected: true,
+      distrusted: (candidate) => trustWithdrawn(input(patch), candidate),
+    });
+
+  it("goes when it is unlinked, or publishes a key nobody compared", () => {
+    expect(gone({ link: () => "unlinked" }, machine("orion"))).toBe(true);
+    expect(gone({ verified: compared("key-old") })).toBe(true);
+    // Compared for this key, or vouched for by the account.
+    expect(gone({ verified: compared("key-orion") })).toBe(false);
+    expect(gone({ verified: compared("key-old") }, machine("orion"))).toBe(false);
+  });
+
+  it("stays while the answer says nothing about it", () => {
+    expect(gone({ verified: null })).toBe(false);
+    expect(gone({ verified: compared("key-orion"), link: () => "unknown" })).toBe(false);
+    expect(gone({ verified: compared("key-old"), keyOf: () => null })).toBe(false);
   });
 });
 

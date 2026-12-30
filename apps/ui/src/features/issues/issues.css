@@ -435,3 +435,19 @@
     margin-inline-end: -12px;
   }
 }
+/* The body as the field shows it, before it can be typed in. */
+.q-issue-body-kept {
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* A second visit says that it reads again only once that takes a moment. */
+.q-issues-outdated[data-quiet] {
+  opacity: 0;
+  animation: q-issues-appear 120ms var(--ease-enter) 700ms forwards;
+}
+@keyframes q-issues-appear {
+  to {
+    opacity: 1;
+  }
+}

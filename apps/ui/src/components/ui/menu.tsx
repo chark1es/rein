@@ -69,7 +69,7 @@ const sheetSurface = [
 const itemRow = [
   "relative flex h-8 min-w-0 cursor-default items-center gap-2 rounded-md px-2 outline-none select-none",
   "data-highlighted:bg-accent data-highlighted:text-accent-foreground",
-  "data-disabled:pointer-events-none data-disabled:opacity-45 data-pending:cursor-progress",
+  "data-disabled:pointer-events-none data-disabled:opacity-(--disabled-opacity) data-pending:cursor-progress",
   "data-destructive:text-destructive data-destructive:data-highlighted:bg-danger-soft",
   "in-data-has-icons:not-data-has-icon:ps-7.5",
   "data-has-description:h-auto data-has-description:min-h-8 data-has-description:py-1.5",
