@@ -23266,7 +23266,8 @@ Admit at most eight shared Git read jobs at a time across workspaces. Passive
 jobs take at most four slots. A blocking worker owns its slot until it exits.
 Passive status reads back off on the actual worktree's index lock and never
 install their private refresh. A persistent lock leaves status readable with
-writes disabled. Cache up to 16 validated private refreshes within 32 MiB.
+writes disabled. Subsequent passive reads skip the wait for an unchanged
+lock, retaining at most 32 lock stamps. Cache up to 16 validated private refreshes within 32 MiB.
 Check the original index bytes and stamp, preserve the private mtime and let
 Git recheck working files on every read. Disable reuse when ctime is
 untrusted or stat checks are minimal. Watch the directory containing HEAD for clients
