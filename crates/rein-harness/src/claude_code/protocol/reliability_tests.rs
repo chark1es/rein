@@ -1027,3 +1027,31 @@ fn only_a_new_root_init_changes_the_resume_id() {
         assert_eq!(parser.session_id(), Some("two"));
     }
 }
+
+#[test]
+fn only_explicitly_replaced_runs_are_stale() {
+    let mut parser = ClaudeStreamParser::new();
+    let frame = |kind: &str, run: &str| {
+        serde_json::json!({
+            "type":"system","subtype":kind,"task_id":"t","run_id":run,
+            "task_type":"local_agent","status":"completed","summary":run
+        })
+        .to_string()
+    };
+    for (before, current, result) in [
+        ("9", "10", "10"),
+        ("z", "a", "a"),
+        ("older", "live", "unknown"),
+    ] {
+        parser.push_line(&frame("task_started", before));
+        parser.push_line(&frame("task_started", current));
+        parser.push_line(&frame("task_progress", "unconfirmed"));
+        assert!(
+            parser
+                .push_line(&frame("task_notification", before))
+                .is_empty()
+        );
+        let events = parser.push_line(&frame("task_notification", result));
+        assert!(events.iter().any(|event| matches!(event, HarnessEvent::NativeSubagent { subagent } if subagent.summary.as_deref() == Some(result))));
+    }
+}

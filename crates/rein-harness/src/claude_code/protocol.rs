@@ -256,6 +256,28 @@ pub fn parse_control_response(line: &str) -> Option<ControlReply> {
     })
 }
 
+/// Run ids are opaque. Only a new start supersedes the previous start.
+#[derive(Debug, Default)]
+struct TaskRuns {
+    current: Option<String>,
+    replaced: HashSet<String>,
+}
+
+impl TaskRuns {
+    fn accept(&mut self, run: &str, started: bool) -> bool {
+        if self.replaced.contains(run) {
+            return false;
+        }
+        if started
+            && self.current.as_deref() != Some(run)
+            && let Some(previous) = self.current.replace(run.to_owned())
+        {
+            self.replaced.insert(previous);
+        }
+        true
+    }
+}
+
 /// The stream-json parser.
 ///
 /// One parser belongs to one long-lived `claude` process. Feed it each stdout
@@ -264,8 +286,7 @@ pub fn parse_control_response(line: &str) -> Option<ControlReply> {
 /// touched paths, the last [`TurnReport`]) is available through the getters.
 #[derive(Debug)]
 pub struct ClaudeStreamParser {
-    /// Claude orders run ids within one task in a session.
-    task_runs: HashMap<String, String>,
+    task_runs: HashMap<String, TaskRuns>,
     retired_sessions: HashSet<String>,
     session_id: Option<String>,
     model: Option<String>,
@@ -733,15 +754,13 @@ impl ClaudeStreamParser {
                             .as_ref()
                             .and_then(Value::as_str)
                             .filter(|run| !run.is_empty())
-                    {
-                        if self
+                        && !self
                             .task_runs
-                            .get(id)
-                            .is_some_and(|known| run < known.as_str())
-                        {
-                            return Vec::new();
-                        }
-                        self.task_runs.insert(id.to_owned(), run.to_owned());
+                            .entry(id.to_owned())
+                            .or_default()
+                            .accept(run, system.subtype == "task_started")
+                    {
+                        return Vec::new();
                     }
                     prune_runs = true;
                 }
