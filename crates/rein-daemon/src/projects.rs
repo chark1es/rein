@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rein_protocol::{
-    CloneStage, CloneState, DirectoryEntry, DirectoryListing, HostId, ProjectClone,
-    ProjectCloneEvent, ProjectSettings, ProjectSource, ProtoError, ProtoErrorCode,
+    CloneStage, CloneState, DirectoryListing, HostId, ProjectClone, ProjectCloneEvent,
+    ProjectSettings, ProjectSource, ProtoError, ProtoErrorCode,
 };
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -219,7 +219,7 @@ impl ProjectService {
                 match std::fs::create_dir(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if !is_empty_dir(&path) {
+                        if path.is_symlink() || !is_empty_dir(&path) {
                             return Err(invalid(
                                 format!("{} already exists and is not empty", path.display()),
                                 "Choose another name, or use Open folder for an existing project.",
@@ -259,7 +259,7 @@ impl ProjectService {
                 };
                 let path = parent.join(&folder);
                 self.refuse_chats_root(&path)?;
-                if path.exists() && !is_empty_dir(&path) {
+                if path.is_symlink() || path.exists() && !is_empty_dir(&path) {
                     return Err(invalid(
                         format!("{} already exists", path.display()),
                         "Choose another folder name, or open the existing folder instead.",
@@ -833,6 +833,12 @@ impl ProjectService {
                 "Pick a folder.",
             ));
         }
+        let opened = same_file::Handle::from_path(&path).map_err(|error| {
+            invalid(
+                format!("cannot open {}: {error}", path.display()),
+                "Choose a readable folder.",
+            )
+        })?;
         let reader = std::fs::read_dir(&path).map_err(|error| {
             invalid(
                 format!("cannot read {}: {error}", path.display()),
@@ -840,6 +846,14 @@ impl ProjectService {
             )
         })?;
         let (entries, git) = browse::entries(&path, reader);
+        if canonical(&path).ok().as_ref() != Some(&path)
+            || same_file::Handle::from_path(&path).ok().as_ref() != Some(&opened)
+        {
+            return Err(invalid(
+                "This folder changed during browsing.",
+                "Open it again.",
+            ));
+        }
         Ok(DirectoryListing {
             git,
             parent: path.parent().map(|parent| parent.display().to_string()),
@@ -912,10 +926,16 @@ fn picker_path(path: &Path) -> Result<(), ProtoError> {
             "Choose another folder.",
         ));
     };
-    let ambiguous = |part: &str| part.trim_end() != part || (cfg!(windows) && part.ends_with('.'));
-    if raw.trim_start() != raw || path.components().any(|component| {
-        matches!(component, Component::Normal(name) if name.to_str().is_some_and(ambiguous))
-    }) {
+    let trimmed = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.trim_end() != name);
+    // Windows may normalize intermediate segments as well. A space inside
+    // a POSIX path does not change the key of a nested project.
+    let windows_alias = cfg!(windows) && path.components().any(|c| {
+        matches!(c,Component::Normal(name) if name.to_str().is_some_and(|name|name.ends_with([' ','.'])))
+    });
+    if raw.trim_start() != raw || trimmed || windows_alias {
         return Err(invalid(
             "This path contains a folder name that could open a different folder.",
             "Choose a folder without trailing spaces or a Windows trailing dot.",
@@ -989,6 +1009,9 @@ fn same_folder(left: &Path, right: &Path) -> bool {
 }
 
 async fn occupant(path: &Path, url: &str) -> Occupant {
+    if path.is_symlink() {
+        return Occupant::Other;
+    }
     if !path.exists() {
         return Occupant::Free { existed: false };
     }
@@ -2442,6 +2465,9 @@ mod tests {
         assert!(!home.path().join("app /new").exists());
         assert!(projects.list().await.is_empty());
         assert!(projects.browse(Some("~/app")).is_ok());
+        std::fs::create_dir(home.path().join("app /child")).unwrap();
+        let child = projects.browse(Some("~/app /child")).unwrap();
+        assert!(child.parent.unwrap().ends_with("app "));
     }
 
     #[test]

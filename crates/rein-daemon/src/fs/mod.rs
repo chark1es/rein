@@ -1935,6 +1935,43 @@ fn first_symlink(root: &Path, rel: &str) -> Result<Option<String>, FsError> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_folder_has_no_previous_results() {
+        let data = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("root");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("old"), "ok").unwrap();
+        let service = Arc::new(FsService::new(data.path()).unwrap());
+        let workspace = service.allow_root(&path).unwrap().display().to_string();
+        let first = service.picker_root(workspace.clone()).await.unwrap();
+        assert_eq!(
+            service
+                .find_files(workspace.clone(), String::new(), 10)
+                .await
+                .unwrap()
+                .paths,
+            ["old"]
+        );
+        std::fs::rename(&path, parent.path().join("moved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            service
+                .check_picker(workspace.clone(), &first)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .find_files(workspace, String::new(), 10)
+                .await
+                .unwrap()
+                .paths
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn progressive_readers_join_an_in_progress_walk_then_see_the_completed_list() {
         let data = tempfile::tempdir().unwrap();

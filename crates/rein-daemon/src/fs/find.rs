@@ -319,11 +319,14 @@ impl FileLists {
             &root.path,
             MAX_FILES,
             |prefix| {
-                self.store(root, changes.resubscribe(), prefix.clone(), true);
+                if root.check().is_ok() && active() {
+                    self.store(root, changes.resubscribe(), prefix.clone(), true);
+                }
             },
-            active,
+            &active,
         )?;
-        Some(self.store(root, changes, list, false))
+        root.check().ok()?;
+        active().then(|| self.store(root, changes, list, false))
     }
 
     fn store(
@@ -479,7 +482,8 @@ mod tests {
         assert!(lists.get(&root).is_none());
         assert_eq!(lists.preview(&root).find("early", 1).paths, ["early"]);
         lists.store(&root, events.subscribe(), list(&["early", "late"]), false);
-        lists.lock()[0].walked = Instant::now().checked_sub(UNCHANGED_FOR).unwrap();
+        lists.lock()[0].changed = true;
+        lists.lock()[0].walked = Instant::now().checked_sub(CHANGED_FOR).unwrap();
         assert!(lists.get(&root).is_none());
         lists.store(&root, events.subscribe(), list(&["new"]), true);
         assert_eq!(lists.preview(&root).find("late", 1).paths, ["late"]);
@@ -490,11 +494,12 @@ mod tests {
     #[test]
     fn a_kept_list_goes_stale_once_files_come_or_go() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        let canonical = dir.path().canonicalize().unwrap();
+        let root = canonical.as_path();
         write(root, "a.txt");
         let (sender, _) = broadcast::channel(8);
         let lists = FileLists::default();
-        let key = PickerRoot::open(root.to_owned()).unwrap();
+        let key = PickerRoot::open(root.canonicalize().unwrap()).unwrap();
         lists.walk(&key, sender.subscribe(), || true).unwrap();
         let change = |workspace: &Path, change| FsChange {
             workspace: workspace.to_path_buf(),
@@ -527,14 +532,14 @@ mod tests {
         let root = dir.path();
         let (sender, _) = broadcast::channel(8);
         let lists = FileLists::default();
-        let key = PickerRoot::open(root.to_owned()).unwrap();
+        let key = PickerRoot::open(root.canonicalize().unwrap()).unwrap();
         lists.store(
             &key,
             sender.subscribe(),
             {
                 sender
                     .send(FsChange {
-                        workspace: root.to_path_buf(),
+                        workspace: key.path.clone(),
                         path: "new.txt".into(),
                         change: FsChangeKind::Created,
                     })

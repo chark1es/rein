@@ -421,7 +421,7 @@ mod tests {
             ("resume", "re\u{301}sume\u{301}"),
             ("résumé", "résumé"),
             ("deploy ωσ", "deploy ως"),
-            ("ως", "ΟΣ"),
+            ("ως", "ΩΣ"),
             ("John’s", "John's"),
             ("\"日 John's\"", "日 John‘s"),
             ("が", "か\u{3099}"),
