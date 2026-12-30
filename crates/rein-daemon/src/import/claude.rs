@@ -34,7 +34,9 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     let mut has_visible = false;
     let mut commands = false;
     let mut titles = Titles::default();
-    while budget.need_head(has_visible) {
+    // A copy's filename can be unrelated to its identity. Only use that
+    // fallback after a bounded read establishes that no record has an id.
+    while budget.need_head(has_visible) || session_id.is_none() {
         let Some(record) = budget.next::<TranscriptRecord>(&mut records)? else {
             break;
         };

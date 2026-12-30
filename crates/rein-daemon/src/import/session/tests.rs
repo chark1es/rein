@@ -425,7 +425,7 @@ async fn a_named_import_cannot_be_redirected_to_another_session_or_project() {
 #[tokio::test]
 async fn an_id_past_the_head_and_a_copy_still_import_once() {
     let fixture = Fixture::new().await;
-    // The head reads 200 records; the id comes after them.
+    // The id comes after the ordinary 200-record head.
     let cwd = fixture.workspace.display().to_string();
     let mut records = vec![serde_json::json!({
         "type": "user", "cwd": cwd, "timestamp": "2026-11-20T10:00:00Z",
@@ -440,13 +440,14 @@ async fn an_id_past_the_head_and_a_copy_still_import_once() {
     write(&folder.join("copy-a.jsonl"), &records, 300);
     write(&folder.join("copy-b.jsonl"), &records, 200);
 
-    // A filename is not permission to follow another id found later.
-    let named = fixture.find(Some("copy-a")).await.unwrap();
-    let error = fixture.import.import_session(named).await.unwrap_err();
-    assert_eq!(error.code, ProtoErrorCode::Conflict);
+    fixture.claude("newest", Some("newest"), "Unrelated", 20);
+    assert_eq!(ids(&fixture.page(0, 10).await), ["newest", "late"]);
+    assert_eq!(
+        fixture.find(Some("copy-a")).await.unwrap_err().code,
+        ProtoErrorCode::NotFound
+    );
     assert_eq!(fixture.threads().await, 0);
-    // With no id requested the full transcript supplies the identity.
-    let first = fixture.import(None).await;
+    let first = fixture.import(Some("late")).await;
     assert!(first.created);
     written(&folder.join("copy-a.jsonl"), 10);
     let copy = fixture.import(None).await;
