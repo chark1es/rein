@@ -8663,20 +8663,28 @@ mod tests {
     #[tokio::test]
     async fn only_an_opted_in_viewer_hears_about_another_viewers_git_change() {
         let (_data, state, thread_id) = replay_fixture().await;
-        let (connection, mut rx) = replay_connection(&state, 4);
-        let task = handlers::git_actions::spawn(&connection);
+        let (mut connection, mut rx) = replay_connection(&state, 4);
         let path = state
             .manager
             .thread_meta(&thread_id)
             .await
             .unwrap()
             .workspace_path;
-        let tx = connection.replies();
         let request = ClientRequest::GitStatus {
-            thread_id,
+            thread_id: thread_id.clone(),
             updates: true,
         };
-        connection.git_view.arrive(&state, &request, &tx).await;
+        let key = [79u8; 32];
+        state
+            .devices
+            .insert_scoped("git_view", key, vec![request.required_scope()])
+            .unwrap();
+        connection.origin = SessionOrigin::secure(key);
+        let task = handlers::git_actions::spawn(&connection);
+        let tx = connection.replies();
+        connection
+            .git_view
+            .arrive(Some(path.clone()), &request, &tx);
         let other = connection.viewer_id + 1;
         state
             .fs
@@ -8694,8 +8702,27 @@ mod tests {
         };
         assert_eq!(
             serde_json::from_str::<ServerFrame>(&text).unwrap(),
-            ServerFrame::GitStatusChanged { workspace: path }
+            ServerFrame::GitStatusChanged {
+                workspace: path.clone()
+            }
         );
+
+        // Hold the lookup until the notification has been dequeued and
+        // the device loses access. A second event fences the first.
+        let held = state.manager.hold_thread_record(&thread_id).await.unwrap();
+        let changes = &state.fs.git_changes;
+        let drained = || async {
+            while !changes.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+        changes.send((other, path)).unwrap();
+        within("started Git lookup", drained()).await;
+        state.devices.remove_key(&key).1.unwrap();
+        drop(held);
+        changes.send((other, "elsewhere".into())).unwrap();
+        within("finished Git lookup", drained()).await;
+        assert!(rx.try_recv().is_err());
         task.abort();
     }
 

@@ -431,15 +431,25 @@ impl Gate {
     }
 
     pub(super) async fn ready(&self) -> Result<(), ProtoError> {
-        if let Some(id) = &self.thread
-            && self.state.manager.thread_meta(id).await.is_none()
-        {
-            return Err(ProtoError::plain(
-                ProtoErrorCode::NotFound,
-                "this thread is no longer available",
-            ));
-        }
-        self.check()
+        self.ready_workspace().await.map(|_| ())
+    }
+
+    // Register Git interest from this same lookup, with no further wait
+    // between checking the viewer's rights and recording the workspace.
+    async fn ready_workspace(&self) -> Result<Option<String>, ProtoError> {
+        let workspace = if let Some(id) = &self.thread {
+            let meta = self.state.manager.thread_meta(id).await.ok_or_else(|| {
+                ProtoError::plain(
+                    ProtoErrorCode::NotFound,
+                    "this thread is no longer available",
+                )
+            })?;
+            Some(meta.workspace_path)
+        } else {
+            None
+        };
+        self.check()?;
+        Ok(workspace)
     }
 
     pub(super) async fn answer(&self, id: u64, text: String) -> Result<(), ()> {
@@ -508,14 +518,13 @@ impl Connection {
                 _ = saved => {}
             }
             let result = async {
-                gate.ready().await?;
+                let workspace = gate.ready_workspace().await?;
                 match task {
                     Task::Worktree(deferred) => {
                         handlers::worktrees::handle_deferred(&state, deferred).await
                     }
                     Task::Request(body) if handlers::git_actions::defers_reply(&body) => {
-                        let change = view.arrive(&state, &body, &gate.tx).await;
-                        gate.ready().await?;
+                        let change = view.arrive(workspace, &body, &gate.tx);
                         let result =
                             handlers::git_actions::handle_deferred(&state, &origin, body).await?;
                         if let Some(path) = change {
