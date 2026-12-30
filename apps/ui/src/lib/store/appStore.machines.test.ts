@@ -2821,6 +2821,48 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
     });
   });
 
+  it("reads a background computer restored from an older backup again whole (ADR-297)", async () => {
+    store.openThread(scopedThreadId(LAPTOP, "t_2"));
+    await settle();
+    const send = (seq: number, event: Record<string, unknown>) => {
+      for (const listener of clientNamed("laptop").handlers.event) {
+        listener({ seq, event } as unknown as EventEnvelope);
+      }
+    };
+    send(50, { type: "turn_started", thread_id: "t_2", turn_id: "u_lost" });
+    send(51, { type: "thread_upserted", ...thread("t_gone", "host_laptop", "Not in the backup") });
+    await settle();
+    store.focusMachine("local");
+    await settle();
+
+    // The same journal, but it ends at 20: the daemon asks for a reload.
+    fake.heads.laptop = 20;
+    connect(
+      "laptop",
+      {
+        reconnected: true,
+        snapshotRequired: true,
+        journalId: "j_laptop",
+        daemonBootId: "boot_l2",
+      },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    const laptop = store.getState().elsewhere[LAPTOP];
+    expect(laptop?.threads.t_gone).toBeUndefined();
+    expect(laptop?.logs.t_2).toMatchObject({ cached: true, truncated: true });
+
+    clientNamed("laptop").requests.length = 0;
+    store.openThread(scopedThreadId(LAPTOP, "t_2"));
+    await settle();
+    // From the start, never from a cursor the restored journal has not reached.
+    expect(clientNamed("laptop").requests.filter((body) => body.type === "get_thread")).toEqual([
+      expect.objectContaining({ thread_id: "t_2", since_seq: 0 }),
+    ]);
+    expect(store.getState().logs.t_2?.turns).toEqual([]);
+  });
+
   describe("a thread started here whose computer then went to the back", () => {
     /** `get_thread` requests for `threadId` a client sent. */
     function reads(name: string, threadId: string): number {

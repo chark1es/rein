@@ -3352,6 +3352,22 @@ function refreshQueues(key: MachineKey | null): void {
   }
 }
 
+/**
+ * Open logs after the daemon skipped the gap: also what one restored from an
+ * older backup answers, whose journal ends below this device's cursor. Neither
+ * a cursor nor what is above it means anything then, so each stops taking
+ * events and is read again whole. The rows' sequences go too ({@link
+ * mergeThreadList} would keep a row the restored daemon never had).
+ */
+function outdatedLogs(logs: Record<ThreadId, ThreadLog>): Record<ThreadId, ThreadLog> {
+  return Object.fromEntries(
+    Object.entries(logs).map(([threadId, log]) => [
+      threadId,
+      log.loaded && !log.loading ? { ...log, cached: true, truncated: true } : log,
+    ]),
+  );
+}
+
 /** What a hello says about the daemon, as connection fields. */
 function readyFields(
   state: Pick<AppState, "hostSwitches">,
@@ -3566,14 +3582,15 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     // Any other log kept from when it was in front may stop short of what
     // the daemon skipped: it catches up when it is in front again. Marked
     // before the replay is folded, so its cursor stays where it was.
-    logs: Object.fromEntries(
-      Object.entries(slice.logs).map(([threadId, log]) => [
-        threadId,
-        (info.snapshotRequired || info.reconnected) && !unbroken.has(threadId)
-          ? { ...log, cached: log.loaded }
-          : log,
-      ]),
-    ),
+    logs: info.snapshotRequired
+      ? outdatedLogs(slice.logs)
+      : Object.fromEntries(
+          Object.entries(slice.logs).map(([threadId, log]) => [
+            threadId,
+            info.reconnected && !unbroken.has(threadId) ? { ...log, cached: log.loaded } : log,
+          ]),
+        ),
+    ...(info.snapshotRequired ? { threadSeqs: {} } : {}),
     ...(keepList ? { loadingThreads: false, threadsError: null, lastSyncAt: Date.now() } : {}),
   }));
   noteMachineHello(app, info);
@@ -4805,11 +4822,7 @@ function adoptLiveHost(info: ReadyInfo): void {
   liveBootId = info.daemonBootId;
   if (info.snapshotRequired) {
     const state = getState();
-    const logs: Record<ThreadId, ThreadLog> = {};
-    for (const [threadId, log] of Object.entries(state.logs)) {
-      logs[threadId] = log.loaded && !log.loading ? { ...log, cached: true } : log;
-    }
-    setState({ ...state, logs });
+    setState({ ...state, logs: outdatedLogs(state.logs), threadSeqs: {} });
   }
   // A daemon reached by address had no trusted identity at boot; now that
   // its hello named its journal, its saved list can stand in until its own
