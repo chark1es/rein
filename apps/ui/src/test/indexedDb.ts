@@ -40,6 +40,8 @@ export type FakeIndexedDb = {
   failWrites(name: string, store: string): void;
   /** Lets writes to `store` in database `name` succeed again. */
   allowWrites(name: string, store: string): void;
+  /** The next write to `name` lands, but the page is told that it failed. */
+  loseNextAnswer(name: string): void;
   /** The rows of one store, or undefined when the database or store is missing. */
   rows(name: string, store: string): Map<unknown, Row> | undefined;
   /** Keeps a connection to `name` open, like another tab; returns its release. */
@@ -60,6 +62,7 @@ export type FakeIndexedDb = {
 export function fakeIndexedDb(): FakeIndexedDb {
   const databases = new Map<string, FakeDatabase>();
   const failing = new Set<string>();
+  const losing = new Set<string>();
   const held = new Map<string, number>();
   const open = new Map<string, number>();
   /** Per name: a queued delete, and the opens waiting behind it. */
@@ -130,6 +133,10 @@ export function fakeIndexedDb(): FakeIndexedDb {
         if (tx.error) {
           // All of a transaction or none of it.
           for (const { store, rows } of before) store.rows = rows;
+          tx.onerror?.();
+        } else if (mode === "readwrite" && losing.delete(name)) {
+          // i18n-ignore-next-line: a test fake's own error, never shown to a person
+          tx.error = new Error("the answer was lost");
           tx.onerror?.();
         } else {
           tx.oncomplete?.();
@@ -213,6 +220,7 @@ export function fakeIndexedDb(): FakeIndexedDb {
     factory,
     databases,
     failWrites: (name, store) => failing.add(`${name}/${store}`),
+    loseNextAnswer: (name) => void losing.add(name),
     allowWrites: (name, store) => failing.delete(`${name}/${store}`),
     rows: (name, store) => databases.get(name)?.stores.get(store)?.rows,
     holdConnection(name) {

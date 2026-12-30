@@ -73,8 +73,8 @@ describe("a computer that refuses this device (ADR-297)", () => {
   });
 
   it("offers an unsaved edit and an unsent comment, with the file each is about", async () => {
+    await resetKeptWorkForTests();
     vi.stubGlobal("indexedDB", fakeIndexedDb().factory);
-    resetKeptWorkForTests();
     const plain = {
       maxChars: 1_000,
       sizeOf: (text: string) => text.length,

@@ -285,6 +285,63 @@ describe("work kept on this device", () => {
     expect(one.elsewhere).toHaveBeenLastCalledWith("journal:a", ["a.ts"], "second window");
   });
 
+  describe("a removal wins over every write asked for before it", () => {
+    const setUp = async () => {
+      const page = await openPage();
+      const owner = await page.reach("journal:a");
+      const gone = async () => {
+        await page.kept.flush();
+        expect(stored()).toEqual([]);
+        const next = await openPage();
+        expect(await next.kept.list(await next.reach("journal:a"), [])).toEqual([]);
+      };
+      return { page, owner, gone };
+    };
+
+    it("one that is under way", async () => {
+      const { page, owner, gone } = await setUp();
+      page.kept.write(owner, ["a"], "one");
+      const writing = page.kept.flush();
+      page.kept.remove(owner, ["a"]);
+      await writing;
+      await gone();
+    });
+
+    it("one the page was put away with", async () => {
+      const { page, owner, gone } = await setUp();
+      page.kept.write(owner, ["a"], "one");
+      window.dispatchEvent(new Event("pagehide"));
+      page.kept.write(owner, ["a"], "two");
+      window.dispatchEvent(new Event("pagehide"));
+      page.kept.remove(owner, ["a"]);
+      window.dispatchEvent(new Event("pagehide"));
+      await gone();
+    });
+
+    it("one that landed without the page hearing of it", async () => {
+      const { page, owner, gone } = await setUp();
+      idb.loseNextAnswer("rein-kept-work");
+      page.kept.write(owner, ["a"], "one");
+      await page.kept.flush();
+      expect(stored()).toEqual(["one"]);
+      page.kept.remove(owner, ["a"]);
+      await gone();
+    });
+
+    it("and is none when the work is put back at once", async () => {
+      const { page, owner } = await setUp();
+      page.kept.write(owner, ["a"], "one");
+      await page.kept.flush();
+      page.kept.remove(owner, ["a"]);
+      page.kept.write(owner, ["a"], "one");
+      // Its row is there all along: a crash in between would lose it.
+      for (let step = 0; step < 20; step += 1) {
+        expect(stored()).toEqual(["one"]);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+    });
+  });
+
   it("does not bring back what was removed while it was read", async () => {
     const page = await openPage();
     const owner = await page.reach("journal:a");

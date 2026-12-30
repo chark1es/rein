@@ -102,6 +102,8 @@ const stores = new Set<{
   forgotten: (gone: (owner: Whose) => boolean) => void;
   discarded: (key: string) => void;
   changed: (keys: readonly string[]) => void;
+  /** Forgets what the page holds, as when it is closed; for tests. */
+  reset: () => void;
 }>();
 /** Told when any row changed, in this window or another. */
 const rowListeners = new Set<() => void>();
@@ -401,7 +403,7 @@ export function useUnsentWork(target: string): {
 // ---------------------------------------------------------------------------
 
 /** Tells this page's rows from another window's. */
-const page = Math.random().toString(36).slice(2);
+let page = Math.random().toString(36).slice(2);
 let written = 0;
 
 export type KeptEntry<T> = {
@@ -420,7 +422,11 @@ export type KeptWork<T> = {
   list: (owner: WorkOwner, parts: readonly string[]) => Promise<KeptEntry<T>[]>;
   /** Keeps a value: written soon, and at once when the page is hidden. */
   write: (owner: WorkOwner, parts: readonly string[], value: T) => void;
-  /** Removes an entry, unless another window wrote it since. */
+  /**
+   * Removes an entry, unless another window wrote it since. It wins over every
+   * write asked for before it, also one that is under way: an entry has one
+   * latest word (`pending`), and the database hears them in order.
+   */
   remove: (owner: WorkOwner, parts: readonly string[]) => void;
   /** Whether the last value written is stored, so that a reload finds it. */
   holds: (owner: WorkOwner, parts: readonly string[]) => boolean;
@@ -503,7 +509,12 @@ export function createKeptWork<T>(
         if (settled) return null;
         const all = work(rows);
         const there = all.find((row) => row.key === key);
-        const isOurs = !there || there.revision === seen.get(key)?.revision;
+        // Also one this page wrote and never heard of: the answer to a write can
+        // be lost, and a removal must still find what it left.
+        const isOurs =
+          !there ||
+          there.revision === seen.get(key)?.revision ||
+          there.revision.startsWith(`${page}-`);
         if (value === null) {
           settled = true;
           return there && isOurs ? { drop: bothRows(there) } : null;
@@ -614,6 +625,12 @@ export function createKeptWork<T>(
   }
 
   stores.add({
+    reset() {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      waitingSince = null;
+      for (const map of [pending, saving, seen, touched]) map.clear();
+    },
     forgotten(gone) {
       for (const [key, { owner }] of [...pending]) if (gone(owner)) pending.delete(key);
       for (const [key, { owner }] of [...seen]) if (gone(owner)) seen.delete(key);
@@ -679,7 +696,9 @@ export function createKeptWork<T>(
     },
     remove(owner, parts) {
       put(owner, parts, null);
-      void flush();
+      // Once the code that asked is done: work that is only being moved about is
+      // put back by then, and its row was never gone.
+      queueMicrotask(() => void flush());
     },
     holds(owner, parts) {
       const key = keyOf(owner, parts);
@@ -717,9 +736,22 @@ export function createKeptWork<T>(
   };
 }
 
-/** Back to a page just opened, for tests; what is stored stays, as after a reload. */
-export function resetKeptWorkForTests(): void {
+/**
+ * The page is closed and opened again, for tests: what is stored stays, and what
+ * waited in the old one is gone. Await it before the next test's database is put
+ * in place, or the last steps of the old page land there.
+ */
+export async function resetKeptWorkForTests(): Promise<void> {
+  for (const store of stores) store.reset();
+  // A step under way may still ask for another one.
+  for (let last: unknown = null; last !== queue; ) {
+    last = queue;
+    await last;
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+  }
+  for (const store of stores) store.reset();
   owners.clear();
   database = undefined;
+  page = Math.random().toString(36).slice(2);
   for (const listener of [...ownerListeners]) listener();
 }
