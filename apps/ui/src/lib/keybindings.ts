@@ -739,45 +739,52 @@ export function parseChord(value: string): Chord | null {
 
 const STORAGE_KEY = "rein.keybindings";
 
-function loadOverrides(): Partial<Record<CommandId, string>> {
+type Overrides = Partial<Record<CommandId, string>>;
+
+/** The saved bindings as they are, those of a newer version included. */
+function readSaved(): Record<string, unknown> {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const out: Partial<Record<CommandId, string>> = {};
-    for (const [id, binding] of Object.entries(parsed)) {
-      if (SPEC.has(id as CommandId) && typeof binding === "string" && parseChord(binding)) {
-        out[id as CommandId] = binding;
-      }
-    }
-    return out;
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "null");
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
   } catch {
     return {};
   }
+}
+
+/** The saved bindings this version knows: another tab may run a newer one. */
+function known(saved: Record<string, unknown>): Overrides {
+  const out: Overrides = {};
+  for (const [id, binding] of Object.entries(saved)) {
+    if (SPEC.has(id as CommandId) && typeof binding === "string" && parseChord(binding)) {
+      out[id as CommandId] = binding;
+    }
+  }
+  return out;
 }
 
 let version = 0;
 const listeners = new Set<() => void>();
 
 // Saved bindings are kept current across tabs (`storedSetting`): a rebind
-// starts from what is stored now, so another tab's rebinds stay.
-const storedOverrides = storedSetting<Partial<Record<CommandId, string>>>({
+// starts from what is stored now, so another tab's rebinds stay. They are kept
+// raw, so an entry this version cannot read goes back as it was.
+const storedOverrides = storedSetting<Record<string, unknown>>({
   key: STORAGE_KEY,
-  read: () => (typeof window === "undefined" ? {} : loadOverrides()),
+  read: () => (typeof window === "undefined" ? {} : readSaved()),
   write: (value) => window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value)),
   onChange: () => {
-    overrides = storedOverrides.get();
+    overrides = known(storedOverrides.get());
     version += 1;
     for (const listener of listeners) listener();
   },
 });
 
-let overrides: Partial<Record<CommandId, string>> = storedOverrides.get();
+let overrides: Overrides = known(storedOverrides.get());
 
 /** Changes the saved bindings from the stored ones; a refused write still applies. */
-function commit(
-  change: (latest: Partial<Record<CommandId, string>>) => Partial<Record<CommandId, string>>,
-): void {
+function commit(change: (latest: Record<string, unknown>) => Record<string, unknown>): void {
   storedOverrides.update(change);
 }
 

@@ -553,6 +553,127 @@ describe("a held shortcut", () => {
   });
 });
 
+describe("shortcuts and what lies over the thread", () => {
+  const before = getState();
+  const chord = (key: string, code: string, more: KeyboardEventInit = {}) => ({
+    key,
+    code,
+    ctrlKey: true,
+    ...more,
+  });
+  const settle = chord("S", "KeyS", { shiftKey: true });
+  const BEHIND: [string, KeyboardEventInit][] = [
+    ["settle", settle],
+    ["next thread", chord("ArrowDown", "ArrowDown", { altKey: true })],
+    ["the inbox", chord("H", "KeyH", { shiftKey: true })],
+    ["the sidebar", chord("b", "KeyB")],
+    ["the panel", chord("b", "KeyB", { altKey: true })],
+    ["the terminal", chord("`", "Backquote")],
+    ["find", chord("f", "KeyF")],
+  ];
+  /** What any of them would have changed. */
+  const page = () => {
+    const { route, layout, newThreadOpen } = getState().ui;
+    return JSON.stringify([
+      route,
+      layout,
+      newThreadOpen,
+      getState().pendingActions,
+      getThreadFind(),
+    ]);
+  };
+
+  /** Opens `role` over the page as the app's dialogs and menus are drawn. */
+  function openLayer(role: string, attribute: string): HTMLElement {
+    const layer = document.createElement("div");
+    layer.setAttribute("role", role);
+    layer.setAttribute(attribute, "true");
+    layer.innerHTML = '<input aria-label="name" />';
+    document.body.append(layer);
+    const field = layer.querySelector("input") as HTMLInputElement;
+    field.focus();
+    return field;
+  }
+
+  beforeEach(() => {
+    store.setState({
+      ...before,
+      threads: { a1: row("a1", {}), a2: row("a2", {}) },
+      ui: {
+        ...before.ui,
+        route: { kind: "thread", threadId: "a1" },
+        selectedThreadId: "a1",
+        newThreadOpen: false,
+        paletteOpen: false,
+        shortcutsOpen: false,
+      },
+    });
+    render(<Shortcuts />);
+  });
+  afterEach(() => {
+    document.body.innerHTML = "";
+    closeThreadFind();
+    store.setState(before);
+  });
+
+  it.each([
+    ["a dialog", "dialog", "aria-modal"],
+    ["a menu", "menu", "data-open"],
+    ["a list", "listbox", "data-open"],
+  ])("never act behind %s, and work again once it is closed", (_name, role, attribute) => {
+    const field = openLayer(role, attribute);
+    const held = page();
+    for (const [name, press] of BEHIND) {
+      fireEvent.keyDown(field, press);
+      expect(page(), name).toBe(held);
+      expect(document.activeElement, name).toBe(field);
+    }
+    field.parentElement?.remove();
+    fireEvent.keyDown(document.body, chord("b", "KeyB"));
+    expect(page()).not.toBe(held);
+  });
+
+  it("still open the palette over a dialog", () => {
+    fireEvent.keyDown(openLayer("dialog", "aria-modal"), chord("k", "KeyK"));
+    expect(getState().ui.paletteOpen).toBe(true);
+  });
+
+  it("go elsewhere from the palette, which acts on nothing behind it", () => {
+    store.setState({ ...getState(), ui: { ...getState().ui, paletteOpen: true } });
+    const field = openLayer("dialog", "aria-modal");
+    const held = page();
+    fireEvent.keyDown(field, settle);
+    expect(page()).toBe(held);
+    fireEvent.keyDown(field, chord("H", "KeyH", { shiftKey: true }));
+    expect(getState().ui.route).toEqual({ kind: "inbox" });
+    expect(getState().ui.paletteOpen).toBe(false);
+  });
+
+  it("do not settle the thread under a draft", () => {
+    store.setState({ ...getState(), ui: { ...getState().ui, newThreadOpen: true } });
+    const held = page();
+    fireEvent.keyDown(document.body, settle);
+    expect(page()).toBe(held);
+  });
+
+  it("leave the snooze chord to what AltGr types", () => {
+    const field = document.querySelector("textarea") as HTMLTextAreaElement;
+    const press = createEvent.keyDown(field, {
+      key: "ś",
+      code: "KeyS",
+      ctrlKey: true,
+      altKey: true,
+    });
+    Object.defineProperty(press, "getModifierState", {
+      value: (key: string) => key === "AltGraph",
+    });
+    const held = page();
+    fireEvent(field, press);
+    expect(page()).toBe(held);
+    expect(press.defaultPrevented).toBe(false);
+  });
+});
+
 describe("the appearance reset chord (ADR-150)", () => {
   it("brings Quiet back and turns custom CSS off from inside a text field", async () => {
     const appearance = await import("@/lib/theme/appearance");

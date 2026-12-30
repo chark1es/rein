@@ -92,6 +92,8 @@ export type SearchState = {
   glob: string | null;
   running: boolean;
   results: FsSearchMatch[];
+  /** The results are the last search's, until the running one has its first. */
+  stale: boolean;
   truncated: boolean;
   error: ProtoError | null;
   searchId: string | null;
@@ -174,10 +176,20 @@ const emptySearch: SearchState = {
   glob: null,
   running: false,
   results: [],
+  stale: false,
   truncated: false,
   error: null,
   searchId: null,
 };
+
+/** A search that ended: what it did not get to replace is not its answer. */
+function ended(search: SearchState): SearchState {
+  return {
+    ...search,
+    running: false,
+    ...(search.stale ? { results: [], stale: false, truncated: false } : {}),
+  };
+}
 
 function initialState(): IdeState {
   return {
@@ -1823,9 +1835,7 @@ export function useIdeSession(
   const stopSearch = useCallback(() => {
     cancelSearch();
     setState((current) =>
-      current.search.running
-        ? { ...current, search: { ...current.search, running: false } }
-        : current,
+      current.search.running ? { ...current, search: ended(current.search) } : current,
     );
   }, [cancelSearch, setState]);
 
@@ -1846,7 +1856,15 @@ export function useIdeSession(
           ...current,
           // The cancelled search's own `done` is dropped now, so clear its
           // spinner here.
-          search: { ...current.search, ...input, results: [], running: false, searchId: null },
+          search: {
+            ...current.search,
+            ...input,
+            results: [],
+            stale: false,
+            truncated: false,
+            running: false,
+            searchId: null,
+          },
         }));
         return;
       }
@@ -1857,8 +1875,7 @@ export function useIdeSession(
           ...current.search,
           ...input,
           running: true,
-          results: [],
-          truncated: false,
+          stale: current.search.results.length > 0,
           error: null,
           searchId: null,
         },
@@ -1866,9 +1883,9 @@ export function useIdeSession(
       const client = getClient();
       // Search batches cannot be replayed. Mark partial results as interrupted
       // when the session ends, even if the watch never comes back.
-      let ended = false;
+      let gone = false;
       const stop = client.onSessionEnd(() => {
-        ended = true;
+        gone = true;
         stop();
         if (generation !== searchGenerationRef.current) return;
         searchGenerationRef.current += 1;
@@ -1877,8 +1894,7 @@ export function useIdeSession(
         setState((current) => ({
           ...current,
           search: {
-            ...current.search,
-            running: false,
+            ...ended(current.search),
             searchId: null,
             error: clientProto("internal", "closed"),
           },
@@ -1903,7 +1919,7 @@ export function useIdeSession(
         }
         if (generation !== searchGenerationRef.current) {
           stop();
-          if (!ended) cancel(response.search_id);
+          if (!gone) cancel(response.search_id);
           return;
         }
         releaseSearch.current = (shouldCancel) => {
@@ -1921,7 +1937,7 @@ export function useIdeSession(
         searchIdRef.current = null;
         setState((current) => ({
           ...current,
-          search: { ...current.search, running: false, error: toProtoError(error) },
+          search: { ...ended(current.search), error: toProtoError(error) },
         }));
       }
     },
@@ -1999,7 +2015,7 @@ export function useIdeSession(
         ...stale,
         // A search still running when the workspace was left was cancelled
         // then, and its `done` will never land here.
-        search: { ...cached.search, running: false, searchId: null },
+        search: { ...ended(cached.search), searchId: null },
         workspaceKey,
         restoredTabs: cached.tabs.tabs.length,
         treeLoading: cached.listings[""] === undefined,
@@ -2232,15 +2248,21 @@ export function useIdeSession(
           releaseSearch.current = null;
           searchIdRef.current = null;
         }
-        setState((current) => ({
-          ...current,
-          search: {
-            ...current.search,
-            results: [...current.search.results, ...event.results],
-            running: !event.done,
-            truncated: current.search.truncated || event.truncated,
-          },
-        }));
+        setState(({ search, ...current }) => {
+          // The first matches, or the word that there are none, replace the
+          // last search's at once.
+          const first = search.stale && (event.done || event.results.length > 0);
+          return {
+            ...current,
+            search: {
+              ...search,
+              results: first ? event.results : [...search.results, ...event.results],
+              stale: search.stale && !first,
+              running: !event.done,
+              truncated: (search.truncated && !first) || event.truncated,
+            },
+          };
+        });
         return;
       }
       const seen = workspaceChanges(event, watchedPath);

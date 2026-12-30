@@ -824,23 +824,23 @@ export function CommandPalette() {
         },
       ];
     });
-  if (messageHits.length > 0 || messages.more) {
+  if (messageHits.length > 0 || messages.more || messages.failed) {
     groups.push({
       key: "messages",
       heading: t("palette.groups.inMessages"),
       rows: [
         ...messageRows(),
-        ...(messages.more
+        ...(messages.more || messages.failed
           ? [
               {
                 key: "messages:older",
                 value: query,
                 preRanked: true,
-                label: t("palette.searchOlder"),
+                label: messages.failed ? t("palette.searchAgain") : t("palette.searchOlder"),
                 icon: <HistoryIcon aria-hidden />,
-                trailing: t("palette.searchedNewest"),
+                trailing: messages.failed ? t("palette.searchFailed") : t("palette.searchedNewest"),
                 disabled: messages.loading,
-                // Stays open: the older matches join this list.
+                // Stays open: what it finds joins this list.
                 onSelect: messages.searchOlder,
               } satisfies PaletteRow,
             ]
@@ -1101,7 +1101,9 @@ export function CommandPalette() {
             ) : null
           }
         />
-        <CommandEmpty>{t("palette.empty")}</CommandEmpty>
+        <CommandEmpty>
+          {messages.loading ? t("palette.searching") : t("palette.empty")}
+        </CommandEmpty>
         <CommandList>
           {ranked.map((group) => (
             <CommandGroup key={group.key} heading={group.heading}>

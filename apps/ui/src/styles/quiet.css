@@ -7787,6 +7787,10 @@ html.q-scanning #root {
   align-self: flex-end;
   padding-right: 8px;
 }
+/* The last search's matches, until the running one has its first. */
+.q-search-results[inert] {
+  opacity: 0.55;
+}
 .q-ide-empty {
   flex: 1;
   display: grid;

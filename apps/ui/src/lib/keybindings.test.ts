@@ -15,6 +15,7 @@ import {
   matchCommand,
   parseChord,
   physicalKey,
+  reloadKeybindings,
   resetAllBindings,
   resetBinding,
 } from "./keybindings";
@@ -384,6 +385,44 @@ describe("shortcuts in the hosted web app (ADR-098)", () => {
     expect(keys.bindingFor("thread.new")).toBe("mod+shift+alt+n");
     expect(keys.rebind("thread.new", "mod+shift+alt+n")).toEqual({ ok: true });
     expect(keys.isCustomized("thread.new")).toBe(false);
+  });
+});
+
+describe("bindings a newer version saved", () => {
+  const KEY = "rein.keybindings";
+  const saved = () => JSON.parse(window.localStorage.getItem(KEY) ?? "{}");
+  const newer = {
+    "thread.teleport": "mod+shift+y",
+    "nav.usage": "leader>u",
+    "theme.toggle": { chord: "mod+t" },
+  };
+  beforeEach(() => {
+    const values = new Map([[KEY, JSON.stringify(newer)]]);
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => void values.set(key, value),
+      },
+    });
+    reloadKeybindings();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    resetAllBindings();
+  });
+
+  it("run nothing here, and survive an edit and a reset of another shortcut", () => {
+    expect(bindingFor("nav.usage")).toBe("mod+shift+u");
+    expect(commandForBinding("mod+shift+y")).toBeNull();
+    expect(rebind("terminal.toggle", "mod+shift+y")).toEqual({ ok: true });
+    expect(saved()).toEqual({ ...newer, "terminal.toggle": "mod+shift+y" });
+    resetBinding("terminal.toggle");
+    expect(saved()).toEqual(newer);
+  });
+
+  it("give way to a chord chosen here for the same command", () => {
+    expect(rebind("nav.usage", "mod+shift+y")).toEqual({ ok: true });
+    expect(saved()).toEqual({ ...newer, "nav.usage": "mod+shift+y" });
   });
 });
 

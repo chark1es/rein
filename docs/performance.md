@@ -220,7 +220,10 @@ otherwise load it lazily (see below).
   - While a screen loads it shows a skeleton of its shape. If its code does not arrive (offline, or
     a deploy renamed it while the window was open), the page reloads once
     (`lib/platform/staleChunks.ts`); after that the screen says it did not load and offers Retry,
-    and the rest of the app keeps working.
+    and the rest of the app keeps working. Code fetched ahead of need never reloads the page: only
+    a screen somebody opened does.
+  - If the web app's own script, or one it needs to start, does not arrive, `public/theme-boot.js`
+    loads the page again, once per build in a tab, and then says so with **Retry**.
 - **Memory is bounded.** The logs of the 16 most recently opened threads stay in memory and follow
   live events (`OPEN_LOGS_MAX`); threads read ahead on hover are capped separately at 6
   (ADR-101). A thread waiting on the person (an approval, a question, a guest, a queued edit, a

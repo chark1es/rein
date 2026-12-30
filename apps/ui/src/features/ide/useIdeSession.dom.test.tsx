@@ -2646,6 +2646,69 @@ describe("watcher batches and searches (ADR-209)", () => {
     expect(latest?.state.search.results).toEqual([]);
   });
 
+  describe("a search that is refined", () => {
+    const match = (path: string) => ({ path, line_number: 1, column: 1, preview: path });
+    const run = (query: string) =>
+      act(async () => {
+        await latest?.runSearch({ query, regex: false, caseSensitive: false, glob: null });
+      });
+    const batch = (search_id: string, paths: string[], done: boolean) =>
+      act(async () => {
+        const results = paths.map(match);
+        const event = { type: "fs_search_batch", search_id, results, done, truncated: false };
+        for (const listener of [...state.listeners]) listener({ event });
+      });
+    const shown = () => {
+      const search = latest?.state.search;
+      return { paths: search?.results.map((each) => each.path), stale: search?.stale };
+    };
+    const held = { paths: ["old.ts"], stale: true };
+
+    beforeEach(async () => {
+      await mount();
+      await run("foo");
+      await batch("search-1", ["old.ts"], true);
+      expect(shown()).toEqual({ paths: ["old.ts"], stale: false });
+    });
+
+    it("keeps the last matches until its own arrive, and never mixes them", async () => {
+      await run("foobar");
+      expect(shown()).toEqual(held);
+      await batch("search-1", ["late.ts"], false);
+      await batch("search-2", [], false);
+      expect(shown()).toEqual(held);
+      await batch("search-2", ["new.ts"], false);
+      expect(shown()).toEqual({ paths: ["new.ts"], stale: false });
+      await batch("search-2", ["more.ts"], true);
+      expect(shown()).toEqual({ paths: ["new.ts", "more.ts"], stale: false });
+    });
+
+    it.each([
+      ["finds nothing", () => batch("search-2", [], true)],
+      ["is stopped", () => act(async () => latest?.stopSearch())],
+      [
+        "loses its connection",
+        async () =>
+          act(() => {
+            for (const end of [...state.ends]) end();
+          }),
+      ],
+    ])("lets them go when it %s", async (_how, end) => {
+      await run("foobar");
+      expect(shown()).toEqual(held);
+      await end();
+      expect(shown()).toEqual({ paths: [], stale: false });
+      expect(latest?.state.search.running).toBe(false);
+    });
+
+    it("lets them go when it is refused", async () => {
+      state.fail = { type: "fs_search", error: new Error("bad pattern") };
+      await run("foo(");
+      expect(shown()).toEqual({ paths: [], stale: false });
+      expect(latest?.state.search.error).not.toBeNull();
+    });
+  });
+
   it("coming back to a workspace left mid-search shows no stuck spinner", async () => {
     const home = workspace.path;
     await mount();

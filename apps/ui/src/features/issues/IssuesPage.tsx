@@ -75,6 +75,7 @@ import {
 } from "@/lib/store/appStore";
 import { frontThreadId } from "@/lib/store/machines";
 
+import { joined, useCommentPages } from "./commentPages";
 import {
   type IssueField,
   type IssueSave,
@@ -190,31 +191,37 @@ async function readNextPage(
   };
 }
 
+type Pages = { source: Source; rows: IssueRow[]; error: string | null };
+
+/** Whether pages up to `depth` are still to be read. One that failed is Load more's. */
+function shallow({ source, error }: Pages, depth: number): boolean {
+  return error === null && (source.page === 0 || (source.hasMore && source.page < depth));
+}
+
 /**
- * A source from its first page, as many pages deep as asked. A page that
+ * A source read on to as many pages as `depth` says by then. A page that
  * fails leaves those before it, and Load more tries it again. `superseded`
  * stops the reading: the next page would be asked of whichever computer is in
  * front by then.
  */
 async function readPages(
-  first: Source,
-  depth: number,
+  from: Pages,
+  depth: (source: Source) => number,
   filter: ForgeIssueFilter,
   query: string | null,
   superseded: () => boolean,
-): Promise<{ source: Source; rows: IssueRow[]; error: string | null }> {
-  let source = first;
-  let rows: IssueRow[] = [];
+): Promise<Pages> {
+  let { source, rows } = from;
   try {
-    do {
+    while (shallow({ ...from, source }, depth(source)) && !superseded()) {
       const next = await readNextPage(source, filter, query);
       source = next.source;
       rows = mergeRows(rows, next.rows);
-    } while (source.hasMore && source.page < depth && !superseded());
+    }
   } catch (cause) {
     return { source, rows, error: issueError(cause) };
   }
-  return { source, rows, error: null };
+  return { ...from, source, rows };
 }
 
 function sortRows(rows: IssueRow[]): IssueRow[] {
@@ -407,6 +414,8 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
   const [links, setLinks] = useState<{ threadId: string; keys: ReadonlySet<string> } | null>(null);
   const linked = links !== null && links.threadId === selectedThreadId ? links.keys : NO_LINKS;
   const [refresh, setRefresh] = useState(0);
+  // A link is this computer's own record: no tracker is read again for one.
+  const [linkReads, setLinkReads] = useState(0);
   // Bumped whenever the query changes, so a page that arrives late for a
   // superseded search or filter is discarded instead of spliced in.
   const queryToken = useRef(0);
@@ -546,7 +555,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
   }, [projects, session, interrupted]);
 
   useEffect(() => {
-    void refresh;
+    void linkReads;
     if (session === 0 || !selectedThreadId) return;
     let cancelled = false;
     api()
@@ -565,7 +574,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
     return () => {
       cancelled = true;
     };
-  }, [selectedThreadId, refresh, session, interrupted]);
+  }, [selectedThreadId, linkReads, session, interrupted]);
 
   // Build the account groups from visible projects, then read page one.
   useEffect(() => {
@@ -708,26 +717,29 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
       land();
       return;
     }
-    // Rows from an earlier connection are replaced by as many pages as were
-    // loaded, so the list keeps its length and its place.
-    const depths = new Map<string, number>();
-    if (onScreen.landed !== session) {
-      for (const source of onScreen.groups.flatMap((group) => group.sources)) {
-        depths.set(sourceSignatureKey(source), source.page);
+    // Rows on screen are replaced by as many pages as there are by then, one
+    // that is still on its way included, so the list keeps its length and its
+    // place. Another filter or search emptied it first.
+    const depth = (source: Source): number => {
+      const key = sourceSignatureKey(source);
+      for (const group of shown.current.groups) {
+        const known = group.sources.find((each) => sourceSignatureKey(each) === key);
+        if (known) return known.page + (group.loading && known.hasMore ? 1 : 0);
       }
-    }
+      return 1;
+    };
     const superseded = () => cancelled || token !== queryToken.current;
-    void Promise.all(
-      fetched.map((source) =>
-        readPages(
-          source,
-          depths.get(sourceSignatureKey(source)) ?? 1,
-          filter,
-          search || null,
-          superseded,
-        ),
-      ),
-    ).then((results) => {
+    const readAll = async (): Promise<Pages[]> => {
+      let results: Pages[] = fetched.map((source) => ({ source, rows: [], error: null }));
+      // Again when Load more went further while another source was still read.
+      while (!superseded() && results.some((result) => shallow(result, depth(result.source)))) {
+        results = await Promise.all(
+          results.map((from) => readPages(from, depth, filter, search || null, superseded)),
+        );
+      }
+      return results;
+    };
+    void readAll().then((results) => {
       if (superseded()) return;
       if (results.some((result) => result.error !== null) && interrupted()) return;
       const byAccount = new Map<string, Group>();
@@ -877,15 +889,22 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
       setGroups((current) =>
         current.map((item) => {
           if (item.key !== group.key) return item;
-          const rows = additions.reduce(
-            (all, addition) => mergeRows(all, addition.rows),
-            item.rows,
-          );
-          const errors = additions
+          // A refresh meanwhile may have read these pages too, and newer.
+          const news = additions.filter((addition) => {
+            const known = item.sources.find(
+              (each) => sourceKey(each) === sourceKey(addition.source),
+            );
+            if (!known) return false;
+            return addition.error === null
+              ? addition.source.page > known.page
+              : addition.source.page === known.page;
+          });
+          const rows = news.reduce((all, addition) => mergeRows(all, addition.rows), item.rows);
+          const errors = news
             .map((addition) => addition.error)
             .filter((message): message is string => Boolean(message));
           const updated = new Map(
-            additions.map((addition) => [sourceKey(addition.source), addition.source]),
+            news.map((addition) => [sourceKey(addition.source), addition.source]),
           );
           const sources = item.sources.map((source) => updated.get(sourceKey(source)) ?? source);
           return {
@@ -1375,7 +1394,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
                 setRefresh((value) => value + 1);
               }}
               onLinkChange={() => {
-                setRefresh((value) => value + 1);
+                setLinkReads((value) => value + 1);
                 if (threadId) notifyThreadIssueLinks(threadId);
               }}
             />
@@ -1398,7 +1417,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
                 setRefresh((value) => value + 1);
               }}
               onLinkChange={() => {
-                setRefresh((value) => value + 1);
+                setLinkReads((value) => value + 1);
                 if (threadId) notifyThreadIssueLinks(threadId);
               }}
             />
@@ -1607,6 +1626,7 @@ function IssueDetail({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [moreComments, setMoreComments] = useState(false);
+  const pages = useCommentPages();
   const [closeReason, setCloseReason] = useState<CloseReason>("completed");
   const [duplicateNumber, setDuplicateNumber] = useState("");
 
@@ -1662,26 +1682,38 @@ function IssueDetail({
       setLoading(false);
     };
     if (row.scope.tracker === "forge" && repo) {
+      const commentPage = async (cursor: string | null) => {
+        const page = await api().forgeIssueComments(row.accountId, repo, number, cursor);
+        return { comments: page.comments, next: page.next_cursor };
+      };
       Promise.all([
         api().getForgeIssue(row.accountId, repo, number),
-        api().forgeIssueComments(row.accountId, repo, number, null),
+        pages.reread(commentPage(null), commentPage),
       ])
         .then(([detail, page]) => {
           if (cancelled) return;
           setForge(detail.issue);
           setComments(page.comments);
-          setCommentsCursor(page.next_cursor);
+          setCommentsCursor(page.next);
           setReadOnly(detail.readOnly);
           answered();
         })
         .catch(failed);
     } else {
-      api()
-        .getLinearIssue(row.accountId, row.id, null)
-        .then(({ issue, readOnly: readOnlyIssue }) => {
+      const read = (cursor: string | null) => api().getLinearIssue(row.accountId, row.id, cursor);
+      const commentPage = async (from: ReturnType<typeof read>) => {
+        const { issue } = await from;
+        return { comments: issue.comments, next: issue.comments_next_cursor };
+      };
+      const detail = read(null);
+      Promise.all([
+        detail,
+        pages.reread(commentPage(detail), (cursor) => commentPage(read(cursor))),
+      ])
+        .then(([{ issue, readOnly: readOnlyIssue }, page]) => {
           if (cancelled) return;
-          setLinear(issue);
-          setLinearCommentsCursor(issue.comments_next_cursor);
+          setLinear({ ...issue, comments: page.comments });
+          setLinearCommentsCursor(page.next);
           setReadOnly(readOnlyIssue);
           answered();
         })
@@ -1702,6 +1734,7 @@ function IssueDetail({
     interrupted,
     memory,
     detailKey,
+    pages,
   ]);
 
   useEffect(() => {
@@ -1804,28 +1837,27 @@ function IssueDetail({
   const loadMoreComments = () =>
     readMoreComments(async () => {
       if (!repo || !commentsCursor) return;
-      const page = await api().forgeIssueComments(row.accountId, repo, number, commentsCursor);
-      setComments((current) => [...current, ...page.comments]);
-      setCommentsCursor(page.next_cursor);
+      await pages.more(
+        () => api().forgeIssueComments(row.accountId, repo, number, commentsCursor),
+        (page) => {
+          setComments((current) => joined(current, page.comments));
+          setCommentsCursor(page.next_cursor);
+        },
+      );
     });
 
   const loadMoreLinearComments = () =>
     readMoreComments(async () => {
       if (!linearCommentsCursor) return;
-      const { issue } = await api().getLinearIssue(row.accountId, row.id, linearCommentsCursor);
-      const seen = new Set((linear?.comments ?? []).map((item) => item.id));
-      setLinear((current) =>
-        current
-          ? {
-              ...current,
-              comments: [
-                ...current.comments,
-                ...issue.comments.filter((item) => !seen.has(item.id)),
-              ],
-            }
-          : issue,
+      await pages.more(
+        () => api().getLinearIssue(row.accountId, row.id, linearCommentsCursor),
+        ({ issue }) => {
+          setLinear((current) =>
+            current ? { ...current, comments: joined(current.comments, issue.comments) } : issue,
+          );
+          setLinearCommentsCursor(issue.comments_next_cursor);
+        },
       );
-      setLinearCommentsCursor(issue.comments_next_cursor);
     });
 
   const postComment = () =>

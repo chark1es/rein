@@ -6,7 +6,7 @@ import {
   TypeIcon,
   Undo2Icon,
 } from "lucide-react";
-import { type PointerEvent, useEffect, useRef, useState } from "react";
+import { memo, type PointerEvent, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -30,6 +30,7 @@ import {
   addMark,
   arrowPath,
   flattenImage,
+  growPenPath,
   isMeaningful,
   LABEL_SCREEN_SIZE,
   labelOutline,
@@ -53,7 +54,14 @@ const TOOLS: { id: AnnotationTool; icon: typeof PencilIcon }[] = [
   { id: "text", icon: TypeIcon },
 ];
 
-function MarkShape({ mark }: { mark: Mark }) {
+/** One mark. `path` is a pen stroke's path data when it is known already. */
+const MarkShape = memo(function MarkShape({
+  mark,
+  path,
+}: {
+  mark: Mark;
+  path?: string | undefined;
+}) {
   if (mark.kind === "text") {
     return (
       <text
@@ -76,9 +84,18 @@ function MarkShape({ mark }: { mark: Mark }) {
     const box = rectBox(mark.from, mark.to);
     return <rect {...box} stroke={mark.color} strokeWidth={mark.width} fill="none" />;
   }
-  const d = mark.kind === "pen" ? penPath(mark.points) : arrowPath(mark.from, mark.to, mark.width);
+  const d =
+    path ??
+    (mark.kind === "pen" ? penPath(mark.points) : arrowPath(mark.from, mark.to, mark.width));
   return <path d={d} stroke={mark.color} strokeWidth={mark.width} fill="none" />;
-}
+});
+
+/**
+ * The mark under the pointer. A pen stroke's points are added in place, and
+ * its path grows with them, so a long stroke costs no more per move than a
+ * short one. `path` is what tells one drawing of it from the next.
+ */
+type Drawing = { mark: Mark; path?: string };
 
 type TextDraft = { at: Point; size: number; value: string };
 
@@ -112,7 +129,10 @@ export function ImageAnnotator({
   const [tool, setTool] = useState<AnnotationTool>("pen");
   const [color, setColor] = useState<string>(ANNOTATION_COLORS[0].value);
   const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
-  const [live, setLive] = useState<Mark | null>(null);
+  const drawing = useRef<Drawing | null>(null);
+  /** `drawing` as it was last put on screen. */
+  const [live, setLive] = useState<Drawing | null>(null);
+  const frame = useRef(0);
   const [textDraft, setTextDraft] = useState<TextDraft | null>(null);
   const [saving, setSaving] = useState(false);
   /**
@@ -131,6 +151,12 @@ export function ImageAnnotator({
     setUrl(next);
     return () => URL.revokeObjectURL(next);
   }, [original]);
+
+  const stopFrame = () => {
+    cancelAnimationFrame(frame.current);
+    frame.current = 0;
+  };
+  useEffect(() => () => cancelAnimationFrame(frame.current), []);
 
   const marks = history.present;
 
@@ -167,27 +193,37 @@ export function ImageAnnotator({
     event.currentTarget.setPointerCapture(event.pointerId);
     pointer.current = event.pointerId;
     const width = Math.max(1, Math.round(STROKE_SCREEN_WIDTH * scale * 10) / 10);
-    setLive(
+    drawing.current =
       tool === "pen"
-        ? { kind: "pen", color, width, points: [point] }
-        : { kind: tool, color, width, from: point, to: point },
-    );
+        ? { mark: { kind: "pen", color, width, points: [point] }, path: growPenPath("", point) }
+        : { mark: { kind: tool, color, width, from: point, to: point } };
+    setLive(drawing.current);
   };
 
   const onPointerMove = (event: PointerEvent<SVGSVGElement>) => {
-    if (pointer.current !== event.pointerId) return;
+    const current = drawing.current;
+    if (pointer.current !== event.pointerId || !current) return;
     const { point } = toImage(event);
-    setLive((current) => {
-      if (!current || current.kind === "text") return current;
-      if (current.kind === "pen") return { ...current, points: [...current.points, point] };
-      return { ...current, to: point };
+    const { mark } = current;
+    if (mark.kind === "pen") {
+      mark.points.push(point);
+      drawing.current = { mark, path: growPenPath(current.path ?? "", point) };
+    } else if (mark.kind !== "text") {
+      drawing.current = { mark: { ...mark, to: point } };
+    }
+    // A pen reports far more often than the screen draws.
+    frame.current ||= requestAnimationFrame(() => {
+      frame.current = 0;
+      setLive(drawing.current);
     });
   };
 
   const finish = (event: PointerEvent<SVGSVGElement>) => {
     if (pointer.current !== event.pointerId) return;
     pointer.current = null;
-    const mark = live;
+    stopFrame();
+    const mark = drawing.current?.mark;
+    drawing.current = null;
     setLive(null);
     if (mark && event.type !== "pointercancel" && isMeaningful(mark)) {
       setHistory((current) => addMark(current, mark));
@@ -392,7 +428,7 @@ export function ImageAnnotator({
                     // biome-ignore lint/suspicious/noArrayIndexKey: append-only list
                     <MarkShape key={index} mark={mark} />
                   ))}
-                  {live ? <MarkShape mark={live} /> : null}
+                  {live ? <MarkShape mark={live.mark} path={live.path} /> : null}
                   {textDraft?.value ? (
                     <MarkShape
                       mark={{

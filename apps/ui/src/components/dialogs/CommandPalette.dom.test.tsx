@@ -25,7 +25,7 @@ vi.mock("@/features/threads/extras", async (importOriginal) => ({
 }));
 
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
-import { forkThread, getState, store, unarchiveThread } from "@/lib/store/appStore";
+import { forkThread, getClient, getState, store, unarchiveThread } from "@/lib/store/appStore";
 import { CommandPalette } from "./CommandPalette";
 
 // The screen's own production preload list, not a hand-written superset.
@@ -286,6 +286,36 @@ describe("CommandPalette and side chats", () => {
     renderPalette([turn()], { ...summary, chat: true, side_chat_of: "thread_0" });
     await waitFor(() => forkItem());
     expect(screen.queryByText("Turn chat into project")).toBeNull();
+  });
+});
+
+describe("CommandPalette while messages are searched", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("says that nothing matches only once they were, and offers a failed search again", async () => {
+    const answers: { resolve: (page: unknown) => void; reject: (cause: Error) => void }[] = [];
+    vi.spyOn(getClient(), "request").mockImplementation(((request: { type: string }) =>
+      request.type === "search_threads"
+        ? new Promise((resolve, reject) => answers.push({ resolve, reject }))
+        : new Promise(() => undefined)) as never);
+    renderPalette([turn()]);
+    const nothing = /No commands match that/;
+    await act(async () => {
+      fireEvent.change(screen.getByRole("combobox"), { target: { value: "zzqqzz" } });
+    });
+    expect(screen.getByText("Searching messages…")).toBeTruthy();
+    expect(screen.queryByText(nothing)).toBeNull();
+    await waitFor(() => expect(answers).toHaveLength(1));
+    await act(async () => answers[0]?.reject(new Error("socket closed")));
+    expect(screen.queryByText(nothing)).toBeNull();
+    fireEvent.click(screen.getByText("Search messages again"));
+    await waitFor(() => expect(answers).toHaveLength(2));
+    await act(async () => answers[1]?.resolve({ hits: [] }));
+    expect(screen.queryByText("Search messages again")).toBeNull();
+    expect(screen.getByText(nothing)).toBeTruthy();
   });
 });
 
