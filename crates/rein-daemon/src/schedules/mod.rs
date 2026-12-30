@@ -2008,6 +2008,7 @@ impl ScheduleService {
     /// The current row is re-read under the per-task lock, so only bookkeeping
     /// fields are written: an edit or rotation that happened while the run was
     /// starting is kept, never reverted to the run's snapshot.
+    #[allow(clippy::too_many_arguments)]
     async fn record(
         &self,
         task_id: &ScheduleTaskId,
