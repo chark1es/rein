@@ -262,15 +262,20 @@ impl TranscriptRecord {
 /// read the rollout is imported on its own, as before.
 #[cfg(test)]
 fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
-    parse_with_budget(path, &Budget::new(super::MAX_FILE_BYTES))
+    parse_with_budget(
+        path,
+        &Budget::new(super::MAX_FILE_BYTES),
+        path.parent().unwrap(),
+    )
 }
 
 pub(super) fn parse_with_budget(
     path: &Path,
     bytes: &Budget,
+    home: &Path,
 ) -> Result<ParsedConversation, SkipReason> {
     let fallback = file_time(path);
-    let mut parser = RolloutParser::new(fallback);
+    let mut parser = RolloutParser::new(fallback, home);
     // A rollout without a rewind only needs one pass. Fold the first
     // records as we look for session_meta. Only restart when there is
     // inherited history to put before them.
@@ -300,7 +305,7 @@ pub(super) fn parse_with_budget(
         session_id: parser.session_id.take(),
         base: Some(base.clone()),
     };
-    parser = RolloutParser::new(fallback);
+    parser = RolloutParser::new(fallback, home);
     let prefixes = inherited_rollouts(path, header.session_id.as_deref(), base, bytes)?;
     for prefix in prefixes.iter().rev() {
         // An inherited record counts toward the same record and text limits as
@@ -312,7 +317,7 @@ pub(super) fn parse_with_budget(
             Err(SkipReason::Unreadable | SkipReason::NoWorkingDirectory)
                 if !super::input::compressed(&prefix.path) =>
             {
-                parser = RolloutParser::new(fallback);
+                parser = RolloutParser::new(fallback, home);
                 break;
             }
             Err(reason) => return Err(reason),
@@ -527,11 +532,11 @@ struct RolloutParser {
 }
 
 impl RolloutParser {
-    fn new(fallback: DateTime<Utc>) -> Self {
+    fn new(fallback: DateTime<Utc>, home: &Path) -> Self {
         Self {
             fallback,
             budget: RecordBudget::default(),
-            cwd: super::WorkingFolder::default(),
+            cwd: super::WorkingFolder::new(home),
             session_id: None,
             model: None,
             last_seen: None,
@@ -1107,16 +1112,16 @@ mod tests {
 
     #[test]
     fn compressed_rollouts_use_decoded_limits_and_validate_the_final_frame() {
-        let (_dir, path) = write_rollout(&[meta(), event_user("hello"), assistant("world")]);
+        let (dir, path) = write_rollout(&[meta(), event_user("hello"), assistant("world")]);
         let compressed = super::super::input::compressed_copy(&path);
         let size = std::fs::metadata(&path).unwrap().len();
         let plain = parse(&path).unwrap();
-        let decoded = parse_with_budget(&compressed, &Budget::new(size))
+        let decoded = parse_with_budget(&compressed, &Budget::new(size), dir.path())
             .expect("compressed import tests require zstd");
         assert_eq!(decoded.messages, plain.messages);
         assert_eq!(decoded.session_id, plain.session_id);
         assert_eq!(
-            parse_with_budget(&compressed, &Budget::new(size - 1)).unwrap_err(),
+            parse_with_budget(&compressed, &Budget::new(size - 1), dir.path()).unwrap_err(),
             SkipReason::ByteLimit
         );
         // All JSON records were valid. An incomplete following frame must
@@ -1188,7 +1193,7 @@ mod tests {
         .unwrap();
         write(original, "X", None, "bad");
         assert_eq!(parse(&child).unwrap_err(), SkipReason::DifferentSession);
-        let mut parser = RolloutParser::new(Utc::now());
+        let mut parser = RolloutParser::new(Utc::now(), dir.path());
         assert_eq!(
             read_prefix(&prefixes[1], &mut parser, &bytes),
             Err(SkipReason::DifferentSession)
@@ -1519,7 +1524,7 @@ mod tests {
 
     #[test]
     fn accounting_events_do_not_spend_the_message_allowance() {
-        let (_dir, path) = write_rollout(&[]);
+        let (dir, path) = write_rollout(&[]);
         let accounting = r#"{"type":"event_msg","payload":{"type":"token_count"}}
 "#
         .repeat(super::super::MAX_RECORDS + 1);
@@ -1529,7 +1534,7 @@ mod tests {
         assert_eq!(parsed.messages.len(), 2);
         assert_eq!(parsed.messages[1].text, "OK");
 
-        let mut parser = RolloutParser::new(Utc::now());
+        let mut parser = RolloutParser::new(Utc::now(), dir.path());
         for _ in 0..super::super::MAX_RECORDS {
             parser.budget.message().unwrap();
         }

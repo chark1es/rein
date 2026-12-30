@@ -238,18 +238,23 @@ fn without_context(mut text: &str) -> &str {
 /// Parses one conversation, streaming its records one at a time.
 #[cfg(test)]
 fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
-    parse_with_budget(path, &Budget::new(super::MAX_FILE_BYTES))
+    parse_with_budget(
+        path,
+        &Budget::new(super::MAX_FILE_BYTES),
+        path.parent().unwrap(),
+    )
 }
 
 pub(super) fn parse_with_budget(
     path: &Path,
     bytes: &Budget,
+    home: &Path,
 ) -> Result<ParsedConversation, SkipReason> {
     let reader = bytes.open(path)?;
     let fallback = file_time(path);
     let mut records = RecordReader::new(reader);
     let mut budget = RecordBudget::default();
-    let mut cwd = super::WorkingFolder::default();
+    let mut cwd = super::WorkingFolder::new(home);
     // The transcript's own records name the conversation; the file name is only
     // a fallback for one that records no id.
     let mut session_id: Option<String> = None;

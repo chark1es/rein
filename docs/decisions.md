@@ -23047,7 +23047,8 @@ replacement for a missing initial folder within the first 200 lines. Cache
 the preview until a missing folder returns, the chosen folder disappears or
 the transcript changes. Outside Git, keep the first usable folder as the
 project when visiting its descendants.
-A nested Git checkout is still a different project.
+A nested Git checkout is still a different project. Check the Downloads
+exclusion before treating any visit as a subfolder of the project.
 
 Use the host's optional `zstd` through the daemon's supervised process tree.
 Pass the open file on stdin and limit the decoder window and lifetime.

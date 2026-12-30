@@ -73,8 +73,9 @@ separate checkout. If the initial folder has disappeared, the picker looks
 for a usable folder in the first 200 lines and warns about the gap. If none
 is found there, the conversation stays out of the picker.
 
-Conversations under `~/Downloads` are excluded, including when that folder
-is a symlink or the path has a Windows extended-length prefix. Both project
+Conversations that visit `~/Downloads` are excluded even if they started in
+the home folder. This includes a symlinked Downloads folder and paths with
+a Windows extended-length prefix. Both project
 and individual imports check the full transcript and skip conversations
 that switch between different checkouts. If a folder in the history cannot be resolved,
 rein keeps the messages and the last usable folder, then checks that folder

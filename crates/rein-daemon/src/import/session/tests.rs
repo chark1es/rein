@@ -1403,6 +1403,33 @@ async fn missing_folders_stop_at_line_200_and_stay_cached_until_one_returns() {
 }
 
 #[tokio::test]
+async fn a_conversation_started_at_home_cannot_enter_downloads() {
+    let mut f = Fixture::new().await;
+    f.workspace = f.home.clone();
+    let folder = f.home.join("Downloads/example");
+    std::fs::create_dir_all(&folder).unwrap();
+    for path in [
+        f.claude("first", Some("first"), "First", 10),
+        f.codex(Some("second"), "Second", 20),
+    ] {
+        let body = std::fs::read_to_string(&path).unwrap();
+        let visit = serde_json::json!({"type":"progress","cwd":folder});
+        std::fs::write(path, format!("{body}{visit}\n")).unwrap();
+    }
+    for id in ["first", "second"] {
+        let found = f.find(Some(id)).await.unwrap();
+        assert_eq!(
+            f.import.import_session(found).await.unwrap_err().code,
+            ProtoErrorCode::Conflict
+        );
+    }
+    f.import_project().await;
+    assert_eq!(f.threads().await, 0);
+    assert!(f.import.claims().await.unwrap().keys.is_empty());
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_plain_project_keeps_its_subfolders_but_rejects_a_nested_repository() {
     let f = Fixture::new().await;
     let child = f.workspace.join("notes");
