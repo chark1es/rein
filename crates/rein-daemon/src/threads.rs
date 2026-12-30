@@ -17523,15 +17523,19 @@ impl ThreadManager {
                 };
                 if stopped.is_some() {
                     None // Use the normal withdrawal and card restoration path.
+                } else if let Some(mode) = adapter.approval_mode(&target_provider, decision)
+                    && let Err(error) = self
+                        .inner
+                        .note_access(&target, &session, |old| SessionAccessMode {
+                            mode: old.wider(mode),
+                            ..old
+                        })
+                        .await
+                {
+                    // Leave the approval answerable, just like a stopped write.
+                    stopped = Some(error);
+                    None
                 } else {
-                    if let Some(mode) = adapter.approval_mode(&target_provider, decision) {
-                        self.inner
-                            .note_access(&target, &session, |old| SessionAccessMode {
-                                mode: old.wider(mode),
-                                ..old
-                            })
-                            .await;
-                    }
                     Some(
                         start_before_cancel(
                             adapter.respond_approval(&target_provider, decision, harness_option),
@@ -19096,7 +19100,7 @@ impl ThreadManager {
                                 mode: old.wider(applied),
                                 uncertain: true,
                             })
-                            .await;
+                            .await?;
                         let result = session.set_runtime_mode(applied).await;
                         if matches!(
                             &result,
@@ -19104,7 +19108,8 @@ impl ThreadManager {
                                 | rein_harness::HarnessError::Deferred { .. })
                         ) && let Some(before) = before
                         {
-                            self.inner
+                            let _ = self
+                                .inner
                                 .note_access(&handle, &switched_handle, |_| before)
                                 .await;
                         }
@@ -19171,6 +19176,7 @@ impl ThreadManager {
             // not stored while it was pending, and this switch's snapshot was
             // read before this lock, so the newest controls are read again.
             let mut cleared_pending = false;
+            let previous_mode = record.meta.runtime_mode;
             // Apply only this request's field. Another settings request may
             // have recorded its own field while this one waited for the live
             // switch; writing this request's whole pre-await snapshot would
@@ -19328,7 +19334,16 @@ impl ThreadManager {
             } else {
                 None
             };
-            let (summary, _) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await?;
+            let published = self.inner.emit(&mut record, Vec::new(), Vec::new()).await;
+            // A deferred raise must not become the next launch's policy.
+            // A live session keeps the bound published before its switch.
+            if published.is_err()
+                && SessionAccessMode::confirmed(previous_mode).wider(record.meta.runtime_mode)
+                    != previous_mode
+            {
+                record.meta.runtime_mode = previous_mode;
+            }
+            let (summary, _) = published?;
             let refresh = if cleared_pending
                 && let (Some(generation), Some(live)) =
                     (record.session.generation(), record.live_session().cloned())
@@ -22373,12 +22388,14 @@ impl Inner {
         handle: &ThreadHandle,
         session: &SharedSession,
         update: impl FnOnce(SessionAccessMode) -> SessionAccessMode,
-    ) -> Option<SessionAccessMode> {
+    ) -> Result<Option<SessionAccessMode>, ManagerError> {
         let mut record = handle.lock().await;
         if !record.session.is_live(session) {
-            return None;
+            return Ok(None);
         }
-        let previous = record.session.access()?;
+        let Some(previous) = record.session.access() else {
+            return Ok(None);
+        };
         let access = update(previous);
         record.session.set_access(access);
         if previous.mode != access.mode
@@ -22388,9 +22405,14 @@ impl Inner {
                 .is_some_and(|active| active.pinned_mode.is_none())
             && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
         {
+            if previous.wider(access.mode) != previous.mode {
+                record.session.set_access(previous);
+                return Err(error);
+            }
+            // A confirmed reduction still holds when its notice fails.
             tracing::warn!(%error, "could not announce the running turn's permission mode");
         }
-        Some(previous)
+        Ok(Some(previous))
     }
 
     /// Applies `domain` to the lifecycle state, appends both logs, broadcasts,
@@ -25372,13 +25394,32 @@ impl Inner {
             // The turn was announced before the old session was detached.
             // Publish a changed mode before the replacement can use it, even
             // when the harness reports its start only after the first prompt.
-            if record
+            let announced = record
                 .last_published
                 .as_ref()
-                .and_then(|row| row.turn_runtime_mode)
-                != Some(runtime_mode)
+                .and_then(|row| row.turn_runtime_mode);
+            if announced != Some(runtime_mode)
                 && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
             {
+                if announced.is_none_or(|mode| {
+                    SessionAccessMode::confirmed(mode).wider(runtime_mode) != mode
+                }) {
+                    if let Some(active) = &mut record.active {
+                        active.pinned_mode = announced;
+                    }
+                    let end = TurnEnd::failed(
+                        format!("Could not record the turn's permission mode: {error}"),
+                        None,
+                        true,
+                    );
+                    record.session = SessionSlot::None;
+                    self.settle_turn_locked(&mut record, &turn.turn_id, end)
+                        .await;
+                    drop(record);
+                    self.release_fork_copy(&thread_id, generation).await;
+                    self.spawn_advance(handle);
+                    return;
+                }
                 tracing::warn!(%error, "could not announce the starting turn's permission mode");
             }
             started_settings.foreign = foreign;
@@ -27571,7 +27612,8 @@ impl Inner {
             })
             .filter(|provider| provider.turn_id.is_some() || provider.last_message_id.is_some());
         if let Some(mode) = guard.take_restored_mode() {
-            self.note_access(&handle, &session, |_| SessionAccessMode::confirmed(mode))
+            let _ = self
+                .note_access(&handle, &session, |_| SessionAccessMode::confirmed(mode))
                 .await;
         }
         drop(guard);
@@ -63339,6 +63381,42 @@ mod tests {
         assert_eq!(summary.reported_model.as_deref(), Some("fallback-model"));
         assert_ne!(summary.model, "fallback-model", "the choice is untouched");
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_publication_cannot_raise_live_or_deferred_access() {
+        for live in [true, false] {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut harness =
+                FakeHarness::with_events(running_script()).with_kind(HarnessKind::ClaudeCode);
+            if !live {
+                harness = harness.with_unswitchable_settings();
+            }
+            let (harness, settings) = harness.with_session_settings();
+            let host = HostId::new("host_test");
+            let manager = open_test_manager(harness, host.clone()).await;
+            let mut events = manager.subscribe();
+            let mut request = new_thread(host, workspace.path(), "first");
+            request.harness = HarnessKind::ClaudeCode;
+            let created = manager.create_thread(request).await.unwrap();
+            wait_for_running_turn(&mut events).await;
+            manager.fail_next_append("disk full");
+            let result = manager
+                .set_thread_runtime_mode(&created.thread_id, RuntimeMode::FullAccess)
+                .await;
+            assert!(result.is_err());
+            assert!(!settings.get().iter().any(|s| matches!(
+                s,
+                rein_harness::SettingChange::Mode(RuntimeMode::FullAccess)
+            )));
+            let summary = manager.thread_summary(&created.thread_id).await.unwrap();
+            assert_eq!(summary.runtime_mode, RuntimeMode::ApprovalRequired);
+            assert_eq!(
+                summary.turn_runtime_mode,
+                Some(RuntimeMode::ApprovalRequired)
+            );
+            manager.shutdown().await;
+        }
     }
 
     #[tokio::test]
