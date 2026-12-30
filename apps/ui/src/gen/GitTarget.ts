@@ -42,4 +42,9 @@ push_url: string | null,
  * else. A client older than the field sends nothing and the request
  * opens on the push repository, as it always did.
  */
-base_repo?: ForgeRepoRef, };
+base_repo?: ForgeRepoRef, 
+/**
+ * The remote's effective fetch URL (`insteadOf` applied), redacted like
+ * `push_url`, where it differs from the push URL.
+ */
+fetch_url?: string, };

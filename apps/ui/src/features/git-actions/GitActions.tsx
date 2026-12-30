@@ -40,6 +40,7 @@ import {
   describeError,
   isConflict,
   NO_MESSAGE,
+  pullTarget,
   runGitChain,
 } from "./chain";
 import {
@@ -330,10 +331,15 @@ function ThreadGitActions({
    * reason; without words when the status cannot be read either.
    */
   const whyRefused = useCallback(
-    async (pin: GitTarget): Promise<{ text: string | null } | null> => {
+    async (pin: GitTarget, pulls = false): Promise<{ text: string | null } | null> => {
       const now = await git.status(threadId).catch(() => null);
       if (!now) return { text: null };
       const moved = movedFrom(pin, now);
+      const from = now.push_target;
+      if (!moved && pulls && from && from.fetch_url !== pin.fetch_url) {
+        const url = from.fetch_url ?? from.url;
+        return { text: t("gitButton.refused.fetch", { branch: pin.branch, url }) };
+      }
       if (!moved) return null;
       if (moved === "branch") {
         return {
@@ -601,7 +607,7 @@ function ThreadGitActions({
     try {
       return await work();
     } catch (cause) {
-      const refusal = isConflict(cause) ? await whyRefused(pin) : null;
+      const refusal = isConflict(cause) ? await whyRefused(pin, step === "pulling") : null;
       pushToast({
         title: t(step === "pulling" ? "gitButton.failed.pull" : "gitButton.failed.branch"),
         description: refusal?.text ?? shown(describeError(cause)),
@@ -616,7 +622,7 @@ function ThreadGitActions({
   };
 
   const pull = () => {
-    const target = status && chainTarget(status, "push");
+    const target = status && pullTarget(status);
     if (!status || !target) return;
     void runStep("pulling", status, target, async () => {
       await git.pull(threadId, target);

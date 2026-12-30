@@ -19525,7 +19525,8 @@ staging.
   take a minute. After it, before any answer ("nothing to pull" included) and before every try of the
   merge, both must be the same and no operation may have started; otherwise nothing moves. Two branches
   can name one commit, so the commit alone proves nothing. The merge names the commit that was compared,
-  not the tracking ref.
+  not the tracking ref. Where it fetches from another address than it pushes to, the status and the pull name
+  that too (`fetch_url`), and a pull whose address is another one by then is refused.
 - **Only a chosen file is committed, and the daemon checks the result.** Git reads a chosen path as that
   file or as everything in a folder of that name, takes it as it is on disk, and gives the place of a
   file to a folder (or back) by dropping what was there. Rules for each case kept missing one. So after

@@ -205,7 +205,8 @@ pull request…*, *Writing pull request…*, *Opening pull request…*):
 
 **The chain is pinned.** Each step carries the branch and latest commit
 shown when you confirmed it. A push or pull request also carries the remote
-and push URL. The pull request names its destination repository (see *Forks*).
+and push URL, and a pull the URL it fetches from where that is another one. When
+that one changed, rein stops and names the new one. The pull request names its destination repository (see *Forks*).
 A commit-only chain ignores remote changes. When a commit succeeds, the next
 step expects that exact commit, even if a hook created another one after it.
 

@@ -650,7 +650,7 @@ export function lacksDestination(status: GitThreadStatus): boolean {
   return namesDestination(status) && pushTarget(status) === null;
 }
 
-/** The branch, commit and place to push to, as one string: what a press says yes to. */
+/** The branch, commit and places to push to and pull from, as one string: what a press says yes to. */
 export function placeKey(status: GitThreadStatus | null): string {
   const target = status && pushTarget(status);
   return JSON.stringify([
@@ -659,6 +659,7 @@ export function placeKey(status: GitThreadStatus | null): string {
     target?.remote,
     target?.url,
     target?.repo,
+    target?.fetch_url,
   ]);
 }
 
