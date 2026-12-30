@@ -3712,7 +3712,7 @@ impl Connection {
                         return Some(reads::busy(id));
                     }
                     let forwarder = tokio::spawn(async move {
-                        saved.await;
+                        let _permits = saved.await;
                         if let Err(error) = gate.ready().await {
                             let _ = tx.send(error_frame(id, error)).await;
                             return;
@@ -8475,6 +8475,35 @@ mod tests {
         assert_eq!(seen[0], 1);
         seen.sort();
         assert_eq!(seen, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn deferred_actions_hold_capacity_after_the_last_save() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let request = ClientRequest::ListWorktrees;
+        let gate = reads::Gate::new(&conn, &request).unwrap();
+        let save = conn.reads.turn(true);
+        let first = conn.reads.after_saves(1, 1, &request, &gate).unwrap();
+        drop(save);
+        let mut jobs = vec![first.await];
+        for id in 2..=32 {
+            jobs.push(
+                conn.reads
+                    .after_saves(id, 1, &request, &gate)
+                    .unwrap()
+                    .await,
+            );
+        }
+        assert!(conn.reads.after_saves(33, 1, &request, &gate).is_err());
+        jobs.pop();
+        assert!(conn.reads.after_saves(34, 1, &request, &gate).is_ok());
+        drop(jobs);
+        assert!(
+            conn.reads
+                .after_saves(35, usize::MAX, &request, &gate)
+                .is_err()
+        );
     }
 
     #[tokio::test]

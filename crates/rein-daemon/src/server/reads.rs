@@ -283,6 +283,11 @@ impl Default for Work {
     }
 }
 
+type Permits = (
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+);
+
 impl Work {
     pub(super) fn turn(&mut self, write: bool) -> Turn {
         self.active.retain(|item| item.root.has_changed().is_ok());
@@ -310,32 +315,30 @@ impl Work {
         size: usize,
         body: &ClientRequest,
         gate: &Gate,
-    ) -> Result<impl Future<Output = ()> + Send + 'static + use<>, String> {
+    ) -> Result<impl Future<Output = Permits> + Send + 'static + use<>, String> {
         let pending: Vec<_> = self
             .active
             .iter()
             .filter(|a| a.write && a.root.has_changed().is_ok())
             .cloned()
             .collect();
-        let permits = if !pending.is_empty() {
-            Some((
-                self.slots
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| busy(id))?,
-                self.requests
-                    .clone()
-                    .try_acquire_many_owned(size.try_into().unwrap_or(u32::MAX))
-                    .map_err(|_| busy(id))?,
-            ))
-        } else {
-            None
-        };
+        // Admission covers both the wait and the handler, including the
+        // common case where there is no outstanding save to wait for.
+        let permits = (
+            self.slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| busy(id))?,
+            self.requests
+                .clone()
+                .try_acquire_many_owned(size.try_into().unwrap_or(u32::MAX))
+                .map_err(|_| busy(id))?,
+        );
         let folder = workspace(body).map(str::to_owned);
         let thread = gate.thread.clone();
         let manager = gate.state.manager.clone();
         Ok(async move {
-            if permits.is_some() {
+            if !pending.is_empty() {
                 let folder = match thread {
                     Some(id) => manager.thread_meta(&id).await.map(|m| m.workspace_path),
                     None => folder,
@@ -346,7 +349,7 @@ impl Work {
                 };
                 wait_for(pending, &root).await;
             }
-            drop(permits);
+            permits
         })
     }
 
@@ -512,11 +515,11 @@ impl Connection {
         };
         let mut cancel = gate.generation.clone();
         tokio::spawn(async move {
-            tokio::select! {
+            let _permits = tokio::select! {
                 biased;
                 _ = cancel.changed() => return,
-                _ = saved => {}
-            }
+                permits = saved => permits,
+            };
             let result = async {
                 let workspace = gate.ready_workspace().await?;
                 match task {
