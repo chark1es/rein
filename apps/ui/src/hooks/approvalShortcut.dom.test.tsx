@@ -29,7 +29,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { approvalDrafts } from "@/lib/sideDrafts";
 import { getState, store } from "@/lib/store/appStore";
 import { type ApprovalItem, createThreadLog, type ThreadLog } from "@/lib/store/projection";
-import { coverApproval, installApprovalInSight } from "@/test/inSight";
+import { coverApproval, installApprovalInSight, makeApprovalLong } from "@/test/inSight";
 import { installPopupStubs } from "@/test/popups";
 import { useKeyboardShortcuts } from "./use-keyboard-shortcuts";
 
@@ -190,6 +190,36 @@ describe("the approve and deny shortcuts", () => {
     document.elementFromPoint = ask;
     press(approve);
     expect(answerApproval).toHaveBeenCalledTimes(1);
+  });
+
+  it("approve a long command only once all of it was scrolled into view", () => {
+    seed(item("command"));
+    render(<Page />);
+    // The box shows 60 of 170 pixels.
+    const scroll = makeApprovalLong(170);
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+    // At the end, but past lines that never showed.
+    scroll(110);
+    press(approve);
+    scroll(0);
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+    scroll(55);
+    // Read by now, wherever the box is scrolled.
+    scroll(0);
+    press(approve);
+    expect(answerApproval).toHaveBeenCalledExactlyOnceWith("t1", "ap", "approve");
+  });
+
+  it("deny a long command, and leave its button as it is, with lines still below", () => {
+    seed(item("command"));
+    render(<Page />);
+    makeApprovalLong(170);
+    press(deny);
+    expect(answerApproval).toHaveBeenLastCalledWith("t1", "ap", "deny");
+    fireEvent.click(screen.getByRole("button", { name: /^Approve/ }));
+    expect(answerApproval).toHaveBeenLastCalledWith("t1", "ap", "approve");
   });
 
   it.each(["message", "find", "editor", "shell"])(

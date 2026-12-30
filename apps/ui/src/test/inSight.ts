@@ -23,3 +23,17 @@ export function installApprovalInSight(): void {
 export function coverApproval(cover: Element | null): void {
   over = cover;
 }
+
+/**
+ * Makes the card's text `height` pixels long in its box of 60, at its top; scrolls
+ * it with what is returned.
+ */
+export function makeApprovalLong(height: number): (to: number) => void {
+  const asks = document.querySelector<HTMLElement>("[data-approval-asks]");
+  if (!asks) throw new Error("No approval on the page");
+  Object.defineProperty(asks, "scrollHeight", { configurable: true, value: height });
+  return (to) => {
+    asks.scrollTop = to;
+    asks.dispatchEvent(new Event("scroll"));
+  };
+}

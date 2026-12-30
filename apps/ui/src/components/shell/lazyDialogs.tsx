@@ -360,7 +360,7 @@ export function CommandPalette() {
   const open = useApp((state) => state.ui.paletteOpen);
   // Read here, as the palette is asked for: its code may still have to load, and
   // what waits by then lies under the loading frame, read by nobody (ADR-322).
-  const [asked, setAsked] = useState<{ open: boolean; seen: string | null }>({
+  const [asked, setAsked] = useState<{ open: boolean; seen: ReturnType<typeof approvalOnScreen> }>({
     open: false,
     seen: null,
   });

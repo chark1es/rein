@@ -290,7 +290,7 @@ export function CommandPalette({
   seen = null,
 }: {
   /** The approval on screen when this was asked for (`approvalOnScreen`), before anything covered it. */
-  seen?: string | null;
+  seen?: { id: string; read: boolean } | null;
 }) {
   const open = useApp((state) => state.ui.paletteOpen);
   const route = useWhileOpen((state) => state.ui.route);
@@ -315,7 +315,7 @@ export function CommandPalette({
   );
   // The one that was on screen when the palette was asked for. Once it is
   // settled both commands go: the next one was seen by nobody (ADR-322).
-  const approvalId = answerableId === seen ? answerableId : null;
+  const approvalId = seen !== null && answerableId === seen.id ? answerableId : null;
   // A question is answered in its own fields (ADR-156).
   const isQuestion = useWhileOpen(
     (state) =>
@@ -470,7 +470,8 @@ export function CommandPalette({
       rows: [
         ...(approvalId
           ? [
-              ...(isQuestion
+              // Nor is one approved from here whose last lines nobody scrolled to.
+              ...(isQuestion || !seen?.read
                 ? []
                 : [
                     paletteRow({

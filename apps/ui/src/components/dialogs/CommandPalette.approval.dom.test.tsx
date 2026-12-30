@@ -22,7 +22,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { OPEN_LAYER } from "@/lib/openLayer";
 import { getState, store } from "@/lib/store/appStore";
 import { type ApprovalItem, createThreadLog, type ThreadLog } from "@/lib/store/projection";
-import { coverApproval, installApprovalInSight } from "@/test/inSight";
+import { coverApproval, installApprovalInSight, makeApprovalLong } from "@/test/inSight";
 import { installPopupStubs } from "@/test/popups";
 
 await ensureNamespaces([...DIALOG_NAMESPACES.commandPalette, "composer"]);
@@ -188,6 +188,16 @@ describe("Approve and Deny in the palette", () => {
     palette(true);
     coverApproval(null);
     await loaded();
+    expect(row(APPROVE)).toBeUndefined();
+  });
+
+  it("offer only Deny for a command whose last lines were never scrolled into view", async () => {
+    seed(item("a", "command"));
+    render(page());
+    makeApprovalLong(300);
+    palette(true);
+    await loaded();
+    expect(row(DENY)).toBeTruthy();
     expect(row(APPROVE)).toBeUndefined();
   });
 
