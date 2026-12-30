@@ -978,6 +978,15 @@ impl BlobStream {
             .ok()
             .and_then(|s| s.strip_suffix('\n'))
             .ok_or_else(invalid)?;
+        if let Some((oid, size)) = header.split_once(" tree ") {
+            if !matches!(oid.len(), 40 | 64) || !valid_sha(oid) || size.parse::<u64>().is_err() {
+                return Err(invalid());
+            }
+            // Never drain a potentially huge directory to reach another
+            // reply. Confirm it with ls-tree, then reopen for any other side.
+            self.broken = true;
+            return Ok(Blob::Missing);
+        }
         let (oid, size) = header.split_once(" blob ").ok_or_else(invalid)?;
         if !matches!(oid.len(), 40 | 64) || !valid_sha(oid) {
             return Err(invalid());
@@ -1461,11 +1470,11 @@ pub(super) fn blobs<const N: usize>(
             let oversized = blob == Blob::TooLarge;
             result[indices[offset]] = blob;
             offset += 1;
-            if oversized {
+            if oversized || stream.broken {
                 break;
             }
         }
-        if result[indices[offset - 1]] != Blob::TooLarge {
+        if !stream.broken && result[indices[offset - 1]] != Blob::TooLarge {
             let status = loop {
                 if stream._deadline.fired() {
                     return Err(FsError::Io("git cat-file timed out".into()));
@@ -1490,7 +1499,7 @@ pub(super) fn blobs<const N: usize>(
     for (blob, (rev, path)) in result.iter().zip(requested) {
         if *blob == Blob::Missing && rev != EMPTY_TREE {
             let entry = tree_record(repo, rev, path)?;
-            if !entry.is_empty() {
+            if !entry.is_empty() && !entry.starts_with(b"040000 tree ") {
                 return Err(FsError::Io(
                     "git could not read a blob named by the tree".into(),
                 ));
@@ -1946,6 +1955,24 @@ mod tests {
                 [Blob::Bytes(b"text".to_vec()), Blob::Missing]
             );
         });
+    }
+
+    #[test]
+    fn a_directory_replaced_by_a_file_has_no_before_blob() {
+        let dir = review_repo();
+        let repo = dir.path();
+        std::fs::create_dir(repo.join("item")).unwrap();
+        std::fs::write(repo.join("item/child"), "nested").unwrap();
+        plain_git(repo, &["add", "."]);
+        plain_git(repo, &["commit", "-qm", "directory"]);
+        std::fs::remove_dir_all(repo.join("item")).unwrap();
+        std::fs::write(repo.join("item"), "flat").unwrap();
+        plain_git(repo, &["add", "-A"]);
+        plain_git(repo, &["commit", "-qm", "file"]);
+        assert_eq!(
+            blobs(repo, [("HEAD^", "item"), ("HEAD", "item")]).unwrap(),
+            [Blob::Missing, Blob::Bytes(b"flat".to_vec())]
+        );
     }
 
     #[test]
