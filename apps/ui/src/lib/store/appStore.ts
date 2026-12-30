@@ -9440,7 +9440,18 @@ async function pumpOutbox(
       // way to match the transcript row to this one.
       patchPending(machine, threadId, entry.localId, { waiting: false, legacy: !deduplicates });
       if (!entry.maybeSent) entry.sentTo = outboxClient(machine)?.history;
-      persistHeld(entry, "waiting", { deduplicates });
+      const isNoted = persistHeld(entry, "waiting", { deduplicates });
+      if (!isNoted && !deduplicates && entry.known && !entry.byHand) {
+        // Its copy still says that it never left. An older build asks nothing else, and
+        // would send it to such a daemon once more.
+        report(entry, "queued");
+        keepUnsent(
+          entry,
+          entry.maybeSent ? "uncertain" : "gaveUp",
+          i18n.t("shell:composerToasts.memoryOnly.title"),
+        );
+        continue;
+      }
       const attempt = await answerOrArrival(entry, deduplicates);
       // It is in the thread and settled; the next message can go. Or it was
       // discarded on its way: no answer brings it back.

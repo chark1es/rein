@@ -23727,6 +23727,8 @@ deletes reads it again and decides.
   answer and need no claim of their own, but an earlier one counts, since they do not know what they took before
   their update. Without IndexedDB only the stored copy is looked at, right before the send. A reply that ran out of
   time while the browser refused to write its copy is noted there as stopped, so the next start does not send it.
+  To a daemon without message ids no reply goes by itself whose copy still says that it never left, since an older
+  build would send that once more: it is Not sent, and says that this device stores nothing.
 - **What a page keeps in memory only names its computer too** (`pageOwner.ts`): folders, diffs, menus, project
   lists, settings, import scans and the logs of agent updates. A machine key is no identity. `local` is also the
   key of the computer paired directly, and the next one paired takes it over without a reload, often with the
