@@ -491,18 +491,29 @@ impl Connection {
         let view = self.git_view.clone();
         let limit = self.frame_limit();
         // Reserve a settings ticket at admission, before any asynchronous work.
+        enum Task {
+            Worktree(handlers::worktrees::Deferred),
+            Request(ClientRequest),
+        }
         let task = if handlers::worktrees::defers_reply(&body) {
-            Err(handlers::worktrees::Deferred::arrive(&state, body))
+            Task::Worktree(handlers::worktrees::Deferred::arrive(&state, body))
         } else {
-            Ok(body)
+            Task::Request(body)
         };
+        let mut cancel = gate.generation.clone();
         tokio::spawn(async move {
-            saved.await;
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                _ = saved => {}
+            }
             let result = async {
                 gate.ready().await?;
                 match task {
-                    Err(deferred) => handlers::worktrees::handle_deferred(&state, deferred).await,
-                    Ok(body) if handlers::git_actions::defers_reply(&body) => {
+                    Task::Worktree(deferred) => {
+                        handlers::worktrees::handle_deferred(&state, deferred).await
+                    }
+                    Task::Request(body) if handlers::git_actions::defers_reply(&body) => {
                         let change = view.arrive(&state, &body, &gate.tx).await;
                         gate.ready().await?;
                         let result =
@@ -512,13 +523,13 @@ impl Connection {
                         }
                         Ok(result)
                     }
-                    Ok(body) if handlers::forge::defers_reply(&body) => {
+                    Task::Request(body) if handlers::forge::defers_reply(&body) => {
                         handlers::forge::handle_deferred(&state, &origin, body).await
                     }
-                    Ok(body) if handlers::pr_stacks::defers_reply(&body) => {
+                    Task::Request(body) if handlers::pr_stacks::defers_reply(&body) => {
                         handlers::pr_stacks::handle_deferred(&state, &origin, body).await
                     }
-                    Ok(body) => create_thread_for_client(&state, &origin, body).await,
+                    Task::Request(body) => create_thread_for_client(&state, &origin, body).await,
                 }
             }
             .await;
@@ -535,7 +546,7 @@ impl Connection {
         size: usize,
     ) -> Option<String> {
         let gate = match Gate::new(self, &body) {
-            Ok(account) => account,
+            Ok(gate) => gate,
             Err(error) => return Some(error_frame(id, error)),
         };
         let work = &mut self.reads;
@@ -568,16 +579,21 @@ impl Connection {
 
         tokio::spawn(async move {
             let _slot = slot;
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            let access = if let Some((turn, path)) = file_turn {
-                Some(turn.enter(path).await)
-            } else {
-                None
+            let access = tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                access = async {
+                    if let Some(previous) = previous {
+                        let _ = previous.await;
+                    }
+                    match file_turn {
+                        Some((turn, path)) => Some(turn.enter(path).await),
+                        None => None,
+                    }
+                } => access,
             };
             let current = || gate.check().is_ok();
-            // Accepted saves still finish and are audited if the socket goes away.
+            // Once writing, a save finishes and is audited even if the socket goes away.
             let mut pending = None;
             let execute = async {
                 gate.ready().await?;

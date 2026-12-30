@@ -8656,8 +8656,8 @@ mod tests {
         );
         connection.reads.cancel();
         drop(connection);
-        drop(gate);
         assert!(within("no obsolete answers", rx.recv()).await.is_none());
+        drop(gate);
     }
 
     #[tokio::test]
