@@ -11,6 +11,8 @@ const world = vi.hoisted(() => ({
     lastSyncAt: number | null;
   },
   mark: null as string | null,
+  /** When the account of now came to this device, where nothing was noted of the last one. */
+  arrived: null as number | null,
   /** The account's store has changed. */
   tell: null as (() => void) | null,
 }));
@@ -32,7 +34,7 @@ vi.mock("@/features/remote/remoteStore", () => ({
 }));
 vi.mock("@/lib/store/cache/instance", () => ({
   accountMark: () => world.mark,
-  signedOutAt: () => (world.mark === null ? null : Number(world.mark)),
+  hereSince: () => world.arrived ?? (world.mark === null ? null : Number(world.mark)),
 }));
 
 const HOST = "host_studio";
@@ -65,6 +67,7 @@ beforeEach(() => {
   world.reachable = ["machine:a"];
   world.remote = { phase: "signed_out", machines: [], linkedMachines: [], lastSyncAt: null };
   world.mark = null;
+  world.arrived = null;
 });
 
 describe("words an older build kept under a host's name (ADR-323)", () => {
@@ -142,6 +145,29 @@ describe("words an older build kept under a host's name (ADR-323)", () => {
       world.mark = String(Date.now() + 1_000);
       expect(await look()).toEqual([]);
       expect(await isTaken()).toBe(false);
+    });
+
+    it("are not offered to an account that came after them, though no sign-out was noted", async () => {
+      world.remote = {
+        phase: "signed_in",
+        machines: [listed("a")],
+        linkedMachines: [],
+        lastSyncAt: 1,
+      };
+      world.arrived = Date.now() + 1_000;
+      expect(await look()).toEqual([]);
+      expect(await isTaken()).toBe(false);
+      world.arrived = Date.now() - 60_000;
+      expect(await look()).toEqual(["studio"]);
+    });
+
+    it("are not this device's own where an account's computer has the name, too", async () => {
+      world.computers = [
+        { ...computer("a"), owner: "paired:k", proofs: ["paired:k"] },
+        computer("b"),
+      ];
+      world.mark = String(Date.now() + 1_000);
+      expect(await look()).toEqual([]);
     });
 
     it("are for whoever is here now if they were written after it", async () => {

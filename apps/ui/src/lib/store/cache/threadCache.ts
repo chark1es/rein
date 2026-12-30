@@ -681,9 +681,7 @@ export class ThreadCache {
       const entry = host?.logs[threadId];
       if (!host || !entry) return null;
       const old = this.isOld(entry);
-      const saved = old
-        ? undefined
-        : await this.backend.get<LogRow>("logs", logKeyIn(host, threadId));
+      const saved = old ? undefined : await this.readLog(host, threadId);
       if (!old && !saved) return null;
       // On the row as it is now: another tab may have saved, or forgotten, meanwhile.
       await this.change((hosts) => {
@@ -703,6 +701,26 @@ export class ThreadCache {
       });
       return saved?.log ?? null;
     });
+  }
+
+  /**
+   * One log of a host. One that is still under the name an older build gave it is only
+   * this host's while no tab of such a build has saved a host there again, which the
+   * transaction that reads it says: moving it can have failed ({@link moveLogs}).
+   */
+  private async readLog(host: HostRow, threadId: ThreadId): Promise<LogRow | undefined> {
+    const at = host.logs[threadId]?.at;
+    if (at === undefined) return this.backend.get<LogRow>("logs", logKey(host.key, threadId));
+    const found: { log?: LogRow | undefined } = {};
+    await this.change(
+      (hosts, _pointers, read) => {
+        const isShared = hosts.some(({ key }) => key === daemonKeyOf(host.key));
+        if (!isShared) found.log = read<LogRow>("logs").find(({ key }) => key === at);
+        return {};
+      },
+      [{ store: "logs", key: at }],
+    );
+    return found.log;
   }
 
   private isOld({ savedAt, usedAt }: { savedAt: number; usedAt: number }): boolean {

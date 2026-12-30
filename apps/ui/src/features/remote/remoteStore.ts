@@ -99,6 +99,7 @@ import {
   forgetSavedThreads,
   joinStoredAccount,
   leaveSavedThreads,
+  setAccountArrival,
   signedOutElsewhere,
 } from "@/lib/store/cache/instance";
 import { onComputerNamed } from "@/lib/store/computerNamed";
@@ -290,6 +291,17 @@ export type RemoteState = {
    */
   relayReachable: boolean | null;
 };
+
+/** See `hereSince`: this device's row in the account dates from its sign-in. */
+setAccountArrival(() => {
+  const { phase, device, verified } = getRemoteState();
+  if (phase === "signed_in") {
+    const came = Date.parse(device?.created_at ?? "");
+    return Number.isNaN(came) ? null : came;
+  }
+  // Computers were checked for an account that is gone, whoever's it was.
+  return phase === "signed_out" && verified?.deviceId ? Date.now() : null;
+});
 
 /**
  * What the phone shows after claiming a pairing and before it trusts the

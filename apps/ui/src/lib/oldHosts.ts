@@ -21,7 +21,7 @@ import {
   splitHost,
 } from "./keptHost";
 import { namedComputers, onConnectionReady, proofsOf, reachableOwners } from "./store/appStore";
-import { accountMark, signedOutAt } from "./store/cache/instance";
+import { accountMark, hereSince } from "./store/cache/instance";
 import { areOneComputer, isOfDevice, keptComputers, type Proofs } from "./store/keptComputers";
 import { machineKeyFor } from "./store/machines";
 
@@ -98,9 +98,11 @@ export function unsureHosts(): UnsureHost[] {
     }
     // Somebody signed out on this device since: what was written before that can be
     // another person's, also where the account of now has a computer of that name.
-    // Only one that is this device's own is there for whoever uses it.
-    const isDevices = known.some((each) => each.hosts.has(host) && isOfDevice(each.proofs));
-    const since = isDevices ? 0 : (signedOutAt() ?? 0);
+    // Only one that is this device's own is there for whoever uses it, and only where
+    // no computer of an account has the name as well.
+    const named = known.filter((each) => each.hosts.has(host));
+    const isDevices = named.length > 0 && named.every((each) => isOfDevice(each.proofs));
+    const since = isDevices ? 0 : (hereSince() ?? 0);
     const isAnyLater = oldEntries().some(
       (entry) => entry.host === host && hasAnyAfter(entry, since),
     );
@@ -130,7 +132,7 @@ export function start(): void {
     // Written before a sign-out here, it can be for a computer of the account that
     // left, so all count, and an account's own is never certain. After it, only those
     // that were there since.
-    const left = signedOutAt();
+    const left = hereSince();
     const isBefore = left !== null && (at === null || at <= left);
     const those = isBefore ? known : known.filter(({ isPast }) => !isPast);
     const [only] = those;

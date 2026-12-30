@@ -88,6 +88,23 @@ export function signedOutAt(): number | null {
   return Number.isNaN(at) ? null : at;
 }
 
+let arrival: () => number | null = () => null;
+
+/** The account's store says since when nobody but the account of now can have been here. */
+export function setAccountArrival(read: () => number | null): void {
+  arrival = read;
+}
+
+/**
+ * From when on what is kept without a name can only be of whoever is here now; null
+ * where nobody else is known to have been. The last sign-out says it, and for an account
+ * also when this device came to it: a build from before that noted no sign-out.
+ */
+export function hereSince(): number | null {
+  const [left, came] = [signedOutAt(), arrival()];
+  return left === null || came === null ? (left ?? came) : Math.max(left, came);
+}
+
 /**
  * A hello named the daemon a computer's connection reached. Returns the pass its
  * saves need; null when nothing may be saved: there is no store, or another tab

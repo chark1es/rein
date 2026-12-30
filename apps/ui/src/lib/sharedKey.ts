@@ -136,6 +136,8 @@ export function sharedKey<T>(options: {
   /** The changes that are only here, in their order, and since when storage refuses them. */
   let waiting: ((latest: T) => T)[] = [];
   let refusedAt: number | null = null;
+  /** They are being run: a change that asks for the value meanwhile gets the one shown. */
+  let isRunning = false;
   /** What this window shows, and the text it was made from; undefined for none. */
   let here = parse(null);
   let from: string | null | undefined;
@@ -149,8 +151,13 @@ export function sharedKey<T>(options: {
     if (waiting.length === 0) return { stored, value: stored };
     // Not run again for every letter typed while storage is full.
     if (from === text) return { stored, value: here };
-    const value = waiting.reduce((made, change) => change(made), stored);
-    return { stored, value: validate(value, stored) };
+    isRunning = true;
+    try {
+      const value = waiting.reduce((made, change) => change(made), stored);
+      return { stored, value: validate(value, stored) };
+    } finally {
+      isRunning = false;
+    }
   };
   const show = (value: T): void => {
     here = value;
@@ -178,6 +185,7 @@ export function sharedKey<T>(options: {
 
   return {
     read() {
+      if (isRunning) return here;
       const now = latest();
       if (!now) return here;
       const isDue = refusedAt === null || Date.now() - refusedAt >= REFUSED_RETRY_MS;

@@ -30,7 +30,7 @@ vi.mock("@/lib/toast", async (importOriginal) => ({
 const signOut = vi.hoisted(() => ({ at: null as number | null }));
 vi.mock("@/lib/store/cache/instance", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/cache/instance")>()),
-  signedOutAt: () => signOut.at,
+  hereSince: () => signOut.at,
 }));
 
 const ORION = "machine:m_orion";

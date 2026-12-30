@@ -23653,7 +23653,7 @@ means listed under **n unsent** there. "A month" is 30 days unchanged.
 | --- | --- | --- | --- |
 | Saved threads and lists (`rein-thread-cache`) | pinned identity and journal | a refusal | sign-out, Remove, replacing the pairing, leaving the account, 7 days of refusal, a month unused, the size limit |
 | Chat images (`rein-image-cache`) | pinned identity and journal | as their threads | with their threads, the size limit |
-| Unsaved edits, review comments (`rein-kept-work`) | pinned identity and journal | a refusal, leaving; the words are offered | save, close or send; sign-out, Remove, replacing the pairing, a month. What came from the computer goes with its threads |
+| Unsaved edits, review comments (`rein-kept-work`) | pinned identity and journal | a refusal, leaving, a replaced pairing; the words are offered | save, close or send; sign-out, Remove, a month. What came from the computer goes with its threads, as when its pairing is replaced |
 | Computers reached and files kept out, in that database | pinned identity; a print of the file's key | never shown | sign-out, a month; a computer with Remove |
 | Claims of replies, and that one is over, in that database | the reply's id | never shown | a month, and not before the reply |
 | Waiting and unsent replies (`heldReplies`) | computer, pinned identity, journal | out of reach; offered | the daemon's answer, Discard, a month (not during a refusal) |
@@ -23824,10 +23824,14 @@ gives itself. That is made from the host's name. Two computers named alike had o
   computer of an account, also not for one of the same name in the next account, nor for a thread that a restored
   computer there has too. What is offered is chosen entry by entry, and each stashed prompt on its own. The notice of a
   computer that refuses this device leaves them out as well. A pairing, and a computer that this
-  one added or is, belong to the device, whoever is signed in. Words written after the sign-out are as before, and the
-  computers of the account that left do not count for them.
+  one added or is, belong to the device, whoever is signed in, but only where no computer of an account has the name
+  as well. Words written after the sign-out are as before, and the computers of the account that left do not count for
+  them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
+  the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
+  checked a computer for an account.
 - **Where a thread's words are is remembered with its computer**, not only with the way in, which another pairing takes
-  over. A box that opened before its computer was known keeps its place.
+  over. A box that opened before its computer was known keeps its place. It is the first computer's that answers
+  there, and no later one's.
 - **A chip is stored after the words typed before it.** Another window sends what storage has, and would take a chip
   without its words for a part of the message it sends. Where storage refuses the words, the chip waits with them.
 - **A recording goes to the computer it was begun for**, whichever is in front once it ends.

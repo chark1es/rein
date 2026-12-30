@@ -25,7 +25,7 @@ import {
   undeliveredReplies,
   useApp,
 } from "@/lib/store/appStore";
-import { signedOutAt } from "@/lib/store/cache/instance";
+import { hereSince } from "@/lib/store/cache/instance";
 import { useUnsentWork } from "@/lib/store/cache/keptWork";
 import { keptComputers, ownersOf } from "@/lib/store/keptComputers";
 import { LOCAL_MACHINE } from "@/lib/store/machines";
@@ -258,7 +258,7 @@ function HiddenComputer({
   const { unsent, changed } = useUnsent({
     target,
     owners,
-    bare: shared || isBareUnsure || signedOutAt() !== null ? null : host,
+    bare: shared || isBareUnsure || hereSince() !== null ? null : host,
     replies,
     discardReply: (id) => discardUndeliveredReply(computer, id, target),
   });
