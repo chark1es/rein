@@ -349,8 +349,10 @@ sweepOrSkip("layout shifts", () => {
         Number.parseFloat(document.documentElement.style.getPropertyValue("--scrollbar")),
       ),
     ).toBeGreaterThan(0);
+    // The page itself: its placeholder is a `.q-form` too, and one replaced between
+    // being found and being measured has no box (left 0).
     const left = (height: string) =>
-      page.locator(".q-form").evaluate((form: HTMLElement, tall) => {
+      page.locator(".q-settings .q-form").evaluate((form: HTMLElement, tall) => {
         form.style.boxSizing = "border-box";
         form.style.overflow = "hidden";
         form.style.height = tall;
