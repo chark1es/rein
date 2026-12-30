@@ -3796,6 +3796,24 @@ mod lock_retry_unix {
     }
 
     #[test]
+    fn a_local_refusal_is_certain_even_if_the_receiver_also_reports_a_hangup() {
+        for refusal in [
+            "error: src refspec absent does not match any",
+            "The following submodule paths contain changes that can\nnot be found on any remote:\n  sub\nfatal: Aborting.",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = fake_git(
+                dir.path(),
+                100,
+                128,
+                &format!("{refusal}\nfatal: the remote end hung up unexpectedly"),
+            );
+            let error = with_git(fake, || push(dir.path())).unwrap_err();
+            assert!(matches!(error, GitActionError::Git(_)), "{error}");
+        }
+    }
+
+    #[test]
     fn an_ssh_hangup_alone_leaves_one_unconfirmed_push() {
         let dir = tempfile::tempdir().unwrap();
         let fake = fake_git(

@@ -978,6 +978,15 @@ impl BlobStream {
             .ok()
             .and_then(|s| s.strip_suffix('\n'))
             .ok_or_else(invalid)?;
+        // Older Git reports "spec missing" for a gitlink whose object
+        // is outside the parent repository. Newer Git supplies the ID
+        // directly, with no payload or extra newline to consume.
+        if let Some(oid) = header.strip_suffix(" submodule") {
+            if !matches!(oid.len(), 40 | 64) || !valid_sha(oid) {
+                return Err(invalid());
+            }
+            return Ok(Blob::Bytes(subproject(oid).into_bytes()));
+        }
         if let Some((oid, size)) = header
             .split_once(" tree ")
             .or_else(|| header.split_once(" commit "))
@@ -1023,6 +1032,10 @@ impl BlobStream {
             return None;
         }
         let header = String::from_utf8_lossy(&header).trim_end().to_owned();
+        if let Some(oid) = header.strip_suffix(" submodule") {
+            return (matches!(oid.len(), 40 | 64) && valid_sha(oid))
+                .then(|| subproject(oid).into_bytes());
+        }
         if header.ends_with(" missing") || header.ends_with(" ambiguous") {
             return None;
         }
@@ -2194,6 +2207,42 @@ mod tests {
         assert_eq!(listed_paths(repo, &[base.as_str()]), ["tab\tfile"]);
         let counts = num_stat(repo, &[base.as_str()], false, None).expect("numstat");
         assert_eq!(counts.get("tab\tfile"), Some(&(1, 1, false)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_gitlink_batch_formats_leave_the_next_blob_aligned() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = review_repo();
+        let repo = dir.path();
+        let oid = "a".repeat(40);
+        plain_git(
+            repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000",
+                &oid,
+                "nested",
+            ],
+        );
+        plain_git(repo, &["commit", "-m", "Gitlink"]);
+        for line in ["HEAD:nested missing".to_owned(), format!("{oid} submodule")] {
+            let fake = repo.join("mock-git");
+            std::fs::write(&fake,format!("#!/bin/sh\ncase \" $* \" in *' cat-file '*) cat >/dev/null; printf '{line}\n{oid} blob 2\nok\n';; *) exec git \"$@\";; esac\n")).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            git::GIT_PROGRAM.with(|slot| *slot.borrow_mut() = Some(fake));
+            let result = blobs(repo, [("HEAD", "nested"), ("HEAD", "other")]);
+            git::GIT_PROGRAM.with(|slot| *slot.borrow_mut() = None);
+            assert_eq!(
+                result.unwrap(),
+                [
+                    Blob::Bytes(subproject(&oid).into_bytes()),
+                    Blob::Bytes(b"ok".to_vec())
+                ]
+            );
+        }
     }
 
     #[test]
