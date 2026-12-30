@@ -117,8 +117,13 @@ The command palette (⌘K) is an overlay, not a route. Deep links use `rein://` 
   changed) and deletes only paths a checkpoint proves absent. Files it cannot undo keep a
   disabled Revert button with the reason, and Revert all covers only the files that qualify. It
   refuses linked paths, changed bytes and computers without `guarded_revert`. See ADR-222), **Files** (the thread's workspace tree), **Preview** (one HTML file, sandboxed), and
-  **Subagents** (tree and details). Closed by default; open/closed state, width and last tab are
-  remembered in `localStorage`. It never holds a second thread, app navigation, or the terminal.
+  **Subagents** (tree and details). While an agent works, Changes reads its list again when a tool
+  call or the turn ends, at most every two seconds and only while it is on screen. The diffs shown
+  stay until the new ones land, and only files that changed are read
+  ([ADR-294](decisions.md#adr-294-the-changes-and-files-tabs-refresh-on-purpose-and-keep-what-they-show)). Closed by default; open/closed state, width and last tab are
+  remembered in `localStorage`. Changes, Files and Subagents keep their scroll place per thread while
+  the app runs; a reader who scrolls before the content is back goes where they scroll. The Files tree
+  follows files that are made and deleted while it is on screen. It never holds a second thread, app navigation, or the terminal.
 - **Terminal** stays a bottom drawer under the composer (<code>⌘`</code>), not a panel tab.
 - **IDE.** ⌘E switches the main area to the IDE for the selected thread's project: tabs, the
   `Edit | Diff` segment with one source picker (Uncommitted, Turn, Branch, Commits), the base or
@@ -185,7 +190,11 @@ what it refuses and how links leave it are in [html-preview.md](html-preview.md)
 
 ### Following the newest output
 
-The thread view follows its end while you are there: any size change below (new output, the composer growing, an image decoding, a code block highlighting after the reply ends) brings the end back into sight. It stops following on your intent, not a distance: a wheel or finger moving up, Page Up, Home, Arrow Up or Shift+Space in the thread, or dragging the scrollbar up. Reaching the end again, End, or **Jump to latest** (a small button above the composer while you are away from the end) follows again. Find in thread and the turn shortcuts stop following too, so the next token does not pull you away from what they showed.
+The thread view follows its end while you are there: any size change below (new output, the composer growing, an image decoding, a code block highlighting after the reply ends) brings the end back into sight. It stops following on your intent, not a distance: a wheel or finger moving up, Page Up, Home, Arrow Up or Shift+Space in the thread, or dragging the scrollbar up. Reaching the end again, End, or **Jump to latest** (a small button above the composer while you are away from the end) follows again. Find in thread and the turn shortcuts stop following too, so the next token does not pull you away from what they showed. Find moves only when you step or its match changes: scroll away while a reply streams and it leaves you there.
+
+Two things you do yourself count as well. Opening a tool call, a fold or a prompt at the end stops following if it pushes the end out of sight, so the row stays under the pointer; closing it follows again. Sending a message goes to it and follows, wherever you had scrolled; a message from another device, or one kept from before a restart, does not. On a phone, dragging back through the thread closes the keyboard.
+
+Nothing in the thread moves by itself (ADR-295). A reply has the row for its actions from its first word on, and the live line ("Thinking") sits in it, so the words stay put when the reply ends. The line that says when the thread finished has its room while the thread works, and your own message is as tall while it is sending as once it is sent.
 
 A fork or a side chat that takes a moment opens only if you are still where you started it. Otherwise it waits in the list, and a toast offers to open it.
 
@@ -386,13 +395,16 @@ terminal.
 - **Find in thread.** `⌘F` in the conversation opens a find bar that searches every loaded
   message, plan and tool call, including rows scrolled out of view and folded tool output (the
   matching call opens while find is on it, even with tool calls hidden). `↵` and `⇧↵` step through
-  matches, `Esc` closes. The IDE's editor keeps its own `⌘F`. Where the webview cannot highlight
+  matches, as do `⌘G` and `⌘⇧G` from anywhere in the thread but a terminal, and `Esc` closes. The IDE's editor keeps its own `⌘F`. Where the webview cannot highlight
   (older WebKitGTK), the current match is selected instead.
 - **Copy and quote.** Every message has a Copy button (the Markdown source). Selecting text in a
   reply or plan offers **Quote in composer**, which adds it below the draft as a `>` quote with
   the caret after it, ready for your comment. On a phone, long-press to select and drag the
   handles; once they rest for a moment the action appears under the selection, clear of the
-  system's own Copy menu above it, at thumb size (ADR-118).
+  system's own Copy menu above it, at thumb size (ADR-118). With a mouse it follows the selected
+  words as the thread scrolls, and hides only while they are out of view. A selection may run
+  through any number of turns: its rows stay on the page until it is gone. Copy on a code block
+  stays in reach while a long block scrolls, and always shows on touch.
 - **Share a reply.** On the phone apps, and in a browser on a phone or tablet, a finished turn's
   last reply has a Share button that opens the system share sheet with its Markdown source. The
   desktop app and desktop browsers keep Copy only.
@@ -755,7 +767,7 @@ Every error can expand to: correlation ID, time, object IDs (host/thread/server)
 - **Landmarks and skip links.** Sidebar = `navigation` with `aria-label` (“Threads”), main area = `main`, right panel = `complementary`. A skip link goes to the composer; another goes to the approval card when one exists.
 - **Focus stays where the person left it.** When a button goes busy, or away after it was used, the focus waits at the place it was in: `Tab` goes on from there, `Esc` still closes the dialog, and `Enter` does nothing. A field or a switch that was only busy gets the focus back. One watcher does this for the whole app (`keepFocus` in `lib/focus.ts`), and never against a focus or a press the person made since (ADR-299).
 - **rein never puts the focus on an answer.** No code moves the focus to a button that approves, denies, sends, merges, deletes or reverts: the element may by then belong to another request. Key a request's card by the request, open a dialog or sheet on a field, on Cancel or on itself, and use `focusPlace` where a control goes away. `Esc` on a notification folds the notifications and does nothing else.
-- **Focus management.** Opening a thread moves focus to the thread header; opening a dialog traps focus and returns it to the trigger; closing a sheet returns focus to the row. Approvals take focus only when the user navigates to them, never by stealing focus mid-typing.
+- **Focus management.** On a desktop with a mouse or trackpad, opening a thread puts the caret in its composer, after any draft, and a side chat's field takes it when the side chat opens and after its question is asked. Typing a character while focus is nowhere (or on a button in the thread that was only clicked) goes to the composer too. Focus is never taken from a field, a terminal, a dialog, a menu or an approval, nor from a control reached with the keyboard; arrow keys move through the thread list without opening anything, and `↵` opens the row. A thread that waits for an answer, and one nobody opened (a restart, a link that waited for its computer), leave focus where it is. `⌘↵` and `⌘⌫` answer an approval from the composer only while nothing has been written in it since its thread was opened: with a draft, a queued message open for editing, a box that was just emptied, or the focus still in the box from the thread before, they do nothing to the approval. A send, a stash or a pick from the menu runs once per press, however long the key is held. On a phone or tablet nothing takes focus by itself, since that would open the keyboard. Opening a dialog traps focus and returns it to the trigger; closing a sheet returns focus to the row. Closing the right panel while it holds the focus returns it to where it was before it entered the panel, or to the message box when that is gone. Opening a file from the panel, a message or a diff focuses the editor once the file is there, unless the person moved on meanwhile. Neither of these two happens on a touch screen, where it would raise the keyboard. Approvals take focus only when the user navigates to them, never by stealing focus mid-typing.
 - **Live regions.** Turn state changes (“Claude Code is waiting for approval on atlas”), section count changes and connection loss use `role="status"` / `aria-live="polite"`. Only a lost connection mid-write may use `assertive`. Never announce streaming tokens.
 - **Orbs.** `role="img"`, `aria-label="Claude Code on atlas: working"`; the adjacent state word is the accessible source of truth, so a decorative orb can be `aria-hidden` when the word is already in the row. State changes update the word; the canvas itself is not focusable.
 - **Blobatars.** `title` is always the human label (“atlas”, “Claude Code”, “Reproduce CI failure”). When a text label is adjacent, mark the avatar `aria-hidden` to avoid duplicate announcements. Never encode meaning only in the face.

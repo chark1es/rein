@@ -1240,7 +1240,10 @@ describe("secure transport on resume (ADR-113)", () => {
               JSON.stringify({
                 state: "online",
                 active: relay,
-                candidates: [{ ...lan, state: "ready" }, { ...relay, state: "active" }],
+                candidates: [
+                  { ...lan, state: "ready" },
+                  { ...relay, state: "active" },
+                ],
               }),
             );
           }

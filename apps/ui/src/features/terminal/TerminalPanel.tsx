@@ -172,9 +172,10 @@ export function TerminalPanel({
 
   // The thread's terminals outlive this panel (ADR-258): what still runs
   // comes back as tabs, on this device or another. Asked once per mount, and
-  // again only when the connection failed before the daemon answered.
+  // again only when the connection failed before the daemon answered. Not
+  // while hidden: with none running, the answer starts a shell.
   useEffect(() => {
-    if (listed) return;
+    if (listed || hidden) return;
     let stale = false;
     let asking = false;
     const restore = (terminals: TerminalInfo[]) => {
@@ -242,7 +243,7 @@ export function TerminalPanel({
       stale = true;
       off();
     };
-  }, [client, threadId, host, listed]);
+  }, [client, threadId, host, listed, hidden]);
 
   // Showing a tab starts viewing it, and is what the next visit opens on.
   const activeTab = tabs.find((tab) => tab.key === activeKey);

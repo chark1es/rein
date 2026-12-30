@@ -133,6 +133,14 @@ function anchorFor(range: Range, touch: boolean): { top: number; left: number } 
   return { top: Math.max(8, above), left };
 }
 
+/** Whether the selection's end is in the view of the scroller that moved it. */
+function inView(range: Range, scroller: Element): boolean {
+  const rects = Array.from(range.getClientRects()).filter((rect) => rect.width > 0);
+  const last = rects.at(-1) ?? range.getBoundingClientRect();
+  const view = scroller.getBoundingClientRect();
+  return last.bottom > view.top && last.top < view.bottom;
+}
+
 /**
  * "Quote in composer" (T3's "Cite in composer"): selecting text in one of
  * the agent's replies or plans in `container` offers a small action that adds
@@ -156,6 +164,9 @@ export function ThreadCite({
   const [anchor, setAnchor] = useState<Anchor | null>(null);
   // The last pointer that touched the page: a finger, or a mouse or pen.
   const touch = useRef(false);
+  // The action goes with the selection now on the page: a scroll moves it,
+  // hides it once its words leave the view and brings it back with them.
+  const offered = useRef(false);
   // A press on the action itself: the tap may collapse the selection first.
   const pressing = useRef(false);
   const release = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -181,6 +192,7 @@ export function ThreadCite({
 
   const read = useCallback(() => {
     const selection = window.getSelection();
+    offered.current = false;
     if (!container || !selection || selection.isCollapsed || selection.rangeCount === 0) {
       setAnchor(null);
       return;
@@ -194,6 +206,7 @@ export function ThreadCite({
     }
     const text = selection.toString();
     const at = anchorFor(selection.getRangeAt(0), touch.current);
+    offered.current = Boolean(text.trim() && at);
     setAnchor(text.trim() && at ? { text, ...at, touch: touch.current } : null);
   }, [container]);
 
@@ -233,30 +246,51 @@ export function ThreadCite({
       const selection = window.getSelection();
       if (!selection || selection.isCollapsed) {
         clearSettle();
+        offered.current = false;
         if (!pressing.current) setAnchor(null);
         return;
       }
       // A handle is moving: hide until it stops, then show at the new end.
       if (touch.current) rearm();
     };
-    // A scroll moves the selection: a mouse selection's action goes away; a
-    // touch selection's comes back where the text came to rest.
-    const hide = rearm;
+    // A scroll that moves the selection takes the action with it: a mouse
+    // selection's follows until its words leave the view, a touch selection's
+    // comes back where the text came to rest. Another scroller (a running
+    // tool's output) moves neither.
+    let moved = 0;
+    const onScroll = (event: Event) => {
+      const scroller = event.target;
+      const selection = window.getSelection();
+      if (!(scroller instanceof Element) || !selection || selection.rangeCount === 0) return;
+      const range = selection.getRangeAt(0);
+      if (selection.isCollapsed || !scroller.contains(range.commonAncestorContainer)) return;
+      if (touch.current) {
+        rearm();
+        return;
+      }
+      if (!offered.current) return;
+      cancelAnimationFrame(moved);
+      moved = requestAnimationFrame(() => {
+        if (inView(range, scroller)) read();
+        else setAnchor(null);
+      });
+    };
     document.addEventListener("pointerdown", onPointer, { capture: true, passive: true });
     document.addEventListener("mouseup", onUp);
     document.addEventListener("keyup", onKeyUp);
     document.addEventListener("selectionchange", onChange);
     // Scroll does not bubble; the capture phase sees the stream's own scroll.
-    container.addEventListener("scroll", hide, { capture: true, passive: true });
-    window.addEventListener("resize", hide);
+    container.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    window.addEventListener("resize", rearm);
     return () => {
       clearSettle();
+      cancelAnimationFrame(moved);
       document.removeEventListener("pointerdown", onPointer, { capture: true });
       document.removeEventListener("mouseup", onUp);
       document.removeEventListener("keyup", onKeyUp);
       document.removeEventListener("selectionchange", onChange);
-      container.removeEventListener("scroll", hide, { capture: true });
-      window.removeEventListener("resize", hide);
+      container.removeEventListener("scroll", onScroll, { capture: true });
+      window.removeEventListener("resize", rearm);
     };
   }, [container, read]);
 
@@ -286,7 +320,9 @@ export function ThreadCite({
         setAnchor(null);
       }}
       onKeyDown={(event) => {
-        if (event.key === "Escape") setAnchor(null);
+        if (event.key !== "Escape") return;
+        offered.current = false;
+        setAnchor(null);
       }}
     >
       <QuoteIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />

@@ -18,6 +18,12 @@ describe("rangesIn", () => {
     expect(found("<p>a <strong>bold</strong> move</p>", "a bold move")).toEqual(["a bold move"]);
   });
 
+  it("leaves out a control's own words", () => {
+    const block =
+      '<div><button data-find-skip=""><span>Copy</span></button><pre><code>copy me</code></pre></div>';
+    expect(found(block, "copy")).toEqual(["copy"]);
+  });
+
   it("ends a match in the node of its last character", () => {
     const root = document.createElement("p");
     root.innerHTML = "<span>one</span><span>two</span>";

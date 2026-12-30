@@ -1706,7 +1706,10 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   padding-top: 0;
   padding-bottom: 0;
 }
+/* One line's room, drawn or not: the receipt comes and goes without moving
+   the thread. */
 .q-stream .q-receipt {
+  min-height: 28px;
   padding-top: 0;
   padding-bottom: 12px;
 }
@@ -1719,6 +1722,9 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   display: flex;
   justify-content: center;
   pointer-events: none;
+  /* A selection across the thread copies its words, not this button's. */
+  user-select: none;
+  -webkit-user-select: none;
 }
 .q-stream-jump-btn {
   position: absolute;
@@ -1776,6 +1782,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   top: 0;
   left: calc(32px - var(--bar-room));
   right: calc(32px - var(--bar-room));
+  /* What a row layers (an app's question, a code block's header) stays in it. */
+  isolation: isolate;
 }
 .q-turn {
   margin-bottom: 24px;
@@ -1785,6 +1793,30 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   flex-direction: column;
   align-items: flex-end;
   gap: 6px;
+}
+
+/* A code block's header in the thread: Copy stays in reach through a long
+   block. Opaque, since the code passes under it. */
+.q-cb-head {
+  background: var(--bg-sunk);
+}
+.q-stream .q-cb-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+/* No hover to show it. */
+@media (hover: none) {
+  .q-cb-copy {
+    opacity: 1;
+  }
+}
+@media (pointer: coarse) {
+  .q-cb-copy:last-child {
+    align-self: stretch;
+    margin-inline-end: -10px;
+    padding-inline: 10px;
+  }
 }
 
 /* A message waiting for the turn to finish. Dashed because it is not in the
@@ -1987,6 +2019,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   overflow-wrap: anywhere;
 }
 .q-you-meta {
+  /* As tall with words alone (Sending) as with the buttons that follow. */
+  min-height: 22px;
   font-size: 12px;
   color: var(--fg-3);
   display: flex;
@@ -2472,9 +2506,12 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
     opacity: 1;
   }
 }
+/* Under a reply from its first word on, so its actions push nothing when
+   they come. While the turn runs its last one holds the live line. */
 .q-msg-foot {
   display: flex;
-  height: 22px;
+  align-items: center;
+  min-height: 22px;
   margin: -2px 0 6px -4px;
 }
 /* Find in thread (ADR-110): a small bar over the conversation's top edge. */
@@ -2573,7 +2610,7 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 /* Message actions take a thumb on touch: the icon stays small, the target grows. */
 @media (pointer: coarse) {
   .q-msg-foot {
-    height: 36px;
+    min-height: 36px;
     gap: 4px;
     margin: -4px 0 4px -10px;
   }
@@ -2860,34 +2897,60 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 /* A running call: a narrow highlight crosses its words, in steps, the way
    T3 Code marks live tool work. It is not the agent's orb, which stays the
    one sign of the agent itself. Without motion the words simply sit still
-   and the meta says "running". */
+   and the meta says "running".
+   The highlight is a bright copy of the words behind a masked window. The
+   window moves and the copy moves back by as much, so only transforms change
+   and the page paints nothing while a tool runs (ADR-295). The copy's words
+   are drawn from attributes: Find, Copy and screen readers never meet them. */
 @keyframes q-tool-shine {
   from {
-    background-position:
-      -4.5rem 0,
-      0 0;
+    transform: translateX(-4.5rem);
   }
   to {
-    background-position:
-      calc(100% + 4.5rem) 0,
-      0 0;
+    transform: translateX(100%);
   }
+}
+@keyframes q-tool-shine-words {
+  from {
+    transform: translateX(4.5rem);
+  }
+  to {
+    transform: translateX(-100%);
+  }
+}
+.q-tool-shine {
+  display: none;
 }
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   .q-tool[data-running] .lbl {
-    background-image:
-      linear-gradient(90deg, transparent, var(--fg), transparent),
-      linear-gradient(var(--fg-3), var(--fg-3));
-    background-size:
-      4.5rem 100%,
-      100% 100%;
-    background-repeat: no-repeat;
-    -webkit-background-clip: text;
-    background-clip: text;
+    position: relative;
+  }
+  .q-tool[data-running] .lbl > :not(.q-tool-shine) {
+    color: var(--fg-3);
+  }
+  .q-tool-shine {
+    --band: linear-gradient(90deg, transparent, #000 2.25rem, transparent 4.5rem);
+    display: block;
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+    -webkit-mask-image: var(--band);
+    mask-image: var(--band);
     animation: q-tool-shine 2.2s steps(30) infinite;
   }
-  .q-tool[data-running] .lbl > * {
-    color: transparent;
+  .q-tool-shine-words {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    height: 100%;
+    animation: q-tool-shine-words 2.2s steps(30) infinite;
+  }
+  .q-tool[data-running] .q-tool-shine-words > * {
+    color: var(--fg);
+  }
+  .q-tool-shine-words > *::before {
+    content: attr(data-text);
   }
 }
 /* An open call's input and output: one bounded mono well under the row,
@@ -3059,6 +3122,8 @@ dl.q-tool-io-in {
   font: 12px / 20px var(--mono);
   background: var(--bg-sunk);
   overflow: auto;
+  /* Past the end of a line a sideways swipe stops, instead of going Back. */
+  overscroll-behavior-x: contain;
   tab-size: 4;
 }
 .q-hunk .hh {
@@ -3343,6 +3408,16 @@ dl.q-tool-io-in {
 .q-live-line > :first-child {
   flex: none;
   margin-inline: 1px 3px;
+}
+/* In a reply's foot, whose own margin hangs its buttons' padding outside. */
+.q-msg-foot > .q-live-line {
+  min-width: 0;
+  margin: 0 8px 0 4px;
+}
+@media (pointer: coarse) {
+  .q-msg-foot > .q-live-line {
+    margin-left: 10px;
+  }
 }
 /* A provider retry (ADR-201): the label opens the provider's own words,
    which a phone cannot hover for. */
@@ -3784,6 +3859,15 @@ textarea.q-ask-q-in {
   max-height: 132px;
   padding: 0;
   color: var(--fg);
+}
+/* As tall as its words, up to the cap, with nothing measured on a key press.
+   Browsers without `field-sizing` get the height from Composer. */
+@supports (field-sizing: content) {
+  .q-composer:not(.q-draft-comp) .q-comp-in > textarea {
+    field-sizing: content;
+    height: auto;
+    min-height: 1lh;
+  }
 }
 .q-composer textarea::placeholder {
   color: var(--fg-3);
@@ -4466,6 +4550,8 @@ textarea.q-ask-q-in {
 
 /* Terminal: 300px, less where the window has no room for it. */
 .q-term {
+  /* 3:1 against the sunk ground, in the light theme and the dark. */
+  --scroll-thumb: color-mix(in oklch, var(--fg-3) 75%, transparent);
   flex: 0 1 300px;
   min-height: 0;
   border-top: 1px solid var(--line);
@@ -4666,7 +4752,8 @@ textarea.q-ask-q-in {
   white-space: pre;
   color: var(--fg);
 }
-/* xterm owns its own scroll strip; keep it quiet and match the palette. */
+/* xterm owns its own scroll strip; keep it quiet and match the palette. Its
+   thumb (`--scroll-thumb`) stands out from the ground by 3:1. */
 .terminal-surface .xterm-viewport {
   scrollbar-width: thin;
   scrollbar-color: var(--scroll-thumb) transparent;
@@ -6027,6 +6114,7 @@ textarea.q-ask-q-in {
 .q-code {
   flex: 1;
   overflow: auto;
+  overscroll-behavior-x: contain;
   background: var(--bg-sunk);
   font: 12.5px / 20px var(--mono);
   padding: 8px 0;
@@ -12430,25 +12518,19 @@ button.q-upd-notes {
    Thread extras (ADR-112)
    ------------------------------------------------------------------------- */
 
-/* A title the model is rewriting: the same quiet highlight a running tool
-   call uses crosses it, only while it is being written. Without motion it
-   simply dims. */
+/* A title the model is rewriting: dimmed, and breathing slowly while it is
+   being written. Opacity alone, so the sidebar is not repainted for it. */
 .q-row-title.q-title-generating {
   color: var(--fg-3);
 }
+@keyframes q-title-generating {
+  to {
+    opacity: 0.5;
+  }
+}
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   .q-row-title.q-title-generating {
-    background-image:
-      linear-gradient(90deg, transparent, var(--fg), transparent),
-      linear-gradient(var(--fg-3), var(--fg-3));
-    background-size:
-      4.5rem 100%,
-      100% 100%;
-    background-repeat: no-repeat;
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    animation: q-tool-shine 2.2s steps(30) infinite;
+    animation: q-title-generating 1.1s ease-in-out infinite alternate;
   }
 }
 
