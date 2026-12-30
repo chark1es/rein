@@ -623,6 +623,7 @@ async fn status_coalesced(
 ///
 /// With `expect`, nothing is staged or committed unless the workspace still
 /// matches it (see [`check_target`]).
+#[allow(clippy::too_many_arguments)]
 pub async fn commit(
     manager: &Arc<ThreadManager>,
     thread_id: &ThreadId,
@@ -631,6 +632,7 @@ pub async fn commit(
     paths: Option<Vec<String>>,
     expect: Option<GitTarget>,
     naming: Option<RepoNaming>,
+    backups: PathBuf,
 ) -> Result<GitCommitResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     blocking(move || {
@@ -640,6 +642,7 @@ pub async fn commit(
             include_unstaged,
             paths.as_deref(),
             expect.as_ref(),
+            Some(&backups),
         )?;
         name_repo(&workspace, &mut result.status, naming.as_ref());
         Ok(result)
@@ -2041,7 +2044,7 @@ pub(crate) fn commit_blocking(
     include_unstaged: bool,
     paths: Option<&[String]>,
 ) -> Result<GitCommitResult, GitActionError> {
-    commit_pinned(workspace, message, include_unstaged, paths, None)
+    commit_pinned(workspace, message, include_unstaged, paths, None, None)
 }
 
 fn commit_pinned(
@@ -2050,6 +2053,7 @@ fn commit_pinned(
     include_unstaged: bool,
     paths: Option<&[String]>,
     expect: Option<&GitTarget>,
+    backups: Option<&Path>,
 ) -> Result<GitCommitResult, GitActionError> {
     let message = validate_message(message)?;
     let _writer = Writer::claim(workspace)?;
@@ -2092,7 +2096,13 @@ fn commit_pinned(
     let stages = include_unstaged || paths.is_some();
     if stages {
         refuse_conflict_markers(workspace, paths.as_deref(), &budget)?;
-        backup = git::IndexBackup::take(workspace, budget.read()?);
+        backup = Some(
+            git::IndexBackup::take(workspace, budget.read()?).ok_or_else(|| {
+                GitActionError::Local(
+                    "Could not preserve the original index. Nothing was staged.".into(),
+                )
+            })?,
+        );
     }
     let plan = CommitPlan {
         workspace,
@@ -2110,7 +2120,13 @@ fn commit_pinned(
         if !stages {
             return Err(error);
         }
-        return Err(undo_staging(workspace, &target, backup.as_ref(), error));
+        return Err(undo_staging(
+            workspace,
+            &target,
+            backup.as_ref(),
+            error,
+            backups,
+        ));
     }
 
     // The commit landed. Nothing below may report it as failed: a retry would
@@ -2229,11 +2245,16 @@ fn undo_staging(
     target: &CommitTarget,
     backup: Option<&git::IndexBackup>,
     error: GitActionError,
+    backups: Option<&Path>,
 ) -> GitActionError {
     let Some(backup) = backup else {
         return error.with_note(
             "Files rein staged for this commit may still be staged, because the staging before it could not be kept.",
         );
+    };
+    let recover = |failure: GitActionError| match backups.and_then(|root| backup.recovery(root)) {
+        Some(note) => failure.with_note(&note),
+        None => failure,
     };
     // The commit's own budget may be what ran out.
     let budget = CommitBudget {
@@ -2241,20 +2262,20 @@ fn undo_staging(
         deadline: Instant::now() + STATUS_TIMEOUT,
     };
     if !commit_target(workspace, &budget).is_ok_and(|now| now == *target) {
-        return match backup.still_staged(workspace, STATUS_TIMEOUT) {
+        return recover(match backup.still_staged(workspace, STATUS_TIMEOUT) {
             // The commit landed after all, or what moved the branch took them.
-            Some(false) => error,
+            Some(false) =>return error,
             Some(true) => error.with_note(
                 "The files rein staged for this commit are still staged, because the branch or its last commit may have changed meanwhile.",
             ),
             None => error.with_note(MAYBE_STAGED),
-        };
+        });
     }
     let unchanged = || commit_target(workspace, &budget).is_ok_and(|now| now == *target);
     let left = budget.deadline.saturating_duration_since(Instant::now());
-    match backup.restore(workspace, left, unchanged) {
+    recover(match backup.restore(workspace, left, unchanged) {
         git::Restore::Partial => error.with_note("Other changes are still staged. Review the index before retrying."),
-        git::Restore::Restored => error,
+        git::Restore::Restored => return error,
         git::Restore::Changed => error.with_note(
             "Changes are still staged. A filter or another writer may have changed the index. Review it before trying again.",
         ),
@@ -2265,7 +2286,7 @@ fn undo_staging(
         git::Restore::Failed => {
             error.with_note("The files rein staged for this commit are still staged.")
         }
-    }
+    })
 }
 
 /// Stages what `plan` names and commits it. `backup` learns what rein staged,

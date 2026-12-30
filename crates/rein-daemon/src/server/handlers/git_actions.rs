@@ -242,6 +242,7 @@ async fn run(
                 paths,
                 expect,
                 Some(naming(state)),
+                state.worktrees.staging_backups(),
             )
             .await?;
             crate::server::record_audit(

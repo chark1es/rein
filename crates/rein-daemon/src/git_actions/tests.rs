@@ -4368,6 +4368,45 @@ fn staging_that_lands_before_reins_own_is_kept() {
 
 #[cfg(unix)]
 #[test]
+fn a_filtered_rejected_commit_keeps_the_original_partial_staging_for_inspection() {
+    let repo = Repo::new();
+    let backups = tempfile::tempdir().unwrap();
+    repo.write("a.txt", "partial\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "whole\n");
+    repo.write(".gitattributes", "*.large filter=count\n");
+    repo.git(&["config", "filter.count.clean", "cat"]);
+    repo.write("new.large", "payload\n");
+    install_hook(&repo, "pre-commit", "exit 1");
+    let error = commit_pinned(
+        repo.path(),
+        "Rejected",
+        true,
+        None,
+        None,
+        Some(backups.path()),
+    )
+    .unwrap_err();
+    let message = error.to_string();
+    let file = message
+        .split_once("GIT_INDEX_FILE='")
+        .unwrap()
+        .1
+        .split_once("' git diff --cached")
+        .unwrap()
+        .0;
+    let original = Command::new("git")
+        .current_dir(repo.path())
+        .env("GIT_INDEX_FILE", file)
+        .args(["show", ":a.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(original.stdout, b"partial\n");
+    assert_eq!(repo.git(&["show", ":a.txt"]), "whole");
+}
+
+#[cfg(unix)]
+#[test]
 fn predicting_an_add_never_repeats_a_clean_filter() {
     let repo = Repo::new();
     repo.write(".gitattributes", "*.large filter=count\n");
@@ -5570,7 +5609,7 @@ fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
     repo.git(&["commit", "--allow-empty", "-m", "other"]);
     repo.write("a.txt", "change");
     assert!(matches!(
-        commit_pinned(repo.path(), "wrong", true, None, Some(&pin)),
+        commit_pinned(repo.path(), "wrong", true, None, Some(&pin), None),
         Err(GitActionError::Conflict(_))
     ));
     assert!(repo.git(&["diff", "--cached", "--name-only"]).is_empty());

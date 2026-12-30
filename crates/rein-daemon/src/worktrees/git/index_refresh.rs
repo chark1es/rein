@@ -1000,6 +1000,21 @@ impl IndexBackup {
         (!found || !self.shared).then_some(found)
     }
 
+    pub(crate) fn recovery(&self, root: &Path) -> Option<String> {
+        let before = self.before.as_ref()?;
+        Some(
+            match crate::worktrees::staging::save(root, &self.index, &before.0) {
+                Ok(path) => {
+                    let path = path.to_string_lossy().replace('\'', "'\\''");
+                    format!(
+                        "To inspect the original staging from this checkout, run in Git Bash or a POSIX shell: GIT_INDEX_FILE='{path}' git diff --cached"
+                    )
+                }
+                Err(error) => format!("Could not save the original index for inspection: {error}"),
+            },
+        )
+    }
+
     /// Prepare rollback on a private index, then revalidate both the checkout
     /// and the current index while holding Git's index lock.
     pub(crate) fn restore(

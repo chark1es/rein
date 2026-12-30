@@ -26,6 +26,7 @@ pub(crate) mod git;
 pub(crate) mod ownership;
 mod remove_command;
 pub mod settings;
+pub(crate) mod staging;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -447,6 +448,10 @@ pub(crate) async fn sweep_unfinished_creates(threads: &ThreadManager, data_dir: 
 }
 
 impl WorktreeTracker {
+    pub(crate) fn staging_backups(&self) -> PathBuf {
+        self.inner.data_dir.join("git-staging")
+    }
+
     /// Opens the tracker over `<data_dir>/worktrees.db`.
     ///
     /// Call [`Self::start`] once the daemon is ready.
@@ -547,6 +552,8 @@ impl WorktreeTracker {
         if slot.is_some() {
             return;
         }
+        let root = self.staging_backups();
+        tokio::task::spawn_blocking(move || staging::sweep(&root));
         let weak = Arc::downgrade(&self.inner);
         let handle = tokio::spawn(async move {
             let Some(inner) = weak.upgrade() else {
