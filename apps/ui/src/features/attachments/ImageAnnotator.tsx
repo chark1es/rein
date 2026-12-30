@@ -120,7 +120,7 @@ export function ImageAnnotator({
    * mark, so nothing is lost.
    */
   const [failed, setFailed] = useState<
-    { kind: "error" } | { kind: "tooLarge"; size: number } | null
+    { kind: "error" } | { kind: "unreadable" } | { kind: "tooLarge"; size: number } | null
   >(null);
   const pointer = useRef<number | null>(null);
   // Made and revoked in one effect: a memoised URL would be revoked by a
@@ -361,6 +361,8 @@ export function ImageAnnotator({
                 alt=""
                 draggable={false}
                 className="block max-h-[min(62dvh,640px)] max-w-full select-none rounded-md"
+                // Its small copy may have opened where the whole of it does not.
+                onError={() => setFailed({ kind: "unreadable" })}
                 onLoad={(event) =>
                   setNatural({
                     width: event.currentTarget.naturalWidth,
@@ -441,7 +443,11 @@ export function ImageAnnotator({
                     size: formatBytes(failed.size),
                     limit: formatBytes(MAX_ATTACHMENT_BYTES),
                   })
-                : t("composer:attachments.annotate.saveFailed")}
+                : t(
+                    failed.kind === "unreadable"
+                      ? "composer:attachments.annotate.unreadable"
+                      : "composer:attachments.annotate.saveFailed",
+                  )}
             </p>
           ) : null}
         </DialogBody>

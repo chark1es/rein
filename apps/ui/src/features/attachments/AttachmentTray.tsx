@@ -67,8 +67,9 @@ function statusLine(t: ComposerT, task: AttachmentDraft): string {
 function RestoredThumbnail({ id }: { id: string }) {
   const online = useApp((state) => state.connection.status === "online");
   const { url } = useBlobUrl(id, { thumbnail: true, enabled: online });
-  if (!url) return <FileTextIcon className="q-icon s14" strokeWidth={1.5} />;
-  return <img src={url} alt="" />;
+  const [broken, setBroken] = useState<string | null>(null);
+  if (!url || broken === url) return <FileTextIcon className="q-icon s14" strokeWidth={1.5} />;
+  return <img src={url} alt="" onError={() => setBroken(url)} />;
 }
 
 /**
@@ -92,9 +93,18 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
   const failed = Boolean(task.failure) && (task.invalid || task.snapshot.phase === "failed");
   const percent = progressPercent(task);
   const busy = !task.invalid && task.snapshot.phase !== "done" && task.snapshot.phase !== "failed";
-  const editable = canAnnotate(task);
   // A phone tile shows a small copy, never the full photo (`tileImage.ts`).
-  const tileUrl = useTileUrl(task.file, task.previewUrl, useIsPhone());
+  const tile = useTileUrl(task.file, task.previewUrl, useIsPhone());
+  /** The picture this webview could not read: no image to show or draw on. */
+  const [broken, setBroken] = useState<string | null>(null);
+  const readable = tile === null || broken !== tile;
+  const tileUrl = readable ? tile : null;
+  const image = tileUrl ? (
+    <img src={tileUrl} alt="" onError={() => setBroken(tileUrl)} />
+  ) : (
+    <FileTextIcon className="q-icon s14" strokeWidth={1.5} />
+  );
+  const editable = readable && canAnnotate(task);
   // The browser adds a screenshot and asks for the editor on it (ADR-148).
   useEffect(() => {
     if (editable && takeAnnotateRequest(task.key)) setEditing(true);
@@ -113,11 +123,7 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
             onClick={() => setEditing(true)}
             aria-label={t("attachments.annotate.open", { name: task.file.name })}
           >
-            {tileUrl ? (
-              <img src={tileUrl} alt="" />
-            ) : (
-              <FileTextIcon className="q-icon s14" strokeWidth={1.5} />
-            )}
+            {image}
             <span className="q-att-edit-badge" aria-hidden>
               <PencilIcon className="q-icon s12" strokeWidth={2} />
             </span>
@@ -126,11 +132,7 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
       ) : (
         <span className="q-att-ic" aria-hidden>
           {task.previewUrl ? (
-            tileUrl ? (
-              <img src={tileUrl} alt="" />
-            ) : (
-              <FileTextIcon className="q-icon s14" strokeWidth={1.5} />
-            )
+            image
           ) : task.restored?.mime.startsWith("image/") && task.thumbnail !== false && !failed ? (
             <RestoredThumbnail id={task.restored.id} />
           ) : failed ? (
