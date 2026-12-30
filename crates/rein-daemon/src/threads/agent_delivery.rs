@@ -76,6 +76,7 @@ pub(crate) fn without_attribution(text: &str) -> &str {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RestartSteer {
     pub(super) message_id: QueuedMessageId,
+    pub(super) revision: u32,
     /// An agent asked for it, so a Stop that lands before the row starts
     /// keeps it waiting.
     pub(super) yields_to_stop: bool,
@@ -228,7 +229,7 @@ impl ThreadManager {
         message_id: &QueuedMessageId,
         action: QueueAction,
     ) -> Result<QueueUpdate, ManagerError> {
-        self.change_queue(thread_id, message_id, action, true)
+        self.change_queue(thread_id, QueueTarget::any(message_id), action, true)
             .await
             .map_err(without_after_stop)
     }
@@ -752,15 +753,49 @@ mod tests {
     async fn an_agent_never_repeats_a_row_that_may_have_been_delivered() {
         let rig = Rig::running().await;
         let row = rig.queue("go left").await;
-        rig.handle().await.lock().await.meta.queued[0]
-            .message
-            .delivery_unknown = true;
+        rig.handle().await.lock().await.meta.queued[0].set_delivery_unknown(true);
         let refused = rig
             .manager
             .queue_message_by_agent(&rig.thread, &row, rig.steer())
             .await
             .expect_err("only the person repeats it");
         assert!(refused.to_string().contains("may have been delivered"));
+        assert_eq!(rig.queued().await, [row]);
+        rig.manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_edit_during_restart_cannot_lift_a_held_queue() {
+        let rig = Rig::running().await;
+        let row = rig.queue("go left").await;
+        let handle = rig.handle().await;
+        {
+            let mut record = handle.lock().await;
+            record.restart_steer = Some(RestartSteer {
+                message_id: row.clone(),
+                revision: 0,
+                yields_to_stop: false,
+            });
+            record.meta.restart.queue_held = true;
+        }
+        rig.manager
+            .queue_message(
+                &rig.thread,
+                &row,
+                QueueAction::Edit {
+                    text: "go right".into(),
+                    attachments: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        rig.manager
+            .request_stop(handle.clone(), Some(&rig.turn), None)
+            .await
+            .unwrap();
+        rig.until(|record| record.active.as_ref().is_none_or(|a| a.turn_id != rig.turn))
+            .await;
+        assert!(handle.lock().await.active.is_none());
         assert_eq!(rig.queued().await, [row]);
         rig.manager.shutdown().await;
     }
@@ -778,6 +813,7 @@ mod tests {
                 let mut record = handle.lock().await;
                 record.restart_steer = Some(RestartSteer {
                     message_id: row.clone(),
+                    revision: 0,
                     yields_to_stop: by_agent,
                 });
                 record.meta.restart.queue_held = true;
@@ -814,7 +850,13 @@ mod tests {
         let row = rig.queue("go left").await;
         let handle = rig.handle().await;
         rig.manager
-            .claim_queued_for_steer(&handle, &row, 0, &rig.turn, &SteerGrants::default(), true)
+            .claim_queued_for_steer(
+                &handle,
+                QueueTarget::any(&row),
+                &rig.turn,
+                &SteerGrants::default(),
+                true,
+            )
             .await
             .expect("claim")
             .expect("the turn takes messages");
@@ -896,9 +938,11 @@ mod tests {
     async fn a_stop_that_lands_before_a_restart_steer_keeps_its_row_waiting() {
         let rig = Rig::running().await;
         let handle = rig.handle().await;
+        rig.queue("wait").await;
+        let message = handle.lock().await.meta.queued[0].message.clone();
         rig.mark_stopped().await;
         rig.manager
-            .restart_after_queue(&handle, &rig.turn, &QueuedMessageId::new_uuid_v7(), true)
+            .restart_after_queue(&handle, &rig.turn, &message, true)
             .await;
         assert!(handle.lock().await.restart_steer.is_none());
         rig.manager.shutdown().await;

@@ -236,8 +236,22 @@ impl JiraService {
         project_id: &str,
         issue: &NewIssue,
         issue_type: Option<&str>,
+        expected: Option<&rein_protocol::jira::JiraProjectChoice>,
     ) -> Result<JiraIssue> {
-        let binding = self.binding(project_id)?;
+        // Use this very mapping for the write. A later settings change
+        // cannot redirect it, and removing the mapping is a change too.
+        let binding = self.binding(project_id);
+        if let Some(seen) = expected
+            && !binding.as_ref().is_ok_and(|row| {
+                row.account_id == seen.account_id && row.project.id == seen.jira_project_id
+            })
+        {
+            return Err(ForgeError::Conflict(
+                "The Jira destination changed. Check the project before filing this issue.".into(),
+            )
+            .into());
+        }
+        let binding = binding?;
         self.check_owned(projects, &binding.account_id, &binding.project.id)?;
         let client = self.client(&binding.account_id)?;
         Ok(client
@@ -554,6 +568,24 @@ mod tests {
         let server = MockServer::start().await;
         let data = tempfile::tempdir().unwrap();
         let (service, account) = bound(&server, data.path()).await;
+        let seen = JiraProjectChoice {
+            account_id: "other-account".into(),
+            jira_project_id: "10000".into(),
+        };
+        let error = service
+            .create_issue(
+                &[project("proj_1")],
+                "proj_1",
+                &NewIssue::default(),
+                None,
+                Some(&seen),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgeServiceError::Forge(ForgeError::Conflict(_))
+        ));
         for (id, jira_project) in [("1", "10000"), ("2", "20000")] {
             get(
                 &server,

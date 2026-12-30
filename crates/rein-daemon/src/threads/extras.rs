@@ -377,7 +377,34 @@ impl ThreadManager {
         turn_id: Option<&TurnId>,
         question: &str,
     ) -> Result<ForkedThread, ManagerError> {
-        let question = question.trim();
+        self.start_side_chat_once(thread_id, turn_id, question, None)
+            .await
+    }
+
+    /// Compare the journaled request even for a caller who joined a
+    /// start in flight. Never acknowledge another question as delivered.
+    pub(crate) async fn side_start_matches(
+        &self,
+        thread: &ThreadId,
+        id: &str,
+        print: [u8; 32],
+    ) -> bool {
+        let Ok(handle) = self.read_handle(thread).await else {
+            return false;
+        };
+        let record = handle.read().await;
+        record.meta.start_id.as_deref() == Some(id)
+            && record.meta.restart.side_question == Some(print)
+    }
+
+    pub(crate) async fn start_side_chat_once(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: Option<&TurnId>,
+        question: &str,
+        side_start: Option<(String, [u8; 32])>,
+    ) -> Result<ForkedThread, ManagerError> {
+        let question = rein_protocol::trim_message(question);
         if question.is_empty() {
             return Err(ManagerError::InvalidRequest(
                 "a side question cannot be empty".into(),
@@ -458,7 +485,16 @@ impl ThreadManager {
             None
         };
         let sent = self
-            .send_message(&side_id, question.to_owned(), Vec::new())
+            .send_message_with_work(
+                &side_id,
+                question.to_owned(),
+                Vec::new(),
+                SendWork {
+                    mode: SendMode::Queue,
+                    side_start,
+                    ..SendWork::default()
+                },
+            )
             .await;
         drop(retry_guard);
         // Sent, the side chat holds its question; failed, a retry may reuse it.
@@ -561,6 +597,7 @@ impl Inner {
                 let record = handle.lock().await;
                 let meta = &record.meta;
                 let unasked = !record.closed
+                    && meta.start_id.is_none()
                     && !self.side_chat_asking(&meta.thread_id)
                     && meta.side_chat_of.as_ref() == Some(parent_id)
                     && meta.title == title

@@ -703,6 +703,12 @@ On a file-backed journal the daemon reserves a SQLite reader before it takes the
 lock for a subscription. It reads the committed head under that lock, then replays from SQL
 outside the lock. Other threads can keep appending while a subscription waits for a reader.
 
+With `resume_boot_ids` in the hello, store the issuing `daemon_boot_id` alongside every saved
+cursor. Include that id as `since_boot_id` in `Subscribe` with `since_seq` and `accepts_snapshot: true`.
+A backup can keep the journal id but replace later events (ADR-324). On `snapshot_required`,
+discard cached thread lists, logs and sequence floors for that journal and load the visible tail
+first. A client that sends a divergent boot cursor without accepting snapshots gets `conflict`.
+
 The client names exactly the threads whose logs it holds in memory. Every subscribe carries that
 set as `thread_ids`, so the replay of a gap is filtered like the live stream: the replay leaves
 out other threads' transcript detail, and the `snapshot_required` check counts only the rows the

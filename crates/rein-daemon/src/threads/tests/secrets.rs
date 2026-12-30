@@ -28,6 +28,20 @@ async fn running(
     thread_id
 }
 
+/// Until the session of `thread_id` sends text.
+async fn streams(events: &mut broadcast::Receiver<WireEvent>, thread_id: &ThreadId) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let wire = events.recv().await.expect("event");
+            if matches!(&wire.event, Event::MessageDelta { .. }) && &wire.thread_id == thread_id {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the session streamed");
+}
+
 fn card(id: &str) -> rein_protocol::SecretRequest {
     let now = Utc::now();
     rein_protocol::SecretRequest {
@@ -358,20 +372,13 @@ async fn an_answer_leaves_the_other_wait_open_in_either_order() {
         let manager = open_test_manager(harness, host.clone()).await;
         let data = tempfile::tempdir().expect("data");
         let service = SecretRequests::open(data.path()).expect("service");
-        let parent = running(&manager, &host, workspace.path(), None).await;
         let mut events = manager.subscribe();
+        let parent = running(&manager, &host, workspace.path(), None).await;
+        // A turn is in flight before its session is there. The injector speaks to
+        // the session started last, so the parent's has to be there first.
+        streams(&mut events, &parent).await;
         let child = running(&manager, &host, workspace.path(), Some(&parent)).await;
-        // The child's session is the one started last once it streams.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let wire = events.recv().await.expect("event");
-                if matches!(&wire.event, Event::MessageDelta { .. }) && wire.thread_id == child {
-                    return;
-                }
-            }
-        })
-        .await
-        .expect("the child's session streamed");
+        streams(&mut events, &child).await;
 
         // The child (the session started last) asks an ordinary question,
         // shown on its parent too; the parent asks for its own secret.

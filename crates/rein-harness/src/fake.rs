@@ -495,6 +495,7 @@ pub struct FakeHarness {
     instances: Vec<String>,
     /// Whether a live session accepts in-place setting changes.
     switchable: bool,
+    mode_reply_lost: Option<Gate>,
     /// Whether sessions report that a later start resumes them.
     resumable: bool,
     /// A test-only count of sessions this harness shut down.
@@ -1161,6 +1162,7 @@ impl Default for FakeHarness {
             model_fast: BTreeMap::new(),
             instances: Vec::new(),
             switchable: true,
+            mode_reply_lost: None,
             resumable: false,
             completion_gate: None,
             completion_gate_first_send: true,
@@ -1835,6 +1837,13 @@ impl FakeHarness {
         let mcp = SessionMcp::default();
         self.session_mcp = Some(mcp.clone());
         (self, mcp)
+    }
+
+    /// A mode change applied before its acknowledgement is lost.
+    pub fn with_lost_mode_reply(mut self) -> (Self, Gate) {
+        let gate = Gate::new();
+        self.mode_reply_lost = Some(gate.clone());
+        (self, gate)
     }
 
     /// A live session that refuses in-place setting changes.
@@ -2797,6 +2806,7 @@ impl Harness for FakeHarness {
             model_fast: self.model_fast.clone(),
             current_model: spec.model.clone(),
             switchable: self.switchable,
+            mode_reply_lost: self.mode_reply_lost.clone(),
             resumable: self.resumable,
             primed,
             primed_script,
@@ -2913,6 +2923,7 @@ pub struct FakeSession {
     current_model: String,
     /// Whether this session accepts in-place setting changes.
     switchable: bool,
+    mode_reply_lost: Option<Gate>,
     /// Whether this session reports that a later start resumes it.
     resumable: bool,
     /// The daemon's first `send` is the input that starts the scripted turn.
@@ -3855,6 +3866,13 @@ impl HarnessSession for FakeSession {
         }
         if let Some(settings) = &self.settings {
             settings.note(SettingChange::Mode(mode));
+        }
+        if let Some(gate) = self.mode_reply_lost.take() {
+            gate.wait().await;
+            return Err(HarnessError::Transport {
+                harness: self.kind,
+                message: "permission reply was lost".into(),
+            });
         }
         Ok(())
     }

@@ -773,7 +773,12 @@ async fn a_retried_side_question_reuses_the_side_chat_it_never_reached() {
 
     let mut events = manager.subscribe();
     let side = manager
-        .start_side_chat(&created.thread_id, Some(&created.turn_id), "why is CI red?")
+        .start_side_chat_once(
+            &created.thread_id,
+            Some(&created.turn_id),
+            "why is CI red?",
+            Some(("side-1".into(), [7; 32])),
+        )
         .await
         .expect("side chat");
     assert_eq!(
@@ -781,6 +786,23 @@ async fn a_retried_side_question_reuses_the_side_chat_it_never_reached() {
         "the retry asked in the side chat it had already made"
     );
     side_turn_settles(&mut events, &side.thread_id, &created.turn_id).await;
+    let saved = manager
+        .inner
+        .journal
+        .list_threads()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.thread_id == side.thread_id)
+        .unwrap();
+    assert_eq!(saved.start_id.as_deref(), Some("side-1"));
+    assert_eq!(saved.restart.side_question, Some([7; 32]));
+    let authority = saved
+        .restart
+        .authority
+        .expect("the question has its own turn authority");
+    assert_ne!(authority.0, created.turn_id);
+    assert_eq!(authority.1, None);
     let listed = manager
         .list_threads(&ThreadFilter {
             include_side_chats: true,

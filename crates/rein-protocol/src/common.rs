@@ -9,6 +9,25 @@ use crate::ids::{DeviceId, HostId, SubagentId, ThreadId, TurnId};
 use crate::rewind::RewindMethod;
 use crate::subagents::SubagentState;
 
+/// Match the composer's trimMessage when a person sends text. Remove
+/// leading blank lines, keeping the first line's indentation in a block.
+pub fn trim_message(text: &str) -> &str {
+    // ECMAScript includes the byte order mark and excludes NEXT LINE.
+    let space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+    let body = text.trim_end_matches(space);
+    let bare = body.trim_start_matches(space);
+    if !bare.contains('\n')
+        || bare
+            .strip_prefix('/')
+            .and_then(|s| s.chars().next())
+            .is_some_and(|c| c.is_alphabetic() || c.is_ascii_digit())
+    {
+        return bare;
+    }
+    let prefix = &body[..body.len() - bare.len()];
+    &body[prefix.rfind('\n').map_or(0, |i| i + 1)..]
+}
+
 /// The coding harness driving a thread (ADR-005).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -1264,6 +1283,10 @@ pub struct ThreadSummary {
     #[serde(default)]
     #[ts(optional)]
     pub active_turn_id: Option<crate::ids::TurnId>,
+    /// Permission mode of the running turn, capped by its ceiling. An unclear switch reports the wider possibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_runtime_mode: Option<RuntimeMode>,
     /// The running turn's provider is retrying a failed request (ADR-201).
     /// Absent when it is not, and on older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1584,6 +1607,14 @@ pub struct ThreadLifecycleView {
 pub struct QueuedMessage {
     /// Stable id used to edit, remove, move or steer this message.
     pub message_id: crate::ids::QueuedMessageId,
+    /// The id supplied by the original sender, when one was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_message_id: Option<String>,
+    /// Changes on edits or delivery warnings, independently of other messages or a restart.
+    #[serde(default)]
+    #[ts(as = "Option<u32>", optional)]
+    pub revision: u32,
     /// Message text.
     pub text: String,
     /// Attachments delivered with the message, in the order they were added.
@@ -2058,6 +2089,7 @@ mod tests {
             queued_count: 0,
             queue_revision: 0,
             active_turn_id: None,
+            turn_runtime_mode: None,
             provider_retry: None,
             steer: false,
             turn_controls: None,
@@ -2155,8 +2187,32 @@ mod tests {
         assert!(json["limit"].is_null());
     }
 
+    #[test]
+    fn messages_keep_the_first_lines_indent_except_for_commands() {
+        assert_eq!(
+            super::trim_message("\n  \n    if (a) {\n      b();\n    }\n\n"),
+            "    if (a) {\n      b();\n    }"
+        );
+        assert_eq!(
+            super::trim_message("\r\n\tone\r\n\ttwo\r\n"),
+            "\tone\r\n\ttwo"
+        );
+        assert_eq!(super::trim_message(" \n\t "), "");
+        assert_eq!(super::trim_message("\n   hello  \n"), "hello");
+        assert_eq!(
+            super::trim_message("  /goal ship it\nwith tests"),
+            "/goal ship it\nwith tests"
+        );
+        assert_eq!(
+            super::trim_message("  // code\n  b();"),
+            "  // code\n  b();"
+        );
+    }
+
     fn queued(text: &str) -> QueuedMessage {
         QueuedMessage {
+            client_message_id: None,
+            revision: 0,
             message_id: crate::ids::QueuedMessageId::new_uuid_v7(),
             text: text.into(),
             attachments: Vec::new(),

@@ -2253,7 +2253,7 @@ impl GuestService {
             GuestLinkState::Active => {}
             other => return Err(GuestError::Link(notice_for(other).to_owned())),
         }
-        let text = input.text.trim().to_owned();
+        let text = rein_protocol::trim_message(&input.text).to_owned();
         if text.len() > GUEST_MAX_TEXT_BYTES {
             return Err(GuestError::Invalid(format!(
                 "A message holds at most {} KB of text.",
@@ -3519,6 +3519,7 @@ mod tests {
             queued_count: 0,
             queue_revision: 0,
             active_turn_id: None,
+            turn_runtime_mode: None,
             provider_retry: None,
             steer: true,
             turn_controls: None,

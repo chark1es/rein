@@ -731,7 +731,7 @@ impl Forge for GiteaClient {
                 self.http
                     .post_json(
                         &format!("{url}/reviews"),
-                        &json!({"commit_id": head_sha, "event": event, "body": body.trim()}),
+                        &json!({"commit_id": head_sha, "event": event, "body": rein_protocol::trim_message(body)}),
                     )
                     .await?;
             }

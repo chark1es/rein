@@ -309,6 +309,10 @@ pub enum ClientRequest {
         thread_id: ThreadId,
         /// Message to change.
         message_id: crate::ids::QueuedMessageId,
+        /// The revision of this message the person saw. A mismatch refuses the action.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_revision: Option<u32>,
         /// What to do with it.
         action: QueueAction,
     },
@@ -770,6 +774,14 @@ pub enum ClientRequest {
     ReclaimJournalSpace,
     /// Subscribe to event topics after `Hello`.
     Subscribe {
+        /// Send this computer's current damaged thread count and changes to it on the threads topic.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        watch_damaged_threads: Option<bool>,
+        /// The daemon_boot_id that issued since_seq. A replaced history requires a fresh snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        since_boot_id: Option<String>,
         /// Topics to subscribe to.
         topics: Vec<Topic>,
         /// Replay daemon-global events after this sequence before going live.
@@ -2371,6 +2383,10 @@ pub enum ClientRequest {
     /// File a new issue in the Linear team a project chose. Answered with
     /// [`crate::ResponseBody::LinearIssue`].
     LinearCreateIssue {
+        /// Refuse creation if this destination has changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected: Option<crate::issues::LinearTeamChoice>,
         /// rein project id.
         project_id: String,
         /// The issue.
@@ -2520,6 +2536,10 @@ pub enum ClientRequest {
     /// File a new issue in a project's Jira project. Answered with
     /// [`crate::ResponseBody::JiraIssue`].
     JiraCreateIssue {
+        /// Refuse creation if this destination has changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected: Option<crate::jira::JiraProjectChoice>,
         /// rein project id.
         project_id: String,
         /// The issue.
@@ -3317,6 +3337,10 @@ pub enum ClientRequest {
     /// sends `question` there. The parent is never changed and may keep
     /// working meanwhile.
     StartSideChat {
+        /// One id per side question, reused when its answer is lost.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        start_id: Option<String>,
         /// The parent thread.
         thread_id: ThreadId,
         /// The turn the side chat sees through. Omitted, the daemon picks the
@@ -4168,6 +4192,8 @@ mod tests {
             other => panic!("unexpected request: {other:?}"),
         }
         let newer = ClientRequest::Subscribe {
+            watch_damaged_threads: None,
+            since_boot_id: None,
             topics: vec![crate::Topic::All],
             since_seq: Some(4),
             accepts_snapshot: true,
@@ -4178,6 +4204,8 @@ mod tests {
         // A client that names no set writes exactly what an older one wrote.
         assert!(value.get("thread_ids").is_none());
         let following = ClientRequest::Subscribe {
+            watch_damaged_threads: None,
+            since_boot_id: None,
             topics: vec![crate::Topic::All],
             since_seq: Some(4),
             accepts_snapshot: true,
@@ -4290,6 +4318,7 @@ mod tests {
     #[test]
     fn queue_actions_round_trip() {
         let request = ClientRequest::QueueMessage {
+            expected_revision: None,
             thread_id: ThreadId::new("th_1"),
             message_id: crate::ids::QueuedMessageId::new("qm_1"),
             action: QueueAction::Edit {
@@ -4649,6 +4678,7 @@ mod tests {
             ),
             (
                 ClientRequest::LinearCreateIssue {
+                    expected: None,
                     project_id: "proj_1".into(),
                     issue: crate::issues::NewIssue::default(),
                 },

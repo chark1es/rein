@@ -51,6 +51,7 @@ pub fn capabilities() -> ForgeCapabilities {
             mentioning_filter: false,
             linked_pull_requests: true,
             create: true,
+            expected_destination: true,
         },
     }
 }
@@ -304,8 +305,23 @@ impl LinearService {
         &self,
         project_id: &str,
         issue: &NewIssue,
+        expected: Option<&rein_protocol::issues::LinearTeamChoice>,
     ) -> Result<LinearIssue, ForgeServiceError> {
-        let mapping = self.mapping(project_id)?;
+        // Use this very mapping for the write. A later settings change
+        // cannot redirect it, and removing the mapping is a change too.
+        let mapping = self.mapping(project_id);
+        if let Some(seen) = expected
+            && !mapping
+                .as_ref()
+                .is_ok_and(|row| row.account_id == seen.account_id && row.team_id == seen.team_id)
+        {
+            return Err(ForgeError::Conflict(
+                "The Linear destination changed. Check the project before filing this issue."
+                    .into(),
+            )
+            .into());
+        }
+        let mapping = mapping?;
         let client = self.client(&mapping.account_id)?;
         Ok(client.create_issue(&mapping.team_id, issue).await?)
     }
@@ -469,6 +485,18 @@ mod tests {
         }
         let generation = service.list_accounts().remove(0);
         let project = service.mapping("proj_1").unwrap();
+        let seen = rein_protocol::issues::LinearTeamChoice {
+            account_id: project.account_id.clone(),
+            team_id: "another-team".into(),
+        };
+        let error = service
+            .create_issue("proj_1", &NewIssue::default(), Some(&seen))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ForgeServiceError::Forge(ForgeError::Conflict(_))
+        ));
         assert!(service.with_current(&generation, Some(&project), |current| current));
         service.remove("lin_1").unwrap();
         assert!(!service.with_current(&generation, None, |current| current));

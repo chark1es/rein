@@ -37,6 +37,7 @@ import type { IssueScope } from "./IssueScope";
 import type { JiraCommentVisibility } from "./JiraCommentVisibility";
 import type { JiraProjectChoice } from "./JiraProjectChoice";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
+import type { LinearTeamChoice } from "./LinearTeamChoice";
 import type { LocalServersRequest } from "./LocalServersRequest";
 import type { LocalSpeechRequest } from "./LocalSpeechRequest";
 import type { MachineAppearance } from "./MachineAppearance";
@@ -319,6 +320,10 @@ thread_id: ThreadId,
  * Message to change.
  */
 message_id: QueuedMessageId, 
+/**
+ * The revision of this message the person saw. A mismatch refuses the action.
+ */
+expected_revision?: number, 
 /**
  * What to do with it.
  */
@@ -659,6 +664,14 @@ thread_id: ThreadId, } | { "type": "get_thread_lifecycle_settings" } | { "type":
  * New settings.
  */
 settings: ThreadLifecycleSettings, } | { "type": "get_journal_space" } | { "type": "reclaim_journal_space" } | { "type": "subscribe", 
+/**
+ * Send this computer's current damaged thread count and changes to it on the threads topic.
+ */
+watch_damaged_threads?: boolean, 
+/**
+ * The daemon_boot_id that issued since_seq. A replaced history requires a fresh snapshot.
+ */
+since_boot_id?: string, 
 /**
  * Topics to subscribe to.
  */
@@ -2228,6 +2241,10 @@ repo: ForgeRepoRef,
  */
 issue: NewIssue, } | { "type": "linear_create_issue", 
 /**
+ * Refuse creation if this destination has changed.
+ */
+expected?: LinearTeamChoice, 
+/**
  * rein project id.
  */
 project_id: string, 
@@ -2375,6 +2392,10 @@ issue_id: string,
  * Continuation for the next comment page.
  */
 comments_after: string | null, } | { "type": "jira_create_issue", 
+/**
+ * Refuse creation if this destination has changed.
+ */
+expected?: JiraProjectChoice, 
 /**
  * rein project id.
  */
@@ -2984,6 +3005,10 @@ project_path: string, } | { "type": "turn_chat_into_project",
  * The chat thread.
  */
 thread_id: ThreadId, } | { "type": "start_side_chat", 
+/**
+ * One id per side question, reused when its answer is lost.
+ */
+start_id?: string, 
 /**
  * The parent thread.
  */

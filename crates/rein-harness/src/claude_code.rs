@@ -688,6 +688,8 @@ impl Harness for ClaudeCodeHarness {
             control_seq: 0,
             fixed_permission_mode: spec.env_overrides.contains_key(ENV_PERMISSION_MODE),
             thread_mode: permission_mode(&spec.env_overrides, spec.runtime_mode),
+            restore_plan: false,
+            restored_mode: None,
         }))
     }
 }
@@ -729,6 +731,11 @@ pub struct ClaudeCodeSession {
     /// itself (`EnterPlanMode`, an approved plan); a plan approval and the
     /// next prompt put it back (ADR-156).
     thread_mode: Option<String>,
+    // A plan approval can succeed without any subsequent status frame.
+    // Restore explicitly on the next prompt even if the parser still
+    // remembers Plan, and report only a confirmed restore.
+    restore_plan: bool,
+    restored_mode: Option<RuntimeMode>,
 }
 
 /// A permission prompt waiting for the person.
@@ -1068,11 +1075,13 @@ impl ClaudeCodeSession {
         let Some(wanted) = self.thread_mode.clone() else {
             return;
         };
-        let Some(current) = lock(&self.shared).cli_mode.clone() else {
-            return;
-        };
-        if (current == "plan") == (wanted == "plan") {
-            return;
+        if !self.restore_plan {
+            let Some(current) = lock(&self.shared).cli_mode.clone() else {
+                return;
+            };
+            if (current == "plan") == (wanted == "plan") {
+                return;
+            }
         }
         match self
             .send_control_request(json!({
@@ -1084,6 +1093,10 @@ impl ClaudeCodeSession {
             Ok(()) => {
                 let mut shared = lock(&self.shared);
                 shared.permission_mode = Some(wanted.clone());
+                if self.restore_plan {
+                    self.restored_mode = Some(RuntimeMode::Plan);
+                    self.restore_plan = false;
+                }
                 shared.cli_mode = Some(wanted);
             }
             Err(error) => {
@@ -1352,6 +1365,23 @@ impl HarnessSession for ClaudeCodeSession {
         }))
     }
 
+    fn approval_mode(&self, id: &str, decision: ApprovalDecision) -> Option<RuntimeMode> {
+        if decision != ApprovalDecision::Approve
+            || lock(&self.shared).pending_permissions.get(id)?.tool != protocol::EXIT_PLAN_TOOL
+        {
+            return None;
+        }
+        Some(match self.mode_after_plan().as_deref() {
+            None | Some("manual") => RuntimeMode::ApprovalRequired,
+            Some("acceptEdits") => RuntimeMode::AutoAcceptEdits,
+            _ => RuntimeMode::FullAccess,
+        })
+    }
+
+    fn take_restored_mode(&mut self) -> Option<RuntimeMode> {
+        self.restored_mode.take()
+    }
+
     async fn respond_approval(
         &mut self,
         approval_id: &str,
@@ -1376,6 +1406,12 @@ impl HarnessSession for ClaudeCodeSession {
                 ),
             });
         };
+        if tool == protocol::EXIT_PLAN_TOOL
+            && decision == ApprovalDecision::Approve
+            && self.thread_mode.as_deref() == Some("plan")
+        {
+            self.restore_plan = true;
+        }
         let restore = self.mode_after_plan();
         let remember = grant
             .filter(|_| decision == ApprovalDecision::Approve)
@@ -1465,6 +1501,7 @@ impl HarnessSession for ClaudeCodeSession {
         .await?;
         lock(&self.shared).permission_mode = Some(mode_for_runtime(mode).to_owned());
         self.thread_mode = Some(mode_for_runtime(mode).to_owned());
+        self.restore_plan = false;
         // Claude keeps its remembered permissions in plan mode, and would
         // change files without asking. A fresh session has none.
         if mode == RuntimeMode::Plan && self.remembers_grants {
@@ -3631,6 +3668,61 @@ done
             control_seq: 0,
             fixed_permission_mode: false,
             thread_mode: None,
+            restore_plan: false,
+            restored_mode: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn approving_a_plan_exits_until_the_next_confirmed_restore() {
+        let mut session = closed_session();
+        let (tx, mut rx) = mpsc::channel(4);
+        session.stdin_tx = Some(tx);
+        session.thread_mode = Some("plan".into());
+        let shared = session.shared.clone();
+        lock(&shared).pending_permissions.insert(
+            "p".into(),
+            PendingPermission {
+                tool: protocol::EXIT_PLAN_TOOL.into(),
+                input: json!({"plan":"go"}),
+                grant: None,
+            },
+        );
+        assert_eq!(session.approval_mode("p", ApprovalDecision::Deny), None);
+        assert_eq!(
+            session.approval_mode("p", ApprovalDecision::Approve),
+            Some(RuntimeMode::ApprovalRequired)
+        );
+        session
+            .respond_approval("p", ApprovalDecision::Approve, None)
+            .await
+            .unwrap();
+        rx.recv().await.unwrap();
+        // Even without a status report, keep showing the wider mode until
+        // the CLI actually confirms the restore.
+        for failed in [true, false] {
+            let answer = async {
+                let frame: serde_json::Value =
+                    serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+                assert_eq!(frame["request"]["mode"], "plan");
+                let request_id = frame["request_id"].as_str().unwrap().to_owned();
+                lock(&shared)
+                    .pending_controls
+                    .remove(&request_id)
+                    .unwrap()
+                    .send(ControlReply {
+                        request_id,
+                        error: failed.then(|| "refused".into()),
+                        body: None,
+                    })
+                    .unwrap();
+            };
+            tokio::join!(session.restore_thread_mode(), answer);
+            assert_eq!(
+                session.take_restored_mode(),
+                (!failed).then_some(RuntimeMode::Plan)
+            );
+            assert_eq!(session.take_restored_mode(), None);
         }
     }
 

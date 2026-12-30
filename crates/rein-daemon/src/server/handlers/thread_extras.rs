@@ -27,6 +27,113 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
     )
 }
 
+/// Join a start even if the original connection closed. After a restart
+/// the question's journal append is the receipt, as for CreateThread.
+async fn side_chat(
+    state: &AppState,
+    parent: &rein_protocol::ThreadId,
+    turn: Option<rein_protocol::TurnId>,
+    question: String,
+    start_id: Option<String>,
+) -> Result<crate::threads::ForkedThread, ProtoError> {
+    use crate::thread_starts::{StartedThread, valid_start_id};
+    let Some(id) = start_id else {
+        return state
+            .manager
+            .start_side_chat(parent, turn.as_ref(), &question)
+            .await
+            .map_err(ManagerError::into_proto);
+    };
+    if !valid_start_id(&id) {
+        return Err(ProtoError::new(
+            ProtoErrorCode::InvalidRequest,
+            "Invalid side chat start id",
+            "Send a UUID as the start id",
+        ));
+    }
+    let manager = state.manager.clone();
+    let source = parent.clone();
+    // Hash the request as submitted. An omitted turn always refers to
+    // the original choice, even if the parent has since moved on.
+    let bytes = serde_json::to_vec(&(parent, &turn, &question)).expect("strings serialize");
+    let print = *blake3::hash(&bytes).as_bytes();
+    let key = id.clone();
+    let permission = crate::server::current_permission();
+    let result = state
+        .thread_starts
+        .run(
+            &id,
+            || {
+                state.manager.thread_for_start(&id).map(|thread_id| {
+                    Ok(StartedThread {
+                        thread_id,
+                        turn_id: None,
+                        summary: None,
+                    })
+                })
+            },
+            move || async move {
+                crate::server::checked_task(
+                    permission,
+                    manager.start_side_chat_once(
+                        &source,
+                        turn.as_ref(),
+                        &question,
+                        Some((key, print)),
+                    ),
+                )
+                .await
+                .map(|side| StartedThread {
+                    thread_id: side.thread_id,
+                    turn_id: None,
+                    summary: Some(side.summary),
+                })
+                .map_err(ManagerError::into_proto)
+            },
+        )
+        .await
+        .ok_or_else(|| {
+            ProtoError::new(
+                ProtoErrorCode::Internal,
+                "The side chat start stopped",
+                "Retry with the same start id",
+            )
+        })?;
+    if result.is_err() {
+        state.thread_starts.forget_finished(&id);
+    }
+    let started = result?;
+    let thread_id = started.thread_id;
+    let summary = match started.summary {
+        Some(summary) => summary,
+        None => state
+            .manager
+            .lookup_thread(&thread_id)
+            .await
+            .map_err(ManagerError::into_proto)?
+            .ok_or_else(|| {
+                ProtoError::new(
+                    ProtoErrorCode::NotFound,
+                    "This side chat has since been deleted",
+                    "Ask a new question",
+                )
+            })?,
+    };
+    if summary.side_chat_of.as_ref() != Some(parent)
+        || !state
+            .manager
+            .side_start_matches(&thread_id, &id, print)
+            .await
+    {
+        return Err(ProtoError::new(
+            ProtoErrorCode::Conflict,
+            "This start id belongs to another question or source turn",
+            "Choose a new start id",
+        ));
+    }
+    Ok(crate::threads::ForkedThread { thread_id, summary })
+}
+
 /// Handles one thread-extras request.
 pub(super) async fn handle(
     conn: &Connection,
@@ -64,16 +171,12 @@ pub(super) async fn handle(
             Ok(ResponseBody::ThreadMoved { summary })
         }
         ClientRequest::StartSideChat {
+            start_id,
             thread_id,
             turn_id,
             question,
         } => {
-            let forked = conn
-                .state
-                .manager
-                .start_side_chat(&thread_id, turn_id.as_ref(), &question)
-                .await
-                .map_err(ManagerError::into_proto)?;
+            let forked = side_chat(&conn.state, &thread_id, turn_id, question, start_id).await?;
             conn.audit(
                 "thread.side_chat",
                 Some("thread"),
@@ -512,6 +615,49 @@ mod tests {
             .expect("turned into a project");
         assert!(!summary.chat);
         assert_eq!(project.id, existing.id);
+        state.manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_lost_side_chat_answer_rejoins_the_same_question_even_after_the_registry_forgets() {
+        let harness = daemon().await;
+        let state = &harness.state;
+        let (parent, _) = finished(state, std::path::Path::new(""), true).await;
+        let ask = || {
+            side_chat(
+                state,
+                &parent,
+                None,
+                "why?".into(),
+                Some("question-1".into()),
+            )
+        };
+        let changed = || {
+            side_chat(
+                state,
+                &parent,
+                None,
+                "different question".into(),
+                Some("question-1".into()),
+            )
+        };
+        let (first, racing, other) = tokio::join!(biased; ask(), ask(), changed());
+        assert_eq!(other.unwrap_err().code, ProtoErrorCode::Conflict);
+        let first = first.unwrap();
+        assert_eq!(first.thread_id, racing.unwrap().thread_id);
+        assert_eq!(first.summary.start_id.as_deref(), Some("question-1"));
+        state.thread_starts.forget_finished("question-1");
+        assert_eq!(first.thread_id, ask().await.unwrap().thread_id);
+        assert_eq!(changed().await.unwrap_err().code, ProtoErrorCode::Conflict);
+        let other_turn = side_chat(
+            state,
+            &parent,
+            Some(rein_protocol::TurnId::new("other")),
+            "why?".into(),
+            Some("question-1".into()),
+        )
+        .await;
+        assert_eq!(other_turn.unwrap_err().code, ProtoErrorCode::Conflict);
         state.manager.shutdown().await;
     }
 

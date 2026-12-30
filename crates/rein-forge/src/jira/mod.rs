@@ -71,6 +71,7 @@ pub fn capabilities() -> ForgeIssueCapabilities {
         mentioning_filter: false,
         linked_pull_requests: true,
         create: true,
+        expected_destination: true,
     }
 }
 

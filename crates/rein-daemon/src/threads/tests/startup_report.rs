@@ -347,6 +347,8 @@ async fn an_idle_send_whose_queue_front_runs_ends_on_its_startup_limit() {
         .push(crate::journal::StoredQueuedMessage {
             pr_news: Vec::new(),
             message: QueuedMessage {
+                client_message_id: None,
+                revision: 0,
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text: "left in the queue".into(),
                 attachments: Vec::new(),

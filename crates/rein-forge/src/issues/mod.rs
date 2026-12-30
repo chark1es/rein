@@ -40,6 +40,7 @@ pub fn capabilities(kind: ForgeKind) -> ForgeIssueCapabilities {
             mentioning_filter: true,
             linked_pull_requests: true,
             create: true,
+            expected_destination: false,
         },
         ForgeKind::GitLab => ForgeIssueCapabilities {
             read: true,
@@ -54,6 +55,7 @@ pub fn capabilities(kind: ForgeKind) -> ForgeIssueCapabilities {
             mentioning_filter: false,
             linked_pull_requests: true,
             create: true,
+            expected_destination: false,
         },
         ForgeKind::Gitea | ForgeKind::Forgejo => ForgeIssueCapabilities {
             read: true,
@@ -68,6 +70,7 @@ pub fn capabilities(kind: ForgeKind) -> ForgeIssueCapabilities {
             mentioning_filter: true,
             linked_pull_requests: false,
             create: true,
+            expected_destination: false,
         },
         // Atlassian removed Bitbucket Cloud's issue tracker API in August
         // 2026. The tracker is gone, not merely disabled, so the capability
@@ -92,6 +95,7 @@ pub fn capabilities(kind: ForgeKind) -> ForgeIssueCapabilities {
             mentioning_filter: false,
             linked_pull_requests: true,
             create: true,
+            expected_destination: false,
         },
     }
 }

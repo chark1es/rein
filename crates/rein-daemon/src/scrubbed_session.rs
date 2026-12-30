@@ -219,6 +219,14 @@ impl HarnessSession for ScrubbedSession {
         self.inner.provider_turn()
     }
 
+    fn approval_mode(&self, id: &str, decision: ApprovalDecision) -> Option<RuntimeMode> {
+        self.inner.approval_mode(id, decision)
+    }
+
+    fn take_restored_mode(&mut self) -> Option<RuntimeMode> {
+        self.inner.take_restored_mode()
+    }
+
     async fn respond_approval(
         &mut self,
         approval_id: &str,

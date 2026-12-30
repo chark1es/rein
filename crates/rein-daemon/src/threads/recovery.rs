@@ -143,9 +143,11 @@ impl ThreadManager {
     }
 
     pub(crate) fn damaged_count(&self) -> u32 {
-        self.inner.quarantined.get().map_or(0, |rows| {
-            u32::try_from(rows.len().saturating_sub(self.recovered().len())).unwrap_or(u32::MAX)
-        })
+        *self.inner.damaged_count.borrow()
+    }
+
+    pub(crate) fn watch_damaged_count(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.inner.damaged_count.subscribe()
     }
 
     fn damaged(&self, id: &ThreadId) -> Result<&crate::journal::QuarantinedThread, ManagerError> {
@@ -306,6 +308,7 @@ impl ThreadManager {
             ));
         }
         Ok(ResponseBody::DamagedThreadExport {
+            omitted_count: Some(missing.len() as u32),
             events,
             next_seq,
             more,
@@ -354,12 +357,20 @@ impl ThreadManager {
         // The next normal startup attaches those services together.
         let record = self.inner.restored_record(meta, state, None, false);
         let handle = record_lock::ThreadCell::handle(record, &self.inner.write_gate);
-        self.inner
+        // Count and publish in insertion order. Two retries of the same
+        // repair can finish together, but only one takes it off the list.
+        let mut recovered = self
+            .inner
             .recovered
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(id.clone())
-            .or_insert(handle);
+            .unwrap_or_else(|e| e.into_inner());
+        if let std::collections::hash_map::Entry::Vacant(entry) = recovered.entry(id.clone()) {
+            entry.insert(handle);
+            let total = self.inner.quarantined.get().map_or(0, HashMap::len);
+            self.inner.damaged_count.send_replace(
+                u32::try_from(total.saturating_sub(recovered.len())).unwrap_or(u32::MAX),
+            );
+        }
         Ok(())
     }
 }
