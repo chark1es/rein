@@ -22596,7 +22596,20 @@ its thread before recovery writes anything. A failed database query still fails 
 
 The daemon logs the affected ID and retries recovery on the next start. Repairing the stored
 data needs no separate change to a quarantine list. An unfinished lifecycle upgrade runs again
-until every row can be migrated.
+under the original time anchor. It records the IDs that finished so healthy logs can use
+their snapshots even while one thread needs repair.
+
+Read supervisor ownership before releasing parked prompts, restoring PR watches or taking
+the snapshot protection list. Store the request ID separately from each supervisor record.
+An unreadable older record with no independent key blocks keyed retries by its parent.
+PR watch replacement preserves unreadable rows. A failed initial read cannot authorize
+a replacement of existing watches.
+
+Before deleting an old summary, decode the newest one for its owner. Only known terminal
+workflow states qualify for pruning. A missing mount cannot retire checkout tracking.
+Record a worktree as kept before starting recursive deletion so interruption leaves the
+surviving files alone. Live restore rollback uses the same content, mode and link checks
+as recovery after restart.
 
 Absence from the live list cannot prove deletion. The recovery registry keeps the IDs,
 workspace, project, parent and readable counts of pending messages and claims. The supervisor

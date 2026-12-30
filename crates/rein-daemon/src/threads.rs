@@ -9711,6 +9711,14 @@ impl ThreadManager {
             .get()
             .into_iter()
             .flat_map(|held| held.keys().cloned())
+            .chain(
+                self.inner
+                    .unknown_runs
+                    .get()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, child)| child.clone()),
+            )
             .collect()
     }
 
@@ -20496,6 +20504,11 @@ impl Inner {
         let mut recheck_failed = false;
         for handle in handles {
             let mut record = handle.lock().await;
+            if self.supervisor_held(&record.meta.thread_id) {
+                // Even an absent ledger row cannot release a parked prompt
+                // when the supervisor could not establish its owner.
+                continue;
+            }
             let key = record.meta.thread_id.as_str().to_owned();
             let before = record.signature(&self.options.settings, self.now());
             let restored_parked = std::mem::take(&mut record.restored_parked);
@@ -22734,6 +22747,13 @@ impl Inner {
         } else {
             None
         };
+        let mut migrated = match (migration_anchor, self.journal.sql_pool()) {
+            (Some(anchor), Some(pool)) => crate::journal::upkeep::migrated_threads(pool, anchor)
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))?,
+            _ => HashSet::new(),
+        };
+        let previous_count = migrated.len();
         let mut migration_failed = !damaged.is_empty();
         let mut quarantined = HashMap::new();
         for held in damaged {
@@ -22770,10 +22790,14 @@ impl Inner {
         let mut states = HashMap::new();
         let mut native = None;
         if let Some(reader) = self.journal.recovery_reader() {
-            if !migrate {
-                states = crate::journal::upkeep::restore_states(reader, &metas)
-                    .await
-                    .map_err(|error| ManagerError::Internal(error.to_string()))?;
+            if !migrate || !migrated.is_empty() {
+                states = crate::journal::upkeep::restore_states(
+                    reader,
+                    &metas,
+                    migrate.then_some(&migrated),
+                )
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))?;
             }
             native = Some(
                 crate::journal::upkeep::native_threads(reader)
@@ -22794,7 +22818,9 @@ impl Inner {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(start_id, meta.thread_id.clone());
             }
-            let state = if let Some(anchor) = migration_anchor {
+            let state = if let Some(anchor) =
+                migration_anchor.filter(|_| !migrated.contains(&meta.thread_id))
+            {
                 let mut domain = match self.journal.read_domain(&meta.thread_id).await {
                     Ok(domain) => domain,
                     Err(error) if error.is_damaged_row() => {
@@ -22813,7 +22839,10 @@ impl Inner {
                 );
                 if !events.is_empty() {
                     match self.journal.append(&meta, &events, &[]).await {
-                        Ok(_) => domain.extend(events),
+                        Ok(_) => {
+                            domain.extend(events);
+                            migrated.insert(meta.thread_id.clone());
+                        }
                         Err(error) => {
                             // The thread keeps its replayed state and the
                             // migration runs again at the next start.
@@ -22821,6 +22850,8 @@ impl Inner {
                             tracing::error!(%error, thread = %meta.thread_id, "could not migrate a thread's lifecycle");
                         }
                     }
+                } else {
+                    migrated.insert(meta.thread_id.clone());
                 }
                 apply_all(ThreadState::new(meta.created_at), &domain)
             } else if let Some(state) = states.remove(&meta.thread_id) {
@@ -23195,6 +23226,14 @@ impl Inner {
                 "saved thread unreadable, holding its work and folders until repair");
         }
         let _ = self.quarantined.set(quarantined);
+        if migration_failed
+            && migrated.len() > previous_count
+            && let (Some(anchor), Some(pool)) = (migration_anchor, self.journal.sql_pool())
+            && let Err(error) =
+                crate::journal::upkeep::save_migrated_threads(pool, anchor, &migrated).await
+        {
+            tracing::warn!(%error,"could not save lifecycle migration progress");
+        }
         if migrate && !migration_failed {
             self.journal
                 .mark_migration_applied(crate::thread_lifecycle::LIFECYCLE_V2)
@@ -32926,31 +32965,18 @@ pub(crate) fn expand_home(path: &str) -> String {
     }
 }
 
-/// How many workspaces startup probes at once.
-const RESTORE_PROBES: usize = 8;
-
-/// Each distinct workspace's branch and whether it is a linked worktree, for
-/// restoring threads: one probe per workspace however many threads share it,
-/// on blocking threads, [`RESTORE_PROBES`] at a time. The git files answer
-/// most; git (bounded by its deadline) answers the rest.
+/// A missing or late answer cannot confer linked-worktree privileges.
 async fn probe_workspaces(
     workspaces: impl Iterator<Item = String>,
 ) -> HashMap<String, (Option<String>, bool)> {
-    use futures::StreamExt as _;
-    let unique: std::collections::BTreeSet<String> = workspaces.collect();
-    futures::stream::iter(unique)
-        .map(|workspace| async move {
-            let probed = workspace.clone();
-            let facts = tokio::task::spawn_blocking(move || {
-                crate::fs::git::branch_and_linked(std::path::Path::new(&probed))
-            })
-            .await
-            .unwrap_or_default();
-            (workspace, facts)
-        })
-        .buffer_unordered(RESTORE_PROBES)
-        .collect()
-        .await
+    crate::fs::startup_paths(
+        workspaces,
+        Duration::from_secs(3),
+        crate::fs::git::branch_and_linked,
+    )
+    .await
+    .into_iter()
+    .collect()
 }
 
 #[cfg(test)]
@@ -33820,6 +33846,22 @@ mod tests {
                 .thread_summary(&ThreadId::new("healthy"))
                 .await
                 .is_some()
+        );
+        let anchor = journal
+            .migration_started(crate::thread_lifecycle::LIFECYCLE_V2, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::journal::upkeep::migrated_threads(pool, anchor)
+                .await
+                .unwrap(),
+            HashSet::from([ThreadId::new("healthy")])
+        );
+        assert!(
+            !journal
+                .migration_applied(crate::thread_lifecycle::LIFECYCLE_V2)
+                .await
+                .unwrap()
         );
         let workspace = tempfile::tempdir().unwrap();
         manager

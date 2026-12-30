@@ -746,6 +746,9 @@ impl DaemonBuilder {
                 })?,
         );
         manager.set_meter(Arc::clone(&meter));
+        let supervisor_recovery = SubagentManager::read_recovery(&manager, &self.config.data_dir)
+            .await
+            .map_err(|error| anyhow::anyhow!("read the subagent supervisor: {error}"))?;
         manager.resync_meter_state().await;
         // A price saved just before the daemon stopped may not have reached
         // every thread's cost yet; finish that before clients read them.
@@ -759,12 +762,7 @@ impl DaemonBuilder {
             FsService::new(&self.config.data_dir)
                 .map_err(|error| anyhow::anyhow!("open filesystem service: {error}"))?,
         );
-        fs.allow_configured_roots();
-        for workspace in manager.workspace_paths().await {
-            if let Err(error) = fs.allow_root(&workspace) {
-                tracing::warn!(workspace, %error, "skipping unauthorised thread workspace");
-            }
-        }
+        fs.restore_roots(manager.workspace_paths().await).await;
         manager.set_snapshot_store(fs.snapshots());
         // Turn snapshots past the retention are removed a few minutes after
         // start and once a day (ADR-123).
@@ -1272,11 +1270,12 @@ impl DaemonBuilder {
         // Delegation rides the same hub and namespace as the diagnostic tools;
         // each session's bearer token scopes a call to its own thread.
         let subagents = Arc::new(
-            SubagentManager::open(
+            SubagentManager::open_prepared(
                 Arc::clone(&manager),
                 Arc::clone(&catalog),
                 self.config.data_dir.clone(),
                 self.subagent_options,
+                supervisor_recovery,
             )
             .await
             .map_err(|error| anyhow::anyhow!("open the subagent supervisor: {error}"))?,
