@@ -2626,9 +2626,8 @@ fn stage_and_commit(
 
 /// A staged-only selection names files to keep excluded ones out. Of those
 /// named, only files shown as partly staged may be taken whole. Ask Git for
-/// the actual paths, even when the status list was cut short. Counted, not
-/// listed: without the refresh, which would rewrite the index, `--name-only`
-/// names a file that was only touched, too.
+/// the actual paths, even when the status list was cut short, and the way the
+/// status does: a file that was only touched has no new changes.
 fn refuse_new_unstaged(
     workspace: &Path,
     paths: &[String],
@@ -2636,28 +2635,38 @@ fn refuse_new_unstaged(
     budget: &CommitBudget,
 ) -> Result<(), GitActionError> {
     let allowed: HashSet<_> = whole.iter().map(|path| path.as_bytes()).collect();
+    // Never the refresh that is saved: the commit holds the index to its copy.
+    let index = git::private_index(workspace, budget.read()?);
     for batch in path_batches(Some(paths)).into_iter().flatten() {
-        let mut args = vec![
-            "-c",
-            "diff.autoRefreshIndex=false",
-            "--literal-pathspecs",
-            "diff",
-            "--relative",
-            "--no-renames",
-            "--ignore-submodules=dirty",
-            "--numstat",
-            "-z",
-            "--",
-        ];
+        let mut args = vec!["-c", "diff.autoRefreshIndex=false", "--literal-pathspecs"];
+        args.push(worktree_diff_command(index.as_ref(), "diff-files"));
+        args.extend(["--relative", "--no-renames", "--ignore-submodules=dirty"]);
+        // Without an index of its own the count tells a touched text file apart.
+        args.push(if index.is_some() {
+            "--raw"
+        } else {
+            "--numstat"
+        });
+        args.extend(["-z", "--"]);
         args.extend(batch.iter().map(String::as_str));
-        let diff = git::run_bytes_with_timeout(workspace, &args, budget.read()?)
-            .map_err(|error| budget.read_error(error))?;
-        // `<added> TAB <deleted> TAB <path>`; a path can have tabs of its own.
-        if let Some(path) = diff
-            .split(|byte| *byte == 0)
-            .filter_map(|row| row.splitn(3, |byte| *byte == b'\t').nth(2))
-            .find(|path| !allowed.contains(path))
-        {
+        let found: Vec<Vec<u8>> = match &index {
+            Some(index) => {
+                let raw =
+                    git::run_bytes_with_index(workspace, index.path(), &args, index.remaining())
+                        .map_err(|error| budget.read_error(error))?;
+                git::content_changes(workspace, index, &raw)
+                    .into_iter()
+                    .map(|record| record.path)
+                    .collect()
+            }
+            None => git::run_bytes_with_timeout(workspace, &args, budget.read()?)
+                .map_err(|error| budget.read_error(error))?
+                .split(|byte| *byte == 0)
+                .filter_map(|row| row.splitn(3, |byte| *byte == b'\t').nth(2))
+                .map(<[u8]>::to_vec)
+                .collect(),
+        };
+        if let Some(path) = found.iter().find(|path| !allowed.contains(path.as_slice())) {
             return Err(GitActionError::Conflict(format!(
                 "{} now has unstaged changes. Review the selected files before committing.",
                 String::from_utf8_lossy(path)

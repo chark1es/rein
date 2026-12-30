@@ -456,25 +456,28 @@ fn a_staged_selection_refuses_unseen_edits_before_adding_anything() {
     }
 
     // A file that was only touched has nothing new in it: what is staged of it goes.
-    repo.write("a.txt", "staged a\n");
-    let touched = std::fs::File::options()
-        .write(true)
-        .open(repo.path().join("a.txt"))
-        .unwrap();
-    touched
-        .set_modified(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap();
-    commit_pinned(
-        repo.path(),
-        "Touched",
-        false,
-        Some(&paths[..1]),
-        Some(&paths[..0]),
-        None,
-        None,
-    )
-    .expect("nothing new in it");
-    assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "staged a");
+    // Git names a touched binary file even where it counts lines.
+    for (content, message) in [("staged a\n", "Text"), ("\0\u{1}\n", "Binary")] {
+        repo.write("a.txt", content);
+        repo.git(&["add", "a.txt"]);
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("a.txt"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        commit_pinned(
+            repo.path(),
+            message,
+            false,
+            Some(&paths[..1]),
+            Some(&paths[..0]),
+            None,
+            None,
+        )
+        .expect("nothing new in it");
+        assert_eq!(repo.git(&["log", "-1", "--format=%s"]), message);
+    }
     repo.write("a.txt", "newer a\n");
 
     // Once warned, the person can take a whole, keeping b staged as it was.

@@ -237,8 +237,11 @@ async fn stop_during_the_checkout_still_runs_the_setup() {
     manager.set_worktree_hook(Arc::clone(&setups) as Arc<dyn WorktreeHook>);
     fixture.clear();
     let (handle, generation, turn) = fixture.starting().await;
-    manager.set_worktree_restored(Arc::new(move |_, _| {
-        assert!(matches!(turn.stop(), StopOutcome::StoppedBeforeSend));
+    // Told as the restore begins, and once more as it is done.
+    manager.set_worktree_restored(Arc::new(move |_, checkout| {
+        if checkout.restoring.is_some() {
+            assert!(matches!(turn.stop(), StopOutcome::StoppedBeforeSend));
+        }
     }));
     manager.inner.worktree_ready(&handle, generation).await;
     assert!(fixture.path.join("work.txt").is_file());
