@@ -25,9 +25,18 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "@/lib/drafts";
 import { textPrint } from "@/lib/textPrint";
 import { LOCAL_MACHINE, type MachineKey, sshIdOf } from "../machines";
-import { keptDataAccess, onRefusalsChange } from "../refusals";
+import { keptDataAccess, onRefusalsChange, targetExpired } from "../refusals";
 import { type CacheBackend, type CacheRow, indexedDbBackend, WORK } from "./backend";
-import { allows, Fence, type Generations, isGeneration, type Pass, passOf } from "./fence";
+import {
+  allows,
+  type Began,
+  Fence,
+  type Generations,
+  isGeneration,
+  isSince,
+  type Pass,
+  passOf,
+} from "./fence";
 
 /** The daemon work belongs to, and until when it may be kept. */
 export type WorkOwner = {
@@ -89,11 +98,11 @@ type WorkRow = CacheRow & Stored;
 const REACHED = "reached\n";
 type Reached = CacheRow & { target: string; dropped: boolean; updatedAt: number };
 const reachedKey = (target: string): string => `${REACHED}${target}`;
-const reachedRow = (target: string, dropped: boolean): Reached => ({
+const reachedRow = (target: string, dropped: boolean, updatedAt = Date.now()): Reached => ({
   key: reachedKey(target),
   target,
   dropped,
-  updatedAt: Date.now(),
+  updatedAt,
 });
 const reachedIn = (rows: readonly CacheRow[]) =>
   rows.filter((row) => row.key.startsWith(REACHED)) as Reached[];
@@ -251,17 +260,24 @@ async function dropExpired(): Promise<void> {
 /**
  * Stores that the computer accepts this device, before anything is kept for it.
  * Rejects, and with it every write that waits for it, where that cannot be stored.
+ * What was dropped since that hello stays dropped: a try made again is no new one.
  */
 async function storeReached(
   { backend }: Database,
   target: string,
   generations: Generations,
+  hello: Began,
 ): Promise<void> {
-  await backend.change("workIndex", (rows) =>
-    allows(rows, generations)
+  await backend.change("workIndex", (rows) => {
+    const there = reachedIn(rows).find((row) => row.target === target);
+    const isGone = there
+      ? there.dropped && isSince(hello, there.updatedAt)
+      : // Never noted, so no mark could be left on it: the list of computers says.
+        hello.isRepeat && targetExpired(target);
+    return allows(rows, generations) && !isGone
       ? { put: [{ store: "workIndex", row: reachedRow(target, false) }] }
-      : null,
-  );
+      : null;
+  });
 }
 
 /** The daemon each connected computer's last hello named. */
@@ -294,9 +310,10 @@ export function noteWorkOwner(
   const isSame = before?.hostKey === daemon.hostKey && before.target === daemon.target;
   if (isSame && before?.stillWanted()) {
     // Accepted again: it may have refused this device since, for as long as it likes.
+    const hello: Began = { at: Date.now(), isRepeat: false };
     void before
       .pass()
-      .then((generations) => inTurn((db) => storeReached(db, before.target, generations)))
+      .then((generations) => inTurn((db) => storeReached(db, before.target, generations, hello)))
       .catch(() => undefined);
     return before;
   }
@@ -306,10 +323,10 @@ export function noteWorkOwner(
     target,
     name,
     // Read now: a computer forgotten from here on must stop what comes later.
-    pass: passOf(() =>
+    pass: passOf((hello) =>
       inTurn(async (db) => {
-        const generations = await db.fence.take([hostKey, target]);
-        await storeReached(db, target, generations);
+        const generations = await db.fence.take([hostKey, target], hello);
+        await storeReached(db, target, generations, hello);
         return generations;
       }),
     ),
@@ -370,11 +387,11 @@ function tellForgotten(gone: (owner: Whose) => boolean, left: (owner: Whose) => 
  * the queue, since a step in it waits for this.
  */
 export function workAccount(): Pass {
-  return passOf(async () => {
+  return passOf(async (began) => {
     const db = openDatabase();
     // i18n-ignore-next-line: an internal failure; never shown
     if (!db) throw new Error("kept work: no database");
-    return db.fence.take([]);
+    return db.fence.take([], began);
   });
 }
 
@@ -384,11 +401,12 @@ export function workAccount(): Pass {
  * pairing, which it can still reach.
  */
 export async function forgetAllWork(): Promise<void> {
+  const at = Date.now();
   tellForgotten(
     () => true,
     (owner) => owner.target.startsWith("machine:"),
   );
-  await inTurn(({ fence }) => fence.reset()).catch(() => undefined);
+  await inTurn(({ fence }) => fence.reset(at)).catch(() => undefined);
 }
 
 /**
@@ -398,15 +416,19 @@ export async function forgetAllWork(): Promise<void> {
 export async function forgetWorkOf(target: string | null, hostKey: string | null): Promise<void> {
   const gone = (owner: Whose) => owner.target === target || owner.hostKey === hostKey;
   tellForgotten(gone, gone);
+  const at = Date.now();
   let deleted: string[] = [];
   await inTurn(({ fence }) =>
-    fence.forget((rows) => {
-      const going = work(rows).filter(gone);
-      deleted = going.map((row) => row.key);
-      const names = [target, hostKey].filter((name) => name !== null);
-      const reached = reachedIn(rows).filter((row) => row.target === target);
-      return { names, drop: [...going, ...reached].flatMap(bothRows) };
-    }),
+    fence.forget(
+      (rows) => {
+        const going = work(rows).filter(gone);
+        deleted = going.map((row) => row.key);
+        const names = [target, hostKey].filter((name) => name !== null);
+        const reached = reachedIn(rows).filter((row) => row.target === target);
+        return { names, drop: [...going, ...reached].flatMap(bothRows) };
+      },
+      { at },
+    ),
   ).catch(() => undefined);
   tellWindows(deleted);
 }
@@ -423,21 +445,25 @@ export async function dropWorkOrigins(
   asked?: Pass,
 ): Promise<{ target: string; name: string; host: null }[]> {
   const left = new Map<string, string>();
+  const at = Date.now();
   // In its place in the queue at once, before whatever is stored after it.
   await inTurn(async ({ backend }) => {
     const account = await asked?.();
-    const all = await backend.getAll("workIndex");
-    if (account && !allows(all, account)) return;
-    for (const listener of [...forgetListeners]) listener("stripped", ({ target }) => gone(target));
-    const rows = work(all).filter((row) => gone(row.target));
-    // Also of one with nothing kept yet: a tab that reached it may be about to.
+    const found: { rows?: IndexRow[] } = {};
+    // The rows as they are when the computer is marked: what is stored after that
+    // finds the mark and comes without its origin.
     await backend.change("workIndex", (now) => {
       if (account && !allows(now, account)) return null;
+      found.rows = work(now).filter((row) => gone(row.target));
+      // Also of one with nothing kept yet: a tab that reached it may be about to.
       const put = reachedIn(now)
         .filter((row) => !row.dropped && gone(row.target))
-        .map(({ target }) => ({ store: "workIndex" as const, row: reachedRow(target, true) }));
+        .map(({ target }) => ({ store: "workIndex" as const, row: reachedRow(target, true, at) }));
       return put.length > 0 ? { put } : null;
     });
+    if (!found.rows) return;
+    for (const listener of [...forgetListeners]) listener("stripped", ({ target }) => gone(target));
+    const { rows } = found;
     for (const { target, name = "" } of rows) left.set(target, name || (left.get(target) ?? ""));
     for (const { key, revision } of rows.filter((row) => !row.stripped)) {
       const stored = await backend.get<WorkRow>("work", key);
@@ -462,13 +488,22 @@ export async function dropWorkOrigins(
   return [...left].map(([target, name]) => ({ target, name, host: null }));
 }
 
-/** A piece of work for a computer that refuses this device, as a person is offered it. */
-export type UnsentWork = { id: string; kind: string; about: string; text: string };
+/**
+ * A piece of work for a computer that refuses this device, as a person is offered
+ * it. `revision` is the row it was read from: only that is thrown away.
+ */
+export type UnsentWork = {
+  id: string;
+  kind: string;
+  about: string;
+  text: string;
+  revision: string;
+};
 
 /** Every piece kept under `target`, for copying or discarding. */
 export function useUnsentWork(target: string): {
   unsent: UnsentWork[];
-  discard: (id: string) => void;
+  discard: (work: UnsentWork) => void;
 } {
   const [unsent, setUnsent] = useState<UnsentWork[]>([]);
   useEffect(() => {
@@ -479,9 +514,10 @@ export function useUnsentWork(target: string): {
           (row) => row.target === target && !isExpired(row),
         );
         return Promise.all(
-          rows.map(async ({ key, kind }) => {
+          rows.map(async ({ key, kind, revision }) => {
             const stored = await backend.get<WorkRow>("work", key);
-            return { id: key, kind, about: stored?.about ?? "", text: stored?.text ?? "" };
+            const { about = "", text = "" } = stored ?? {};
+            return { id: key, kind, about, text, revision };
           }),
         );
       }).then(
@@ -499,11 +535,12 @@ export function useUnsentWork(target: string): {
       rowListeners.delete(load);
     };
   }, [target]);
-  const discard = useCallback((id: string) => {
+  const discard = useCallback(({ id, revision }: UnsentWork) => {
     for (const store of stores) store.discarded(id);
     void inTurn(({ backend }) =>
       backend.change("workIndex", (rows) => {
-        const row = work(rows).find((other) => other.key === id);
+        // Other words that another window put there since stay, and are offered.
+        const row = work(rows).find((other) => other.key === id && other.revision === revision);
         return row ? { drop: bothRows(row) } : null;
       }),
     ).then(

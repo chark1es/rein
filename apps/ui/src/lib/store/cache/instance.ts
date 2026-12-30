@@ -101,6 +101,7 @@ function followHosts(threads: ThreadCache): void {
       ?.clearHost(hostKey)
       .catch(() => undefined);
   };
+  // A computer added again meanwhile only has its images downloaded once more.
   threads.onForgotten = async (names) => {
     await savedImages()
       ?.forget(names)

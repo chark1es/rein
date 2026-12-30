@@ -73,12 +73,12 @@ function useUnsent(target: string, refusal: Refusal): { unsent: Unsent[]; change
         ),
       ...(host === null || shared ? [] : (words?.unsentWordsOf(host) ?? [])),
       ...work.map(
-        ({ id, kind, about, text }): Unsent => ({
-          id,
-          kind: kind === "ide-edit" ? "edit" : "comment",
-          about,
-          text,
-          discard: () => discard(id),
+        (kept): Unsent => ({
+          id: kept.id,
+          kind: kept.kind === "ide-edit" ? "edit" : "comment",
+          about: kept.about,
+          text: kept.text,
+          discard: () => discard(kept),
         }),
       ),
     ];

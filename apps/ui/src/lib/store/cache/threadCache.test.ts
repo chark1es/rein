@@ -727,12 +727,12 @@ describe("ThreadCache", () => {
     }
     // Only the name of the new generation, which other tabs' writes are checked against.
     expect(await backend.getAll("targets")).toEqual([
-      { key: "generation", id: expect.any(String) },
+      { key: "generation", id: expect.any(String), at: expect.any(Number) },
     ]);
   });
 
   describe("a sign-out in another tab while this one writes", () => {
-    /** This tab, whose read of the host row is overtaken by the other tab's sign-out. */
+    /** This tab, whose first step is overtaken by the other tab's sign-out. */
     const overtaken = async () => {
       const idb = fakeIndexedDb();
       const open = () => indexedDbBackend(idb.factory) ?? memoryBackend();
@@ -748,6 +748,13 @@ describe("ThreadCache", () => {
             await other.clearAll();
           }
           return row as never;
+        },
+        change: async (...asked) => {
+          if (leaving) {
+            leaving = false;
+            await other.clearAll();
+          }
+          return backend.change(...asked);
         },
       });
       await cache.saveHost("machine:m_1", snapshot("journal:jrn_a", { machineId: "m_1" }));
@@ -813,6 +820,72 @@ describe("ThreadCache", () => {
       expect(await there.loadHost("journal:jrn_a")).toBeNull();
       expect(await there.loadTarget("machine:m_1")).toBeNull();
       expect(await here.saveHost("machine:m_2", snapshot("journal:jrn_b"), other)).toBe(true);
+    });
+
+    it("stays when it is added again while the first tab still clears up", async () => {
+      const { here, there } = tabs();
+      await there.saveHost("machine:m_1", saved);
+      await there.saveLogs("journal:jrn_a", opened);
+      // The images go after the threads, and that takes a while.
+      there.onForgotten = async () => {
+        const pass = here.reach("machine:m_1", "journal:jrn_a");
+        await here.saveHost("machine:m_1", saved, pass);
+        await here.saveLogs("journal:jrn_a", opened, pass);
+      };
+      await there.clearTarget("machine:m_1");
+      expect(await here.loadTarget("machine:m_1")).not.toBeNull();
+      expect(await here.loadLog("journal:jrn_a", "t1")).not.toBeNull();
+    });
+
+    it("is not saved by an old hello whose generation could only be read later", async () => {
+      const idb = fakeIndexedDb();
+      const open = () => indexedDbBackend(idb.factory) ?? memoryBackend();
+      const there = new ThreadCache(open());
+      const backend = open();
+      let refuses = true;
+      const here = new ThreadCache({
+        ...backend,
+        getAll: async (store) => {
+          if (refuses) throw new Error("blocked");
+          return backend.getAll(store);
+        },
+      });
+      const pass = here.reach("machine:m_1", "journal:jrn_a");
+      await expect(pass()).rejects.toThrow();
+      await there.clearTarget("machine:m_1");
+      refuses = false;
+      expect(await here.saveHost("machine:m_1", saved, pass)).toBe(false);
+      // A new hello is a new connection.
+      const again = here.reach("machine:m_1", "journal:jrn_a");
+      expect(await here.saveHost("machine:m_1", saved, again)).toBe(true);
+    });
+
+    it("leaves no thread behind that two tabs saved at once", async () => {
+      const idb = fakeIndexedDb();
+      const open = () => new ThreadCache(indexedDbBackend(idb.factory) ?? memoryBackend());
+      const [here, there] = [open(), open()];
+      await here.saveHost("machine:m_1", saved);
+      await there.loadHost("journal:jrn_a");
+      const own = [{ threadId: "t2", log: log([turn("b", "there")]) }];
+      await Promise.all([
+        here.saveLogs("journal:jrn_a", opened),
+        there.saveLogs("journal:jrn_a", own),
+        there.loadLog("journal:jrn_a", "t1"),
+      ]);
+      expect((await here.loadHost("journal:jrn_a"))?.logIds.sort()).toEqual(["t1", "t2"]);
+      await here.clearTarget("machine:m_1");
+      expect([...(idb.rows("rein-thread-cache", "logs")?.keys() ?? [])]).toEqual([]);
+    });
+
+    it("keeps a cursor with the list it is of", async () => {
+      const { here, there } = tabs();
+      await here.saveHost("machine:m_1", snapshot("journal:jrn_a", { cursor: 50 }));
+      // The other one is behind, and saves what it has.
+      await there.saveHost("machine:m_1", snapshot("journal:jrn_a", { cursor: 10 }));
+      expect(await here.saveCursor("journal:jrn_a", 60)).toBe(true);
+      expect((await here.loadHost("journal:jrn_a"))?.cursor).toBe(10);
+      await there.saveCursor("journal:jrn_a", 20);
+      expect((await here.loadHost("journal:jrn_a"))?.cursor).toBe(20);
     });
 
     it("is saved again by both once both know it left the account, and it is back", async () => {
