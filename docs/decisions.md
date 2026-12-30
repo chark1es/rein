@@ -23666,7 +23666,8 @@ deletes reads it again and decides.
   being recorded there never goes along. A notice remembers the computer it is about, from the moment its news came, and
   its buttons act there or say that it is not connected. The review of a `rein.json` keeps the connection it was
   opened for: approving, withdrawing and running go there, whichever computer is in front by then. It closes when
-  another computer answers on that connection. `ownedState.sweep.test.ts` refuses new keys of a bare thread, host or folder.
+  another computer answers on that connection. An import of skills, or a choice of folders to manage, is only for the
+  computer that was scanned; for another one in front the dialog scans again. `ownedState.sweep.test.ts` refuses new keys of a bare thread, host or folder.
 - **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
   start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
   written over is put back first, and its copy goes only once all of it is there.
