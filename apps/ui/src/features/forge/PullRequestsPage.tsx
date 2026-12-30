@@ -1069,7 +1069,8 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
         ) : null}
         <header className="q-page-head q-pr-list-head">
           {isPhone ? null : <h1>{t("title")}</h1>}
-          <span className="q-faint text-xs">
+          {/* The picker says it too: one of them is enough where the line is short. */}
+          <span className={cn("q-faint text-xs", repos.length > 1 && "max-[760px]:hidden")}>
             {repo.owner}/{repo.repo}
           </span>
           {repos.length > 1 ? (

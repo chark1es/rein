@@ -68,6 +68,10 @@ describe("scrollbar gutters", () => {
       )
       .filter(({ tag }) => tag.includes("overflow-hidden"));
     expect(popovers.length).toBeGreaterThan(2);
+    // The ones that scroll as a whole keep it themselves.
+    expect(readFileSync(new URL("components/ui/popover.tsx", root), "utf8")).toContain(
+      "[scrollbar-gutter:stable]",
+    );
     const double = popovers.filter(({ tag }) => !tag.includes("[scrollbar-gutter:auto]"));
     expect(double.map(({ file }) => file)).toEqual([]);
   });

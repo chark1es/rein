@@ -8,8 +8,9 @@
  *   worked on are in `MAY_STILL_SHIFT`: they are walked and printed, not failed.
  * - It plays the moments that used to move things (a commit running, an
  *   approval arriving, the link dropping, a dialog filling in, a page passing
- *   the fold) and compares positions itself, since Chromium reports no shift for
- *   half a second after a click or key.
+ *   the fold, a skeleton giving way) and compares positions itself: Chromium
+ *   reports no shift for half a second after a click or key, and none ever for
+ *   a part that was replaced instead of moved.
  *
  * Chromium only: WebKit (macOS, iOS) reports no layout shifts.
  */
@@ -154,6 +155,44 @@ function slowAnswers(page: Page): Promise<void> {
       }
     };`,
   );
+}
+
+/**
+ * No answer at all from here on, until `release` below. `answers` are given then
+ * for the requests the mock daemon does not know, by their type.
+ */
+function holdAnswers(page: Page, answers: Record<string, unknown> = {}): Promise<void> {
+  return inApp(
+    page,
+    `const answers = ${JSON.stringify(answers)};
+    const client = store.getClient();
+    const request = client.request.bind(client);
+    const gate = new Promise((open) => { window.__release = open; });
+    client.request = async (...args) => {
+      await gate;
+      return answers[args[0].type] ?? request(...args);
+    };`,
+  );
+}
+
+const release = (page: Page) =>
+  page.evaluate(() => (window as unknown as { __release: () => void }).__release());
+
+/** How far down the layout each element starts, whatever an entrance animation does to it. */
+function tops(page: Page, selectors: Record<string, string>): Promise<Record<string, number>> {
+  return page.evaluate((wanted) => {
+    const top = (element: HTMLElement | null): number => {
+      let sum = 0;
+      for (let at = element; at; at = at.offsetParent as HTMLElement | null) sum += at.offsetTop;
+      return element ? sum : -1;
+    };
+    return Object.fromEntries(
+      Object.entries(wanted).map(([name, selector]) => [
+        name,
+        top(document.querySelector<HTMLElement>(selector)),
+      ]),
+    );
+  }, selectors);
 }
 
 /**
@@ -364,23 +403,78 @@ sweepOrSkip("layout shifts", () => {
     await page.context().close();
   }, 60_000);
 
-  it("keeps a dialog's title in place while it fills in", async () => {
+  it("keeps a dialog's title and buttons in place while it fills in", async () => {
     const page = await open("/t/thr_a");
     await page.getByRole("button", { name: "Thread actions" }).click();
+    // More files than the box shows at once.
+    const files = (name: string, count: number) => ({
+      count,
+      paths: Array.from({ length: count }, (_, index) => `src/${name}/file-${index}.ts`),
+      truncated: false,
+    });
+    await holdAnswers(page, {
+      git_status: {
+        type: "git_status",
+        status: {
+          branch: "fix/widget",
+          upstream: "origin/fix/widget",
+          ahead: 1,
+          behind: 0,
+          staged: files("staged", 3),
+          unstaged: files("unstaged", 9),
+          untracked: files("untracked", 4),
+          operation: null,
+          default_branch: "main",
+        },
+      },
+    });
     await page.getByRole("menuitem", { name: /Commit, push and PR/ }).click();
-    const title = page.locator('[role="dialog"] h2').first();
-    await title.waitFor({ timeout: 15_000 });
-    // Its entrance: 200 ms.
-    await page.waitForTimeout(400);
-    const before = await title.boundingBox();
+    const status = page.locator('[role="dialog"] .q-git-status');
+    await status.locator('[aria-busy="true"]').waitFor({ state: "attached", timeout: 15_000 });
+    const PARTS = {
+      title: '[role="dialog"] h2',
+      message: "#git-commit-message",
+      buttons: '[role="dialog"] [data-slot="dialog-footer"]',
+    };
+    const before = await tops(page, PARTS);
+    expect(Math.min(...Object.values(before))).toBeGreaterThan(-1);
+    await release(page);
+    await status.locator(".q-git-paths").first().waitFor({ timeout: 15_000 });
+    expect(await tops(page, PARTS)).toEqual(before);
+    // A dialog of another height grows from its top edge, never from its middle.
     await page.locator('[role="dialog"] [data-slot="dialog-body"]').evaluate((body) => {
       const late = document.createElement("div");
       late.style.cssText = "flex: none; height: 180px";
       body.append(late);
     });
-    const after = await title.boundingBox();
-    expect(Math.round(after?.y ?? -1)).toBe(Math.round(before?.y ?? -2));
+    expect((await tops(page, PARTS)).title).toBe(before.title);
     await page.context().close();
+  }, 60_000);
+
+  it("puts the pull requests where their skeleton stood, at phone and desktop width", async () => {
+    const visit = async (viewport: { width: number; height: number }) => {
+      const page = await open(START, viewport);
+      await holdAnswers(page);
+      await inApp(page, `store.navigate(router.parseRoute("/pulls"));`);
+      const PARTS = {
+        filters: ".q-pr-list-head [data-slot=segmented-control-item]",
+        tools: ".q-pr-tools",
+        rows: ".q-pr-rows",
+      };
+      await page
+        .locator('.q-pr-rows [aria-busy="true"]')
+        .waitFor({ state: "attached", timeout: 15_000 });
+      const before = await tops(page, PARTS);
+      await release(page);
+      await page.locator(".q-pr-item").first().waitFor({ timeout: 15_000 });
+      const after = await tops(page, PARTS);
+      await page.context().close();
+      return { before, after };
+    };
+    for (const { before, after } of await Promise.all([visit(PHONE), visit(DESKTOP)])) {
+      expect(Math.min(...Object.values(before))).toBeGreaterThan(-1);
+      expect(after).toEqual(before);
+    }
   }, 60_000);
 
   it("keeps centred content still when a scrollbar comes, and the stream on the composer", async () => {
@@ -408,6 +502,44 @@ sweepOrSkip("layout shifts", () => {
     const tall = await left("4000px");
     expect([short.fits, tall.fits]).toEqual([true, false]);
     expect(tall.left).toBe(short.left);
+
+    // The pull request list, under a header outside its scroller, and what every
+    // panel and list scrolls in.
+    await inApp(page, `store.navigate(router.parseRoute("/pulls"));`);
+    await page.locator(".q-pr-item").first().waitFor({ timeout: 15_000 });
+    const rows = (height: string) =>
+      page.locator(".q-pr-rows").evaluate((list: HTMLElement, tall) => {
+        list.style.boxSizing = "border-box";
+        list.style.overflow = "hidden";
+        list.style.height = tall;
+        const scroller = list.closest(".q-scroll") as HTMLElement;
+        const { left, width } = list.getBoundingClientRect();
+        return { left, width, fits: scroller.scrollHeight <= scroller.clientHeight };
+      }, height);
+    const few = await rows("100px");
+    const many = await rows("4000px");
+    expect([few.fits, many.fits]).toEqual([true, false]);
+    expect([many.left, many.width]).toEqual([few.left, few.width]);
+    const widths = await page.evaluate(() =>
+      ["q-scroll", "q-rp-body q-scroll", "q-ph-body", "q-comp-menu-list", "q-diff-files"].map(
+        (name) => {
+          const box = document.createElement("div");
+          box.className = name;
+          box.style.cssText = "position: fixed; width: 300px; height: 200px";
+          const content = document.createElement("div");
+          box.append(content);
+          document.body.append(box);
+          const at = (height: string) => {
+            content.style.height = height;
+            return content.getBoundingClientRect().width;
+          };
+          const found = { name, short: at("10px"), tall: at("900px") };
+          box.remove();
+          return found;
+        },
+      ),
+    );
+    for (const { name, short: before, tall: after } of widths) expect(after, name).toBe(before);
 
     await inApp(page, `store.navigate(router.parseRoute("/t/thr_a"));`);
     await page.locator(".q-stream .q-vrow").first().waitFor({ timeout: 15_000 });

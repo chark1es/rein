@@ -119,6 +119,13 @@ describe("what every control does", () => {
     expect(classes.filter((file) => !/disabled:opacity-100/.test(read(file)))).toEqual([]);
   });
 
+  it("does not make a tab bolder once it is chosen, which would widen it", () => {
+    const css = read("styles/quiet.css").replace(/\/\*[\s\S]*?\*\//g, "");
+    const chosen = [...css.matchAll(/\.q-etab\[aria-selected="true"\]\s*\{([^}]*)\}/g)];
+    expect(chosen.length).toBeGreaterThan(0);
+    for (const [, body] of chosen) expect(body).not.toContain("font-weight");
+  });
+
   it("draws a screen with nothing on it as an EmptyState", () => {
     /** Those that do not, and why. */
     const others = [
