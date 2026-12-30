@@ -3,6 +3,7 @@ import type { ForgeRepoRef } from "@/gen";
 import { createSideDrafts } from "@/lib/sideDrafts";
 import { forgetReviews } from "./discussion/draftReview";
 import { forgetKeptText } from "./discussion/keptText";
+import { onAccountRemovedElsewhere } from "./removedAccounts";
 
 /**
  * Comments and replies on pull requests and issues that were not posted yet.
@@ -96,6 +97,9 @@ export function forgetAccountDrafts(
   forgetKeptText(accountId);
   forgetReviews(accountId, only);
 }
+
+// What this window could not store yet would else come back for that account.
+onAccountRemovedElsewhere((accountId) => forgetAccountDrafts(accountId));
 
 /**
  * The drafts at one place: the comment itself, and one per review thread.

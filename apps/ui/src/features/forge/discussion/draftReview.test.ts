@@ -280,6 +280,26 @@ describe("a started review", () => {
     expect(bodies()).toEqual(["Written there again", "Edited twice"]);
   });
 
+  it("of an account another window removed does not come back with a late change", () => {
+    const pull = prKey(github, 43);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    const kept = renderHook(() => useDraftReview(pull, "acct_2")).result;
+    act(() => void result.current.add(comment));
+    const id = result.current.review.comments[0]?.id ?? "";
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    act(() => void result.current.edit(id, "Kept until the reload", true));
+    act(() => kept.current.setSummary("Of another account"));
+    full.mockRestore();
+    window.localStorage.setItem(REVIEWS_KEY, "{}");
+    window.localStorage.setItem("rein.forge.removed-accounts.v1", JSON.stringify(["acct_1"]));
+    window.dispatchEvent(new Event("pagehide"));
+    act(() => reloadReviews());
+    expect(result.current.review.comments).toEqual([]);
+    expect(kept.current.review.summary).toBe("Of another account");
+  });
+
   it("of an account that left goes also when storage answers only at the second look", () => {
     const { result } = renderHook(() => useDraftReview(prKey(github, 22), "acct_1"));
     act(() => result.current.setSummary("Private words"));

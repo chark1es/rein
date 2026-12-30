@@ -4,6 +4,7 @@ import { leaveGuard } from "@/features/ide/leaveGuard";
 import type { ForgeDraftReviewVerdict, ForgeFileDiff, ForgeLineComment, ForgeRepoRef } from "@/gen";
 import { storedSetting } from "@/lib/storedSetting";
 import { sameCommit } from "../reads";
+import { removedAccounts } from "../removedAccounts";
 import { prKey } from "../review/key";
 import { type PatchRow, parsePatch } from "../store";
 
@@ -117,6 +118,14 @@ const listeners = new Set<() => void>();
 const setting = storedSetting<DraftReviews>({
   key: REVIEWS_KEY,
   parse: parseReviews,
+  // A change that waited for storage can come after another window removed the account.
+  validate: (reviews) => {
+    const removed = removedAccounts();
+    const isGone = (key: string) => removed.includes(ownerOf(key) ?? "");
+    return removed.length > 0 && Object.keys(reviews).some(isGone)
+      ? Object.fromEntries(Object.entries(reviews).filter(([key]) => !isGone(key)))
+      : reviews;
+  },
   onChange: () => {
     for (const listener of listeners) listener();
     askBeforeLeaving(!setting.isStored());

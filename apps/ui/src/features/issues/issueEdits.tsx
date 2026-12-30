@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { onAccountRemovedElsewhere } from "@/features/forge/removedAccounts";
 import { ActButton } from "@/features/forge/SwapLabel";
 import type { ForgeIssueUpdate, HostId } from "@/gen";
 import { useFormDraft } from "@/hooks/use-form-draft";
@@ -43,6 +44,8 @@ export function forgetIssueEdits(accountId: string): void {
     formDrafts.write([FORM, accountId, ...rest], null);
   }
 }
+
+onAccountRemovedElsewhere(forgetIssueEdits);
 
 /** Open panes, told when another one (perhaps no longer on screen) saved an issue. */
 const panes = new Set<(place: string, by: object) => void>();
