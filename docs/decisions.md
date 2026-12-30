@@ -21514,6 +21514,11 @@ for setup, open a preview when an action launches, and name branches by kind of 
   thread exists, so Stop, settle, shutdown and restart work as for any slow start. The hold is an
   object that releases when dropped, and the wait ends after 10 minutes: setup can delay a thread,
   never strand it. Async stays the default, as before.
+- **Stop follows the turn that owns the preparation.** A turn restoring a checkout cancels
+  its Git process group and waits for the existing ownership-checked rollback. The branch and
+  any files that cannot safely be removed stay. Once the thread owns the checkout, Stop ends
+  its automatic setup terminal and skips later steps. The checkout and any setup output stay
+  available for inspection. A normal turn completion leaves async actions running.
 - **The page opens where the person is.** The device that launched the action waits for the port in
   the thread's own server list (ADR-158) and opens it as a clicked `localhost` link. An automatic run
   opens it only where that thread is on screen, and never an address outside the computer.

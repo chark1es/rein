@@ -287,6 +287,22 @@ pub trait SettleHook: Send + Sync {
     async fn settled_now(self: Arc<Self>, _thread_id: &ThreadId) {}
 }
 
+/// Stops only worktree preparation owned by this turn. Finishing the
+/// turn normally leaves asynchronous project actions running.
+#[derive(Clone, Debug)]
+pub struct SetupStop(tokio::sync::watch::Sender<bool>);
+
+impl SetupStop {
+    pub(crate) fn stopped(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub(crate) async fn wait(&self) {
+        let mut stop = self.0.subscribe();
+        let _ = stop.wait_for(|stopped| *stopped).await;
+    }
+}
+
 /// Told when rein created a new worktree for a thread a person started
 /// (ADR-147: `runOnWorktreeCreate` actions).
 #[async_trait::async_trait]
@@ -295,16 +311,20 @@ pub trait WorktreeHook: Send + Sync {
     /// own task; the thread's first turn does not wait for it.
     async fn worktree_created(self: Arc<Self>, thread_id: &ThreadId, worktree: &Path);
 
-    /// The new thread `thread_id` got `worktrees`, and its first turn waits
-    /// until `first_turn` is dropped (ADR-280).
+    /// The thread got new or restored worktrees. A new thread waits until
+    /// the first-turn hold is dropped. Its Stop ends this setup (ADR-280).
     async fn worktrees_created(
         self: Arc<Self>,
         thread_id: &ThreadId,
         worktrees: Vec<std::path::PathBuf>,
-        first_turn: SetupHold,
+        first_turn: Option<SetupHold>,
+        stop: SetupStop,
     ) {
         drop(first_turn);
         for worktree in worktrees {
+            if stop.stopped() {
+                break;
+            }
             Arc::clone(&self)
                 .worktree_created(thread_id, &worktree)
                 .await;
@@ -3153,6 +3173,7 @@ struct TurnDispatch {
     grant: Option<WorkGrant>,
     state: std::sync::Mutex<DispatchState>,
     stopping: AtomicBool,
+    setup_stop: std::sync::OnceLock<SetupStop>,
     stop_unresponsive: AtomicBool,
     /// The session generation that was started for this turn, once one was.
     ///
@@ -3788,6 +3809,7 @@ impl TurnDispatch {
             grant,
             state: std::sync::Mutex::new(DispatchState::Pending),
             stopping: AtomicBool::new(false),
+            setup_stop: std::sync::OnceLock::new(),
             stop_unresponsive: AtomicBool::new(false),
             started_generation: AtomicU64::new(NO_GENERATION),
             on_the_wire: AtomicBool::new(false),
@@ -4012,6 +4034,22 @@ impl TurnDispatch {
         }
     }
 
+    fn setup_stop(&self) -> SetupStop {
+        let stop = self
+            .setup_stop
+            .get_or_init(|| SetupStop(tokio::sync::watch::channel(false).0));
+        // Stop can precede the first worktree operation.
+        if self.stopping.load(Ordering::SeqCst)
+            || matches!(
+                self.state(),
+                DispatchState::Stopped | DispatchState::ClaimedStopped
+            )
+        {
+            stop.0.send_replace(true);
+        }
+        stop.clone()
+    }
+
     /// Applies a Stop to this turn.
     ///
     /// A Stop on a claimed prompt is recorded even when a cancel can still be
@@ -4029,6 +4067,9 @@ impl TurnDispatch {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(stop) = self.setup_stop.get() {
+            stop.0.send_replace(true);
+        }
         match *state {
             DispatchState::Pending => {
                 *state = DispatchState::Stopped;
@@ -11526,11 +11567,19 @@ impl ThreadManager {
             // Taken before the session starts below, so a blocking step
             // (ADR-280) can never lose the race to it.
             let first_turn = self.inner.setup_gates.hold(&thread_id);
+            let stop = dispatch.setup_stop();
             let inner = Arc::clone(&self.inner);
             tokio::spawn(async move {
                 // Each repository's own setup, one after the other.
                 inner
-                    .run_new_setups(hook, new_worktree, other_worktrees, &thread_id, first_turn)
+                    .run_new_setups(
+                        hook,
+                        new_worktree,
+                        other_worktrees,
+                        &thread_id,
+                        Some(first_turn),
+                        stop,
+                    )
                     .await;
             });
         }

@@ -227,10 +227,10 @@ async fn stop_while_waiting_for_the_folder_leaves_the_worktree_removed() {
     manager.shutdown().await;
 }
 
-/// The checkout cannot be interrupted, and once it is there no later message
-/// brings the folder back again: its setup runs now or never.
+/// A Stop between writing the restore intent and starting git cancels
+/// the restore. The next turn can check it out and set it up normally.
 #[tokio::test]
-async fn stop_during_the_checkout_still_runs_the_setup() {
+async fn stop_at_the_start_of_the_checkout_leaves_the_folder_removed() {
     let fixture = Fixture::new().await;
     let setups = Arc::new(Setups::default());
     let manager = &fixture.manager;
@@ -244,9 +244,48 @@ async fn stop_during_the_checkout_still_runs_the_setup() {
         }
     }));
     manager.inner.worktree_ready(&handle, generation).await;
-    assert!(fixture.path.join("work.txt").is_file());
-    setups.reach(1).await;
+    assert!(!fixture.path.exists());
+    assert_eq!(setups.count(), 0);
     manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_interrupts_a_running_checkout_hook_and_allows_a_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fixture = Fixture::new().await;
+    fixture.clear();
+    let hook = fixture.repo.path().join(".git/hooks/post-checkout");
+    let ran = fixture.root.join("checking-out");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nsleep 60\n", ran.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (handle, generation, _) = fixture.starting().await;
+    let manager = &fixture.manager;
+    let stop = async {
+        while !ran.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        manager.interrupt(&fixture.thread_id).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(manager.inner.worktree_ready(&handle, generation), stop);
+    })
+    .await
+    .expect("Stop ends the checkout before the hook returns");
+    assert!(!fixture.path.exists());
+    std::fs::remove_file(hook).unwrap();
+    assert_eq!(
+        next_turn_status(&mut fixture.events).await,
+        TurnStatus::Interrupted
+    );
+    assert_eq!(fixture.send().await, TurnStatus::Completed);
+    assert!(fixture.path.join("work.txt").is_file());
+    fixture.manager.shutdown().await;
 }
 
 #[tokio::test]

@@ -699,6 +699,23 @@ impl Inner {
         else {
             return true;
         };
+        if turn.setup_stop.get().is_some_and(SetupStop::stopped) {
+            // Stop owns the interruption. A new turn may already have
+            // tried to start while the old worker finished its rollback.
+            let mut record = handle.lock().await;
+            if record.session.is_starting(generation) {
+                record.session = SessionSlot::None;
+                if record
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| !Arc::ptr_eq(&a.dispatch, &turn))
+                {
+                    drop(record);
+                    self.spawn_session(handle.clone());
+                }
+            }
+            return false;
+        }
         let (message, hint) = error.explain();
         self.fail_session(handle.clone(), Some(generation), turn, message, Some(hint))
             .await;
@@ -883,7 +900,11 @@ impl Inner {
             told(thread_id.clone(), begun.clone());
         }
         let target = target.recorded(&begun);
-        let (restored, _folder) = match creator.restore(folder, target.clone(), commit).await {
+        let stop = start.map(|(_, turn)| turn.setup_stop());
+        let (restored, _folder) = match creator
+            .restore(folder, target.clone(), commit, stop.as_ref())
+            .await
+        {
             Ok(done) => done,
             Err(error) => {
                 let branch = match &error {
@@ -927,8 +948,8 @@ impl Inner {
         if let Some(told) = self.worktree_restored.get() {
             told(thread_id.clone(), checkout.clone());
         }
-        // Also after a Stop during the checkout: the folder is back, and nothing
-        // would run its setup later.
+        // Once accepted, the checkout belongs to the thread. Stop can
+        // still end the automatic setup without deleting the folder.
         if let Some(hook) = self
             .worktree_hook
             .get()
@@ -937,7 +958,13 @@ impl Inner {
             let (inner, hook) = (Arc::clone(self), Arc::clone(hook));
             let target = target.recorded(&checkout);
             tokio::spawn(async move {
-                inner.run_worktree_setup(hook, &target, &thread_id).await;
+                if let Some(stop) = stop {
+                    inner
+                        .run_new_setups(hook, Some(target), Vec::new(), &thread_id, None, stop)
+                        .await;
+                } else {
+                    inner.run_worktree_setup(hook, &target, &thread_id).await;
+                }
             });
         }
         Ok(())
@@ -1109,7 +1136,8 @@ impl Inner {
         own: Option<Target>,
         others: Vec<std::path::PathBuf>,
         thread_id: &ThreadId,
-        first_turn: SetupHold,
+        first_turn: Option<SetupHold>,
+        stop: SetupStop,
     ) {
         let mut worktrees = Vec::with_capacity(others.len() + 1);
         if let Some(target) = own {
@@ -1124,7 +1152,7 @@ impl Inner {
             }
         }
         worktrees.extend(others);
-        hook.worktrees_created(thread_id, worktrees, first_turn)
+        hook.worktrees_created(thread_id, worktrees, first_turn, stop)
             .await;
     }
 

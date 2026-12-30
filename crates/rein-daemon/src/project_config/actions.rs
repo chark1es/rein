@@ -73,6 +73,7 @@ struct RunBook {
 struct SetupGuard {
     thread_id: ThreadId,
     settles: u64,
+    stop: Option<crate::threads::SetupStop>,
 }
 
 impl RunBook {
@@ -83,7 +84,10 @@ impl RunBook {
 
     /// Whether `guard`'s thread settled since its batch started.
     fn settled_since(&self, guard: Option<&SetupGuard>) -> bool {
-        guard.is_some_and(|guard| self.settles(&guard.thread_id) != guard.settles)
+        guard.is_some_and(|guard| {
+            self.settles(&guard.thread_id) != guard.settles
+                || guard.stop.as_ref().is_some_and(|s| s.stopped())
+        })
     }
 
     /// Records that `thread_id` settled and returns the terminals of its
@@ -872,7 +876,20 @@ impl ProjectActions {
                 Err(NotStarted::Settled) => return,
             };
             let Some(timeout) = timeout else {
-                let _ = waiter.await;
+                if let Some(stop) = guard.and_then(|guard| guard.stop.as_ref()) {
+                    tokio::select! {
+                        _ = waiter => {},
+                        () = stop.wait() => {
+                            self.finish(&run.run_id, None, Some(ProjectActionSkip::Stopped));
+                            if let Some(terminal) = &run.terminal_id {
+                                self.terminals.stop(terminal).await;
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    let _ = waiter.await;
+                }
                 continue;
             };
             if tokio::time::timeout(timeout, waiter).await.is_err() {
@@ -906,11 +923,23 @@ impl ProjectActions {
         worktrees: Vec<PathBuf>,
         first_turn: impl FnOnce() + Send,
     ) {
+        self.setup_batch(thread_id, worktrees, first_turn, None)
+            .await;
+    }
+
+    async fn setup_batch(
+        self: &Arc<Self>,
+        thread_id: ThreadId,
+        worktrees: Vec<PathBuf>,
+        first_turn: impl FnOnce() + Send,
+        stop: Option<crate::threads::SetupStop>,
+    ) {
         // Setup belongs to a thread that is still working: once it settles,
         // the steps still waiting their turn never start (a dev server that
         // stops on settle must not outlive the settle).
         let guard = SetupGuard {
             settles: lock(&self.runs).settles(&thread_id),
+            stop,
             thread_id: thread_id.clone(),
         };
         let mut setups = Vec::with_capacity(worktrees.len());
@@ -1070,11 +1099,15 @@ impl crate::threads::WorktreeHook for ProjectActions {
         self: Arc<Self>,
         thread_id: &ThreadId,
         worktrees: Vec<PathBuf>,
-        first_turn: crate::threads::SetupHold,
+        first_turn: Option<crate::threads::SetupHold>,
+        stop: crate::threads::SetupStop,
     ) {
-        ProjectActions::worktrees_created(&self, thread_id.clone(), worktrees, move || {
-            drop(first_turn);
-        })
+        self.setup_batch(
+            thread_id.clone(),
+            worktrees,
+            move || drop(first_turn),
+            Some(stop),
+        )
         .await;
     }
 }
@@ -1160,6 +1193,7 @@ mod tests {
         let guard = SetupGuard {
             thread_id: thread.clone(),
             settles: book.settles(&thread),
+            stop: None,
         };
         assert!(book.add_unless_settled(run("a", Some("term_a"), "t"), true, Some(&guard)));
         assert_eq!(book.settle(&thread), vec![TerminalId::new("term_a")]);
@@ -1172,6 +1206,7 @@ mod tests {
         let other = SetupGuard {
             thread_id: ThreadId::new("u"),
             settles: 0,
+            stop: None,
         };
         assert!(!book.settled_since(Some(&other)));
     }
@@ -1692,6 +1727,40 @@ mod tests {
             let runs = of(&runs, &thread, ProjectActionTrigger::WorktreeCreate);
             let order: Vec<_> = runs.iter().map(|run| run.action.as_str()).collect();
             assert_eq!(order, ["Install", "Later"]);
+        }
+
+        #[tokio::test]
+        async fn stopping_the_first_turn_ends_its_setup_and_skips_the_next_step() {
+            let fixture = fixture_with(
+                |outside| serde_json::json!({"scripts": [
+                    {"name": "Install", "command": wait_for_go(outside), "runOnWorktreeCreate": true, "async": false},
+                    {"name": "Later", "command": "touch later", "runOnWorktreeCreate": true}
+                ]}),
+                SETTLE_ACTION_TIMEOUT,
+            )
+            .await;
+            fixture.approve();
+            let start = fixture.thread(true);
+            let stop = async {
+                let runs = fixture
+                    .until("install starts", |runs| {
+                        named(runs, "Install").is_some_and(|run| run.terminal_id.is_some())
+                    })
+                    .await;
+                let thread = named(&runs, "Install").unwrap().thread_id.as_ref().unwrap();
+                fixture.manager.interrupt(thread).await.unwrap();
+            };
+            let ((thread, path), ()) = tokio::join!(start, stop);
+            let runs = fixture
+                .until("install exits", |runs| {
+                    named(runs, "Install").is_some_and(|run| run.exit.is_some())
+                })
+                .await;
+            let install = named(&runs, "Install").unwrap();
+            assert_eq!(install.thread_id.as_ref(), Some(&thread));
+            assert_eq!(install.skipped, Some(ProjectActionSkip::Stopped));
+            assert!(named(&runs, "Later").is_none());
+            assert!(path.join(PROJECT_CONFIG_FILE).exists());
         }
 
         /// A blocking step that may not run does not strand the thread.
