@@ -6,6 +6,8 @@
 //! endpoint, with the key it stores. The key never leaves this host, and the
 //! reply is only the text.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rein_protocol::{
@@ -348,13 +350,16 @@ impl TextGenerationService {
         if !allowed() {
             return Err(DictationError::ChoiceChanged);
         }
-        let allowed = std::sync::Arc::new(allowed);
-        let at_upload = allowed.clone();
+        // A transport error *after* handoff cannot prove the audio stayed
+        // here. Only the body itself can report that it refused the upload.
+        let blocked = Arc::new(AtomicBool::new(false));
+        let refused = Arc::clone(&blocked);
         let size = body.len();
         let body = reqwest::Body::wrap_stream(futures::stream::once(async move {
-            if at_upload() {
+            if allowed() {
                 Ok(body)
             } else {
+                refused.store(true, Ordering::Release);
                 Err(DictationError::ChoiceChanged)
             }
         }));
@@ -376,7 +381,7 @@ impl TextGenerationService {
             .await
             .map_err(|_| DictationError::Timeout)?
             .map_err(|error| {
-                if !allowed() {
+                if blocked.load(Ordering::Acquire) {
                     return DictationError::ChoiceChanged;
                 }
                 if error.is_timeout() {
