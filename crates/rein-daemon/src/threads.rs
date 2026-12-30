@@ -9528,6 +9528,24 @@ impl ThreadManager {
             .is_some_and(|ids| ids.contains_key(id))
     }
 
+    /// For callers that would act on absence, including retention and
+    /// idempotent starts. A damaged thread must keep everything it owns.
+    pub(crate) async fn lookup_thread(
+        &self,
+        id: &ThreadId,
+    ) -> Result<Option<ThreadSummary>, ManagerError> {
+        match self.inner.handle(id).await {
+            Ok(handle) => Ok(Some(
+                handle
+                    .read()
+                    .await
+                    .summary(&self.inner.options.settings, self.now()),
+            )),
+            Err(ManagerError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn blocked_by_child(&self, parent: &ThreadId) -> bool {
         self.inner.blocked_by_child(parent)
     }
@@ -33125,6 +33143,16 @@ mod tests {
         for field in &fields[..fields.len() - 1] {
             let id = ThreadId::new(*field);
             assert!(manager.thread_summary(&id).await.is_none());
+            let error = manager.lookup_thread(&id).await.unwrap_err().into_proto();
+            assert_eq!(error.code, ProtoErrorCode::Conflict);
+            assert!(error.message.contains("exists"));
+            assert!(
+                manager
+                    .lookup_thread(&ThreadId::new("deleted"))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             assert!(matches!(
                 manager.inner.handle(&id).await,
                 Err(ManagerError::Refused { .. })

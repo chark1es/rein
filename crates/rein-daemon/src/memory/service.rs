@@ -636,10 +636,13 @@ impl MemoryService {
         match self.store.working_memories_before(cutoff).await {
             Ok(rows) => {
                 for (id, thread) in rows {
-                    let settled = match self.manager.thread_summary(&ThreadId::new(&thread)).await {
-                        Some(summary) => summary.lifecycle.section == Some(ThreadSection::Settled),
+                    let settled = match self.manager.lookup_thread(&ThreadId::new(&thread)).await {
+                        Err(_) => false,
+                        Ok(Some(summary)) => {
+                            summary.lifecycle.section == Some(ThreadSection::Settled)
+                        }
                         // A thread that no longer exists keeps no working memory.
-                        None => true,
+                        Ok(None) => true,
                     };
                     if !settled {
                         continue;
@@ -659,7 +662,11 @@ impl MemoryService {
         match self.store.expired(now).await {
             Ok(ids) => {
                 for id in ids {
-                    let still = |memory: &Memory| Ok(memory.expires_at.is_some_and(|at| at <= now));
+                    let still = |memory: &Memory| {
+                        Ok(memory.expires_at.is_some_and(|at| at <= now)
+                            && !(memory.scope.kind == MemoryScopeKind::Thread
+                                && self.manager.quarantined(&ThreadId::new(&memory.scope.id))))
+                    };
                     if let Ok(Some(_)) = self.store.delete_checked(&id, &actor, still).await {
                         removed.push(id);
                     }

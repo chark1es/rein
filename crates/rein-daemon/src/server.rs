@@ -2028,8 +2028,9 @@ async fn create_thread_for_client(
             };
             let summary = state
                 .manager
-                .thread_summary(&thread_id)
+                .lookup_thread(&thread_id)
                 .await
+                .map_err(|error| error.into_proto())?
                 .ok_or_else(gone)?;
             let turn_id = state
                 .manager
