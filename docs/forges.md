@@ -477,7 +477,9 @@ project whose repository no connected account serves is named in the page
 ("No GitHub account matches this repository") rather than silently missing;
 when the account list itself failed to load, the page shows that error and says
 nothing about matching accounts. Bitbucket projects get only their own note.
-Saving an edit refreshes the list behind the open issue but keeps the pane
+Saving an edit refreshes the list behind the open issue, as many pages deep as
+it was, and a page still on its way then is part of that. Linking an issue to a
+thread asks no tracker. The pane stays
 mounted, and only the saved field takes the tracker's answer: an unsaved edit of
 another field stays.
 
@@ -534,7 +536,9 @@ checked-out one. Comment paging carries the provider's continuation through
 `ForgeListIssueComments.cursor` and `ForgeIssueCommentPage.next_cursor`
 (GitHub's page number, GitLab page numbers, Azure's
 `continuationToken`); the discussion offers **Load more comments** until the
-tracker stops returning one. Gitea/Forgejo's issue-comment endpoint does not
+tracker stops returning one. When the issue is read again, after an edit that was
+refused for instance, the loaded pages stay on screen and are read again too; a
+page asked for before that read is dropped. Gitea/Forgejo's issue-comment endpoint does not
 page: its swagger lists only `owner`, `repo`, `index`, `since` and `before`,
 and it ignores `limit`/`page`, so every read returns the whole discussion as
 one complete page with no continuation. Gitea/Forgejo labels do page, so the

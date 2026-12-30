@@ -19,6 +19,7 @@ import { formatList } from "@/lib/i18n";
 import type { FormDraft } from "@/lib/sideDrafts";
 import { pushToast } from "@/lib/store/appStore";
 
+import { joined, useCommentPages } from "./commentPages";
 import {
   type IssueField,
   type IssueSave,
@@ -49,11 +50,14 @@ function issueText(issue: JiraIssue): IssueText {
 
 /** Comments already shown keep their place when a page repeats one. */
 function withComments(issue: JiraIssue, more: JiraIssueComment[]): JiraIssue {
-  const seen = new Set(issue.comments.map((comment) => comment.id));
-  return {
-    ...issue,
-    comments: [...issue.comments, ...more.filter((comment) => !seen.has(comment.id))],
-  };
+  return { ...issue, comments: joined(issue.comments, more) };
+}
+
+/** What a change answers with, which has the first comments only, with those on screen. */
+function changed(now: JiraIssue | null, answer: JiraIssue): JiraIssue {
+  if (!now) return answer;
+  const { comments, comments_next_cursor } = withComments(now, answer.comments);
+  return { ...answer, comments, comments_next_cursor };
 }
 
 /**
@@ -114,6 +118,7 @@ export function JiraIssueDetail({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [visibility, setVisibility] = useState<JiraCommentVisibility | null>(null);
+  const pages = useCommentPages();
   const [commentError, setCommentError] = useState<string | null>(null);
   const hintId = useId();
   const pressed = useIssuePress(fresh);
@@ -147,11 +152,16 @@ export function JiraIssueDetail({
     let cancelled = false;
     setLoading(true);
     setAnswers(false);
-    api()
-      .read(row.accountId, row.id, null)
-      .then((result) => {
+    const read = (cursor: string | null) => api().read(row.accountId, row.id, cursor);
+    const commentPage = async (from: ReturnType<typeof read>) => {
+      const page = (await from).issue;
+      return { comments: page.comments, next: page.comments_next_cursor };
+    };
+    const detail = read(null);
+    Promise.all([detail, pages.reread(commentPage(detail), (cursor) => commentPage(read(cursor)))])
+      .then(([result, page]) => {
         if (cancelled) return;
-        setIssue(result.issue);
+        setIssue({ ...result.issue, comments: page.comments, comments_next_cursor: page.next });
         setReadOnly(result.readOnly);
         setError(null);
         setLoading(false);
@@ -171,7 +181,7 @@ export function JiraIssueDetail({
     return () => {
       cancelled = true;
     };
-  }, [row.accountId, row.id, again, savedElsewhere, retries]);
+  }, [row.accountId, row.id, again, savedElsewhere, retries, pages]);
   useEffect(() => {
     if (fresh && issue) memory?.details.set(detailKey, { jira: issue, comments: [], readOnly });
   }, [fresh, issue, readOnly, memory, detailKey]);
@@ -231,7 +241,7 @@ export function JiraIssueDetail({
           if (toProtoError(cause).code === "conflict") edits.refused();
           throw cause;
         });
-      setIssue(updated);
+      setIssue((now) => changed(now, updated));
       edits.saved(sent);
       onChanged();
     });
@@ -241,23 +251,27 @@ export function JiraIssueDetail({
 
   const move = (transitionId: string) =>
     act(async (go) => {
-      setIssue(await go.jira.transition(row.accountId, row.id, transitionId));
+      const moved = await go.jira.transition(row.accountId, row.id, transitionId);
+      setIssue((now) => changed(now, moved));
       edits.saved({});
       onChanged();
     });
 
   const loadMore = () =>
-    run(async () => {
-      const result = await api().read(row.accountId, row.id, issue.comments_next_cursor);
-      setIssue((current) =>
-        current
-          ? {
-              ...withComments(current, result.issue.comments),
-              comments_next_cursor: result.issue.comments_next_cursor,
-            }
-          : current,
-      );
-    });
+    run(() =>
+      pages.more(
+        () => api().read(row.accountId, row.id, issue.comments_next_cursor),
+        (result) =>
+          setIssue((current) =>
+            current
+              ? {
+                  ...withComments(current, result.issue.comments),
+                  comments_next_cursor: result.issue.comments_next_cursor,
+                }
+              : current,
+          ),
+      ),
+    );
 
   const audienceMissing = needsAudience && visibility === null;
 
