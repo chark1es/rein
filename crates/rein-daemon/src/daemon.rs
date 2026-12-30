@@ -536,8 +536,24 @@ impl DaemonBuilder {
         crate::blobs::spawn_gc(&blobs, self.config.blob_gc_interval());
         let resolver: Arc<dyn AttachmentResolver> =
             Arc::clone(&blobs) as Arc<dyn AttachmentResolver>;
+        let fs = Arc::new(
+            FsService::new(&self.config.data_dir)
+                .map_err(|error| anyhow::anyhow!("open filesystem service: {error}"))?,
+        );
+        let project_folders = Arc::new(crate::project_folders::ProjectFolderService::open(
+            &self.config.data_dir,
+        ));
+        let projects = Arc::new(
+            crate::projects::ProjectService::open(&self.config.data_dir, hosts.local_id())
+                .map_err(|error| anyhow::anyhow!("open the project list: {error}"))?
+                .with_startup_fs(Arc::clone(&fs)),
+        );
+        let mut startup =
+            crate::fs::startup::StartupPaths::with_projects(&projects, project_folders.clone())
+                .await;
         let manager = Arc::new(
-            ThreadManager::open(
+            ThreadManager::open_checked(
+                &mut startup,
                 Arc::clone(&journal),
                 Arc::clone(&catalog),
                 hosts.local_id(),
@@ -599,9 +615,6 @@ impl DaemonBuilder {
         );
         manager.set_worktree_creator(Arc::clone(&worktree_creator));
         // Before anything asks which checkouts threads use (ADR-278).
-        let project_folders = Arc::new(crate::project_folders::ProjectFolderService::open(
-            &self.config.data_dir,
-        ));
         manager.set_project_folders(Arc::clone(&project_folders));
         // What an older version left to tell whose a worktree is by. Interrupted
         // rewinds, watches, scheduled tasks and queued messages all ask.
@@ -758,11 +771,7 @@ impl DaemonBuilder {
         // before claiming it, and a record that has not learned its ledger
         // schedule would leave that attempt consumed without a delivery.
 
-        let fs = Arc::new(
-            FsService::new(&self.config.data_dir)
-                .map_err(|error| anyhow::anyhow!("open filesystem service: {error}"))?,
-        );
-        fs.restore_roots(manager.workspace_paths().await).await;
+        startup.finish(&manager, &projects, &fs).await;
         manager.set_snapshot_store(fs.snapshots());
         // Turn snapshots past the retention are removed a few minutes after
         // start and once a day (ADR-123).
@@ -773,11 +782,6 @@ impl DaemonBuilder {
         if let Err(error) = manager.recover_pending_restores().await {
             tracing::error!(%error, "could not finish the interrupted file restores");
         }
-        let projects = Arc::new(
-            crate::projects::ProjectService::open(&self.config.data_dir, hosts.local_id())
-                .map_err(|error| anyhow::anyhow!("open the project list: {error}"))?
-                .with_fs(Arc::clone(&fs)),
-        );
         project_folders.attach_projects(Arc::clone(&projects));
         // New chats go in `<managed root>/chats`, so they follow the "Cloned
         // repositories" setting; the root is read at each chat's start.
