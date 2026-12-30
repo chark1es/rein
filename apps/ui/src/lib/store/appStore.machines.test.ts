@@ -784,6 +784,44 @@ describe("every computer at once (ADR-115)", () => {
     expect(store.getState().threads.t_1?.title).toBe("On the laptop");
   });
 
+  describe("a subagent's conversation that is open, which no list names", () => {
+    const child = (name: string, hostId: string): ThreadSummary => ({
+      ...thread("t_child", hostId, `Subagent on ${name}`),
+      parent_thread_id: "t_1",
+    });
+    const answerWith = (name: string, summary: ThreadSummary) => {
+      const app = clientNamed(name);
+      const usual = fake.answerFor(name);
+      app.request = vi.fn(async (body: Body) =>
+        body.type === "get_thread" && body.thread_id === "t_child"
+          ? { type: "thread", summary, events: [], next_seq: 0, more: false }
+          : usual(body),
+      );
+    };
+
+    it("stays there when the list is read again, in front and in the back", async () => {
+      answerWith("local", child("local", "host_desk"));
+      await store.loadThread("t_child");
+      expect(store.getState().threads.t_child?.title).toBe("Subagent on local");
+      await store.retryThreadList("local");
+      expect(store.getState().threads.t_child?.title).toBe("Subagent on local");
+
+      store.focusMachine(LAPTOP);
+      await store.retryThreadList("local");
+      expect(store.getState().elsewhere.local?.threads.t_child?.title).toBe("Subagent on local");
+    });
+
+    it("goes with the next list once its history is not held, as an ordinary thread does", async () => {
+      answerWith("local", child("local", "host_desk"));
+      await store.loadThread("t_child");
+      fake.lists.local = [];
+      const { t_child: _closed, ...logs } = store.getState().logs;
+      store.store.setState({ ...store.getState(), logs });
+      await store.retryThreadList("local");
+      expect(store.getState().threads).toEqual({});
+    });
+  });
+
   describe("a background computer's list (ADR-204)", () => {
     function upsert(seq: number, summary: ThreadSummary): EventEnvelope {
       return { seq, event: { type: "thread_upserted", ...summary } } as EventEnvelope;
