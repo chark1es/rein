@@ -99,6 +99,9 @@ pub(crate) fn peek(path: &Path) -> Result<Peek, SkipReason> {
         if first_prompt.is_none() {
             first_prompt = record.prompt_title();
         }
+        if cwd.is_some() && session_id.is_some() && first_prompt.is_some() {
+            break;
+        }
     }
     let cwd = cwd.ok_or(SkipReason::NoWorkingDirectory)?;
     Ok(Peek {

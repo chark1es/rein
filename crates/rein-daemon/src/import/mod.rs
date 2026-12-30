@@ -364,6 +364,7 @@ fn truncate_on_char(mut text: String, bytes: usize) -> String {
     }
     text.truncate(cut);
     text.push('…');
+    text.shrink_to_fit();
     text
 }
 
@@ -1583,6 +1584,9 @@ fn examine(
         Ok(peek) => peek,
         Err(SkipReason::Empty) => return Examined::Hidden,
         Err(SkipReason::OnlyCommands) => return Examined::Commands,
+        Err(reason @ SkipReason::MissingDecoder) => {
+            return Examined::Unusable(reason.message().to_owned());
+        }
         Err(reason) => {
             return Examined::Unusable(format!(
                 "{} ({})",

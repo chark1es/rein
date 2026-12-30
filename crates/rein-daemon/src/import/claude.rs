@@ -57,7 +57,9 @@ pub(crate) fn peek(path: &Path) -> Result<Peek, SkipReason> {
                 .map(str::to_owned);
         }
         titles.observe(&record);
-        if let Some(turn) = record.turn() {
+        if (!has_visible || titles.request.is_none())
+            && let Some(turn) = record.turn()
+        {
             titles.observe_request(&turn);
             match turn {
                 Turn::User(user) if !user.is_prompt => commands = true,
@@ -191,7 +193,8 @@ impl Titles {
         {
             self.ai = title_is_visible(value).then(|| value.to_owned());
         }
-        // Claude flushes the AI title after a rename. An empty rename clears it.
+        // Claude can flush an AI title after a rename. Only an empty rename
+        // clears a saved custom title.
         if let Some(value) = record.custom_title.as_deref().map(str::trim) {
             self.custom = title_is_visible(value).then(|| value.to_owned());
         }

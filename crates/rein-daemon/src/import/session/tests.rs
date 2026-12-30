@@ -717,6 +717,32 @@ async fn plain_and_compressed_copies_share_one_session_and_claim() {
 }
 
 #[tokio::test]
+async fn a_bad_compressed_tail_cannot_claim_a_valid_head() {
+    let fixture = Fixture::new().await;
+    let path = fixture.codex(Some("damaged"), "Try again", 10);
+    let compressed = input::compressed_copy(&path);
+    std::fs::remove_file(&path).unwrap();
+    let found = match fixture.find(Some("damaged")).await {
+        Ok(found) => found,
+        Err(error) if error.message.contains("requires zstd") => {
+            fixture.manager.shutdown().await;
+            return;
+        }
+        Err(error) => panic!("{error:?}"),
+    };
+    let data = std::fs::read(&compressed).unwrap();
+    let mut broken = data.clone();
+    broken.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+    std::fs::write(&compressed, broken).unwrap();
+    assert!(fixture.import.import_session(found).await.is_err());
+    assert!(fixture.import.claims().await.unwrap().keys.is_empty());
+    assert_eq!(fixture.threads().await, 0);
+    std::fs::write(&compressed, data).unwrap();
+    assert!(fixture.import(Some("damaged")).await.created);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_cut_is_journaled_but_never_part_of_handoff_history() {
     let fixture = Fixture::new().await;
     let path = fixture.claude("long", Some("long"), "Write the parser", 300);

@@ -55,24 +55,19 @@ impl RecordBudget {
         use super::SkipReason;
         loop {
             let record = records.next()?;
-            if matches!(record, Record::End) {
-                return Ok(None);
+            if !matches!(record, Record::End) {
+                self.lines += 1;
+                if self.lines > 1_000_000 {
+                    return Err(SkipReason::TooManyRecords);
+                }
             }
-            self.line()?;
             match record {
                 Record::Parsed(value) => return Ok(Some(value)),
                 Record::OverLimit => return Err(SkipReason::TooMuchText),
-                Record::Blank | Record::Malformed | Record::End => continue,
+                Record::Blank | Record::Malformed => continue,
+                Record::End => return Ok(None),
             }
         }
-    }
-
-    pub(super) fn line(&mut self) -> Result<(), super::SkipReason> {
-        self.lines += 1;
-        if self.lines > 1_000_000 {
-            return Err(super::SkipReason::TooManyRecords);
-        }
-        Ok(())
     }
 
     pub(super) fn message(&mut self) -> Result<(), super::SkipReason> {
@@ -160,6 +155,7 @@ impl<R: BufRead> RecordReader<R> {
         // Read-ahead the deserialiser did not consume belongs to this line.
         if self.position < self.pending.len() {
             self.started = true;
+            self.bytes += (self.pending.len() - self.position) as u64;
         }
         self.pending.clear();
         self.position = 0;
@@ -172,14 +168,18 @@ impl<R: BufRead> RecordReader<R> {
                 }
                 if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
                     self.started |= newline > 0;
+                    self.bytes += newline as u64;
                     self.inner.consume(newline + 1);
                     break;
                 }
                 let length = available.len();
                 self.started = true;
+                self.bytes += length as u64;
                 self.inner.consume(length);
             }
         }
+        // Count the bytes discarded after an early syntax error too.
+        self.over_limit |= self.bytes > MAX_RECORD_BYTES;
         let readable = self.started && !self.over_limit;
         let over_limit = self.over_limit;
         let blank = !self.started;
@@ -208,15 +208,14 @@ impl<R: BufRead> RecordReader<R> {
         }
         self.pending.clear();
         self.position = 0;
-        if self.bytes >= MAX_RECORD_BYTES {
-            // Past the limit: keep discarding without feeding the parser.
-            self.over_limit = true;
-            self.start_discard()?;
-            return Ok(());
-        }
         let available = self.inner.fill_buf()?;
         if available.is_empty() {
             self.eof = true;
+            return Ok(());
+        }
+        if self.bytes >= MAX_RECORD_BYTES && available[0] != b'\n' {
+            // finish_line discards the rest, without feeding it to serde.
+            self.over_limit = true;
             return Ok(());
         }
         match available.iter().position(|byte| *byte == b'\n') {
@@ -233,29 +232,6 @@ impl<R: BufRead> RecordReader<R> {
         }
         if !self.pending.is_empty() {
             self.started = true;
-        }
-        Ok(())
-    }
-
-    /// Sets the reader up to throw away the rest of a too-long line.
-    fn start_discard(&mut self) -> io::Result<()> {
-        self.pending.clear();
-        self.position = 0;
-        if !self.line_ended && !self.eof {
-            loop {
-                let available = self.inner.fill_buf()?;
-                if available.is_empty() {
-                    self.eof = true;
-                    break;
-                }
-                if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
-                    self.inner.consume(newline + 1);
-                    self.line_ended = true;
-                    break;
-                }
-                let length = available.len();
-                self.inner.consume(length);
-            }
         }
         Ok(())
     }
@@ -519,6 +495,24 @@ mod tests {
                 Record::End => return out,
             }
         }
+    }
+
+    #[test]
+    fn malformed_lines_are_subject_to_both_work_limits() {
+        let mut budget = RecordBudget {
+            lines: 999_999,
+            messages: 0,
+        };
+        let mut records = RecordReader::new(b"bad\n\n".as_slice());
+        assert!(matches!(
+            budget.next::<Line>(&mut records),
+            Err(super::super::SkipReason::TooManyRecords)
+        ));
+
+        // Simulate a long record that became malformed at the end of a chunk.
+        let mut reader = RecordReader::new(BufReader::with_capacity(2, b"bad data\n".as_slice()));
+        reader.bytes = MAX_RECORD_BYTES - 3;
+        assert!(matches!(reader.next::<Line>().unwrap(), Record::OverLimit));
     }
 
     #[test]
