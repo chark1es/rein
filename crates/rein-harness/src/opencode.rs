@@ -422,7 +422,12 @@ impl Harness for OpenCodeHarness {
         }
 
         let hub = hub::Hub::new(&http, &base_url, &password, &spec);
-        let supervisor = spawn_supervisor(child, shutting_down.clone(), events_tx.clone());
+        let supervisor = spawn_supervisor(
+            child,
+            shutting_down.clone(),
+            events_tx.clone(),
+            parser.clone(),
+        );
         // Best effort, in the background: the catalogue names each model's
         // context window, which a step's usage does not.
         tokio::spawn(read_model_windows(
@@ -2312,6 +2317,7 @@ fn spawn_supervisor(
     mut child: crate::agent_process::Child,
     shutting_down: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,
+    parser: Arc<Mutex<OpenCodeParser>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let status = child.wait().await;
@@ -2321,14 +2327,28 @@ fn spawn_supervisor(
                 Ok(status) => format!("opencode server exited unexpectedly ({status})"),
                 Err(error) => format!("failed waiting for opencode server: {error}"),
             };
-            let _ = events_tx
-                .send(HarnessEvent::Error {
-                    message,
-                    retryable: false,
-                })
-                .await;
+            report_exit(&parser, &events_tx, message).await;
         }
     })
+}
+
+/// There will be no full block to repair a gap. Publish the words we
+/// received before the error that ends the daemon's event pump.
+async fn report_exit(
+    parser: &Mutex<OpenCodeParser>,
+    events_tx: &mpsc::Sender<HarnessEvent>,
+    message: String,
+) {
+    let tail = lock(parser).flush_resumed_text();
+    if let Some(tail) = tail {
+        let _ = events_tx.send(tail).await;
+    }
+    let _ = events_tx
+        .send(HarnessEvent::Error {
+            message,
+            retryable: false,
+        })
+        .await;
 }
 
 fn env_override(spec: &SessionSpec, key: &str) -> Option<String> {
@@ -2753,6 +2773,33 @@ mod tests {
             hub: None,
             hub_loss_told: false,
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_exit_delivers_buffered_words_before_the_error() {
+        let mut parser = OpenCodeParser::new();
+        parser.begin_send(100);
+        parser.reconnected().unwrap();
+        assert!(
+            parser
+                .push_value(&json!({"type":"session.text.delta",
+            "data":{"assistantMessageID":"a","delta":"last words"}}))
+                .is_empty()
+        );
+        let parser = Mutex::new(parser);
+        let (tx, mut rx) = mpsc::channel(2);
+        report_exit(&parser, &tx, "server exited".into()).await;
+        assert!(
+            matches!(rx.try_recv(), Ok(HarnessEvent::TextDelta {text}) if text == "last words")
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HarnessEvent::Error {
+                retryable: false,
+                ..
+            })
+        ));
+        assert!(lock(&parser).flush_resumed_text().is_none());
     }
 
     fn completes(events: &[HarnessEvent]) -> bool {

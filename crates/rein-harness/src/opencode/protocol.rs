@@ -657,7 +657,7 @@ impl OpenCodeParser {
     }
 
     /// No complete copy arrived. Keep the live deltas we actually received.
-    fn flush_resumed_text(&mut self) -> Option<HarnessEvent> {
+    pub(super) fn flush_resumed_text(&mut self) -> Option<HarnessEvent> {
         let last = self.reply.last_mut()?;
         let text = last.resumed.take().filter(|text| !text.is_empty())?;
         last.shown.push_str(&text);
