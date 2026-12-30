@@ -876,7 +876,7 @@ pub(super) fn history_end(messages: &[Value], since_ms: Option<i64>) -> Option<H
     if since.is_some_and(|since| created(idle) < since) {
         return None;
     }
-    let outcome = idle["outcome"].as_str()?.to_owned();
+    let outcome = idle["outcome"].as_str().unwrap_or_default().to_owned();
     let mut parts = Vec::new();
     // Older than the end, newer than the turn's start; oldest first.
     let current = &messages[index + 1..];
@@ -1980,6 +1980,40 @@ mod tests {
             ended(&parser.confirm_status(&current, false)),
             [TurnStatus::Completed]
         );
+    }
+
+    #[test]
+    fn an_unknown_idle_result_stops_after_three_reads_and_keeps_the_reply() {
+        for outcome in [Value::Null, json!("other")] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_send(100);
+            parser.push_value(&json!({"type":"session.execution.succeeded","created":50,"data":{"sessionID":OWN}}));
+            let probe = parser.turn_probe().unwrap();
+            let mut idle = idle("", 300);
+            idle["outcome"] = outcome;
+            let end = history_end(
+                &[
+                    idle,
+                    json!({"type":"assistant","time":{"created":200},
+                "content":[{"type":"text","text":"kept"}]}),
+                ],
+                Some(100),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                assert!(parser.settle_from_history(&probe, &end).is_empty());
+                assert!(parser.take_reconcile_request().is_some());
+            }
+            let events = parser.settle_from_history(&probe, &end);
+            assert_eq!(ended(&events), [TurnStatus::Failed]);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, HarnessEvent::TextDelta { text } if text == "kept"))
+            );
+            assert!(!parser.checking_end());
+        }
     }
 
     #[test]

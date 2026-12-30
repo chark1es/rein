@@ -121,6 +121,8 @@ impl HistoryEnd {
     }
 }
 
+const STATUS_ATTEMPTS: u8 = 3;
+
 /// The normaliser for one OpenCode server event stream.
 #[derive(Debug)]
 pub struct OpenCodeParser {
@@ -515,11 +517,11 @@ impl OpenCodeParser {
     }
 
     pub(super) fn status_failed(&mut self, probe: &TurnProbe) -> Vec<HarnessEvent> {
-        if !self.checking_end() || self.turn_probe().as_ref() != Some(probe) {
+        if self.turn_probe().as_ref() != Some(probe) {
             return Vec::new();
         }
         self.status_errors += 1;
-        if self.status_errors < 3 {
+        if self.status_errors < STATUS_ATTEMPTS {
             return Vec::new();
         }
         self.apply_end(&json!({
@@ -529,7 +531,7 @@ impl OpenCodeParser {
     }
 
     pub(super) fn checking_end(&self) -> bool {
-        self.unconfirmed.is_some()
+        self.unconfirmed.is_some() || self.status_errors != 0
     }
 
     pub(super) fn confirm_status(&mut self, probe: &TurnProbe, active: bool) -> Vec<HarnessEvent> {
@@ -725,12 +727,23 @@ impl OpenCodeParser {
         let Some(own) = self.session_id.clone() else {
             return Vec::new();
         };
-        let Some(event) = end.event(&own) else {
-            return Vec::new();
-        };
         if self.awaiting_post() {
             return Vec::new();
         }
+        let Some(event) = end.event(&own) else {
+            // An older server can say idle without a result we understand.
+            // Retry within the same budget as a failed status read. On the
+            // final attempt keep the verified reply before reporting failure.
+            self.require_history = true;
+            self.ending = true;
+            let mut events = if self.status_errors + 1 == STATUS_ATTEMPTS {
+                self.recover_before_end(probe, end)
+            } else {
+                Vec::new()
+            };
+            events.extend(self.status_failed(probe));
+            return events;
+        };
         let mut events = self.recover_before_end(probe, end);
         events.extend(self.apply_end(&event));
         self.recovered = true;
