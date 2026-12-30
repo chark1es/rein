@@ -5053,6 +5053,19 @@ fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
     pin.head_commit = status_blocking(repo.path()).unwrap().head_commit;
     assert_eq!(pin.head_commit.as_deref(), Some(repo.head().as_str()));
     repo.git(&["switch", "-c", "same-tip"]);
+    let other = commit_target(repo.path(), &CommitBudget::start()).unwrap();
+    repo.git(&["switch", "main"]);
+    check_target(repo.path(), &pin, "pushed").unwrap();
+    assert!(check_captured(repo.path(), &other, &pin, "pushed").is_err());
+    let mut wrong_address = pin.clone();
+    wrong_address.push_url = Some("https://example.invalid/replaced.git".into());
+    assert!(
+        RemotePin::read(repo.path(), "origin")
+            .unwrap()
+            .confirm(Some(&wrong_address))
+            .is_err()
+    );
+    repo.git(&["switch", "same-tip"]);
     assert!(matches!(
         push_pr_checked(
             repo.path(),

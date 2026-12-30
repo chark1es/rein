@@ -663,6 +663,17 @@ pub(crate) fn check_target(
     done: &str,
 ) -> Result<(), GitActionError> {
     let target = commit_target(workspace, &CommitBudget::start())?;
+    check_captured(workspace, &target, expect, done)
+}
+
+// Check the exact snapshot used for the write. Reading HEAD again here
+// would let a switch away and back validate a different snapshot.
+fn check_captured(
+    workspace: &Path,
+    target: &CommitTarget,
+    expect: &GitTarget,
+    done: &str,
+) -> Result<(), GitActionError> {
     let current = target.branch.as_deref().and_then(git::branch_of_ref);
     if let Some(head) = &expect.head_commit
         && (target.head.as_deref().unwrap_or_default() != head
@@ -1769,6 +1780,16 @@ impl RemotePin {
         Ok(Self { fetch, push })
     }
 
+    fn confirm(&self, expect: Option<&GitTarget>) -> Result<(), GitActionError> {
+        if expect
+            .and_then(|target| target.push_url.as_ref())
+            .is_some_and(|url| *url != display_remote(&self.push))
+        {
+            return Err(target_changed());
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_push(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
         refuse_mirror(workspace, remote)?;
         self.verify(workspace, remote)
@@ -1931,7 +1952,7 @@ fn commit_pinned(
     let budget = CommitBudget::start();
     let target = commit_target(workspace, &budget)?;
     if let Some(expect) = expect {
-        check_target(workspace, expect, "committed")?;
+        check_captured(workspace, &target, expect, "committed")?;
     }
     let status = status_blocking(workspace)?;
     // A rebase leaves a detached HEAD too; naming the operation is the useful
@@ -3147,7 +3168,7 @@ fn push_pinned(
     let budget = CommitBudget::start();
     let target = commit_target(workspace, &budget)?;
     if let Some(expect) = expect {
-        check_target(workspace, expect, "pushed")?;
+        check_captured(workspace, &target, expect, "pushed")?;
     }
     network_guard(workspace, "pushing")?;
     let branch = target
@@ -3163,6 +3184,7 @@ fn push_pinned(
     let remote = push_remote(workspace, &branch)?;
     validate_remote(&remote)?;
     let destination = RemotePin::read(workspace, &remote)?;
+    destination.confirm(expect)?;
     if !set_upstream && !checked_ref(workspace, &format!("refs/remotes/{remote}/{branch}"))? {
         return Err(GitActionError::InvalidRequest(format!(
             "branch {branch} has no upstream branch on {remote}; push with set_upstream to create {remote}/{branch}"
@@ -3620,7 +3642,7 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
     let budget = CommitBudget::start();
     let target = commit_target(workspace, &budget)?;
     if let Some(expect) = expect {
-        check_target(workspace, expect, "pulled")?;
+        check_captured(workspace, &target, expect, "pulled")?;
     }
     network_guard(workspace, "pulling")?;
     let branch = target
@@ -4082,6 +4104,10 @@ fn push_pr_checked(
     };
     let budget = CommitBudget::start();
     let initial = commit_target(workspace, &budget)?;
+    if let Some(pin) = expect {
+        check_captured(workspace, &initial, pin, "pushed or opened")?;
+        destination.confirm(expect)?;
+    }
     let head = initial.head.clone().ok_or_else(target_changed)?;
     let unchanged = || {
         if let Some(expect) = expect {
