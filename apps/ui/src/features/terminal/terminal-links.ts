@@ -36,38 +36,54 @@ export type FileMention = {
 };
 
 /**
- * The few shapes compilers, test runners and linters share. Each captures the
- * path, then the line. No rule is made for one tool.
+ * Consume a whole quoted path (even when it turns out not to link) or a
+ * whole bare word. A suffix inside a path with spaces is never a candidate.
  */
-const MENTIONS: readonly RegExp[] = [
-  // src/a.ts:12:5, C:\src\a.rs:12
-  /((?:\b[A-Za-z]:[\\/])?[^\s"'`<>|*?:]+):(\d+)(?::\d+)?/g,
-  // src/a.ts(12,5)
-  /((?:\b[A-Za-z]:[\\/])?[^\s"'`<>|*?:()]+)\((\d+)(?:,\d+)?\)/g,
-  // File "src/a.py", line 12
-  /File "([^"]+)", line (\d+)/g,
-];
+export function fileTokens(text: string) {
+  return text.matchAll(/"[^"]*"|'[^']*'|`[^`]*`|[^\s"'`<>|*?]+/g);
+}
+
+// Search for the *delimiter*, never a greedy path at each possible start.
+const POSITION = /:(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\)/;
+const AFTER_QUOTE = /:(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\)|, line (\d+)/y;
+
+function localPath(path: string) {
+  // A quoted relative filename with spaces is unambiguous here. Markdown
+  // needs a slash to tell it apart from prose.
+  return parseLocalRef(/\s/.test(path) && !/[/:]/.test(path) ? `./${path}` : path);
+}
 
 /** The file positions `text` names, whether or not the files exist. */
 export function fileMentions(text: string): FileMention[] {
   const found: FileMention[] = [];
-  for (const pattern of MENTIONS) {
-    for (const match of text.matchAll(pattern)) {
-      const written = match[1] ?? "";
-      // `at run (src/a.ts:1:2)`, `[src/a.ts:3]`: what opens before the path
-      // and closes after the line is not part of it.
-      const path = written.replace(/^.*[([{](?=[^)\]}]*$)/, "");
-      const line = Number.parseInt(match[2] ?? "", 10);
-      // A version, a time or an address with a port.
-      if (!line || /^[\d.]*$/.test(path)) continue;
-      if (!parseLocalRef(path)) continue;
-      const start = match.index + (written.length - path.length);
-      const length = match[0].length - (written.length - path.length);
-      if (found.some((each) => start < each.start + each.length && each.start < start + length)) {
-        continue;
+  for (const token of fileTokens(text)) {
+    let start = token.index;
+    let end = start + token[0].length;
+    const quoted = /^["'`]/.test(token[0]);
+    const word = quoted ? token[0].slice(1, -1) : token[0];
+    AFTER_QUOTE.lastIndex = end;
+    const after = quoted ? AFTER_QUOTE.exec(text) : null;
+    const position = after ?? POSITION.exec(word);
+    if (!position) continue;
+    let path = after ? word : word.slice(0, position.index);
+    if (after) {
+      end += after[0].length;
+      if (after[3] && text.slice(start - 5, start) === "File ") start -= 5;
+    } else if (quoted) {
+      if (position.index + position[0].length !== word.length) continue;
+    } else {
+      // `at run (src/a.ts:1:2)`, `[src/a.ts:3]`: discard an unmatched opener.
+      const open = Math.max(path.lastIndexOf("("), path.lastIndexOf("["), path.lastIndexOf("{"));
+      const close = Math.max(path.lastIndexOf(")"), path.lastIndexOf("]"), path.lastIndexOf("}"));
+      end = start + position.index + position[0].length;
+      if (open > close) {
+        start += open + 1;
+        path = path.slice(open + 1);
       }
-      found.push({ path, line, start, length });
     }
+    const line = Number(position[1] ?? position[2] ?? position[3]);
+    if (!line || !Number.isSafeInteger(line) || /^[\d.]*$/.test(path) || !localPath(path)) continue;
+    found.push({ path, line, start, length: end - start });
   }
   return found;
 }
@@ -134,7 +150,7 @@ export function terminalFileLinks(
   };
 
   const linkFor = async (mention: FileMention, places: Place[]): Promise<ILink | null> => {
-    const ref = parseLocalRef(mention.path);
+    const ref = localPath(mention.path);
     const path = ref ? workspaceRelative(ref, where.workspace) : null;
     const start = places[mention.start];
     const end = places[mention.start + mention.length - 1];
