@@ -9798,6 +9798,9 @@ impl ThreadManager {
     /// work), and then the processes themselves, for harnesses that report
     /// nothing. When those cannot be read, something may be running.
     pub(crate) async fn folder_in_use(&self, dir: &Path) -> bool {
+        if self.recovery_holds_folder(dir).await {
+            return true;
+        }
         let real = std::fs::canonicalize(dir).ok();
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
@@ -33153,6 +33156,7 @@ mod tests {
         );
         let workspace = tempfile::tempdir().unwrap();
         assert!(manager.recovery_holds_folder(held_folder.path()).await);
+        assert!(manager.folder_in_use(held_folder.path()).await);
         assert!(
             manager.protected_workspaces().await.is_none(),
             "a damaged project must defer rollbacks"
