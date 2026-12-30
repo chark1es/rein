@@ -4730,6 +4730,28 @@ impl crate::threads::LinkFactsSource for PrLinkService {
         self.lock_watches().loaded
     }
 
+    async fn save_watch_retries(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<(), crate::threads::ManagerError> {
+        // Called under the queue's record lock. The ordered snapshot
+        // writes only the journal and never calls back into the thread.
+        let retry = self.lock_watches().prs.values().any(|pr| {
+            pr.watchers.get(thread.as_str()).is_some_and(|watch| {
+                matches!(watch.seen.pass_notice, Some(PassNotice::Retry))
+                    || watch
+                        .owed()
+                        .is_some_and(|seen| matches!(seen.pass_notice, Some(PassNotice::Retry)))
+            })
+        });
+        if retry {
+            self.save_watches()
+                .await
+                .map_err(|error| crate::threads::ManagerError::Internal(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn current_news(&self, thread: &ThreadId, part: &PrNews) -> bool {
         if part.account_created.is_some()
             && part.account_created
@@ -8977,6 +8999,33 @@ pub(crate) mod tests {
         assert!(page.queued[1].text.contains("required checks passed"));
         set_checks(&source, "sha-1", vec![green(5)]);
         service.poll_once().await;
+        // Refuse the retry write. Removing the stale row must fail too.
+        let pool = journal.sql_pool().unwrap();
+        sqlx::query(
+            "CREATE TRIGGER refuse_retry BEFORE INSERT ON daemon_pr_watches
+             BEGIN SELECT RAISE(ABORT, 'full'); END",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(
+            manager
+                .queue_message(
+                    &thread_id,
+                    &page.queued[1].message_id,
+                    rein_protocol::QueueAction::SendNow { turn_id: None },
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager.thread_queue(&thread_id, 0).await.unwrap().queued,
+            page.queued
+        );
+        sqlx::query("DROP TRIGGER refuse_retry")
+            .execute(pool)
+            .await
+            .unwrap();
         manager
             .queue_message(
                 &thread_id,
@@ -8989,6 +9038,15 @@ pub(crate) mod tests {
         assert_eq!(left.queued.len(), 1);
         assert_eq!(left.queued[0].text, "typed");
         assert!(!sink.is_busy(&thread_id).await);
+        // No intervening poll or watch save before the restart.
+        let (restarted, fresh, fresh_sink) = service_with_journal(journal.clone());
+        fresh_sink.add(&thread_id);
+        restarted.restore_watches().await;
+        set_checks(&fresh, "sha-1", vec![green(5)]);
+        restarted.poll_once().await;
+        let replacement = fresh_sink.wakes();
+        assert_eq!(replacement.len(), 1);
+        assert!(replacement[0].1.contains("required checks passed"));
         service.poll_once().await;
         let page = manager.thread_queue(&thread_id, 0).await.unwrap();
         assert_eq!(page.queued.len(), 2);

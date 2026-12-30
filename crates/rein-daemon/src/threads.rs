@@ -350,6 +350,11 @@ pub trait LinkFactsSource: Send + Sync {
         true
     }
 
+    /// Save any replacement owed before stale news leaves the durable queue.
+    async fn save_watch_retries(&self, _thread: &ThreadId) -> Result<(), ManagerError> {
+        Ok(())
+    }
+
     /// Whether the thread has a stored link, and whether it is watched.
     async fn link_facts(&self, thread_id: &ThreadId) -> rein_core::LinkFacts;
 
@@ -2158,6 +2163,8 @@ struct ThreadRecord {
     /// client message id right before the append that accepts it (ADR-093),
     /// and taken by that append whether or not it succeeds.
     next_receipt: Option<crate::journal::SendReceipt>,
+    /// The next append retires parts of an automatic PR message.
+    pr_news_pruned: bool,
     /// The thread's one harness session: none, being started, or live.
     ///
     /// The slot is what keeps two startups from running at once: a Send or a
@@ -11316,6 +11323,7 @@ impl ThreadManager {
             active: None,
             last_turn_id: None,
             next_receipt: None,
+            pr_news_pruned: false,
             session: SessionSlot::None,
             session_gen: 0,
             session_idle: None,
@@ -11737,6 +11745,7 @@ impl ThreadManager {
             active: None,
             last_turn_id: None,
             next_receipt: None,
+            pr_news_pruned: false,
             session: SessionSlot::None,
             session_gen: 0,
             session_idle: None,
@@ -12415,6 +12424,7 @@ impl ThreadManager {
             active: None,
             last_turn_id: None,
             next_receipt: None,
+            pr_news_pruned: false,
             session: SessionSlot::None,
             session_gen: 0,
             session_idle: None,
@@ -22193,6 +22203,15 @@ impl Inner {
         }
         // A send's receipt belongs to this append only, written or not.
         let receipt = record.next_receipt.take();
+        // Save the replacement first. A crash can then leave an obsolete
+        // row to prune again, but cannot discard the only record of a pass.
+        if record.pr_news_pruned
+            && let Some(source) = self.link_facts.get()
+        {
+            let saved = source.save_watch_retries(&record.meta.thread_id).await;
+            record.pr_news_pruned = false;
+            saved?;
+        }
         // The thread's open waits decide its hands, whichever call site
         // answered or ended what (ADR-151). A hand comes down only with the
         // last wait of its kind: answering a subagent's question leaves the
@@ -23510,6 +23529,7 @@ impl Inner {
             return Ok(None);
         }
         let changed = row.message.text != updated.message.text;
+        record.pr_news_pruned = true;
         let previous_revision = record.queue_revision;
         let old = if removed {
             record.meta.queued.remove(index)
@@ -23555,6 +23575,7 @@ impl Inner {
             keep
         });
         if changed {
+            record.pr_news_pruned = true;
             record.note_queue_change();
         }
         true
