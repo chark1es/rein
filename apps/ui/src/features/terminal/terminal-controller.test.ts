@@ -702,9 +702,8 @@ describe("terminal controller query replies", () => {
       if (!["native", "menu", "command", "unmarked"].includes(first)) {
         native(first === "changed" ? "another command" : text);
       }
-      // Said to be cancelled, so the browser's own late event brings it no more.
-      const before = first === "denied" ? [] : [bracketed];
-      expect(sent.map(payload)).toEqual(before);
+      // Where reading is refused the late event is the paste. Else it is a second one, and dropped.
+      expect(sent.map(payload)).toEqual([bracketed]);
       if (first === "command") {
         input.dispatchEvent(
           Object.assign(new Event("beforeinput"), { inputType: "insertFromPaste" }),
@@ -712,7 +711,36 @@ describe("terminal controller query replies", () => {
       } else if (first === "unmarked") await vi.advanceTimersByTimeAsync(1600);
       else window.dispatchEvent(new Event("contextmenu"));
       native();
-      expect(sent.map(payload)).toEqual([...before, bracketed]);
+      expect(sent.map(payload)).toEqual([bracketed, bracketed]);
+      expect(toasts.pushed).toEqual([]);
+      controller.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the keys behind a paste that comes late where reading is refused", async () => {
+    vi.useFakeTimers();
+    toasts.pushed.length = 0;
+    const readText = async () => Promise.reject(new Error("denied"));
+    vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText } });
+    try {
+      const sent: BinaryFrame[] = [];
+      const input = surface();
+      const { controller, term } = await startController(sent, 0, { view: { element: input } });
+      Object.assign(term, { textarea: input });
+      term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+      term.input("\r");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sent).toEqual([]);
+      input.dispatchEvent(
+        Object.assign(new Event("paste", { cancelable: true }), {
+          clipboardData: { getData: () => "ls" },
+        }),
+      );
+      expect(sent.map(payload)).toEqual(["ls", "\r"]);
+      expect(toasts.pushed).toEqual([]);
       controller.dispose();
     } finally {
       vi.unstubAllGlobals();
@@ -2082,7 +2110,8 @@ describe("terminal controller query replies", () => {
           if (outcome === "stalled") await vi.advanceTimersByTimeAsync(11_000);
           if (outcome === "denied") read.reject(new Error("denied"));
           else read.resolve(outcome === "empty" ? "" : outcome === "native" ? "late" : "paste");
-          await vi.advanceTimersByTimeAsync(0);
+          // Where reading is refused it waits a moment longer, for the browser's own event.
+          await vi.advanceTimersByTimeAsync(outcome === "denied" ? 1_600 : 0);
           if (outcome === "empty") expect(sent.map(payload)).toEqual(["reply", "a", "\r"]);
           else if (outcome === "denied" || outcome === "stalled") {
             expect(sent.map(payload)).toEqual(["reply"]);

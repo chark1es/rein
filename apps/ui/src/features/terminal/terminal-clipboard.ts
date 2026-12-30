@@ -123,14 +123,19 @@ export class TerminalClipboard {
         text = await navigator.clipboard.readText();
       } catch {
         if (this.finish !== finish) return;
-        finish(!!input);
-        if (!input) {
-          pushToast({
-            title: i18n.t("thread:terminal.pasteFailed"),
-            description: i18n.t("thread:terminal.pasteFailedHint"),
-            variant: "error",
-          });
+        if (input) {
+          // Where reading is refused, the browser's own event is the only way to paste,
+          // and it can be late. The gesture, with the keys behind it, waits for it.
+          clearTimeout(timer);
+          timer = setTimeout(cancel, LATE_PASTE_MS);
+          return;
         }
+        finish();
+        pushToast({
+          title: i18n.t("thread:terminal.pasteFailed"),
+          description: i18n.t("thread:terminal.pasteFailedHint"),
+          variant: "error",
+        });
         return;
       }
       if (this.finish !== finish) return;
