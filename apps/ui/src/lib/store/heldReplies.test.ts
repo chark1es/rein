@@ -261,6 +261,22 @@ describe("held replies (ADR-093)", () => {
     expect(store.length).toBe(0);
   });
 
+  it("keeps that note when it is discarded while the old list cannot be read", () => {
+    const store = memoryStorage();
+    const getItem = store.getItem;
+    setHeldReplyStorageForTests(store);
+    store.setItem(LIST, JSON.stringify([reply("a")]));
+    noteHeldReplyAccepted("h", "th", "a");
+    store.getItem = (key) => {
+      if (key === LIST) throw new Error("the disk is busy");
+      return getItem(key);
+    };
+    removeHeldReply("h", "th", "a");
+    store.getItem = getItem;
+    expect(isHeldReplyAccepted("h", "th", "a")).toBe(true);
+    expect(ids()).toEqual([]);
+  });
+
   it("leaves what it does not know in an old list as it was", () => {
     const store = memoryStorage();
     setHeldReplyStorageForTests(store);
