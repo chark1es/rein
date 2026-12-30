@@ -22052,18 +22052,26 @@ early, through one overlay for the whole list.
   place, name, group or unread mark go through `shownThreads`, `mergedRows` or `summaryOf`.
 - **A patch ends in one of four ways:** the summary shows the change, the summary changes one of the same
   fields to something else (the newer word wins), the request is refused, or four seconds pass after the
-  answer with no summary.
+  answer with no summary. When the answer is lost, the action may have landed, so the patch waits for the
+  summary too.
+- **Presses on one thread keep their order.** Some requests wait before they go: a bulk action lets a few
+  out at a time, and an Undo follows the answer of what it undoes. Every change of a thread's place, name
+  or group takes its place in that thread's line at the press (`threadTurns.ts`), so a later press never
+  goes past an earlier one, while other threads go side by side. A Stop, a message and the model and
+  permission choices do not use the line: they go straight out, in the order they were pressed.
 - **Nothing shows early where it could be a lie.** The computer must be online, and a settle, archive or
   snooze the daemon may refuse waits for the answer. A settle that shows early gives way if the agent
-  starts to work.
+  starts to work, and anything that hides a thread gives way the moment the thread newly needs the person.
 - **"Settle and next" moves on at the press.** A refusal comes back to the thread, unless the person has
-  gone somewhere else.
+  gone somewhere else, a new-thread draft included. A lost answer is not a refusal.
 - **Undo comes with the action.** It shows the old place at once and sends its requests after the action's
   own answer. A patch over a field an earlier patch still holds is not judged until that one ends, so an
   Undo never reads as done before the action it undoes was seen.
 - **Bulk actions show together,** with at most four requests waiting on each computer. Pins carry order
   keys picked at the press, so the order they land in does not matter. Joining a group still goes one by
   one, because a group lists its threads in the order they joined.
+- **An ungroup goes by the daemon's join times only.** A join still on its way shows with this device's
+  time, which must never be the cutoff: that thread is taken out by itself once its join is answered.
 
 ### Consequences
 
