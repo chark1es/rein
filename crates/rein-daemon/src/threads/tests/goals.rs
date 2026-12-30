@@ -1052,6 +1052,7 @@ async fn a_restart_mid_goal_turn_keeps_the_goal_and_continue_counts_once() {
             .await
             .expect("set");
         wait_for_turn(&manager, &thread_id).await;
+        prompt_taken(&manager, &thread_id).await;
         // Near the cap: the goal has run all but its last turn.
         {
             let handle = manager.inner.handle(&thread_id).await.expect("thread");
@@ -1216,6 +1217,29 @@ async fn a_refused_settlement_still_skips_the_turn_a_new_goal_stopped() {
     assert_eq!(after.halt, None);
     assert_eq!(after.turns, 0);
     gate.release();
+}
+
+/// Until the agent has the running turn's prompt. Before that a restart puts the
+/// work back in the queue, with nothing to continue.
+async fn prompt_taken(manager: &ThreadManager, thread_id: &ThreadId) {
+    let handle = manager.inner.handle(thread_id).await.expect("thread");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waits = handle
+                .lock()
+                .await
+                .meta
+                .claimed
+                .iter()
+                .any(|claim| claim.state != crate::journal::QueuedClaimState::Delivered);
+            if !waits {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the agent took the prompt");
 }
 
 /// Waits until the thread runs a turn.
