@@ -425,9 +425,10 @@ describe("a recording the host transcribes", () => {
       const failure = out.onFailure.mock.calls[0]?.[0];
       return failure?.kind === "host" ? failure.recording : "not a host failure";
     };
-    const daemon = (code: "internal" | "unauthorized" | "not_found" | "rate_limited") =>
+    const daemon = (code: "internal" | "unauthorized" | "not_found" | "rate_limited" | "conflict") =>
       new ReinRequestError({ code, message: "it failed", hint: null });
     // A provider or server error, a rate limit: kept.
+    expect(await failWith(daemon("conflict"))).toBeInstanceOf(Blob);
     expect(await failWith(daemon("internal"))).toBeInstanceOf(Blob);
     expect(await failWith(daemon("rate_limited"))).toBeInstanceOf(Blob);
     // A timeout or a dropped connection: kept.

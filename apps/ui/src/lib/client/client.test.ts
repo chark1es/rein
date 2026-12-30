@@ -1677,13 +1677,13 @@ describe("ReinClient", () => {
     client.stop();
   });
 
-  it("refuses recordings on a host that only understands local_only", async () => {
+  it("refuses recordings on a host that ignores the original destination", async () => {
     const transport = new FakeTransport((frame, reply) => {
       if (frame.body.type !== "transcribe_audio") return false;
       reply({ type: "transcription", text: "unsafe" });
       return true;
     });
-    transport.hello = { local_speech: true, local_speech_guard: true };
+    transport.hello = { local_speech: true, local_speech_guard: true, speech_epochs: true };
     const { client } = harness(() => transport);
     client.start();
     await settle();

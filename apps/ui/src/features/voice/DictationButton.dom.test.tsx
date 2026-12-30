@@ -12,7 +12,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: mocks.request, generatorOnlyHost: true }),
+  getClient: () => ({ request: mocks.request, keepsSpeechLocal: true }),
   useApp: (selector: (state: typeof mocks.app) => unknown) => selector(mocks.app),
   navigate: vi.fn(),
   pushToast: mocks.toast,
@@ -242,6 +242,7 @@ describe("dictation in the composer", () => {
       settings: { generator_id: "gen-1", model: "speech", language: null },
     });
     try {
+      mocks.request.mockResolvedValueOnce({ view: { speech_epoch: "start" } });
       const view = render(<ThreadComposer thread="a" />);
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Dictate" }));

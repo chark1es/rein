@@ -284,6 +284,13 @@ async fn transcribe(
         None => None,
     };
 
+    let (local_epoch, destination) = speech_epoch
+        .as_deref()
+        .and_then(|epoch| epoch.split_once('.'))
+        .map_or((None, None), |(local, target)| {
+            (Some(local.to_owned()), Some(target.to_owned()))
+        });
+
     // The recorded size is checked first: an oversized blob is never read
     // into memory.
     let (size, result) = match state
@@ -302,9 +309,8 @@ async fn transcribe(
                 .map_err(ProtoError::from),
         ),
         Ok((info, _))
-            if !state
-                .local_speech
-                .permits_generator(speech_epoch.as_deref()) =>
+            if destination.is_none()
+                || !state.local_speech.permits_generator(local_epoch.as_deref()) =>
         {
             (info.size, Err(DictationError::ChoiceChanged.into()))
         }
@@ -312,10 +318,16 @@ async fn transcribe(
             info.size,
             state
                 .text_generation
-                .transcribe_hinted(&bytes, &info.mime, hint.as_deref(), {
-                    let speech = state.local_speech.clone();
-                    move || speech.permits_generator(speech_epoch.as_deref())
-                })
+                .transcribe_hinted(
+                    &bytes,
+                    &info.mime,
+                    hint.as_deref(),
+                    destination.expect("checked above"),
+                    {
+                        let speech = state.local_speech.clone();
+                        move || speech.permits_generator(local_epoch.as_deref())
+                    },
+                )
                 .await
                 .map_err(ProtoError::from),
         ),

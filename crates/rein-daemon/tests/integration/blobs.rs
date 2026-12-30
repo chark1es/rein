@@ -736,7 +736,16 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
         .expect_err("no local model is ready");
     assert!(provider.received_requests().await.unwrap().is_empty());
 
-    // The device sends the recording again.
+    // The device starts a new recording with the current destination.
+    let ResponseBody::LocalSpeech { view } = client
+        .request(ClientRequest::LocalSpeech {
+            request: rein_protocol::local_speech::LocalSpeechRequest::Status,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected speech settings")
+    };
     let upload = client
         .upload("dictation.webm", Some("audio/webm"), &audio)
         .await;
@@ -747,7 +756,7 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
 
     let answer = client
         .request(ClientRequest::TranscribeAudio {
-            speech_epoch: None,
+            speech_epoch: view.speech_epoch,
             local_only: false,
             blob: blob.id.clone(),
             path: None,

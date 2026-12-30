@@ -129,6 +129,7 @@ export function transientTranscribeError(error: ProtoError): boolean {
       client.kind,
     );
   }
+  if (error.code === "conflict") return true; // The original destination can be restored.
   return ["internal", "rate_limited", "origin_unavailable", "delivery_unclear"].includes(
     error.code,
   );
@@ -325,7 +326,7 @@ async function transcribeOnHost(
   const local = localRecordings.has(recording);
   const epoch = recordingEpochs.get(recording);
   let audio = recording;
-  if (!client.keepsSpeechLocal && (local || epoch || !client.generatorOnlyHost)) {
+  if (!client.keepsSpeechLocal) {
     const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
     out.fail({ kind: "host", message, hint, recording: null });
     return;
@@ -505,36 +506,34 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
 
   void (async () => {
     const client = getClient();
-    if (!client.keepsSpeechLocal && (local || !client.generatorOnlyHost)) {
+    if (!client.keepsSpeechLocal) {
       const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
       out.fail({ kind: "host", message, hint, recording: null });
       return;
     }
-    if (client.keepsSpeechLocal) {
-      // Read before opening the mic. A cached generator choice can be stale,
-      // and checking only at Stop misses a switch to local and back.
-      try {
-        const { view } = await client.request({
-          type: "local_speech",
-          request: { type: "status" },
-        });
-        local ||= Boolean(view.selected || view.choice_required);
-        epoch = view.speech_epoch;
-        if (!epoch) {
-          const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
-          out.fail({ kind: "host", message, hint, recording: null });
-          return;
-        }
-      } catch (error) {
-        const { message, hint } = toProtoError(error);
-        out.fail({ kind: "host", message, hint: hint ?? null, recording: null });
+    // Read before opening the mic. A cached generator choice can be stale,
+    // and checking only at Stop misses a switch to local and back.
+    try {
+      const { view } = await client.request({
+        type: "local_speech",
+        request: { type: "status" },
+      });
+      local ||= Boolean(view.selected || view.choice_required);
+      epoch = view.speech_epoch;
+      if (!epoch) {
+        const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
+        out.fail({ kind: "host", message, hint, recording: null });
         return;
       }
-      if (out.over) return;
-      if (stopRequested) {
-        out.text("");
-        return;
-      }
+    } catch (error) {
+      const { message, hint } = toProtoError(error);
+      out.fail({ kind: "host", message, hint: hint ?? null, recording: null });
+      return;
+    }
+    if (out.over) return;
+    if (stopRequested) {
+      out.text("");
+      return;
     }
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });

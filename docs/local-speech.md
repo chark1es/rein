@@ -42,9 +42,10 @@ the files. You can cancel during that wait.
 
 Before opening the microphone the app reads the host’s current choice. Selecting local speech,
 even briefly, keeps that recording local through upload and retry. A host restart also cancels
-permission to send an earlier recording to a generator. If the host supports local speech but
-cannot protect recordings, update it before using host dictation or removing a model.
-After local speech has been used, older apps must be updated to send recordings to a generator.
+permission to send an earlier recording to a generator. Changing the generator or its address
+keeps the recording on your device for retry. Restore the original destination before retrying.
+Changing only the model at the same address is fine. Update older apps and hosts before using
+a generator for dictation so both can check the destination.
 
 Downloading, picking and removing need the `admin` scope. Reading the list needs `view`.
 
