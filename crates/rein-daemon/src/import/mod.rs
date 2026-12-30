@@ -1173,7 +1173,7 @@ impl ImportRunner {
         progress.warnings.extend(self.warnings.iter().cloned());
         // Every progress update copies its warnings. Report a repeated
         // failure once from the start, while counting each skipped file.
-        let mut reported = HashSet::new();
+        let mut reported: HashSet<_> = self.warnings.iter().map(String::as_str).collect();
         let registered = self
             .projects
             .list()

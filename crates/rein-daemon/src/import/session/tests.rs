@@ -1354,7 +1354,16 @@ async fn discovery_keeps_looking_after_a_deleted_first_folder_even_for_cached_he
     assert_eq!(scan.warnings, [FOLDER_WARNING]);
     assert_eq!(ids(&f.page(0, 10).await), ["early", "later"]);
     assert_eq!(f.import(Some("later")).await.warnings, [FOLDER_WARNING]);
+    let mut events = f.import.subscribe();
     f.import_project().await;
+    let mut saw_import = false;
+    while let Ok(event) = events.try_recv() {
+        if event.progress.running && event.progress.imported > 0 {
+            saw_import = true;
+            assert_eq!(event.progress.warnings, [FOLDER_WARNING]);
+        }
+    }
+    assert!(saw_import);
     assert_eq!(f.threads().await, 2);
     f.manager.shutdown().await;
 }
