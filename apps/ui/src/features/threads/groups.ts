@@ -487,8 +487,10 @@ export function newestJoin(group: MergedGroup, key: MachineKey, state: AppState)
  * Takes every thread out of a group, on every computer with a member. A
  * computer this device cannot reach now is asked when it is back, for the
  * members it had then. A member whose join is still on its way has no time to
- * go by yet: once the join is answered, a second request takes out that thread
- * alone, by the time of that join. A later cutoff for the whole group would also
+ * go by yet: its row or its computer says it once the join is answered, before
+ * anything else is asked, and a second request takes out that thread alone, by the
+ * time of that join. Where nobody could say it, the thread stays, in sight: later on,
+ * another device may have put it back. A later cutoff for the whole group would also
  * take out what other devices added in between, so a computer that cannot be
  * asked for one thread keeps it, in the group and in sight.
  */
@@ -518,17 +520,7 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
     const listed = sliceIn(key, getState())?.threads[threadId]?.group;
     return listed?.id === group.id && !isSameJoin(listed, before) ? listed.joined_at : null;
   };
-  /** By when, on each computer's clock, the joins before this press had been answered. */
-  const answeredBy = new Map<MachineKey, string>();
-  const byNow = (key: MachineKey): string => {
-    const known = answeredBy.get(key);
-    if (known) return known;
-    const now = clientFor(key)?.toDaemonClock?.(Date.now()) ?? Date.now();
-    const at = new Date(now + CLOCK_SLACK_MS).toISOString();
-    answeredBy.set(key, at);
-    return at;
-  };
-  /** The members that turned out to be in the group, by computer. */
+  /** The members that turned out to be in the group, by each computer that was asked. */
   const arrived = new Map<MachineKey, UngroupMember[]>();
   return eachComputer(
     group,
@@ -536,14 +528,13 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
     machines,
     (machine) => {
       const joinedBefore = cutoffs.get(machine);
-      const members = [...(arrived.get(machine) ?? [])];
-      // One that was not asked for yet: by its own join where its row says it by now,
-      // else by the time its join was answered. Not in this group, it is left alone.
-      for (const member of arriving.get(machine) ?? []) {
-        if (members.some((one) => one.threadId === member.threadId)) continue;
-        const joinedBefore = listedSince(machine, member) ?? byNow(machine);
-        members.push({ threadId: member.threadId, joinedBefore });
-      }
+      const members =
+        arrived.get(machine) ??
+        // Never asked: its rows are from before it went out of reach.
+        (arriving.get(machine) ?? []).flatMap((member) => {
+          const at = listedSince(machine, member);
+          return at === null ? [] : [{ threadId: member.threadId, joinedBefore: at }];
+        });
       if (!joinedBefore && members.length === 0) return null;
       return {
         kind: "ungroup",
@@ -555,8 +546,23 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
     },
     async (key) => {
       const client = clientFor(key);
-      // Now, before a request that may take long: nothing that joins later is meant.
-      byNow(key);
+      // First, before a request that may take long: a later join is not the one meant.
+      const joins: UngroupMember[] = [];
+      arrived.set(key, joins);
+      let unknown: unknown = null;
+      for (const member of takesOne(key) ? (arriving.get(key) ?? []) : []) {
+        const { threadId } = member;
+        // Not one whose join was refused: it may still be in another group.
+        const joined = taken.get(lineOf(key, threadId)) === group.id;
+        try {
+          const at =
+            listedSince(key, member) ??
+            (joined ? await askJoinedAt(key, threadId, group.id) : null);
+          if (at !== null) joins.push({ threadId, joinedBefore: at });
+        } catch (error) {
+          unknown ??= error;
+        }
+      }
       const joinedBefore = cutoffs.get(key);
       if (joinedBefore) {
         await client?.request({
@@ -565,22 +571,17 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
           joined_before: joinedBefore,
         });
       }
-      for (const member of takesOne(key) ? (arriving.get(key) ?? []) : []) {
-        const { threadId } = member;
-        // Not one whose join was refused: it may still be in another group.
-        const joined = taken.get(lineOf(key, threadId)) === group.id;
-        const at =
-          listedSince(key, member) ?? (joined ? await askJoinedAt(key, threadId, group.id) : null);
-        if (at === null) continue;
-        arrived.set(key, [...(arrived.get(key) ?? []), { threadId, joinedBefore: at }]);
+      for (const { threadId, joinedBefore } of joins) {
         await client?.request({
           type: "ungroup_threads",
           group_id: group.id,
-          joined_before: at,
+          joined_before: joinedBefore,
           thread_ids: [threadId],
         });
         setBounded(taken, lineOf(key, threadId), null, TAKEN_MAX);
       }
+      // The rest has left; one stays, and is said to.
+      if (unknown !== null) throw unknown;
       return true;
     },
     i18n.t("sidebar:groups.toasts.ungroupFailed"),
@@ -944,8 +945,6 @@ type UngroupMember = { threadId: ThreadId; joinedBefore: string };
  * sends the cutoff alone, which must then take out nobody.
  */
 const NOBODY_YET = "1970-01-01T00:00:00.000Z";
-/** How far off a computer's clock may be read, by the time its hello took to come. */
-const CLOCK_SLACK_MS = 5_000;
 
 /**
  * `behind`: queued while an earlier write in its slot was on its way, so it

@@ -22255,9 +22255,9 @@ early, through one overlay for the whole list.
 - **An ungroup goes by the daemon's join times only.** A join still on its way shows with this device's
   time, which must never be the cutoff. Once that join is answered, a second ungroup names that thread alone
   (`thread_ids`) and goes by the time its computer gave the join, read from there if the row does not say it
-  yet. A later cutoff for the whole group would take out what other devices added in between. If either request
-  fails, what is kept for the retry has the thread too, with the time of its join or, where that is not known, the
-  time by which the join had been answered, on that computer's clock. A daemon that does not read `thread_ids`
+  yet. That is asked before anything else, so that the retry of a failed request has the time of this very join.
+  Where it could not be asked, the thread stays in the group, in sight: by then another device may have put it back.
+  A later cutoff for the whole group would take out what other devices added in between. A daemon that does not read `thread_ids`
   (no `hello.ungroup_members`) is not asked: the thread stays in the group, in sight. An ungroup names the group,
   so a thread that another device moved to another group meanwhile stays there. Taking one thread out goes the
   same way: it names the group on screen at the press. An older daemon, which has no such request, is first asked
