@@ -508,37 +508,41 @@ describe("revertBlock", () => {
 });
 
 describe("loadDiffsBounded", () => {
-  test("never has more than the limit in flight, and keeps list order", async () => {
+  test("never has more than four in flight, and keeps list order", async () => {
     let inFlight = 0;
     let most = 0;
     const started: string[] = [];
     const landed: string[] = [];
     const paths = Array.from({ length: 12 }, (_, index) => `f${index}.ts`);
-    await loadDiffsBounded(
-      paths,
-      async (path) => {
-        started.push(path);
-        inFlight += 1;
-        most = Math.max(most, inFlight);
-        await new Promise((resolve) => setTimeout(resolve, 1));
-        inFlight -= 1;
-        if (path === "f3.ts") throw new Error("one diff failed");
-        return { ...modified, path };
-      },
-      (path, diff) => landed.push(`${path}:${diff ? "ok" : "none"}`),
-      () => false,
-      4,
-    );
+    await new Promise<void>((resolve) => {
+      loadDiffsBounded(
+        paths,
+        async (path) => {
+          started.push(path);
+          inFlight += 1;
+          most = Math.max(most, inFlight);
+          await new Promise((next) => setTimeout(next, 1));
+          inFlight -= 1;
+          if (path === "f3.ts") throw new Error("one diff failed");
+          return { ...modified, path };
+        },
+        (path, diff) => {
+          landed.push(`${path}:${diff ? "ok" : "none"}`);
+          if (landed.length === paths.length) resolve();
+        },
+        () => false,
+        { open: 0, next: () => undefined },
+      );
+    });
     expect(most).toBe(4);
     expect(started).toEqual(paths);
-    expect(landed).toHaveLength(12);
     expect(landed).toContain("f3.ts:none");
   });
 
   test("stops asking once cancelled", async () => {
     let cancelled = false;
     const started: string[] = [];
-    await loadDiffsBounded(
+    loadDiffsBounded(
       ["a", "b", "c", "d"],
       async (path) => {
         started.push(path);
@@ -547,8 +551,9 @@ describe("loadDiffsBounded", () => {
       },
       () => {},
       () => cancelled,
-      1,
+      { open: 0, next: () => undefined },
     );
+    await new Promise((resolve) => setTimeout(resolve, 5));
     expect(started).toEqual(["a"]);
   });
 });

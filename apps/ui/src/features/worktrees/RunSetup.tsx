@@ -28,7 +28,7 @@ export function RunSetupDialog({ asked }: { asked: SetupAsked }) {
       onOpenChange={(next) => {
         if (!next) askToRunSetup(null);
       }}
-      onConfirm={() => void runSetup(threadId, gitActionsApi(machine))}
+      onConfirm={() => void runSetup(asked, gitActionsApi(machine))}
     />
   );
 }

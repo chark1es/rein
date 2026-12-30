@@ -68,7 +68,7 @@ export function ThreadExtrasDialogs() {
         <AskSideForm key={asking} id={asking} thread={askingThread} />
       ) : null}
       {computer ? <ComputerMoveDialog key={computer} id={computer} /> : null}
-      {setup ? <RunSetupDialog key={setup.threadId} asked={setup} /> : null}
+      {setup ? <RunSetupDialog key={setup.key} asked={setup} /> : null}
       <ThreadGroupDialogs />
     </>
   );

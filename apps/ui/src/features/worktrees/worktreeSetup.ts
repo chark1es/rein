@@ -5,13 +5,16 @@ import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { getState } from "@/lib/store/appStore";
-import type { MachineKey } from "@/lib/store/machines";
+import { type MachineKey, splitThreadId, stableThreadId } from "@/lib/store/machines";
 import { threadKey } from "@/lib/store/pageOwner";
 import { pushToast } from "@/lib/toast";
 import { noteWorktreeStatus } from "./missingWorktree";
 
-/** The thread the person is asked about, on the computer it was in front of. */
-export type SetupAsked = { threadId: string; machine: MachineKey | null };
+/**
+ * The thread the person is asked about: its computer, its own id there, and the key
+ * (`threadKey`) that names both. A row in the list can be another computer's.
+ */
+export type SetupAsked = { threadId: string; machine: MachineKey | null; key: string };
 
 /**
  * Running the setup a fork's checkout was made without (ADR-266): the thread
@@ -32,7 +35,13 @@ function subscribe(listener: () => void): () => void {
 
 /** Asks before somebody else's code runs; null closes the question. */
 export function askToRunSetup(threadId: string | null): void {
-  asking = threadId === null ? null : { threadId, machine: getState().focus };
+  if (threadId === null) asking = null;
+  else {
+    const { machine, threadId: own } = splitThreadId(threadId);
+    const { focus } = getState();
+    const key = threadKey(stableThreadId(threadId, focus));
+    asking = { threadId: own, machine: machine ?? focus, key };
+  }
   changed();
 }
 
@@ -53,18 +62,21 @@ export function useSetupRunning(threadId: string): boolean {
 }
 
 /**
- * Runs it, on the computer in front when the person agreed. The project's own
+ * Runs it on the thread's own computer, which `git` asks. The project's own
  * setup goes on in its terminals afterwards.
  */
 export async function runSetup(
-  threadId: string,
+  { threadId, machine, key }: SetupAsked,
   git: Pick<GitActionsApi, "setUpWorktree">,
 ): Promise<void> {
-  const key = threadKey(threadId);
   if (running.has(key)) return;
   running.add(key);
   changed();
   try {
+    // Another computer can have taken the place of that one while the question stood.
+    if (threadKey(stableThreadId(threadId, machine)) !== key) {
+      throw new Error(i18n.t("shell:capture.computerChanged"));
+    }
     noteWorktreeStatus(threadId, await git.setUpWorktree(threadId), key);
     pushToast({ variant: "success", title: i18n.t("threadShell:worktreeSetup.done") });
   } catch (cause) {

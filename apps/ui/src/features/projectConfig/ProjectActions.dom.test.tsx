@@ -87,6 +87,8 @@ vi.mock("@/lib/toast", () => ({
 }));
 
 let connection = "online";
+/** The client of a computer that is not in front any more, when a test has one. */
+let away: unknown = null;
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
@@ -95,10 +97,11 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
     getClient: () => client,
     // One computer, in front: Settings reaches it through the scope (ADR-159).
     clientFor: () => client,
-    clientMachineKey: () => "local",
+    clientMachineKey: (app: unknown) => (app === away ? "machine:studio" : "local"),
     frontMachine: () => "local",
     connectedMachines: () => ["local"],
-    sliceFor: () => ({
+    sliceFor: (key: string) => ({
+      hosts: { host_1: { name: key === "machine:studio" ? "studio" : "atlas" } },
       connection: { status: connection },
       localHostId: "host_1",
       daemonMachineId: null,
@@ -199,6 +202,7 @@ beforeEach(() => {
   toasts.length = 0;
   dismissed.length = 0;
   connection = "online";
+  away = null;
   runError = null;
   route = { kind: "thread", threadId: "thread_1" };
   listed = [];
@@ -609,6 +613,25 @@ describe("project actions", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
     await waitFor(() => expect(orionSent).toContain("set_project_config_trust"));
     expect(requests.some((request) => request.type === "set_project_config_trust")).toBe(false);
+  });
+
+  it("names the computer an action ran on, though another is in front when its file changed", async () => {
+    const shown: ProjectConfigView = { ...file(), trust: "trusted" };
+    away = {
+      projectConfig: true,
+      request: async (body: { type: string }) => {
+        if (body.type === "run_project_action") {
+          throw new ReinRequestError({ code: "conflict", message: "It changed", hint: null });
+        }
+        return { type: "project_config", view: { ...file(), hash: "def456", trust: "changed" } };
+      },
+    };
+    render(<ProjectConfigReviewDialog />);
+    const action = shown.config?.actions[0] as never;
+    await act(() => runProjectAction("thread_1", shown, action, away as ReinClient));
+    const dialog = await screen.findByRole("dialog", { name: "Review rein.json" });
+    expect(dialog.textContent).toContain("These commands run on studio");
+    expect(dialog.textContent).not.toContain("run on atlas");
   });
 
   describe("a review of another computer than the one in front", () => {
