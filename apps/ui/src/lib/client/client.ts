@@ -2585,6 +2585,11 @@ export class ReinClient {
     return `${bootId ?? ""}:${this.lostMark}`;
   }
 
+  /** Whether the daemon can say that it goes on from an earlier run at all (ADR-325). */
+  get tellsRuns(): boolean {
+    return this.lastHello.resume_boot_ids === true;
+  }
+
   /**
    * Whether the run that answers has what was sent to `run`, so an id it took is known: it
    * is that run, or it confirmed as it resumed that its journal holds everything up to

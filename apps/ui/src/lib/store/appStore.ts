@@ -169,6 +169,7 @@ import {
   noteWorkOwner,
   type ReplyLeave,
   reviveReply,
+  stopReply,
   unclaimReply,
 } from "./cache/keptWork";
 import {
@@ -3488,6 +3489,7 @@ function wireClient(app: ReinClient): void {
     });
     noteAccepted(answered);
     noteOwner(app, answered, info);
+    sayWhoseRepliesAre(app);
     noteHostLoad(app, machineOfClient(app), info.hostLoad ?? null);
     if (app !== client) {
       backgroundReady(app, info);
@@ -4267,7 +4269,11 @@ function moveStartedDraft(
   const way = key ?? getState().focus ?? frontKey();
   const owner = ownerOf(way);
   if (owner !== null) meetThread(way, host, threadId, owner);
-  moveLocalThreadDraft(host, tempId, threadId);
+  // Another computer can have come to the front since the words were typed, and a plain id
+  // is one of its threads.
+  const isInFront = way === (getState().focus ?? frontKey());
+  const to = isInFront || owner === null ? threadId : scopedThreadId(way, threadId);
+  moveLocalThreadDraft(host, tempId, to);
 }
 
 /** The owners whose words can be reached now: on a computer that is connected and accepts this device. */
@@ -7195,8 +7201,8 @@ export function threadPullRequestSettleSupported(state: AppState = getState()): 
  * is a start whose answer was lost sent again: an older daemon would make a
  * second thread.
  */
-export function startIdsSupported(state: AppState = getState()): boolean {
-  return state.threadLifecycle >= 5;
+export function startIdsOn(machine: MachineKey | null): boolean {
+  return (sliceFor(machine)?.threadLifecycle ?? 1) >= 5;
 }
 
 /**
@@ -8847,6 +8853,39 @@ function reachesItsComputer(entry: OutboxEntry): boolean {
   return (target === null || now.target === null) && (isJournal || (id !== null && id === reached));
 }
 
+/**
+ * Whether the journal says that another computer took the place of an entry's. It can
+ * have a thread of the same id, and the row stands there like one of its own.
+ */
+function isOfAnother({ machine, identity }: OutboxEntry): boolean {
+  const [had, has] = [identity.hostKey, identityOf(machine).hostKey];
+  return [had, has].every((key) => key?.startsWith("journal:")) && had !== has;
+}
+
+const otherComputer = (): string => i18n.t("shell:composerToasts.otherComputer");
+
+/**
+ * Whether the daemon there said nothing that tells it from another one of the same host
+ * name: too old to name its journal, and at a plain address.
+ */
+function isUnnamed(machine: MachineKey | null): boolean {
+  const app = outboxClient(machine);
+  const reached = app ? reachedBy.get(app) : undefined;
+  return reached !== undefined && reached.target === null && reached.hostKey === null;
+}
+
+/** `app` said which computer it is: each row that was written for another one says so. */
+function sayWhoseRepliesAre(app: ReinClient): void {
+  for (const entry of unsent.values()) {
+    if (outboxClient(entry.machine) !== app) continue;
+    const said = otherComputer();
+    const isOther = isOfAnother(entry);
+    if (isOther === (entry.why === said)) continue;
+    entry.why = isOther ? said : undefined;
+    patchPending(entry.machine, entry.threadId, entry.localId, { why: entry.why });
+  }
+}
+
 /** Messages waiting for an answer, oldest first, across threads. */
 const outbox: OutboxEntry[] = [];
 /** Threads whose outbox is being worked through now (`pumpKey`). */
@@ -9198,7 +9237,8 @@ function keepUnsent(entry: OutboxEntry, reason: UnsentReason, why?: string): voi
   }
   dequeue(entry);
   entry.held = true;
-  persistHeld(entry, reason);
+  const isNoted = persistHeld(entry, reason);
+  if (!isNoted && entry.known) void stopReply(entry.clientMessageId);
   const { report: _waiting, inBox: _box, ...kept } = entry;
   unsent.set(entry.localId, { ...kept, reason, why });
   patchPending(entry.machine, entry.threadId, entry.localId, {
@@ -9374,13 +9414,26 @@ async function pumpOutbox(
         flushEvents();
         if (!outbox.includes(entry)) continue;
         report(entry, "queued");
-        keepUnsent(entry, "uncertain");
+        // It would have gone again to a daemon that can say what it still has.
+        const isTooOld =
+          deduplicates && !entry.maybeSentUnkeyed && !outboxClient(machine)?.tellsRuns;
+        const host = hostLabel(machine, threadId) || entry.host;
+        const why = isTooOld ? i18n.t("shell:composerToasts.tooOldForRepeat", { host }) : undefined;
+        keepUnsent(entry, "uncertain", why);
+        continue;
+      }
+      if (entry.waited && !entry.byHand && isUnnamed(machine)) {
+        // The connection was away meanwhile, and nobody can say that it is the same one.
+        const host = hostLabel(machine, threadId) || entry.host;
+        report(entry, "queued");
+        keepUnsent(entry, "gaveUp", i18n.t("shell:composerToasts.tooOldToName", { host }));
         continue;
       }
       if (!reachesItsComputer(entry)) {
         // That way in now reaches another daemon, which has no such thread.
         report(entry, "queued");
-        keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
+        const why = isOfAnother(entry) ? otherComputer() : undefined;
+        keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp", why);
         continue;
       }
       // Another window is done with it, which a storage that answers again can say now.
@@ -9430,6 +9483,9 @@ async function pumpOutbox(
             entry.leave = deduplicates ? "repeats" : "once";
             if (!deduplicates && answer === "mine") entry.claimed = true;
           } else if (answer === "over") dropSettled(entry);
+          // What stopped it is not known here: whether it may have arrived is, by its copy.
+          else if (answer === "stopped")
+            keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
           else keepUnsent(entry, answer === "none" ? "gaveUp" : "uncertain");
           continue;
         }
@@ -9443,7 +9499,18 @@ async function pumpOutbox(
       // way to match the transcript row to this one.
       patchPending(machine, threadId, entry.localId, { waiting: false, legacy: !deduplicates });
       if (!entry.maybeSent) entry.sentTo = outboxClient(machine)?.history;
-      persistHeld(entry, "waiting", { deduplicates });
+      const isNoted = persistHeld(entry, "waiting", { deduplicates });
+      if (!isNoted && !deduplicates && entry.known && !entry.byHand) {
+        // Its copy still says that it never left. An older build asks nothing else, and
+        // would send it to such a daemon once more.
+        report(entry, "queued");
+        keepUnsent(
+          entry,
+          entry.maybeSent ? "uncertain" : "gaveUp",
+          i18n.t("shell:composerToasts.memoryOnly.title"),
+        );
+        continue;
+      }
       const attempt = await answerOrArrival(entry, deduplicates);
       // It is in the thread and settled; the next message can go. Or it was
       // discarded on its way: no answer brings it back.
@@ -10605,7 +10672,10 @@ export const WORKTREE_START_TIMEOUT_MS = 900_000;
  * that is already back, so a socket that keeps failing is not hammered.
  */
 export const START_RESEND_PAUSE_MS = 500;
-/** How long a start whose id may be forgotten waits for the thread list, to look for its thread. */
+/**
+ * How long a start whose id may be forgotten waits for the thread list, to look for its
+ * thread, before it says so and goes on waiting.
+ */
 const START_LOOK_MS = 10_000;
 
 /** Starts this client is running, by start id; a second caller joins. */
@@ -10717,7 +10787,7 @@ export function startThread(input: CreateThreadInput): Promise<StartThreadResult
       error: { code: "invalid_request", message: words.message, hint: words.hint },
     });
   }
-  const startId = input.startId ?? (startIdsSupported() ? newStartId() : undefined);
+  const startId = input.startId ?? (startIdsOn(input.machine ?? null) ? newStartId() : undefined);
   if (startId === undefined) return runStart(input, undefined);
   const running = activeStarts.get(startId);
   if (running) return running;
@@ -10921,10 +10991,18 @@ async function runStart(
   let sentTo = input.sentTo ?? null;
   let going = app.history;
   const isForgotten = () => sentTo !== null && !app.goesOnFrom(sentTo);
-  /** The thread may be there all the same: a gap that was only too long looks alike. */
+  /**
+   * The thread may be there all the same: a gap that was only too long looks alike. The
+   * computer's list says so, however long that takes to come.
+   */
   const lookForIt = async (why: ProtoError): Promise<StartThreadResult> => {
-    await untilOnline(key, START_LOOK_MS);
-    await untilListIsLive(key, START_LOOK_MS);
+    for (let isFirst = true; !listIsLive(key); isFirst = false) {
+      if (!isFirst) stillStarting(false);
+      await untilOnline(key, START_LOOK_MS);
+      await untilListIsLive(key, START_LOOK_MS);
+      // The computer is not kept here any more: no list will come.
+      if (!sliceFor(key)) break;
+    }
     const { threads = {}, pendingCreates = [] } = sliceFor(key) ?? {};
     if (!pendingCreates.some((pending) => pending.tempId === tempId)) return done();
     const made = Object.values(threads).find((thread) => thread.start_id === startId);
@@ -10933,6 +11011,9 @@ async function runStart(
     return done();
   };
   let lastError: ProtoError = clientProto("internal", "closed");
+  // Whether its computer knew the id. What the one in front knows says nothing of it, nor
+  // does what answers there later.
+  let isKeyed = false;
 
   for (;;) {
     if (!isItsComputer()) {
@@ -10990,8 +11071,7 @@ async function runStart(
     } catch (error) {
       const proto = toProtoError(error);
       const timedOut = clientSource(proto)?.kind === "requestTimeout";
-      // What the computer that answers there now supports says nothing of the first one.
-      const isKeyed = startId !== undefined && (startIdsSupported() || !isItsComputer());
+      isKeyed ||= startId !== undefined && (startIdsOn(key) || !isItsComputer());
       if (isKeyed && outcomeUnknown(error)) {
         if (!neverDispatched(error)) sentTo ??= going;
         lastError = proto;
@@ -11007,7 +11087,9 @@ async function runStart(
         await untilCreateReconciled(key, tempId);
         return done();
       }
-      return failStart(key, input, tempId, proto, keep);
+      // A daemon without start ids: it can have the start all the same.
+      const isUnknown = outcomeUnknown(error) && !neverDispatched(error);
+      return failStart(key, input, tempId, proto, keep, isUnknown);
     }
   }
 }

@@ -23260,7 +23260,8 @@ covered only a browser tab, and not a process that is killed.
 A file's edit has no claim. Where one window closes or saves the same edit, another that still has it open and
 unsaved stores it again. What is done with a file, one step after another, is for the computer it was begun on: with
 another one in front, or another pairing in its place, the next step is refused, and that computer's tabs are its own.
-A computer goes by its lasting name there: a sign-out leaves the tabs of this device's own computer open.
+A computer goes by its lasting name there: a sign-out leaves the tabs of this device's own computer open. What is
+unsaved in them is stored again at that computer's next hello, in every folder and thread and not only the one shown.
 Words that were undone while a save of others was out come back as unsaved, whatever the file holds: nobody heard
 whether the save landed, so a save then asks.
 
@@ -23789,12 +23790,17 @@ deletes reads it again and decides.
   transaction, so nothing that waited since before the sign-out reads, writes or deletes either. The list of what was
   not sent shows nothing there. A sign-in in that window opens the rest of the storage at once, and loads the page
   again for the databases, asking first where words would be lost. Until then nothing is stored there, and it says so.
+  Removing a computer or replacing the pairing in such a window changes nothing: it asks to load the window again
+  first, since what is stored could not go along.
   The claims on waiting replies stay open to it: they name a reply and nobody, and keep it from being sent twice.
 - **A switched-off computer is disconnected, and its threads and unsent work stay.** Only Remove on this device
   deletes them.
 - **A waiting reply carries the pinned key and the journal it was written for.** Anywhere else it stays as Not
   sent. On a pinned pairing, not knowing counts as a no, so a reply an older build kept without either is offered
-  too, unless the daemon's own id matches. Retry is for the computer the person looks at.
+  too, unless the daemon's own id matches. Retry is for the computer the person looks at. Where another journal took
+  the place of the one it was written for, at a plain address, its row says that, and where a Retry would go. A daemon
+  too old to name its journal cannot be told from another one of the same host name there: a reply that waited is
+  then Not sent, and says that rein has to be updated on it.
 - **A waiting reply asks one database for each attempt to send it.** A discard, or an answer, is written there too,
   so one of the two comes first, whichever windows they are in. A daemon without message ids also needs the reply
   to be claimed there, so only one window has it. The claim outlives a crash and a sign-out, and stays for as long
@@ -23803,7 +23809,10 @@ deletes reads it again and decides.
   Retry keeps the reply's id, so it asks as well. Where no database answers it, the copy that says the reply left
   has to do. Newer daemons answer a repeat with the first
   answer and need no claim of their own, but an earlier one counts, since they do not know what they took before
-  their update. Without IndexedDB only the stored copy is looked at, right before the send.
+  their update. Without IndexedDB only the stored copy is looked at, right before the send. A reply that ran out of
+  time while the browser refused to write its copy is noted there as stopped, so the next start does not send it.
+  To a daemon without message ids no reply goes by itself whose copy still says that it never left, since an older
+  build would send that once more: it is Not sent, and says that this device stores nothing.
 - **What a page keeps in memory only names its computer too** (`pageOwner.ts`): folders, diffs, menus, project
   lists, settings, import scans and the logs of agent updates. A machine key is no identity. `local` is also the
   key of the computer paired directly, and the next one paired takes it over without a reload, often with the
@@ -24028,11 +24037,16 @@ gives itself. That is made from the host's name. Two computers named alike had o
   computer there has too. What is offered is chosen entry by entry, and each stashed prompt on its own. The notice of a
   computer that refuses this device leaves them out as well. A pairing, and a computer that this
   one added or is, belong to the device, whoever is signed in: a box there takes over what is its own. But they are not
-  listed either, as a computer of the account that left can have had the same name. Words written after the sign-out are as before, and the computers of the account that left do not count for
+  listed either, as a computer of the account that left can have had the same name. For the next thread in a folder such a
+  box takes over nothing then. For that a sign-out notes the computers on the account's list that have the name of old
+  words, also those that were not reached from here, and they are remembered for as long as the words are here. Words written after the sign-out are as before, and the computers of the account that left do not count for
   them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
   the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
-  checked a computer for an account. A sign-in that is on its way or failed is no evidence either.
+  checked a computer for an account. A sign-in that is on its way or failed is no evidence either. A thread of the saved
+  list can open before the account is read. The session that is saved on this device says the day by then.
   rein-connect dates the arrival, and the words have this device's time, whose clock can be ahead: an hour is added.
+  A clock that was further ahead is noticed in two ways. A time that has not come yet counts as from before. And a
+  sign-out notes the newest time in what is there, all of which is from before it.
 - **Where a thread's words are is remembered with its computer**, not only with the way in, which another pairing takes
   over. A box that opened before its computer was known keeps its place. It is the first computer's that answers
   there, and no later one's.
@@ -24053,9 +24067,14 @@ it or takes it over like any other.
 
 ### Consequences
 
-- Old words from before a sign-out that are not offered stay unseen, also when the same person signs in again. Drafts
-  with their files, answers and forms go after 30 days. Stashed prompts and chips have no such limit and stay stored.
+- Old words from before a sign-out that are not offered stay unseen until the account that signed out last is back on
+  this device. The sign-out notes this device's row in that account, which stays the same and is never another
+  account's, and since when its words were its own. Once another account was here in between, or with an older build's
+  sign-out, they stay unseen. They carry no account, and an offer to whoever is there now would show them to another
+  person. Drafts with their files, answers and forms go after 30 days. Stashed prompts and chips have no such limit and stay stored.
   Chips alone do not say when they were written, and count as from before.
+- How far a clock was ahead while an older build ran is noted nowhere. If that build also made the sign-out, words
+  dated more than an hour too late count as from after it, once that time has come.
 - Only text can be offered. The files of an old draft stay with it until a box takes it over, or go when it is
   discarded.
 - **An earlier draft moved everything at once, in the background, into boxes that could be open.** That needed a journal

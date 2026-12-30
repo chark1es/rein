@@ -13,6 +13,7 @@ import {
   getSecret as getPlatformSecret,
   getSecretStrict as getPlatformSecretStrict,
   letGoOfSecret as letGoOfPlatformSecret,
+  peekSecret as peekPlatformSecret,
   readSecretFresh as readPlatformSecretFresh,
   setSecret as setPlatformSecret,
 } from "@/lib/platform/secrets";
@@ -30,6 +31,11 @@ export function getSecret(key: string): Promise<string | null> {
  */
 export function getSecretStrict(key: string): Promise<string | null> {
   return getPlatformSecretStrict(PREFIX + key);
+}
+
+/** One connect secret as this page has it (`peekSecret`). */
+export function peekSecret(key: string): string | null {
+  return peekPlatformSecret(PREFIX + key);
 }
 
 /** Reads one connect secret past this page's cache (`readSecretFresh`). */

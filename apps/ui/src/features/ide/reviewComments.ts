@@ -7,6 +7,8 @@ import {
   createKeptWork,
   type Elsewhere,
   onWorkForgotten,
+  onWorkOwner,
+  takesOver,
   type WorkOwner,
 } from "@/lib/store/cache/keptWork";
 import { mayHoldSecret } from "@/lib/store/cache/secretWork";
@@ -499,6 +501,14 @@ onWorkForgotten((how, which) => {
     for (const [id, [entry]] of [...leaving]) if (entry?.thread === thread) leaving.delete(id);
   }
   emit();
+});
+
+// The same daemon again after a sign-out, which deleted what was stored: every thread's
+// comments that this page still has are stored again, also without a view of it.
+onWorkOwner((owner) => {
+  for (const [thread, before] of [...owners]) {
+    if (takesOver(owner, before)) void restoreReviewComments(owner, parseThread(thread)[1]);
+  }
 });
 
 /**

@@ -3194,6 +3194,27 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     }
   });
 
+  it("stores an edit of another folder again after a sign-out, which nobody opened since", async () => {
+    try {
+      await edit("a.ts", "one\n", "mine\n");
+      for (const root of roots) act(() => root.unmount());
+      roots = [];
+      latest = null;
+      workspace.path = "/other";
+      await mount();
+      await settled();
+      await act(async () => forgetSavedThreads());
+      await settled();
+      expect(rows()).toEqual([]);
+      act(() => hello());
+      window.dispatchEvent(new Event("pagehide"));
+      await settled();
+      expect(rows()).toEqual([expect.stringContaining('"/work","a.ts"')]);
+    } finally {
+      workspace.path = "/work";
+    }
+  });
+
   it("names the folders of an older daemon the same after each of its hellos", () => {
     let owner = "once:first";
     setKeptHosts({

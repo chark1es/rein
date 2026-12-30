@@ -192,7 +192,7 @@ vi.mock("@/lib/store/appStore", () => ({
   openNewChat: vi.fn(),
   openAddProject: vi.fn(),
   closeNewThreadChooser: vi.fn(),
-  startIdsSupported: () => mock.startIds,
+  startIdsOn: () => mock.startIds,
   newStartId: () => `start-${++mock.startCounter}`,
 }));
 

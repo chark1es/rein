@@ -177,7 +177,7 @@ import {
   navigate,
   newStartId,
   pushToast,
-  startIdsSupported,
+  startIdsOn,
   startRunning,
   startThread,
   useApp,
@@ -1514,7 +1514,7 @@ export function NewThreadView() {
     }
     // Saved with the draft's slot before it is sent, so a lost answer is
     // asked for again under the same id instead of starting twice.
-    const pending: PendingDraftStart | null = startIdsSupported()
+    const pending: PendingDraftStart | null = startIdsOn(preset.machine ?? null)
       ? {
           ...start,
           startId: newStartId(),

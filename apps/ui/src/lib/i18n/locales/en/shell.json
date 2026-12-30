@@ -745,6 +745,9 @@
       "title": "This device can’t store unsent replies.",
       "description": "They wait for the connection only while rein stays open."
     },
+    "tooOldForRepeat": "rein on {{host}} is too old to say whether this arrived. Look at the thread before you send it again. With a newer rein there, it is settled by itself.",
+    "tooOldToName": "rein on {{host}} is too old to say which computer it is, so this did not go by itself. Update rein there, or send it again if it is the right one.",
+    "otherComputer": "You wrote it for another computer that was at this address before. Sending it again sends it to the one that is here now.",
     "unread": {
       "title": "A message kept on this device can’t be read.",
       "behind": "It stays here, and rein tries to read it again the next time it opens. What was waiting after it in the same thread was not sent, so nothing goes out of order: Retry sends it.",
@@ -926,6 +929,10 @@
     "side": "Side chat message",
     "form": "Typed in a form",
     "discard": "Discard"
+  },
+  "leftOver": {
+    "title": "Reload this window first",
+    "description": "You signed out in another window after this one was loaded, so nothing was changed. Reload it, then try again."
   },
   "unreadable": {
     "line_one": "{{count, number}} conversation could not be read",

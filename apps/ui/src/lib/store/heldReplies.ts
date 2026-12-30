@@ -214,8 +214,19 @@ function writeList(store: HeldReplyStorage, key: string, list: readonly unknown[
 export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply): boolean {
   try {
     const store = openStorage();
-    store?.setItem(recordKey(host, threadId, reply.clientMessageId), JSON.stringify(reply));
-    if (store) noteInList(store, threadKey(host, threadId), reply);
+    if (!store) return true;
+    const key = recordKey(host, threadId, reply.clientMessageId);
+    try {
+      store.setItem(key, JSON.stringify(reply));
+    } catch (error) {
+      // A full storage takes what is no longer than before: that it left is what counts.
+      const there = readKey(store, key);
+      if (!reply.maybeSent || !isHeldReply(there)) throw error;
+      const { sentTo: _run, ...kept } = there;
+      const { maybeSent, maybeSentUnkeyed, status } = reply;
+      store.setItem(key, JSON.stringify({ ...kept, maybeSent, maybeSentUnkeyed, status }));
+    }
+    noteInList(store, threadKey(host, threadId), reply);
     return true;
   } catch {
     return false;

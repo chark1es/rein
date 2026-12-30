@@ -9,7 +9,8 @@ const accountTeardowns = new Set<() => void>();
  * A teardown ends what this tab holds in memory, and nothing else. Another tab
  * may have signed the device out before, and what is stored is the next
  * account's then: whatever is stored for an account is forgotten in one place,
- * `forgetAccountHere` in `remoteStore.ts`, which asks whose it is (ADR-321).
+ * `forgetAccountHere` in `remoteStore.ts`, which asks whose it is (ADR-321). One that
+ * notes something for afterwards (`lib/oldHosts.ts`) asks that itself.
  */
 export function onAccountTeardown(teardown: () => void): () => void {
   accountTeardowns.add(teardown);

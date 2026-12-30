@@ -29,6 +29,7 @@ import { clearActiveRemote, readActiveRemote } from "@/features/remote/active";
 import { directComputerInUse, forgetDirectPairing, hasStoredSecurity } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { withBase } from "@/lib/router";
+import { isLeftOver } from "@/lib/store/cache/instance";
 import { LinkError } from "./pairingUrl";
 import { deleteSecret, peekSecret, setSecret } from "./secrets";
 
@@ -330,6 +331,8 @@ export async function acceptDaemonLink(
   offer: DaemonLinkOffer,
   reload: () => void = restartOnInbox,
 ): Promise<void> {
+  // What is stored of the pairing that gives way could not go with it (ADR-321).
+  if (isLeftOver()) throw new Error(i18n.t("shell:leftOver.description"));
   await saveBrowserDaemon(offer.daemon, offer.token);
   await forgetDirectPairing();
   clearActiveRemote();

@@ -246,7 +246,8 @@ function dropOldStart(key: string, now: number): boolean {
 /**
  * Forgets every computer that was not heard from for a month and has no words here,
  * with the choices kept for it: a folder is no words. One that is only known by its
- * words, or by such a choice, is noted from now on, so its month begins.
+ * words, or by such a choice, is noted from now on, so its month begins. One that has the
+ * name an older build kept words under stays with them, as they can be its own.
  */
 export function sweepKeptComputers(now = Date.now()): void {
   const all = read();
@@ -255,6 +256,11 @@ export function sweepKeptComputers(now = Date.now()): void {
     .filter(({ key }) => !dropOldStart(key, now))
     .map((entry) => ({ ...entry, ...splitHost(entry.host) }));
   const words = new Set(entries.filter(({ scope }) => scope !== "host").map(({ owner }) => owner));
+  const old = new Set(
+    entries
+      .filter(({ scope, owner }) => scope !== "host" && owner === null)
+      .map(({ host }) => host),
+  );
   for (const { host, owner } of entries) {
     if (owner === null || next[owner] || ownersOf(owner).length > 0) continue;
     const proofs = /^(machine:|paired:|ssh:|wsl:|own$)/.test(owner) ? [owner] : [];
@@ -262,7 +268,10 @@ export function sweepKeptComputers(now = Date.now()): void {
   }
   const gone = new Set(
     Object.keys(next).filter(
-      (owner) => now - (next[owner]?.at ?? now) >= KEEP_MS && !words.has(owner),
+      (owner) =>
+        now - (next[owner]?.at ?? now) >= KEEP_MS &&
+        !words.has(owner) &&
+        next[owner]?.hosts.some((host) => old.has(host)) !== true,
     ),
   );
   for (const owner of gone) delete next[owner];

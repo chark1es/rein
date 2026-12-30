@@ -34,7 +34,7 @@ import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import { setSecret } from "@/lib/platform/secrets";
 import { forgetBehind, replaceRoute } from "@/lib/router";
 import { navigate } from "@/lib/store/appStore";
-import { leaveReplacedPairing } from "@/lib/store/cache/instance";
+import { isLeftOver, leaveReplacedPairing } from "@/lib/store/cache/instance";
 import { formatShortCode, isCompleteShortCode } from "./pairingScopes";
 import { pairByCode, pairMachine, parseConnectPairing, restartOnOwnWayIn } from "./remoteStore";
 
@@ -164,9 +164,13 @@ export async function adoptDaemon(daemon: string, token: string): Promise<void> 
  * the account vouches for its computer (ADR-097), else on the code check
  * (`/pairing`) or an error in the remote store; a direct pairing and a
  * daemon URL restart the app on home with that computer. Throws a worded
- * error for a daemon URL that does not parse, or a pairing in demo mode.
+ * error for a daemon URL that does not parse, or a pairing in demo mode or in a
+ * window left over from a session that ended in another one.
  */
 export async function applyAddInput(input: AddInput): Promise<void> {
+  // The pairing it replaces could not take what is stored of it along (ADR-321).
+  const replacesPairing = input.kind === "direct" || input.kind === "daemon";
+  if (replacesPairing && isLeftOver()) throw new Error(i18n.t("shell:leftOver.description"));
   switch (input.kind) {
     case "connect":
       if (await pairMachine(input.raw)) handOffHome();

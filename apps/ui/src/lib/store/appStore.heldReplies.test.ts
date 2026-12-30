@@ -156,6 +156,13 @@ function keep(reply: Record<string, unknown> = {}): void {
   );
 }
 
+/** An earlier build claimed it and sent it, and its copy could not say so. */
+async function leftUnmarked(): Promise<void> {
+  await openWindow();
+  const { mayReplyGo } = await import("./cache/keptWork");
+  expect(await mayReplyGo("c_1", true)).toBe("mine");
+}
+
 let idb: FakeIndexedDb;
 
 beforeEach(() => {
@@ -216,10 +223,33 @@ describe("the computer a waiting reply is for", () => {
     other.connect("jrn_b");
     await settled();
     expect(other.sent()).toEqual([]);
-    expect(other.rows()).toMatchObject([{ text: "still to send", unsent: true }]);
+    const written = expect.stringContaining("another computer");
+    expect(other.rows()).toMatchObject([{ text: "still to send", unsent: true, why: written }]);
+    // It says so after a restart as well, and not where its own computer answers again.
+    const later = await openWindow();
+    expect(later.rows()).toMatchObject([{ unsent: true, why: undefined }]);
+    later.connect("jrn_b");
+    expect(later.rows()).toMatchObject([{ unsent: true, why: written }]);
+    const back = await openWindow();
+    back.connect("jrn_a");
+    expect(back.rows()).toMatchObject([{ unsent: true, why: undefined }]);
     // The person's own Retry is for the computer they are on.
     other.app.retryUnsentMessage("t_1", other.rows()[0]?.id ?? "");
     await vi.waitFor(() => expect(other.sent()).toEqual(["still to send"]));
+  });
+
+  it("is not taken for the same one where the daemon is too old to say which it is", async () => {
+    fake.pinned.current = null;
+    keep({ identity: { target: null, hostKey: null } });
+    const page = await openWindow();
+    page.connect(null);
+    await settled();
+    expect(page.sent()).toEqual([]);
+    expect(page.rows()).toMatchObject([
+      { unsent: true, uncertain: false, why: expect.stringContaining("Update rein there") },
+    ]);
+    page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
   });
 
   it("is not guessed for a reply an older build kept without it", async () => {
@@ -229,6 +259,30 @@ describe("the computer a waiting reply is for", () => {
     await settled();
     expect(page.sent()).toEqual([]);
     expect(page.rows()).toMatchObject([{ text: "still to send", unsent: true, uncertain: false }]);
+  });
+});
+
+describe("a reply that ran out of time while the browser stored nothing", () => {
+  it("does not go by itself after a restart, and goes once on Retry", async () => {
+    keep({ since: Date.now() - 119_800 });
+    const before = await openWindow();
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    await vi.waitFor(() => expect(before.rows()).toMatchObject([{ unsent: true }]));
+    await settled();
+    vi.restoreAllMocks();
+    // Its copy could not be changed.
+    expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toContain('"status":"waiting"');
+
+    const after = await openWindow();
+    after.connect("jrn_a");
+    await vi.waitFor(() =>
+      expect(after.rows()).toMatchObject([{ unsent: true, uncertain: false }]),
+    );
+    expect(after.sent()).toEqual([]);
+    after.app.retryUnsentMessage("t_1", after.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(after.sent()).toEqual(["still to send"]));
   });
 });
 
@@ -274,13 +328,7 @@ describe("a daemon that takes a repeat as a second message", () => {
 
   it("gets nothing again after a crash, though the reply could not be marked as sent", async () => {
     keep();
-    fake.daemon.answer = () => new Promise(() => undefined);
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
-    const before = await openWindow();
-    before.connect("jrn_a");
-    await vi.waitFor(() => expect(before.sent()).toHaveLength(1));
+    await leftUnmarked();
     // The app dies; its stored copy still says that the reply waits.
     vi.restoreAllMocks();
     expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toContain('"maybeSent":false');
@@ -293,13 +341,7 @@ describe("a daemon that takes a repeat as a second message", () => {
 
   it("counts as having the reply after its update, too", async () => {
     keep();
-    fake.daemon.answer = () => new Promise(() => undefined);
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
-    const before = await openWindow();
-    before.connect("jrn_a");
-    await vi.waitFor(() => expect(before.sent()).toHaveLength(1));
+    await leftUnmarked();
     vi.restoreAllMocks();
     // The app died, and the daemon was updated: it knows repeats from now on,
     // but not what it took before.
@@ -313,13 +355,7 @@ describe("a daemon that takes a repeat as a second message", () => {
 
   it("counts as having it also after a sign-out in another window", async () => {
     keep();
-    fake.daemon.answer = () => new Promise(() => undefined);
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
-    const before = await openWindow();
-    before.connect("jrn_a");
-    await vi.waitFor(() => expect(before.sent()).toHaveLength(1));
+    await leftUnmarked();
     vi.restoreAllMocks();
     await openWindow();
     const { forgetSavedThreads } = await import("./cache/instance");
@@ -422,6 +458,42 @@ describe("a daemon that takes a repeat as a second message", () => {
     await settled();
     expect(next.rows()).toMatchObject([{ unsent: true }]);
     expect(next.sent()).toEqual([]);
+  });
+
+  it("gets no reply by itself whose copy would still say that it never left", async () => {
+    keep();
+    const page = await openWindow();
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    page.connect("jrn_a");
+    // An older build reads nothing but that copy, and would send it again.
+    await vi.waitFor(() =>
+      expect(page.rows()).toMatchObject([{ unsent: true, why: expect.stringContaining("store") }]),
+    );
+    expect(page.sent()).toEqual([]);
+    page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
+  });
+
+  it("gets a reply whose copy could be marked in a storage that is full", async () => {
+    keep();
+    fake.daemon.answer = () => new Promise(() => undefined);
+    const page = await openWindow();
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (value.length > (this.getItem(key)?.length ?? 0)) {
+        throw new DOMException("full", "QuotaExceededError");
+      }
+      setItem.call(this, key, value);
+    });
+    page.connect("jrn_a");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
+    expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toContain('"maybeSentUnkeyed":true');
   });
 
   it("does not get a reply that another window's Retry settled while this one could not read it", async () => {
