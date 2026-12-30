@@ -4294,7 +4294,18 @@ setKeptHosts({
 });
 
 setImageHost(imageHostOf);
-setKeptDataTarget((key) => cacheTargetFor(key) ?? key);
+/** Where each computer's data was last found to be kept. */
+const keptTargets = new Map<MachineKey, string>();
+setKeptDataTarget((key) => {
+  try {
+    const target = cacheTargetFor(key) ?? key;
+    keptTargets.set(key, target);
+    return target;
+  } catch {
+    // Storage does not say which computer is in use: as it was before.
+    return keptTargets.get(key) ?? key;
+  }
+});
 setKnownComputers(() =>
   Object.values(getState().machines).flatMap(({ key, name }) => {
     const target = cacheTargetFor(key);

@@ -365,6 +365,7 @@ describe("the breakdown", () => {
 describe("Resume now", () => {
   it("resumes nothing with a press from before the turn was to go on as another", async () => {
     render(<AutoResumeCards />);
+    await act(() => loadResets());
     const resume = await screen.findByRole("button", { name: "Resume now" });
     mock.asked.length = 0;
     fireEvent.keyDown(resume, { key: " " });

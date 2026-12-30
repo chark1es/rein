@@ -258,8 +258,12 @@ describe("shortcuts in the hosted web app (ADR-098)", () => {
     __TAURI_INTERNALS__: { invoke: () => Promise.resolve(null), transformCallback: () => 0 },
   };
   function storage(saved: string | null = null) {
+    let held = saved;
+    const setItem = (_key: string, text: string) => {
+      held = text;
+    };
     return {
-      localStorage: { getItem: () => saved, setItem: () => undefined },
+      localStorage: { getItem: () => held, setItem },
       location: { origin: "https://relay.example", protocol: "https:" },
     };
   }

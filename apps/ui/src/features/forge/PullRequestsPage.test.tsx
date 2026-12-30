@@ -2899,6 +2899,7 @@ describe("acting only on what was read", () => {
     expect(await screen.findByText("second")).toBeTruthy();
 
     // Read again without another base, the files are not.
+    tab(/Conversation/);
     await readHeader();
     expect(requestsOfType("forge_get_pr_diff")).toBe(2);
     expect(button("Approve").disabled).toBe(false);
