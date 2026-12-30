@@ -1750,6 +1750,92 @@ pub enum JournalError {
     Migration(String),
 }
 
+/// The row key alone cannot establish whose message is in the payload.
+pub(crate) fn belongs_to(event: &Event, id: &ThreadId) -> bool {
+    match event {
+        Event::ThreadUpserted(summary) => &summary.thread_id == id,
+        Event::HarnessSwitched { thread_id, .. }
+        | Event::ThreadMoved { thread_id, .. }
+        | Event::TurnStarted { thread_id, .. }
+        | Event::MessageDelta { thread_id, .. }
+        | Event::ItemCompleted { thread_id, .. }
+        | Event::ToolCall { thread_id, .. }
+        | Event::Plan { thread_id, .. }
+        | Event::ApprovalRequested { thread_id, .. }
+        | Event::ApprovalResolved { thread_id, .. }
+        | Event::GuestRequested { thread_id, .. }
+        | Event::GuestRequestResolved { thread_id, .. }
+        | Event::TurnCompleted { thread_id, .. }
+        | Event::ThreadRewound { thread_id, .. }
+        | Event::RewindFellBack { thread_id, .. }
+        | Event::AgentStateChanged { thread_id, .. }
+        | Event::UsageLimitHit { thread_id, .. }
+        | Event::SystemNotice { thread_id, .. }
+        | Event::Error {
+            thread_id: Some(thread_id),
+            ..
+        }
+        | Event::MemoryChanged {
+            thread_id: Some(thread_id),
+            ..
+        }
+        | Event::SubagentSpawned {
+            parent_thread_id: thread_id,
+            ..
+        }
+        | Event::SubagentUpdated {
+            parent_thread_id: thread_id,
+            ..
+        }
+        | Event::SubagentFinished {
+            parent_thread_id: thread_id,
+            ..
+        }
+        | Event::NativeSubagentUpdated { thread_id, .. }
+        | Event::CompactionRecorded { thread_id, .. }
+        | Event::CompactionUpdated { thread_id, .. }
+        | Event::SecretRequested { thread_id, .. }
+        | Event::SecretRequestResolved { thread_id, .. } => thread_id == id,
+        _ => true,
+    }
+}
+
+fn owned_event(json: &str, id: &ThreadId) -> Result<Event, JournalError> {
+    let event = serde_json::from_str(json)?;
+    if !belongs_to(&event, id) {
+        return Err(JournalError::Serialisation(serde::de::Error::custom(
+            "saved event belongs to another thread",
+        )));
+    }
+    Ok(event)
+}
+
+// Unlike a local history fold, global replay may skip a bad row. Never
+// send its contents under either identity. Keep query failures visible.
+fn replay_events(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<WireEvent>, JournalError> {
+    let mut events = Vec::with_capacity(rows.len());
+    for row in rows {
+        let seq = row.try_get::<i64, _>("seq")? as u64;
+        let decode = || -> Result<WireEvent, JournalError> {
+            let thread_id = ThreadId::new(row.try_get::<String, _>("thread_id")?);
+            let event = owned_event(row.try_get("event_json")?, &thread_id)?;
+            Ok(WireEvent {
+                seq,
+                thread_id,
+                event,
+            })
+        };
+        match decode() {
+            Ok(event) => events.push(event),
+            Err(error) if error.is_damaged_row() => {
+                tracing::warn!(seq, "skipping a damaged journal event during replay");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(events)
+}
+
 /// The ids of the compaction records `events` (oldest first) last show
 /// running: each record's latest version decides.
 pub(crate) fn running_compactions<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<String> {
@@ -2536,6 +2622,7 @@ pub trait Journal: Send + Sync {
             .into_iter()
             .filter(|entry| before.is_none_or(|before| entry.seq < before))
             .filter(|entry| scope.is_none_or(|ids| ids.contains(&entry.thread_id)))
+            .filter(|entry| belongs_to(&entry.event, &entry.thread_id))
             .filter_map(|entry| match entry.event {
                 Event::ItemCompleted {
                     turn_id,
@@ -5049,7 +5136,7 @@ impl Journal for SqliteJournal {
             events.push(WireEvent {
                 seq: row.seq,
                 thread_id: thread_id.clone(),
-                event: serde_json::from_str(&event_json)?,
+                event: owned_event(&event_json, thread_id)?,
             });
         }
         Ok(TranscriptPage {
@@ -5448,7 +5535,7 @@ impl Journal for SqliteJournal {
             events.push(WireEvent {
                 seq: seq as u64,
                 thread_id: thread_id.clone(),
-                event: serde_json::from_str(&event_json)?,
+                event: owned_event(&event_json, thread_id)?,
             });
         }
         Ok(events)
@@ -5502,7 +5589,7 @@ impl Journal for SqliteJournal {
             events.push(WireEvent {
                 seq: seq as u64,
                 thread_id: thread_id.clone(),
-                event: serde_json::from_str(&event_json)?,
+                event: owned_event(&event_json, thread_id)?,
             });
         }
         Ok(events)
@@ -5528,7 +5615,7 @@ impl Journal for SqliteJournal {
         .await?;
         for row in rows {
             let event_json: String = row.try_get("event_json")?;
-            let event: Event = serde_json::from_str(&event_json)?;
+            let event = owned_event(&event_json, thread_id)?;
             if let Some(app) = mcp_app_of(event, tool_call_id) {
                 return Ok(Some(app));
             }
@@ -5560,7 +5647,7 @@ impl Journal for SqliteJournal {
             events.push(WireEvent {
                 seq: row.seq,
                 thread_id: thread_id.clone(),
-                event: serde_json::from_str(&event_json)?,
+                event: owned_event(&event_json, thread_id)?,
             });
         }
         // A test's append lands where the old two-statement pager would probe
@@ -5604,7 +5691,7 @@ impl Journal for SqliteJournal {
             events.push(WireEvent {
                 seq: row.seq,
                 thread_id: thread_id.clone(),
-                event: serde_json::from_str(&event_json)?,
+                event: owned_event(&event_json, thread_id)?,
             });
         }
         Ok(TranscriptPage {
@@ -5623,18 +5710,7 @@ impl Journal for SqliteJournal {
         .fetch_all(&self.reader)
         .await?;
 
-        let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            let seq: i64 = row.try_get("seq")?;
-            let thread_id: String = row.try_get("thread_id")?;
-            let event_json: String = row.try_get("event_json")?;
-            events.push(WireEvent {
-                seq: seq as u64,
-                thread_id: ThreadId::new(thread_id),
-                event: serde_json::from_str(&event_json)?,
-            });
-        }
-        Ok(events)
+        replay_events(rows)
     }
 
     async fn head(&self) -> Result<u64, JournalError> {
@@ -5724,46 +5800,49 @@ impl Journal for SqliteJournal {
         limit: usize,
         followed: Option<FollowedThreads<'_>>,
     ) -> Result<Vec<WireEvent>, JournalError> {
-        let rows = match followed {
-            None => {
-                sqlx::query(
-                    "SELECT seq, thread_id, event_json FROM daemon_wire_events
+        let mut after = after;
+        loop {
+            let rows = match followed {
+                None => {
+                    sqlx::query(
+                        "SELECT seq, thread_id, event_json FROM daemon_wire_events
                       WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
-                )
-                .bind(after as i64)
-                .bind(through as i64)
-                .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-                .fetch_all(&self.reader)
-                .await?
-            }
-            Some(followed) => {
-                let sql = format!(
-                    "SELECT seq, thread_id, event_json FROM daemon_wire_with_headers
-                      WHERE seq > ? AND seq <= ? AND {}
-                      ORDER BY seq ASC LIMIT ?",
-                    followed_rows_sql()
-                );
-                sqlx::query(&sql)
+                    )
                     .bind(after as i64)
                     .bind(through as i64)
-                    .bind(followed_json(&followed))
                     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
                     .fetch_all(&self.reader)
                     .await?
+                }
+                Some(followed) => {
+                    let sql = format!(
+                        "SELECT seq, thread_id, event_json FROM daemon_wire_with_headers
+                      WHERE seq > ? AND seq <= ? AND {}
+                      ORDER BY seq ASC LIMIT ?",
+                        followed_rows_sql()
+                    );
+                    sqlx::query(&sql)
+                        .bind(after as i64)
+                        .bind(through as i64)
+                        .bind(followed_json(&followed))
+                        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+                        .fetch_all(&self.reader)
+                        .await?
+                }
+            };
+            // A full page can contain only unreadable rows. An empty
+            // reply means end of replay to the subscriber, so keep going.
+            let Some(last) = rows.last() else {
+                return Ok(Vec::new());
+            };
+            let next = last.try_get::<i64, _>("seq")? as u64;
+            let full = rows.len() == limit;
+            let events = replay_events(rows)?;
+            if !events.is_empty() || !full {
+                return Ok(events);
             }
-        };
-        let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            let seq: i64 = row.try_get("seq")?;
-            let thread_id: String = row.try_get("thread_id")?;
-            let event_json: String = row.try_get("event_json")?;
-            events.push(WireEvent {
-                seq: seq as u64,
-                thread_id: ThreadId::new(thread_id),
-                event: serde_json::from_str(&event_json)?,
-            });
+            after = next;
         }
-        Ok(events)
     }
 
     async fn begin_boot(&self, id: &str) -> Result<(), JournalError> {
@@ -5836,6 +5915,7 @@ impl Journal for SqliteJournal {
                AND json_extract(event_json, '$.item.item_id') = ?
                AND thread_id = ?
                AND json_extract(event_json, '$.item.kind') = 'message'
+               AND json_extract(event_json, '$.thread_id') = thread_id
              ORDER BY seq
              LIMIT 1",
         )
@@ -6036,7 +6116,7 @@ impl Journal for SqliteJournal {
             let recorded_at = DateTime::parse_from_rfc3339(&recorded_at)
                 .map(|value| value.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            let event: Event = serde_json::from_str(&event_json)?;
+            let event = owned_event(&event_json, thread_id)?;
             match event {
                 Event::TurnStarted {
                     turn_id,
@@ -6658,6 +6738,7 @@ impl Journal for SqliteJournal {
                AND json_extract(event_json, '$.item.kind') = 'message'
                AND seq < ?
                AND (? IS NULL OR thread_id IN (SELECT value FROM json_each(?)))
+               AND json_extract(event_json, '$.thread_id') = thread_id
              ORDER BY seq DESC
              LIMIT ?",
         )
@@ -10706,7 +10787,10 @@ mod tests {
             .await
             .unwrap();
         let second = journal
-            .append_wire(&two.thread_id, &[Event::ThreadUpserted(summary())])
+            .append_wire(
+                &two.thread_id,
+                &[summary_for(two.thread_id.as_str(), "second")],
+            )
             .await
             .unwrap();
         assert_eq!(first, vec![1]);
@@ -11259,7 +11343,10 @@ mod tests {
             .await
             .unwrap();
         journal
-            .append_wire(&two.thread_id, &[Event::ThreadUpserted(summary())])
+            .append_wire(
+                &two.thread_id,
+                &[summary_for(two.thread_id.as_str(), "second")],
+            )
             .await
             .unwrap();
 
@@ -11303,6 +11390,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_and_replay_skip_foreign_events_before_their_limits() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let owner = ThreadId::new("owner");
+        let other = ThreadId::new("other");
+        journal
+            .append_wire(&owner, &long_turn(&owner, 1, 0, "first")[..1])
+            .await
+            .unwrap();
+        journal
+            .append_wire(&owner, &long_turn(&other, 2, 0, "foreign")[..1])
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO daemon_wire_events(thread_id,event_json,recorded_at) VALUES ('owner','{}','now')")
+            .execute(&journal.pool).await.unwrap();
+        journal
+            .append_wire(&owner, &[delta("owner", "later")])
+            .await
+            .unwrap();
+        let scope = HashSet::from([owner.clone()]);
+        let messages = journal
+            .messages_before(None, 1, Some(&scope))
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "question 1");
+        assert!(journal.read_wire_since(&owner, 0).await.is_err());
+        let events = journal.read_wire_since_global(0).await.unwrap();
+        assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 4]);
+        let page = journal.read_wire_global_page(1, 4, 1, None).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].seq, 4);
+    }
+
+    #[tokio::test]
     async fn global_replay_spans_threads_in_sequence_order() {
         let journal = SqliteJournal::in_memory().await.unwrap();
         let one = meta("th_one");
@@ -11316,7 +11437,10 @@ mod tests {
             .await
             .unwrap();
         journal
-            .append_wire(&two.thread_id, &[Event::ThreadUpserted(summary())])
+            .append_wire(
+                &two.thread_id,
+                &[summary_for(two.thread_id.as_str(), "second")],
+            )
             .await
             .unwrap();
 
@@ -11515,7 +11639,7 @@ mod tests {
             path: "/tmp/session-1.jsonl".into(),
             imported_at: Utc::now(),
         };
-        let wire = vec![Event::ThreadUpserted(summary())];
+        let wire = vec![summary_for(imported_meta.thread_id.as_str(), "imported")];
 
         let first = journal
             .commit_thread_import(&claim, &imported_meta, &[], &wire)
@@ -11590,7 +11714,7 @@ mod tests {
             imported_at: Utc::now(),
         };
         // A wire event that cannot be written rolls the claim back with it.
-        let wire = vec![Event::ThreadUpserted(summary())];
+        let wire = vec![summary_for(imported_meta.thread_id.as_str(), "imported")];
         sqlx::query("CREATE TRIGGER fail_wire BEFORE INSERT ON daemon_wire_events BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
             .execute(&journal.pool)
             .await
@@ -11825,11 +11949,11 @@ mod tests {
     ) -> ThreadId {
         let thread_id = ThreadId::new(id);
         journal.upsert_thread(&meta(id)).await.unwrap();
-        let mut events = vec![Event::ThreadUpserted(summary())];
+        let mut events = vec![summary_for(thread_id.as_str(), "entry")];
         for index in 0..transcript {
             events.push(page_event(&thread_id, index, text_bytes));
-            events.push(Event::ThreadUpserted(summary()));
-            events.push(Event::ThreadUpserted(summary()));
+            events.push(summary_for(thread_id.as_str(), "entry"));
+            events.push(summary_for(thread_id.as_str(), "entry"));
         }
         journal.append_wire(&thread_id, &events).await.unwrap();
         thread_id
@@ -11925,8 +12049,8 @@ mod tests {
             .append_wire(
                 &thread_id,
                 &[
-                    Event::ThreadUpserted(summary()),
-                    Event::ThreadUpserted(summary()),
+                    summary_for(thread_id.as_str(), "entry"),
+                    summary_for(thread_id.as_str(), "entry"),
                 ],
             )
             .await

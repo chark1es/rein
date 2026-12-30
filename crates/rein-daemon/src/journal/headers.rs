@@ -236,7 +236,7 @@ impl SqliteJournal {
             turn_id,
             at,
             ..
-        } = serde_json::from_str(body)?
+        } = super::owned_event(body, thread)?
         else {
             return Ok((None, removed));
         };

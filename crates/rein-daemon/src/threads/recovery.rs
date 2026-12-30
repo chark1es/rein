@@ -106,56 +106,6 @@ fn failure(error: impl std::fmt::Display) -> ManagerError {
     )
 }
 
-/// The row key alone cannot establish whose message is in the payload.
-fn belongs_to(event: &Event, id: &ThreadId) -> bool {
-    match event {
-        Event::ThreadUpserted(summary) => &summary.thread_id == id,
-        Event::HarnessSwitched { thread_id, .. }
-        | Event::ThreadMoved { thread_id, .. }
-        | Event::TurnStarted { thread_id, .. }
-        | Event::MessageDelta { thread_id, .. }
-        | Event::ItemCompleted { thread_id, .. }
-        | Event::ToolCall { thread_id, .. }
-        | Event::Plan { thread_id, .. }
-        | Event::ApprovalRequested { thread_id, .. }
-        | Event::ApprovalResolved { thread_id, .. }
-        | Event::GuestRequested { thread_id, .. }
-        | Event::GuestRequestResolved { thread_id, .. }
-        | Event::TurnCompleted { thread_id, .. }
-        | Event::ThreadRewound { thread_id, .. }
-        | Event::RewindFellBack { thread_id, .. }
-        | Event::AgentStateChanged { thread_id, .. }
-        | Event::UsageLimitHit { thread_id, .. }
-        | Event::SystemNotice { thread_id, .. }
-        | Event::Error {
-            thread_id: Some(thread_id),
-            ..
-        }
-        | Event::MemoryChanged {
-            thread_id: Some(thread_id),
-            ..
-        }
-        | Event::SubagentSpawned {
-            parent_thread_id: thread_id,
-            ..
-        }
-        | Event::SubagentUpdated {
-            parent_thread_id: thread_id,
-            ..
-        }
-        | Event::SubagentFinished {
-            parent_thread_id: thread_id,
-            ..
-        }
-        | Event::NativeSubagentUpdated { thread_id, .. }
-        | Event::CompactionRecorded { thread_id, .. }
-        | Event::CompactionUpdated { thread_id, .. }
-        | Event::SecretRequested { thread_id, .. }
-        | Event::SecretRequestResolved { thread_id, .. } => thread_id == id,
-        _ => true,
-    }
-}
-
 fn reason(row: &crate::journal::QuarantinedThread) -> (&'static str, &'static str) {
     if row.lifecycle_error {
         (
@@ -399,7 +349,9 @@ impl ThreadManager {
             next_seq = seq;
             bytes += size;
             match raw.and_then(|raw| serde_json::from_str::<Event>(raw).ok()) {
-                Some(event) if belongs_to(&event, id) => events.push(SeqEvent { seq, event }),
+                Some(event) if crate::journal::belongs_to(&event, id) => {
+                    events.push(SeqEvent { seq, event })
+                }
                 _ => missing.push(seq),
             }
         }
@@ -447,7 +399,7 @@ impl ThreadManager {
             if page
                 .events
                 .iter()
-                .any(|wire| &wire.thread_id != id || !belongs_to(&wire.event, id))
+                .any(|wire| &wire.thread_id != id || !crate::journal::belongs_to(&wire.event, id))
             {
                 return Err(failure("event owner does not match this conversation"));
             }
