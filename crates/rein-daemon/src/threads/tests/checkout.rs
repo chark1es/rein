@@ -186,6 +186,43 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn stop_while_waiting_for_the_folder_leaves_the_worktree_removed() {
+    let fixture = Fixture::new().await;
+    fixture.clear();
+    let manager = &fixture.manager;
+    let handle = manager.inner.handle(&fixture.thread_id).await.unwrap();
+    let (generation, turn) = {
+        let mut record = handle.lock().await;
+        if let Some(previous) = record.session.generation() {
+            drop(record.detach_session(previous));
+        }
+        let generation = record.next_session_gen();
+        record.session = SessionSlot::Starting(generation);
+        let turn = record.begin_turn(
+            manager.now(),
+            UserInput {
+                text: "go on".into(),
+                attachments: Vec::new(),
+            },
+        );
+        (generation, turn)
+    };
+    let folder = fixture.creator.hold_folder(&fixture.path).await;
+    let mut ready = std::pin::pin!(manager.inner.worktree_ready(&handle, generation));
+    tokio::select! {
+        biased;
+        _ = &mut ready => panic!("the folder is held"),
+        _ = std::future::ready(()) => {}
+    }
+    // Stop after the startup captured its dispatch, before it gets the folder.
+    assert!(matches!(turn.stop(), StopOutcome::StoppedBeforeSend));
+    drop(folder);
+    ready.await;
+    assert!(!fixture.path.exists());
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_message_brings_a_removed_worktree_back() {
     let mut fixture = Fixture::new().await;
     let told = Arc::new(std::sync::Mutex::new(Vec::new()));

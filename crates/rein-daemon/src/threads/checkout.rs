@@ -244,13 +244,10 @@ impl ThreadManager {
         choice: RestoreChoice,
     ) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let (target, person_started) = {
+        let target = {
             let record = handle.lock().await;
             record.check_move_open()?;
-            (
-                Target::of(&record.meta),
-                record.meta.parent_thread_id.is_none(),
-            )
+            Target::of(&record.meta)
         };
         let (Some(creator), Some(target)) = (self.inner.worktrees.get(), target) else {
             return Err(ManagerError::InvalidRequest(
@@ -262,14 +259,7 @@ impl ThreadManager {
             .await
             .map_err(ManagerError::Conflict)?;
         self.inner
-            .bring_worktree_back(
-                creator,
-                folder,
-                &handle,
-                &target.path,
-                choice,
-                person_started,
-            )
+            .bring_worktree_back(creator, folder, &handle, &target.path, choice, None)
             .await
             .map_err(|error| {
                 let (message, hint) = error.explain();
@@ -612,7 +602,7 @@ impl Inner {
         handle: &ThreadHandle,
         generation: u64,
     ) -> bool {
-        let (creator, path, target, turn, person_started) = {
+        let (creator, path, target, turn) = {
             let mut record = handle.lock().await;
             // A busy folder sends us back here. Never retry an abandoned
             // start, even when there is no checkout to wait for.
@@ -639,7 +629,6 @@ impl Inner {
                 std::path::PathBuf::from(&record.meta.workspace_path),
                 Target::of(&record.meta),
                 Arc::clone(turn),
-                record.meta.parent_thread_id.is_none() && turn.grant().is_none(),
             )
         };
         let folder = match creator.hold_for_start(&path).await {
@@ -704,7 +693,7 @@ impl Inner {
                 handle,
                 &path,
                 RestoreChoice::default(),
-                person_started,
+                Some((generation, &turn)),
             )
             .await
         else {
@@ -795,7 +784,7 @@ impl Inner {
     }
 
     /// Restores the thread's worktree at `path` unless it is there, and tells
-    /// whoever has to know. `person_started` threads run the project's worktree
+    /// whoever has to know. Threads a person started run the project's worktree
     /// setup again: what it installed went with the folder (ADR-147). As for a new
     /// thread, the checkout is the thread's before that, and one that was cut short
     /// is not run again. A stranger's code comes back without either (ADR-266).
@@ -806,13 +795,18 @@ impl Inner {
         handle: &ThreadHandle,
         path: &Path,
         choice: RestoreChoice,
-        person_started: bool,
+        start: Option<(u64, &Arc<TurnDispatch>)>,
     ) -> Result<(), RestoreError> {
         // Read under the hold: a thread that shares the folder may just have
         // brought it back, and recorded that for this one.
-        let (thread_id, target) = {
+        let (thread_id, target, person_started) = {
             let record = handle.lock().await;
-            (record.meta.thread_id.clone(), Target::of(&record.meta))
+            (
+                record.meta.thread_id.clone(),
+                Target::of(&record.meta),
+                record.meta.parent_thread_id.is_none()
+                    && start.is_none_or(|(_, turn)| turn.grant().is_none()),
+            )
         };
         let Some(target) = target.filter(|target| target.path == path) else {
             return Ok(());
@@ -846,6 +840,26 @@ impl Inner {
             }
             Look::Begin(checkout) => checkout,
         };
+        // A Stop can land while waiting for the folder or inspecting it.
+        // An explicit Restore or Run setup needs no turn.
+        let requested = async || {
+            let Some((generation, turn)) = start else {
+                return true;
+            };
+            let record = handle.read().await;
+            !record.closed
+                && !self.closed.load(Ordering::Relaxed)
+                && record.session.is_starting(generation)
+                && record
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| Arc::ptr_eq(&a.dispatch, turn))
+                && turn.state() == DispatchState::Pending
+                && self.grant_allows(turn.grant())
+        };
+        if !requested().await {
+            return Ok(());
+        }
         self.set_rewinds_aside(path, &thread_id).await?;
         // Before anything changes: a daemon killed from here on still knows
         // the branch, which git's registration alone may have named, and that
@@ -911,6 +925,7 @@ impl Inner {
             .worktree_hook
             .get()
             .filter(|_| person_started && !target.foreign)
+            && requested().await
         {
             let (inner, hook) = (Arc::clone(self), Arc::clone(hook));
             let target = target.recorded(&checkout);
@@ -941,7 +956,7 @@ impl Inner {
             .hold_for_start(path)
             .await
             .map_err(ManagerError::Conflict)?;
-        self.bring_worktree_back(creator, folder, handle, path, choice, person_started)
+        self.bring_worktree_back(creator, folder, handle, path, choice, None)
             .await
             .map_err(|error| refused(error.explain()))?;
         // From the look at the record to the change of it: whoever comes next
