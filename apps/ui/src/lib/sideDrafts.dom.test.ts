@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DRAFT_MAX_AGE_MS } from "./drafts";
 import { isBusy } from "./platform/otaSafeApply";
-import { createSideDrafts, isSaidBy, queuedEdits } from "./sideDrafts";
+import { createSideDrafts, formDrafts, isSaidBy, queuedEdits } from "./sideDrafts";
 import { endRefusals, noteRefusal } from "./store/refusals";
 
 const PREFIX = "rein.test-side.v1.";
@@ -186,6 +186,26 @@ describe("side drafts", () => {
     drafts.flush();
     expect(store().read(["h", "t"])).toBe("typed");
   });
+});
+
+describe("forms", () => {
+  it.each(["issue", "pr-line", "pr-edit"])(
+    "of a removed account are not stored, before this window has heard of it (%s)",
+    (form) => {
+      const [gone, other] = [
+        [form, "acct_1", "place"],
+        [form, "acct_2", "place"],
+      ];
+      formDrafts.write(gone, { text: "typed" });
+      formDrafts.write(other, { text: "typed" });
+      window.localStorage.setItem("rein.forge.removed-accounts.v1", JSON.stringify(["acct_1"]));
+      formDrafts.flush();
+      const stored = Object.keys(window.localStorage).filter((key) => key.includes(`.${form}.`));
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toContain("acct_2");
+      for (const parts of [gone, other]) formDrafts.write(parts, null);
+    },
+  );
 });
 
 describe("unsaved edits of queued messages", () => {

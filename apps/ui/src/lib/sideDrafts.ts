@@ -457,6 +457,9 @@ export function isSaidBy(
 /** What was typed in a form, by field; a field nobody typed in is not there. */
 export type FormDraft = Readonly<Record<string, string>>;
 
+/** The forms that name their account next: on an issue (`issueEdits.tsx`) and a pull request (`keptText.ts`). */
+const ACCOUNT_FORMS = new Set(["issue", "pr-line", "pr-edit"]);
+
 /**
  * Text typed in a form and not sent yet: by the form's name, then by what the
  * form is about (its repository, host and thread). A dialog that closes, or a
@@ -474,6 +477,5 @@ export const formDrafts = createSideDrafts<FormDraft>(
       : null,
   Date.now,
   formHostAt,
-  // What is typed on an issue names its account next (`issueEdits.tsx`).
-  ([form, account = ""]) => form === "issue" && removedAccounts().includes(account),
+  ([form = "", account = ""]) => ACCOUNT_FORMS.has(form) && removedAccounts().includes(account),
 );
