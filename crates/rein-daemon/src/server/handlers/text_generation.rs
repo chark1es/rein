@@ -378,6 +378,7 @@ async fn discard_recording(
             "Remove other attachments from the composer instead.",
         ));
     }
+    crate::server::check_effect()?;
     state
         .blobs
         .discard_if_unused(blob)

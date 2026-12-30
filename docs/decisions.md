@@ -22455,6 +22455,8 @@ Record the provider's acceptance before saving its rewind boundary. If the bound
 fails, retry that write while the attempt owns the turn. Continue can then tell that the
 provider already has the prompt. Stop can finish from a completion waiting on this write,
 even if the provider has retired the turn and will never send another completion.
+A session that rejects saved history loses its right to record a boundary or clear a handoff.
+Keep the thread locked through the fallback write, even when the replacement uses the same provider.
 
 Compare summary inputs, including time-dependent fields, against the last published summary
 before copying the model catalogue and other large fields. Update that snapshot only after
@@ -22514,6 +22516,16 @@ Replies for unrelated requests can arrive out of order. Request ids identify
 them. Overload can return a retryable refusal. Workspace hints are best effort,
 so focus and manual refresh remain available. The daemon need not poll idle
 workspaces to keep this feature running.
+
+A push names the checked object ID and the original Git remote. Restacks
+also require the expected previous ID for every branch. After preparing SSH,
+rein checks the effective push address immediately before launching Git and
+checks it again afterwards. A simultaneous edit to Git configuration between
+that last lookup and Git reading its configuration can still redirect a push.
+An edit undone before the second check can go undetected. The named remote
+keeps Git's own URL rewriting, credentials, hooks, LFS and tracking updates.
+Replacing those with a temporary remote and a hook wrapper would affect
+every push, including on Windows. Hooks see the ID as the source ref.
 
 ## ADR-303: Share reconnect work without carrying access across sessions
 

@@ -262,9 +262,14 @@ const INPUT_QUEUE: usize = 256;
 
 /// One input waiting its turn.
 struct Queued {
+    permission: Option<crate::server::Permission>,
     tab: String,
     input: ServerBrowserInput,
     done: oneshot::Sender<Result<(), Trouble>>,
+}
+
+fn check_caller() -> Result<(), Trouble> {
+    crate::server::check_effect().map_err(|e| Trouble::Invalid(e.message))
 }
 
 /// The browser on this computer.
@@ -486,12 +491,14 @@ impl ServerBrowserService {
     pub async fn delete_profile(self: &Arc<Self>, id: &str) -> Result<(), Trouble> {
         // Held to the end, so no tab opens in it meanwhile.
         let mut browsers = self.browsers.lock().await;
+        check_caller()?;
         self.close_where(ServerBrowserStreamEnd::TabClosed, |tab| {
             tab.profile.as_ref().is_some_and(|profile| profile.id == id)
         });
         if let Some(browser) = browsers.remove(&Some(id.to_owned())) {
             browser.end().await;
         }
+        check_caller()?;
         lock(&self.saved).delete(id)?;
         self.changed();
         Ok(())
@@ -543,6 +550,7 @@ impl ServerBrowserService {
             None => None,
         };
         let mut browsers = self.browsers.lock().await;
+        check_caller()?;
         // Read under the lock: it may have been turned off, or the profile
         // deleted, while another tab opened.
         match self.state() {
@@ -566,9 +574,13 @@ impl ServerBrowserService {
             return Err(Trouble::Full);
         }
         let browser = self.browser(&mut browsers, profile.as_ref()).await?;
-        let opened = self
-            .new_tab(&browser, thread, owner, profile.as_ref())
-            .await;
+        let opened = match check_caller() {
+            Ok(()) => {
+                self.new_tab(&browser, thread, owner, profile.as_ref())
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         drop(browsers);
         let tab = match opened {
             Ok(tab) => tab,
@@ -913,7 +925,11 @@ impl ServerBrowserService {
 
     fn load_later(&self, tab: &Arc<Tab>, url: String) {
         let tab = Arc::clone(tab);
+        let permission = crate::server::current_permission();
         tokio::spawn(async move {
+            if permission.is_some_and(|p| p.check().is_err()) {
+                return;
+            }
             if let Err(PageError::Failed(words)) = tab.load(&url).await {
                 tab.change(|state| {
                     state.loading = false;
@@ -927,6 +943,7 @@ impl ServerBrowserService {
     pub async fn person_navigate(&self, id: &str, url: &str) -> Result<(), Trouble> {
         let tab = self.persons(id)?;
         let url = self.address(url, &tab.thread, tab.owner).await?;
+        check_caller()?;
         self.load_later(&tab, url);
         Ok(())
     }
@@ -1019,14 +1036,23 @@ impl ServerBrowserService {
                     let Some(service) = service.upgrade() else {
                         return;
                     };
-                    let done = service.person_input(&next.tab, next.input).await;
+                    let done = crate::server::checked_task(
+                        next.permission,
+                        service.person_input(&next.tab, next.input),
+                    )
+                    .await;
                     let _ = next.done.send(done);
                 }
             });
             queue
         });
         queue
-            .try_send(Queued { tab, input, done })
+            .try_send(Queued {
+                permission: crate::server::current_permission(),
+                tab,
+                input,
+                done,
+            })
             .map_err(|_| Trouble::Invalid("the page is busy; that input was dropped".into()))?;
         Ok(waits)
     }
@@ -1043,6 +1069,7 @@ impl ServerBrowserService {
         }
         let tab = self.persons(id)?;
         let _turn = tab.acting.lock().await;
+        check_caller()?;
         // An agent may have got it back while this waited its turn.
         if tab.now().control != BrowserActor::Person {
             return Err(Trouble::AgentHasControl);

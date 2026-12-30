@@ -282,10 +282,13 @@ impl ThreadManager {
         let (inner, creator) = (Arc::clone(&self.inner), Arc::clone(creator));
         // In a task of its own: what ran is recorded, also when nobody waits
         // for the answer any more.
-        tokio::spawn(async move {
-            let _asked = asked;
-            inner.run_held_setup(&creator, &handle, &target.path).await
-        })
+        tokio::spawn(crate::server::checked_task(
+            crate::server::current_permission(),
+            async move {
+                let _asked = asked;
+                inner.run_held_setup(&creator, &handle, &target.path).await
+            },
+        ))
         .await
         .map_err(|error| ManagerError::Internal(format!("the setup task failed: {error}")))?
     }
@@ -769,6 +772,7 @@ impl Inner {
         let as_it_is = choice.as_it_is.is_some();
         let known = self.known(target.clone()).await;
         let (look, folder) = creator.look(known, choice, folder).await?;
+        crate::server::check_effect().map_err(|e| RestoreError::early(e.message))?;
         let begun = match look {
             Look::There => return Ok(()),
             Look::Found(found) => {

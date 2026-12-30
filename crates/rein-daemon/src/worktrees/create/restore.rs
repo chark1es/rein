@@ -886,7 +886,7 @@ impl WorktreeCreator {
         let data_dir = self.data_dir.clone();
         let submodules = self.submodules();
         let create_command = self.create_command();
-        let restored = tokio::task::spawn_blocking(move || {
+        let restored = tokio::task::spawn_blocking(crate::server::checked_worker(move || {
             // Held to the end even when nobody waits for the answer any more:
             // a shutdown and the next restore wait for the rollback.
             let (folder, _admission) = (folder, admission);
@@ -941,7 +941,7 @@ impl WorktreeCreator {
                 identity,
             };
             Ok((restored, folder))
-        })
+        }))
         .await
         .map_err(|error| RestoreError::early(format!("the checkout task failed: {error}")))??;
         drop(running);
@@ -1181,6 +1181,7 @@ fn restore_blocking(
     let Some(branch) = now.branch.clone() else {
         return Err(refused(now));
     };
+    crate::server::check_effect().map_err(|e| RestoreError::early(e.message))?;
     if target.restoring.is_some() {
         // The plan took an empty folder for an earlier restore's.
         let _ = std::fs::remove_dir(&dest);

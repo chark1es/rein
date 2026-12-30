@@ -199,6 +199,19 @@ pub(crate) fn after_sending(to_write: bool, error: ForgeError) -> ForgeError {
     }
 }
 
+tokio::task_local! {
+    static REQUEST_CHECK: Box<dyn Fn() -> Result<()> + Send + Sync>;
+}
+
+/// Run a client operation with a fresh authorization check before each
+/// request, including after pagination, rate limits and mergeability waits.
+pub async fn with_request_check<T>(
+    check: impl Fn() -> Result<()> + Send + Sync + 'static,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    REQUEST_CHECK.scope(Box::new(check), work).await
+}
+
 impl ForgeHttp {
     /// Creates a client for one account.
     pub fn new(
@@ -442,6 +455,7 @@ impl ForgeHttp {
             }
         }
 
+        REQUEST_CHECK.try_with(|check| check()).unwrap_or(Ok(()))?;
         let response = match timeout {
             Some(timeout) => request.timeout(timeout),
             None => request,
@@ -1759,6 +1773,38 @@ mod tests {
         .unwrap();
         assert!(bitbucket.may_send_credentials("https://api.bitbucket.org/2.0/user"));
         assert!(!bitbucket.may_send_credentials("https://api.github.com/user"));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_write_stops_after_the_read_and_before_the_post() {
+        let server = wiremock::MockServer::start().await;
+        let client = ForgeHttp::new(
+            ForgeKind::GitHub,
+            &server.uri(),
+            None,
+            "application/json",
+            120,
+        )
+        .unwrap();
+        let url = server.uri();
+        let allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let access = allowed.clone();
+        let result = with_request_check(
+            move || {
+                access
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .then_some(())
+                    .ok_or_else(|| ForgeError::Conflict("removed".into()))
+            },
+            async {
+                let _ = client.request(Method::GET, &url, None, false).await;
+                allowed.store(false, std::sync::atomic::Ordering::Release);
+                client.post_json(&url, &serde_json::json!({})).await
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(ForgeError::Conflict(_))));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
