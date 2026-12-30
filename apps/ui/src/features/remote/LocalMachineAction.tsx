@@ -49,7 +49,7 @@ export function UseThisMachineButton({
   // The desktop keeps every computer connected (ADR-115): using this one
   // brings it to the front and leaves the other connected; disconnecting
   // removes the other from this device.
-  const act = onUseLocal ?? (disconnect ? forgetMachine : bringThisComputerToFront);
+  const act = onUseLocal ?? (disconnect ? () => forgetMachine() : bringThisComputerToFront);
   const label = mobile
     ? t("disconnect")
     : verb === "disconnect"

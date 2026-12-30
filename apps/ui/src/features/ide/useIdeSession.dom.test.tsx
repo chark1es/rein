@@ -64,6 +64,8 @@ const state = vi.hoisted(() => ({
   files: {} as Record<string, string>,
   /** Files that are not text any more: a read has no content for them. */
   binary: new Set<string>(),
+  /** What a file was called before it was renamed, as its diff says. */
+  oldPaths: {} as Record<string, string>,
   /** The files a folder lists, by its path; `null` once it is gone. */
   folders: {} as Record<string, string[] | null>,
   /** Tells the hook that a watch is back after changes nobody sent. */
@@ -262,6 +264,7 @@ function diff(path: string, against?: FsDiff["against"]): FsDiff {
             : "Turn 1",
     before: "before\n",
     after: `${path}\n`,
+    ...(state.oldPaths[path] ? { old_path: state.oldPaths[path] } : {}),
     binary: false,
     too_large: false,
     note: null,
@@ -397,6 +400,7 @@ beforeEach(() => {
   beforeRedraw = null;
   state.files = {};
   state.binary.clear();
+  state.oldPaths = {};
   state.folders = {};
   state.missed = null;
   state.ends.clear();
@@ -2880,7 +2884,8 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
   });
 
   it("does not take opening the IDE for a change of what it brings back", async () => {
-    const kept = () => [...(idb.rows("rein-kept-work", "workIndex")?.values() ?? [])];
+    const index = () => [...(idb.rows("rein-kept-work", "workIndex")?.values() ?? [])];
+    const kept = () => index().filter((row) => "kind" in row);
     await edit("a.ts", "one\n", "mine\n");
     window.dispatchEvent(new Event("pagehide"));
     await settled();
@@ -3000,10 +3005,31 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     const { result } = renderHook(() => useUnsentWork("local"));
     await settled();
     expect(result.current.unsent).toMatchObject([{ about: "a.ts", text: "mine\n" }]);
-    act(() => result.current.discard(result.current.unsent[0]?.id ?? ""));
+    const [offered] = result.current.unsent;
+    if (!offered) throw new Error("nothing is offered");
+    act(() => result.current.discard(offered));
     await settled();
     expect(rows()).toEqual([]);
     expect(tab("a.ts")).toBeUndefined();
+  });
+
+  it("removes a stored edit the moment a diff says its file was an environment file", async () => {
+    await edit("notes.txt", "KEY=a\n", "KEY=b\n");
+    await edit("b.ts", "two\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    expect(rows()).toHaveLength(2);
+    state.oldPaths = { "notes.txt": ".env" };
+    await act(async () => latest?.openDiff("notes.txt", "head"));
+    await settled();
+    expect(rows()).toEqual([expect.stringContaining("b.ts")]);
+    expect(tab("notes.txt")?.content).toBe("KEY=b\n");
+    expect(asks()).toBe(true);
+    // Nor is it written again.
+    await act(async () => latest?.setTabContent("notes.txt", "KEY=c\n"));
+    asks();
+    await settled();
+    expect(rows()).toHaveLength(1);
   });
 
   it("knows the branch an edit was begun on, and says so on another one", async () => {

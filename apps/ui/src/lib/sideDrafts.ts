@@ -5,8 +5,9 @@
  *
  * They follow the drafts' rules (`drafts.ts`): kept on this device per host
  * and thread, written soon after typing and when the page is hidden, dropped
- * after 30 days (never while their computer refuses this device), and held in memory when storage refuses them. Each entry is
- * its own key, so two windows on different threads never erase each other's.
+ * after 30 days (never while their computer refuses this device), and held in
+ * memory when storage refuses them. Each entry is its own key, so two windows on
+ * different threads never erase each other's.
  */
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "./drafts";
 import { freeSpareBytes } from "./spareBytes";
@@ -37,11 +38,15 @@ function browserStorage(): Storage | null {
   }
 }
 
-/** A store under `prefix`; `parse` refuses a stored value it cannot use. */
+/**
+ * A store under `prefix`; `parse` refuses a stored value it cannot use, and
+ * `hostIn` says which part of a key names the host an entry is about.
+ */
 export function createSideDrafts<T>(
   prefix: string,
   parse: (value: unknown) => T | null,
   now: () => number = Date.now,
+  hostIn: (parts: readonly string[]) => string | undefined = ([host]) => host,
 ): SideDrafts<T> {
   const entries = new Map<string, Entry<T>>();
   const pending = new Set<string>();
@@ -64,10 +69,10 @@ export function createSideDrafts<T>(
     }
   }
 
-  /** The host an entry is about: the first part of its key. */
+  /** The host an entry is about. */
   function hostOf(key: string): string {
     try {
-      return decodeURIComponent(key.slice(prefix.length).split(".")[0] ?? "");
+      return hostIn(key.slice(prefix.length).split(".").map(decodeURIComponent)) ?? "";
     } catch {
       return "";
     }
@@ -258,13 +263,18 @@ export type FormDraft = Readonly<Record<string, string>>;
 /**
  * Text typed in a form and not sent yet: by the form's name, then by what the
  * form is about (its repository, host and thread). A dialog that closes, or a
- * view that moves on, loses none of it; `useFormDraft` reads it.
+ * view that moves on, loses none of it; `useFormDraft` reads it. A form about a
+ * thread names its host next, but for `open-pr`, which names the repository first.
  */
-export const formDrafts = createSideDrafts<FormDraft>("rein.form-draft.v1.", (value) =>
-  value !== null &&
-  typeof value === "object" &&
-  !Array.isArray(value) &&
-  Object.values(value).every((text) => typeof text === "string")
-    ? (value as FormDraft)
-    : null,
+export const formDrafts = createSideDrafts<FormDraft>(
+  "rein.form-draft.v1.",
+  (value) =>
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.values(value).every((text) => typeof text === "string")
+      ? (value as FormDraft)
+      : null,
+  Date.now,
+  ([form, first, second]) => (form === "open-pr" ? second : first),
 );

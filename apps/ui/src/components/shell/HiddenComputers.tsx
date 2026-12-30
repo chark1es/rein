@@ -13,15 +13,33 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { useUnsentWork } from "@/lib/store/cache/keptWork";
+import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { keptDataAccess, type Refusal, useRefusals } from "@/lib/store/refusals";
 import type { Unsent } from "./UnsentDialog";
 
 function useUnsent(target: string, refusal: Refusal): { unsent: Unsent[]; changed: () => void } {
   const { computer, host } = refusal;
   const [changes, changed] = useReducer((count: number) => count + 1, 0);
-  useEffect(() => subscribeDraftChanges(changed), []);
+  const [words, setWords] = useState<typeof import("@/lib/unsentWords") | null>(null);
+  useEffect(() => {
+    const stops = [subscribeDraftChanges(changed)];
+    let isShown = true;
+    // Only for a computer that is out of reach: the first screen has no other use for it.
+    void import("@/lib/unsentWords").then(
+      (module) => {
+        if (!isShown) return;
+        stops.push(module.onUnsentWords(changed));
+        setWords(module);
+      },
+      () => undefined,
+    );
+    return () => {
+      isShown = false;
+      for (const stop of stops) stop();
+    };
+  }, []);
   // One string, so the answer is stable between store updates.
-  const replies = useApp(() => JSON.stringify(undeliveredReplies(computer)));
+  const replies = useApp(() => JSON.stringify(undeliveredReplies(computer, target)));
   // Drafts are kept by host id, which another computer can share: they are
   // then still within reach there.
   const shared = useApp((state) =>
@@ -40,7 +58,7 @@ function useUnsent(target: string, refusal: Refusal): { unsent: Unsent[]; change
           id,
           kind: "reply",
           text,
-          discard: () => discardUndeliveredReply(computer, id),
+          discard: () => discardUndeliveredReply(computer, id, target),
         }),
       ),
       ...written
@@ -53,24 +71,26 @@ function useUnsent(target: string, refusal: Refusal): { unsent: Unsent[]; change
             discard: () => void drafts.slots.clearIfRevision(draft, draft.revision),
           }),
         ),
+      ...(host === null || shared ? [] : (words?.unsentWordsOf(host) ?? [])),
       ...work.map(
-        ({ id, kind, about, text }): Unsent => ({
-          id,
-          kind: kind === "ide-edit" ? "edit" : "comment",
-          about,
-          text,
-          discard: () => discard(id),
+        (kept): Unsent => ({
+          id: kept.id,
+          kind: kept.kind === "ide-edit" ? "edit" : "comment",
+          about: kept.about,
+          text: kept.text,
+          discard: () => discard(kept),
         }),
       ),
     ];
-  }, [replies, shared, host, computer, changes, work, discard]);
+  }, [replies, shared, host, computer, target, changes, words, work, discard]);
   return { unsent, changed };
 }
 
 /**
  * The computers that refuse this device (ADR-297): that their threads are
  * hidden and why, and the way to what was written for them and never sent. One
- * that left the account stands here only for such words (ADR-309).
+ * that left the account, or whose pairing another one replaced, stands here only
+ * for such words (ADR-309, ADR-321).
  * The one in front is named by the connection notice already, so here it
  * stands only for such words. It sits after the thread list, with the other
  * late notices (ADR-299).
@@ -94,7 +114,11 @@ function HiddenComputer({ target, refusal }: { target: string; refusal: Refusal 
   const kept = useApp((state) => connectedMachines(state).includes(refusal.computer));
   const left = refusal.left === true;
   if (unsent.length === 0 && (left || front || !kept) && !open) return null;
-  const name = machineName(refusal.computer, refusal.name || undefined);
+  // A replaced pairing goes by its key, which says nothing to a person.
+  const name = machineName(
+    refusal.replaced ? LOCAL_MACHINE : refusal.computer,
+    refusal.name || undefined,
+  );
   const gone = keptDataAccess(refusal.computer) === "delete";
   return (
     <div className="q-banner wrap q-side-banner">
@@ -102,7 +126,16 @@ function HiddenComputer({ target, refusal }: { target: string; refusal: Refusal 
         <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       </span>
       <span className="grow">
-        <b>{t(left ? "hiddenComputer.left" : "connection.headline.authExpired", { name })}</b>{" "}
+        <b>
+          {t(
+            refusal.replaced
+              ? "hiddenComputer.replaced"
+              : left
+                ? "hiddenComputer.left"
+                : "connection.headline.authExpired",
+            { name },
+          )}
+        </b>{" "}
         {t(`hiddenComputer.${left ? "leftKept" : gone ? "deleted" : "hidden"}`)}
       </span>
       {unsent.length > 0 ? (
@@ -120,7 +153,14 @@ function HiddenComputer({ target, refusal }: { target: string; refusal: Refusal 
         open={open}
         title={t("hiddenComputer.title", { name })}
         onClose={() => setOpen(false)}
-        props={{ open, onOpenChange: setOpen, name, left, unsent, onDiscarded: changed }}
+        props={{
+          open,
+          onOpenChange: setOpen,
+          name,
+          why: refusal.replaced ? "replaced" : left ? "left" : "refuses",
+          unsent,
+          onDiscarded: changed,
+        }}
       />
     </div>
   );

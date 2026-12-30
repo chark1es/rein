@@ -390,6 +390,68 @@ describe("thread group writes across computers (ADR-145)", () => {
     expect(groups.pendingGroupWrites()).toEqual([]);
   });
 
+  it("never makes a waiting change on the computer paired in the first one's place", async () => {
+    const { setKeptDataTarget } = await import("@/lib/store/refusals");
+    const pairedWith = (key: string) =>
+      setKeptDataTarget((machine) => (machine === "local" ? `paired:${key}` : machine));
+    pairedWith("a");
+    setStatus("local", "reconnecting");
+    await groups.renameThreadGroup(group(), "Launch");
+    expect(groups.pendingGroupWrites()).toHaveLength(1);
+    // A sync sends what this lists, and nothing else that waits.
+    pairedWith("b");
+    expect(groups.pendingGroupWrites()).toEqual([]);
+    // Nor does a change for the new one take its place.
+    await groups.renameThreadGroup(group(), "Landing");
+    expect(groups.pendingGroupWrites()).toHaveLength(1);
+    // The first computer is paired again: it is still waiting for it.
+    pairedWith("a");
+    expect(groups.pendingGroupWrites()).toEqual([
+      expect.objectContaining({ group: expect.objectContaining({ name: "Launch" }) }),
+    ]);
+  });
+
+  it("takes back a pin that waits for a directly paired computer", async () => {
+    const { setKeptDataTarget } = await import("@/lib/store/refusals");
+    setKeptDataTarget((machine) => (machine === "local" ? "paired:a" : machine));
+    setStatus("local", "reconnecting");
+    const desk = group().members.filter((row) => row.title === "t_desk");
+    await groups.pinThreadGroup(group(), desk, true);
+    expect(groups.pendingGroupWrites()).toEqual([expect.objectContaining({ pin: true })]);
+    // Its row is not pinned yet; that it will be is what counts.
+    expect(groups.pinnedMembers(group()).map((row) => row.title)).toEqual(["t_desk"]);
+    await groups.unpinThreadGroup(group());
+    expect(groups.pendingGroupWrites()).toEqual([]);
+  });
+
+  it("holds back a change an older build left without saying whose it is", async () => {
+    const left = (machine: string) => ({
+      kind: "ungroup",
+      machine,
+      groupId: "g_old",
+      joinedBefore: T2,
+      id: `old.${machine}`,
+      at: Date.now(),
+    });
+    for (const machine of ["local", "wsl:Ubuntu", LAPTOP]) {
+      window.localStorage.setItem(
+        `rein.threadGroups.pending:ungroup:${machine}:g_old`,
+        JSON.stringify(left(machine)),
+      );
+    }
+    await boot();
+    const waiting = () => groups.pendingGroupWrites().map((write) => write.machine);
+    // Every key names its computer, and `local` is this device's own daemon.
+    expect(waiting().sort()).toEqual(["local", LAPTOP, "wsl:Ubuntu"]);
+    // But any pairing can be `local`.
+    const { setKeptDataTarget } = await import("@/lib/store/refusals");
+    setKeptDataTarget((machine) => (machine === "local" ? "paired:b" : machine));
+    expect(waiting().sort()).toEqual([LAPTOP, "wsl:Ubuntu"]);
+    expect(
+      window.localStorage.getItem("rein.threadGroups.pending:ungroup:local:g_old"),
+    ).not.toBeNull();
+  });
+
   it("goes on to the next computer when one fails, and asks the failed one again later", async () => {
     fake.overrides.laptop = (body) => {
       if (body.type === "rename_thread_group") throw new Error("disk full");

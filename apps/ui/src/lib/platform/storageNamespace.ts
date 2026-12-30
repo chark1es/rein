@@ -58,6 +58,10 @@ type NamespaceTarget = {
 };
 
 const INSTALLED = Symbol.for("rein.storageNamespace");
+/** The namespaces on one window, the outermost first. */
+type Installed = { [INSTALLED]?: readonly string[] };
+/** How many of them have taken their prefix off a `storage` event. */
+const stripped = new WeakMap<Event, number>();
 const MEMORY = Symbol.for("rein.storageMemory");
 
 /** A `Storage` that lives only as long as the document. */
@@ -213,13 +217,16 @@ function define(target: object, name: string, value: unknown): void {
 
 /**
  * Installs `namespace` on `target` (normally `window`). Idempotent; an empty
- * namespace installs nothing.
+ * namespace installs nothing. A second one lies inside the first: the demo of a
+ * build that has its own.
  */
 export function installStorageNamespace(target: NamespaceTarget, namespace: string): void {
   if (!namespace) return;
-  const marked = target as { [INSTALLED]?: string };
-  if (marked[INSTALLED]) return;
-  marked[INSTALLED] = namespace;
+  const marked = target as Installed;
+  const outer = marked[INSTALLED] ?? [];
+  if (outer.includes(namespace)) return;
+  marked[INSTALLED] = [...outer, namespace];
+  const depth = outer.length;
 
   const areas = new Map<Storage, Storage>();
   for (const area of ["localStorage", "sessionStorage"] as const) {
@@ -239,11 +246,10 @@ export function installStorageNamespace(target: NamespaceTarget, namespace: stri
   // Other tabs' writes arrive as trusted `storage` events with the raw key.
   // This listener is registered before any of the app's, in the capture
   // phase, so it can stop the raw event and hand the app its own key instead.
-  const forwarded = new WeakSet<Event>();
   target.addEventListener(
     "storage",
     (event) => {
-      if (forwarded.has(event)) return;
+      if ((stripped.get(event) ?? 0) > depth) return;
       const change = event as StorageEvent;
       if (change.storageArea && !areas.has(change.storageArea)) return;
       event.stopImmediatePropagation();
@@ -255,7 +261,7 @@ export function installStorageNamespace(target: NamespaceTarget, namespace: stri
         newValue: change.newValue,
         url: change.url,
       });
-      forwarded.add(next);
+      stripped.set(next, depth + 1);
       target.dispatchEvent(next);
     },
     true,

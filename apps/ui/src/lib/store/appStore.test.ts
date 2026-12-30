@@ -45,6 +45,13 @@ vi.mock("@/features/remote/active", async (importOriginal) => ({
   readActiveRemote: () => fake.active.current,
 }));
 
+// No other window has these replies; `appStore.heldReplies.test.ts` has two.
+vi.mock("./cache/keptWork", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./cache/keptWork")>()),
+  mayReplyGo: async () => "mine",
+  unclaimReply: async () => undefined,
+}));
+
 import { onManualPlacement } from "@/features/notifications/placement";
 import { sideChatsOf } from "@/features/sideChats/sideChats";
 import { setConfirmUnpin } from "@/features/threads/settings";

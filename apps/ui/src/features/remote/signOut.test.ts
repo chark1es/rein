@@ -14,8 +14,10 @@ vi.mock("@/lib/store/cache/instance", () => ({
   forgetSavedTarget: async (target: string) => {
     host.forgotten.push(target);
   },
+  askedAccount: () => null,
   forgetRemovedMachines: () => undefined,
   signedOutElsewhere: () => host.signedOutElsewhere,
+  accountMark: () => null,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -35,6 +37,7 @@ import { failedRecordingScope, keepFailedRecording } from "@/features/voice/dict
 import { readBootConfig } from "@/lib/client/config";
 import { machineSessionKeys, remoteSessionKey } from "@/lib/client/secure";
 import { peekSecret, rememberSecret } from "@/lib/platform/secrets";
+import { readSearchHistory, rememberSearch } from "@/lib/searchHistory";
 import { type ActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
 import { deleteAccount, getRemoteState, onAccountTeardown, signOut } from "./remoteStore";
 import { savedMachineIds, saveMachines } from "./savedMachines";
@@ -268,6 +271,17 @@ describe("file bytes kept with drafts", () => {
       updatedAt: 1_000,
       items: [reference],
     });
+  });
+});
+
+describe("recent searches", () => {
+  it("are forgotten on sign-out: the next account must not be offered them", async () => {
+    rememberSearch("the merger");
+    expect(readSearchHistory()).toEqual(["the merger"]);
+    setConnectClient({ revokeSession: async () => undefined } as never);
+    await signOut();
+    expect(readSearchHistory()).toEqual([]);
+    expect(window.localStorage.getItem("rein.threadSearchHistory")).toBeNull();
   });
 });
 

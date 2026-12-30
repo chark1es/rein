@@ -171,6 +171,21 @@ describe("installStorageNamespace", () => {
     expect(seen).toEqual(["rein.drafts.thr_1", null]);
   });
 
+  it("lies inside the one a build already has, for its demo", () => {
+    const local = new MemoryStorage();
+    const win = fakeWindow(local);
+    installStorageNamespace(win, "/app/");
+    installStorageNamespace(win, "rein-demo/");
+    win.localStorage.setItem("rein.theme", "light");
+    expect(local.getItem("/app/rein-demo/rein.theme")).toBe("light");
+    const seen: Array<string | null> = [];
+    win.addEventListener("storage", (event) => seen.push((event as StorageEvent).key));
+    for (const key of ["/app/rein-demo/rein.theme", "/app/rein.theme", "rein-demo/rein.theme"]) {
+      win.dispatchEvent(new StorageEvent("storage", { key, newValue: "1", storageArea: null }));
+    }
+    expect(seen).toEqual(["rein.theme"]);
+  });
+
   it("is idempotent", () => {
     const local = new MemoryStorage();
     const win = fakeWindow(local);

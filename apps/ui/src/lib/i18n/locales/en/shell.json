@@ -871,6 +871,8 @@
     "left": "{{name}} is no longer in your account",
     "leftKept": "What you wrote for it and did not send stays here for up to 30 days.",
     "leftBody": "{{name}} never got this. Copy what you still need. It stays here for up to 30 days, until you discard it or {{name}} is back in your account.",
+    "replaced": "{{name}} was replaced by another pairing",
+    "replacedBody": "{{name}} never got this. Copy what you still need. It stays here for up to 30 days, until you discard it or pair with {{name}} again.",
     "unsent_one": "{{count, number}} unsent",
     "unsent_other": "{{count, number}} unsent",
     "title": "Not sent to {{name}}",
@@ -880,6 +882,11 @@
     "draft": "Draft",
     "edit": "Unsaved edit",
     "comment": "Review comment",
+    "answer": "Answer to a question",
+    "queued": "Edit of a queued message",
+    "stash": "Stashed prompt",
+    "side": "Side chat message",
+    "form": "Typed in a form",
     "discard": "Discard"
   }
 }
