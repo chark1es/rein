@@ -803,6 +803,10 @@ the runs are being read. On GitLab the pipeline must have run on that commit or,
 for merged results, on a merge of it.
 
 `ForgeRerunChecks` re-runs the failed checks and returns the refreshed checks.
+The page sends the commit it shows as `expected_head`, so the rule above holds
+for a person as well. A daemon says that it reads the field with
+`ForgeChecks.rerun.at_head`. Without it the newest commit's checks are re-run,
+and the page says so beside the button.
 GitHub re-requests each check suite that has a failed run
 (`POST /check-suites/{id}/rerequest`); GitLab retries the head pipeline
 (`POST /pipelines/{id}/retry`, which re-queues only failed jobs). Gitea and

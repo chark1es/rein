@@ -1756,7 +1756,15 @@ repo: ForgeRepoRef,
 /**
  * PR number.
  */
-number: number, } | { "type": "forge_get_pr_lifecycle", 
+number: number, 
+/**
+ * Commit whose failed checks the person saw. The daemon then re-runs
+ * that commit's checks only, and refuses with `conflict` once the
+ * PR's head is another one. Without it the newest commit's are
+ * re-run. Sent only where `ForgeChecks.rerun.at_head` says that the
+ * daemon reads it.
+ */
+expected_head?: string, } | { "type": "forge_get_pr_lifecycle", 
 /**
  * Account to use.
  */

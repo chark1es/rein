@@ -670,6 +670,24 @@ describe("catching up once connected", () => {
     ]);
   });
 
+  it("no longer vouches for the mode of a turn that ran through the gap", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    const { turnModeUnknown } = await import("./turnModes");
+    connect(ready());
+    await flush();
+    const running = { ...summary("t1"), harness: "codex", active_turn_id: "u1" } as ThreadSummary;
+    app.store.setState({ ...app.getState(), threads: { t1: running } });
+    const id = app.fixedThreadId("t1");
+    expect(turnModeUnknown(id)).toBe(false);
+    fake.answers.set("list_threads", () =>
+      Promise.resolve({ type: "threads", threads: [running] }),
+    );
+    connect(ready({ reconnected: true, resumedFrom: null, snapshotRequired: true }));
+    await flush();
+    // The list says what it said before, and nothing of what was in between.
+    expect(turnModeUnknown(id)).toBe(true);
+  });
+
   it("merges a live event that arrives during the load instead of losing it", async () => {
     const app = await boot(new ThreadCache(memoryBackend()));
     connect(ready());
@@ -2230,5 +2248,52 @@ describe("kept logs by size, and memory pressure (WP39)", () => {
     app.setKeptLogsBudgetForTests(one * 2);
     app.trimKeptLogs();
     expect(Object.keys(app.getState().logs).sort()).toEqual(["w1", "w2"]);
+  });
+});
+
+describe("whose a person's words are (ADR-323)", () => {
+  /** Where a draft of `t1`, on the computer in front, is kept now. */
+  const keptAs = async () => {
+    const { draftStorageKey, parseDraftStorageKey } = await import("@/lib/drafts");
+    return parseDraftStorageKey(draftStorageKey("thread", "host_a", "t1"))?.host;
+  };
+
+  it("says what this device pinned, before the computer answers and after", async () => {
+    await boot(await savedCache());
+    expect(await keptAs()).toBe("host_a@@machine:m_1");
+    connect(ready());
+    await flush();
+    expect(await keptAs()).toBe("host_a@@machine:m_1");
+  });
+
+  it("says the pinned key of a daemon that names no journal", async () => {
+    await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ journalId: null, daemonMachineId: null }));
+    await flush();
+    const { newThreadHost } = await import("@/lib/keptHost");
+    expect(newThreadHost("host_a@@machine:m_1")).toBe("host_a@@machine:m_1");
+    expect(newThreadHost("host_a")).toBe("host_a@@machine:m_1");
+  });
+
+  it("is one connection's alone for a daemon that says nothing, at an address", async () => {
+    fake.config.remote = false;
+    fake.active.current = null;
+    const first = async () => {
+      await boot(new ThreadCache(memoryBackend()));
+      connect(ready({ journalId: null, daemonMachineId: null }));
+      await flush();
+      return (await import("@/lib/keptHost")).newThreadHost("host_a");
+    };
+    const one = await first();
+    expect(one).toMatch(/^host_a@@once:/);
+    // Each hello can be another computer's: the address answers, and says no more.
+    const { newThreadHost } = await import("@/lib/keptHost");
+    connect(ready({ journalId: null, daemonMachineId: null, reconnected: true }));
+    await flush();
+    const two = newThreadHost("host_a");
+    expect(two).toMatch(/^host_a@@once:/);
+    expect(two).not.toBe(one);
+    vi.resetModules();
+    expect(await first()).not.toBe(two);
   });
 });

@@ -751,17 +751,19 @@ pub(super) async fn handle(
             account_id,
             repo,
             number,
+            expected_head,
         } => {
             let account = conn
                 .state
                 .forge
                 .account_for(account_id.as_deref(), &repo)
                 .map_err(ForgeServiceError::into_proto)?;
-            let read = conn
-                .state
-                .forge
-                .rerun_checks(Some(&account.account_id), &repo, number)
-                .await;
+            let forge = &conn.state.forge;
+            let chosen = Some(account.account_id.as_str());
+            let read = match expected_head {
+                Some(head) => forge.rerun_checks_at(chosen, &repo, number, &head).await,
+                None => forge.rerun_checks(chosen, &repo, number).await,
+            };
             if read.is_ok() {
                 // This connection now listens for the PR's pushed checks
                 // (ADR-123).

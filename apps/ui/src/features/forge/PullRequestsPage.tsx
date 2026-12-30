@@ -529,24 +529,43 @@ function ChecksActions({
   const log = showLog ? logCheck(checks) : null;
   const rerun = rerunAction(checks);
   const blocked = rerun.kind !== "ready";
+  const press = usePress();
   return (
-    <div className="flex gap-1.5 mt-2">
-      {log?.details_url ? (
-        <a
-          className="q-btn secondary"
-          href={log.details_url}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          {t("checks.viewLog")}
-        </a>
+    <>
+      <div className="flex gap-1.5 mt-2">
+        {log?.details_url ? (
+          <a
+            className="q-btn secondary"
+            href={log.details_url}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {t("checks.viewLog")}
+          </a>
+        ) : null}
+        <span title={blocked ? rerun.reason : undefined}>
+          <ActButton
+            className="q-btn ghost"
+            disabled={blocked || held}
+            busy={busy}
+            // A yes to the failures of the commit that is shown, not of a later one.
+            {...press.button(JSON.stringify([checks.head_sha, checks.failed]), {
+              onClick: onRerun,
+            })}
+          >
+            <SwapLabel
+              on={busy ? 1 : 0}
+              labels={[t("checks.rerunFailed"), t("checks.rerunning")]}
+            />
+          </ActButton>
+        </span>
+      </div>
+      {rerun.kind === "ready" && rerun.head === null ? (
+        <p className="q-pr-why">
+          {t("checks.rerunsNewest", { commit: shortSha(checks.head_sha) })}
+        </p>
       ) : null}
-      <span title={blocked ? rerun.reason : undefined}>
-        <ActButton className="q-btn ghost" disabled={blocked || held} busy={busy} onClick={onRerun}>
-          <SwapLabel on={busy ? 1 : 0} labels={[t("checks.rerunFailed"), t("checks.rerunning")]} />
-        </ActButton>
-      </span>
-    </div>
+    </>
   );
 }
 
@@ -2712,12 +2731,15 @@ function PrDetail({
   };
 
   const rerunFailed = async () => {
+    // The checks on screen now, not the ones there once an answer has come.
+    const shown = run.value ? rerunAction(run.value) : null;
+    if (shown?.kind !== "ready") return;
     const go = press("rerun");
     if (!go || !beginPrWrite(place, "rerun")) return;
     const generation = checksGeneration.current;
     const { from } = go;
     try {
-      const result = await go.api.rerunChecks(repo, number, accountId);
+      const result = await go.api.rerunChecks(repo, number, accountId, shown.head);
       if (generation !== checksGeneration.current || !lands(from)) return;
       setRun({ value: result, read: { ...from, head: result.head_sha } });
       pushToast({ title: t("toast.rerunStarted"), variant: "success" });

@@ -6,6 +6,7 @@ import { type FormEvent, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { HeldButton } from "@/components/ui/tips";
 import type { SecretRequestField } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import { errorWords, ReinRequestError } from "@/lib/client/errors";
 import { absoluteTime } from "@/lib/format";
 import { openExternalUrl } from "@/lib/platform/openExternal";
@@ -98,6 +99,7 @@ function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: str
   const [values, setValues] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [busy, setBusy] = useState<"save" | "decline" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const press = usePress();
   // Typed values live only in this component's state and go with it.
   const single = request.fields.length === 1;
   const complete = request.fields.every((field) => (values.get(field.name) ?? "").trim() !== "");
@@ -186,7 +188,7 @@ function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: str
           type="button"
           className="q-btn ghost"
           disabled={busy !== null}
-          onClick={() => void send(null)}
+          {...press.button(request.request_id, { onClick: () => void send(null) })}
         >
           {t("card.decline")}
         </button>

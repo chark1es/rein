@@ -145,6 +145,36 @@ export function focusPlace(from: Element | null, within?: Element | null): HTMLE
   return place;
 }
 
+/** What Enter or Space presses, and so could answer, send or delete something. */
+const PRESSED =
+  'a[href], summary, [role="button"], [role="link"], button:not([role="switch"], [role="checkbox"], [role="radio"], [role="tab"]), input:is([type="button"], [type="submit"], [type="reset"], [type="image"])';
+
+/** Whether `el` is a button or a link: the focus is not given back to one. */
+export function isPressed(el: Element): boolean {
+  return el.matches(PRESSED);
+}
+
+/**
+ * Gives the focus back to whatever had it, for code that cannot know what that
+ * was. Never to a button, which may be an answer (ADR-322): then its place gets
+ * the focus. Returns what has it, or null when `el` is gone.
+ */
+export function focusBack(el: HTMLElement | null): HTMLElement | null {
+  if (!el?.isConnected) return null;
+  if (isPressed(el)) return focusPlace(el);
+  el.focus({ preventScroll: true });
+  return el;
+}
+
+/**
+ * Gives the focus back to the control that opened a dialog, as every dialog
+ * does; but from a request's card not to one of its answers.
+ */
+export function focusOpener(opener: HTMLElement): void {
+  if (opener.closest(".q-ask")) focusBack(opener);
+  else opener.focus({ preventScroll: true });
+}
+
 /** What tells a field from another one drawn in the same element. */
 function identity(el: HTMLElement): string {
   return [el.getAttribute("aria-label"), el.id, el.getAttribute("name")].join("\u0000");
@@ -164,7 +194,8 @@ function identity(el: HTMLElement): string {
  *
  * It never takes focus the person, or the screen's own code, put somewhere: any
  * focus or press since the loss ends it. Nor does it give anything back while
- * Enter or Space is held, or the key's repeat would press it.
+ * Enter or Space is held, or the key's repeat would press it. For the focus that
+ * dialogs and menus give back themselves it holds the repeats off instead.
  */
 export function keepFocus(): () => void {
   let last: HTMLElement | null = null;
@@ -177,6 +208,8 @@ export function keepFocus(): () => void {
   let used = false;
   /** The Enter and Space keys now down, by their own code, and whether Cmd was with them. */
   const held = new Map<string, boolean>();
+  /** Where each of them was pressed: its repeats are for nothing else. */
+  const pressedOn = new Map<string, EventTarget | null>();
   let frame = 0;
   /** The field waiting to work again, and the place that has the focus meanwhile. */
   let waiting: { el: HTMLElement; at: Element; name: string; since: number } | null = null;
@@ -276,12 +309,24 @@ export function keepFocus(): () => void {
   };
   const presses = (event: KeyboardEvent) => event.key === "Enter" || event.key === " ";
   const onKeyDown = (event: KeyboardEvent) => {
-    if (presses(event)) held.set(event.code || event.key, event.metaKey);
+    if (presses(event)) {
+      const code = event.code || event.key;
+      if (!event.repeat) pressedOn.set(code, event.target);
+      else if (pressedOn.get(code) !== event.target) {
+        // Held down while the focus came here (a dialog, a menu or a bar closed):
+        // it was pressed for something else, and presses nothing here (ADR-322).
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      held.set(code, event.metaKey);
+    }
     if (event.key === "Meta") for (const code of held.keys()) held.set(code, true);
     if ((presses(event) || event.key === "Escape") && inLast(event.target)) used = true;
   };
   const onKeyUp = (event: KeyboardEvent) => {
     // Only the key itself ends its hold: a tap on Shift says nothing about Enter.
+    if (presses(event)) pressedOn.delete(event.code || event.key);
     if (presses(event) && held.delete(event.code || event.key)) {
       if (waiting) next(giveBack);
       return;
@@ -291,7 +336,10 @@ export function keepFocus(): () => void {
     for (const [code, withMeta] of held) if (withMeta) held.delete(code);
   };
   // A release in another window is never reported here.
-  const onBlur = () => held.clear();
+  const onBlur = () => {
+    held.clear();
+    pressedOn.clear();
+  };
 
   document.addEventListener("focusin", onFocusIn, true);
   document.addEventListener("pointerdown", onPointerDown, true);

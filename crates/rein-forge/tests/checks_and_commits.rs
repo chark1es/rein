@@ -106,6 +106,8 @@ async fn github_marks_required_checks_and_links_the_log() {
     assert_eq!(by_name("test").status, ForgeCheckStatus::Failure);
     assert!(checks.rerun.supported);
     assert!(checks.rerun.reason.is_none());
+    // The page then names the commit whose checks it showed.
+    assert!(checks.rerun.at_head);
 }
 
 #[tokio::test]

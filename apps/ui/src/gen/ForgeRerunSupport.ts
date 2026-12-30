@@ -11,4 +11,9 @@ supported: boolean,
 /**
  * Why it does not, worded for a tooltip. `None` when supported.
  */
-reason: string | null, };
+reason: string | null, 
+/**
+ * `ForgeRerunChecks.expected_head` is honoured. A daemon built before it
+ * omits this and re-runs the newest commit's checks, whatever was seen.
+ */
+at_head?: boolean, };

@@ -283,6 +283,7 @@
     "failed": "Checks did not load",
     "viewLog": "View log",
     "rerunning": "Re-running…",
+    "rerunsNewest": "This re-runs the pull request's newest commit, which can be newer than {{commit}}.",
     "rerunFailed": "Re-run failed",
     "none": "No checks",
     "noneBody": "This forge reports no checks for the current commit."

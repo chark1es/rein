@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BlobInfo } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { setKeptHosts } from "@/lib/keptHost";
 import { MAX_ATTACHMENT_BYTES } from "./chunker";
 import { decodeFrame } from "./frames";
 import {
@@ -423,6 +424,41 @@ describe("an upload cut by a dropped connection", () => {
   }
 
   const file = () => new File(["abcdefghijkl"], "photo.jpg");
+
+  it("does not go on with another computer that answers at the same address", async () => {
+    const { client, chunks, requests, go } = flakyDaemon([1]);
+    /** Who answers there. */
+    let owner = "journal:a";
+    setKeptHosts({
+      ofThread: () => null,
+      ofComputer: () => owner,
+      ofClient: () => owner,
+      front: () => "local",
+      countOf: () => 0,
+      hasThread: () => false,
+      remember: () => undefined,
+    });
+    try {
+      const uploader = new AttachmentUploader(client, file());
+      const run = uploader.start();
+      await vi.waitFor(() => expect(client.getSnapshot().status).toBe("degraded"));
+      owner = "journal:b";
+      go("online");
+      expect(await run).toBeNull();
+      expect(requests).toEqual(["begin_upload"]);
+      expect(chunks).toEqual([0]);
+      expect(uploader.getSnapshot()).toMatchObject({ phase: "queued", failure: null });
+      // Nor is it told to forget an upload it never had, and a new try changes nothing.
+      expect(await uploader.start()).toBeNull();
+      expect(requests).toEqual(["begin_upload"]);
+      // The first one is back.
+      owner = "journal:a";
+      expect(await uploader.start()).not.toBeNull();
+      expect(requests).toEqual(["begin_upload", "query_upload", "commit_upload"]);
+    } finally {
+      setKeptHosts(null);
+    }
+  });
 
   it.each([
     { rate: 125, rtt: 50, minimum: 0.85 }, // 1 Mbit/s

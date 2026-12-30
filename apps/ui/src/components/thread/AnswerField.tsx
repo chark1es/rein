@@ -76,7 +76,8 @@ export function AnswerField({
         if (isAltGraph(event) || isImeKey(event)) return;
         if (!mod && (multiline || isSoftwareKeyboardEnter(event))) return;
         event.preventDefault();
-        if (!disabled) onSend();
+        // Held down, it is one answer.
+        if (!disabled && !event.repeat) onSend();
       }}
     />
   );

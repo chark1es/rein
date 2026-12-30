@@ -18,6 +18,7 @@ import { foldMcpApproval, useMcpApprovalCards } from "@/features/mcp/approvals";
 import { respondMcpApproval } from "@/features/mcp/inventory";
 import type { McpShareApproval } from "@/gen";
 import { useNow } from "@/hooks/use-now";
+import { usePress } from "@/hooks/use-press";
 import { formatRelativeTime } from "@/lib/i18n/durations";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { sshAvailable } from "@/lib/platform/sshShell";
@@ -56,6 +57,9 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
   const expiresAt = Date.parse(first.expires_at);
   const expiring = !(expiresAt - now > 0);
 
+  const press = usePress();
+  const about = (what: string) =>
+    JSON.stringify([first.approval_id, what, first.arguments_preview]);
   const answer = (decision: "approve" | "deny") => {
     if (blocked) return;
     setSending(true);
@@ -107,7 +111,9 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
         <button
           type="button"
           className="q-btn ghost"
-          onClick={() => foldMcpApproval(first.approval_id)}
+          {...press.button(about("later"), {
+            onClick: () => foldMcpApproval(first.approval_id),
+          })}
         >
           {t("shell:mcp.later")}
         </button>
@@ -115,7 +121,7 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
           type="button"
           className="q-btn secondary"
           disabled={blocked}
-          onClick={() => answer("deny")}
+          {...press.button(about("deny"), { onClick: () => answer("deny") })}
         >
           {t("mcp.approval.deny")}
         </button>
@@ -124,7 +130,7 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
           className="q-btn primary"
           data-approval-action="approve"
           disabled={blocked}
-          onClick={() => answer("approve")}
+          {...press.button(about("approve"), { onClick: () => answer("approve") })}
         >
           <SwapLabel
             labels={[t("mcp.approval.approveOnce"), t("mcp.approval.answering")]}

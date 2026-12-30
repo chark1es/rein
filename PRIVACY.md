@@ -324,14 +324,20 @@ saved: drafts of messages with their attachments, and from the IDE:
 
 This work from the IDE never leaves the device and is not encrypted by the app. An edit goes when
 you save it or close the file without saving, a comment when you delete it or when it is in the
-draft of your message. Signing out deletes all of it, and removing a computer or replacing its
-pairing on this device deletes that computer's. If the browser refuses that deletion, what is left goes as old work does: anything
+draft of your message. Signing out deletes all of it, and removing a computer on this device deletes
+that computer's. If the browser refuses that deletion, what is left goes as old work does: anything
 unchanged for 30 days is deleted when the app starts, and once an hour while it is open. For a
-computer that refuses the device, or that left your account in another way than on this device, the
-version an edit is based on and the quoted lines are deleted with its saved threads, and your own
-text stays for those 30 days. The app then lists it for you to copy or discard, with the drafts,
-replies, answers and other text you did not send there. To name a computer that left your account, the device remembers its
-name and an id of it for 30 days. Nothing of this is kept for a computer you added over SSH.
+computer that refuses the device, that left your account in another way than on this device, or whose
+direct pairing you replaced with another one, the version an edit is based on and the quoted lines
+are deleted with its saved threads, and your own text stays for those 30 days. The app then lists it
+for you to copy or discard, with the drafts, replies, answers and other text you did not send there.
+No work from the IDE is kept for a computer you added over SSH.
+
+To know which computer your drafts and other unsent text are for, the device remembers the name of
+each computer it connected to, with its public key, its id in your account, or the id of the SSH or
+WSL connection. For one at a plain address it is a random id that computer gives itself. It forgets
+a computer that it has not reached for 30 days, unless text, files or chips for it are still there.
+It looks for such computers when the app starts, and once an hour while it is open.
 
 Signing out does not delete message drafts, prompts you stashed, replies that were not sent, and
 comments you have not posted. They stay on that device until you send or discard them; all but
@@ -342,7 +348,8 @@ An edit or a comment that looks like it holds a secret is not stored. The app go
 the file (such as `.env`, `.git-credentials` or a key file) and by the text (such as the first line
 of a private key, or a common kind of token or password). A renamed file counts by its old name too:
 once a diff shows that name, an edit stored before is deleted. The app cannot recognise every
-secret, so one in an unusual form can be stored with the rest. A comment you add to a message's draft is kept with that draft as it is.
+secret, so one in an unusual form can be stored with the rest. A comment you add to a message's draft
+is kept with that draft as it is.
 
 ## Retention and deletion
 

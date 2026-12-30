@@ -46,6 +46,7 @@ import type {
 } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
+import { usePress } from "@/hooks/use-press";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatDateTime, i18n } from "@/lib/i18n";
 import { formatDuration, formatRelativeTime } from "@/lib/i18n/durations";
@@ -694,6 +695,7 @@ function AskCard({
   const online = useApp((state) => state.connection.status === "online");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<ProtoError | null>(null);
+  const press = usePress();
   const answer = (choice: string) => {
     setBusy(choice);
     setError(null);
@@ -734,7 +736,11 @@ function AskCard({
             type="button"
             className={cn("q-btn", index === 0 ? "primary" : "secondary")}
             disabled={!canRun || !online || busy !== null}
-            onClick={() => answer(choice)}
+            // The next step's question can have the same answers (ADR-322).
+            {...press.button(
+              JSON.stringify([ask.run_id, ask.step_id, ask.asked_at, ask.title, ask.body, choice]),
+              { onClick: () => answer(choice) },
+            )}
           >
             {choice}
           </button>
@@ -1074,12 +1080,12 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
       ) : null}
       {ask ? (
         <div className="q-wf-asks">
-          <AskCard ask={ask} canRun={canRun} />
+          <AskCard key={`${ask.run_id}:${ask.step_id}`} ask={ask} canRun={canRun} />
         </div>
       ) : null}
       {summary.status === "waiting" && summary.signal ? (
         <SignalCard
-          key={summary.signal.step_id}
+          key={`${summary.run_id}:${summary.signal.step_id}`}
           runId={summary.run_id}
           signal={summary.signal}
           canRun={canRun}

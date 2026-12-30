@@ -32,6 +32,7 @@ import {
 } from "@/lib/composerReferences";
 import { belowDraft, type DraftRevision, drafts } from "@/lib/drafts";
 import { i18n } from "@/lib/i18n";
+import { hasOldSlot, takeOldSlot } from "@/lib/keptHost";
 import {
   type Draft,
   type DraftReceipt,
@@ -83,6 +84,24 @@ export function isAsLoaded(slot: DraftSlot): boolean {
 export function openSlot(slot: DraftSlot): void {
   reopenTray(trayOf(slot));
   reopenReferences(chipsOf(slot));
+}
+
+/**
+ * A box that opens on the slot with nothing in it takes over the draft an older
+ * build kept by the host's name alone, whole (ADR-323). Words, files and chips that
+ * are only on this page count too. Call it before the box loads anything.
+ */
+export function takeOldDraft(slot: DraftSlot): boolean {
+  if (slot.scope !== "new-thread" || !hasOldSlot(slot.host, slot.target)) return false;
+  const { draft, revision, keys } = readSlot(slot);
+  const isEmpty = !revision && keys.length === 0 && draft.references.length === 0;
+  // What is there can be the copies of a takeover that a crash cut short. Only
+  // storage can tell, so everything on this page has to be in it.
+  const isStored = keys.length === draft.attachments.length && isDraftStored(slot, draft);
+  if (!isEmpty && !isStored) return false;
+  if (!takeOldSlot(slot.host, slot.target)) return false;
+  openSlot(slot);
+  return true;
 }
 
 /** Makes the files and chips on screen the slot's, as typing does with the words. */

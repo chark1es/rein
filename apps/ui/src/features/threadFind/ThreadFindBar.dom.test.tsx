@@ -258,4 +258,25 @@ describe("ThreadFindBar", () => {
     act(() => openThreadFind("th", "needle"));
     expect(screen.queryByRole("textbox", { name: "Find in thread" })).toBeNull();
   });
+
+  it("gives the focus back to a field, and never to the button it came from", () => {
+    render(
+      <main>
+        <section data-testid="card">
+          <button type="button">Approve</button>
+        </section>
+        <input aria-label="words" />
+        <ThreadFindBar threadId="th" turns={turns} root={null} />
+      </main>,
+    );
+    const from = (element: HTMLElement) => {
+      act(() => element.focus());
+      act(() => openThreadFind("th", "absent"));
+      fireEvent.click(screen.getByRole("button", { name: "Close find" }));
+    };
+    from(screen.getByRole("textbox", { name: "words" }));
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "words" }));
+    from(screen.getByRole("button", { name: "Approve" }));
+    expect(document.activeElement).toBe(screen.getByTestId("card"));
+  });
 });

@@ -18,6 +18,8 @@
  * or discarding (`HiddenComputers.tsx`).
  */
 import { useSyncExternalStore } from "react";
+import { splitHost } from "../keptHost";
+import { ownersOf } from "./keptComputers";
 import type { MachineKey } from "./machines";
 
 /** How long what is kept of a computer stays hidden before it is deleted. */
@@ -261,9 +263,17 @@ export function nextExpiry(now = Date.now()): number | null {
   return waiting.length === 0 ? null : Math.min(...waiting);
 }
 
-/** Whether drafts kept under `host` belong to a computer that refuses this device. */
+/**
+ * Whether drafts kept under `host` belong to a computer that refuses this device:
+ * by its owner, and by its name alone for what an older build kept.
+ */
 export function hostRefused(host: string): boolean {
-  return Object.values(read()).some((refusal) => !refusal.left && refusal.host === host);
+  const refusing = Object.entries(read()).filter(([, refusal]) => !refusal.left);
+  if (refusing.length === 0) return false;
+  const { owner } = splitHost(host);
+  return refusing.some(([target, refusal]) =>
+    owner === null ? refusal.host === host : ownersOf(target).includes(owner),
+  );
 }
 
 /** Whether `computer` itself refuses this device, rather than having left the account. */

@@ -23210,7 +23210,7 @@ The pass over the table found three more:
 - **Drafts and their neighbours are kept by the host's name, and a name is no identity.** Two computers can share
   one. Drafts of an existing thread are safe, as its id is unique. The draft or stash of a new thread in a folder
   shows on any computer with that name, also after another account signed in. Moving six kinds of words to a new key,
-  with older builds still reading the old one, is a change of its own. **This one is open.**
+  with older builds still reading the old one, is a change of its own: ADR-323.
 
 ### Consequences
 
@@ -23219,4 +23219,161 @@ The pass over the table found three more:
 - The demo starts in the system's language and theme, as it no longer sees the real session's.
 - Signing out leaves drafts, stashed prompts, replies and forge comments on the device, as before. They are the
   person's words. Review guides stay as well.
-- Replacing a direct pairing still deletes unsaved edits of its computer, as PRIVACY.md says.
+- Replacing a direct pairing deleted unsaved edits of its computer. ADR-323 changed that.
+
+## ADR-322: An answer goes to the request that was on screen, and no protection is claimed that is not in force
+
+**Status:** accepted. Extends ADR-266, ADR-296, ADR-299, ADR-310, ADR-318 and ADR-319.
+
+### Context
+
+A review of everything that lets an agent or a forge act found eight gaps of two kinds. An answer could reach
+a request nobody had read: the palette's Approve moved on to the next one, a held Enter pressed the Approve
+that had just got the focus back, a chord went past a floating card. And the interface could claim a safety
+that was not there: a stricter mode while the turn still ran in the looser one, a merge confirmed before a
+hold, buttons that did nothing.
+
+### Decision
+
+- **A command that answers is bound to its request when it is offered.** The approval whose card can be seen is
+  noted as the palette is asked for, by the wrapper that is always there: the palette's own code may still have to
+  load, under a frame that covers the thread. A card under the composer's suggestions, a dialog or the find bar
+  cannot be seen. Approve and Deny go when that request is settled, and never move to the next.
+- **The chords are for the thread's card, and the rule names where they work.** The focus has to be on the page
+  itself, in the card, on a tab, or on something in the transcript that only unfolds (`RESTS` in
+  `approvalShortcut.ts`). Three reviews each found another button that a list of exceptions had missed.
+- **What is asked has to be readable.** The browser is asked what lies at nine points of the command's visible
+  part. It does not matter what covers it. A browser that cannot say gets no chord and no palette command. A
+  plan is shown as it was written until the code that draws it is there.
+- **A command longer than its box is approved by key only once all of it was scrolled into view.** Its box
+  shades its lower edge for as long as there is more below; the shade is a background, so nothing moves and no
+  script decides when. What was in view is kept as ranges, so a jump to the end does not count what it passed.
+  The chord and the palette's Approve wait for the last line. Deny never waits, and the card's own Approve
+  button works as before: whoever aims at it has the shaded edge right above it.
+- **An answer is decided when its press begins** (`usePress`, ADR-301), also when its card has given way to
+  another by the release. The approval's card, a question's choices, a guest's message, a shared tool's card and
+  the phone's sheet use it, and so do the other answers: a waiting device, an outside agent's sign-in, an app's
+  or a secret's request, a queued message, Resume now, a workflow's question and the review of `rein.json`, whose
+  command can change under its name. The answer's own words, and whether it could be given,
+  are part of what a press is about. A saved copy's buttons are replaced once the thread was read, and neither the focus
+  nor a held key goes over to the new ones.
+- **Send, Save and Stop share a spot, not a press.** A press there is for what the button did, for the draft, its
+  files and chips, and for the turn. Saving a queued message is a button of its own, so a held Space ends with it.
+  Send and Stop stay one element, which keeps the focus as turns come and go. Typing goes on the same draft: a
+  phone's keyboard may correct a word as Send is touched. With Enter for new lines, Cmd/Ctrl+Shift+Enter is the
+  draft's for as long as there is anything to send, files and chips included.
+- **Two guards for a held key, each for what the other leaves.** `keepFocus` drops the repeats of a key that was
+  pressed on something else, on every control and field. `usePress` makes one press of a key held on the same
+  button, which `keepFocus` lets repeat, as a browser does.
+- **A thread's mode and its running turn's are two things.** `turnModes.ts` remembers for each running turn the
+  loosest mode it may still have. Only Claude Code takes a mode up at once for certain: it confirms the change on
+  the running session, Plan aside, which can wait for a fresh one. Codex carries the mode with the prompt, but a
+  turn is announced before its prompt goes out, so Full access picked in between is already that turn's. For
+  OpenCode and ACP agents nobody can say. There, and while a session may still be starting, the looser mode is
+  named until the turn is over. That can be too careful, never too reassuring.
+- **Every summary counts, not only the last.** They are noted as they are folded in, before a flush keeps only the
+  newest one: while a window sleeps, a thread can go to Full access and back. The summary a slow read
+  carries is used only if none came by itself meanwhile: the daemon takes it before it reads the journal, so the
+  read's cursor says nothing about its age. When a snapshot stands in for what was missed, a turn that
+  ran through the gap may have any mode: the control says "Maybe Full access", which claims neither.
+- **A re-run names its commit.** `ForgeRerunChecks.expected_head` is optional, and `ForgeChecks.rerun.at_head`
+  says that the daemon reads it. An older daemon is asked as before, and the page says that the newest commit
+  runs.
+- **Any hold takes the first press of a confirmation back,** also one that ends as it began.
+- **A saved copy says that it is one.** Its answers are held with the reason, on the card and on the phone.
+
+### Consequences
+
+- When a turn ends, the control can go from one mode's name to another's, and its width with it: the change is
+  real then. Nothing moves before.
+- Of a turn whose mode was changed before this app first heard of it, nothing is known, and the thread's mode is
+  shown. That needs the daemon: an optional `turn_runtime_mode` in `ThreadSummary`, the mode the session of the
+  running turn really has (`session_settings.runtime_mode`, clamped by the turn's ceiling), absent while no turn
+  runs. With it the guesses for OpenCode and ACP agents would go as well.
+- A queued message that another device changed can still be sent from here before this device has read the
+  change. `QueueAction` names the message, not its version; the daemon has to compare one.
+- A project's issue tracker can still change between the last check and the creation of an issue. The daemon has
+  to compare: `LinearCreateIssue` would carry an optional `expected` with `account_id` and `team_id`,
+  `JiraCreateIssue` one with `account_id` and the project's id, each checked against the mapping that is used,
+  and refused with `conflict`. The tracker's capabilities would say that the field is read, since an older
+  daemon ignores it.
+
+## ADR-323: Unsent words belong to a computer, not to its host's name
+
+**Status:** accepted. Extends ADR-094, ADR-270 and ADR-321, and closes the point that one left open.
+
+### Context
+
+Drafts, their files and chips, stashed prompts, answers, forms and starts were kept under the host id a daemon
+gives itself. That is made from the host's name. Two computers named alike had one draft for the next thread in
+`~/code`, also when they were in two accounts. ADR-321 says that everything kept names whose it is. This did not.
+
+### Decision
+
+- **The host part of every key names the computer too:** `host_studio@@machine:<id>`. One module (`keptHost.ts`)
+  knows every key kept by host, and all stores ask it.
+- **What a computer says of itself decides nothing.** A restored backup or a cloned disk names the same journal as
+  the first one, and would be shown its drafts and files. Only what this device pinned counts: the entry of the
+  account's list, the direct pairing, an SSH computer or a WSL distribution this desktop added, the desktop's own
+  daemon, and the daemon key every encrypted connection is checked against. `rein.kept.computers` holds these beside
+  each owner (`keptComputers.ts`). The first of them that is seen names the owner, and it stays that name. So the
+  owner is known before a computer answers, and a new journal changes nothing.
+- **A new way in to a computer that is known shares its owner when it has the same daemon key**, so a phone that uses
+  the pairing at home and the account elsewhere has one set of drafts. That holds only when one computer can have the
+  key, by the account's whole list and not by what was reached from here. While the list, or a key in it, is not known,
+  nothing is shared. Two entries of the list are always two computers, also with one key.
+  A way in that has an owner of its own keeps it.
+- **A daemon at a plain address has nothing pinned.** There its journal tells it apart, for that address alone. One
+  that names no journal gets a random name with each hello, which nothing else ever gets. From the next hello on
+  its words are offered.
+- **A thread says whose its words are.** Its id is on one computer, so which one is in front does not matter. For the
+  next thread, the box asks once which computer it is on, when it opens. What was pressed there stays that one's.
+- **Nothing an older build kept moves by itself.** It is offered where it is, under **n unsent**, by the name it was
+  kept for. A box that opens with nothing in it takes over what was kept for it, whole and in one step: words, files,
+  chips, stash and start. Once every copy is written, a record names the old entries that are over with
+  (`rein.kept.over.*`), and only then they go. If the app dies before the record, the box has nothing but copies, and
+  the next opening does it again. After it, the next start removes what is left. Without room for all, all stays.
+- **A box only takes over what is certainly its own.** A thread says so by its id. For the next thread in a folder,
+  only one computer that this device knows may have the name: connected, on the account, or known from before. Until
+  the account has listed its computers, nobody can say, and the box opens empty. The next time it opens, it looks again.
+  If two connected computers have a thread, as a restored copy has the same ids, its old words are not certain either.
+- **After a sign-out, old words from before it can be another person's.** They are neither offered nor taken over for a
+  computer of an account, also not for one of the same name in the next account. A pairing, and a computer that this
+  one added or is, belong to the device, whoever is signed in. Words written after the sign-out are as before, and the
+  computers of the account that left do not count for them.
+- **A file only leaves for the computer its draft is for.** That is asked right where it is sent, as another computer
+  of the same name can be in front before the box on screen has changed. An upload asks before each request, as a plain
+  address can come back with another daemon. The file then waits for its own computer.
+- **Another pairing in a computer's place deletes none of the person's words.** Unsaved edits and review comments
+  are offered like those of a computer that left the account. What came from the computer goes with its threads.
+
+### What an older build sees
+
+It reads an entry that was taken over as that of a host nobody has. It shows an empty box, leaves the entry alone and
+drops it after 30 days as this build would. What is typed there goes under the bare name again, and this build offers
+it or takes it over like any other.
+
+### Consequences
+
+- Old words from before a sign-out that are not offered stay unseen, also when the same person signs in again. Drafts
+  with their files, answers and forms go after 30 days. Stashed prompts and chips have no such limit and stay stored.
+  Chips alone do not say when they were written, and count as from before.
+- Only text can be offered. The files of an old draft stay with it until a box takes it over, or go when it is
+  discarded.
+- **An earlier draft moved everything at once, in the background, into boxes that could be open.** That needed a journal
+  of moves, keys that lead to other keys, and windows that follow each other, and two reviews found most of their
+  faults there. The price of this way: a box that opens before the account's list is there, as the start screen's
+  often does, shows the old draft only when it is opened again. Until then it is under **n unsent**.
+- **Some computers cannot be recognised when they are reached in two ways.** Each way then has drafts of its own.
+  Nothing is lost: a draft shows again when the computer is reached the way it was written. That is so
+  - for a daemon at a plain address and the same one paired or on the account;
+  - for a direct pairing whose key two entries of the account's list have;
+  - for two ways in that were both used before the same key showed for them.
+- A copied disk that also has the daemon's key cannot be told from the first one where both are reached by a direct
+  pairing, as the pairing is with that key.
+- A computer without words is forgotten after a month without a hello, at the app's start or within the hour. A chosen
+  folder is no words, and goes with it.
+- The table in ADR-321 now reads "computer (what this device pinned)" wherever it says host name. The folder that new
+  threads start in, and the last project drafted in, follow the same rule.
+- **Which folders are closed in the sidebar, and their own order, still go by host name and path.** That is how the
+  list looks, not words, and a name shared by two computers only folds a folder on both.

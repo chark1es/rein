@@ -289,6 +289,7 @@
     "failed": "No se cargaron las comprobaciones",
     "viewLog": "Ver registro",
     "rerunning": "Reejecutando…",
+    "rerunsNewest": "Esto vuelve a ejecutar el commit más reciente de la pull request, que puede ser posterior a {{commit}}.",
     "rerunFailed": "Reejecutar fallidas",
     "none": "Sin comprobaciones",
     "noneBody": "Esta forja no informa de comprobaciones para el commit actual."

@@ -80,11 +80,13 @@ import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/
 import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isArchived, isLegacySummary, isSettled, partitionThreads } from "@/lib/inbox";
+import { meetThread, setKeptHosts } from "@/lib/keptHost";
 import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { trimMessage } from "@/lib/messageText";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
-import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
+import { localDaemonShell } from "@/lib/platform/localDaemonShell";
+import { hasLocalDaemon, isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import type { PullRequestStart } from "@/lib/pullStart";
 import { forgetVisits, rememberVisit, renameVisit } from "@/lib/recentThreads";
 import {
@@ -144,6 +146,7 @@ import {
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
 import type { Pass } from "./cache/fence";
 import {
+  accountMark,
   forgetLongRefused,
   forgetSavedHost,
   reachSaved,
@@ -173,6 +176,13 @@ import {
   removeHeldReply,
   saveHeldReply,
 } from "./heldReplies";
+import {
+  KEPT_COMPUTERS_KEY,
+  noteKeptComputer,
+  ownerFor,
+  type Proofs,
+  rememberComputer,
+} from "./keptComputers";
 import { knownNotKept } from "./keptMachines";
 import {
   defaultNewThreadMachine,
@@ -190,6 +200,7 @@ import {
   writeLastNewThreadMachine,
   writeMachineColor,
   wslDistroOf,
+  wslMachineKey,
 } from "./machines";
 import {
   changedFields,
@@ -222,7 +233,6 @@ import {
   nextExpiry,
   noteAccepted,
   noteRefusal,
-  noteReplaced,
   onRefusalsChange,
   refusalOf,
   refuses,
@@ -233,6 +243,7 @@ import { forgetRefusedSend, noteRefusedSend, resetRefusedSendsForTests } from ".
 import { forgetStreamPlaces } from "./streamPlaces";
 import { mergeThreadList } from "./threadList";
 import { inTurn } from "./threadTurns";
+import { noteTurnEdge, noteTurnGap, noteTurnMode, watchTurnModes } from "./turnModes";
 
 export type Theme = "light" | "dark" | "system";
 
@@ -783,6 +794,7 @@ function createStore(initial: AppState): Store {
 }
 
 export const store = createStore(createInitialState());
+watchTurnModes(store);
 
 export function useApp<T>(selector: (state: AppState) => T): T {
   return useSyncExternalStore(
@@ -2500,11 +2512,31 @@ export function flushEvents(): void {
       return state;
     }
   }
+  /**
+   * A summary is noted as it is folded in, with the transcript as it is at that
+   * point: a mode the thread had for a moment only may be the running turn's.
+   */
+  const noteMode = ({ event }: EventEnvelope, key: MachineKey | null, folded: AppState) => {
+    const merged = (id: ThreadId) => (key === null ? id : scopedThreadId(key, id));
+    if (event.type === "turn_started" || event.type === "turn_completed") {
+      noteTurnEdge(merged(event.thread_id));
+      const now = folded.threads[event.thread_id];
+      if (now && event.type === "turn_started") {
+        noteTurnMode(merged(event.thread_id), now, folded.logs[event.thread_id]);
+      }
+      return;
+    }
+    if (event.type !== "thread_upserted") return;
+    const { type: _type, ...summary } = event;
+    const id = summary.thread_id;
+    noteTurnMode(merged(id), summary, folded.logs[id]);
+  };
   for (const { envelope, app } of batch) {
     // An event belongs to the computer whose connection sent it, whichever
     // one is in front by the time it is applied (ADR-115).
     if (app === null || app === client) {
       next = fold(next, envelope, app ?? client);
+      if (!failed.has(envelope)) noteMode(envelope, next.focus, next);
       continue;
     }
     const key = clientKeys.get(app);
@@ -2523,6 +2555,7 @@ export function flushEvents(): void {
       for (const threadId of adoptedStarts.splice(mark)) rereadInFront(key, threadId);
     }
     if (applied === composed) continue;
+    if (!failed.has(envelope)) noteMode(envelope, key, applied);
     next = { ...next, elsewhere: { ...next.elsewhere, [key]: sliceOf(applied) } };
   }
   if (next !== before) setState(next);
@@ -2850,6 +2883,10 @@ type BackgroundMachine = {
 const background = new Map<MachineKey, BackgroundMachine>();
 /** The hello of the client in front, kept for when it moves to the back. */
 let frontReady: ReadyInfo | null = null;
+/** Whose words a connection has that only its hello can say it of (`ownerOf`). */
+const unprovenOwners = new WeakMap<ReinClient, string>();
+/** What `ownerOf` found for a connection, until it says hello again or another window notes a computer. */
+let ownerBy = new WeakMap<ReinClient, string>();
 /** The computer each connection's last hello came from. */
 const reachedBy = new WeakMap<ReinClient, ComputerIdentity>();
 
@@ -3323,6 +3360,7 @@ function wireClient(app: ReinClient): void {
       hostKey: hostKeyFor(info.journalId ?? null, info.daemonMachineId),
     });
     noteAccepted(answered);
+    noteOwner(app, answered, info);
     noteHostLoad(app, machineOfClient(app), info.hostLoad ?? null);
     if (app !== client) {
       backgroundReady(app, info);
@@ -3675,6 +3713,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     entry.listed = false;
     entry.listedBoot = null;
   }
+  if (info.snapshotRequired) noteTurnGap(key, sliceFor(key)?.logs ?? {});
   if (otherJournal) {
     entry.opened = [];
     entry.warm = [];
@@ -3980,6 +4019,173 @@ function imageHostOf(app: object): string | null {
     ? hostKeyFor(info.journalId ?? null, info.daemonMachineId)
     : (getState().elsewhere[key]?.savedData?.hostKey ?? null);
 }
+
+/** The daemon key of a computer the shell added over SSH; the sync of computers says. */
+const sshDaemonKeys = new Map<MachineKey, string>();
+export function noteSshDaemonKey(key: MachineKey, daemonKey: string): void {
+  sshDaemonKeys.set(key, daemonKey);
+}
+
+/**
+ * What proves which computer `key` leads to (`keptComputers.ts`): what this device
+ * pinned, never what a hello says. Empty for a daemon at an address, which nothing
+ * proves. Null while a pairing is being made, and in the demo and mock sessions,
+ * whose computer is no other's.
+ */
+export function proofsOf(key: MachineKey): Proofs | null {
+  if (isDemoMode()) return null;
+  const config = readBootConfig();
+  if (config.mock) return null;
+  const machine = machineIdOf(key);
+  const target = cacheTargetFor(key);
+  const daemonKey = machine
+    ? remoteDescriptor(machine)?.daemonNoiseKey
+    : target?.startsWith("paired:")
+      ? target.slice("paired:".length)
+      : sshDaemonKeys.get(key);
+  const proven = daemonKey ? [`key:${daemonKey.toLowerCase()}`] : [];
+  if (target !== null) return [target, ...proven];
+  if (key !== LOCAL_MACHINE) return [key, ...proven];
+  if (config.localSecure) return null;
+  // The desktop's shell dials its own user's daemon and no other (ADR-261).
+  if (localDaemonShell() === null) return [];
+  return [config.wslPrimary ? wslMachineKey(config.wslPrimary) : "own"];
+}
+
+/**
+ * What the words kept for `key`'s computer go under (`keptHost.ts`, ADR-323): known
+ * before it answers, and the same after. Only a daemon at an address has to answer
+ * first. Null while nothing is known.
+ */
+function ownerOf(key: MachineKey): string | null {
+  const app = key === (getState().focus ?? frontKey()) ? client : background.get(key)?.client;
+  const had = app ? ownerBy.get(app) : undefined;
+  if (had !== undefined) return had;
+  const proofs = proofsOf(key);
+  if (proofs === null || (proofs.length === 0 && !app)) return null;
+  const owner = proofs.length > 0 ? ownerFor(proofs) : ((app && unprovenOwners.get(app)) ?? null);
+  if (app && owner !== null) ownerBy.set(app, owner);
+  return owner;
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", ({ key }) => {
+    if (key === null || key === KEPT_COMPUTERS_KEY) ownerBy = new WeakMap();
+  });
+}
+
+/**
+ * Notes the computer that just answered. At an address any computer can: its journal
+ * tells it apart there, and is no proof anywhere else. Without one, each hello can
+ * be another computer's: its words go under a name nothing else ever gets, and are
+ * offered from the next hello on.
+ */
+function noteOwner(app: ReinClient, key: MachineKey, info: ReadyInfo): void {
+  const proofs = proofsOf(key);
+  ownerBy = new WeakMap();
+  if (proofs === null) return;
+  const own = info.hosts.find(({ host_id }) => host_id === info.localHostId);
+  const hosts = [info.localHostId, ...info.hosts.map(({ host_id }) => host_id)];
+  const about = {
+    way: key,
+    name: getState().machines[key]?.name || (own?.name ?? ""),
+    hosts: hosts.filter((host) => host !== null),
+    after: accountMark(),
+  };
+  if (proofs.length > 0) {
+    noteKeptComputer(proofs, about);
+    return;
+  }
+  const named = info.journalId ? `journal:${info.journalId}` : `once:${newStartId()}`;
+  unprovenOwners.set(app, named);
+  noteKeptComputer(proofs, about, { named });
+}
+
+/** Words typed while a thread was starting go under its real id, on its own computer. */
+function moveStartedDraft(
+  key: MachineKey | null,
+  host: HostId,
+  tempId: ThreadId,
+  threadId: ThreadId,
+): void {
+  const way = key ?? getState().focus ?? frontKey();
+  const owner = ownerOf(way);
+  if (owner !== null) meetThread(way, host, threadId, owner);
+  moveLocalThreadDraft(host, tempId, threadId);
+}
+
+/** The owners whose words can be reached now: on a computer that is connected and accepts this device. */
+export function reachableOwners(state: AppState = getState()): string[] {
+  return connectedMachines(state)
+    .filter((key) => keptDataAccess(key) === "use")
+    .map(ownerOf)
+    .filter((owner) => owner !== null);
+}
+
+/** The computers this app is connected to: what proves each, and its hosts' names. */
+export function namedComputers(
+  state: AppState = getState(),
+): { key: MachineKey; owner: string | null; proofs: Proofs; hosts: string[] }[] {
+  return connectedMachines(state).map((key) => {
+    const slice = sliceFor(key, state);
+    const owner = ownerOf(key);
+    const proofs = proofsOf(key) ?? [];
+    // Only for its place in the account's list: this computer's own daemon, or the
+    // one this page came from, is believed about that. No other one is.
+    const isOwn =
+      wslDistroOf(key) !== null ||
+      (key === LOCAL_MACHINE && hasLocalDaemon() && cacheTargetFor(key) === null);
+    const entry = isOwn && slice?.daemonMachineId ? machineKeyFor(slice.daemonMachineId) : null;
+    return {
+      key,
+      owner,
+      proofs: [...new Set([...proofs, owner, entry])].filter((proof) => proof !== null),
+      hosts: [
+        ...new Set([
+          ...(slice?.localHostId ? [slice.localHostId] : []),
+          ...Object.keys(slice?.hosts ?? {}),
+        ]),
+      ],
+    };
+  });
+}
+
+/** Notes what is known of the computer whose words `owner` names. */
+function rememberOwner(owner: string): void {
+  const known = namedComputers().find((computer) => computer.owner === owner);
+  const proofs = known ? proofsOf(known.key) : null;
+  // One at an address was noted at its hello, before it had a name.
+  if (!known || !proofs || proofs.length === 0) return;
+  const name = getState().machines[known.key]?.name ?? "";
+  rememberComputer(proofs, { way: known.key, name, hosts: known.hosts, after: accountMark() });
+}
+
+setKeptHosts({
+  ofThread: (host, threadId, machine) => {
+    const state = getState();
+    const has = (key: MachineKey) => sliceFor(key, state)?.threads?.[threadId]?.host === host;
+    // The computer in front comes first: its threads are on screen.
+    const key = machine ?? connectedMachines(state).find(has);
+    return key === undefined ? null : ownerOf(key);
+  },
+  ofComputer: (machine) => ownerOf(machine ?? getState().focus ?? frontKey()),
+  ofClient: (app) => {
+    const key = clientKeys.get(app as ReinClient);
+    return key === undefined ? null : ownerOf(key);
+  },
+  front: () => getState().focus ?? frontKey(),
+  countOf: (host, threadId) => {
+    const state = getState();
+    return connectedMachines(state).filter(
+      (key) => sliceFor(key, state)?.threads?.[threadId]?.host === host,
+    ).length;
+  },
+  hasThread: (app, threadId) => {
+    const key = clientKeys.get(app as ReinClient) ?? null;
+    return key !== null && listIsLive(key) && sliceFor(key)?.threads[threadId] !== undefined;
+  },
+  remember: rememberOwner,
+});
 
 setImageHost(imageHostOf);
 setKeptDataTarget((key) => cacheTargetFor(key) ?? key);
@@ -4974,6 +5180,7 @@ function adoptLiveHost(info: ReadyInfo): void {
   liveBootId = info.daemonBootId;
   if (info.snapshotRequired) {
     const state = getState();
+    noteTurnGap(state.focus, state.logs);
     setState({ ...state, logs: outdatedLogs(getClient(), state.logs), threadSeqs: {} });
   }
   // A daemon reached by address had no trusted identity at boot; now that
@@ -5037,14 +5244,6 @@ function noteRefusedBy(key: MachineKey): void {
   noteRefusal(key, { name, host });
   sweepRefused();
   if (sshIdOf(key) === null) retryRefusedLater();
-}
-
-/** Another pairing is about to take the place of this device's own, kept under `target`. */
-export function notePairingReplaced(target: string): void {
-  const slice = sliceFor(LOCAL_MACHINE);
-  const host = slice?.localHostId ?? null;
-  const known = getState().machines[LOCAL_MACHINE]?.name;
-  noteReplaced(target, { name: known ?? (host ? slice?.hosts[host]?.name : null) ?? "", host });
 }
 
 /** One this tab is connected to accepts this device, whatever another tab was told. */
@@ -5489,6 +5688,7 @@ export async function loadThread(
   const app = getClient();
   const generation = viewGeneration;
   const outdated = readsOutdated.get(app);
+  const shownBefore = state.threads[threadId];
   // A load that builds the log from nothing replaces its older side too: an
   // older page read for the log it replaces is not used (ADR-229).
   if (options.fresh === true || sinceSeq === 0) bumpTailEpoch(threadId);
@@ -5560,8 +5760,18 @@ export async function loadThread(
       if (page.next_seq > log.nextSeq) log = { ...log, nextSeq: page.next_seq };
       pages += 1;
       if (!page.more || pages > 10_000) {
+        // What waits for its frame came before this answer: it is folded, and
+        // held, first, or an older summary would land after the page's.
+        flushEvents();
         const current = getState();
         const onScreen = current.logs[threadId];
+        // A summary that came by itself while this was read stays: a finished turn
+        // does not run again, nor is a mode forgotten that the thread has by now.
+        // The page's cursor cannot say that its own is newer: the daemon takes the
+        // summary first and reads the journal after it (ADR-322).
+        const shown = current.threads[threadId];
+        const shownSeq = current.threadSeqs[threadId] ?? 0;
+        const summary = shown && shown !== shownBefore ? shown : page.summary;
         // The sends this device has in flight are the ones on screen now: one
         // may have been sent, refused or queued since this read began. One its
         // pages already carried is left out: that would show it twice.
@@ -5592,10 +5802,11 @@ export async function loadThread(
         };
         setState({
           ...current,
-          threads: { ...current.threads, [threadId]: page.summary },
+          threads: { ...current.threads, [threadId]: summary },
+          // How far the summary goes, not the log: held events are none of it.
           threadSeqs: {
             ...current.threadSeqs,
-            [threadId]: Math.max(current.threadSeqs[threadId] ?? 0, log.nextSeq),
+            [threadId]: Math.max(shownSeq, summary === page.summary ? page.next_seq : 0),
           },
           logs: { ...current.logs, [threadId]: log },
           threadErrors: omitKey(current.threadErrors, threadId),
@@ -5606,7 +5817,7 @@ export async function loadThread(
         else if (overflowed) void loadThread(threadId, log.nextSeq);
         // The summary only counts the queue; a thread opened while messages
         // wait needs its rows even before another event arrives.
-        if (page.summary.queued_count > 0) void loadThreadQueue(threadId);
+        if (summary.queued_count > 0) void loadThreadQueue(threadId);
         return;
       }
     }
@@ -5976,7 +6187,7 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
         pendingCreates = pendingCreates.filter((pending) => pending.tempId !== consumed.tempId);
         // Text typed while the thread was still optimistic belongs to the
         // real id now; the temp id is never written to storage.
-        moveLocalThreadDraft(summary.host, consumed.tempId, summary.thread_id);
+        moveStartedDraft(foldingFor, summary.host, consumed.tempId, summary.thread_id);
         renameOpened(consumed.tempId, summary.thread_id, foldingFor);
         if (ui.route.kind === "thread" && ui.route.threadId === consumed.tempId) {
           ui = {
@@ -9768,7 +9979,7 @@ function reconcileCreatedThread(
     });
     // As in front below: its computer followed none of it by this id yet.
     if (adopted) rereadInFront(key, threadId);
-    moveLocalThreadDraft(created.host, tempId, threadId);
+    moveStartedDraft(key, created.host, tempId, threadId);
     renameOpened(tempId, threadId, key);
     return;
   }
@@ -9793,7 +10004,7 @@ function reconcileCreatedThread(
   }
   const pendingCreates = state.pendingCreates.filter((pending) => pending.tempId !== tempId);
 
-  moveLocalThreadDraft(created.host, tempId, threadId);
+  moveStartedDraft(null, created.host, tempId, threadId);
   renameOpened(tempId, threadId);
 
   let ui = state.ui;

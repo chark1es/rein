@@ -277,6 +277,7 @@
     "failed": "检查未能加载",
     "viewLog": "查看日志",
     "rerunning": "正在重新运行…",
+    "rerunsNewest": "这会对拉取请求的最新提交重新运行，它可能比 {{commit}} 更新。",
     "rerunFailed": "重新运行失败项",
     "none": "没有检查",
     "noneBody": "此平台没有报告当前提交的检查。"

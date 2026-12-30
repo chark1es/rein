@@ -118,6 +118,7 @@ import {
   openNewThread,
   openShortcuts,
   openThread,
+  pendingApprovalKind,
   setPanelTab,
   setThreadAutoSettle,
   snoozeThread,
@@ -285,7 +286,12 @@ function openFromPalette(threadId: string): void {
   openThread(threadId);
 }
 
-export function CommandPalette() {
+export function CommandPalette({
+  seen = null,
+}: {
+  /** The approval on screen when this was asked for (`approvalOnScreen`), before anything covered it. */
+  seen?: { id: string; read: boolean } | null;
+}) {
   const open = useApp((state) => state.ui.paletteOpen);
   const route = useWhileOpen((state) => state.ui.route);
   const localThreads = useWhileOpen((state) => state.threads);
@@ -302,10 +308,20 @@ export function CommandPalette() {
   const sidebarOpen = useWhileOpen((state) => state.ui.layout.sidebarOpen);
   const panelOpen = useWhileOpen((state) => state.ui.layout.panelOpen);
   const terminalOpen = useWhileOpen((state) => state.ui.layout.terminalOpen);
-  const approvalId = useWhileOpen((state) =>
+  const answerableId = useWhileOpen((state) =>
     state.ui.route.kind === "thread"
       ? answerableApprovalIn(state.logs[state.ui.route.threadId])
       : null,
+  );
+  // The one that was on screen when the palette was asked for. Once it is
+  // settled both commands go: the next one was seen by nobody (ADR-322).
+  const approvalId = seen !== null && answerableId === seen.id ? answerableId : null;
+  // A question is answered in its own fields (ADR-156).
+  const isQuestion = useWhileOpen(
+    (state) =>
+      approvalId !== null &&
+      state.ui.route.kind === "thread" &&
+      pendingApprovalKind(state.logs[state.ui.route.threadId], approvalId) === "question",
   );
   const { t } = useTranslation("commands");
   const { t: sidebarT } = useTranslation("sidebar");
@@ -454,15 +470,20 @@ export function CommandPalette() {
       rows: [
         ...(approvalId
           ? [
-              paletteRow({
-                key: "approve",
-                row: named("approval.approve"),
-                synonyms: "approve pending action go",
-                icon: <ShieldCheckIcon aria-hidden />,
-                command: "approval.approve",
-                onSelect: () =>
-                  close(() => void answerApproval(current.thread_id, approvalId, "approve")),
-              }),
+              // Nor is one approved from here whose last lines nobody scrolled to.
+              ...(isQuestion || !seen?.read
+                ? []
+                : [
+                    paletteRow({
+                      key: "approve",
+                      row: named("approval.approve"),
+                      synonyms: "approve pending action go",
+                      icon: <ShieldCheckIcon aria-hidden />,
+                      command: "approval.approve",
+                      onSelect: () =>
+                        close(() => void answerApproval(current.thread_id, approvalId, "approve")),
+                    }),
+                  ]),
               paletteRow({
                 key: "deny",
                 row: named("approval.deny"),

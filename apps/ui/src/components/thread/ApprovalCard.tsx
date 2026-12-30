@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { ShortcutCaps } from "@/components/ui/kbd";
+import { HeldButton } from "@/components/ui/tips";
 import { giveFocusBack } from "@/features/composer/autofocus";
 import {
   approvalPromptText,
@@ -13,6 +14,7 @@ import {
 } from "@/features/subagents/subagentStore";
 import type { ApprovalDecision } from "@/gen";
 import { offerAnswer } from "@/hooks/approvalShortcut";
+import { usePress } from "@/hooks/use-press";
 import { answerApproval } from "@/lib/answerApproval";
 import { optionDecision } from "@/lib/approvalOptions";
 import { tildePath } from "@/lib/format";
@@ -91,10 +93,13 @@ function ApprovalCardBody({
   const hostName = place.host;
   const harness = place.harness;
   const hostOnline = hosts[summary?.host ?? ""]?.online ?? false;
-  // A copy saved on this device leaves the command out. Until the thread is
-  // read, nobody can say what they would be approving.
-  const unread = log?.cached === true && first.prompt.trim() === "";
-  const blocked = linkDown || firstConnect || !hostOnline || unread;
+  const away = linkDown || firstConnect || !hostOnline;
+  // A copy saved on this device may be out of date, and can leave the command
+  // out. No answer is taken for it until the thread is read (`answerApproval`).
+  const saved = log?.cached === true;
+  const blocked = away || saved;
+  /** Why the buttons do nothing though the computer is there; null otherwise. */
+  const held = saved && !away ? t("approval.savedCopy") : null;
   const sending = status === "sending";
   const waiting = blocked || sending;
   // An answer that went out may have arrived: "Nothing runs until you do"
@@ -119,6 +124,18 @@ function ApprovalCardBody({
   const isQuestion = first.approvalKind === "question";
   const isPlan = first.approvalKind === "plan";
   const keepPlanning = () => respond("deny", feedback.trim() || undefined);
+  const press = usePress();
+  /**
+   * What a press is a yes to: this answer to this request, as both read now, and
+   * whether it could be given. One begun while another answer was on its way is
+   * not for the card that comes back when that one failed.
+   */
+  const about = (what: string) =>
+    JSON.stringify([
+      [first.approvalId, what, approvalPromptText(first)],
+      [saved, waiting],
+      [draft.answers, feedback],
+    ]);
 
   return (
     <section
@@ -158,6 +175,7 @@ function ApprovalCardBody({
         <QuestionFields
           draft={draft}
           disabled={blocked}
+          about={about("answer")}
           onSend={(optionId) => respond("approve", optionId)}
         />
       ) : isPlan ? (
@@ -172,22 +190,28 @@ function ApprovalCardBody({
         </>
       ) : (
         <>
-          <div className="q-cmd">{approvalPromptText(first)}</div>
+          <div className="q-cmd" data-approval-asks="">
+            {approvalPromptText(first)}
+          </div>
           {first.options.length > 0 ? (
-            <div className="q-ask-f" style={{ marginTop: 8 }}>
+            // New buttons once the thread was read: nothing pressed, and no focus,
+            // on the saved copy goes over to them.
+            <div key={`${saved}`} className="q-ask-f" style={{ marginTop: 8 }}>
               {first.options.map((option) => (
-                <button
+                <HeldButton
                   key={option.id}
-                  type="button"
+                  reason={held}
                   className="q-btn secondary"
                   disabled={blocked}
                   aria-disabled={waiting || undefined}
                   // Each option sends its own decision: a harness's Deny
                   // and Cancel options deny and cancel, from an older daemon too.
-                  onClick={() => respond(optionDecision(option), option.id)}
+                  {...press.button(about(`option ${option.id}`), {
+                    onClick: () => respond(optionDecision(option), option.id),
+                  })}
                 >
                   {option.label}
-                </button>
+                </HeldButton>
               ))}
             </div>
           ) : null}
@@ -206,18 +230,21 @@ function ApprovalCardBody({
           >
             {t("approval.mayNotHaveSent")}
           </span>
-        ) : blocked && !unread ? (
+        ) : blocked ? (
           <span className="q-faint" style={{ fontSize: 12 }}>
-            {t("approval.reconnect")}
+            {held ?? t("approval.reconnect")}
           </span>
         ) : null}
         <span className="grow" />
-        <button
-          type="button"
+        <HeldButton
+          key={`deny ${saved}`}
+          reason={held}
           className="q-btn secondary"
           disabled={blocked}
           aria-disabled={waiting || undefined}
-          onClick={() => (isPlan ? keepPlanning() : respond("deny"))}
+          {...press.button(about("deny"), {
+            onClick: () => (isPlan ? keepPlanning() : respond("deny")),
+          })}
         >
           {isQuestion
             ? t("approval.skip")
@@ -230,19 +257,22 @@ function ApprovalCardBody({
               className={isPlan && feedback ? "invisible" : undefined}
             />
           ) : null}
-        </button>
+        </HeldButton>
         {isQuestion && !draft.showSend ? null : (
-          <button
-            type="button"
+          <HeldButton
+            key={`approve ${saved}`}
+            reason={held}
             className="q-btn primary"
             data-approval-action="approve"
             disabled={blocked || (isQuestion && !draft.complete)}
             aria-disabled={waiting || undefined}
-            onClick={() => {
-              if (!isQuestion) return respond("approve");
-              const optionId = draft.optionId();
-              if (optionId !== null) respond("approve", optionId);
-            }}
+            {...press.button(about("approve"), {
+              onClick: () => {
+                if (!isQuestion) return respond("approve");
+                const optionId = draft.optionId();
+                if (optionId !== null) respond("approve", optionId);
+              },
+            })}
           >
             <SwapLabel
               labels={[
@@ -262,7 +292,7 @@ function ApprovalCardBody({
                 className={sending || (isPlan && feedback) ? "invisible" : undefined}
               />
             ) : null}
-          </button>
+          </HeldButton>
         )}
       </div>
     </section>
