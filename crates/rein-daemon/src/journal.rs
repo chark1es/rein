@@ -276,6 +276,17 @@ pub struct QuarantinedThread {
     /// replies, restart continuations or other work remain due.
     pub(crate) queued: Option<usize>,
     pub(crate) claimed: Option<usize>,
+    /// Independent evidence from the subagent database, attached once
+    /// while the supervisor restores its records.
+    pub(crate) run: std::sync::OnceLock<HeldRun>,
+}
+
+#[derive(Debug)]
+pub(crate) struct HeldRun {
+    pub parent: ThreadId,
+    pub active: bool,
+    pub stop_owed: bool,
+    pub wake_owed: bool,
 }
 
 impl From<&ThreadMeta> for QuarantinedThread {
@@ -291,6 +302,7 @@ impl From<&ThreadMeta> for QuarantinedThread {
                 .or_else(|| meta.side_chat_of.clone())),
             queued: Some(meta.queued.len()),
             claimed: Some(meta.claimed.len()),
+            run: Default::default(),
         }
     }
 }
@@ -330,6 +342,7 @@ impl QuarantinedThread {
                 .ok()
                 .flatten()
                 .map(|v| v.len()),
+            run: Default::default(),
             claimed: read::<Vec<QueuedClaim>>(row, "claimed_json")
                 .ok()
                 .flatten()

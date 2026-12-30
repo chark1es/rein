@@ -9546,6 +9546,36 @@ impl ThreadManager {
         }
     }
 
+    pub(crate) fn hold_recovered_run(&self, child: &ThreadId, run: crate::journal::HeldRun) {
+        if let Some(row) = self
+            .inner
+            .quarantined
+            .get()
+            .and_then(|held| held.get(child))
+        {
+            tracing::warn!(%child, parent = %run.parent, stop_owed = run.stop_owed, wake_owed = run.wake_owed,
+                "keeping the subagent record until the child can be read");
+            let _ = row.run.set(run);
+        }
+    }
+
+    pub(crate) fn held_child_count(&self, parent: &ThreadId) -> usize {
+        self.inner.quarantined.get().map_or(0, |held| {
+            held.values()
+                .filter(|row| {
+                    row.run.get().map_or_else(
+                        || {
+                            row.parent
+                                .as_ref()
+                                .map_or(true, |id| id.as_ref() == Some(parent))
+                        },
+                        |run| run.active && &run.parent == parent,
+                    )
+                })
+                .count()
+        })
+    }
+
     pub(crate) fn blocked_by_child(&self, parent: &ThreadId) -> bool {
         self.inner.blocked_by_child(parent)
     }
@@ -20644,9 +20674,12 @@ impl Inner {
 
     fn blocked_by_child(&self, parent: &ThreadId) -> bool {
         self.quarantined.get().is_some_and(|held| {
-            held.values().any(|row| match &row.parent {
-                Err(()) => true,
-                Ok(id) => id.as_ref() == Some(parent),
+            held.values().any(|row| {
+                row.run.get().is_some_and(|run| &run.parent == parent)
+                    || match &row.parent {
+                        Err(()) => true,
+                        Ok(id) => id.as_ref() == Some(parent),
+                    }
             })
         })
     }
@@ -33201,6 +33234,18 @@ mod tests {
             assert!(manager.blocked_by_child(&ThreadId::new("healthy")));
             assert!(!manager.blocked_by_child(&ThreadId::new("unrelated")));
             assert!(manager.owes_turn(&ThreadId::new("healthy")).await);
+            let owner = ThreadId::new(format!("parent_{field}"));
+            manager.hold_recovered_run(
+                &id,
+                crate::journal::HeldRun {
+                    parent: owner.clone(),
+                    active: true,
+                    stop_owed: false,
+                    wake_owed: true,
+                },
+            );
+            assert_eq!(manager.held_child_count(&owner), 1);
+            assert!(manager.blocked_by_child(&owner));
             assert!(matches!(
                 manager
                     .move_thread_to_project(&ThreadId::new("healthy"), "/other")

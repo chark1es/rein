@@ -850,6 +850,19 @@ impl Inner {
         if self.owned_by(id, origin).await {
             return Ok(());
         }
+        if self
+            .records
+            .lock()
+            .await
+            .quarantined
+            .get(id.as_str())
+            .and_then(Option::as_ref)
+            == Some(&origin.machine)
+        {
+            return Err(SubagentError::Conflict(format!(
+                "subagent {id} needs journal repair on this computer"
+            )));
+        }
         // A rolled-back start is still Gone for retry purposes. Only the
         // computer that requested it can see the underlying failure.
         if let Some(start) = start
@@ -1026,7 +1039,13 @@ impl Inner {
         // one is taken from another computer.
         worktree::canonical_id(spawn.subagent_id.as_str()).map_err(SubagentError::Invalid)?;
         let id = spawn.subagent_id.clone();
-        if self.records.lock().await.quarantined.contains(id.as_str()) {
+        if self
+            .records
+            .lock()
+            .await
+            .quarantined
+            .contains_key(id.as_str())
+        {
             return Err(SubagentError::Conflict(format!(
                 "subagent {id} already exists here"
             )));
@@ -1839,6 +1858,33 @@ mod tests {
         assert!(!current.finalizing);
         assert_eq!(current.view.state, SubagentState::Running);
         assert!(current.view.result.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_peer_must_not_replace_an_unreadable_run() {
+        let data = tempfile::tempdir().unwrap();
+        let (manager, _) = manager_with_projects(data.path(), data.path()).await;
+        let owner = laptop();
+        let id = SubagentId::new("sa_1");
+        manager
+            .inner
+            .records
+            .lock()
+            .await
+            .quarantined
+            .insert(id.as_str().to_owned(), Some(owner.machine.clone()));
+        assert!(matches!(
+            manager.inner.ensure_owned(&owner, &id).await,
+            Err(SubagentError::Conflict(_))
+        ));
+        let other = RemoteOrigin {
+            machine: rein_protocol::HostId::new("host_other"),
+            machine_name: "Other".into(),
+        };
+        assert!(matches!(
+            manager.inner.ensure_owned(&other, &id).await,
+            Err(SubagentError::NotFound(_))
+        ));
     }
 
     #[tokio::test]

@@ -794,6 +794,9 @@ impl SubagentManager {
     pub async fn cancel(&self, subagent_id: &SubagentId) -> Result<SubagentView, SubagentError> {
         let remote = {
             let records = self.inner.records.lock().await;
+            if records.quarantined.contains_key(subagent_id.as_str()) {
+                return Err(SubagentError::Conflict("The child thread cannot be read. Repair its saved data before retrying the stop.".into()));
+            }
             records
                 .get(subagent_id.as_str())
                 .is_some_and(|record| record.view.remote.is_some())
@@ -1100,18 +1103,25 @@ impl Inner {
         let mut restored = Vec::with_capacity(stored.len());
         for stored in stored {
             if stored.view.remote.is_none()
-                && stored
-                    .view
-                    .child_thread_id
-                    .as_ref()
-                    .is_some_and(|child| self.threads.quarantined(child))
+                && let Some(child) = &stored.view.child_thread_id
+                && self.threads.quarantined(child)
             {
                 // A missing summary is not evidence that this run ended.
                 // Keep its record unchanged and refuse peer retries of the id.
+                self.threads.hold_recovered_run(
+                    child,
+                    crate::journal::HeldRun {
+                        parent: stored.view.parent_thread_id.clone(),
+                        active: stored.origin.is_none() && !stored.view.is_terminal(),
+                        stop_owed: stored.stop_owed || stored.cancel_requested,
+                        wake_owed: stored.wake_owed,
+                    },
+                );
                 let mut records = self.records.lock().await;
-                records
-                    .quarantined
-                    .insert(stored.view.subagent_id.as_str().to_owned());
+                records.quarantined.insert(
+                    stored.view.subagent_id.as_str().to_owned(),
+                    stored.origin.as_ref().map(|origin| origin.machine.clone()),
+                );
                 if stored.origin.is_none()
                     && let Some(request) = stored.view.launch.request_id
                 {

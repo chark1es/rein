@@ -77,7 +77,7 @@ impl Inner {
                     && !record.view.is_terminal()
             })
             .count();
-        running + self.places.held(parent)
+        running + self.places.held(parent) + self.threads.held_child_count(parent)
     }
 
     /// The limit, and how many of `parent`'s subagents are at work.
