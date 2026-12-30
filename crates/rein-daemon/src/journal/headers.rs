@@ -206,7 +206,10 @@ impl SqliteJournal {
                 && let Some(&cut) = positions.get(&id)
             {
                 for (id, turn, cue, _) in live.drain(cut..) {
-                    positions.remove(&id);
+                    // A later copy may share the id of a surviving prompt.
+                    if positions.get(&id).is_some_and(|&at| at >= cut) {
+                        positions.remove(&id);
+                    }
                     if cue {
                         cues.remove(&turn);
                         removed.insert(turn);
@@ -360,6 +363,49 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(triggers, ["daemon_header_update"]);
+    }
+
+    #[tokio::test]
+    async fn cutting_a_later_copy_keeps_the_first_prompt_editable() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("copies");
+        let prompt = |id: &str, turn: &str| Event::ItemCompleted {
+            thread_id: thread.clone(),
+            turn_id: TurnId::new(turn),
+            item: Item::Message {
+                item_id: id.into(),
+                role: rein_protocol::MessageRole::User,
+                text: turn.into(),
+                attachments: Vec::new(),
+            },
+            at: None,
+        };
+        let rewind = |id: &str| Event::ThreadRewound {
+            thread_id: thread.clone(),
+            before_item_id: id.into(),
+            files_restored: false,
+            restore_id: None,
+            at: chrono::Utc::now(),
+        };
+        let events = [
+            prompt("a", "first"),
+            prompt("b", "second"),
+            prompt("a", "copy"),
+            rewind("b"),
+        ];
+        journal.append_wire(&thread, &events).await.unwrap();
+        let wire = journal.read_wire_since(&thread, 0).await.unwrap();
+        let live = crate::rewind::live_prompts(&wire);
+        let cut = journal.rewind_cut(&thread, "a").await.unwrap().unwrap();
+        assert_eq!(cut.target, live[0]);
+        assert_eq!(cut.removed, [TurnId::new("first")]);
+        journal.append_wire(&thread, &[rewind("a")]).await.unwrap();
+        assert!(
+            journal
+                .prompt_was_removed(&thread, &TurnId::new("first"))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
