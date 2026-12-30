@@ -66,12 +66,14 @@ Each run starts a thread or posts into one:
 - **One thread, continuing** starts a thread on the first run and posts later
   runs into the same conversation.
 - **One thread, fresh session** keeps the same thread readable but clears the
-  harness resume id before each run, so the agent does not carry the previous
-  conversation's context.
+  harness resume ID and any pending rewind or handoff before each run. The
+  agent starts without the previous conversation's context.
 
 Changing a one-thread task's workspace or harness starts a new thread on its
 next run, because the old conversation belongs to a different checkout or
-agent. Switching to **New thread each run** drops the task's link to its old
+agent. If someone switches the receiving thread to a different harness or
+agent first, the run fails before sending the prompt. Switching to **New
+thread each run** drops the task's link to its old
 thread; the thread itself is not deleted. An existing thread takes the task's
 model and any specified reasoning effort and fast tier when it accepts the
 prompt for an immediate start. A pause or edit that cancels the prompt leaves
@@ -198,7 +200,10 @@ does not catch up on slots from while it was paused.
 If the journal confirms that a **Once** prompt failed before acceptance,
 the task gets its original due time back. That includes a wake-up you tried
 to run early. Another attempt waits at least 30 seconds, doubling up to an
-hour after repeated failures. Saving a change clears that wait.
+hour after repeated failures. Saving a change clears that wait. You can fix
+the prompt or model without moving the original date, even if it has passed.
+A pause before the failure is recorded still returns the slot and leaves the
+task paused.
 
 If saving the history fails, rein retries only that write, with the same
 backoff. An accepted prompt never runs a second time, and a webhook or manual

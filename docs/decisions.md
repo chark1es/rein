@@ -22658,6 +22658,11 @@ PR watch replacement preserves unreadable rows. A failed initial read cannot aut
 a replacement of existing watches. Report an unknown count when a watch cannot be decoded.
 An explicit stop or unlink deletes the exact key in the same transaction as the snapshot.
 Stop an unreadable watch before watching again so the old grant cannot be guessed.
+A damaged notification cursor makes the watch unreadable. Final delivery receipts
+also keep their thread and pull request keys outside the payload. Keep an older
+unreadable receipt without keys until it can be identified. Settlement deletes even
+unreadable watches and keyed final receipts in the transaction that settles the
+thread. A subsequent reopen can start a new watch.
 
 Before deleting an old summary, decode the newest one for its owner. Only known terminal
 workflow states qualify for pruning. A missing mount cannot retire checkout tracking.
@@ -22678,7 +22683,11 @@ while a finished child with no outstanding delivery or stop releases its parent.
 A damaged side chat alone owes no delegated work. Its parent can settle. An otherwise
 healthy thread held by an unreadable supervisor record appears in recovery, where retry
 can make its history readable without enabling its controls. Export omits events naming
-a different thread and retry refuses them.
+a different thread and retry refuses them. Local history reads reject an event
+whose owner disagrees with its row. Search checks ownership before the page limit.
+Global replay skips damaged events and advances through pages that contain only
+bad rows. The recovery count and the handles for a list come from the same read
+of the repair registry.
 
 Only a local app or a fully authorised client can see the recovery count, inspect a saved
 thread, read its export or retry it. Retry decodes the saved row, provider turns, lifecycle log
@@ -22687,6 +22696,8 @@ The next normal startup restores the live handle and its workers together. This 
 a retry from waking a scheduled run or sending a queued message.
 
 An unreadable supervisor record still names its parent and child in separate columns.
+A decoded record must agree with those columns and its run ID. On disagreement,
+protect the independently named threads from compaction and hold the child.
 The child cannot resume, and a peer asking about the run learns that its status is unknown.
 An unreadable broadcast backlog delays only that child's replay. Each child has its own
 cursor and retry interval.
@@ -22697,6 +22708,12 @@ Older journals can prove only the original state. Compare exact link targets. St
 replacement beside its destination, flush the file with its mode, rename and flush the
 directory. This applies in both directions. Shutdown can interrupt rollback between files.
 The next attempt skips completed paths and rechecks the others before writing.
+A live rollback includes the failing path only if it was actually changed. Write
+the staging names into the journal before use and verify abandoned files against
+the recorded contents before removing them. Only published journals hold up
+pruning. Keep the recorded canonical checkout path as it was at restore time.
+Resolve the requested path off the runtime workers and outside the reservation
+lock. A replacement symlink cannot transfer an existing hold to another checkout.
 
 If the restore directory cannot be listed or a journal has no identifiable checkout,
 hold all checkouts and retry the scan in the background. Install every individual hold
@@ -23800,8 +23817,10 @@ A task keeps its last started thread even after the last hundred runs are skips.
 
 A failed Once prompt gets its original due time back with the failed history
 entry only if the same launch still has no receipt and remains unaccepted.
-The admission backoff applies again. A successful edit clears that wait and
-failure count. An interrupted launch uses crash recovery in the running daemon.
+A pause still returns the slot but leaves the task disabled. For an enabled task
+the admission backoff applies again. A successful edit clears that wait and
+failure count, keeping the original due time if the Once schedule and time
+zone are unchanged. An interrupted launch uses crash recovery in the running daemon.
 Unreadable receipts and missing thread records hold dispatch. The task list
 shows the hold in the last-run field while the daemon rechecks the task.
 The hold never enters history. An older spent marker with no launch record
@@ -23813,6 +23832,10 @@ unfinished receipt. A skip or a failure never binds a thread to a task.
 This supersedes ADR-268's in-place switch for an idle session. Run settings
 and any fresh conversation take effect in the accepting append. Only then
 can the daemon detach an incompatible session and start a replacement.
+Compare the task's harness and agent with the receiving thread under the lock
+that accepts the prompt, after any wait for a switch. A fresh start clears
+pending rewind and handoff state together with the resume ID. A failed append
+restores all three.
 A queued run still takes its settings at promotion. The thread's permission
 mode remains the person's choice and the task's ceiling applies to its turn.
 
