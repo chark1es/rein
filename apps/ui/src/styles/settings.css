@@ -807,11 +807,13 @@
   }
 }
 
-/* A lone switch needs no control column: its hint takes the room instead. */
+/* A lone switch needs no control column: its hint takes the room instead. Its
+   skeleton too, or the hint wraps again, and the row changes height, when the
+   switch arrives. */
 @container (min-width: 36.01rem) {
   .q-form
-    .q-field:has(> .lab + .ctl > [data-slot="switch"]):not(
-      :has(> .ctl > :not([data-slot="switch"], input))
+    .q-field:has(> .lab + .ctl > :is([data-slot="switch"], [data-slot="switch-skeleton"])):not(
+      :has(> .ctl > :not([data-slot="switch"], [data-slot="switch-skeleton"], input))
     ) {
     grid-template-columns: minmax(0, 1fr) auto;
     & > .lab > .s {
@@ -921,4 +923,16 @@
   .q-settings-split {
     grid-template-columns: minmax(0, 1fr) minmax(384px, 49%);
   }
+}
+
+/* A group held in its final shape while its values are read (`HeldGroup`). Its
+   words and rows are the real ones; a control keeps its size and its ground and
+   loses what is in it, since the value drawn is only a stand-in. */
+[data-held] :is(.ctl, .q-snooze-opt) > *,
+[data-held] .q-harness-row :is(code, .s) {
+  -webkit-text-fill-color: transparent;
+}
+[data-held] :is(.ctl, .q-snooze-opt) > * > *,
+[data-held] :is(.ctl, .q-snooze-opt) ::placeholder {
+  visibility: hidden;
 }

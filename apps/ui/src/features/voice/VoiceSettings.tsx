@@ -4,7 +4,7 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
-import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { HeldGroup } from "@/components/ui/skeleton";
 import { LocalSpeechGroup } from "@/features/localSpeech/LocalSpeechGroup";
 import { pickedSpeechModel, useLocalSpeech } from "@/features/localSpeech/store";
 import {
@@ -87,7 +87,10 @@ function DeviceGroup() {
   );
 }
 
-function HostForm({ saved }: { saved: DictationSettings }) {
+/** What a new computer stores, drawn until this one has answered. */
+const NOT_SET_UP: DictationSettings = { generator_id: null, model: null, language: null };
+
+function HostForm({ saved, held }: { saved: DictationSettings; held: boolean }) {
   const { t } = useTranslation(["settings", "common"]);
   const [draft, setDraft] = useState(saved);
   // Select the stored array and filter here: a selector that filters returns
@@ -110,7 +113,7 @@ function HostForm({ saved }: { saved: DictationSettings }) {
   const needsModel = draft.generator_id !== null && model.trim().length === 0;
 
   return (
-    <div className="q-group">
+    <HeldGroup waiting={held} label={t("common:loading")}>
       <h2>{t("voice.hostGroup")}</h2>
       <p className="desc">{t("voice.hostLead")}</p>
       <div className="q-field">
@@ -205,7 +208,7 @@ function HostForm({ saved }: { saved: DictationSettings }) {
           <SwapLabel labels={[t("common:save"), t("common:saving")]} on={saving} />
         </button>
       </div>
-    </div>
+    </HeldGroup>
   );
 }
 
@@ -235,17 +238,8 @@ function HostGroup() {
       </div>
     );
   }
-  if (!loaded || !saved) {
-    return (
-      <div className="q-group">
-        <h2>{t("voice.hostGroup")}</h2>
-        <LoadingState label={t("common:loading")}>
-          <SkeletonFields rows={3} />
-        </LoadingState>
-      </div>
-    );
-  }
-  return <HostForm saved={saved} />;
+  const held = !loaded || !saved;
+  return <HostForm saved={held ? NOT_SET_UP : saved} held={held} />;
 }
 
 /** Settings → Voice: this device's engine, the host's transcription, the words, and reading aloud. */
@@ -256,10 +250,12 @@ export function VoiceSettings() {
       <h1>{t("voice.title")}</h1>
       <p className="lead">{t("voice.lead")}</p>
       <DeviceGroup />
-      <LocalSpeechGroup />
       <HostGroup />
       <WordsSettings />
       <ReadAloudSettings />
+      {/* Last: whether the computer has models, and how many, is known only when
+          it answers. */}
+      <LocalSpeechGroup />
     </div>
   );
 }

@@ -66,6 +66,7 @@ import {
   dropThread,
   editQueuedMessage,
   enqueueEventForTests,
+  fixedThreadId,
   flushEvents,
   forkThread,
   getState,
@@ -1213,7 +1214,7 @@ describe("manual placements", () => {
     await unsettleThread("thread_placed");
     unsubscribe();
 
-    expect(seen).toEqual(["thread_placed"]);
+    expect(seen).toEqual([fixedThreadId("thread_placed")]);
   });
 
   it("leaves no placement note when the move fails", async () => {
@@ -1519,7 +1520,7 @@ describe("stored lifecycle (ADR-056)", () => {
     const unsubscribe = onManualPlacement((threadId) => seen.push(threadId));
     await settleThread("thread_placed_v2");
     unsubscribe();
-    expect(seen).toEqual(["thread_placed_v2"]);
+    expect(seen).toEqual([fixedThreadId("thread_placed_v2")]);
   });
 
   it("ignores a refused visit", async () => {

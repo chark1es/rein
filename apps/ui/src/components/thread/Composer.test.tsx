@@ -4227,8 +4227,7 @@ describe("Suggested next prompt (ADR-143)", () => {
     const view = renderComposer(offered);
     const use = screen.getByRole("button", { name: "Use suggestion" });
     // The phone's own tap target, not the desktop's Tab keycap: a pill that
-    // says what it does, on its own line, outside the input row where the
-    // send button sits.
+    // says what it does, outside the input row where the send button sits.
     expect(use.classList.contains("q-suggest-use")).toBe(true);
     expect(use.textContent).toBe("Use suggestion");
     expect(use.querySelector("kbd, svg")).toBeNull();
@@ -4916,18 +4915,36 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       expect(pill(view).hasAttribute("data-expanded")).toBe(false);
     });
 
-    it("expands for one that wraps, like the words it would become", () => {
+    it("keeps one row for a long one too, until it is taken", () => {
       const long = "Run the full test suite again and fix whatever breaks first";
       const view = renderComposer(offering(long));
       runAnimationFrames();
-      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
-      // Laid out again at the full width, the words still wrap: it stays.
-      runAnimationFrames();
-      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
-      // A short reply typed over it decides the layout again.
-      fireEvent.change(textarea(), { target: { value: "ok" } });
-      runAnimationFrames();
+      // It comes by itself, so nothing moves for it (ADR-295).
       expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+      expect(textarea().style.height).toBe("22px");
+      expect(textarea().placeholder).toBe(long);
+      expect(textarea().title).toBe(long);
+      // The person's own words, once they are: laid out like any others.
+      fireEvent.click(screen.getByRole("button", { name: "Use suggestion" }));
+      runAnimationFrames();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    });
+
+    it("floats its button, unless a stash has a row for it to join", () => {
+      const row = (view: ReturnType<typeof renderComposer>) =>
+        view.container.querySelector<HTMLElement>(".q-ph-suggest");
+      const alone = renderComposer(offering("Run the full test suite"));
+      expect(row(alone)?.dataset.float).toBe("");
+      alone.unmount();
+      pushStash(stashKey("thread", HOST, THREAD), {
+        text: "older",
+        attachments: [],
+        references: [],
+        at: 1,
+      });
+      const beside = renderComposer(offering("Run the full test suite"));
+      expect(row(beside)?.dataset.float).toBeUndefined();
+      expect(within(row(beside) as HTMLElement).getAllByRole("button")).toHaveLength(2);
     });
   });
 
@@ -5458,6 +5475,25 @@ it("writes in the direction of the words in the box", () => {
   expect(textarea().getAttribute("dir")).toBe("auto");
 });
 
+it("offers no prompt while a message is on its way, and again if it was not sent", () => {
+  resetDismissedSuggestions();
+  const suggested: Partial<ThreadSummary> = {
+    agent_state: "done",
+    suggested_prompt: { text: "Run the tests", turn_id: "turn_9" },
+  };
+  const pending = { id: "p1", text: "go", attachments: [], at: "", sending: true };
+  mock.state.logs[THREAD] = { ...log([]), pending: [pending] };
+  const view = renderComposer(suggested);
+  expect(textarea().hasAttribute("data-suggestion")).toBe(false);
+  view.unmount();
+  mock.state.logs[THREAD] = {
+    ...log([]),
+    pending: [{ ...pending, sending: false, unsent: true }],
+  };
+  renderComposer(suggested);
+  expect(textarea().hasAttribute("data-suggestion")).toBe(true);
+});
+
 describe("a key held down in the composer", () => {
   const stashChord = { key: "s", code: "KeyS", ctrlKey: true };
 
@@ -5535,7 +5571,10 @@ describe("the approve and deny shortcuts from the composer", () => {
     expect(reachesPage(textarea(), approve)).toBe(false);
     // Deleting is still the browser's to do.
     expect(fireEvent.keyDown(textarea(), deny)).toBe(true);
-    // Another thread's box is another box.
+    // Another thread's box is another box, once a click on its row took the
+    // focus out of this one and opening it put the focus back in.
+    const row = document.body.appendChild(document.createElement("button"));
+    row.focus();
     view.rerender(
       <WorkspaceFilesContext.Provider value={fileLister}>
         <Composer
@@ -5543,7 +5582,30 @@ describe("the approve and deny shortcuts from the composer", () => {
         />
       </WorkspaceFilesContext.Provider>,
     );
+    row.remove();
+    textarea().focus();
     expect(reachesPage(textarea(), approve)).toBe(true);
+    expect(reachesPage(textarea(), deny)).toBe(true);
+  });
+
+  it("answer an approval that comes up in a thread a click just opened", () => {
+    // jsdom's main pointer is fine, as a desktop's: opening takes the focus.
+    const row = document.body.appendChild(document.createElement("button"));
+    const thread = (over: Partial<ThreadSummary>) => (
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, ...over }} />
+      </WorkspaceFilesContext.Provider>
+    );
+    const view = render(thread({ agent_state: "idle" }));
+    typeInto(textarea(), "for the first thread");
+    fireEvent.pointerDown(row);
+    row.focus();
+    fireEvent.click(row);
+    view.rerender(thread({ thread_id: "thread_other", agent_state: "thinking" }));
+    expect(document.activeElement).toBe(textarea());
+    view.rerender(thread({ thread_id: "thread_other", agent_state: "awaiting_approval" }));
+    expect(reachesPage(textarea(), approve)).toBe(true);
+    row.remove();
   });
 
   it("never answer in a thread that was moved on to with the focus still in the box", () => {
@@ -5617,7 +5679,8 @@ describe("the box when its thread or its text changes", () => {
       </>
     );
     const root = createRoot(container);
-    act(() => root.render(pane(THREAD)));
+    // Awaited, so its own look is over before the switch.
+    await act(async () => root.render(pane(THREAD)));
     expect(box()).toBe("words of the first");
     // Outside `act`, which would run every effect before anything looks.
     const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
@@ -5655,6 +5718,8 @@ describe("the box when its thread or its text changes", () => {
 
   it("keeps the box's room while it is measured elsewhere, so the thread stays at its end", () => {
     const rooms: string[] = [];
+    // jsdom knows `field-sizing`; this is for a browser that does not.
+    vi.stubGlobal("CSS", { escape: CSS.escape, supports: () => false });
     vi.spyOn(HTMLTextAreaElement.prototype, "offsetHeight", "get").mockReturnValue(63);
     const measured = vi
       .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")

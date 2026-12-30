@@ -14,8 +14,10 @@ export function cutText(text: string, max: number): string {
 }
 
 function* characters(text: string): Iterable<string> {
-  if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
-    for (const { segment } of new Intl.Segmenter().segment(text)) yield segment;
+  // Its value, not its name: a webview can have the property and no segmenter.
+  const Segmenter = typeof Intl === "undefined" ? undefined : Intl.Segmenter;
+  if (typeof Segmenter === "function") {
+    for (const { segment } of new Segmenter().segment(text)) yield segment;
     return;
   }
   // An older webview: whole code points at least, so no surrogate is halved.

@@ -2086,16 +2086,20 @@ describe("every computer at once (ADR-115)", () => {
     it("moves past every picked thread when the open one is among them", async () => {
       const { actOnPicked, pickedTargets } = await import("@/components/inbox/BulkThreadActions");
       const { planBulk } = await import("@/lib/threadBulk");
+      const { onManualPlacement } = await import("@/features/notifications/placement");
       addDesktopThread();
       store.upsertThreadOn("local", thread("t_3", "host_desk", "Third"));
       store.openThread("t_1");
+      // Named now: "t_1" is the laptop's own once that is in front.
+      const settled = ["t_1", "t_2"].map((id) => store.fixedThreadId(id));
+      const placed: string[] = [];
+      onManualPlacement((id) => placed.push(id));
       const selection = await import("@/features/threads/selection");
       // The first Cmd-click takes in the open thread with the clicked one.
       selection.toggleThreadPicked("t_2");
       expect([...selection.pickedThreadIds()].sort()).toEqual(["t_1", "t_2"]);
       // The settled projections come later, as a daemon's own frames do.
       actOnPicked("settle", planBulk(pickedTargets(), { now: Date.now() }));
-      const settled = ["t_1", "t_2"].map((id) => store.fixedThreadId(id));
       // The next unpicked row is the laptop's t_1: it comes to the front, so
       // its route reads "t_1" too, and only its computer tells the two apart.
       await vi.waitFor(() => expect(store.getState().focus).toBe(LAPTOP));
@@ -2103,6 +2107,29 @@ describe("every computer at once (ADR-115)", () => {
       expect(route).toEqual({ kind: "thread", threadId: "t_1" });
       expect(settled).not.toContain(store.fixedThreadId("t_1"));
       expect(store.fixedThreadId("t_1")).toBe(laptopT1);
+      // Only the desktop's two were settled, and they are named by their computer.
+      await vi.waitFor(() => expect(placed).toEqual(settled));
+      const settles = (name: string) => sent(clientNamed(name), "settle_thread");
+      expect(settles("local").map((body) => body.thread_id)).toEqual(["t_1", "t_2"]);
+      expect(settles("laptop")).toEqual([]);
+    });
+
+    it("never moves on to a thread the same press settles on another computer", async () => {
+      const { actOnPicked, pickedTargets } = await import("@/components/inbox/BulkThreadActions");
+      const { planBulk } = await import("@/lib/threadBulk");
+      addDesktopThread();
+      store.upsertThreadOn("local", thread("t_3", "host_desk", "Third"));
+      store.openThread("t_1");
+      const left = store.fixedThreadId("t_3");
+      const selection = await import("@/features/threads/selection");
+      for (const id of ["t_2", laptopT1]) selection.toggleThreadPicked(id);
+      expect([...selection.pickedThreadIds()].sort()).toEqual(["t_1", laptopT1, "t_2"].sort());
+      actOnPicked("settle", planBulk(pickedTargets(), { now: Date.now() }));
+      await settle();
+      // One row is left, and it is the one opened, on its own computer.
+      const { route } = store.getState().ui;
+      expect(route).toEqual({ kind: "thread", threadId: "t_3" });
+      expect(store.fixedThreadId("t_3")).toBe(left);
     });
 
     it.each([
