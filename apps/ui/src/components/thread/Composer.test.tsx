@@ -5369,8 +5369,15 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       const spot = send.parentElement as HTMLElement;
       fireEvent.pointerEnter(spot, { pointerType: "mouse" });
       fireEvent.pointerMove(spot, { pointerType: "mouse" });
-      const tip = await screen.findByRole("tooltip", { hidden: true }, { timeout: 3_000 });
-      expect(tip.textContent, phase).toBe(mock.tray.blockedReason);
+      // The file's own Remove has a tip as well.
+      await waitFor(
+        () =>
+          expect(
+            screen.getAllByRole("tooltip", { hidden: true }).map((tip) => tip.textContent),
+            phase,
+          ).toContain(mock.tray.blockedReason),
+        { timeout: 3_000 },
+      );
       cleanup();
     }
   });
