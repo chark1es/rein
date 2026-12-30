@@ -4287,6 +4287,32 @@ fn staging_that_lands_before_reins_own_is_kept() {
 
 #[cfg(unix)]
 #[test]
+fn predicting_an_add_never_repeats_a_clean_filter() {
+    let repo = Repo::new();
+    repo.write(".gitattributes", "*.large filter=count\n");
+    repo.git(&[
+        "config",
+        "filter.count.clean",
+        "echo hit >> .git/count; cat",
+    ]);
+    repo.write("new.large", "only once\n");
+    let limit = Duration::from_secs(10);
+    let mut backup = git::IndexBackup::take(repo.path(), limit).unwrap();
+    let args = ["add", "-A", "--", "."];
+    backup.preview_add(repo.path(), &args, None, limit);
+    assert!(!repo.path().join(".git/count").exists());
+    repo.git(&args);
+    backup.staged();
+    assert_eq!(
+        backup.restore(repo.path(), limit, || true),
+        git::Restore::Changed
+    );
+    assert_eq!(repo.read(".git/count"), "hit\n");
+    assert_eq!(repo.git(&["show", ":new.large"]), "only once");
+}
+
+#[cfg(unix)]
+#[test]
 fn rejected_commit_restores_only_explained_staging() {
     // A was partially staged by the person, then fully staged by rein.
     // The two hooks can amend that path or stage other paths.

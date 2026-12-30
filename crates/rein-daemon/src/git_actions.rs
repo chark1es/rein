@@ -2232,7 +2232,7 @@ fn undo_staging(
         git::Restore::Partial => error.with_note("Other changes are still staged. Review the index before retrying."),
         git::Restore::Restored => error,
         git::Restore::Changed => error.with_note(
-            "The files rein staged for this commit are still staged, because something else (a hook, say) changed what is staged as well.",
+            "Changes are still staged. A filter or another writer may have changed the index. Review it before trying again.",
         ),
         git::Restore::Locked => error.with_note(
             "The files rein staged for this commit are still staged, because another git process holds the index lock.",
@@ -2314,6 +2314,8 @@ fn stage_and_commit(
         };
         for (run, input) in &runs {
             let mut prepare = || {
+                check()?;
+                crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
                 if let Some(backup) = backup.as_mut() {
                     backup.preview_add(workspace, run, input.as_deref(), budget.read()?);
                 }

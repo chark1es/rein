@@ -652,7 +652,7 @@ impl IndexBackup {
     /// takes neither a link nor a copy; the commit then goes on without one.
     pub(crate) fn take(dir: &Path, limit: Duration) -> Option<Self> {
         let index = index_path(dir, limit)?;
-        let before = if index.exists() {
+        let before = if index.try_exists().ok()? {
             Some(KeptIndex::of(&index)?)
         } else {
             None
@@ -676,7 +676,8 @@ impl IndexBackup {
             None if self.before.as_ref().is_some_and(current) => {}
             None => {
                 self.before = KeptIndex::of(&self.index);
-                self.shared = self.shared || (self.before.is_none() && self.index.exists());
+                self.shared = self.shared
+                    || (self.before.is_none() && !matches!(self.index.try_exists(), Ok(false)));
             }
             Some(staged) => self.shared = self.shared || !current(staged),
         }
@@ -684,8 +685,9 @@ impl IndexBackup {
 
     /// A post-index-change hook can stage work of its own before add
     /// returns. Predict each batch from the previous hook-free batch.
-    /// If a filter fails or produces different output we cannot attribute
-    /// that entry to rein. Do not repeat filters during recovery.
+    /// A filter can be expensive or have side effects. Make it required
+    /// and unavailable in the preview: if Git would use one, leave all
+    /// staging alone on failure. Only the real add runs the filter.
     pub(crate) fn preview_add(
         &mut self,
         dir: &Path,
@@ -709,15 +711,51 @@ impl IndexBackup {
                     }
                 },
             };
+            let started = Instant::now();
+            let mut settings = command(dir);
+            settings.args([
+                "config",
+                "--null",
+                "--name-only",
+                "--get-regexp",
+                r"^(filter\..*\.(clean|process)|hook\..*\.command)$",
+            ]);
+            let (status, names, _) = run_raw_command(&mut settings, limit).ok()?;
+            if !status.success() && status.code() != Some(1) {
+                return None;
+            }
             let mut add = command(dir);
-            add.env("GIT_INDEX_FILE", &copy.0)
-                .args(REFRESH_CONFIG)
-                .args(args);
-            let result = run_raw_command_with_input(&mut add, input, limit);
+            add.env("GIT_INDEX_FILE", &copy.0).args(REFRESH_CONFIG);
+            for name in std::str::from_utf8(&names).ok()?.split_terminator('\0') {
+                let (key, _) = name.rsplit_once('.')?;
+                if key.contains('=') {
+                    return None;
+                }
+                if key.starts_with("filter.") {
+                    for setting in ["process=", "clean=", "required=true"] {
+                        add.arg("-c").arg(format!("{key}.{setting}"));
+                    }
+                } else if key.starts_with("hook.") {
+                    add.arg("-c").arg(format!("{key}.enabled=false"));
+                } else {
+                    return None;
+                }
+            }
+            add.args(args);
+            let result = run_raw_command_with_input(
+                &mut add,
+                input,
+                limit.saturating_sub(started.elapsed()),
+            );
             let _ = std::fs::remove_file(with_suffix(&copy.0, ".lock"));
             result.ok()?.0.success().then_some(copy)
         };
         self.expected = predict();
+        self.shared |= match self.staged.as_ref().or(self.before.as_ref()) {
+            Some(baseline) => !Stamp::of(&baseline.0)
+                .is_ok_and(|stamp| Stamp::of(&self.index).ok() == Some(stamp)),
+            None => !matches!(self.index.try_exists(), Ok(false)),
+        };
     }
 
     /// Called right after each `add` that succeeded.
