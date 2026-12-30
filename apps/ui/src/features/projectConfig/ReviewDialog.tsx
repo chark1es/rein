@@ -71,7 +71,7 @@ export async function approveProjectConfig(
       },
       { computer },
     );
-    putView(reply.view, client);
+    putView(reply.view, client, undefined, computer);
     return true;
   } catch (error) {
     failure(error);

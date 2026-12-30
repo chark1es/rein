@@ -150,7 +150,14 @@ import { loadThreadRuns, runProjectAction } from "./ProjectActionsItems";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { ProjectConfigSettings } from "./ProjectConfigSettings";
 import { ProjectConfigReviewDialog } from "./ReviewDialog";
-import { getProjectConfigState, openReview, putView, resetProjectConfigForTests } from "./store";
+import {
+  getProjectConfigState,
+  openReview,
+  putView,
+  resetProjectConfigForTests,
+  revokeProjectConfig,
+  useProjectConfig,
+} from "./store";
 
 await ensureNamespaces(["thread"]);
 
@@ -214,6 +221,12 @@ beforeEach(() => {
 });
 
 afterEach(cleanup);
+
+/** What a settings row reads of the project's file on one computer. */
+function ConfigRow({ of }: { of: Parameters<typeof useProjectConfig>[3] }) {
+  const entry = useProjectConfig("host_1", "/work", null, of);
+  return <p>{entry?.view?.hash ?? "nothing"}</p>;
+}
 
 describe("project actions", () => {
   it("is hidden when the thread's folder has no rein.json", async () => {
@@ -675,6 +688,25 @@ describe("project actions", () => {
       expect(sent.at(-1)).toMatchObject({ path: "/work", hash: null });
       expect(madeFor.at(-1)).toBe(1);
       expect(requests).toEqual([]);
+    });
+
+    it("shows nothing it said once another computer answers there, and withdraws nothing", async () => {
+      const { other, madeFor, types } = nova("trusted");
+      const row = render(<ConfigRow of={other} />);
+      await screen.findByText("abc123");
+      const shown = file();
+
+      Object.assign(other, { computer: 2 });
+      row.rerender(<ConfigRow of={other} />);
+      expect(screen.getByText("nothing")).toBeTruthy();
+      // It is read again there, and a press on what the first one said goes nowhere.
+      await screen.findByText("abc123");
+      expect(madeFor).toEqual([1, 2]);
+      await act(() => revokeProjectConfig(shown, other, 1));
+      expect(types()).not.toContain("set_project_config_trust");
+      expect(toasts.map(({ title }) => title)).toEqual([
+        "Another computer answers there now, so nothing was sent.",
+      ]);
     });
 
     it("asks nothing of a computer that took its address, and closes", async () => {

@@ -155,6 +155,10 @@
     "failed": "无法读取或保存项目的文件夹"
   },
   "errors": {
+    "computerReplaced": {
+      "message": "现在那里是另一台电脑在响应，因此没有发送任何内容。",
+      "hint": "请关闭后，针对那台电脑重新打开。"
+    },
     "notConnected": {
       "message": "守护进程未连接。",
       "hint": "等状态栏显示在线后再试。"
@@ -891,5 +895,10 @@
   "unreadable": {
     "line_other": "{{count, number}} 个对话无法读取",
     "title": "无法读取的对话"
+  },
+  "computerReplaced": {
+    "title": "现在是另一台电脑",
+    "closed": "刚才打开的内容属于之前那台电脑，因此已关闭。",
+    "stays": "现在是另一台电脑。你输入的内容是给之前那台电脑的，因此不会再从这里发送任何内容。请关闭后重新打开。"
   }
 }
