@@ -59,6 +59,28 @@ describe("side drafts", () => {
     expect(two.read(["h", "t"])).toBeNull();
   });
 
+  it("are taken as they are stored, not as this window had read them", () => {
+    const [one, two] = [store(), store()];
+    one.write(["h", "t"], "typed");
+    one.flush();
+    expect(two.read(["h", "t"])).toBe("typed");
+    one.write(["h", "t"], "typed, and more");
+    one.flush();
+    // The other one has not heard of it yet.
+    expect(two.take(["h", "t"])).toBe("typed, and more");
+    expect(one.take(["h", "t"])).toBeNull();
+  });
+
+  it("are not given up by the window that has not stored its words when another takes them", () => {
+    const [one, two] = [store(), store()];
+    one.write(["h", "t"], "typed");
+    one.flush();
+    expect(two.read(["h", "t"])).toBe("typed");
+    one.write(["h", "t"], "typed, and more");
+    expect(two.take(["h", "t"])).toBe("typed");
+    expect(one.take(["h", "t"])).toBe("typed, and more");
+  });
+
   it("hold a reload back while storage refuses them", () => {
     const drafts = store();
     drafts.write(["h", "t"], "typed");

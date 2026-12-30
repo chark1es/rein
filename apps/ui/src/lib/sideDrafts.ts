@@ -33,7 +33,10 @@ export type SideDrafts<T> = {
   subscribe: (listener: (parts: string[]) => void) => () => void;
   /** Told as {@link subscribe} is, but only of what another window wrote or removed. */
   onElsewhere: (listener: (parts: string[]) => void) => () => void;
-  /** Reads and removes the entry; null also when another window took it first. */
+  /**
+   * Removes the entry and answers it as it is stored now, whatever this window had read;
+   * null also when another window took it first.
+   */
   take: (parts: readonly string[]) => T | null;
   /** Writes what is waiting. */
   flush: () => void;
@@ -262,17 +265,21 @@ export function createSideDrafts<T>(
     take(parts) {
       load();
       const key = keyOf(parts);
-      const entry = entries.get(key);
-      if (!entry) return null;
-      let isHere = true;
+      const own = entries.get(key) ?? null;
+      let taken = own;
       try {
-        // Its event may still be on the way here.
-        isHere = pending.has(key) || typeof browserStorage()?.getItem(key) === "string";
+        // Another window's later words, or that it took the entry: the event of either may
+        // still be on its way here. What waits here to be stored only gives way to later ones.
+        const raw = browserStorage()?.getItem(key) ?? null;
+        const there = parseEntry(raw);
+        if (!pending.has(key)) taken = raw === null ? null : (there ?? own);
+        else if (there && own && there.updatedAt > own.updatedAt) taken = there;
       } catch {
         // Storage does not say, so the words are not given up.
       }
+      if (taken) entries.set(key, taken);
       remove(key);
-      return isHere ? entry.value : null;
+      return taken?.value ?? null;
     },
     flush,
   };

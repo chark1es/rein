@@ -3904,6 +3904,10 @@ describe("follow-up behaviour and queued messages", () => {
 
     expect(input.value).toBe("changed while it started");
     expect(readThreadDraft(HOST, THREAD)).toBe("changed while it started");
+    // Stored already: the draft another window goes on typing would else be the later one.
+    expect(window.localStorage.getItem(draftStorageKey("thread", HOST, THREAD))).toContain(
+      "changed while it started",
+    );
   });
 
   /** Opens the newest queued message and changes its text. */
@@ -3980,10 +3984,35 @@ describe("follow-up behaviour and queued messages", () => {
     const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
     editNewest("changed elsewhere");
     view.unmount();
+    vi.useFakeTimers();
     render(showQueued({}, []));
+    act(() => void vi.advanceTimersByTime(1_100));
+    vi.useRealTimers();
     expect(textarea().value).toBe("changed elsewhere");
     expect(readThreadDraft(HOST, THREAD)).toBe("changed elsewhere");
     expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toBeNull();
+  });
+
+  it.each([
+    ["leaves an edit to the window it is open in", true, ""],
+    ["hands back what no window has open", false, "typed there"],
+  ])("%s when its message starts", (_what, isOpenThere, left) => {
+    const place = [HOST, THREAD, "qm_one"];
+    writeThreadDraft(HOST, THREAD, "");
+    vi.useFakeTimers();
+    const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const theirs = { messageId: "qm_one", originalText: "queued words" };
+    queuedEdits.write(place, { ...theirs, text: "typed" });
+    view.rerender(showQueued({}, []));
+    expect(textarea().value).toBe("");
+    // The window it is typed in goes on for a moment, and then hands it back itself.
+    queuedEdits.write(place, { ...theirs, text: "typed there" });
+    if (isOpenThere) expect(queuedEdits.take(place)?.text).toBe("typed there");
+    act(() => void vi.advanceTimersByTime(1_100));
+    vi.useRealTimers();
+    expect(textarea().value).toBe(left);
+    expect(queuedEdits.read(place)).toBeNull();
+    writeThreadDraft(HOST, THREAD, "");
   });
 
   /** Hands the thread words, as Add to chat, Quote and a rewind do. */

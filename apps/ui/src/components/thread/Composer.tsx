@@ -225,6 +225,12 @@ function editBase(
 const STARTED_WAIT_MS = 5_000;
 
 /**
+ * How long a window that has an edit open has to hand it back, before one that only shows
+ * the thread does, in ms: the typing goes on there.
+ */
+const OPEN_ELSEWHERE_MS = 1_000;
+
+/**
  * Tells what the message of a Save without an answer said when it started. Undefined
  * where nothing says it: it was removed, or is not among what this app has read. At once
  * where there was no such Save, as nothing has to be known then.
@@ -1470,6 +1476,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         return false;
       }
       writeThreadDraft(summary.host, summary.thread_id, words);
+      // Now: a letter typed in another window would be the later draft, without these.
+      flushDrafts();
       return true;
     },
     [summary.host, summary.thread_id, draftSlot, stashEdit, t],
@@ -1639,7 +1647,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   }, [summary.thread_id]);
 
   // A message can start (or be removed elsewhere) while an edit of it is not saved, open
-  // here or left behind. What it does not say already is handed back, by one window.
+  // here or left behind. What it does not say already is handed back, by one window: one
+  // that has the edit open, or after a while any other.
   const editedId = editing?.messageId ?? null;
   useEffect(() => {
     if (!queueRows) return;
@@ -1650,17 +1659,27 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const isAll = queueRows.length >= summary.queued_count;
     const others = isAll ? queuedEdits.list(place).flatMap(({ rest: [id = ""] }) => id) : [];
     const gone = new Set([...(open === null ? [] : [open]), ...others.filter(isGone)]);
-    const stops = [...gone].map((id) =>
-      whenSaid(summary.thread_id, queuedEdits.read([...place, id])?.sent, (said) => {
-        const left = queuedEdits.take([...place, id]);
-        // First, so that what is in the box stays there.
-        if (id === open) handBackRecall(said);
-        const isDraft = left !== null && !isSaidBy(left, said) && handBack(left.text);
-        if (id === open) endEdit();
-        else if (isDraft && editedId === null) showDraft();
-        else if (isDraft) toastAddedToDraft();
-      }),
-    );
+    const end = (id: string, said: string | undefined) => {
+      const left = queuedEdits.take([...place, id]);
+      // First, so that what is in the box stays there.
+      if (id === open) handBackRecall(said);
+      const isDraft = left !== null && !isSaidBy(left, said) && handBack(left.text);
+      if (id === open) endEdit();
+      else if (isDraft && editedId === null) showDraft();
+      else if (isDraft) toastAddedToDraft();
+    };
+    const stops = [...gone].map((id) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const sent = queuedEdits.read([...place, id])?.sent;
+      const stop = whenSaid(summary.thread_id, sent, (said) => {
+        if (id === open) end(id, said);
+        else timer = setTimeout(() => end(id, said), OPEN_ELSEWHERE_MS);
+      });
+      return () => {
+        stop();
+        clearTimeout(timer);
+      };
+    });
     return () => {
       for (const stop of stops) stop();
     };
