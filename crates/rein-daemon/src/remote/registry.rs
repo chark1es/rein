@@ -397,6 +397,17 @@ impl Revocations {
         Ok(notes)
     }
 
+    /// UUIDv7 timestamps can reveal a rollback, but cannot prove that a
+    /// backup includes removals which never reached the registry. Compare
+    /// only the time, not the random bits of IDs from the same millisecond.
+    fn predates(&self, applied: Option<Uuid>) -> bool {
+        let timestamp = |id: Uuid| id.get_timestamp().map(|t| t.to_unix());
+        self.revision
+            .and_then(timestamp)
+            .zip(applied.and_then(timestamp))
+            .is_some_and(|(file, registry)| file < registry)
+    }
+
     fn save(&mut self, path: &Path) -> Result<(), PersistError> {
         // A new revision even for another removal of the very same key.
         // Legacy readers still see the individual hex lines.
@@ -511,18 +522,42 @@ impl DeviceRegistry {
             }
         }
         let sidecar = path.with_file_name("devices.revoked");
-        let (mut notes, revocation_error) = match Revocations::load(&sidecar) {
+        let (mut notes, issue) = match Revocations::load(&sidecar) {
+            Ok(notes) if notes.predates(applied) => (
+                Revocations::default(),
+                Some("is older than the removal record in devices.json"),
+            ),
             Ok(notes) => (notes, None),
             Err(error) => {
-                let warning = PersistError::new(format!(
-                    "Rein cannot read {}. Device access and pairing are blocked. Fix the file permissions or restore the latest valid file and its matching devices.revoked.key, then restart reind. Removing the file alone can restore revoked access.",
-                    sidecar.display()
-                ));
-                tracing::warn!(%error, "{warning}");
-                entries.clear();
-                (Revocations::default(), Some(warning))
+                tracing::warn!(%error, path = %sidecar.display(), "could not read device revocations");
+                (Revocations::default(), Some("cannot be read"))
             }
         };
+        let revocation_error = issue.map(|reason| {
+            // Direct pairings are the only grants restored without asking
+            // Connect. Show their IDs the same way Settings does.
+            let mut ids: Vec<_> = entries
+                .iter()
+                .filter(|(_, entry)| entry.has_direct_grant())
+                .map(|(key, _)| hex::encode_upper(&key[..4]))
+                .collect();
+            ids.sort_unstable();
+            let devices = if ids.is_empty() {
+                String::new()
+            } else {
+                format!(" Check directly paired devices {}.", ids.join(", "))
+            };
+            let warning = PersistError::new(format!(
+                "{} {reason}. Device access and pairing are blocked.{devices} \
+                 Keep this computer isolated until you review the device list after restarting. \
+                 Fix permissions or restore a copy made after the last device removal with its matching devices.revoked.key, then restart reind. \
+                 Without a current copy, stop reind, move devices.json, devices.revoked and any devices.unread.json aside with their .key files, then restart reind and pair again.",
+                sidecar.display()
+            ));
+            tracing::warn!("{warning}");
+            entries.clear();
+            warning
+        });
         if revocation_error.is_none() && removed_keys.len() <= PairingPolicy::RECENT_REVOCATIONS {
             removed_keys.retain(|key| !entries.contains_key(key));
             notes.removed_keys = removed_keys;
@@ -2169,6 +2204,9 @@ mod tests {
             let warning = registry.pairing_warning(&SessionOrigin::local()).unwrap();
             assert!(warning.contains(sidecar.to_str().unwrap()));
             assert!(warning.contains("devices.revoked.key"));
+            assert!(warning.contains("after the last device removal"));
+            assert!(warning.contains("devices.json, devices.revoked"));
+            assert!(warning.contains("pair again"));
             assert!(warning.contains("restart reind"));
             assert!(
                 registry
@@ -2188,6 +2226,45 @@ mod tests {
         registry
             .insert_direct([9; KEY_LEN], vec![PairScope::View])
             .unwrap();
+    }
+
+    #[test]
+    fn an_older_restored_sidecar_blocks_access_and_names_uncertain_direct_pairings() {
+        use super::super::SessionOrigin;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let sidecar = dir.path().join("devices.revoked");
+        let registry = open_registry(&path);
+        let kept = [0xab; KEY_LEN];
+        let removed = [0xcd; KEY_LEN];
+        for key in [kept, removed] {
+            registry.insert_direct(key, vec![PairScope::View]).unwrap();
+        }
+        registry.fail_persist_once();
+        registry.remove_direct(&removed).1.unwrap_err();
+        registry.retry_revocations();
+        assert!(!sidecar.exists());
+        assert!(open_registry(&path).is_admitted(&kept));
+
+        // A readable but older replacement cannot be assumed complete.
+        let old = b"revision:00000000-0001-7000-8000-000000000001";
+        write_secret_file(&sidecar, old).unwrap();
+        let registry = open_registry(&path);
+        let warning = registry.pairing_warning(&SessionOrigin::local()).unwrap();
+        assert!(warning.contains("older"));
+        assert!(warning.contains("ABABABAB"));
+        assert!(!warning.contains("CDCDCDCD"));
+        assert!(
+            registry
+                .pairing_warning(&SessionOrigin::secure(kept))
+                .is_none()
+        );
+        assert!(!registry.is_admitted(&kept));
+        assert!(!registry.is_admitted(&removed));
+        registry
+            .insert_direct(kept, vec![PairScope::View])
+            .unwrap_err();
+        assert_eq!(read_secret_file(&sidecar).unwrap().unwrap().as_slice(), old);
     }
 
     #[test]

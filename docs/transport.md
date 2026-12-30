@@ -1066,11 +1066,22 @@ records removals, including which grant was removed from a key paired both
 directly and through Connect. The daemon applies it before admitting anyone
 on restart. A registry replacement acknowledges the sidecar revision before
 deleting it. If cleanup fails, the leftover file cannot undo a later pairing.
-If the daemon cannot read the sidecar it refuses device access until the
-problem is fixed and the daemon restarts (ADR-303). Settings → Remote on
-that computer shows the path and repair instructions. Check permissions or
-restore the latest intact sidecar with its matching `devices.revoked.key`
-before restarting. Removing the sidecar alone can restore revoked access.
+
+If the daemon cannot read the sidecar or its revision predates the one the
+registry already applied, it blocks device access and pairing (ADR-303).
+Settings → Remote on that computer shows the path and the IDs of direct
+pairings to check. Fix permissions or restore the sidecar and its matching
+`devices.revoked.key` from a copy made **after the last device removal**.
+A failed registry write can leave a removal only in the sidecar. Rein cannot
+detect every older backup. Restoring it or deleting just the sidecar can
+silently restore access.
+
+Keep the computer isolated from remote clients throughout recovery. Without
+a current copy, stop reind and move `devices.json`, `devices.revoked` and
+any `devices.unread.json` aside together with their matching `.key` files.
+Restart reind and pair trusted devices again. After any restore, review
+Settings → Remote and remove unwanted devices before reconnecting the computer.
+
 If both writes fail,
 the device stays blocked in memory. Rein warns the owner and retries every
 minute, even while signed out. Free disk space before restarting the daemon.
