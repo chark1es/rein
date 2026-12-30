@@ -54,7 +54,7 @@ vi.mock("@/lib/store/appStore", async () => {
 import { ensureNamespaces } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
-import { McpServerDialog } from "./McpDialogs";
+import { McpImportDialog, McpServerDialog } from "./McpDialogs";
 import { McpPage } from "./McpPage";
 import {
   createMcpServer,
@@ -264,6 +264,37 @@ describe("another computer comes to the front (ADR-265)", () => {
     expect(await saved).toMatchObject({ ok: true });
     expect(a.asked.some((request) => request.type === "upsert")).toBe(true);
     expect(b.asked.some((request) => request.type === "upsert")).toBe(false);
+  });
+
+  it("ends an import of several servers with its dialog, and takes no step of it there", async () => {
+    // An older daemon is asked for one server at a time.
+    const { answer, release } = late({ type: "mcp_server", server: linear({ name: "one" }) });
+    const { transport } = linear();
+    const candidates = ["one", "two"].map((name) => ({
+      name,
+      transport,
+      origin: "~/.claude.json",
+      existing: false,
+    }));
+    a.answer = (request) => {
+      if (request.type === "resolve_conflict") return answer;
+      if (request.type !== "import") return undefined;
+      const { harness } = request;
+      const found = harness === "claude_code" ? candidates : [];
+      const preview = { harness, origins: [], candidates: found, conflicts: [], selective: false };
+      return { type: "mcp_import_preview", preview };
+    };
+    const dialog = render(<McpImportDialog open onClose={() => undefined} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import 2 servers" }));
+    const steps = (of: Computer) => of.asked.filter(({ type }) => type === "resolve_conflict");
+    await waitFor(() => expect(steps(a)).toHaveLength(1));
+    // Choosing another computer mounts the page anew.
+    await bringForward("b");
+    dialog.unmount();
+    await release();
+    expect(steps(a)).toHaveLength(1);
+    expect(b.asked.map(({ type }) => type)).not.toContain("resolve_conflict");
+    expect(getMcpState().servers).toEqual([linear()]);
   });
 
   it("reads the list in front though the other one was still on its way", async () => {

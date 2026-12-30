@@ -24,11 +24,13 @@ vi.mock("@/features/mcp/store", () => ({
   applyMcpImport: mcp.applyMcpImport,
   detectMcpImports: mcp.detectMcpImports,
   getMcpState: () => ({ servers: mcp.servers }),
+  loadMcpServers: vi.fn(),
   loadMcpTools: vi.fn(),
   removeMcpServer: vi.fn(),
   resolveMcpConflict: mcp.resolveMcpConflict,
   shareMcpServer: vi.fn(),
   testMcpTool: vi.fn(),
+  thisHub: () => "the hub at the press",
   createMcpServer: vi.fn(),
   mcpEditsSupported: () => true,
   updateMcpServer: vi.fn(),
@@ -39,6 +41,8 @@ vi.mock("@/features/mcp/store", () => ({
 import { McpImportDialog, McpServerDialog } from "./McpDialogs";
 
 await ensureNamespaces(["dialogs", "library"]);
+
+const HUB = "the hub at the press";
 
 function candidate(
   name: string,
@@ -161,8 +165,8 @@ describe("MCP import", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Import 2 servers" }));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
-    expect(mcp.applyMcpImport).toHaveBeenCalledWith("claude_code", null, ["github"]);
-    expect(mcp.applyMcpImport).toHaveBeenCalledWith("codex", null, ["linear"]);
+    expect(mcp.applyMcpImport).toHaveBeenCalledWith("claude_code", null, ["github"], HUB);
+    expect(mcp.applyMcpImport).toHaveBeenCalledWith("codex", null, ["linear"], HUB);
     expect(onImported).toHaveBeenCalledWith("github");
   });
 
@@ -184,6 +188,7 @@ describe("MCP import", () => {
       { action: "use_theirs" },
       null,
       "import",
+      HUB,
     );
     expect(mcp.applyMcpImport).not.toHaveBeenCalled();
   });
@@ -228,6 +233,8 @@ describe("MCP import", () => {
       "playwright",
       { action: "rename", name: "playwright-b" },
       "~/p",
+      "conflict",
+      HUB,
     );
     expect(onImported).toHaveBeenCalledWith("playwright-b");
   });
@@ -296,7 +303,7 @@ describe("MCP import", () => {
     fireEvent.click(screen.getByRole("button", { name: "Import 1 server" }));
 
     expect(await screen.findByText("Some servers were not imported.")).toBeTruthy();
-    expect(mcp.applyMcpImport).toHaveBeenCalledWith("codex", null, ["github"]);
+    expect(mcp.applyMcpImport).toHaveBeenCalledWith("codex", null, ["github"], HUB);
     expect(boxes("github").map((box) => box.checked)).toEqual([false, true]);
     expect(boxes("figma")[0]?.checked).toBe(false);
   });
@@ -344,6 +351,18 @@ describe("MCP import", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("names a server that rein got since the scan, and not one it just imported", async () => {
+    mcp.detectMcpImports.mockResolvedValue([
+      scan("claude_code", [candidate("github"), candidate("figma")]),
+    ]);
+    mcp.applyMcpImport.mockResolvedValue(["github"]);
+    render(<McpImportDialog open onClose={() => undefined} />);
+    const press = await screen.findByRole("button", { name: "Import 2 servers" });
+    mcp.servers = [{ name: "github" }, { name: "figma" }];
+    fireEvent.click(press);
+    expect(await screen.findByText(/rein has a server of that name by now: figma\.$/)).toBeTruthy();
+  });
+
   it("locks the rows while importing", async () => {
     mcp.detectMcpImports.mockResolvedValueOnce([scan("claude_code", [candidate("github")])]);
     mcp.applyMcpImport.mockReturnValueOnce(new Promise(() => undefined));
@@ -358,20 +377,24 @@ describe("MCP import", () => {
     mcp.detectMcpImports.mockResolvedValue([
       scan("claude_code", [candidate("github"), candidate("figma")], [], false),
     ]);
-    mcp.resolveMcpConflict.mockResolvedValue(true);
+    mcp.resolveMcpConflict.mockImplementation(async (_harness: HarnessKind, name: string) =>
+      name === "github" ? "taken" : true,
+    );
     render(<McpImportDialog open onClose={() => undefined} />);
     await screen.findByText("figma");
-    mcp.servers = [{ name: "github" }];
     fireEvent.click(screen.getByRole("button", { name: "Import 2 servers" }));
 
-    expect(await screen.findByText("Some servers were not imported.")).toBeTruthy();
-    expect(mcp.resolveMcpConflict).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByText(/rein has a server of that name by now: github\.$/),
+    ).toBeTruthy();
+    expect(mcp.resolveMcpConflict).toHaveBeenCalledTimes(2);
     expect(mcp.resolveMcpConflict).toHaveBeenCalledWith(
       "claude_code",
       "figma",
       { action: "use_theirs" },
       null,
       "import",
+      HUB,
     );
   });
 

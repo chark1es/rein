@@ -39,6 +39,7 @@ export {
   respondMcpApproval,
   setMcpRequesterForTests,
   stopMcpEvents,
+  thisHub,
   useMcp,
 } from "./inventory";
 
@@ -607,8 +608,9 @@ export async function applyMcpImport(
   harness: HarnessKind,
   workspace: string | null,
   names?: string[],
+  /** The hub that an import of several steps began with. */
+  hub: Hub = thisHub(),
 ): Promise<string[] | null> {
-  const hub = thisHub();
   try {
     const response = await hub.send({
       type: "apply_import",
@@ -643,7 +645,10 @@ export async function applyMcpImport(
   }
 }
 
-/** Settles one import conflict. Conflicts need an explicit answer. */
+/**
+ * Settles one import conflict. Conflicts need an explicit answer. "taken" when rein has a
+ * server of the name that "import" was to add, so nothing was sent.
+ */
 export async function resolveMcpConflict(
   harness: HarnessKind,
   name: string,
@@ -651,13 +656,14 @@ export async function resolveMcpConflict(
   workspace: string | null,
   /** "import" when it imports a new server for a daemon without selective import. */
   purpose: "conflict" | "import" = "conflict",
-): Promise<boolean> {
-  const hub = thisHub();
+  /** The hub that an import of several steps began with. */
+  hub: Hub = thisHub(),
+): Promise<boolean | "taken"> {
   try {
     // This replaces a server of that name, and the scan can be older than one of them.
     if (purpose === "import") {
       const taken = normaliseMcpName(name);
-      if ((await serversNow(hub)).some((server) => server.name === taken)) return false;
+      if ((await serversNow(hub)).some((server) => server.name === taken)) return "taken";
     }
     const response = await hub.send({
       type: "resolve_conflict",

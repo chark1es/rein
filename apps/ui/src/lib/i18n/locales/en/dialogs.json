@@ -654,7 +654,8 @@
       "project": "Also scan a project folder",
       "scan": "Scan",
       "problems": {
-        "partial": "Some servers were not imported."
+        "partial": "Some servers were not imported.",
+        "taken": "rein has a server of that name by now: {{names}}."
       }
     },
     "share": {
