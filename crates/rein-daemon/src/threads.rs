@@ -70328,6 +70328,16 @@ mod tests {
             vec![restore_id],
             "the journal is kept for a checkout that can still be verified"
         );
+        let held = repo.join("held");
+        let sibling = repo.join("sibling");
+        std::fs::create_dir(&held).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        manager.inner.hold_unresolved_restore(&held);
+        let reason = crate::git_actions::refuse_busy_checkout(&manager, &sibling, None, "pull")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(reason.contains("interrupted file restore") && reason.contains("restart rein"));
         manager.shutdown().await;
     }
 

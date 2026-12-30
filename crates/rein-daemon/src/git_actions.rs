@@ -483,26 +483,30 @@ pub(crate) async fn refuse_busy_checkout(
     except: Option<&ThreadId>,
     then: &'static str,
 ) -> Result<(), GitActionError> {
-    if let Some(reason) = manager.restore_problem(workspace) {
-        return Err(GitActionError::Conflict(reason));
-    }
     // Damaged records reserve paths for cleanup, but cannot run a turn.
     let running = manager.running_workspaces(except).await;
+    let manager = manager.clone();
     let workspace = workspace.to_path_buf();
     blocking(move || {
-        // Compared by checkout: a thread may work in a subfolder of it, and a
-        // linked worktree may sit inside another checkout's folder.
+        if let Some(reason) = manager.restore_problem(&workspace) {
+            return Err(GitActionError::Conflict(reason));
+        }
+        if running.is_empty() {
+            return Ok(());
+        }
+        // A held folder can be a sibling of this one in the same checkout.
+        // Name that restore even when the two paths don't overlap directly.
         let checkout = |path: &Path| git::toplevel_within(path, STATUS_TIMEOUT);
-        let busy = !running.is_empty()
-            && checkout(&workspace).is_some_and(|here| {
-                running
-                    .iter()
-                    .any(|path| checkout(Path::new(path)).as_ref() == Some(&here))
-            });
-        if busy {
-            return Err(GitActionError::Conflict(format!(
-                "an agent is working in this checkout; wait for its turn to end, then {then}"
-            )));
+        if let Some(here) = checkout(&workspace) {
+            for path in &running {
+                let path = Path::new(path);
+                if checkout(path).as_ref() == Some(&here) {
+                    let reason = manager.restore_problem(path).unwrap_or_else(|| format!(
+                        "an agent is working in this checkout; wait for its turn to end, then {then}"
+                    ));
+                    return Err(GitActionError::Conflict(reason));
+                }
+            }
         }
         Ok(())
     })
