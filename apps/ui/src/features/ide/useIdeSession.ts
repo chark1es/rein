@@ -237,6 +237,15 @@ function fromDisk(file: FsFileContent): Partial<IdeTab> {
 }
 
 /**
+ * The whole text of a file, or null for one that has none to give: binary, over
+ * the limit, or cut short. Only a whole text says that an edit is on disk. "No
+ * text" is not an empty file, which an emptied tab would match.
+ */
+function wholeText(file: FsFileContent): string | null {
+  return file.binary || file.truncated || file.content_omitted ? null : file.content;
+}
+
+/**
  * A watcher reread that finds exactly what the tab last read or wrote. The
  * daemon reports the editor's own save as a change too (it renames the written
  * file into place), and that report can come after the write has returned.
@@ -247,7 +256,7 @@ function isSaveConfirmation(tab: IdeTab, file: FsFileContent): boolean {
     !tab.error &&
     tab.etag !== null &&
     file.etag === tab.etag &&
-    (file.content ?? "") === tab.savedContent
+    wholeText(file) === tab.savedContent
   );
 }
 
@@ -637,7 +646,7 @@ export function useIdeSession(
         }
         if (fromWatcher && noteChange(file)) return null;
         if (isWriting(file) || isOutdated(file, begun)) continue;
-        const ours = learnDisk(file, read.file && (read.file.content ?? ""), begun);
+        const ours = learnDisk(file, read.file && wholeText(read.file), begun);
         return read.file ? { file: read.file, ours } : read;
       }
     },

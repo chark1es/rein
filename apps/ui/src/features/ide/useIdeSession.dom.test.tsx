@@ -61,6 +61,8 @@ const state = vi.hoisted(() => ({
   readsWhenSent: false,
   /** A file's text on disk, when a test needs more than `<path>\n`. */
   files: {} as Record<string, string>,
+  /** Files that are not text any more: a read has no content for them. */
+  binary: new Set<string>(),
   /** The files a folder lists, by its path; `null` once it is gone. */
   folders: {} as Record<string, string[] | null>,
   /** Tells the hook that a watch is back after changes nobody sent. */
@@ -227,13 +229,14 @@ function listing(path: string): FsListing {
 
 function file(path: string): FsFileContent {
   const content = state.files[path] ?? `${path}\n`;
+  const binary = state.binary.has(path);
   return {
     path,
-    content,
+    content: binary ? null : content,
     etag: state.checkEtags ? `etag of ${content}` : `etag-${path}`,
     encoding: "utf-8",
     size_bytes: content.length,
-    binary: false,
+    binary,
     truncated: false,
     bytes_base64: null,
     bytes_omitted: null,
@@ -392,6 +395,7 @@ beforeEach(() => {
   state.readsWhenSent = false;
   beforeRedraw = null;
   state.files = {};
+  state.binary.clear();
   state.folders = {};
   state.missed = null;
   state.ends.clear();
@@ -2822,6 +2826,17 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
     await settled();
     expect(rows()).toEqual([]);
+  });
+
+  it("does not take a file that is not text any more for an emptied one", async () => {
+    await edit("a.ts", "one\n", "");
+    state.files["a.ts"] = "PNG";
+    state.binary.add("a.ts");
+    await reload();
+    await waitFor(() => latest?.state.external["a.ts"] === "modified");
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
+    await act(async () => expect(await latest?.saveTab("a.ts")).toBe(false));
+    expect(state.files["a.ts"]).toBe("PNG");
   });
 
   it("does not bring back an edit that was given up", async () => {
