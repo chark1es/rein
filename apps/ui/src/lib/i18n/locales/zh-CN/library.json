@@ -379,6 +379,7 @@
       "fixing": "正在处理…",
       "twins": "{{names}} 的文件相同，只是名称不同。"
     },
+    "onComputer": "在 {{computer}} 上。",
     "addFailed": "无法添加该技能。",
     "checkSkillFile": "请确认 SKILL.md 存在且路径可读。",
     "updateFailed": "无法更新该技能。",

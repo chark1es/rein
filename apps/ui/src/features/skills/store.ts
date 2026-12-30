@@ -16,12 +16,14 @@ import type {
   SkillSource,
   SkillSummary,
 } from "@/gen";
+import { machineName } from "@/hooks/use-inbox-input";
 import { clientProto, toProtoError } from "@/lib/client/errors";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { pushToast } from "@/lib/store/appStore";
+import { frontMachine, getState, pushToast } from "@/lib/store/appStore";
 import {
+  askedHost,
   beginBulkChange,
   loadSkills,
   normalise,
@@ -32,7 +34,6 @@ import {
   send,
   set,
   skillsHere,
-  skillsHost,
   state,
 } from "./inventory";
 
@@ -70,6 +71,26 @@ function toggleFailedTitle(enabled: boolean, skill: string | undefined, harness:
   );
 }
 
+/**
+ * {@link skillsHere}, and what became of the request in words. An answer can come once
+ * another computer is in front, so what is said then names the one it is about.
+ */
+function here(host: HostId) {
+  const asked = skillsHere(host);
+  const machine = frontMachine();
+  const computer = machineName(machine, getState().machines[machine]?.name);
+  return {
+    ...asked,
+    tell: (toast: Parameters<typeof pushToast>[0]) => {
+      const { description } = toast;
+      const on = i18n.t("library:skills.onComputer", { computer });
+      pushToast(
+        asked.isFront() ? toast : { ...toast, description: joinSentences([on, description]) },
+      );
+    },
+  };
+}
+
 function replaceSkill(raw: SkillSummary): SkillInventory | null {
   if (!state.inventory) return null;
   const skill = normaliseSkill(raw);
@@ -87,9 +108,9 @@ export async function addSkill(input: {
   harnesses: HarnessKind[];
   name?: string | null;
 }): Promise<SkillSummary | null> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) return null;
-  const { set } = skillsHere(host);
+  const { set, tell } = here(host);
   try {
     const response = await send({
       type: "skills_add",
@@ -107,7 +128,7 @@ export async function addSkill(input: {
     return response.skill;
   } catch (error) {
     const proto = toProtoError(error);
-    pushToast({
+    tell({
       title: i18n.t("library:skills.addFailed"),
       description: joinSentences([
         proto.message,
@@ -121,9 +142,9 @@ export async function addSkill(input: {
 
 /** Replaces a skill's current version from a source. */
 export async function updateSkill(skillId: string, source: SkillSource): Promise<boolean> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) return false;
-  const { set } = skillsHere(host);
+  const { set, tell } = here(host);
   try {
     const response = await send({ type: "skills_update", host, skill_id: skillId, source });
     if (response.type !== "skill_added") {
@@ -134,7 +155,7 @@ export async function updateSkill(skillId: string, source: SkillSource): Promise
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    pushToast({
+    tell({
       title: i18n.t("library:skills.updateFailed"),
       description: joinSentences([proto.message, proto.hint ?? i18n.t("library:skills.unchanged")]),
       variant: "error",
@@ -165,7 +186,7 @@ async function requestSkillSwitch(
 }
 
 export function clearSkillReport(): void {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host || state.host !== host || !state.bulkReports.has(reportKey(host))) return;
   const bulkReports = new Map(state.bulkReports);
   bulkReports.delete(reportKey(host));
@@ -181,7 +202,7 @@ export async function changeSkills(
   action: SkillAction,
   ids: string[],
 ): Promise<SkillChangeResult | null> {
-  const host = skillsHost();
+  const host = askedHost();
   if (
     !host ||
     state.host !== host ||
@@ -241,9 +262,9 @@ export async function changeSkills(
 
 /** Removes the registry row and every rein-managed copy. */
 export async function removeSkill(skillId: string): Promise<boolean> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host || state.host !== host || !state.inventory || state.bulkBusy) return false;
-  const { set, isHere } = skillsHere(host);
+  const { set, isHere, tell } = here(host);
   const before = state.inventory;
   const key = `${skillId}:remove`;
   if (state.pending[key]) return false;
@@ -259,9 +280,8 @@ export async function removeSkill(skillId: string): Promise<boolean> {
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    if (!isHere()) return false;
-    set({ inventory: before });
-    pushToast({
+    if (isHere()) set({ inventory: before });
+    tell({
       title: i18n.t("library:skills.removeFailed"),
       description: joinSentences([proto.message, i18n.t("library:skills.stillRegistered")]),
       variant: "error",
@@ -285,9 +305,9 @@ export async function setSkillEnabled(
   harness: HarnessKind,
   enabled: boolean,
 ): Promise<boolean> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host || state.host !== host || !state.inventory || state.bulkBusy) return false;
-  const { set, isHere } = skillsHere(host);
+  const { set, isHere, tell } = here(host);
   const before = state.inventory;
   const optimism = state.inventory.skills.map((skill) => {
     if (skill.id !== skillId) return skill;
@@ -327,10 +347,9 @@ export async function setSkillEnabled(
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    if (!isHere()) return false;
-    set({ inventory: before });
+    if (isHere()) set({ inventory: before });
     const skill = before.skills.find((entry) => entry.id === skillId);
-    pushToast({
+    tell({
       title: toggleFailedTitle(enabled, skill?.name, HARNESS_LABELS[harness]),
       description: joinSentences([proto.message, i18n.t("library:skills.switchBack"), proto.hint]),
       variant: "error",
@@ -348,9 +367,9 @@ export async function setSkillEnabled(
  * (none does). The switch moves at once; a refusal puts it back and says why.
  */
 export async function setSkillOn(skillId: string, on: boolean): Promise<boolean> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host || state.host !== host || !state.inventory || state.bulkBusy) return false;
-  const { set, isHere } = skillsHere(host);
+  const { set, isHere, tell } = here(host);
   const before = state.inventory;
   const available = new Set(
     before.harnesses.filter((entry) => entry.detected).map((entry) => entry.harness),
@@ -378,10 +397,9 @@ export async function setSkillOn(skillId: string, on: boolean): Promise<boolean>
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    if (!isHere()) return false;
-    set({ inventory: before });
+    if (isHere()) set({ inventory: before });
     const name = before.skills.find((entry) => entry.id === skillId)?.name ?? skillId;
-    pushToast({
+    tell({
       title: i18n.t(on ? "library:skills.turnOnFailed" : "library:skills.turnOffFailed", { name }),
       description: joinSentences([proto.message, i18n.t("library:skills.switchBack"), proto.hint]),
       variant: "error",
@@ -396,9 +414,9 @@ export async function setSkillOn(skillId: string, on: boolean): Promise<boolean>
 
 /** Keeps one folder of a duplicated skill; the others are set aside. */
 export async function resolveSkillDuplicate(name: string, keepPath: string): Promise<boolean> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) return false;
-  const { set } = skillsHere(host);
+  const { set, tell } = here(host);
   const key = `duplicate:${name}`;
   set({ pending: { ...state.pending, [key]: true } });
   try {
@@ -416,7 +434,7 @@ export async function resolveSkillDuplicate(name: string, keepPath: string): Pro
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    pushToast({
+    tell({
       title: i18n.t("library:skills.duplicateFailed", { name }),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
@@ -433,7 +451,7 @@ export async function resolveSkillDuplicate(name: string, keepPath: string): Pro
 export async function listSkillPackage(
   pkg: string,
 ): Promise<{ skills: SkillPackageEntry[] } | { error: ProtoError }> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) return { error: clientProto("unsupported", "noHost") };
   try {
     const response = await send({ type: "skills_list_package", host, package: pkg });
@@ -455,7 +473,7 @@ export async function addSkillPackage(
   pkg: string,
   skills: string[],
 ): Promise<{ skills: SkillSummary[]; tool: SkillPackageTool } | { error: ProtoError }> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) return { error: clientProto("unsupported", "noHost") };
   try {
     const response = await send({ type: "skills_add_package", host, package: pkg, skills });
@@ -477,12 +495,12 @@ export async function addSkillPackage(
 export async function previewSkillImport(
   options: { quiet?: boolean; onError?: (error: ProtoError) => void } = {},
 ): Promise<SkillImportPreview | null> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) {
     options.onError?.(clientProto("unsupported", "noHost"));
     return null;
   }
-  const { set } = skillsHere(host);
+  const { set, tell } = here(host);
   set({ previewing: true });
   try {
     const response = await send({ type: "skills_import_preview", host });
@@ -500,7 +518,7 @@ export async function previewSkillImport(
     set({ previewing: false });
     options.onError?.(proto);
     if (options.quiet) return null;
-    pushToast({
+    tell({
       title: i18n.t("library:skills.scanFailed"),
       description: joinSentences([
         proto.message,
@@ -520,9 +538,9 @@ export async function commitSkillImport(
   candidateIds: string[],
   options: { manage?: boolean } = {},
 ): Promise<boolean> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host || candidateIds.length === 0) return false;
-  const { set } = skillsHere(host);
+  const { set, tell } = here(host);
   try {
     await send({
       type: "skills_import_commit",
@@ -536,7 +554,7 @@ export async function commitSkillImport(
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    pushToast({
+    tell({
       title: i18n.t("library:skills.importFailed"),
       description: joinSentences([proto.message, proto.hint ?? i18n.t("library:skills.rescan")]),
       variant: "error",
@@ -547,8 +565,9 @@ export async function commitSkillImport(
 
 /** Lists the skill folders rein does not manage yet; writes nothing. */
 export async function previewManagedSkills(): Promise<SkillManagedPreview | null> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) return null;
+  const { tell } = here(host);
   try {
     const response = await send({ type: "skills_managed_preview", host });
     if (response.type !== "skills_managed_preview") {
@@ -558,7 +577,7 @@ export async function previewManagedSkills(): Promise<SkillManagedPreview | null
     return response.preview;
   } catch (error) {
     const proto = toProtoError(error);
-    pushToast({
+    tell({
       title: i18n.t("library:skills.scanFailed"),
       description: joinSentences([
         proto.message,
@@ -579,9 +598,9 @@ export async function setSkillsManaged(input: {
   enabled: boolean;
   choices?: SkillManagedChoice[];
 }): Promise<boolean> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) return false;
-  const { set } = skillsHere(host);
+  const { set, tell } = here(host);
   try {
     const response = await send({
       type: "skills_set_managed",
@@ -595,7 +614,7 @@ export async function setSkillsManaged(input: {
     }
     set({ inventory: normalise(response.inventory), checkedAt: Date.now() });
     if (!input.enabled && response.inventory.disabled.length > 0) {
-      pushToast({
+      tell({
         title: i18n.t("library:skills.restoreKept", {
           count: response.inventory.disabled.length,
         }),
@@ -605,7 +624,7 @@ export async function setSkillsManaged(input: {
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    pushToast({
+    tell({
       title: i18n.t(
         input.enabled ? "library:skills.manageFailed" : "library:skills.unmanageFailed",
       ),
@@ -622,9 +641,9 @@ export async function setSkillsManaged(input: {
  * mode off; the daemon puts set-aside folders back.
  */
 export async function setManagedSkillsLabs(enabled: boolean): Promise<boolean> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) return false;
-  const { set } = skillsHere(host);
+  const { set, tell } = here(host);
   set({ pending: { ...state.pending, labs: true } });
   try {
     const response = await send({ type: "skills_set_managed_labs", host, enabled });
@@ -636,7 +655,7 @@ export async function setManagedSkillsLabs(enabled: boolean): Promise<boolean> {
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    pushToast({
+    tell({
       title: i18n.t(enabled ? "library:skills.manageFailed" : "library:skills.unmanageFailed"),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
@@ -656,9 +675,9 @@ export async function actOnDisabledSkill(
   /** A batch reports refusals together, instead of one toast each. */
   onError?: (error: ProtoError) => void,
 ): Promise<boolean> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) return false;
-  const { set } = skillsHere(host);
+  const { set, tell } = here(host);
   const name = state.inventory?.disabled.find((entry) => entry.id === entryId)?.name ?? entryId;
   try {
     const response = await send({
@@ -679,7 +698,7 @@ export async function actOnDisabledSkill(
       onError(proto);
       return false;
     }
-    pushToast({
+    tell({
       title: i18n.t(`library:skills.disabledFailed.${action}`, { name }),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
@@ -693,9 +712,9 @@ export async function resolveSkillConflict(
   conflictId: string,
   resolution: SkillConflictResolution,
 ): Promise<boolean> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) return false;
-  const { set } = skillsHere(host);
+  const { set, tell } = here(host);
   // The conflict leaves the list once settled; name it before that.
   const name = state.conflicts.find((conflict) => conflict.id === conflictId)?.name ?? conflictId;
   try {
@@ -705,7 +724,7 @@ export async function resolveSkillConflict(
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    pushToast({
+    tell({
       title: i18n.t("library:skills.resolveFailed", { name }),
       description: joinSentences([proto.message, i18n.t("library:skills.stillOpen")]),
       variant: "error",
@@ -720,9 +739,9 @@ export async function diffSkill(
   fromVersion: string | null,
   toVersion: string | null,
 ): Promise<SkillDiff | null> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) return null;
-  const { set } = skillsHere(host);
+  const { set, tell } = here(host);
   try {
     const response = await send({
       type: "skills_diff",
@@ -739,7 +758,7 @@ export async function diffSkill(
     return response.diff;
   } catch (error) {
     const proto = toProtoError(error);
-    pushToast({
+    tell({
       title: i18n.t("library:skills.compareFailed"),
       description: joinSentences([proto.message, i18n.t("library:skills.pickVersions")]),
       variant: "error",

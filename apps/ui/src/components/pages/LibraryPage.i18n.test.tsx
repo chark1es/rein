@@ -9,6 +9,7 @@ const mock = vi.hoisted(() => ({
     connection: { status: "online" },
     localHostId: "atlas" as string | null,
     hosts: { atlas: { name: "atlas", online: true } } as Record<string, unknown>,
+    machines: {},
     ui: { layout: { librarySelected: "github" } },
   },
 }));
@@ -16,6 +17,7 @@ const mock = vi.hoisted(() => ({
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.app),
   getState: () => mock.app,
+  frontMachine: () => "local",
   getClient: () => ({ onEvent: () => () => undefined, onReady: () => () => undefined }),
   onClientChange: () => () => undefined,
   pushToast: vi.fn(),
