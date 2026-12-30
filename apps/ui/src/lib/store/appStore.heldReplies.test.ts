@@ -287,6 +287,26 @@ describe("a daemon that takes a repeat as a second message", () => {
     expect(after.rows()).toMatchObject([{ unsent: true, uncertain: true }]);
   });
 
+  it("counts as having the reply after its update, too", async () => {
+    keep();
+    fake.daemon.answer = () => new Promise(() => undefined);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    const before = await openWindow();
+    before.connect("jrn_a");
+    await vi.waitFor(() => expect(before.sent()).toHaveLength(1));
+    vi.restoreAllMocks();
+    // The app died, and the daemon was updated: it knows repeats from now on,
+    // but not what it took before.
+    fake.daemon.deduplicates = true;
+    const after = await openWindow();
+    after.connect("jrn_a");
+    await settled();
+    expect(after.sent()).toEqual([]);
+    expect(after.rows()).toMatchObject([{ unsent: true, uncertain: true }]);
+  });
+
   it("gets nothing by itself where no claim can be stored, and the person's Retry is sent", async () => {
     keep();
     vi.stubGlobal("indexedDB", undefined);
@@ -295,6 +315,44 @@ describe("a daemon that takes a repeat as a second message", () => {
     await settled();
     expect(page.sent()).toEqual([]);
     expect(page.rows()).toMatchObject([{ unsent: true, uncertain: false }]);
+    page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
+  });
+});
+
+describe("a waiting reply that was discarded in another window", () => {
+  it.each([
+    ["a newer daemon", true],
+    ["an older daemon", false],
+  ])("is not sent to %s, and does not come back", async (_which, deduplicates) => {
+    fake.daemon.deduplicates = deduplicates;
+    keep();
+    const first = await openWindow();
+    const second = await openWindow();
+    const [reply] = first.app.undeliveredReplies("local");
+    first.app.discardUndeliveredReply("local", reply?.id ?? "");
+    second.connect("jrn_a");
+    await settled();
+    expect(second.sent()).toEqual([]);
+    expect(second.rows()).toEqual([]);
+    expect(Object.keys(localStorage).filter((key) => key.startsWith(HELD))).toEqual([]);
+  });
+
+  it("leaves the other window at once", async () => {
+    keep();
+    const page = await openWindow();
+    expect(page.rows()).toHaveLength(1);
+    const key = `${HELD}host.t_1.c_1`;
+    localStorage.removeItem(key);
+    window.dispatchEvent(new StorageEvent("storage", { key }));
+    expect(page.rows()).toEqual([]);
+  });
+
+  it("is sent when the person asks for it again", async () => {
+    keep({ status: "gaveUp" });
+    const page = await openWindow();
+    page.connect("jrn_a");
+    localStorage.clear();
     page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
     await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
   });

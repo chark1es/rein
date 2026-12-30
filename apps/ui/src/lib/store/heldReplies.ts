@@ -217,9 +217,14 @@ export function removeHeldReply(host: string, threadId: ThreadId, clientMessageI
   }
 }
 
+/** The id of the reply whose stored copy `key` is; null for any other key. */
+export function heldReplyIdIn(key: string): string | null {
+  return key.startsWith(HELD_REPLY_KEY_PREFIX) ? (parseKey(key)?.id ?? null) : null;
+}
+
 /**
- * Whether another window is done with a reply this one still holds: accepted, or
- * discarded. False where storage cannot say.
+ * Whether another window is done with a reply this one still holds and had
+ * stored: accepted, or discarded. False where storage cannot say.
  */
 export function heldReplyIsOver(
   host: string,

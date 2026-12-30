@@ -152,11 +152,18 @@ import {
   setImageHost,
   signedOutElsewhere,
 } from "./cache/instance";
-import { claimReply, noteWorkOwner, unclaimReply } from "./cache/keptWork";
+import {
+  claimReply,
+  isReplyClaimed,
+  keepsReplyClaims,
+  noteWorkOwner,
+  unclaimReply,
+} from "./cache/keptWork";
 import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
 import {
   type ComputerIdentity,
   type HeldStatus,
+  heldReplyIdIn,
   heldReplyIsOver,
   readAllHeldReplies,
   removeHeldReply,
@@ -8224,8 +8231,15 @@ type OutboxEntry = {
    * discards it, so a reload brings it back (`heldReplies`).
    */
   held: boolean;
-  /** This window alone sends it by itself (`claimReply`). */
-  claimed?: boolean;
+  /**
+   * Why this window may send it by itself: the claim is its `own` (`claimReply`),
+   * or it is `free`, claimed by nobody, which holds for one attempt.
+   */
+  claimed?: "own" | "free" | undefined;
+  /** Its stored copy was written or read here: where that is gone, another window settled it. */
+  stored?: boolean;
+  /** An earlier run of the app, or another window, had it. */
+  restored?: boolean;
   /** The person asked for it just now, in this very step: nothing else can have sent it. */
   pressed?: boolean;
   /**
@@ -8351,6 +8365,7 @@ function persistHeld(
     status,
     ...(entry.steer ? { steer: true, observedTurn: entry.observedTurn ?? null } : {}),
   });
+  if (stored) entry.stored = true;
   if (stored || memoryOnlySaid) return stored;
   memoryOnlySaid = true;
   pushToast({
@@ -8369,6 +8384,38 @@ function hold(entry: OutboxEntry): void {
   if (entry.held) return;
   entry.held = true;
   persistHeld(entry, "waiting");
+}
+
+/**
+ * Whether another window accepted an answer for the reply, or discarded it. Asked
+ * right before anything is sent or stored for it, or it would go, or come back,
+ * after all.
+ */
+function isOverElsewhere(entry: OutboxEntry): boolean {
+  return (
+    entry.held &&
+    entry.stored === true &&
+    heldReplyIsOver(entry.host, entry.threadId, entry.clientMessageId)
+  );
+}
+
+/** Takes a reply out of this window, whose stored copy is gone already. */
+function dropSettled(entry: OutboxEntry): void {
+  dequeue(entry);
+  unsent.delete(entry.localId);
+  entry.held = false;
+  report(entry, "sent");
+  patchPending(entry.machine, entry.threadId, entry.localId, null);
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", ({ key }) => {
+    const id = key === null ? null : heldReplyIdIn(key);
+    if (id === null) return;
+    // One on its way here waits for its own answer.
+    const entry = [...outbox, ...unsent.values()].find((each) => each.clientMessageId === id);
+    if (entry && !entry.arrived && isOverElsewhere(entry)) dropSettled(entry);
+  });
 }
 
 /** Forgets a reply's stored copy once nothing more can happen to it. */
@@ -8548,6 +8595,10 @@ function keepUnsent(entry: OutboxEntry, reason: UnsentReason, why?: string): voi
     settleDelivered(entry);
     return;
   }
+  if (isOverElsewhere(entry)) {
+    dropSettled(entry);
+    return;
+  }
   dequeue(entry);
   entry.held = true;
   persistHeld(entry, reason);
@@ -8715,25 +8766,31 @@ async function pumpOutbox(
         keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
         continue;
       }
-      // This daemon takes a repeat as a second message, and every window that
-      // read the stored copy has the reply: one of them may send it. What the
-      // person asks for now is this window's, once the copy says that it left.
-      if (entry.held && !deduplicates && !entry.claimed) {
+      // A daemon without message ids takes a repeat as a second message, and
+      // every window that read the stored copy has the reply: one of them may
+      // send it. A newer one knows no repeat of what an older one took before
+      // its update, so an earlier claim counts for it as well. What the person
+      // asks for now is this window's, once the copy says that it left.
+      const mayGo = deduplicates
+        ? entry.claimed !== undefined || !keepsReplyClaims()
+        : entry.claimed === "own";
+      if (entry.held && !mayGo) {
         const isMarked = entry.pressed && persistHeld(entry, "waiting", { deduplicates });
         if (!isMarked) {
-          const claim = await claimToSend(entry);
+          const claim = await claimToSend(entry, deduplicates);
           if (generation !== outboxGeneration) return;
           // Discarded meanwhile.
           if (!outbox.includes(entry)) continue;
-          if (claim === "mine") entry.claimed = true;
-          else if (claim === "none") keepUnsent(entry, "gaveUp");
-          else if (heldReplyIsOver(entry.host, threadId, entry.clientMessageId)) {
-            dequeue(entry);
-            patchPending(machine, threadId, entry.localId, null);
-          } else keepUnsent(entry, "uncertain");
+          if (claim === "mine") entry.claimed = deduplicates ? "free" : "own";
+          else keepUnsent(entry, claim === "none" ? "gaveUp" : "uncertain");
           // The connection may be another one by now.
           continue;
         }
+      }
+      // The last look, in the same step as the send.
+      if (isOverElsewhere(entry)) {
+        dropSettled(entry);
+        continue;
       }
       // A daemon that names its own item ids leaves equal text as the only
       // way to match the transcript row to this one.
@@ -8830,13 +8887,18 @@ async function pumpOutbox(
           // only this answer was slow. The rule above decides at that point
           // whether the daemon reached then may receive it again.
           entry.waited = true;
+          if (isOverElsewhere(entry)) {
+            dropSettled(entry);
+            break;
+          }
           if (!attempt.neverSent) {
             entry.maybeSent = true;
             if (!deduplicates) entry.maybeSentUnkeyed = true;
-          } else if (entry.claimed) {
-            entry.claimed = false;
+          } else if (entry.claimed === "own") {
+            entry.claimed = undefined;
             void unclaimReply(entry.clientMessageId);
           }
+          if (entry.claimed === "free") entry.claimed = undefined;
           report(entry, "queued");
           persistHeld(entry, "waiting");
           if (connectionOnline(machine)) await pause(OUTBOX_RETRY_PAUSE_MS);
@@ -8851,15 +8913,24 @@ async function pumpOutbox(
 
 /**
  * Whether this window may send a waiting reply by itself. `none` where that
- * cannot be known: storage refuses, or does not answer.
+ * cannot be known: storage refuses, or does not answer. A daemon that knows
+ * repeats needs no claim of its own, only that nobody made one; for a reply
+ * written in this very window, storage that says nothing is no reason to hold it.
  */
-function claimToSend(entry: OutboxEntry): Promise<"mine" | "taken" | "none"> {
+function claimToSend(
+  entry: OutboxEntry,
+  deduplicates: boolean,
+): Promise<"mine" | "taken" | "none"> {
+  const unknown = deduplicates && !entry.restored ? "mine" : "none";
+  const asked = deduplicates
+    ? isReplyClaimed(entry.clientMessageId).then((isClaimed) => !isClaimed)
+    : claimReply(entry.clientMessageId);
   return Promise.race([
-    claimReply(entry.clientMessageId).then(
+    asked.then(
       (isMine) => (isMine ? ("mine" as const) : ("taken" as const)),
-      () => "none" as const,
+      () => unknown,
     ),
-    pause(REPLY_CLAIM_WAIT_MS).then(() => "none" as const),
+    pause(REPLY_CLAIM_WAIT_MS).then(() => unknown),
   ]);
 }
 
@@ -9035,7 +9106,10 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     // A new id has never been sent anywhere.
     maybeSent: fresh ? false : entry.maybeSent,
     maybeSentUnkeyed: fresh ? false : entry.maybeSentUnkeyed,
-    claimed: fresh ? false : entry.claimed === true,
+    claimed: fresh ? undefined : entry.claimed,
+    // It is this window's from here on, whatever became of the copy before.
+    stored: false,
+    restored: false,
     steer: false,
     observedTurn: undefined,
     since: Date.now(),
@@ -9226,6 +9300,8 @@ function takeBackHeld(tries: number): void {
         host,
         at: reply.at,
         held: true,
+        stored: true,
+        restored: true,
       };
       machines.add(machine);
       if (reply.status === "waiting") {

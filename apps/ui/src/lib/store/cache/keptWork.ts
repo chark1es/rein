@@ -486,6 +486,24 @@ export async function claimReply(id: string): Promise<boolean> {
   return answer.isMine;
 }
 
+/** Whether there can be claims at all: without a database nothing was ever claimed. */
+export function keepsReplyClaims(): boolean {
+  return openDatabase() !== null;
+}
+
+/**
+ * Whether another window, or a run of the app that has ended, claimed a waiting
+ * reply: a daemon that knew no repeats may have it. Asked before one that does
+ * know them gets it too, since that one cannot tell what the older one took.
+ * Rejects where storage does not say.
+ */
+export function isReplyClaimed(id: string): Promise<boolean> {
+  return inTurn(async ({ backend }) => {
+    const claim = await backend.get<ReplyClaim>("workIndex", `${CLAIMED}${id}`);
+    return claim !== undefined && claim.takenBy !== page;
+  });
+}
+
 /** Gives a claim back: the reply never left this window. */
 export async function unclaimReply(id: string): Promise<void> {
   await inTurn(({ backend }) =>
