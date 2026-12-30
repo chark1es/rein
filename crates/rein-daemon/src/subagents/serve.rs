@@ -2519,6 +2519,7 @@ mod tests {
             manager.inner.ensure_owned(&laptop(), &id).await,
             Err(SubagentError::Conflict(_))
         ));
+        assert!(manager.inner.threads.quarantined(&child));
         let wait = (reset_at - chrono::Utc::now()).to_std().unwrap_or_default()
             + Duration::from_millis(800);
         tokio::time::sleep(wait).await;

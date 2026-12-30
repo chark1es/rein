@@ -9561,10 +9561,14 @@ impl ThreadManager {
     }
 
     pub(crate) fn quarantined(&self, id: &ThreadId) -> bool {
-        self.inner
-            .quarantined
-            .get()
-            .is_some_and(|ids| ids.contains_key(id))
+        // Services that retire state on absence must also distinguish a
+        // supervisor hold from deletion, even with a readable child row.
+        self.inner.supervisor_held(id)
+            || self
+                .inner
+                .quarantined
+                .get()
+                .is_some_and(|ids| ids.contains_key(id))
     }
 
     /// For callers that would act on absence, including retention and
@@ -9735,6 +9739,9 @@ impl ThreadManager {
     /// Check every workspace, including additional project checkouts. A
     /// missing path or failed comparison cannot release a folder.
     pub(crate) async fn recovery_holds_folder(&self, folder: &Path) -> bool {
+        if self.inner.restore_conflict(folder).is_some() {
+            return true;
+        }
         let Some(paths) = self.recovery_paths() else {
             return true;
         };
@@ -69288,6 +69295,8 @@ mod tests {
             .expect("recovery does not abort the daemon");
         assert!(manager.inner.restore_conflict(workspace.path()).is_some());
         assert!(manager.inner.restore_conflict(data.path()).is_none());
+        assert!(manager.recovery_holds_folder(workspace.path()).await);
+        assert!(!manager.recovery_holds_folder(data.path()).await);
         assert_eq!(
             crate::rewind::pending_restore_ids(&store),
             vec!["restore_broken".to_owned()],
