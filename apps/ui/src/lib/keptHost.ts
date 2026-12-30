@@ -212,6 +212,12 @@ export function keptEntries(): KeptEntry[] {
   }
 }
 
+/**
+ * Picks kept words by what they are about and when they were written. Asked without a
+ * time, only whether that place counts at all.
+ */
+export type IsAsked = (slot: KeptSlot, at?: number | null) => boolean;
+
 /** Entries under a bare name, looked up once: an older build adds none while this one runs. */
 let old: KeptEntry[] | null = null;
 
@@ -256,20 +262,38 @@ function finishRemovals(): Set<string> {
   return left;
 }
 
-/** When a slot was last written, by the newest of what is kept for it; null where nothing says. */
-export function writtenAt(slot: KeptSlot): number | null {
-  const times = oldOf(slot).flatMap(({ key }) => {
-    try {
-      const value = JSON.parse(storage()?.getItem(key) ?? "null") as Record<string, unknown> | null;
-      const stashed = Array.isArray(value?.entries) ? (value.entries as { at?: unknown }[]) : [];
-      return [value?.updatedAt, value?.at, ...stashed.map((each) => each?.at)];
-    } catch {
-      return [];
+/** When a stored entry was written: once for each stashed prompt, and never for chips, which do not say. */
+function timesIn(key: string): (number | null)[] {
+  const time = (value: unknown) => (typeof value === "number" ? value : null);
+  try {
+    const value = JSON.parse(storage()?.getItem(key) ?? "null") as Record<string, unknown> | null;
+    if (Array.isArray(value?.entries)) {
+      return (value.entries as { at?: unknown }[]).map((each) => time(each?.at));
     }
-  });
-  const known = times.filter((time) => typeof time === "number");
-  return known.length === 0 ? null : Math.max(...known);
+    return [time(value?.updatedAt ?? value?.at)];
+  } catch {
+    return [null];
+  }
 }
+
+/**
+ * When the oldest part of a slot was written; null where one of its parts does not
+ * say. A slot is taken over whole, so what one person wrote into it last says nothing
+ * of a prompt that another one stashed there before.
+ */
+export function writtenSince(slot: KeptSlot): number | null {
+  const times = oldOf(slot).flatMap(({ key }) => timesIn(key));
+  const known = times.filter((time) => time !== null);
+  return known.length === 0 || known.length < times.length ? null : Math.min(...known);
+}
+
+/** Whether something written at `at` came after `since`; all of it does without one. */
+export const isAfter = (at: number | null, since: number): boolean =>
+  since === 0 || (at ?? 0) > since;
+
+/** Whether any part of an old entry came after `since`. */
+export const hasAnyAfter = ({ key }: { key: string }, since: number): boolean =>
+  timesIn(key).some((at) => isAfter(at, since));
 
 /** Reads them anew, after some were taken over or thrown away. */
 export function rereadOldEntries(): void {
@@ -401,7 +425,7 @@ let isOwn: IsOwn = () => null;
 /**
  * Where the words about each thread are, for as long as this page is open: a box
  * goes on where it began, and a thread is still that computer's once its row is
- * gone. By the way in as well, and null for a thread nobody knew then.
+ * gone. By the way in and whose that is as well, and null for a thread nobody knew then.
  */
 const places = new Map<string, string | null>();
 const PLACES_MAX = 5_000;
@@ -416,12 +440,12 @@ export function setOldOwner(answer: IsOwn): void {
   isOwn = answer;
 }
 
-const placeOf = (way: string | null, host: string, threadId: string) =>
-  `${way ?? ""}\u0000${host}\u0000${threadId}`;
+const placeOf = (way: string | null, owner: string | null, host: string, threadId: string) =>
+  JSON.stringify([way, owner, host, threadId]);
 
 /** A thread is about to be on a computer, before its row is there: a start that got its id. */
 export function meetThread(way: string, host: string, threadId: string, owner: string): void {
-  setBounded(places, placeOf(way, host, threadId), given(host, owner), PLACES_MAX);
+  setBounded(places, placeOf(way, owner, host, threadId), given(host, owner), PLACES_MAX);
 }
 
 /** A host with its computer, which is known by that name from now on. */
@@ -455,18 +479,23 @@ export function threadPlace(host: string, threadId: string): [host: string, thre
   if (owner === "") return [name, threadId];
   if (owner !== null || threadId.startsWith(LOCAL_THREAD_PREFIX)) return [host, threadId];
   const { host: id, owner: on } = splitHost(threadId);
-  const way = machine ?? on;
-  const at = placeOf(way ?? hosts?.front() ?? null, name, id);
-  const had = places.get(at);
+  const named = machine ?? on;
+  const way = named ?? hosts?.front() ?? null;
+  // Another pairing takes over the way in, and can have a thread of that id. A box that
+  // opened before anybody knew whose it is keeps the place it got then.
+  const whose = hosts?.ofComputer(way) ?? null;
+  const at = [whose, null].map((owner) => placeOf(way, owner, name, id));
+  const before = at.find((key) => places.has(key));
+  const had = before === undefined ? undefined : (places.get(before) ?? null);
   if (had !== undefined) return had === null ? [host, threadId] : [had, id];
-  const known = hosts?.ofThread(name, id, way) ?? null;
+  const known = hosts?.ofThread(name, id, named) ?? null;
   const place = known === null ? null : given(name, known);
-  if (hosts !== null) setBounded(places, at, place, PLACES_MAX);
+  if (hosts !== null) setBounded(places, placeOf(way, whose, name, id), place, PLACES_MAX);
   if (hosts === null || place === null) return [host, threadId];
   const slot: KeptSlot = { scope: "thread", host: name, target: id };
   // Two computers have it: which of them an older build kept words for, nobody can say.
   // Nor from before a sign-out: a restored computer of the next account has the same ids.
-  if (known !== null && hosts.countOf(name, id) < 2 && hosts.mayTake(known, writtenAt(slot))) {
+  if (known !== null && hosts.countOf(name, id) < 2 && hosts.mayTake(known, writtenSince(slot))) {
     takeOver(slot, place);
   }
   return [place, id];
@@ -508,7 +537,7 @@ const oldSlot = (host: string, target: string): KeptSlot => ({
 /** Whether an older build left something for this folder's next thread that is certainly its own. */
 export function hasOldSlot(host: string, target: string): boolean {
   const slot = oldSlot(host, target);
-  return oldOf(slot).length > 0 && oldHostOf(host, writtenAt(slot)) !== null;
+  return oldOf(slot).length > 0 && oldHostOf(host, writtenSince(slot)) !== null;
 }
 
 /** Takes that over ({@link takeOver}); the box has seen that nothing is in it. */

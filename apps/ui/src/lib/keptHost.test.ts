@@ -9,6 +9,9 @@ import { referencesKey } from "./composerReferences";
 import { stashKey } from "./draftContents";
 import { draftStorageKey, drafts, parseDraftStorageKey } from "./drafts";
 import {
+  hasAnyAfter,
+  type IsAsked,
+  isAfter,
   type KeptHosts,
   keptEntries,
   mayGoTo,
@@ -24,6 +27,7 @@ import {
   threadPlace,
 } from "./keptHost";
 import { writePendingDraftStart } from "./pendingStarts";
+import { stashesOf } from "./promptStash";
 import { approvalDrafts, formDrafts, queuedEdits } from "./sideDrafts";
 
 const HOST = "host_studio";
@@ -157,12 +161,62 @@ describe("what an older build kept under the name alone", () => {
   it("stays, words and files, where it can be another person's from before a sign-out", () => {
     const at = Date.now() - 1_000;
     localStorage.setItem(old, JSON.stringify({ text: "old words", updatedAt: at, nonce: "n" }));
-    localStorage.setItem(tray, "{}");
+    localStorage.setItem(tray, JSON.stringify({ updatedAt: at, items: [] }));
     const mayTake = vi.fn(() => false);
     twoStudios("machine:b", mayTake);
     expect(drafts.readThreadDraft(HOST, "t_a")).toBe("");
     expect(mayTake).toHaveBeenCalledWith(A, at);
     expect(keys()).toEqual([old, tray].sort());
+  });
+
+  describe("where two people wrote before and after a sign-out", () => {
+    const LEFT = 1_000;
+    const stash = stashKey("thread", HOST, "t_a");
+    const entry = (text: string, at: number) => ({ text, attachments: [], references: [], at });
+    const mayTake = (_owner: string, at: number | null) => at !== null && at > LEFT;
+    const put = (...stashed: ReturnType<typeof entry>[]) => {
+      localStorage.setItem(old, JSON.stringify({ text: "mine", updatedAt: 3_000, nonce: "n" }));
+      localStorage.setItem(stash, JSON.stringify({ entries: stashed }));
+    };
+
+    it("stays whole, though its newest words are from after it", () => {
+      put(entry("another person's", 500), entry("mine too", 2_000));
+      twoStudios("machine:b", mayTake);
+      expect(drafts.readThreadDraft(HOST, "t_a")).toBe("");
+      expect(keys()).toEqual([old, stash].sort());
+    });
+
+    it("goes where all of it is from after it", () => {
+      put(entry("mine too", 2_000));
+      twoStudios("machine:b", mayTake);
+      expect(drafts.readThreadDraft(HOST, "t_a")).toBe("mine");
+      expect(keys()).toEqual([moved(old), moved(stash)].sort());
+    });
+
+    it("stays where a part does not say when it was written", () => {
+      put(entry("mine too", 2_000));
+      localStorage.setItem(tray, "{}");
+      twoStudios("machine:b", mayTake);
+      expect(drafts.readThreadDraft(HOST, "t_a")).toBe("");
+      expect(keys()).toEqual([old, stash, tray].sort());
+    });
+
+    it("offers each part by its own time", () => {
+      put(entry("another person's", 500), entry("mine too", 2_000));
+      const isAsked: IsAsked = (slot, at) =>
+        slot.host === HOST && (at === undefined || isAfter(at, LEFT));
+      expect(stashesOf(isAsked).map(({ stash }) => stash.text)).toEqual(["mine too"]);
+      const isAskedLater: IsAsked = (slot, at) =>
+        slot.host === HOST && (at === undefined || isAfter(at, 4_000));
+      expect(drafts.slots.all(isAskedLater)).toEqual([]);
+      expect(oldEntries().map((each) => [each.key, hasAnyAfter(each, LEFT)])).toEqual(
+        expect.arrayContaining([
+          [old, true],
+          [stash, true],
+        ]),
+      );
+      expect(oldEntries().some((each) => hasAnyAfter(each, 4_000))).toBe(false);
+    });
   });
 
   it("is there once after a crash between the copy and the removal", () => {
@@ -305,6 +359,29 @@ describe("a thread and its restored copy on another computer of the same name", 
     front = "machine:a";
     expect(drafts.readThreadDraft(HOST, "t_1")).toBe("for the first");
     expect(localStorage.getItem(old)).not.toBeNull();
+    drafts.writeThreadDraft(HOST, "t_1", "");
+  });
+});
+
+describe("a thread whose way in leads to another computer after a new pairing", () => {
+  it("has a place of its own there", () => {
+    let paired = A;
+    setKeptHosts({
+      ofThread: () => paired,
+      ofComputer: () => paired,
+      ofClient: () => null,
+      front: () => "local",
+      countOf: () => 1,
+      hasThread: () => true,
+      mayTake: () => true,
+      remember: () => undefined,
+    });
+    drafts.writeThreadDraft(HOST, "t_1", "for the first");
+    paired = B;
+    expect(threadPlace(HOST, "t_1")).toEqual([ownedHost(HOST, B), "t_1"]);
+    expect(drafts.readThreadDraft(HOST, "t_1")).toBe("");
+    paired = A;
+    expect(drafts.readThreadDraft(HOST, "t_1")).toBe("for the first");
     drafts.writeThreadDraft(HOST, "t_1", "");
   });
 });

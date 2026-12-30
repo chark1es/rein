@@ -2,7 +2,7 @@ import type { HostId, RuntimeMode, ThreadId } from "@/gen";
 import { createAsLoaded } from "./asLoaded";
 import { setBounded } from "./boundedMap";
 import {
-  type KeptSlot,
+  type IsAsked,
   keyPart,
   LOCAL_THREAD_PREFIX,
   oldHostOf,
@@ -602,6 +602,12 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
   const countWrite = (key: string) =>
     setBounded(writes, key, (writes.get(key) ?? 0) + 1, maxDrafts);
 
+  /** Whether storage has what was typed under `key`. Writes what waits first. */
+  function isWritten(key: string): boolean {
+    if (pendingWrites.has(key)) flush();
+    return !pendingWrites.has(key);
+  }
+
   /**
    * Whether words are in this page's memory alone, once all that can be stored is:
    * storage refuses them, or their thread is still starting.
@@ -905,7 +911,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     return entriesOf(({ host }) => hosts.has(host)).filter(({ scope }) => scope === "new-thread");
   }
 
-  function entriesOf(isAsked: (slot: KeptSlot) => boolean): DraftChange[] {
+  function entriesOf(isAsked: IsAsked): DraftChange[] {
     const cutoff = now() - maxAgeMs;
     const keys = new Set([...(storage ? storageDraftKeys(storage) : []), ...memory.keys()]);
     return [...keys].flatMap((key) => {
@@ -918,7 +924,8 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
         if (read?.state === "ok") value = read.value;
         else if (!read || read.state === "unreadable") value = memory.get(key);
       }
-      return value && (value.updatedAt >= cutoff || outOfReach(slot.host))
+      if (!value || !isAsked(slot, value.updatedAt)) return [];
+      return value.updatedAt >= cutoff || outOfReach(slot.host)
         ? [{ ...slot, ...draftEntry(value) }]
         : [];
     });
@@ -1025,6 +1032,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     applyStorageEvent,
     flush,
     holdsWords,
+    isWritten,
   };
 }
 
