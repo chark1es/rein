@@ -324,6 +324,7 @@ export function JiraIssueDetail({
                 }
               : current,
           ),
+        isNotOurs,
       );
     } catch (cause) {
       if (isNotOurs(cause)) {
