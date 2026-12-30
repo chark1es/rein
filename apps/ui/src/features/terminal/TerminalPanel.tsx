@@ -1,3 +1,5 @@
+import "@/styles/panels.css";
+import "@/styles/viewParts.css";
 import "@xterm/xterm/css/xterm.css";
 import "./terminal.css";
 

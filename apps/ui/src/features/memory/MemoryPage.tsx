@@ -1,3 +1,4 @@
+import "@/styles/viewParts.css";
 import "@/styles/memory.css";
 import {
   BookMarkedIcon,

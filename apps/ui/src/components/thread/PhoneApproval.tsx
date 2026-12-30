@@ -1,3 +1,6 @@
+import "@/styles/conversation.css";
+import "@/styles/viewParts.css";
+
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";

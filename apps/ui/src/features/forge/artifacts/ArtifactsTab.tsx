@@ -1,3 +1,6 @@
+import "@/styles/panels.css";
+import "@/styles/viewParts.css";
+
 import { ArrowLeftIcon, ExternalLinkIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";

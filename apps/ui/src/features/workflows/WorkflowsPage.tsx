@@ -1,3 +1,5 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
 import "./workflows.css";
 
 import {

@@ -1,3 +1,6 @@
+import "@/styles/connect.css";
+import "@/styles/viewParts.css";
+
 import {
   AlertCircleIcon,
   ChevronLeftIcon,

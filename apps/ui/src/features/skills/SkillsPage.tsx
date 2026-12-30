@@ -1,3 +1,6 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
+
 import { SwapLabel } from "@/components/common/SwapLabel";
 import "@/styles/settings.css";
 import {

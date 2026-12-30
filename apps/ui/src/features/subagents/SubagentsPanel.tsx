@@ -1,3 +1,5 @@
+import "@/styles/panels.css";
+import "@/styles/viewParts.css";
 import "@/styles/subagents.css";
 
 import {

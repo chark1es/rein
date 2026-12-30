@@ -1,3 +1,6 @@
+import "@/styles/connect.css";
+import "@/styles/viewParts.css";
+
 /**
  * Approve a computer (ADR-121): the page `reind up`'s link opens. A person
  * signed in to their account on a phone, browser or desktop checks which

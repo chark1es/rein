@@ -1,3 +1,5 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
 import "@/styles/usage.css";
 
 import { ClockIcon, RefreshCwIcon, TagIcon, TriangleAlertIcon } from "lucide-react";

@@ -1,3 +1,6 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
+
 import { EmptyState } from "@/components/common/EmptyState";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { Tip } from "@/components/ui/tooltip";

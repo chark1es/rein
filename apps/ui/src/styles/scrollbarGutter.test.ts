@@ -9,6 +9,10 @@ import { describe, expect, it } from "vitest";
  */
 const css = [
   "./quiet.css",
+  "./viewParts.css",
+  "./conversation.css",
+  "./panels.css",
+  "./pages.css",
   "./projectDialogs.css",
   "./usage.css",
   "../features/issues/issues.css",

@@ -1,3 +1,5 @@
+import "@/styles/viewParts.css";
+
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";

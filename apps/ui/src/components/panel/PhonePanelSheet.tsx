@@ -1,3 +1,6 @@
+import "@/styles/panels.css";
+import "@/styles/viewParts.css";
+
 import {
   CheckIcon,
   ChevronDownIcon,

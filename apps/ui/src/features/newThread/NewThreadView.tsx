@@ -1,3 +1,6 @@
+import "@/styles/conversation.css";
+import "@/styles/viewParts.css";
+
 import {
   ArchiveRestoreIcon,
   AtSignIcon,

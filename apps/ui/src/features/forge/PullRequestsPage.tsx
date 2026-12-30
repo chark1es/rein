@@ -1,3 +1,6 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
+
 import {
   CheckCircle2Icon,
   CircleAlertIcon,

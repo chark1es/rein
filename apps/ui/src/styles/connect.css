@@ -1,0 +1,560 @@
+/* biome-ignore-all lint/complexity/noImportantStyles: moved with their rules from the startup sheets */
+/*
+ * Pairing, adding and approving a computer.
+ * Loads with them, not at startup (docs/performance.md).
+ */
+
+.q-pair-empty p {
+  margin: 0;
+}
+.q-sas {
+  padding: 8px 0 0;
+  text-align: center;
+}
+.q-sas-waiting {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 12px;
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+/* Still: waiting on you is not work happening, so it does not pulse
+   (DESIGN.md, Motion). */
+.q-sas-waiting::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* Pairing flow (static shell) */
+.q-pair-body {
+  max-width: 560px;
+  width: 100%;
+  margin: 0 auto;
+}
+.q-pair-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 18px 24px 24px;
+}
+.q-pair-hero .ttl {
+  font-size: 20px;
+  font-weight: 600;
+  margin-top: 8px;
+  letter-spacing: -0.015em;
+}
+.q-pair-empty {
+  padding: 8px 24px 0;
+  text-align: center;
+  font-size: 16px;
+  line-height: 22px;
+  color: var(--fg-2);
+}
+.q-pair-empty h3 {
+  margin: 0 0 6px;
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-pair-code {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  margin: 20px auto 0;
+  font-size: 14px;
+  text-align: center;
+}
+.q-pair-code .q-input {
+  height: 44px;
+  font: 500 20px / 28px var(--mono);
+  letter-spacing: 0.08em;
+  text-align: center;
+  text-transform: uppercase;
+}
+.q-pair-note {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-3);
+  padding: 0 32px;
+  margin: 12px 0 0;
+}
+/* As wide as the 22px avatar in the "also included" card below, so both
+   cards' text starts on one column. */
+.q-scope-mark {
+  width: 22px;
+  height: 18px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: var(--fg-2);
+}
+.q-pair-foot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: none;
+  margin-top: auto;
+  padding: 12px 16px 34px;
+  border-top: 1px solid var(--line);
+}
+/* Between its nav and foot a tight window has no room for the code: all scrolls. */
+:root[data-keyboard-tight] .q-pair {
+  overflow-y: auto;
+}
+:root[data-keyboard-tight] .q-pair > .q-ph-body {
+  flex: none;
+  overflow: visible;
+}
+.q-pair-foot > .q-faint {
+  font-size: 13px;
+  text-align: center;
+  margin-bottom: 10px;
+}
+
+.q-pair-foot-row {
+  flex-direction: row;
+  justify-content: center;
+  gap: 12px;
+}
+/* Add a computer (ADR-083): grouped inset lists in T3 Code's order,
+   rein-connect first. One column on every width, phone-first. */
+.q-ac-body {
+  width: 100%;
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 6px 0 calc(var(--rein-safe-area-bottom, 0px) + 32px);
+}
+.q-ac-gh {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 32px 4px;
+}
+.q-ac-signin {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 16px 16px 12px;
+}
+.q-ac-signin-title {
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-ac-signin-body {
+  margin: 0 0 12px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--fg-2);
+}
+.q-ac-wide {
+  width: 100%;
+}
+.q-ac-probe {
+  display: flex;
+  justify-content: center;
+  padding-top: 6px;
+}
+.q-ac-busy {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+  text-align: center;
+}
+.q-btn.q-ac-other {
+  align-self: center;
+  margin-top: 6px;
+}
+.q-ac-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 10px 10px 10px 12px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 18px;
+}
+.q-ac-alert > svg {
+  margin-top: 2px;
+}
+.q-ac-alert b {
+  font-weight: 600;
+}
+/* The camera notice sits under its group, on the page gutter. */
+.q-ac-alert-block {
+  margin: 10px 16px 0;
+  align-items: center;
+  background: var(--fill);
+  color: var(--fg-2);
+}
+.q-ac-alert-block b {
+  color: var(--fg);
+}
+.q-ac-server {
+  gap: 8px;
+  font-size: 15px;
+}
+.q-ac-server-url {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 13px / 18px var(--mono);
+  color: var(--fg-2);
+}
+.q-ac-server.editing {
+  padding-block: 6px;
+}
+/* Fields inside a grouped list are the row itself: no box of their own. */
+.q-ac-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 16px;
+}
+.q-ac-input::placeholder {
+  color: var(--fg-3);
+}
+.q-ac-input:focus-visible {
+  outline: none;
+}
+.q-ac-paste {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 0 8px 0 16px;
+}
+.q-ac-machine {
+  min-height: 60px;
+}
+.q-ac-machine-name {
+  display: block;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-ac-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.q-ac-machine[disabled] {
+  cursor: default;
+}
+.q-ac-machine:not([disabled]):active,
+.q-ac-row:not([disabled]):active {
+  background: var(--hover);
+}
+.q-ac-machine[aria-current="true"] {
+  background: var(--sel);
+}
+.q-ac-row {
+  min-height: 64px;
+  align-items: center;
+}
+.q-ac-glyph {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: 8px;
+  background: var(--fill-2);
+  color: var(--fg-2);
+}
+.q-ac-empty {
+  margin: 0;
+  padding: 14px 16px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--fg-2);
+}
+.q-ac-devcode {
+  container-type: inline-size;
+  padding: 0 16px;
+}
+.q-ac-adv-trigger.q-ac-adv-trigger {
+  margin: 0 22px;
+  min-height: 44px;
+  font-size: 14px;
+}
+.q-ac-adv-tag {
+  margin-inline-start: 6px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fg-3);
+}
+.q-ac-adv-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 14px 16px 16px;
+}
+.q-ac-field {
+  font-size: 13px;
+  color: var(--fg-2);
+}
+.q-ac-input.q-ac-boxed {
+  flex: none;
+  height: 40px;
+  margin-bottom: 8px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1px var(--input);
+}
+.q-ac-input.q-ac-boxed:focus-visible {
+  box-shadow:
+    inset 0 0 0 1px var(--focus),
+    0 0 0 3px color-mix(in oklch, var(--focus) 25%, transparent);
+}
+
+/* A step the person has to take before the list works: pair an unpaired
+   computer, or finish a link opened before sign-in. Sits on the page gutter
+   under its group, like the camera notice, on a quiet fill. */
+.q-ac-note {
+  margin: 10px 16px 0;
+  padding: 12px 12px 12px 14px;
+  border-radius: 12px;
+  background: var(--fill);
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--fg-2);
+}
+/* Above the computer list rather than under it. */
+.q-ac-note.lead {
+  margin: 0 16px 12px;
+}
+.q-ac-note-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+}
+.q-ac-note-head > h3 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-ac-note-body {
+  margin: 2px 0 12px;
+}
+.q-ac-note-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+/* A pairing link waiting for a yes (ADR-230): where it points, in full. */
+.q-ac-offer-rows {
+  margin: 4px 0 10px;
+}
+.q-ac-offer-rows > div {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 8px;
+}
+.q-ac-offer-rows dt {
+  color: var(--fg-3);
+}
+.q-ac-offer-rows dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+/* A risk to read before the yes (plain ws:// off this computer): the
+   warning tone on its own soft fill, quieter than an error. */
+.q-ac-offer-warning {
+  display: flex;
+  gap: 8px;
+  margin: 2px 0 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.q-ac-offer-warning .q-icon {
+  flex: none;
+  margin-top: 3px;
+}
+/* A long name in another language wraps inside the card, never past it. */
+.q-ac-offer .q-ac-note-acts .q-btn {
+  height: auto;
+  min-height: 28px;
+  max-width: 100%;
+  padding-block: 5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+/* The QR scanner runs windowed: the camera is behind the webview, so while
+   it is open the page is see-through and only the overlay draws. */
+html.q-scanning,
+html.q-scanning body {
+  background: transparent !important;
+}
+html.q-scanning #root {
+  visibility: hidden;
+}
+.q-scan {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  padding: calc(var(--rein-safe-area-top, 0px) + 24px) 24px
+    calc(var(--rein-safe-area-bottom, 0px) + 24px);
+  color: oklch(0.99 0 0);
+}
+.q-scan-frame {
+  width: min(64vw, 260px);
+  aspect-ratio: 1;
+  border-radius: 20px;
+  box-shadow:
+    inset 0 0 0 2px oklch(1 0 0 / 0.92),
+    0 0 0 100vmax oklch(0.12 0.004 260 / 0.5);
+}
+.q-scan-hint {
+  max-width: 280px;
+  margin: 0;
+  font-size: 15px;
+  line-height: 20px;
+  text-align: center;
+  text-shadow: 0 1px 2px oklch(0 0 0 / 0.5);
+}
+.q-btn.q-scan-cancel:active {
+  background: oklch(0.12 0.004 260 / 0.78);
+}
+/* Approve a computer (`reind up`'s link). */
+.q-approve-signin,
+.q-approve-enter {
+  display: grid;
+  gap: 8px;
+}
+.q-approve-row {
+  display: flex;
+  gap: 8px;
+  max-width: 420px;
+}
+.q-approve .q-approve-row > .q-input {
+  flex: 1;
+  min-width: 0;
+  letter-spacing: 0.06em;
+}
+.q-approve-card {
+  display: grid;
+  gap: 12px;
+  max-width: 520px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-raised);
+}
+.q-approve-who {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.q-approve .q-approve-who > .q-icon {
+  color: var(--fg-3);
+}
+.q-approve-name {
+  display: block;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+}
+.q-approve-meta {
+  display: block;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-approve-code {
+  display: grid;
+  gap: 4px;
+}
+.q-approve-code > code {
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+}
+.q-approve-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--fg-2);
+}
+.q-approve-warn {
+  margin: 0;
+  font-size: 12px;
+  color: var(--warn);
+}
+.q-approve-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+}
+.q-approve-done {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.q-approve-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* A quiet word beside a group heading: "Connected" beside the machine the
+   app is connected to on Settings → Harnesses (ADR-138). */
+.q-group-note {
+  margin-inline-start: 8px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fg-3);
+}
+
+/* The phone pass: phone.css for the parts above. */
+
+@media (max-width: 639px) {
+  .q-ac-input.q-ac-boxed {
+    height: 44px;
+  }
+}
+
+@media (max-width: 639px) {
+  .q-pair-foot.q-pair-foot-row > .q-btn.lg {
+    flex: 1;
+    width: auto;
+  }
+}

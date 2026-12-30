@@ -1,3 +1,5 @@
+import "@/styles/viewParts.css";
+
 /**
  * A shared MCP tool call waiting for this machine's decision (ADR-037).
  *

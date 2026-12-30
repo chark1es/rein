@@ -1,3 +1,5 @@
+import "@/styles/viewParts.css";
+
 import { Settings2Icon } from "lucide-react";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
