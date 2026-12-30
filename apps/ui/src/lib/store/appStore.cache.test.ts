@@ -1040,6 +1040,26 @@ describe("identity edges (round 2)", () => {
   });
 });
 
+describe("two tabs with a computer each", () => {
+  it("keeps saving the computer this one is connected to, whichever the other picked", async () => {
+    vi.useFakeTimers();
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("machine:m_2", { ...SAVED_HOST, hostKey: "journal:jrn_b" });
+    const app = await boot(cache);
+    connect(ready({ daemonMachineId: "m_1" }));
+    await flush();
+    // The other tab picks its own computer; then this one reconnects.
+    fake.active.current = { machineId: "m_2" };
+    connect(ready({ reconnected: true, daemonMachineId: null }));
+    await flush();
+    app.store.setState({ ...app.getState(), threads: { t9: summary("t9") } });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect((await cache.loadTarget("machine:m_1"))?.hostKey).toBe("journal:jrn_a");
+    expect((await cache.loadTarget("machine:m_2"))?.hostKey).toBe("journal:jrn_b");
+  });
+});
+
 describe("switching computers (round 3)", () => {
   it("never points the new computer's target at the old computer's threads", async () => {
     const cache = new ThreadCache(memoryBackend());

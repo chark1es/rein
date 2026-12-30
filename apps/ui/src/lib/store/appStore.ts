@@ -2729,7 +2729,7 @@ export function startConnection(): void {
   sweepRefused();
   // Saved threads render while the socket opens; their cursor lets the first
   // subscribe ask only for the gap since they were saved.
-  cacheTargetKey = needsComputer(readBootConfig()) ? null : cacheTarget();
+  cacheTargetKey = focus === null ? null : cacheTargetFor(focus);
   app.seedCursor(showSavedThreads(app, cacheTargetKey));
   startOrPark(app);
 }
@@ -4902,12 +4902,14 @@ function adoptLiveHost(info: ReadyInfo): void {
   if (shown !== null && shown !== hostKey) dropShownView();
   liveHostKey = hostKey;
   lastLiveHostKey = hostKey;
-  // The target is read again now: a pairing whose handshake just finished
-  // has a pin it did not have at boot.
-  cacheTargetKey = cacheTarget();
+  // The computer this connection dials, not the one in use by the record every
+  // tab shares: another tab may have picked its own since. Its target is read
+  // again now: a pairing whose handshake just finished has a pin it did not
+  // have at boot.
+  const key = frontKey();
+  cacheTargetKey = cacheTargetFor(key);
   liveTarget = cacheTargetKey;
-  liveMachineId = info.daemonMachineId ?? (activeMachineId() || null);
-  const key = (client && clientKeys.get(client)) ?? getState().focus;
+  liveMachineId = info.daemonMachineId ?? machineIdOf(key);
   noteWorkOf(key, liveTarget, hostKey);
   // The list on screen is this connection's only once it sends one.
   listedHostKey = null;
