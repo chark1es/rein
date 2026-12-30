@@ -83,11 +83,25 @@ export function folderName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
+type SearchFields = { title: string; rest: string };
+
+/**
+ * The fields each summary was found by, with the host name they hold. A
+ * summary is replaced, never changed, so typing folds each thread once and
+ * not again for every key.
+ */
+const knownFields = new WeakMap<ThreadSummary, { hostName: string; fields: SearchFields }>();
+
 /** The fields a thread is found by, folded, title first. */
-export function threadSearchFields(
-  thread: ThreadSummary,
-  hostName?: string,
-): { title: string; rest: string } {
+export function threadSearchFields(thread: ThreadSummary, hostName = ""): SearchFields {
+  const known = knownFields.get(thread);
+  if (known?.hostName === hostName) return known.fields;
+  const fields = readSearchFields(thread, hostName);
+  knownFields.set(thread, { hostName, fields });
+  return fields;
+}
+
+function readSearchFields(thread: ThreadSummary, hostName: string): SearchFields {
   const project = thread.project_path ?? thread.workspace_path;
   return {
     title: fold(thread.title),
@@ -98,7 +112,7 @@ export function threadSearchFields(
         folderName(project),
         thread.workspace_path,
         thread.host,
-        hostName ?? "",
+        hostName,
         thread.model,
         thread.reported_model ?? "",
         harnessLabel(thread.harness),

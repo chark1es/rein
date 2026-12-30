@@ -76,6 +76,8 @@ setup screen in front of it:
   the app counts as put away: the computer in front probes at the background rate (every 60 s)
   like every other computer, thread changes wait in a bounded queue instead of being folded every
   250 ms, and the periodic save of threads to the phone stops (the save on hide already ran).
+  A computer whose connection drops meanwhile is not dialed again, whatever the network does, unless a
+  reply, a new thread or an upload of yours still waits for it (ADR-297).
   Alerts still arrive through FCM. The page shown again, or the shell's resume event, brings it all
   back at once (ADR-221).
 - Android also tells the app when the default network changes or when a background block on it
@@ -90,7 +92,11 @@ setup screen in front of it:
   computer**. No socket is opened, and nothing calls it offline or an error.
 
 Home shows the threads this phone saved from that computer at once, before the connection is up
-and with no network at all, marked as saved (`AppState.savedData`) until the computer answers.
+and with no network at all, marked as saved (`AppState.savedData`) until the computer answers. The
+other computers of the account are there at once too, each with its own saved threads (ADR-297):
+`savedMachines.ts` keeps their names, addresses and pinned daemon keys from the last account read, for
+that account and device only. A computer removed here, last seen switched off or no longer trusted for
+that key is left out, and the next account read decides again.
 Saved threads are bound to each computer's identity: its rein-connect machine, or a direct
 pairing's pinned key, and then the daemon's journal id from its `hello`; a computer reached only by
 address shows its saved threads only once it answers with its journal id. Opening a saved thread shows its saved copy (tool
@@ -98,7 +104,14 @@ calls without their arguments or output, a built-in file tool with its path or p
 replaces the saved copy once it has arrived. The copy is bounded to
 the 50 most recently opened threads per computer, 2 MB each and 50 MB in all, and forgotten after
 30 days, on sign-out or account deletion, and when the computer or pairing is removed or replaced
-(ADR-094).
+(ADR-094). Computers behind the one in front are saved too, by the same rules: at most every 30 s while
+something changes on them, and at once when the app is hidden or closed.
+
+The images looked at in those threads are kept beside them (`lib/store/cache/imageCache.ts`, ADR-297), by
+content address, so they draw after a restart and offline: 64 MB on a phone, 128 MB elsewhere, 8 MB each,
+full images dropped before thumbnails and the least recently used first. They go in every way the saved
+threads go, and a download that a sign-out overtakes stores nothing. Nothing is kept for a computer added
+over SSH, for the device's own daemon or in the demo.
 
 Opening a thread asks the computer for it at once, at the same time as the saved copy is looked
 up, and asks for the transcript only: the copies of the thread's summary that make up most of a

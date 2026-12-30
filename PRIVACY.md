@@ -295,12 +295,18 @@ in its own storage, of what each of your computers last sent it:
   time and a short result count (lines changed, matches found, tests passed), and for a tool that
   reads, edits or searches files, the file path or search pattern; and the paths and line counts
   of files a turn changed;
+- the images in those threads that you have looked at, so they show again after a restart and
+  without a connection: up to 64 MB on a phone and 128 MB elsewhere, each at most 8 MB. The saved
+  message keeps each image's content address to find it here. Images
+  from the computer the app itself runs on, and from one you added over SSH, are not kept;
 - the widgets your agents keep for the phone's home screen: their text, when it changed and the
   thread that keeps each. The phone app also puts this where its own widget can read it.
 
 Message text is kept as written, except that anything in it, or in a path, that looks like a
 password, key or token is replaced with "[redacted]". Tool arguments, tool output, the text of
 command and permission approvals, messages still being sent and guest messages are never saved.
+Beside it, each device keeps the names, network addresses and public keys of the computers on your
+account that it connects to, so they are listed before rein-connect answers.
 The copy never leaves the device. It is deleted when you sign out or delete your account, when you
 remove, replace or leave a computer or pairing, when a computer refuses the device, and after 30
 days unused.

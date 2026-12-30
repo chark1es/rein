@@ -15,6 +15,7 @@ import { useTranslation } from "react-i18next";
 import { ChunkBoundary } from "@/components/thread/ChunkBoundary";
 import { lazyChunk } from "@/components/thread/lazyChunk";
 import type { ToolCall } from "@/gen";
+import { appHeight } from "./heights";
 
 const mcpAppFrame = lazyChunk(() => import("./McpAppFrame").then((module) => module?.default));
 
@@ -22,7 +23,18 @@ export function McpAppSlot({ threadId, toolCall }: { threadId: string; toolCall:
   if (!toolCall.mcp_app) return null;
   return (
     <ChunkBoundary reset={mcpAppFrame.reset} fallback={(retry) => <AppLoadFailed retry={retry} />}>
-      <Suspense fallback={<div className="q-mcp-app" aria-hidden />}>
+      <Suspense
+        fallback={
+          // As the frame's own box (mcpApps.css, which comes with it).
+          <div
+            aria-hidden
+            style={{
+              height: appHeight(threadId, toolCall.tool_call_id),
+              margin: "4px 0 14px",
+            }}
+          />
+        }
+      >
         <mcpAppFrame.Component threadId={threadId} toolCall={toolCall} />
       </Suspense>
     </ChunkBoundary>

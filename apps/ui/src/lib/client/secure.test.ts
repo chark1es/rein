@@ -696,6 +696,7 @@ function start(options: Parameters<typeof createSecureTransportFactory>[0]) {
   const frames: CloseFrame[] = [];
   const errors: Array<{ kind: string }> = [];
   let opened = 0;
+  let slept = 0;
   const transport = createSecureTransportFactory(options)({
     url: "ws://daemon.test:47800/secure",
     token: null,
@@ -708,8 +709,11 @@ function start(options: Parameters<typeof createSecureTransportFactory>[0]) {
     onMessage: () => undefined,
     onClose: (frame) => frames.push(frame),
     onError: (error) => errors.push(error),
+    onSlept: () => {
+      slept += 1;
+    },
   });
-  return { transport, frames, errors, opened: () => opened };
+  return { transport, frames, errors, opened: () => opened, slept: () => slept };
 }
 
 function remote(
@@ -1114,6 +1118,40 @@ describe("secure transport on resume (ADR-113)", () => {
     });
   });
 
+  it("says the device slept when the wall clock jumped between two ticks in view (ADR-297)", async () => {
+    await withSockets(async () => {
+      let visibility: DocumentVisibilityState = "visible";
+      vi.stubGlobal("document", {
+        get visibilityState() {
+          return visibility;
+        },
+      });
+      try {
+        const { transport, slept } = await established("test.slept");
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(slept()).toBe(0);
+
+        // The lid was shut for a minute: no timer ran meanwhile.
+        vi.setSystemTime(Date.now() + 60_000);
+        await vi.advanceTimersByTimeAsync(HIDDEN_TICK_MS);
+        expect(slept()).toBe(1);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(slept()).toBe(1);
+
+        // A hidden page's timers are held back by the browser, asleep or not.
+        visibility = "hidden";
+        await vi.advanceTimersByTimeAsync(HIDDEN_TICK_MS * 2);
+        vi.setSystemTime(Date.now() + 60_000);
+        await vi.advanceTimersByTimeAsync(HIDDEN_TICK_MS * 2);
+        expect(slept()).toBe(1);
+        transport.close();
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
   it("ticks the core fast only while frames move, slower when quiet or hidden", async () => {
     await withSockets(async () => {
       let visibility: DocumentVisibilityState = "visible";
@@ -1240,7 +1278,10 @@ describe("secure transport on resume (ADR-113)", () => {
               JSON.stringify({
                 state: "online",
                 active: relay,
-                candidates: [{ ...lan, state: "ready" }, { ...relay, state: "active" }],
+                candidates: [
+                  { ...lan, state: "ready" },
+                  { ...relay, state: "active" },
+                ],
               }),
             );
           }

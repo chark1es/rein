@@ -152,6 +152,8 @@
       "needsApproval": "需要审批",
       "failed": "失败",
       "unreachable": "主机无法连接",
+      "reconnecting": "正在重新连接",
+      "lastSeenRunning": "最后一次看到时在运行",
       "queued": "排队中",
       "scheduled": "已安排自动恢复",
       "limited": "受限",

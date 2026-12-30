@@ -12,6 +12,7 @@ import type {
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import type { MachineRef } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 
 /**
  * The Changes tab's data layer.
@@ -24,13 +25,44 @@ import type { MachineRef } from "@/lib/store/appStore";
 export type ChangesRequest = (request: ClientRequest) => Promise<ResponseBody>;
 
 /**
- * Window event used by the stream's change-set card to ask the right panel to
- * open one turn. A DOM event keeps the stream and panel independent.
+ * What a change set is read and reverted by. The rest of a thread's summary
+ * changes with every agent state, and none of it matters here.
+ */
+export type ChangesThread = Pick<ThreadSummary, "thread_id" | "host" | "workspace_path">;
+
+/**
+ * Window event by which the stream's change-set card tells the right panel that
+ * a turn waits to be opened. A DOM event keeps the stream and panel independent.
  */
 export const CHANGES_SELECT_EVENT = "rein:changes-turn";
 
-export function requestChangesTurn(turnId: TurnId | null): void {
-  window.dispatchEvent(new CustomEvent(CHANGES_SELECT_EVENT, { detail: { turnId } }));
+/**
+ * The turn a card asked for that no panel has taken yet. A closed panel hears no
+ * event, and one that opened on the latest turn instead would offer Revert on
+ * other files than the person asked to review.
+ */
+let waitingTurn: { machine: MachineKey; threadId: ThreadId; turnId: TurnId } | null = null;
+
+export function requestChangesTurn(machine: MachineKey, threadId: ThreadId, turnId: TurnId): void {
+  waitingTurn = { machine, threadId, turnId };
+  window.dispatchEvent(new CustomEvent(CHANGES_SELECT_EVENT));
+}
+
+/** The turn waiting for this thread's panel, left waiting. */
+export function waitingChangesTurn(machine: MachineKey, threadId: ThreadId | null): TurnId | null {
+  return waitingTurn?.machine === machine && waitingTurn.threadId === threadId
+    ? waitingTurn.turnId
+    : null;
+}
+
+/**
+ * Takes the turn waiting for this thread's panel, once. One that waited for
+ * another thread is dropped: the person has moved on from it.
+ */
+export function takeChangesTurn(machine: MachineKey, threadId: ThreadId | null): TurnId | null {
+  const turnId = waitingChangesTurn(machine, threadId);
+  waitingTurn = null;
+  return turnId;
 }
 
 export type RevertOutcome = "reverted" | "deleted" | "skipped" | "failed";
@@ -72,7 +104,7 @@ export function againstFor(
 
 export async function loadTurnChanges(
   request: ChangesRequest,
-  thread: ThreadSummary,
+  thread: ChangesThread,
   turnId: TurnId,
 ): Promise<FsTurnChanges> {
   const response = await request({
@@ -138,7 +170,7 @@ export async function loadDiffsBounded(
 }
 
 /** The comparison a revert always uses: the state just before the turn. */
-export function turnAgainst(thread: ThreadSummary, turnId: TurnId): DiffAgainst {
+export function turnAgainst(thread: ChangesThread, turnId: TurnId): DiffAgainst {
   return againstFor("agent", thread, turnId);
 }
 
@@ -199,7 +231,7 @@ function failed(path: string, error: unknown): FileRevert {
  */
 async function deleteCreated(
   request: ChangesRequest,
-  thread: ThreadSummary,
+  thread: ChangesThread,
   file: FsTurnFile,
   turnId: TurnId,
 ): Promise<FileRevert> {
@@ -250,7 +282,7 @@ async function deleteCreated(
  */
 export async function revertFile(
   request: ChangesRequest,
-  thread: ThreadSummary,
+  thread: ChangesThread,
   turnId: TurnId,
   file: FsTurnFile,
   shown: FsDiff | null,
@@ -346,7 +378,7 @@ function sameAgainst(a: DiffAgainst, b: DiffAgainst): boolean {
  */
 export type RevertPlan = {
   owner: MachineRef;
-  thread: ThreadSummary;
+  thread: ChangesThread;
   turnId: TurnId;
   files: FsTurnFile[];
   scope: "all" | "file";
@@ -355,7 +387,7 @@ export type RevertPlan = {
 /** Reverts every file, continuing after failures, and reports each outcome. */
 export async function revertFiles(
   request: ChangesRequest,
-  thread: ThreadSummary,
+  thread: ChangesThread,
   turnId: TurnId,
   files: FsTurnFile[],
   shown: Record<string, FsDiff | null>,

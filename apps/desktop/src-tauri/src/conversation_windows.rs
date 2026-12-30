@@ -204,9 +204,8 @@ mod tests {
 
     #[test]
     fn the_page_keeps_the_boot_query_and_names_the_conversation() {
-        let boot = url(
-            "tauri://localhost/?daemon=ws%3A%2F%2F127.0.0.1%3A1%2Fws&token=t&wsl_primary=U",
-        );
+        let boot =
+            url("tauri://localhost/?daemon=ws%3A%2F%2F127.0.0.1%3A1%2Fws&token=t&wsl_primary=U");
         let page = url_for(&boot, "th 1@@machine:a&b");
         let pairs: Vec<_> = page.query_pairs().into_owned().collect();
         assert_eq!(

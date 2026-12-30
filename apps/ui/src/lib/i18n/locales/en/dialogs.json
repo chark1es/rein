@@ -257,16 +257,17 @@
       "createPr": "Create PR into {{repo}}"
     },
     "phase": {
-      "generating_message": "Writing commit message…",
+      "generating_message": "Writing message…",
       "committing": "Committing…",
       "pushing": "Pushing…",
       "pulling": "Pulling…",
       "creating_branch": "Creating branch…",
-      "generating_pr": "Writing pull request…",
-      "opening_pr": "Opening pull request…",
-      "checking_pr": "Checking for an open pull request…"
+      "generating_pr": "Writing PR…",
+      "opening_pr": "Opening PR…",
+      "checking_pr": "Checking PR…"
     },
     "hint": {
+      "approval": "Answer the approval first.",
       "loading": "Reading git status…",
       "unavailable": "Git status is unavailable.",
       "unavailableBecause": "Git status is unavailable: {{error}}",

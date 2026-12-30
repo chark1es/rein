@@ -46,6 +46,12 @@ const SAMPLES = [
   "* item\n\n  ```\n  code in item\n\n  more\n  ```\n\nafter",
   "Line one  \nhard break\n\n**bold** and _it_ and `code`.",
   "```\nunclosed fence\n\nstill code",
+  // In a fence these are only code.
+  "Intro\n\n```html\n<div>\n\n  <p>hi</p>\n</div>\n```\n\nAfter the code.",
+  "Intro\n\n```tsx\nreturn (\n<App>\n\n</App>\n);\n```\n\nAfter the code.",
+  'Intro\n\n~~~js\nconst quoted = /[^"]+/;\n\n[ref]: not a link\n~~~\n\nAfter the code.',
+  // A footnote's mark with no footnote is text.
+  "One [^x] mark.\n\nTwo.\n\nThree.",
 ];
 
 /** Texts whose next characters change how a line already seen is read. */
@@ -64,6 +70,19 @@ const TRICKY = [
   "one\n\ntwo\n\n[ref]: https://example.com\n\nthree",
   "one\n\n<div>\n\nthree",
   "one\n\ntwo\r\n\r\nthree",
+  "one\n\n```html\n<b>\n```\n\n<div>\n\nthree",
+  // Past the point where cutting stops, a definition still reaches back.
+  // A fence behind a list marker: its closing line is not an opener.
+  "see [ref]\n\n- ~~~\n  code\n  ~~~\n\n[ref]: https://example.com\n\nend",
+  "see [ref]\n\n1. ```js\n   code\n   ```\n\n[ref]: https://example.com\n\nend",
+  // Opened deeper than it closes, and the other way around.
+  "see [ref]\n\n- item\n\n    ~~~\n    code\n  ~~~\n\n[ref]: https://example.com\n\nend",
+  "see [ref]\n\n- item\n\n  ~~~\n  code\n    ~~~\n\n[ref]: https://example.com\n\nend",
+  // The list ends, and what follows is followed again.
+  "a\n\n- ```\n  x\n\nout\n\n```html\n<b>\n\n</b>\n```\n\nend",
+  // A line that stops the cutting until its info string turns it into text.
+  "a\n\n- ~~~\n  x\n  ```b`c\n\nd\n\ne",
+  "see [ref]\n\n* item\n\n  ```\n  code\nout\n\n[ref]: https://example.com\n\nend",
 ];
 
 describe("splitMarkdownBlocks", () => {
@@ -86,6 +105,30 @@ describe("splitMarkdownBlocks", () => {
       "Two.\n\n",
       "Three.",
     ]);
+  });
+
+  it("cuts around a fence whose code looks like HTML, a definition or a footnote", () => {
+    for (const code of ["<div>\n\n</div>", "<App />", 'x.match(/[^"]/)', "[ref]: x"]) {
+      const fence = `\`\`\`tsx\n${code}\n\`\`\`\n\n`;
+      expect(splitMarkdownBlocks(`One.\n\n${fence}Two.`), code).toEqual([
+        "One.\n\n",
+        fence,
+        "Two.",
+      ]);
+    }
+  });
+
+  it("keeps a link whole with its definition after a fence behind a list marker", () => {
+    const fence = "- ~~~\n  code\n  ~~~\n\n";
+    expect(splitMarkdownBlocks(`See [a].\n\n${fence}[a]: https://example.com`)).toBeNull();
+    // With no definition, what came before the fence is still cut off.
+    expect(splitMarkdownBlocks(`One.\n\nTwo.\n\n${fence}Three.`)?.[0]).toBe("One.\n\n");
+  });
+
+  it("reads a rule of many dashes at once", () => {
+    const started = performance.now();
+    splitMarkdownBlocks(`${"-   ".repeat(5_000)}x`);
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it("keeps text with document-wide syntax whole", () => {

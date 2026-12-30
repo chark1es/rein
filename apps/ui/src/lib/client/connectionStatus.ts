@@ -116,6 +116,21 @@ function errorKind(error: ProtoError | null): string | null {
   return error ? (clientSource(error)?.kind ?? null) : null;
 }
 
+/**
+ * Whether the computer refused this device for good: a revoked pairing or
+ * token. A computer switched off for the account closes with the same code and
+ * says so by its kind; nothing about this device changed then.
+ */
+export function deviceRefused(
+  link: Pick<ConnectionSnapshot, "status" | "error"> | undefined,
+): boolean {
+  const code = link?.status === "offline" ? link.error?.code : undefined;
+  return (
+    (code === "unauthorized" || code === "forbidden") &&
+    errorKind(link?.error ?? null) !== "relayHostDisabled"
+  );
+}
+
 /** The typed relay reason a transport error carries, if any. */
 function errorReason(error: ProtoError | null): string | null {
   const reason = error ? clientSource(error)?.params?.reason : undefined;

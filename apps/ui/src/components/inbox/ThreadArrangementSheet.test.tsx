@@ -180,7 +180,7 @@ describe("Arrange threads sheet", () => {
     store.setState({
       ...state,
       threadLifecycle: 3,
-      dropOverlay: null,
+      pendingPatches: {},
       threads: Object.fromEntries([p1, a1, a2, s1, z1].map((row) => [row.thread_id, row])),
     });
     // Rows top to bottom, `ROW` pixels each, in document order; the list at 0.

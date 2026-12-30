@@ -33,7 +33,7 @@ import type {
   PairScope,
   ProviderInfo,
 } from "@/gen";
-import { CREDENTIALS_CHANGED_EVENT } from "@/lib/client/client";
+import { CREDENTIALS_CHANGED_EVENT, NETWORK_CHANGED_EVENT } from "@/lib/client/client";
 import { createMachineClient, MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
 import {
   onRelayMachineRenamed,
@@ -134,7 +134,13 @@ import { connectionOf, keyForMachine, ownMachineIdOf } from "./machineStatus";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
 import { DEFAULT_PAIR_SCOPES, orderedScopes } from "./pairingScopes";
 import { type RemoteError, RemoteFailure, remoteErrorText, toRemoteError } from "./remoteError";
-import { addMachineBack, clearRemovedMachines, removeMachineHere } from "./removedMachines";
+import {
+  addMachineBack,
+  clearRemovedMachines,
+  removedMachines,
+  removeMachineHere,
+} from "./removedMachines";
+import { clearSavedMachines, forgetSavedMachine, savedMachineIds } from "./savedMachines";
 import { CREDENTIALS_SECRET } from "./secretStore";
 import {
   currentConnectClient,
@@ -969,10 +975,15 @@ async function consumePendingDeepLinks(): Promise<void> {
   if (oidc) await finishCallback(new URLSearchParams(oidc), { deepLink: true });
 }
 
-/** Connect machines whose resume tickets were issued to the current key. */
+/**
+ * Connect machines whose resume tickets were issued to the current key, also
+ * before the account was read: the ones dialed from the last launch's record,
+ * and the ones removed here since.
+ */
 function knownMachineIds(): string[] {
   const state = remoteStore.getState();
   const ids = new Set([...state.machines, ...state.linkedMachines].map((machine) => machine.id));
+  for (const id of [...savedMachineIds(), ...removedMachines()]) ids.add(id);
   const active = readActiveRemote();
   if (active) ids.add(active.machineId);
   return [...ids];
@@ -1179,6 +1190,8 @@ export async function refresh(): Promise<boolean> {
   const syncSession = librarySyncSessionOf(client);
   const syncRead = syncSession.generation;
   try {
+    // Settings alone shows them: nothing else waits for this read.
+    const pairingsRead = client.listPairings().catch(() => [] as PairingInfo[]);
     const mePromise = client.me();
     const rest = Promise.all([
       client.machines(),
@@ -1186,7 +1199,6 @@ export async function refresh(): Promise<boolean> {
       // rows; the full list feeds the machine picker. Presence is an extra: a
       // proof or relay failure here must not throw away the account refresh.
       client.linkedMachines().catch(() => null as LinkedMachines | null),
-      client.listPairings().catch(() => [] as PairingInfo[]),
     ]);
     // `/v1/me` may fail first (a revoked device), or say this device waits for
     // approval; either way `rest` is never awaited, and its own refusal must
@@ -1220,7 +1232,7 @@ export async function refresh(): Promise<boolean> {
       });
       return true;
     }
-    const [machines, linked, pairings] = await rest;
+    const [machines, linked] = await rest;
     if (currentConnectClient() !== client) return false;
     if (read.seq <= lastRemovalRead) return true;
     const fresh = machineReadIsFresh(read);
@@ -1239,7 +1251,6 @@ export async function refresh(): Promise<boolean> {
       requireDeviceApproval,
       ...librarySync(),
       ...(fresh ? machinesPatch(machines, linked, read) : {}),
-      pairings,
       activeMachineId: remoteStore.getState().activeMachineId,
       lastSyncAt: Date.now(),
       error: errorAfterRead(),
@@ -1248,6 +1259,9 @@ export async function refresh(): Promise<boolean> {
     if (fresh) leaveSwitchedOffMachine();
     // A device that never began its allowlist begins it now (`verified.ts`).
     void ensureVerifiedBegun(client).catch(() => undefined);
+    const pairings = await pairingsRead;
+    if (currentConnectClient() !== client) return false;
+    if (read.seq > lastRemovalRead) patch({ pairings });
     return true;
   } catch (error) {
     // Same as above: a session that already ended has no error to show.
@@ -1657,7 +1671,17 @@ export function refreshPresenceSoon(): void {
   const now = Date.now();
   if (now - lastMachineSync < MACHINE_SYNC_MIN_GAP_MS) return;
   lastMachineSync = now;
-  void refreshMachines();
+  readMachinesAgain();
+}
+
+/**
+ * Reads the machine list again, or the whole account when it was never read:
+ * after a start without a network the devices, which name each computer's
+ * daemon key, are missing too (ADR-297).
+ */
+function readMachinesAgain(): void {
+  if (getRemoteState().lastSyncAt === null) void refresh();
+  else void refreshMachines();
 }
 
 /**
@@ -1723,12 +1747,15 @@ function startMachineSync(): void {
     const now = Date.now();
     if (now - lastMachineSync < MACHINE_SYNC_MIN_GAP_MS) return;
     lastMachineSync = now;
-    void refreshMachines();
+    readMachinesAgain();
   };
   const timer = setInterval(tick, MACHINE_SYNC_MS);
   // A shell without the page events (a test harness) still gets the timer.
   if (typeof window.addEventListener === "function") {
     window.addEventListener("focus", tick);
+    // The network is back: a list that could not be read is read now.
+    window.addEventListener("online", tick);
+    window.addEventListener(NETWORK_CHANGED_EVENT, tick);
     window.addEventListener("pagehide", () => clearInterval(timer), { once: true });
   }
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", tick);
@@ -2148,6 +2175,7 @@ function endLocalSession(): void {
   // account's choice on this device.
   forgetRemoteDescriptors();
   clearRemovedMachines();
+  clearSavedMachines();
   resetSwitchGate();
   remoteStore.setState({
     ...createInitialState(),
@@ -2665,6 +2693,7 @@ export function forgetMachine(): void {
  * in the background. Its saved threads go with it (ADR-094).
  */
 export function removeMachine(machineId: string): void {
+  forgetSavedMachine(machineId);
   removeMachineHere(machineId);
   void forgetSavedTarget(`machine:${machineId}`);
   releaseMachine(machineKeyFor(machineId));
@@ -3088,7 +3117,12 @@ export async function confirmPairingSas(): Promise<boolean> {
       (approved ? state.sasConfirm === null : state.sasConfirm?.attempt === pending.attempt);
     return ours && state.activeMachineId === pending.active.machineId;
   };
-  const { device, codeChecks } = remoteStore.getState();
+  const { device, codeChecks, machines, linkedMachines } = remoteStore.getState();
+  // The claim linked this device on the relay; the list here is from before it.
+  const linked = machines.find((machine) => machine.id === pending.active.machineId);
+  if (linked && !linkedMachines.some((machine) => machine.id === linked.id)) {
+    patch({ linkedMachines: [...linkedMachines, linked] });
+  }
   // The demo must leave nothing behind that would outlive it (ADR-069).
   if (!mockFixtures && device) {
     addVerified(device.id, pending.active.machineId, pending.active.daemonNoiseKey);
@@ -3424,6 +3458,7 @@ async function applyRemoval(receipt: RemovalReceipt): Promise<void> {
   noteMachines(machines);
   releaseMachine(machineKeyFor(machineId));
   forgetRemoteDescriptor(machineId);
+  forgetSavedMachine(machineId);
   forgetMachineSessions([machineId]);
   forgetVerifiedMachine(machineId);
   void forgetSavedTarget(`machine:${machineId}`);

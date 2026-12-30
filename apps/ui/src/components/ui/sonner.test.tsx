@@ -231,6 +231,28 @@ describe("Toaster", () => {
     expect(document.activeElement).toBe(field);
   });
 
+  it("keeps Escape on a toast from reaching the app, which would leave Settings", async () => {
+    render(<Toaster />);
+    act(() => {
+      pushToast({ title: "Saved." });
+    });
+    await screen.findByText("Saved.");
+    const seen: boolean[] = [];
+    const onWindow = (event: KeyboardEvent) => seen.push(event.defaultPrevented);
+    window.addEventListener("keydown", onWindow);
+    try {
+      const dismiss = screen.getByRole("button", { name: "Dismiss" });
+      act(() => dismiss.focus());
+      fireEvent.keyDown(dismiss, { key: "Escape", code: "Escape" });
+      act(() => dismiss.blur());
+      fireEvent.keyDown(document.body, { key: "Escape", code: "Escape" });
+    } finally {
+      window.removeEventListener("keydown", onWindow);
+    }
+    // Handled on the toast; left alone anywhere else.
+    expect(seen).toEqual([true, false]);
+  });
+
   it("lifts desktop toasts above the dock it is told about", async () => {
     const dock = document.createElement("div");
     Object.defineProperty(dock, "offsetHeight", { value: 180 });

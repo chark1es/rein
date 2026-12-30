@@ -686,6 +686,14 @@ change. A cold start, a skipped gap (`snapshot_required`), another computer, or 
 restarted since the list was read (`hello.daemon_boot_id` changed; a restart re-reads a thread's
 branch and worktree without journaling them) still reads it.
 
+Open threads follow the same idea (ADR-297). A log whose whole gap the subscribe replayed folds the
+replay before the handshake is announced and stays live: nothing is read again, in front or on a
+computer in the background. That needs every one of these to be certain: the same journal and daemon
+run, a resume from this client's own cursor, a thread named by the subscribe, a thread the daemon had
+already confirmed it followed before the drop, and a log that was live. A log that fails the filter's
+part of that stops at its own cursor before the replay is folded, so an event after a hole never hides
+it, and is read from there. Every other log is read again as before.
+
 ## Remote access glue
 
 `reind` owns the host side of remote access. Connect supplies identity,
@@ -1346,6 +1354,12 @@ so `ReinClient` sees no close and its outbox is never replayed. The engine
 lists one status candidate per live path in the order they were added, which
 is how the transport tells the two sockets of one route apart. A dead socket
 costs that wait plus one connect instead of 1.5 s before the re-dial.
+
+A device that sleeps with the page in view (a laptop's lid) sends none of those
+events. The transport compares the wall clock with the time each of its ticks
+was due; one more than 5 s late on a page in view means the device slept, and
+runs the same resume before the engine judges any path by that silence
+(ADR-297). A hidden page is left out, since browsers hold its timers back.
 
 An attempt under way when the network changes or the app resumes may be
 dialing through a network that is gone, so either signal acts on it. If its

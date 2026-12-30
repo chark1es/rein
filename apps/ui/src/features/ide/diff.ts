@@ -3,11 +3,9 @@
  *
  * The daemon sends both sides as text (`FsDiff`), so the client only needs line
  * alignment. Lines both sides share at the start and end are matched first,
- * then the middle is aligned with Myers' algorithm, whose cost grows with the
- * number of edits rather than the file's size. An unchanged file is therefore
- * all context however long it is. Only past an edit budget does the middle
- * degrade to "all before removed, all after added", so a huge rewrite cannot
- * freeze the pane.
+ * then the middle is aligned with Myers' algorithm. In a rewrite, lines found
+ * on only one side cost none of the edit budget. Only past that budget does
+ * the middle degrade to "all before removed, all after added".
  *
  * Lines are compared without their line ending, the way the daemon counts a
  * turn's changes: a file whose only change is LF to CRLF (a Windows checkout,
@@ -56,6 +54,8 @@ export type LineEnding = "lf" | "crlf" | "mixed" | null;
 const MAX_EDITS = 2_000;
 /** Line comparisons the aligner may spend, about (old + new lines) × edits. */
 const MAX_WORK = 50_000_000;
+/** Try a small edit before building sets for a long, mostly unchanged file. */
+const QUICK_EDITS = 16;
 
 const KEEP = 0;
 const REMOVE = 1;
@@ -193,18 +193,76 @@ export function computeDiff(
   return lines;
 }
 
-/**
- * The shortest edit script from `a` to `b` (Myers, 1986), or `null` when it
- * would take more edits than the budget allows. Within one change, removed
- * lines come before added ones.
- */
+function budget(size: number): number {
+  return Math.min(size, MAX_EDITS, Math.max(1, Math.floor(MAX_WORK / size)));
+}
+
+function candidates(lines: string[], other: string[]) {
+  const possible = new Set(other);
+  const positions: number[] = [];
+  const keys = lines.filter((key, index) => {
+    if (!possible.has(key)) return false;
+    positions.push(index);
+    return true;
+  });
+  return { keys, positions };
+}
+
+/** Keep the budget and the fallback in sync with fs/line_count.rs. */
 function align(a: string[], b: string[]): Op[] | null {
   const n = a.length;
   const m = b.length;
-  if (n === 0 || m === 0) {
-    return [...Array<Op>(n).fill(REMOVE), ...Array<Op>(m).fill(ADD)];
+  if (n === 0 || m === 0) return null;
+  const max = budget(n + m);
+  const quick = myers(a, b, Math.min(max, QUICK_EDITS));
+  if (quick) return quick;
+
+  // No common subsequence can use a line absent from the other side. Keep
+  // every occurrence of the rest, including repeated lines and moved blocks.
+  const left = candidates(a, b);
+  if (left.keys.length === 0) return null;
+  const right = candidates(b, left.keys);
+  const size = left.keys.length + right.keys.length;
+  const forced = n + m - size;
+  if (forced === 0) return max <= QUICK_EDITS ? null : myers(a, b, max);
+  const path = myers(left.keys, right.keys, budget(size));
+  if (!path) return null;
+
+  // Each keep consumes two lines, each edit just one. If the original
+  // search could choose between matches, let it break ties as before.
+  const edits = 2 * path.length - size;
+  if (edits > 0 && forced + edits <= max) return myers(a, b, max);
+
+  // Only matches anchor the result. Put all removals before additions in
+  // each gap, including lines the reduced search itself skipped.
+  const ops: Op[] = [];
+  let i = 0;
+  let j = 0;
+  const gap = (endA: number, endB: number) => {
+    for (; i < endA; i += 1) ops.push(REMOVE);
+    for (; j < endB; j += 1) ops.push(ADD);
+  };
+  let x = 0;
+  let y = 0;
+  for (const op of path) {
+    if (op === KEEP) {
+      gap(left.positions[x] ?? n, right.positions[y] ?? m);
+      ops.push(KEEP);
+      i += 1;
+      j += 1;
+    }
+    if (op !== ADD) x += 1;
+    if (op !== REMOVE) y += 1;
   }
-  const max = Math.min(n + m, MAX_EDITS, Math.max(1, Math.floor(MAX_WORK / (n + m))));
+  gap(n, m);
+  return ops;
+}
+
+/** A shortest edit script (Myers, 1986), or null past the budget. */
+function myers(a: string[], b: string[], max: number): Op[] | null {
+  const n = a.length;
+  const m = b.length;
+  if (Math.abs(n - m) > max) return null;
   const offset = max + 1;
   // v[offset + k] is the furthest x reached on diagonal k = x - y.
   const v = new Int32Array(2 * max + 3);

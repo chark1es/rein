@@ -1,9 +1,10 @@
 import { useId, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { type ScopedResource, useComputerSetting } from "@/features/settingsScope/resource";
 import type { ScopeComputer } from "@/features/settingsScope/scope";
 import type { ProjectSettings, ResponseBody } from "@/gen";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { sliceFor } from "@/lib/store/appStore";
 import { cloneErrorText } from "./cloneStore";
 import { shortPath, useProjects } from "./store";
@@ -123,7 +124,7 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
             autoComplete="off"
             onChange={(event) => setTyped(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && dirty) saveManagedRoot(draft);
+              if (event.key === "Enter" && !isImeKey(event) && dirty) saveManagedRoot(draft);
             }}
           />
           {!isDefault && settings !== null ? (
@@ -142,7 +143,7 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
             disabled={disabled || !dirty}
             onClick={() => saveManagedRoot(draft)}
           >
-            {saving ? t("common:saving") : t("common:save")}
+            <SwapLabel labels={[t("common:save"), t("common:saving")]} on={saving} />
           </button>
         </div>
       </div>

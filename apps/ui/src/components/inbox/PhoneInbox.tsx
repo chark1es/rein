@@ -4,7 +4,7 @@ import {
   MessageSquareDashedIcon,
   SquarePenIcon,
 } from "lucide-react";
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { MachineMark } from "@/components/common/MachineMark";
 import { NoComputer } from "@/components/inbox/NoComputer";
@@ -30,6 +30,7 @@ import { useSelectMode } from "@/features/threads/selection";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { HostSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
+import { useKeptScroll } from "@/hooks/use-kept-scroll";
 import { useInboxNow } from "@/hooks/use-now";
 import { monogram } from "@/lib/grouping";
 import { formatNumber } from "@/lib/i18n";
@@ -92,11 +93,15 @@ export function PhoneInbox() {
   // nothing; the selection alone only highlights a row that already shows.
   const revealId = routeThreadId(route, selectedId);
 
+  // A thread takes the inbox's place on a phone; Back lands where it was left.
+  const list = useRef<HTMLDivElement | null>(null);
+  useKeptScroll(list, "inbox", "data-thread-id");
+
   return (
     <>
       <PhoneLargeTitle title={t("inbox")} actions={noComputer ? null : <PhoneLoadGate />} />
       <div className="q-ph-fab-room">
-        <div className="q-ph-body">
+        <div ref={list} className="q-ph-body">
           {noComputer ? null : <SavedDrafts projectNames={projectNames} />}
           {noComputer ? (
             <NoComputer />

@@ -43,6 +43,9 @@ export type HeldReply = {
   maybeSent: boolean;
   maybeSentUnkeyed: boolean;
   status: HeldStatus;
+  /** It was meant to steer the turn `observedTurn` names, not to follow it. */
+  steer?: boolean;
+  observedTurn?: string | null;
 };
 
 /** One thread's held replies, as `readAllHeldReplies` returns them. */
@@ -107,6 +110,10 @@ function isHeldReply(value: unknown): value is HeldReply {
     typeof reply.maybeSent === "boolean" &&
     typeof reply.maybeSentUnkeyed === "boolean" &&
     (reply.machine === undefined || typeof reply.machine === "string") &&
+    (reply.steer === undefined || typeof reply.steer === "boolean") &&
+    (reply.observedTurn === undefined ||
+      reply.observedTurn === null ||
+      typeof reply.observedTurn === "string") &&
     (reply.status === "waiting" ||
       reply.status === "gaveUp" ||
       reply.status === "refused" ||

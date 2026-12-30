@@ -1,13 +1,26 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LINE_PAGE } from "@/features/ide/diffPages";
 import type { FsDiff } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
+const drawn = vi.hoisted(() => ({ lines: 0 }));
+vi.mock("@/features/ide/highlight", async (original) => {
+  const actual = await original<typeof import("@/features/ide/highlight")>();
+  return {
+    ...actual,
+    renderTokens: (...args: Parameters<typeof actual.renderTokens>) => {
+      drawn.lines += 1;
+      return actual.renderTokens(...args);
+    },
+  };
+});
+
 import { FileDiff } from "./FileDiff";
 
-await ensureNamespaces(["ide"]);
+await ensureNamespaces(["ide", "thread"]);
 
 function diff(before: string | null, after: string | null): FsDiff {
   return {
@@ -118,5 +131,68 @@ describe("the Changes panel's file diff", () => {
     expect(
       screen.getByText("There is no earlier version of this file to compare with."),
     ).toBeTruthy();
+  });
+});
+
+describe("a long list of files in the Changes tab", () => {
+  const open = () => undefined;
+  const value = diff("a\nb\n", "a\nB\n");
+
+  it("does not draw a file again when nothing about it changed", () => {
+    const file = () => (
+      <FileDiff path="a.txt" diff={value} added={1} removed={1} loading={false} onOpen={open} />
+    );
+    const { rerender } = render(<div>{file()}</div>);
+    const before = drawn.lines;
+    expect(before).toBeGreaterThan(0);
+    rerender(<div data-changed>{file()}</div>);
+    expect(drawn.lines).toBe(before);
+  });
+
+  it("mounts one page of a huge file, and the rest on request", () => {
+    const after = `${Array.from({ length: LINE_PAGE + 500 }, (_, at) => `row ${at}`).join("\n")}\n`;
+    const { container } = render(
+      <FileDiff
+        path="a.txt"
+        diff={diff(null, after)}
+        added={LINE_PAGE + 500}
+        removed={0}
+        loading={false}
+        onOpen={open}
+      />,
+    );
+    const rows = () => container.querySelectorAll(".q-ln").length;
+    expect(rows()).toBe(LINE_PAGE);
+    fireEvent.click(screen.getByRole("button", { name: "Show more · 500 lines not shown" }));
+    expect(rows()).toBe(LINE_PAGE + 500);
+    expect(screen.queryByRole("button", { name: /Show more/ })).toBeNull();
+  });
+
+  it("keeps a placeholder's room from the counts, without bars until it is read", () => {
+    const room = (added: number, loading: boolean | "later") => {
+      const { container, unmount } = render(
+        <FileDiff
+          path="a.txt"
+          diff={null}
+          added={added}
+          removed={0}
+          created
+          loading={loading}
+          onOpen={open}
+        />,
+      );
+      const box = container.querySelector<HTMLElement>(".q-hunk-skel");
+      const found = {
+        bars: container.querySelectorAll(".q-hunk-skel-line").length,
+        height: box?.style.height ?? "",
+      };
+      unmount();
+      return found;
+    };
+    // A hunk header, the lines, and the box's own 12 px.
+    expect(room(3, "later")).toEqual({ bars: 0, height: `${4 * 18 + 12}px` });
+    expect(room(100, "later").height).toBe(`${101 * 18 + 12}px`);
+    expect(room(3, true).bars).toBe(4);
+    expect(room(100, true).bars).toBeLessThan(100);
   });
 });
