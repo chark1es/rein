@@ -176,14 +176,18 @@
     "noOutput": "暂无输出。",
     "noOutputDone": "没有输出。"
   },
+  "announce": {
+    "finished": "智能体已完成。",
+    "step": "正在运行 {{tool}}"
+  },
   "approval": {
     "label": "审批请求",
+    "answered": "已回答",
+    "noAnswer": "没有回答",
     "theHost": "主机",
     "agent": "智能体",
     "fromSubagent": "由子智能体“{{name}}”请求",
     "fromSubagentUnnamed": "由子智能体请求",
-    "answered": "已回答",
-    "noAnswer": "没有回答",
     "fromSubagentOn": "由 {{computer}} 上的子智能体“{{name}}”请求",
     "fromSubagentUnnamedOn": "由 {{computer}} 上的子智能体请求",
     "wants": {
@@ -672,11 +676,11 @@
     "label": "在线程中查找",
     "placeholder": "在线程中查找",
     "count": "第 {{current}} 个，共 {{total}} 个",
+    "said": "第 {{current}} 个匹配项，共 {{total}} 个",
     "none": "没有匹配项",
     "previous": "上一个匹配项",
     "next": "下一个匹配项",
     "close": "关闭查找"
-    "said": "第 {{current}} 个匹配项，共 {{total}} 个",
   },
   "projectActions": {
     "title": "项目操作",

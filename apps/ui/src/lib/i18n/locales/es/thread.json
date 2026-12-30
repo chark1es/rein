@@ -186,14 +186,18 @@
     "noOutput": "Aún no hay salida.",
     "noOutputDone": "Sin salida."
   },
+  "announce": {
+    "finished": "El agente terminó.",
+    "step": "Ejecutando {{tool}}"
+  },
   "approval": {
     "label": "Solicitud de aprobación",
+    "answered": "Respondida",
+    "noAnswer": "Sin respuesta",
     "theHost": "el host",
     "agent": "Agente",
     "fromSubagent": "Lo pide el subagente «{{name}}»",
     "fromSubagentUnnamed": "Lo pide un subagente",
-    "answered": "Respondida",
-    "noAnswer": "Sin respuesta",
     "fromSubagentOn": "Lo pide el subagente «{{name}}» en {{computer}}",
     "fromSubagentUnnamedOn": "Lo pide un subagente en {{computer}}",
     "wants": {
@@ -720,11 +724,11 @@
     "label": "Buscar en el hilo",
     "placeholder": "Buscar en el hilo",
     "count": "{{current}} de {{total}}",
+    "said": "Coincidencia {{current}} de {{total}}",
     "none": "Sin coincidencias",
     "previous": "Coincidencia anterior",
     "next": "Coincidencia siguiente",
     "close": "Cerrar búsqueda"
-    "said": "Coincidencia {{current}} de {{total}}",
   },
   "projectActions": {
     "title": "Acciones del proyecto",

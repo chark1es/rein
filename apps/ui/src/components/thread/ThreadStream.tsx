@@ -37,6 +37,7 @@ import { QueuedTurn } from "./QueuedTurn";
 import { ReadingAnchor } from "./readingAnchor";
 import { StreamFollow } from "./streamFollow";
 import { measuredOrViewport } from "./streamRect";
+import { ThreadAnnouncer } from "./ThreadAnnouncer";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 /** The height a row is laid out at before it is measured, in px. */
@@ -91,13 +92,13 @@ export function PendingTurn({ threadId, message }: { threadId: string; message: 
           </div>
         ) : null}
         <MessageAttachments attachments={message.attachments} align="end" />
-        <div className="q-you-meta">
-          <span className={uncertain ? undefined : "q-unsent"}>
         {message.why ? (
           <div className="q-you-why" dir="auto">
             {message.why}
           </div>
         ) : null}
+        <div className="q-you-meta">
+          <span className={uncertain ? undefined : "q-unsent"}>
             {uncertain ? tc("queue.maybeDelivered") : t("stream.notSent")}
           </span>
           <button
@@ -471,7 +472,6 @@ export function ThreadStream({
     return follow.attach(element, columnRef.current ? [columnRef.current] : []);
   }, [follow]);
 
-  // A new row or token also pins while following, before any size settles.
   // Away from the end, the line being read stays when a panel or the window
   // makes the text wrap anew.
   const [reading] = useState(() => new ReadingAnchor(() => follow.following));
@@ -481,6 +481,7 @@ export function ThreadStream({
     return reading.attach(scroller, column);
   }, [reading]);
 
+  // A new row or token also pins while following, before any size settles.
   // biome-ignore lint/correctness/useExhaustiveDependencies: signature is the content fingerprint that retriggers the tail follow
   useEffect(() => {
     if (rows.length > 0) follow.request();
@@ -622,7 +623,16 @@ export function ThreadStream({
   }, [threadId, virtualizer, follow, stopPlacing]);
 
   return (
-    <div ref={scrollRef} className="q-stream" aria-label={t("stream.label")} role="log">
+    // What is new is read out by the announcer: rows come and go here as the
+    // reader scrolls.
+    <div
+      ref={scrollRef}
+      className="q-stream"
+      aria-label={t("stream.label")}
+      role="log"
+      aria-live="off"
+    >
+      <ThreadAnnouncer turns={turns} />
       {/* Always mounted, so a change of what it says is announced. */}
       <span className="sr-only" role="status" aria-live="polite">
         {earlierStatus}
