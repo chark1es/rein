@@ -3617,6 +3617,44 @@ mod lock_retry_unix {
     }
 
     #[test]
+    fn an_amend_by_a_post_commit_hook_cannot_become_the_pin() {
+        for enabled in ["true", "false"] {
+            let (repo, bare) = repo_with_remote();
+            repo.git(&["config", "core.logAllRefUpdates", enabled]);
+            let parent = repo.head();
+            install_hook(
+                &repo,
+                "post-commit",
+                "echo more > b.txt; git add b.txt; git -c core.hooksPath=/dev/null commit --amend --no-edit -q",
+            );
+            repo.write("a.txt", "intended");
+            let made = commit_blocking(repo.path(), "Confirmed", true, None).unwrap();
+            assert_ne!(made.commit, repo.head());
+            assert_eq!(
+                repo.git(&["rev-parse", &format!("{}^", made.commit)]),
+                parent
+            );
+            assert_eq!(
+                repo.git(&["show", &format!("{}:b.txt", made.commit)]),
+                "two"
+            );
+            assert_eq!(repo.git(&["show", "HEAD:b.txt"]), "more");
+            let pin = GitTarget {
+                branch: "main".into(),
+                head_commit: Some(made.commit),
+                push_remote: None,
+                push_url: None,
+                base_repo: None,
+            };
+            assert!(matches!(
+                push_pinned(repo.path(), true, Some(&pin), &Cancel::new()),
+                Err(GitActionError::Conflict(_))
+            ));
+            assert!(!ref_exists(bare.path(), "refs/heads/main"));
+        }
+    }
+
+    #[test]
     fn the_commit_id_returned_to_a_chain_excludes_a_post_commit_hooks_own_commit() {
         let (repo, _) = repo_with_remote();
         executable(

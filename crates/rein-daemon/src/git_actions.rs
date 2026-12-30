@@ -1173,7 +1173,7 @@ fn git_write_input(
     recheck: impl FnMut() -> Result<(), GitActionError>,
     budget: &CommitBudget,
 ) -> Result<String, GitActionError> {
-    let output = git_write_output(workspace, args, input, retry_on, recheck, budget)?;
+    let output = git_write_output(workspace, args, input, retry_on, recheck, budget, None)?;
     git::into_text(output).map_err(GitActionError::Git)
 }
 
@@ -1186,6 +1186,7 @@ fn git_write_output(
     retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
     mut recheck: impl FnMut() -> Result<(), GitActionError>,
     budget: &CommitBudget,
+    reflog: Option<&str>,
 ) -> Result<git::RawOutput, GitActionError> {
     let mut retry = git::LockRetry::new(budget.left()?);
     let output = loop {
@@ -1193,6 +1194,11 @@ fn git_write_output(
         // budget, and a write is never started past it.
         let limit = budget.left()?.min(retry.remaining());
         let mut command = git::command_in(workspace);
+        if let Some(action) = reflog {
+            command
+                .env("GIT_REFLOG_ACTION", action)
+                .args(["-c", "core.logAllRefUpdates=true"]);
+        }
         command.args(args);
         crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
         let output = git::run_long_write_with_input(
@@ -2099,7 +2105,8 @@ fn commit_pinned(
         expect,
         budget: &budget,
     };
-    if let Err(error) = stage_and_commit(&plan, &mut backup) {
+    let action = format!("rein commit {}", uuid::Uuid::now_v7().simple());
+    if let Err(error) = stage_and_commit(&plan, &mut backup, &action) {
         if !stages {
             return Err(error);
         }
@@ -2109,16 +2116,33 @@ fn commit_pinned(
     // The commit landed. Nothing below may report it as failed: a retry would
     // find nothing to commit, and a chain would not push it.
     let read = |args: &[&str]| git_opt(workspace, args, STATUS_TIMEOUT);
-    // A post-commit hook can add a second commit before git exits. Report
-    // the child of the confirmed tip so a chained push refuses that move.
+    // A hook can amend our commit, leaving a different tree with the
+    // same parent. Name this transaction in Git's own reflog. A hook's
+    // child git may inherit the action, so take its oldest occurrence,
+    // refusing an ambiguous run that extends outside the window.
     let landed = || {
         let branch = target.branch.as_deref()?;
-        let history = read(&["rev-list", "--first-parent", "--parents", "-32", branch])?;
-        history.lines().find_map(|line| {
-            let mut fields = line.split_whitespace();
-            let oid = fields.next()?;
-            (fields.next() == target.head.as_deref()).then(|| oid.to_owned())
-        })
+        let log = read(&[
+            "reflog",
+            "show",
+            "--no-show-signature",
+            "--format=%H%x00%gs",
+            "-65",
+            branch,
+        ])?;
+        let prefix = format!("{action}:");
+        let (position, oid) = log
+            .lines()
+            .enumerate()
+            .filter_map(|(pos, line)| {
+                let (oid, subject) = line.split_once('\0')?;
+                subject.starts_with(&prefix).then_some((pos, oid))
+            })
+            .next_back()?;
+        (position < 64
+            && matches!(oid.len(), 40 | 64)
+            && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| oid.to_owned())
     };
     let commit = landed().or_else(landed).unwrap_or_else(|| {
         tracing::warn!("a commit landed, but its id could not be read");
@@ -2249,6 +2273,7 @@ fn undo_staging(
 fn stage_and_commit(
     plan: &CommitPlan<'_>,
     backup: &mut Option<git::IndexBackup>,
+    action: &str,
 ) -> Result<(), GitActionError> {
     let &CommitPlan {
         workspace,
@@ -2464,7 +2489,7 @@ fn stage_and_commit(
     only_chosen()?;
     recheck()?;
     check()?;
-    if let Err(error) = git_write_input(
+    if let Err(error) = git_write_output(
         workspace,
         &args,
         input.as_deref(),
@@ -2475,7 +2500,10 @@ fn stage_and_commit(
             check()
         },
         budget,
-    ) {
+        Some(action),
+    )
+    .and_then(|out| git::into_text(out).map_err(GitActionError::Git))
+    {
         let GitActionError::Git(message) = error else {
             return Err(error);
         };
@@ -2568,6 +2596,7 @@ fn would_commit(
         |output| git::died_on_index_lock(output, index),
         recheck,
         budget,
+        None,
     )?;
     // Exit 1 says that there is nothing to commit.
     if !matches!(output.0.code(), Some(0 | 1)) {
@@ -3957,6 +3986,7 @@ fn create_branch_blocking(
         |output| git::died_on_index_lock(output, &index),
         recheck,
         &budget,
+        None,
     )?;
     let active = current_branch(workspace).as_deref() == Some(name);
     match git::into_text(switched) {
