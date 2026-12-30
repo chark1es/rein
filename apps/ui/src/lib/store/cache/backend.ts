@@ -146,7 +146,7 @@ export const areDatabasesClosed = (): boolean => isClosed();
  */
 export function guarded(backend: CacheBackend): CacheBackend {
   const ask = () => {
-    if (isClosed()) throw storageError("signed out in another window");
+    if (isClosed()) throw storageError("closed");
   };
   const read = async <T>(rows: () => Promise<T>): Promise<T> => {
     ask();
