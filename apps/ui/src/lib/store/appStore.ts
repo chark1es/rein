@@ -147,6 +147,7 @@ import {
 } from "@/lib/threadUndo";
 import { dismissToast, pushToast, type ToastAction, type ToastId } from "@/lib/toast";
 import type { Pass } from "./cache/fence";
+import { tellThreadsForgotten } from "./cache/forgotten";
 import {
   accountMark,
   forgetLongRefused,
@@ -214,6 +215,7 @@ import {
   wslDistroOf,
   wslMachineKey,
 } from "./machines";
+import { pageOwner } from "./pageOwner";
 import {
   changedFields,
   handOf,
@@ -365,6 +367,8 @@ export type UiState = {
 /** Words and files handed to one thread's composer. */
 export type ComposerRestore = {
   threadId: ThreadId;
+  /** Whose thread it is (`pageOwner.ts`): another computer can have one of that id. */
+  owner?: string;
   token: number;
   prompt: string;
   attachments: Attachment[];
@@ -2794,6 +2798,11 @@ export function startConnection(): void {
   started = true;
   const app = getClient();
   const focus = needsComputer(readBootConfig()) ? null : (clientKeys.get(app) ?? LOCAL_MACHINE);
+  // It dials the computer that is selected now, which may not be the one the first
+  // render was made of.
+  const isOther = primedView !== null && primedView !== (focus && cacheTargetFor(focus));
+  primedView = null;
+  if (isOther) dropShownView();
   const state = getState();
   setState({
     ...state,
@@ -4088,6 +4097,8 @@ function frontKey(): MachineKey {
  */
 export async function forgetSavedThreadsOf(key: MachineKey): Promise<void> {
   endRefusals((target) => target === key);
+  // What a page keeps of it in memory goes as well (`pageOwner.ts`).
+  tellThreadsForgotten((target) => target === keptDataTarget(key));
   const info = key === getState().focus ? frontReady : background.get(key)?.ready;
   if (!info) return;
   const hostKey = savedKeyOf(key, info);
@@ -5096,6 +5107,8 @@ function dropShownView(): void {
 const FIRST_RENDER_WAIT_MS = 150;
 /** The saved list read before the first render, for `startConnection` to go on with. */
 let primed: { target: string; read: Promise<SavedHost | null> } | null = null;
+/** Whose saved list the first render has, until the app connects. */
+let primedView: string | null = null;
 
 /**
  * Reads the saved list of the computer the app opens on and puts it in the
@@ -5118,7 +5131,10 @@ export async function primeSavedThreads(): Promise<void> {
   });
   const saved = await Promise.race([read, late]);
   clearTimeout(timer);
-  if (saved && !started) putSavedInFront(saved);
+  // Another tab may have picked another computer while it was read.
+  if (!saved || started || cacheTarget() !== target) return;
+  putSavedInFront(saved);
+  primedView = target;
 }
 
 /**
@@ -8402,18 +8418,20 @@ export async function rewindThread(
 function handToComposer(threadId: ThreadId, prompt: string, attachments: Attachment[]): boolean {
   const thread = summaryOf(threadId);
   const own = splitThreadId(threadId).threadId;
-  const shown = thread === undefined || composerShown(thread.host, own);
+  // By the id that names its computer too: another one's thread can have the same.
+  const shown = thread === undefined || composerShown(thread.host, threadId);
   if (!shown && prompt) {
     drafts.writeThreadDraft(
       thread.host,
-      own,
-      belowDraft(drafts.readThreadDraft(thread.host, own), prompt),
+      threadId,
+      belowDraft(drafts.readThreadDraft(thread.host, threadId), prompt),
     );
     prompt = "";
   }
   if (prompt || attachments.length > 0) {
     composerRestoreToken += 1;
-    const waiting = { threadId: own, token: composerRestoreToken, prompt, attachments };
+    const owner = pageOwner(threadTarget(threadId).key ?? frontMachine());
+    const waiting = { threadId: own, owner, token: composerRestoreToken, prompt, attachments };
     setUi({ composerRestores: [...getState().ui.composerRestores, waiting] });
   }
   return shown;
@@ -9620,10 +9638,24 @@ export function undeliveredReplies(
   computer: MachineKey,
   target: string = keptDataTarget(computer),
 ): UndeliveredReply[] {
-  return heldFor(computer, target)
+  const now = heldFor(computer, target)
     .sort((a, b) => a.order - b.order)
     .map(({ localId, text, at }) => ({ id: localId, text, at }));
+  const name = JSON.stringify([computer, target]);
+  const before = offeredReplies.get(name) ?? NO_REPLIES;
+  const isSame =
+    before.length === now.length &&
+    now.every(({ id, text, at }, index) => {
+      const old = before[index];
+      return old?.id === id && old.text === text && old.at === at;
+    });
+  if (!isSame) offeredReplies.set(name, now);
+  return isSame ? before : now;
 }
+
+const NO_REPLIES: UndeliveredReply[] = [];
+/** The last answers of {@link undeliveredReplies}: asked with every change of the state. */
+const offeredReplies = new Map<string, UndeliveredReply[]>();
 
 /** Throws away one of {@link undeliveredReplies}: the person asked. */
 export function discardUndeliveredReply(
@@ -10853,8 +10885,11 @@ export function openWhereStarted(
   mark: string,
   threadId: ThreadId,
   words: { title: string; openLabel: string },
-  open: () => void = () => openThread(threadId),
+  open?: () => void,
 ): void {
+  // Another computer may be in front once the toast is pressed.
+  const made = fixedThreadId(threadId);
+  open ??= () => openThread(made);
   if (screenMark() === mark) {
     open();
     return;
