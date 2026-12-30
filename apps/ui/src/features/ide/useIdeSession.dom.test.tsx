@@ -2884,7 +2884,8 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
   });
 
   it("does not take opening the IDE for a change of what it brings back", async () => {
-    const kept = () => [...(idb.rows("rein-kept-work", "workIndex")?.values() ?? [])];
+    const index = () => [...(idb.rows("rein-kept-work", "workIndex")?.values() ?? [])];
+    const kept = () => index().filter((row) => "kind" in row);
     await edit("a.ts", "one\n", "mine\n");
     window.dispatchEvent(new Event("pagehide"));
     await settled();

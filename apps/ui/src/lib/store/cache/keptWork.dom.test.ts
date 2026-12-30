@@ -37,6 +37,9 @@ async function openPage(maxChars = 10_000) {
 }
 
 const rows = () => [...(idb.rows("rein-kept-work", "work")?.values() ?? [])];
+/** What is noted of a computer that was reached. */
+const reached = (target: string) =>
+  idb.rows("rein-kept-work", "workIndex")?.get(`reached\n${target}`);
 /** The words stored, whoever's they are. */
 const stored = () => rows().map((row) => row.text);
 
@@ -245,6 +248,46 @@ describe("work kept on this device", () => {
     again.kept.write(back, ["b"], "new|theirs");
     await again.kept.flush();
     expect(rows()).toMatchObject([{ origin: null }, { text: "new", origin: "theirs" }]);
+  });
+
+  it("comes without it also where the window that dropped it never heard of the computer", async () => {
+    const one = await openPage();
+    const two = await openPage();
+    const owner = await two.reach("journal:a", "machine:m_1");
+    // The first edit there: no row names the computer, only that window does.
+    two.kept.write(owner, ["a"], "words|theirs");
+    one.forgetRemovedMachines(["m_2"]);
+    await vi.waitFor(() => expect(reached("machine:m_1")).toMatchObject({ dropped: true }));
+    await two.kept.flush();
+    expect(rows()).toMatchObject([{ text: "words", origin: null }]);
+  });
+
+  it("is kept whole again once the computer accepts this very page after a week", async () => {
+    const page = await openPage();
+    const owner = await page.reach("journal:a", "machine:m_1");
+    const about = { name: "orion", host: null };
+    page.noteRefusal("machine:m_1", about, Date.now() - page.REFUSED_KEEP_MS);
+    await page.forgetLongRefused();
+    page.noteAccepted("machine:m_1");
+    // The page never went: its owner is the same one.
+    expect(await page.reach("journal:a", "machine:m_1")).toBe(owner);
+    page.kept.write(owner, ["a"], "words|theirs");
+    await page.kept.flush();
+    expect(rows()).toMatchObject([{ text: "words", origin: "theirs" }]);
+  });
+
+  it("remembers a computer that never comes back for a month, and nothing of it is kept after", async () => {
+    const page = await openPage();
+    const owner = await page.reach("journal:a", "machine:m_1");
+    await page.dropWorkOrigins(() => true);
+    expect(reached("machine:m_1")).toMatchObject({ dropped: true });
+    const later = Date.now() + DRAFT_MAX_AGE_MS + 1_000;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    (await openPage()).startKeptWork();
+    await vi.waitFor(() => expect(reached("machine:m_1")).toBeUndefined());
+    page.kept.write(owner, ["a"], "words|theirs");
+    await page.kept.flush();
+    expect(rows()).toMatchObject([{ text: "words", origin: null }]);
   });
 
   it("is purged whichever window wrote it", async () => {

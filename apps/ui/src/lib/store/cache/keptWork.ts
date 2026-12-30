@@ -26,7 +26,7 @@ import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } fro
 import { LOCAL_MACHINE, type MachineKey, sshIdOf } from "../machines";
 import { keptDataAccess, onRefusalsChange } from "../refusals";
 import { type CacheBackend, type CacheRow, indexedDbBackend, WORK } from "./backend";
-import { allows, Fence, isGeneration, type Pass, passOf } from "./fence";
+import { allows, Fence, type Generations, isGeneration, type Pass, passOf } from "./fence";
 
 /** The daemon work belongs to, and until when it may be kept. */
 export type WorkOwner = {
@@ -80,12 +80,22 @@ export type Stored = {
 type WorkRow = CacheRow & Stored;
 
 /**
- * Beside the work: what came from this computer was dropped, and nothing of the
- * kind is stored again until a hello says that the computer accepts this device.
- * A write that waited meanwhile finds it in its own transaction.
+ * Beside the work: a computer whose hello was accepted, before anything is kept
+ * for it. `dropped`: what came from it was dropped since, and nothing of the kind
+ * is stored again until its next hello. A write finds that in its own transaction,
+ * and one that finds no row at all keeps the words alone, so a row may expire.
  */
-const DROPPED = "origins dropped\n";
-const droppedKey = (target: string): string => `${DROPPED}${target}`;
+const REACHED = "reached\n";
+type Reached = CacheRow & { target: string; dropped: boolean; updatedAt: number };
+const reachedKey = (target: string): string => `${REACHED}${target}`;
+const reachedRow = (target: string, dropped: boolean): Reached => ({
+  key: reachedKey(target),
+  target,
+  dropped,
+  updatedAt: Date.now(),
+});
+const reachedIn = (rows: readonly CacheRow[]) =>
+  rows.filter((row) => row.key.startsWith(REACHED)) as Reached[];
 
 /**
  * Beside the work too: which window sends a waiting reply by itself
@@ -96,7 +106,7 @@ type ReplyClaim = CacheRow & { takenBy: string; updatedAt: number };
 
 const work = (rows: readonly CacheRow[]) =>
   rows.filter(
-    (row) => !isGeneration(row) && !row.key.startsWith(DROPPED) && !row.key.startsWith(CLAIMED),
+    (row) => !isGeneration(row) && ![REACHED, CLAIMED].some((kind) => row.key.startsWith(kind)),
   ) as IndexRow[];
 const claims = (rows: readonly CacheRow[]) =>
   rows.filter((row) => row.key.startsWith(CLAIMED)) as ReplyClaim[];
@@ -198,10 +208,22 @@ async function dropExpired(): Promise<void> {
     backend.change("workIndex", (rows) => {
       const expired = work(rows).filter(isExpired);
       old = expired.map((row) => row.key);
-      // A reply that waits is not sent by itself any more long before this.
-      const over = claims(rows).filter(isExpired);
+      // A reply that waits is not sent by itself any more long before this. A
+      // computer this page is still on has not been away, however long ago its
+      // hello was.
+      const here = new Set([...owners.values()].map(({ target }) => target));
+      const stays = reachedIn(rows).filter(
+        (row) => isExpired(row) && !row.dropped && here.has(row.target),
+      );
+      const over = [...claims(rows), ...reachedIn(rows)].filter(
+        (row) => isExpired(row) && !stays.some(({ key }) => key === row.key),
+      );
       const drop = [...expired, ...over].flatMap(bothRows);
-      return drop.length > 0 ? { drop } : null;
+      const put = stays.map(({ target }) => ({
+        store: "workIndex" as const,
+        row: reachedRow(target, false),
+      }));
+      return drop.length > 0 || put.length > 0 ? { drop, put } : null;
     }),
   ).catch(() => undefined);
   if (old.length === 0) return;
@@ -212,6 +234,22 @@ async function dropExpired(): Promise<void> {
 // ---------------------------------------------------------------------------
 // Whose work it is
 // ---------------------------------------------------------------------------
+
+/**
+ * Stores that the computer accepts this device, before anything is kept for it.
+ * Rejects, and with it every write that waits for it, where that cannot be stored.
+ */
+async function storeReached(
+  { backend }: Database,
+  target: string,
+  generations: Generations,
+): Promise<void> {
+  await backend.change("workIndex", (rows) =>
+    allows(rows, generations)
+      ? { put: [{ store: "workIndex", row: reachedRow(target, false) }] }
+      : null,
+  );
+}
 
 /** The daemon each connected computer's last hello named. */
 const owners = new Map<MachineKey, WorkOwner>();
@@ -241,7 +279,14 @@ export function noteWorkOwner(
   }
   // The same daemon again: whatever is bound to it stays bound.
   const isSame = before?.hostKey === daemon.hostKey && before.target === daemon.target;
-  if (isSame && before?.stillWanted()) return before;
+  if (isSame && before?.stillWanted()) {
+    // Accepted again: it may have refused this device since, for as long as it likes.
+    void before
+      .pass()
+      .then((generations) => inTurn((db) => storeReached(db, before.target, generations)))
+      .catch(() => undefined);
+    return before;
+  }
   const { hostKey, target, name = "" } = daemon;
   const owner: WorkOwner = {
     hostKey,
@@ -249,14 +294,9 @@ export function noteWorkOwner(
     name,
     // Read now: a computer forgotten from here on must stop what comes later.
     pass: passOf(() =>
-      inTurn(async ({ backend, fence }) => {
-        const generations = await fence.take([hostKey, target]);
-        // It answered, so what comes from it may be kept with the work again.
-        await backend.change("workIndex", (rows) => {
-          const key = droppedKey(target);
-          const isDropped = allows(rows, generations) && rows.some((row) => row.key === key);
-          return isDropped ? { drop: [{ store: "workIndex", key }] } : null;
-        });
+      inTurn(async (db) => {
+        const generations = await db.fence.take([hostKey, target]);
+        await storeReached(db, target, generations);
         return generations;
       }),
     ),
@@ -343,7 +383,8 @@ export async function forgetWorkOf(target: string | null, hostKey: string | null
       const going = work(rows).filter(gone);
       deleted = going.map((row) => row.key);
       const names = [target, hostKey].filter((name) => name !== null);
-      return { names, drop: going.flatMap(bothRows) };
+      const reached = reachedIn(rows).filter((row) => row.target === target);
+      return { names, drop: [...going, ...reached].flatMap(bothRows) };
     }),
   ).catch(() => undefined);
   tellWindows(deleted);
@@ -368,14 +409,12 @@ export async function dropWorkOrigins(
     if (account && !allows(all, account)) return;
     for (const listener of [...forgetListeners]) listener("stripped", ({ target }) => gone(target));
     const rows = work(all).filter((row) => gone(row.target));
-    // Also of one with nothing stored yet: another tab may be about to.
-    const known = [...owners.values(), ...rows].map(({ target }) => target).filter(gone);
+    // Also of one with nothing kept yet: a tab that reached it may be about to.
     await backend.change("workIndex", (now) => {
       if (account && !allows(now, account)) return null;
-      const put = [...new Set(known)].filter(gone).map((target) => ({
-        store: "workIndex" as const,
-        row: { key: droppedKey(target) },
-      }));
+      const put = reachedIn(now)
+        .filter((row) => !row.dropped && gone(row.target))
+        .map(({ target }) => ({ store: "workIndex" as const, row: reachedRow(target, true) }));
       return put.length > 0 ? { put } : null;
     });
     for (const { target, name = "" } of rows) left.set(target, name || (left.get(target) ?? ""));
@@ -639,7 +678,8 @@ export function createKeptWork<T>(
         if (others.reduce((sum, row) => sum + row.size, size) > maxChars) return null;
         settled = true;
         const { hostKey, target, name } = owner;
-        const isStripped = rows.some((other) => other.key === droppedKey(target));
+        // Dropped, or away for so long that nobody knows.
+        const isStripped = reachedIn(rows).find((row) => row.target === target)?.dropped !== false;
         const row = {
           key,
           kind,
