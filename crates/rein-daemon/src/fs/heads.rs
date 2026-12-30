@@ -104,9 +104,11 @@ fn start(head: &Path, updates: Updates) -> Option<Arc<Watch>> {
         }
     })
     .ok()?;
-    watcher
-        .watch(head.parent()?, RecursiveMode::NonRecursive)
-        .ok()?;
+    let directory = head.parent()?;
+    watcher.watch(directory, RecursiveMode::NonRecursive).ok()?;
+    // A commit on an attached branch can update only logs/HEAD after a
+    // slow hook. Watch its parent through replacements, when logs exist.
+    let _ = watcher.watch(&directory.join("logs"), RecursiveMode::NonRecursive);
     let (keep, mut closed) = oneshot::channel();
     let watch = Arc::new(Watch {
         workspaces: Mutex::default(),
@@ -153,6 +155,27 @@ fn start(head: &Path, updates: Updates) -> Option<Arc<Watch>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_reflog_write_alone_invalidates_head_diffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        let logs = git_dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir(git_dir.join("objects")).unwrap();
+        std::fs::create_dir(git_dir.join("refs")).unwrap();
+        let root = dir.path().display().to_string();
+        let (updates, mut rx) = broadcast::channel(1);
+        let heads = Heads::default();
+        let _lease = heads.subscribe(root.clone(), updates).unwrap();
+        std::fs::write(logs.join("HEAD"), "reflog entry\n").unwrap();
+        let update = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(update, (u64::MAX, root));
+    }
 
     #[tokio::test]
     async fn linked_checkout_switch_notifies_both_readers_and_releases_the_last_watch() {

@@ -210,5 +210,27 @@ describe("RestartContinueBar", () => {
       expect(send().disabled).toBe(false);
       expect(approvalDrafts.read(key)).toMatchObject({ left: true, answers: kept?.answers });
     });
+
+    it("counts only the try that may have arrived as sent, not one refused after it", async () => {
+      show();
+      mock.answer = "unclear";
+      await press();
+      const first = approvalDrafts.read(key);
+      if (!first) throw new Error("the words are gone");
+      const [picks] = first.answers;
+      if (!picks) throw new Error("the picks are gone");
+      act(() =>
+        approvalDrafts.write(key, {
+          ...first,
+          answers: [picks, { picked: [], text: "something else" }],
+        }),
+      );
+      // The first one was taken: this one is refused, and nobody has its words.
+      mock.answer = "refused";
+      await press();
+      const now = approvalDrafts.read(key);
+      expect(now?.answers[1]?.text).toBe("something else");
+      expect(now?.carried?.answers).toEqual(["and a note", "typed"]);
+    });
   });
 });

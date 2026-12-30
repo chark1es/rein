@@ -976,7 +976,9 @@
       "readOnly": "只读",
       "standard": "标准",
       "terminalNote": "命令以那台电脑的用户身份运行，因此也能更改其中的文件",
-      "adminNote": "已配对的设备可以更改 {{host}} 的设置，并添加或移除其他设备。"
+      "adminNote": "已配对的设备可以更改 {{host}} 的设置，并添加或移除其他设备。",
+      "changedTitle": "代码已更改",
+      "changed": "此设备的代码已更改，因此未做任何决定。请比对新代码。"
     },
     "previousInstall": "旧安装",
     "includesApp": "包含 rein 应用",

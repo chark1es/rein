@@ -472,7 +472,10 @@ so **Load more** can try the same page again; hiding a project or changing an
 account starts a new listing, and a page that arrives late for the old one is
 dropped instead of adding rows from a project that is no longer shown. So is one
 asked for before the list was read again, and a page that is refused takes the
-tracker's rows before it along. The
+tracker's rows before it along. A Linear or Jira page also says which account and
+team or project it was read from (`from`): when a project was mapped anew on another
+device, its rows are not taken under the old account's name. The page reads the mapping
+again, and then the list. The
 listing is identified by its accounts and its Linear teams or Jira projects, so
 switching an account cannot page the old account's rows. A
 project whose repository no connected account serves is named in the page
@@ -491,7 +494,8 @@ that differ from the tracker show **Unsaved changes**. Choose **Save** to apply
 them or **Reset** to use the tracker's values. Leaving a restored field alone
 never sends it. Posting a comment still takes a separate action. Choose the
 audience again for a restored Jira Service Management comment. Check the
-tracker before reposting if the connection dropped while posting.
+tracker before reposting if the connection dropped while posting. The page says
+**Not confirmed** for such a change, never that it was refused, and reads the issue again.
 
 These drafts, including internal Jira notes, use the device's local storage
 without additional encryption. Removing the account in Settings clears its
@@ -589,7 +593,13 @@ issues, saved filters and links need `approve`; connecting Linear or Jira needs 
 assignees (`ForgeCreateIssue`, `LinearCreateIssue`, `JiraCreateIssue`). It offers each visible
 project's own repository, its Linear team and its Jira project, and the same ownership rule as
 every other write applies. The button needs the tracker's `create` capability,
-which an older daemon does not send. The draft stays when the tracker refuses it.
+which an older daemon does not send. The draft stays when the tracker refuses it, and on the
+device when the page is left. When no answer came back, the dialog says that the issue may already be
+filed, also the next time it opens.
+
+Linear and Jira issue pages name the account and team or project they came from in `from`.
+Keep the page's `next_cursor` intact. If the project mapping changes, refresh the list from the
+first page. A cursor from an older daemon also needs a fresh first page.
 
 When the hello reports `issue_create_expectations` and the tracker reports `expected_destination`,
 a new issue can include `expected` with the selected `account_id` and `team_id` for Linear or
@@ -728,10 +738,11 @@ requests with open and unlink, and names each issue by its scope
 ## Checks, logs, re-run and commits
 
 On open GitHub PRs, rein checks whether GitHub has a status rollup on
-the proposed merge. It compares the merge's parents with the base and head
-first. When there is a rollup, both check runs and commit statuses come from
-that merge. Without one they come from the head. Closed PRs use the head.
-A partial answer or a changed pairing interrupts the read. The app still
+the proposed merge. When the merge ID matches the PR and one parent is
+its head, rein reads both check runs and commit statuses from that merge.
+The other parent can be a newer base tip or the proposed merge of a PR
+lower in the stack. Without a usable rollup, or on a closed PR, rein reads
+the head. A partial list of checks interrupts the read. The app still
 identifies the PR by its actual head. Before each re-run rein verifies that the
 head, base and commit running CI still match the ones used to find the suite.
 
@@ -1558,8 +1569,9 @@ and grant, including its permission ceiling. The first result waits up to
 200 ms for the others. Other threads can still get news while one waits.
 Stopping or replacing a watch or removing its account retires the affected
 update, including any private remarks. A push or a change to the tested
-merge or its checks retires old CI results. Reviews and comments in that
-message can still reach the agent.
+merge retires old CI results. Progress in another job leaves pending
+approvals, failures and required-check results in the queue. Reviews and
+comments in that message can still reach the agent after a push.
 
 Accepting the message and recording what the watch reported happen together.
 A queued merge or close survives a restart even though its watch has ended.
@@ -1573,7 +1585,8 @@ becomes the first baseline.
 
 When GitHub names no required checks, queued workflows can delay the pass
 even before a job appears. A run already represented by a running job
-counts once. Replaced runs and approvals do not count as builds. If rein
+counts once. Concurrent runs count separately until each finishes, even
+if a newer run finishes first. Approval waits do not count as builds. If rein
 cannot read Actions, it cannot confirm that all advisory checks passed.
 Branch rules that name required checks still decide the pass on their own.
 

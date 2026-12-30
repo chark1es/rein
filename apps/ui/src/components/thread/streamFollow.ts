@@ -7,8 +7,8 @@
  * the end again while it follows. It stops following on the reader's intent
  * (a wheel or finger moving up, Page Up, Home, an upward scroll it did not
  * make), never on a pixel threshold, so a small scroll up is not undone by
- * the next token. Reaching the end again, End, or "Jump to latest" follows
- * again.
+ * the next token. Going back to the end, End, or "Jump to latest" follows
+ * again; standing near it does not, or a small scroll up would end nothing.
  *
  * A row the reader opens is growth they asked for, so it is not followed:
  * the row stays under the pointer (ADR-295).
@@ -97,6 +97,8 @@ export class StreamFollow {
   private readonly options: FollowOptions;
   private element: HTMLElement | null = null;
   private lastTop = 0;
+  /** How far the end was below the reader at the last scroll. */
+  private lastToEnd = 0;
   private settleUntil = 0;
   /** Where the last pin left the scroller, and where its end was. */
   private pinned: { top: number; end: number } | null = null;
@@ -123,6 +125,7 @@ export class StreamFollow {
   attach(element: HTMLElement, content: readonly Element[]): () => void {
     this.element = element;
     this.lastTop = element.scrollTop;
+    this.lastToEnd = element.scrollHeight - element.clientHeight - element.scrollTop;
     // In the capture phase, before the virtualizer hears of the scroll and
     // measures the rows it brought in: their sizes must find the reader gone.
     // A scroller inside the thread is caught there too, and is not this one.
@@ -308,7 +311,14 @@ export class StreamFollow {
     // The end moved up past the last pin (content that shrank): where that pin
     // left the scroller says nothing any more.
     if (this.pinned && end < this.pinned.top - 1) this.pinned = null;
-    if (end - top <= AT_END_PX) this.set(true);
+    const toEnd = end - top;
+    // Only a way down that brought the end nearer is the reader going back to
+    // it. Rows measured above move both alike, and content that shrank moves
+    // the reader up. Where nothing is left to scroll there is no way down.
+    const nearer = top > this.lastTop && (toEnd < this.lastToEnd || toEnd <= 1);
+    if (toEnd <= AT_END_PX) {
+      if (nearer || end <= 0) this.set(true);
+    }
     // An upward scroll the stream did not make (a scrollbar drag, focus
     // moving to an earlier row, assistive technology) is the reader's. A slow
     // drag moves a pixel at a time, so its place counts and not its step.
@@ -319,6 +329,7 @@ export class StreamFollow {
       this.release({ cancel: true });
     }
     this.lastTop = top;
+    this.lastToEnd = toEnd;
   }
 
   /**

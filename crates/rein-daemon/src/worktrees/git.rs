@@ -883,8 +883,24 @@ pub(crate) fn run_long_write_with_input(
     cancel: &crate::process_tree::Cancel,
     ceiling: Duration,
 ) -> Result<RawOutput, String> {
+    run_observed_write(command, input, cancel, ceiling, || {})
+}
+
+/// Record the actual child start. A wait or process registration failure
+/// afterwards cannot establish that a network write never happened.
+pub(crate) fn run_observed_write(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    cancel: &crate::process_tree::Cancel,
+    ceiling: Duration,
+    mut started: impl FnMut(),
+) -> Result<RawOutput, String> {
     use crate::process_tree::{RunError, run_cancellable};
-    match run_cancellable(command, input, ceiling, cancel, spawn) {
+    match run_cancellable(command, input, ceiling, cancel, |command| {
+        let child = spawn(command)?;
+        started();
+        Ok(child)
+    }) {
         Ok(finished) => Ok((finished.status, finished.stdout, finished.stderr)),
         Err(RunError::Spawn(error) | RunError::Wait(error)) => {
             Err(format!("could not run git: {error}"))
@@ -3986,9 +4002,10 @@ pub(crate) fn read_bounded_following(path: &Path) -> Option<Vec<u8>> {
     read_metadata(path, true, MAX_METADATA_BYTES)
 }
 
-/// A repository configuration can contain many remotes and branches.
+/// Follow a shared Git config only to a bounded regular file. Cleanup
+/// uses `read_bounded` instead, as a link proves no ownership.
 pub(crate) fn read_config(path: &Path) -> Option<Vec<u8>> {
-    read_metadata(path, false, 1024 * 1024)
+    read_metadata(path, true, 1024 * 1024)
 }
 
 /// Reads a small regular file without ever blocking in `open`.

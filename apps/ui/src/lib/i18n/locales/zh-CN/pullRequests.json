@@ -448,7 +448,9 @@
     "reviewWithoutCommentBody": "文字仍在输入框中。请将其作为评论发布。",
     "actFailed": "#{{number}} 没有任何更改。",
     "actUnknown": "无法确认 #{{number}} 的结果。页面读取到状态后会显示。",
-    "openThread": "打开线程"
+    "openThread": "打开线程",
+    "replyUnknown": "不确定回复是否已发布。",
+    "commentUnknown": "不确定评论是否已发布。"
   },
   "linked": {
     "items": "关联项",

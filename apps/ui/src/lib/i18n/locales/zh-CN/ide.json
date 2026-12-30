@@ -223,7 +223,10 @@
     "added_other": "已将 {{count, number}} 条审阅评论添加到草稿",
     "addedBody": "在输入框中按下“发送”后才会发送。",
     "notClaimed_other": "{{count, number}} 条审阅评论未添加",
-    "notClaimedBody": "此设备的存储没有响应，其他窗口可能正在发送相同的评论。它们会留在这里。",
+    "notClaimedBody": "此设备的存储未能确认没有其他窗口也在添加这些评论。它们会留在这里：按“发送给智能体”可重试。如果仍然添加，它们可能会出现在两份草稿中。",
+    "addAnyway": "仍然添加",
+    "changedElsewhere": "这些评论已在其他窗口中更改",
+    "changedElsewhereBody": "现在显示的是新的内容。请再次按“发送给智能体”来添加。",
     "sentElsewhere": "已从其他窗口发送",
     "sentElsewhereBody": "这些评论已在那个窗口的草稿中，或已在那里删除。"
   },

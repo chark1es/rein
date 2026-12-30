@@ -75,6 +75,7 @@ import { languageLabel } from "./language";
 import {
   type ClaimedComments,
   claimReviewComments,
+  commentsNow,
   deleteReviewComment,
   type ReviewComment,
   sendCommentsToDraft,
@@ -420,23 +421,8 @@ export function IdePane() {
       // Whose draft it is, named before anything waits: by the time the comments
       // are claimed, another computer with such a thread can be in front.
       const [host, target] = fixedThreadPlace(workspace.host, workspace.threadId);
-      const send = ({ mine: comments, unsure }: ClaimedComments) => {
-        if (unsure.length > 0) {
-          pushToast({
-            variant: "error",
-            title: i18n.t("ide:comments.notClaimed", { count: unsure.length }),
-            description: i18n.t("ide:comments.notClaimedBody"),
-            action: { label: i18n.t("common:tryAgain"), onClick: () => claim(unsure) },
-          });
-        }
-        if (comments.length === 0) {
-          if (unsure.length > 0) return;
-          pushToast({
-            title: i18n.t("ide:comments.sentElsewhere"),
-            description: i18n.t("ide:comments.sentElsewhereBody"),
-          });
-          return;
-        }
+      const add = (comments: ReviewComment[]) => {
+        if (comments.length === 0) return;
         sendCommentsToDraft({
           host,
           threadId: target,
@@ -452,12 +438,37 @@ export function IdePane() {
           description: i18n.t("ide:comments.addedBody"),
         });
       };
-      const claim = (comments: ReviewComment[]) => {
-        const claimed = claimReviewComments(comments);
-        if (claimed instanceof Promise) void claimed.then(send);
-        else send(claimed);
+      const send = ({ mine, unsure, elsewhere, changed }: ClaimedComments) => {
+        if (unsure.length > 0) {
+          pushToast({
+            variant: "error",
+            title: i18n.t("ide:comments.notClaimed", { count: unsure.length }),
+            description: i18n.t("ide:comments.notClaimedBody"),
+            // Trying again is the same press. This is for a claim that never comes: storage
+            // is full, or another window signed out, which ends this one's leave to it.
+            action: {
+              label: i18n.t("ide:comments.addAnyway"),
+              onClick: () => add(commentsNow(unsure)),
+            },
+          });
+        }
+        if (changed > 0) {
+          pushToast({
+            title: i18n.t("ide:comments.changedElsewhere"),
+            description: i18n.t("ide:comments.changedElsewhereBody"),
+          });
+        }
+        if (elsewhere > 0 && mine.length === 0) {
+          pushToast({
+            title: i18n.t("ide:comments.sentElsewhere"),
+            description: i18n.t("ide:comments.sentElsewhereBody"),
+          });
+        }
+        add(mine);
       };
-      claim(asked);
+      const claimed = claimReviewComments(asked);
+      if (claimed instanceof Promise) void claimed.then(send);
+      else send(claimed);
     },
     [workspace],
   );

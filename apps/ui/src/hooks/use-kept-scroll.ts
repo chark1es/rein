@@ -1,4 +1,5 @@
 import { type RefObject, useLayoutEffect } from "react";
+import { dropWithOwner, isRetired } from "@/lib/store/pageOwner";
 
 /**
  * Where the reader was in a panel that unmounts when another tab or thread is
@@ -16,6 +17,8 @@ type KeptPlace = {
 
 const PLACES_MAX = 60;
 const places = new Map<string, KeptPlace>();
+// The place in what one computer holds goes with it; its key is an `ownedKey`.
+dropWithOwner(places);
 /** Enough rows that putting a few of them away still leaves one to land on. */
 const ROWS_MAX = 12;
 /** How long content that arrives late may still be waited for. */
@@ -26,7 +29,7 @@ const READER_EVENTS = ["wheel", "touchmove", "pointerdown", "keydown"] as const;
 
 function remember(key: string, place: KeptPlace): void {
   places.delete(key);
-  if (place.top <= 0) return;
+  if (place.top <= 0 || isRetired(key)) return;
   places.set(key, place);
   const oldest = places.keys().next().value;
   if (places.size > PLACES_MAX && oldest !== undefined) places.delete(oldest);
@@ -35,6 +38,15 @@ function remember(key: string, place: KeptPlace): void {
 /** Forgets every place; tests share this module. */
 export function forgetKeptScroll(): void {
   places.clear();
+}
+
+/**
+ * The part that the place kept under `key` is in, by its `data-scroll-key`. Its own
+ * height decides where the place is, so whoever loads parts as they near the view
+ * loads this one first: until it is there, the view can be on another part.
+ */
+export function keptPart(key: string): string | null {
+  return places.get(key)?.child ?? null;
 }
 
 /** A child's top edge in the scroller's content, in px. */

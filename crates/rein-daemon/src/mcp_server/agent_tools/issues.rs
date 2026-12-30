@@ -1215,9 +1215,9 @@ impl Desk<'_> {
                 )
             }
             Place::Linear(team) => {
-                let found = self
+                let (_, found) = self
                     .linear
-                    .list_issues(&team.project_id, filter, cursor, query)
+                    .list_issues(&team, filter, cursor, query)
                     .await
                     .map_err(tracker_error)?;
                 (

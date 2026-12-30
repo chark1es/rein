@@ -184,9 +184,9 @@ impl ThreadManager {
         let placed = place(raw, &positions, limit);
         let mut hits = Vec::with_capacity(placed.len());
         for (entry, hit) in placed {
-            let text = match recall.entry_at(hit.seq).await {
+            let text = match recall.entry_for(hit.seq, Some(&hit.thread_id)).await {
                 Ok(Some(found)) => found.text,
-                Ok(None) => String::new(),
+                Ok(None) => continue,
                 Err(error) => {
                     tracing::warn!(%error, "could not read a recall hit's journal row");
                     String::new()

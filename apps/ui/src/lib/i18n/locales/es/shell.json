@@ -97,7 +97,9 @@
     "approvalsAway_other": "{{count, number}} aprobaciones de herramientas pendientes",
     "approvalsFailed": "No se pudieron leer las aprobaciones de herramientas compartidas.",
     "answerFailed": "No se pudo responder a esa aprobación.",
-    "callBlocked": "La llamada sigue bloqueada."
+    "callBlocked": "La llamada sigue bloqueada.",
+    "answerUnclear": "Puede que tu respuesta no haya llegado.",
+    "answerUnclearHint": "Si la solicitud sigue aquí, respóndela de nuevo."
   },
   "skills": {
     "folderKept": "{{name}} está en Apartadas",
@@ -458,6 +460,10 @@
     "guardedDeleteUnsupported": {
       "message": "Este ordenador todavía no puede borrar con seguridad un archivo que creó un turno.",
       "hint": "Actualiza rein en ese ordenador y vuelve a revertir. No se borró nada."
+    },
+    "guardUnsupported": {
+      "message": "Este ordenador ejecuta ahora una versión anterior de rein que no puede comprobar antes este cambio.",
+      "hint": "No se cambió nada. Revísalo y vuelve a intentarlo."
     }
   },
   "workflowAsk": {
@@ -744,7 +750,7 @@
     },
     "unread": {
       "title": "No se puede leer un mensaje guardado en este dispositivo.",
-      "behind": "Sigue aquí. Lo que esperaba después en el mismo hilo no se envió, para que nada salga fuera de orden: Reintentar lo envía.",
+      "behind": "Sigue aquí, y rein intentará leerlo de nuevo la próxima vez que se abra. Lo que esperaba después en el mismo hilo no se envió, para que nada salga fuera de orden: Reintentar lo envía.",
       "alone": "Sigue aquí. rein lo intentará de nuevo la próxima vez que se abra."
     },
     "notSent": {

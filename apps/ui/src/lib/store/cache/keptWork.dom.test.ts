@@ -215,7 +215,81 @@ describe("work kept on this device", () => {
     // With nothing of its own, what it shows is only older.
     expect(await two.kept.claim(theirs, [["a"]])).toEqual(["changed"]);
     expect(await one.kept.claim(mine, [["a"]])).toEqual(["mine"]);
+    expect(await two.kept.claim(theirs, [["a"]])).toEqual(["taken"]);
+  });
+
+  it("is over for every window once it came to its end, whatever they still have of it", async () => {
+    const one = await openPage();
+    const mine = await one.reach("journal:a");
+    one.kept.write(mine, ["a"], "words");
+    await one.kept.flush();
+    const two = await openPage();
+    const theirs = await two.reach("journal:a");
+    for (const { take } of await two.kept.list(theirs, [])) take();
+    expect(await one.kept.claim(mine, [["a"]])).toEqual(["mine"]);
+    one.kept.end(mine, ["a"], "words");
+    await one.kept.flush();
+    expect(stored()).toEqual([]);
+    // No row is not the same as no claim.
     expect(await two.kept.claim(theirs, [["a"]])).toEqual(["gone"]);
+    const over = expect.any(String);
+    expect(two.elsewhere).toHaveBeenCalledWith("journal:a", ["a"], null, { over });
+    two.kept.write(theirs, ["a"], "typed on");
+    await two.kept.flush();
+    expect(stored()).toEqual([]);
+    const three = await openPage();
+    expect(await three.kept.list(await three.reach("journal:a"), [])).toEqual([]);
+  });
+
+  it("is handed on by one window also after its row ran out in both", async () => {
+    const one = await openPage();
+    const mine = await one.reach("journal:a");
+    one.kept.write(mine, ["a"], "words");
+    await one.kept.flush();
+    const two = await openPage();
+    const theirs = await two.reach("journal:a");
+    for (const { take } of await two.kept.list(theirs, [])) take();
+    await one.dropWorkFromBefore("journal:a", Date.now() + 1);
+    expect(stored()).toEqual([]);
+    expect(await one.kept.claim(mine, [["a"]])).toEqual(["mine"]);
+    expect(await two.kept.claim(theirs, [["a"]])).toEqual(["taken"]);
+  });
+
+  it("stays claimed for as long as its window is there, and not much longer", async () => {
+    const one = await openPage();
+    const mine = await one.reach("journal:a");
+    one.kept.write(mine, ["a"], "words");
+    await one.kept.flush();
+    const two = await openPage();
+    const theirs = await two.reach("journal:a");
+    for (const { take } of await two.kept.list(theirs, [])) take();
+    vi.useFakeTimers();
+    const claim = async (page: typeof one, owner: typeof mine) => {
+      const asked = page.kept.claim(owner, [["a"]]);
+      await vi.advanceTimersByTimeAsync(100);
+      return asked;
+    };
+    expect(await claim(one, mine)).toEqual(["mine"]);
+    // The draft it goes to cannot be stored for a while.
+    await vi.advanceTimersByTimeAsync(4 * one.CLAIM_MS);
+    expect(await claim(two, theirs)).toEqual(["taken"]);
+    const closed = one.resetKeptWorkForTests();
+    await vi.advanceTimersByTimeAsync(one.CLAIM_MS);
+    await closed;
+    expect(await claim(two, theirs)).toEqual(["mine"]);
+  });
+
+  it("is not waited for for ever when storage says nothing", async () => {
+    const page = await openPage();
+    const owner = await page.reach("journal:a");
+    page.kept.write(owner, ["a"], "words");
+    await page.kept.flush();
+    idb.versionChange("rein-kept-work");
+    vi.spyOn(idb.factory, "open").mockReturnValue({} as IDBOpenDBRequest);
+    vi.useFakeTimers();
+    const asked = page.kept.claim(owner, [["a"]]);
+    await vi.advanceTimersByTimeAsync(page.CLAIM_WAIT_MS);
+    expect(await asked).toEqual(["unsure"]);
   });
 
   it("is not handed on where the claim is refused, unless no other window can know it", async () => {
@@ -564,7 +638,12 @@ describe("work kept on this device", () => {
     await two.kept.flush();
     expect(stored()).toEqual(["second window"]);
     await vi.waitFor(() => expect(one.kept.holds(mine, ["a.ts"])).toBe(false));
-    expect(one.elsewhere).toHaveBeenLastCalledWith("journal:a", ["a.ts"], "second window");
+    expect(one.elsewhere).toHaveBeenLastCalledWith(
+      "journal:a",
+      ["a.ts"],
+      "second window",
+      expect.anything(),
+    );
   });
 
   describe("a removal wins over every write asked for before it", () => {

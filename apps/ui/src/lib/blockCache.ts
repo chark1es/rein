@@ -42,7 +42,7 @@ export function keptBlock(kind: string, text: string, render: () => ReactElement
   return element;
 }
 
-/** For tests. */
+/** Lets every block go: the phone is short of memory. */
 export function clearBlockCache(): void {
   blocks.clear();
   chars = 0;

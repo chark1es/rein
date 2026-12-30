@@ -6,6 +6,7 @@ import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { getState } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
+import { threadKey } from "@/lib/store/pageOwner";
 import { pushToast } from "@/lib/toast";
 import { noteWorktreeStatus } from "./missingWorktree";
 
@@ -46,7 +47,7 @@ export function useSetupAsked(): SetupAsked | null {
 export function useSetupRunning(threadId: string): boolean {
   return useSyncExternalStore(
     subscribe,
-    () => running.has(threadId),
+    () => running.has(threadKey(threadId)),
     () => false,
   );
 }
@@ -59,11 +60,12 @@ export async function runSetup(
   threadId: string,
   git: Pick<GitActionsApi, "setUpWorktree">,
 ): Promise<void> {
-  if (running.has(threadId)) return;
-  running.add(threadId);
+  const key = threadKey(threadId);
+  if (running.has(key)) return;
+  running.add(key);
   changed();
   try {
-    noteWorktreeStatus(threadId, await git.setUpWorktree(threadId));
+    noteWorktreeStatus(threadId, await git.setUpWorktree(threadId), key);
     pushToast({ variant: "success", title: i18n.t("threadShell:worktreeSetup.done") });
   } catch (cause) {
     const { message, hint } = toProtoError(cause);
@@ -73,7 +75,7 @@ export async function runSetup(
       description: joinSentences([message, hint]),
     });
   } finally {
-    running.delete(threadId);
+    running.delete(key);
     changed();
   }
 }

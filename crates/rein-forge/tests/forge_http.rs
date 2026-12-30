@@ -317,7 +317,12 @@ async fn count(server: &MockServer, at: &str) -> usize {
 
 async fn mount_github_pr(server: &MockServer) {
     let base = "/api/v3/repos/acme/widget";
-    revalidating(server, &format!("{base}/pulls/7"), github_pr(), "\"pr\"").await;
+    // GitHub's test merge, which GraphQL confirms below: the pull request is not
+    // read a second time after its checks.
+    let test_merge = "c".repeat(40);
+    let mut pr = github_pr();
+    pr["merge_commit_sha"] = json!(test_merge);
+    revalidating(server, &format!("{base}/pulls/7"), pr, "\"pr\"").await;
     revalidating(
         server,
         &format!("{base}/pulls/7/reviews"),
@@ -366,6 +371,13 @@ async fn mount_github_pr(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/api/graphql"))
         .respond_with(json_body(json!({"data": {"repository": {"pullRequest": {
+            "headRefOid": "abc123", "baseRefOid": "def456", "baseRefName": "main",
+            "state": "OPEN", "isDraft": false,
+            "potentialMergeCommit": {
+                "oid": test_merge,
+                "parents": {"nodes": [{"oid": "def456"}, {"oid": "abc123"}]},
+                "statusCheckRollup": null,
+            },
             "reviewThreads": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []}
         }}}})))
         .mount(server)

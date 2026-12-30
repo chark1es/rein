@@ -234,44 +234,28 @@ export function heldReplyIdIn(key: string): string | null {
 }
 
 /**
- * Whether another window is done with a reply this one still holds and had
- * stored: accepted, or discarded. False where storage cannot say.
+ * What a reply's stored copy says now; another window can have changed it.
+ *
+ * - `over`: accepted, or discarded. There is no copy any more, or a mark in its place.
+ * - `unread`: storage does not say. That is not "never sent": the copy may tell of a
+ *   send that a daemon without message ids would take a second time.
+ * - Else whether it may have reached a daemon, and one that knows no repeats.
  */
-export function heldReplyIsOver(
-  host: string,
-  threadId: ThreadId,
-  clientMessageId: string,
-): boolean {
-  const store = storage();
-  if (!store) return false;
-  try {
-    const record = readKey(store, recordKey(host, threadId, clientMessageId));
-    if (record !== undefined) return record === GONE;
-    return !readList(store, threadKey(host, threadId)).some(
-      (held) => isHeldReply(held) && held.clientMessageId === clientMessageId,
-    );
-  } catch {
-    return false;
-  }
-}
+export type HeldCopy = "over" | "unread" | Pick<HeldReply, "maybeSent" | "maybeSentUnkeyed">;
 
-/**
- * Whether a reply's stored copy says that it may have reached a daemon, and one that
- * knows no repeats. Another window can have written that. Null where it does not say.
- */
-export function heldReplySent(
-  host: string,
-  threadId: ThreadId,
-  clientMessageId: string,
-): Pick<HeldReply, "maybeSentUnkeyed"> | null {
+export function heldReplyCopy(host: string, threadId: ThreadId, clientMessageId: string): HeldCopy {
   try {
     const store = openStorage();
-    const record = store && readKey(store, recordKey(host, threadId, clientMessageId));
-    return isHeldReply(record) && record.maybeSent
-      ? { maybeSentUnkeyed: record.maybeSentUnkeyed }
-      : null;
+    if (!store) return { maybeSent: false, maybeSentUnkeyed: false };
+    const record = readKey(store, recordKey(host, threadId, clientMessageId));
+    if (record === GONE) return "over";
+    if (record !== undefined) return isHeldReply(record) ? record : "unread";
+    const listed = readList(store, threadKey(host, threadId)).find(
+      (held) => isHeldReply(held) && held.clientMessageId === clientMessageId,
+    );
+    return isHeldReply(listed) ? listed : "over";
   } catch {
-    return null;
+    return "unread";
   }
 }
 

@@ -175,8 +175,8 @@ describe("every action of the pull request and issue pages", () => {
         expect(value, path).not.toMatch(/\b(?:api|frontApi|computerApi|issueApis)\(/);
       }
       // Handed on only by what asked for it.
-      for (const [around] of text.matchAll(/.{0,12}\(go\) =>/g)) {
-        expect(around, path).toMatch(/act\(async \(go\) =>$/);
+      for (const [around] of text.matchAll(/\S*\s*async \(go\) =>|.{0,12}\(go\) =>/g)) {
+        expect(around, path).toMatch(/\bact\(\s*async \(go\) =>$/);
       }
     }
   });

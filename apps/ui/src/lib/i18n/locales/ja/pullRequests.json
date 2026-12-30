@@ -448,7 +448,9 @@
     "reviewWithoutCommentBody": "本文は入力欄に残っています。コメントとして投稿してください。",
     "actFailed": "#{{number}} は変更されませんでした。",
     "actUnknown": "#{{number}} の結果を確認できませんでした。状態を読み込めしだい、ページに表示します。",
-    "openThread": "スレッドを開く"
+    "openThread": "スレッドを開く",
+    "replyUnknown": "返信が投稿されたかどうかは不明です。",
+    "commentUnknown": "コメントが投稿されたかどうかは不明です。"
   },
   "linked": {
     "items": "リンクされた項目",

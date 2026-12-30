@@ -712,6 +712,11 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         thread_groups: Option<bool>,
+        /// Whether `UngroupThreads` reads `thread_ids`. An older daemon omits it
+        /// and would take out the whole group up to the cutoff.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ungroup_members: Option<bool>,
         /// This computer's Labs switch. Absent on older daemons.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -828,6 +833,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         workspace_updates: bool,
+        /// Working file diffs include the etag of the bytes read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        diff_etags: Option<bool>,
         /// Message identities, progressive file lists and branch pages (ADR-314).
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
@@ -1579,6 +1588,10 @@ pub enum ResponseBody {
         next_cursor: Option<String>,
         /// The local checkout does not own the project, so writes are off.
         read_only: bool,
+        /// The account and team this page was read from. Absent from an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        from: Option<crate::issues::LinearTeamChoice>,
     },
     /// One Linear issue with its comments.
     LinearIssue {
@@ -1625,6 +1638,10 @@ pub enum ResponseBody {
         next_cursor: Option<String>,
         /// The project is no longer on this computer, so writes are off.
         read_only: bool,
+        /// The account and project this page was read from. Absent from an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        from: Option<crate::jira::JiraProjectChoice>,
     },
     /// One Jira issue with its comments and workflow moves.
     JiraIssue {
@@ -3121,6 +3138,28 @@ pub enum Event {
 mod tests {
     use super::*;
     use crate::terminal::TerminalExit;
+
+    #[test]
+    fn issue_pages_accept_older_replies_and_keep_the_source_when_present() {
+        use serde_json::json;
+        for (tracker, from) in [
+            ("linear_issues", json!({"account_id":"a", "team_id":"t"})),
+            (
+                "jira_issues",
+                json!({"account_id":"a", "jira_project_id":"p"}),
+            ),
+        ] {
+            let mut page =
+                json!({"type": tracker, "issues": [], "next_cursor": null, "read_only": false});
+            for source in [None, Some(from)] {
+                if let Some(source) = source {
+                    page["from"] = source;
+                }
+                let decoded: ResponseBody = serde_json::from_value(page.clone()).unwrap();
+                assert_eq!(serde_json::to_value(decoded).unwrap(), page);
+            }
+        }
+    }
 
     #[test]
     fn event_serialises_with_internal_type_and_stable_names() {

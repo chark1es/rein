@@ -211,6 +211,26 @@ describe("a dictation the host failed to transcribe", () => {
     }
   });
 
+  it("discards an expired choice and starts a new recording after returning from settings", () => {
+    const view = render(<ThreadComposer thread="a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    const failure = { ...hostFailure(new Blob(["audio"])), conflict: true };
+    act(() => mocks.started[0]?.onFailure(failure));
+    act(() => lastToastAction().onClick());
+    view.unmount();
+    render(<ThreadComposer thread="a" />);
+    const discard = { name: "Discard and record again" };
+    expect(screen.getByRole("button", discard)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Send the recording again" }));
+    act(() => mocks.retried[0]?.callbacks.onFailure(failure));
+    fireEvent.click(screen.getByRole("button", discard));
+    expect(failedRecordingScope()).toBeNull();
+    expect(mocks.retried).toHaveLength(1);
+    expect(mocks.started).toHaveLength(2);
+    expect(screen.queryByRole("button", discard)).toBeNull();
+    expect(mocks.dismissed).toContain("toast-2");
+  });
+
   it("is dropped when the person moves to another thread", () => {
     const view = render(<ThreadComposer thread="a" />);
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));

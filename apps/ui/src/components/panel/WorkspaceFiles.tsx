@@ -410,7 +410,7 @@ function WorkspaceTree({
   const { t } = useTranslation(["ide", "common"]);
   const focusNonce = useApp((state) => state.ui.focusFilesNonce);
   const body = useRef<HTMLDivElement>(null);
-  useKeptScroll(body, JSON.stringify(["files", treeKey]));
+  useKeptScroll(body, `${treeKey}\nfiles`);
   const [kept] = useState(() => {
     const tree = keptTrees.get(treeKey);
     if (!tree) return undefined;
@@ -742,7 +742,10 @@ function WorkspaceTree({
   }, [listings, expanded, needle, finds, found.files, known, holding, found.loading]);
   // The row under the pointer or the focus stays where it is (ADR-325).
   const choosing = useLatest(() => {
-    if (!finds || !found.loading || holding || !matches || matches.length === 0) return;
+    const last = matches?.at(-1)?.entry.path;
+    if (!finds || !found.loading || !matches || last === undefined) return;
+    // What came in since is held as well once it is chosen from: it stands after the rest.
+    if (holding?.includes(last)) return;
     setHeld({ needle, paths: matches.map((row) => row.entry.path) });
   });
   useEffect(() => {

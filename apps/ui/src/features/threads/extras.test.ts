@@ -67,6 +67,12 @@ describe("startSideChat", () => {
     });
   });
 
+  it("keeps the indentation of a pasted block's first line", async () => {
+    request.mockResolvedValueOnce({ type: "ack" });
+    await startSideChat("parent", "t1", "\n    if (a) {\n      b();\n    }\n");
+    expect(request.mock.calls[0]?.[0].question).toBe("    if (a) {\n      b();\n    }");
+  });
+
   it("leaves the turn to the daemon when the transcript is not loaded", async () => {
     request.mockResolvedValueOnce({
       type: "thread_forked",

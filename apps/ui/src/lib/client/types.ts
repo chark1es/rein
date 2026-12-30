@@ -87,6 +87,8 @@ export type ReadyInfo = {
    * (or absent) from an older daemon, whose threads cannot be in a group.
    */
   threadGroups?: boolean | null;
+  /** Whether an ungroup can name the threads it is for (`hello.ungroup_members`). */
+  ungroupMembers?: boolean;
   threadMoves?: boolean | null;
   /**
    * Saved threads the daemon could not read (ADR-302), from its `hello`. `null`

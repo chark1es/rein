@@ -378,6 +378,7 @@
       "open": "Abrir hilo"
     },
     "refused": {
+      "fetch": "Un pull en {{branch}} traería ahora los cambios de {{url}}, que no es de donde los traía cuando miraste, así que rein se detuvo.",
       "branch": "Este espacio de trabajo está ahora en {{now}}, no en {{before}}, así que rein se detuvo.",
       "detached": "Este espacio de trabajo ya no tiene ninguna rama activa, y antes estaba en {{before}}, así que rein se detuvo.",
       "commit": "El último commit de {{branch}} ya no es el que viste, así que rein se detuvo.",
@@ -906,7 +907,8 @@
       "lifecycle": "No se pudo leer su historial guardado.",
       "queue": "No se pudo leer su cola de mensajes sin enviar.",
       "claims": "rein no puede saber cuáles de sus mensajes en cola se entregaron.",
-      "metadata": "No se pudieron leer sus ajustes o su trabajo pendiente."
+      "metadata": "No se pudieron leer sus ajustes o su trabajo pendiente.",
+      "supervisor": "No se pudo leer el registro de su trabajo como subagente. Su historial se puede volver a leer, pero ese trabajo sigue en espera."
     },
     "holding": "Espera con ella: {{things}}.",
     "holds": {

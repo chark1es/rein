@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   getThreadSettings,
@@ -35,6 +35,21 @@ describe("thread settings", () => {
     reloadThreadSettings();
     expect(getThreadSettings().defaultPermissionMode).toBe("full_access");
     expect(getThreadSettings().openSections.working).toBe(true);
+  });
+
+  it("keeps the sections another window opened when a refused one is stored late", () => {
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("full");
+    });
+    const wasOpen = getThreadSettings().openSections.settled;
+    toggleSection("settled");
+    full.mockRestore();
+    window.localStorage.setItem(
+      "rein.threads",
+      JSON.stringify({ openSections: { snoozed: true } }),
+    );
+    setDefaultPermissionMode("plan");
+    expect(getThreadSettings().openSections).toMatchObject({ snoozed: true, settled: !wasOpen });
   });
 
   it("picks up a new default from another window", () => {

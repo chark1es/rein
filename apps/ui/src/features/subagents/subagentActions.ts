@@ -21,7 +21,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { threadHarnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { getClient, newStartId, pushToast, threadTarget } from "@/lib/store/appStore";
-
+import { frontOwner, ownedKey } from "@/lib/store/pageOwner";
 import type { LaunchChoices } from "./delegateLaunch";
 import { nestedId, type SubagentRow } from "./subagentRows";
 import { patch, remove, subagentStore, upsert } from "./subagentStore";
@@ -186,20 +186,21 @@ export async function spawnSubagent(input: SpawnInput): Promise<boolean> {
     },
     ...(input.launch && Object.keys(input.launch).length > 0 ? { launch: input.launch } : {}),
   };
-  const content = JSON.stringify(request);
+  // Its computer too: another one never heard of the id.
+  const asked = ownedKey(frontOwner(), JSON.stringify(request));
   try {
     const client = getClient();
     // An older daemon knows no request ids. Choices it would ignore are
     // refused by the client rather than sent.
     if (client.subagentLaunch) {
-      request.launch = { ...request.launch, request_id: requestIdFor(content) };
+      request.launch = { ...request.launch, request_id: requestIdFor(asked) };
     }
     const response = await client.request({
       type: "subagent",
       request: { type: "spawn_subagent", request },
     });
     if (response.type !== "subagent") return false;
-    unanswered.delete(content);
+    unanswered.delete(asked);
     upsert(input.parentThread, response.subagent, { selected: true });
     pushToast({
       variant: "success",

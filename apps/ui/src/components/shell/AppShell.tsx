@@ -95,6 +95,7 @@ import {
   setView,
   useApp,
 } from "@/lib/store/appStore";
+import { frontPane, threadKey } from "@/lib/store/pageOwner";
 import { shownThreads } from "@/lib/store/pendingPatches";
 import { activeThread } from "@/lib/thread-selection";
 
@@ -307,6 +308,12 @@ function ShellLayout() {
   const route = useApp((state) => state.ui.route);
   const layout = useApp((state) => state.ui.layout);
   const thread = useApp(followedThread);
+  /**
+   * Whose threads are on screen. What shows one keeps things of its own (a box, a
+   * recording, an open sheet), and a restored copy of a thread on another computer has
+   * the same id. So the panes are mounted anew for another computer.
+   */
+  const pane = useApp(() => frontPane());
   const updating = useAppUpdate((view) => view.confirming);
   /** The new-thread draft takes the main view, like T3 Code's draft chat. */
   const draftOpen = useApp((state) => state.ui.newThreadOpen);
@@ -481,7 +488,7 @@ function ShellLayout() {
               <PhoneIdeNotice />
             ) : isThread ? (
               <ThreadErrorBoundary threadId={route.threadId}>
-                <ShownThread threadId={route.threadId} />
+                <ShownThread key={pane} threadId={route.threadId} />
               </ThreadErrorBoundary>
             ) : (
               (surface ?? <ShownInbox />)
@@ -505,21 +512,21 @@ function ShellLayout() {
     <ConversationWindowAway />
   ) : maximizedPanel ? (
     <main className="q-main q-rp-max">
-      <ShownPanel thread={maximizedPanel} ide={ide} maximized />
+      <ShownPanel key={pane} thread={maximizedPanel} ide={ide} maximized />
     </main>
   ) : expandedPreview ? (
     <PreviewPanel
-      key={`${thread.thread_id}:${preview.path}`}
+      key={threadKey(thread.thread_id, preview.path)}
       thread={thread}
       path={preview.path}
       server={preview.server ?? null}
       variant="full"
     />
   ) : ide ? (
-    <ShownIde />
+    <ShownIde key={pane} />
   ) : isThread ? (
     <ThreadErrorBoundary threadId={route.threadId}>
-      <ShownThread threadId={route.threadId} />
+      <ShownThread key={pane} threadId={route.threadId} />
     </ThreadErrorBoundary>
   ) : surface ? (
     surface
@@ -577,7 +584,7 @@ function ShellLayout() {
           pane={
             panelBeside && thread ? (
               <RegionBoundary region="panel" resetKey={thread.thread_id}>
-                <ShownPanel thread={thread} ide={ide} />
+                <ShownPanel key={pane} thread={thread} ide={ide} />
               </RegionBoundary>
             ) : null
           }

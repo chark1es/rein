@@ -1,16 +1,24 @@
 // @vitest-environment jsdom
 
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
+  toast: vi.fn((_input: { action?: { label: string; onClick: () => void } }) => "toast"),
+  navigate: vi.fn(),
   keepsSpeechLocal: true,
   hasSpeechStatus: true,
   honorsLocalOnly: false,
   speech: { selected: null as string | null, speech_epoch: "start", choice_required: false },
   toSpeechWav: vi.fn<(recording: Blob) => Promise<Blob>>(),
+  /** The computer in front, once it is another one than the test began with. */
+  front: null as unknown,
   uploads: [] as Array<{
+    client: unknown;
+    mayGoTo: ((client: unknown) => boolean) | undefined;
     file: File;
     cancelled: boolean;
     resolve: (blob: { id: string } | null) => void;
@@ -33,7 +41,13 @@ vi.mock("@/lib/store/appStore", () => {
       return mocks.honorsLocalOnly;
     },
   };
-  return { getClient: () => client };
+  return {
+    getClient: () => mocks.front ?? client,
+    navigate: mocks.navigate,
+    pushToast: mocks.toast,
+    dismissToast: vi.fn(),
+    useApp: (select: (app: unknown) => unknown) => select({ connection: { status: "offline" } }),
+  };
 });
 
 vi.mock("../localSpeech/wav", () => ({ toSpeechWav: mocks.toSpeechWav }));
@@ -43,12 +57,17 @@ vi.mock("../attachments/upload", () => {
   class FakeUploader {
     private readonly record;
     private readonly done: Promise<{ id: string } | null>;
-    constructor(_client: unknown, file: File) {
+    constructor(
+      client: unknown,
+      file: File,
+      _prepare?: unknown,
+      mayGoTo?: (client: unknown) => boolean,
+    ) {
       let resolve: (blob: { id: string } | null) => void = () => undefined;
       this.done = new Promise((settle) => {
         resolve = settle;
       });
-      this.record = { file, cancelled: false, resolve };
+      this.record = { client, mayGoTo, file, cancelled: false, resolve };
       mocks.uploads.push(this.record);
     }
     start() {
@@ -65,8 +84,10 @@ vi.mock("../attachments/upload", () => {
 });
 
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
+import { type KeptHosts, setKeptHosts } from "@/lib/keptHost";
 import { resetLocalSpeechForTests } from "../localSpeech/store";
-import { MAX_DICTATION_BYTES } from "./dictationStore";
+import { DictationButton } from "./DictationButton";
+import { MAX_DICTATION_BYTES, resetHostDictationForTests } from "./dictationStore";
 import {
   type DictationCallbacks,
   FINAL_DATA_MS,
@@ -146,9 +167,12 @@ beforeEach(() => {
   mocks.request.mockResolvedValue({ type: "ack" });
   mocks.toSpeechWav.mockReset();
   mocks.uploads.length = 0;
+  mocks.front = null;
 });
 
 afterEach(() => {
+  cleanup();
+  resetHostDictationForTests();
   resetLocalSpeechForTests();
   delete (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
 });
@@ -223,6 +247,7 @@ describe("dictation on a host without destination checks", () => {
       await ready();
       const failure = out.onFailure.mock.calls[0]?.[0];
       expect(failure?.message).toContain("dictation service");
+      expect(failure?.conflict).toBe(true);
       expect(failure?.recording).toBeInstanceOf(Blob);
       const again = callbacks();
       retryTranscription(failure.recording, again);
@@ -231,6 +256,48 @@ describe("dictation on a host without destination checks", () => {
       expect(mocks.uploads).toHaveLength(0);
     },
   );
+
+  it("keeps an older host's audio through Voice settings and retries at the original address", async () => {
+    resetHostDictationForTests({
+      loaded: true,
+      settings: { generator_id: id, model: "speech", language: "en" },
+    });
+    const onChange = vi.fn();
+    const composer = () =>
+      render(
+        createElement(DictationButton, {
+          scope: "host/a",
+          disabled: false,
+          active: true,
+          target: { current: document.createElement("textarea") },
+          onChange,
+        }),
+      );
+    const view = composer();
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    await act(ready);
+    const original = address;
+    address = "https://another.example";
+    fireEvent.click(screen.getByRole("button", { name: "Stop and transcribe" }));
+    await act(ready);
+    expect(mocks.uploads).toHaveLength(0);
+    const action = mocks.toast.mock.calls.at(-1)?.[0].action;
+    expect(action?.label).toBe("Voice settings");
+    act(() => action?.onClick());
+    expect(mocks.navigate).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "/settings/voice" }),
+    );
+    view.unmount();
+    address = original;
+    composer();
+    fireEvent.click(screen.getByRole("button", { name: "Send the recording again" }));
+    await act(ready);
+    expect(mocks.uploads).toHaveLength(1);
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    mocks.uploads[0]?.resolve({ id: "audio" });
+    await act(ready);
+    expect(onChange).toHaveBeenCalledWith("heard");
+  });
 
   it("checks again after a slow upload and discards the host copy if the address changed", async () => {
     const out = callbacks();
@@ -243,6 +310,7 @@ describe("dictation on a host without destination checks", () => {
     await ready();
     expect(mocks.request).toHaveBeenCalledWith({ type: "discard_recording", blob: "audio" });
     expect(out.onFailure.mock.calls[0]?.[0].recording).toBeInstanceOf(Blob);
+    expect(out.onFailure.mock.calls[0]?.[0].conflict).toBe(true);
     expect(out.onText).not.toHaveBeenCalled();
   });
 });
@@ -468,6 +536,31 @@ describe("a recording the host transcribes", () => {
       { timeoutMs: 130_000 },
     );
     expect(out.onText).toHaveBeenCalledWith("ship it");
+  });
+
+  it("sends a recording to the computer it was made on, whichever is in front by its end", async () => {
+    let answering = "paired:a";
+    setKeptHosts({ ofClient: () => answering } as unknown as KeptHosts);
+    mocks.request.mockResolvedValue({ type: "transcription", text: "for the first" });
+    const out = callbacks();
+    const session = startDictation("host", "en", out);
+    await settle();
+    const other = vi.fn(async (_body: { type: string }) => ({ type: "ack" }));
+    mocks.front = { request: other, keepsSpeechLocal: true, hasSpeechStatus: true };
+    session.finish();
+    await settle();
+    const [upload] = mocks.uploads;
+    expect(upload?.client).not.toBe(mocks.front);
+    // Nor to one that took over its address meanwhile.
+    expect(upload?.mayGoTo?.(upload.client)).toBe(true);
+    answering = "paired:b";
+    expect(upload?.mayGoTo?.(upload.client)).toBe(false);
+    answering = "paired:a";
+    upload?.resolve({ id: "blob-recording" });
+    await settle();
+    expect(other.mock.calls.map(([body]) => body.type)).not.toContain("transcribe_audio");
+    expect(out.onText).toHaveBeenCalledWith("for the first");
+    setKeptHosts(null);
   });
 
   it("keeps a recording the host failed to transcribe, and Try again sends the same audio", async () => {

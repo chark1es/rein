@@ -168,6 +168,7 @@ impl Fork {
             branch: target.branch.clone(),
             push_remote: Some(target.remote.clone()),
             push_url: Some(target.url.clone()),
+            fetch_url: target.fetch_url.clone(),
             base_repo: Some(base.clone()),
         }
     }

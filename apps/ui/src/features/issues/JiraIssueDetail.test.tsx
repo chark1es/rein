@@ -15,6 +15,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { forgetIssueEdits } from "./issueEdits";
 import { JiraIssueDetail } from "./JiraIssueDetail";
 import { JiraApi, jiraIssueRow } from "./jira";
+import type { IssueRow } from "./store";
 
 await ensureNamespaces(["issues", "thread"]);
 
@@ -93,6 +94,8 @@ function show(
     answered?: Promise<void>;
     /** Access is withdrawn after the first page of comments. */
     refuseMore?: boolean;
+    /** The row it is opened from, where that is not the issue's own. */
+    row?: IssueRow;
   } = {},
 ) {
   const requests: ClientRequest[] = [];
@@ -131,7 +134,7 @@ function show(
   render(
     <JiraIssueDetail
       host={options.host ?? "host_1"}
-      row={jiraIssueRow("jira_1", shown.summary)}
+      row={options.row ?? jiraIssueRow("jira_1", shown.summary)}
       capabilities={capabilities}
       threadId={null}
       linked={false}
@@ -147,6 +150,7 @@ function show(
         (request): request is Extract<ClientRequest, { type: "jira_comment_issue" }> =>
           request.type === "jira_comment_issue",
       ),
+    reads: () => requests.filter((request) => request.type === "jira_get_issue").length,
     updates: () => requests.filter((request) => request.type === "jira_update_issue"),
   };
 }
@@ -172,6 +176,27 @@ it("keeps nothing of an issue whose next comments are refused", async () => {
   expect(screen.queryByText("It burns.")).toBeNull();
   // It is said once, in the issue's place.
   expect(toast).not.toHaveBeenCalled();
+});
+
+it("shows no issue of another site under this row's number", async () => {
+  const other = issue(false);
+  other.summary.site = "https://other.atlassian.net";
+  other.description = "Not yours.";
+  const row = jiraIssueRow("jira_1", issue(false).summary);
+  show(other, { row });
+  expect((await screen.findByRole("alert")).textContent).toContain("another Jira site");
+  expect(screen.queryByText("Not yours.")).toBeNull();
+  expect(screen.queryByLabelText("New comment")).toBeNull();
+});
+
+it("reads the issue again when nobody knows whether a comment was posted", async () => {
+  const sent = show(issue(true), { fail: "The connection to Jira was lost" });
+  await write("Secret");
+  fireEvent.click(screen.getByRole("radio", { name: "Internal" }));
+  const before = sent.reads();
+  fireEvent.click(await screen.findByRole("button", { name: "Add internal note" }));
+  await waitFor(() => expect(sent.reads()).toBe(before + 1));
+  expect(sent.comments()).toHaveLength(1);
 });
 
 describe("Jira Service Management comments", () => {

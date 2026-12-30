@@ -28,7 +28,7 @@ export type SideDrafts<T> = {
   /** Every entry whose key starts with `parts`: the rest of its key, and its value. */
   list: (parts: readonly string[]) => { rest: string[]; value: T }[];
   /** Every entry of this device, with the whole of its key. */
-  all: () => { parts: string[]; value: T }[];
+  all: () => { parts: string[]; value: T; updatedAt: number }[];
   /** Told the whole key of each entry that changed. */
   subscribe: (listener: (parts: string[]) => void) => () => void;
   /** Writes what is waiting. */
@@ -150,6 +150,15 @@ export function createSideDrafts<T>(
       if (!entry) continue;
       const raw = JSON.stringify(entry);
       try {
+        // Refused for a while, it may not be the latest any more: another window's
+        // later words stay, as with a thread's draft.
+        const there = parseEntry(storage.getItem(key));
+        if (there && there.updatedAt > entry.updatedAt) {
+          pending.delete(key);
+          entries.set(key, there);
+          changed(key);
+          continue;
+        }
         try {
           storage.setItem(key, raw);
         } catch (error) {
@@ -224,7 +233,11 @@ export function createSideDrafts<T>(
     },
     all() {
       load();
-      return [...entries].map(([key, { value }]) => ({ parts: partsOf(key), value }));
+      return [...entries].map(([key, { value, updatedAt }]) => ({
+        parts: partsOf(key),
+        value,
+        updatedAt,
+      }));
     },
     subscribe(listener) {
       listeners.add(listener);

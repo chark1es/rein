@@ -25,7 +25,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 vi.mock("@/lib/platform/openExternal", () => ({ openExternalUrl }));
 
-import { clearCommitDraft, OPEN_PR_TIMEOUT_MS } from "@/features/git-actions/store";
+import { clearCommitDraft, gitThreadKey, OPEN_PR_TIMEOUT_MS } from "@/features/git-actions/store";
 import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 import { formDrafts } from "@/lib/sideDrafts";
 
@@ -52,6 +52,9 @@ const THREAD = {
   workspace_path: "/work/widget",
   branch: "feature/widget",
 } as unknown as ThreadSummary;
+
+/** Where a thread's commit draft is kept. */
+const draftOf = (id: string) => gitThreadKey({ ...THREAD, thread_id: id });
 
 const REPO = {
   forge: "github",
@@ -80,8 +83,8 @@ describe("GitActionsDialog", () => {
   beforeEach(() => {
     request.mockReset();
     pushToast.mockReset();
-    clearCommitDraft("th_1");
-    clearCommitDraft("th_2");
+    clearCommitDraft(draftOf("th_1"));
+    clearCommitDraft(draftOf("th_2"));
   });
 
   afterEach(cleanup);
@@ -594,7 +597,7 @@ describe("what the panel sends is what it shows", () => {
   beforeEach(() => {
     request.mockReset();
     pushToast.mockReset();
-    clearCommitDraft("th_1");
+    clearCommitDraft(draftOf("th_1"));
     now = AT;
     push.mockReset().mockImplementation(() => ({ status: now }));
     respond((body) => {

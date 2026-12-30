@@ -32,6 +32,7 @@ import {
   useKeybindingsVersion,
 } from "@/lib/keybindings";
 import { getClient, useApp } from "@/lib/store/appStore";
+import { dropWithOwner, threadKey } from "@/lib/store/pageOwner";
 import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { takeTerminalAttaches, useQueuedTerminalCount } from "./attachQueue";
@@ -72,8 +73,9 @@ type Tab = {
 
 const NEW_TAB = { name: null, shell: null, spawned: null, osc: null, failure: null } as const;
 
-/** The terminal each thread's panel showed last, to come back to. */
+/** The terminal each thread's panel showed last, to come back to; by {@link threadKey}. */
 const lastShown = new Map<string, string>();
+dropWithOwner(lastShown);
 
 /** How long the daemon may take to say which terminals a thread has. */
 const LIST_TIMEOUT_MS = 5_000;
@@ -206,7 +208,7 @@ export function TerminalPanel({
         added.push({ ...NEW_TAB, key: `tab-${nextKey.current}` });
       }
       setTabs((current) => [...added, ...current]);
-      const shown = lastShown.get(threadId);
+      const shown = lastShown.get(threadKey(threadId));
       const active = added.find((tab) => tab.terminal === shown) ?? added.at(-1);
       if (open.length === 0 && active) setActiveKey(active.key);
       setListed(true);
@@ -258,7 +260,7 @@ export function TerminalPanel({
   const activeTerminal = activeTab?.terminal;
   const activeUnseen = activeTab?.unseen ?? false;
   useEffect(() => {
-    if (activeTerminal) lastShown.set(threadId, activeTerminal);
+    if (activeTerminal) lastShown.set(threadKey(threadId), activeTerminal);
     if (!activeUnseen) return;
     setTabs((current) =>
       current.map((tab) => (tab.terminal === activeTerminal ? { ...tab, unseen: false } : tab)),

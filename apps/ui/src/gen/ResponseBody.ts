@@ -96,6 +96,7 @@ import type { JiraIssueSummary } from "./JiraIssueSummary";
 import type { JiraIssueType } from "./JiraIssueType";
 import type { JiraProject } from "./JiraProject";
 import type { JiraProjectBinding } from "./JiraProjectBinding";
+import type { JiraProjectChoice } from "./JiraProjectChoice";
 import type { JournalSpace } from "./JournalSpace";
 import type { LimitsReport } from "./LimitsReport";
 import type { LinearAccount } from "./LinearAccount";
@@ -104,6 +105,7 @@ import type { LinearIssueComment } from "./LinearIssueComment";
 import type { LinearIssueSummary } from "./LinearIssueSummary";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LinearTeam } from "./LinearTeam";
+import type { LinearTeamChoice } from "./LinearTeamChoice";
 import type { LocalServersView } from "./LocalServersView";
 import type { LocalSpeechView } from "./LocalSpeechView";
 import type { MachineAppearance } from "./MachineAppearance";
@@ -548,6 +550,11 @@ host_load?: HostLoad,
  */
 thread_groups?: boolean, 
 /**
+ * Whether `UngroupThreads` reads `thread_ids`. An older daemon omits it
+ * and would take out the whole group up to the cutoff.
+ */
+ungroup_members?: boolean, 
+/**
  * This computer's Labs switch. Absent on older daemons.
  */
 thread_moves?: boolean, 
@@ -663,6 +670,10 @@ terminal_paste_ack?: boolean,
  * The client can request folder badges and Git invalidations separately.
  */
 workspace_updates?: boolean, 
+/**
+ * Working file diffs include the etag of the bytes read.
+ */
+diff_etags?: boolean, 
 /**
  * Message identities, progressive file lists and branch pages (ADR-314).
  */
@@ -1360,7 +1371,11 @@ next_cursor: string | null,
 /**
  * The local checkout does not own the project, so writes are off.
  */
-read_only: boolean, } | { "type": "linear_issue", 
+read_only: boolean, 
+/**
+ * The account and team this page was read from. Absent from an older daemon.
+ */
+from?: LinearTeamChoice, } | { "type": "linear_issue", 
 /**
  * Detail.
  */
@@ -1408,7 +1423,11 @@ next_cursor: string | null,
 /**
  * The project is no longer on this computer, so writes are off.
  */
-read_only: boolean, } | { "type": "jira_issue", 
+read_only: boolean, 
+/**
+ * The account and project this page was read from. Absent from an older daemon.
+ */
+from?: JiraProjectChoice, } | { "type": "jira_issue", 
 /**
  * Detail.
  */

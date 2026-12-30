@@ -9,6 +9,7 @@ import { openMoveThread, useThreadExtras } from "@/features/threads/extras";
 import type { GitThreadStatus, MissingWorktree, ThreadSummary } from "@/gen";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { useApp } from "@/lib/store/appStore";
+import { threadKey } from "@/lib/store/pageOwner";
 import {
   noteRestore,
   noteWorktreeStatus,
@@ -56,10 +57,11 @@ export function MissingWorktreeBar({
   useEffect(() => {
     if (!read) return;
     let current = true;
+    const key = threadKey(threadId);
     git
       .status(threadId)
       .then((status) => {
-        if (current) noteWorktreeStatus(threadId, status);
+        if (current) noteWorktreeStatus(threadId, status, key);
       })
       .catch(() => {
         // Offline, or not a repository: there is nothing to say about it here.
@@ -81,19 +83,20 @@ export function MissingWorktreeBar({
   /** Runs one way on, and brings the strip up to date with what it left. */
   async function attemptTo(run: () => Promise<GitThreadStatus>) {
     if (restoreAttempt(threadId)?.restoring) return;
-    noteRestore(threadId, { restoring: true, error: null });
+    const key = threadKey(threadId);
+    noteRestore(threadId, { restoring: true, error: null }, key);
     let failure: string | null = null;
     try {
       const status = await run();
-      noteWorktreeStatus(threadId, status);
+      noteWorktreeStatus(threadId, status, key);
     } catch (cause) {
       failure = describeError(cause);
-      noteRestore(threadId, { restoring: true, error: failure });
+      noteRestore(threadId, { restoring: true, error: failure }, key);
       // What stopped it may have changed what the strip offers.
       const status = await git.status(threadId).catch(() => null);
-      if (status) noteWorktreeStatus(threadId, status);
+      if (status) noteWorktreeStatus(threadId, status, key);
     } finally {
-      noteRestore(threadId, failure === null ? null : { restoring: false, error: failure });
+      noteRestore(threadId, failure === null ? null : { restoring: false, error: failure }, key);
     }
   }
 

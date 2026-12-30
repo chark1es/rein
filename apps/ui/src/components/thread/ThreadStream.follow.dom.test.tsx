@@ -216,6 +216,57 @@ describe("ThreadStream leaves the end on the reader's intent", () => {
     expect(virtual.cancelScroll).toHaveBeenCalled();
   });
 
+  it("lets a trackpad's small steps add up while a reply streams", () => {
+    const { scroller, column, rerender } = mount();
+    let text = "Hello";
+    for (const top of [4_496, 4_492, 4_488]) {
+      fireEvent.wheel(scroller, { deltaY: -4 });
+      layout(scroller, { top });
+      fireEvent.scroll(scroller);
+      // The next token, between two steps.
+      text += ", and more";
+      rerender(stream(text));
+      resized(column);
+      runFrames();
+      expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+    }
+    expect(virtual.scrollToEnd).not.toHaveBeenCalled();
+    // Back down, step by step: near the end counts again.
+    layout(scroller, { top: 4_494 });
+    fireEvent.scroll(scroller);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+  });
+
+  it.each([
+    ["a row above was measured taller", { top: 4_596, height: 5_100 }],
+    ["content under the reader shrank", { top: 4_494, height: 4_994 }],
+  ])("does not follow again because %s", (_what, moved) => {
+    const { scroller } = mount();
+    fireEvent.wheel(scroller, { deltaY: -4 });
+    layout(scroller, { top: 4_496 });
+    fireEvent.scroll(scroller);
+    layout(scroller, moved);
+    fireEvent.scroll(scroller);
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+  });
+
+  it("goes on following when content shrank a little under it", () => {
+    const { scroller, column } = mount();
+    layout(scroller, { top: 4_495, height: 4_995 });
+    fireEvent.scroll(scroller);
+    layout(scroller, { top: 4_495, height: 5_200 });
+    resized(column);
+    expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("follows again once nothing is left to scroll", () => {
+    const { scroller } = mount();
+    fireEvent.wheel(scroller, { deltaY: -40 });
+    layout(scroller, { top: 0, height: 500 });
+    fireEvent.scroll(scroller);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+  });
+
   it("leaves on an upward scroll it did not make (a scrollbar drag)", () => {
     const { scroller, column } = mount();
     // Past the mount's own pin settling.

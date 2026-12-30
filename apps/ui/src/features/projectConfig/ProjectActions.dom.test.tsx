@@ -95,11 +95,14 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
     getClient: () => client,
     // One computer, in front: Settings reaches it through the scope (ADR-159).
     clientFor: () => client,
+    clientMachineKey: () => "local",
+    frontMachine: () => "local",
     connectedMachines: () => ["local"],
     sliceFor: () => ({
       connection: { status: connection },
       localHostId: "host_1",
       daemonMachineId: null,
+      threads: {},
     }),
     useApp: <T,>(selector: (state: unknown) => T) =>
       selector({

@@ -21,8 +21,8 @@ use serde::de::DeserializeOwned;
 
 use super::*;
 use crate::provider_switch::SwitchRequest;
-use crate::threads::RemoteApprovalCue;
 use crate::threads::agent_delivery::{Written, attribution, without_attribution};
+use crate::threads::{MAX_GROUP_THREADS, RemoteApprovalCue};
 
 #[cfg(test)]
 mod tests;
@@ -41,8 +41,6 @@ pub(super) const NAMES: &[&str] = &[
     "thread_configure",
 ];
 
-/// The most threads one group change names.
-const MAX_GROUP_THREADS: usize = 50;
 /// The most queued messages one `thread_queue` call lists.
 const QUEUE_ROWS: usize = 20;
 /// The characters of each message in a queue listing.

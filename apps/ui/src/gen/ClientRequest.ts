@@ -627,7 +627,13 @@ group_id: string,
  * join time it saw, so a thread that joined since stays. Absent:
  * every thread here leaves.
  */
-joined_before?: string, } | { "type": "pin_group_member", 
+joined_before?: string, 
+/**
+ * Only these threads leave, while they are in this group and joined it
+ * no later than `joined_before`. Needs `hello.ungroup_members`: an
+ * older daemon ignores it and takes out every thread up to the cutoff.
+ */
+thread_ids?: Array<ThreadId>, } | { "type": "pin_group_member", 
 /**
  * Thread to pin or unpin.
  */
@@ -1498,7 +1504,12 @@ device_id: DeviceId,
 /**
  * `true` admits the device, `false` revokes it.
  */
-confirm: boolean, } | { "type": "get_network_access" } | { "type": "get_relay_status" } | { "type": "start_connect_sign_in", 
+confirm: boolean, 
+/**
+ * The confirmation that was on screen. The decision is refused with
+ * `conflict` once the device is pending with another key.
+ */
+confirmation_id?: string, } | { "type": "get_network_access" } | { "type": "get_relay_status" } | { "type": "start_connect_sign_in", 
 /**
  * rein-connect base URL.
  */

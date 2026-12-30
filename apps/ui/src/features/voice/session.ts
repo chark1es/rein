@@ -1,7 +1,7 @@
 import type { ProtoError } from "@/gen";
 import { clientProto, clientSource, toProtoError } from "@/lib/client/errors";
+import { clientOwner } from "@/lib/keptHost";
 import { getClient } from "@/lib/store/appStore";
-
 import { AttachmentUploader, describeUploadFailure } from "../attachments/upload";
 import { getLocalSpeech } from "../localSpeech/store";
 import { toSpeechWav } from "../localSpeech/wav";
@@ -375,16 +375,33 @@ async function stillChosen(
       return !out.over;
     }
     const { message, hint } = clientProto("conflict", "dictationDestinationChanged");
-    out.fail({ kind: "host", message, hint, recording });
+    out.fail({ kind: "host", message, hint, recording, conflict: true });
   } catch (error) {
-    const { message, hint } = toProtoError(error);
-    out.fail({ kind: "host", message, hint: hint ?? null, recording });
+    const { code, message, hint } = toProtoError(error);
+    out.fail({
+      kind: "host",
+      message,
+      hint: hint ?? null,
+      recording,
+      conflict: code === "conflict",
+    });
   }
   return false;
 }
 
-/** Uploads `recording` and asks the host to transcribe it. */
+/** The computer a recording is for: its connection, and who answered there at the press. */
+type For = { client: Host; owner: string | null };
+const forFront = (): For => {
+  const client = getClient();
+  return { client, owner: clientOwner(client) };
+};
+
+/**
+ * Uploads `recording` and asks the host to transcribe it: the one it was made for, also
+ * when another computer is in front by now, or answers at the same address.
+ */
 async function transcribeOnHost(
+  { client, owner }: For,
   recording: Blob,
   path: string | null,
   out: ReturnType<typeof guard>,
@@ -400,7 +417,6 @@ async function transcribeOnHost(
     out.fail({ kind: "tooLarge" });
     return;
   }
-  const client = getClient();
   const before = olderRecordings.get(recording);
   if (!before && localOnly()) localRecordings.add(recording);
   const local = localRecordings.has(recording);
@@ -430,7 +446,12 @@ async function transcribeOnHost(
   const type = audio.type || "audio/webm";
   const extension = ["wav", "mp4", "ogg"].find((candidate) => type.includes(candidate)) ?? "webm";
   const file = new File([audio], `dictation.${extension}`, { type });
-  const uploader = new AttachmentUploader(client, file);
+  const uploader = new AttachmentUploader(
+    client,
+    file,
+    null,
+    (to) => owner === null || clientOwner(to) === owner,
+  );
   onUploader(uploader);
   try {
     const blob = await uploader.start();
@@ -498,7 +519,7 @@ export function retryTranscription(
 ): DictationSession {
   const out = guard(callbacks);
   const upload: { current: AttachmentUploader | null } = { current: null };
-  void transcribeOnHost(recording, path, out, (started) => {
+  void transcribeOnHost(forFront(), recording, path, out, (started) => {
     upload.current = started;
   });
   return {
@@ -541,6 +562,7 @@ export function prepareHostDictation() {
 
 function startHostSession(callbacks: DictationCallbacks, path: string | null): DictationSession {
   const out = guard(callbacks);
+  const target = forFront();
   let local = localOnly();
   let epoch: string | undefined;
   let before: OlderChoice | undefined;
@@ -577,7 +599,7 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
       out.fail({ kind: "disconnected", recording });
       return Promise.resolve();
     }
-    return transcribeOnHost(recording, path, out, (started) => {
+    return transcribeOnHost(target, recording, path, out, (started) => {
       uploader = started;
     });
   };
@@ -616,7 +638,7 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
   };
 
   void (async () => {
-    const client = getClient();
+    const { client } = target;
     try {
       if (client.keepsSpeechLocal) {
         // Consume a recent read once, before opening the microphone.

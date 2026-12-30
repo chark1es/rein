@@ -2,11 +2,12 @@
 
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { forgetTurnDiffs } from "@/features/changes/diffCache";
-import type { ClientRequest, FsTurnChanges, ThreadSummary } from "@/gen";
+import { forgetTurnDiffs, rememberTurnDiff, turnDiffKey } from "@/features/changes/diffCache";
+import type { ClientRequest, FsDiff, FsTurnChanges, ThreadSummary } from "@/gen";
 import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 import { ensureNamespaces } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
+import { pageOwner } from "@/lib/store/pageOwner";
 import { type DiffsWanted, REFRESH_MS, usePanelChanges } from "./usePanelChanges";
 
 await ensureNamespaces(["thread"]);
@@ -23,6 +24,10 @@ const mock = vi.hoisted(() => ({
   hold: null as Promise<void> | null,
   /** Holds the next list's answer, which says what was so when it was asked for. */
   holdList: null as Promise<void> | null,
+  /** Whether the daemon says which version a diff was made from (`hello.diff_etags`). */
+  named: false,
+  /** What the next lists say, while the files are another version already. */
+  listed: null as Record<string, string> | null,
   /** Makes the next requests of this type fail. */
   fail: null as string | null,
   ready: new Set<() => void>(),
@@ -47,7 +52,7 @@ function changes(): FsTurnChanges {
   return {
     thread_id: "th_1",
     turn_id: "turn_a",
-    files: Object.entries(mock.etags).map(([path, etag]) => ({
+    files: Object.entries(mock.listed ?? mock.etags).map(([path, etag]) => ({
       path,
       added: 1,
       removed: 0,
@@ -62,6 +67,9 @@ function changes(): FsTurnChanges {
 
 vi.mock("@/lib/store/appStore", () => {
   const client = {
+    get diffEtagsSupported() {
+      return mock.named;
+    },
     request: async (request: ClientRequest) => {
       mock.seen.push({
         type: request.type,
@@ -81,6 +89,7 @@ vi.mock("@/lib/store/appStore", () => {
         return { type: "fs_written", result: { path, conflict: null } };
       }
       const after = `${path} at ${mock.etags[path]}\n`;
+      const name = mock.named ? { after_etag: mock.etags[path] } : {};
       await mock.hold;
       return {
         type: "fs_diff",
@@ -93,6 +102,7 @@ vi.mock("@/lib/store/appStore", () => {
           binary: false,
           too_large: false,
           note: null,
+          ...name,
         },
       };
     },
@@ -131,6 +141,8 @@ beforeEach(() => {
   mock.hold = null;
   mock.holdList = null;
   mock.fail = null;
+  mock.named = false;
+  mock.listed = null;
   Object.assign(turn(), { items: [], status: "completed", changes: null });
 });
 
@@ -525,5 +537,74 @@ describe("a list that is behind", () => {
     });
     expect(result.current.error).toBeNull();
     expect(result.current.changes?.files).toHaveLength(3);
+  });
+});
+
+describe("Revert with a daemon that names the version of a diff", () => {
+  const file = (etag: string) => ({ path: "b.ts", before_etag: "x", after_etag: etag });
+  const cached = (name: { after_etag?: string }) => {
+    const key = turnDiffKey(pageOwner("A"), thread, "turn_a", file("1"));
+    const diff = { path: "b.ts", before: "", after: "b.ts at 2\n", binary: false, ...name };
+    rememberTurnDiff(key, { ...diff, too_large: false } as FsDiff, false);
+  };
+
+  it.each([
+    ["names another version", { after_etag: "2" }],
+    ["names none", {}],
+  ])("shows a kept diff that %s, and does not revert by it", async (_what, name) => {
+    mock.named = true;
+    // The change card read the file while it was another version, under the list's.
+    cached(name);
+    mock.fail = "fs_diff";
+    const { result } = renderHook(() => usePanelChanges(thread, "all"));
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n"));
+    await waitFor(() => expect(result.current.diffsLoading).toBe(false));
+    expect([...result.current.moved]).toEqual(["b.ts"]);
+    expect(result.current.planRevert("b.ts")).toBeNull();
+    expect(result.current.planRevert()?.files.map(({ path }) => path)).toEqual(["a.ts", "c.ts"]);
+    // The daemon answers with the version that is listed: that one may be reverted.
+    mock.fail = null;
+    act(() => {
+      for (const listener of mock.ready) listener();
+    });
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 1\n"));
+    expect(result.current.planRevert("b.ts")?.files[0]?.after_etag).toBe("1");
+  });
+
+  it("holds a file that moved between its list and its diff, and reads both again", async () => {
+    mock.named = true;
+    mock.listed = { ...mock.etags };
+    mock.etags["b.ts"] = "2";
+    const { result } = renderHook(() => usePanelChanges(thread, "all"));
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n"));
+    expect(result.current.planRevert("b.ts")).toBeNull();
+    mock.listed = null;
+    await waitFor(() => expect(result.current.moved.size).toBe(0), { timeout: REFRESH_MS * 3 });
+    expect(result.current.planRevert("b.ts")?.files[0]?.after_etag).toBe("2");
+  });
+
+  it("asks once for a list that goes on naming another version", async () => {
+    mock.named = true;
+    mock.listed = { ...mock.etags };
+    mock.etags["b.ts"] = "2";
+    vi.useFakeTimers();
+    const { result } = renderHook(() => usePanelChanges(thread, "all"));
+    // Step by step: an effect that starts the next wait runs between two of them.
+    for (let step = 0; step < 10; step += 1) {
+      await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS));
+    }
+    expect(result.current.moved.has("b.ts")).toBe(true);
+    expect(listRequests()).toBe(2);
+  });
+
+  it("needs no second read after the turn, for a diff that is of the listed version", async () => {
+    mock.named = true;
+    turn().status = "running";
+    const { rerender } = await shown();
+    turn().status = "completed";
+    rerender({});
+    await waitFor(() => expect(listRequests()).toBe(1));
+    await settle();
+    expect(diffRequests()).toEqual([]);
   });
 });

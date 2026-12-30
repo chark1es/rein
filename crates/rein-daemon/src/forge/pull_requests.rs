@@ -291,6 +291,7 @@ impl ForgeService {
                     branch: branch.clone(),
                     push_remote: Some(target.remote),
                     push_url: Some(target.url),
+                    fetch_url: target.fetch_url.clone(),
                     base_repo: None,
                 },
                 branch,

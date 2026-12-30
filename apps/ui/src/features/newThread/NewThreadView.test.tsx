@@ -2078,6 +2078,39 @@ describe("NewThreadView drafts", () => {
     expect(mock.discarded.map((entry) => entry.key)).toEqual([startedTray]);
   });
 
+  it("starts on the computer that comes to the front while a start still waits for another", async () => {
+    let finish: (ok: boolean) => void = () => undefined;
+    mock.createThread.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    fireEvent.change(textarea(), { target: { value: "for the first" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Starting…" })).toBeTruthy();
+
+    mock.state.hosts = { host_b: host("host_b", "nova") };
+    mock.state.localHostId = "host_b";
+    view.rerender(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    fireEvent.change(textarea(), { target: { value: "for the second" } });
+    const start = screen.getByRole<HTMLButtonElement>("button", { name: "Start" });
+    await waitFor(() => expect(start.disabled).toBe(false));
+
+    // The first one's start ends: nothing of it is this box's.
+    await act(async () => finish(true));
+    expect(textarea().value).toBe("for the second");
+    fireEvent.click(start);
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(2));
+    expect(mock.createThread.mock.calls[1]?.[0]).toMatchObject({ host: "host_b" });
+  });
+
   it("takes only the files it sent out of the draft, keeping ones added while it ran", async () => {
     let finish: (ok: boolean) => void = () => undefined;
     mock.createThread.mockImplementation(

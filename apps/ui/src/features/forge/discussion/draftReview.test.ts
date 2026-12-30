@@ -145,6 +145,41 @@ describe("a started review", () => {
     expect(other?.current.review.summary).toBe("Of another pull request");
   });
 
+  it("goes beside what another window saved while storage refused it", () => {
+    const pull = prKey(github, 7);
+    const mine = renderHook(() => useDraftReview(pull, "acct_1")).result;
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    act(() => mine.current.setSummary("Refused at first"));
+    expect(mine.current.review.summary).toBe("Refused at first");
+    full.mockRestore();
+    // The other window's event has not come yet.
+    const theirs = JSON.stringify(["acct_1", prKey(github, 8)]);
+    const saved = { at: 5, summary: "Of the other window", comments: [] };
+    window.localStorage.setItem(REVIEWS_KEY, JSON.stringify({ [theirs]: saved }));
+    // Asked before the page goes, which is a try as well.
+    window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+    const stored = parseReviews(window.localStorage.getItem(REVIEWS_KEY));
+    expect(
+      Object.values(stored)
+        .map(({ summary }) => summary)
+        .sort(),
+    ).toEqual(["Of the other window", "Refused at first"]);
+  });
+
+  it("of an account that left goes once storage can be read, when it could not then", () => {
+    const { result } = renderHook(() => useDraftReview(prKey(github, 7), "acct_1"));
+    act(() => result.current.setSummary("Theirs"));
+    const busy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("the disk is busy");
+    });
+    act(() => forgetReviews("acct_1"));
+    busy.mockRestore();
+    window.dispatchEvent(new Event("pagehide"));
+    expect(window.localStorage.getItem(REVIEWS_KEY)).toBe("{}");
+  });
+
   it("from before that shows no words until somebody says whose it is", () => {
     const pull = prKey(github, 7);
     const old = { at: 1, summary: "Old words", comments: [drafted] };

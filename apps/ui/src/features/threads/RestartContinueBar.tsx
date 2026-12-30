@@ -114,21 +114,20 @@ function InterruptedQuestion({
     // Noted before it goes: the thread can say that it was taken ahead of the answer,
     // and the words that went must not come back to the composer then. Any hidden
     // under a single selection still do.
-    if (saved && !dismiss) {
-      approvalDrafts.write(key, {
-        ...saved,
-        left: true,
-        carried: { answers: answers.map(([, text]) => text.trim()), feedback: "" },
-      });
-    }
+    const carried = { answers: answers.map(([, text]) => text.trim()), feedback: "" };
+    if (saved && !dismiss) approvalDrafts.write(key, { ...saved, left: true, carried });
     const answer = await answerInterruptedQuestion(threadId, turnId, approval.approvalId, answers);
     if (answer === "accepted") setTaken(true);
-    // Another device was first, perhaps: these words went nowhere and are the person's. What
-    // an earlier try noted stays, as that one may have arrived.
+    // Another device was first, or an earlier try of this one: these words went nowhere and
+    // are the person's. What that try noted is noted again, as its words may have arrived.
     const now = answer === "refused" && !dismiss ? approvalDrafts.read(key) : null;
-    if (now?.left && !saved?.left) {
+    if (now && JSON.stringify(now.carried) === JSON.stringify(carried)) {
       const { left: _left, carried: _carried, ...open } = now;
-      approvalDrafts.write(key, open);
+      approvalDrafts.write(key, {
+        ...open,
+        ...(saved?.left ? { left: true } : {}),
+        ...(saved?.carried ? { carried: saved.carried } : {}),
+      });
     }
   };
   return (

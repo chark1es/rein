@@ -184,6 +184,30 @@ async fn wait_for_waits(
     );
 }
 
+#[tokio::test]
+async fn a_lost_mode_reply_keeps_background_work_only_within_the_next_prompts_cap() {
+    let (harness, injector) = FakeHarness::new()
+        .with_resumable_sessions()
+        .with_event_injector();
+    let (manager, _clock, thread_id, _workspace) = idle_session_manager(harness).await;
+    injector.emit(background(vec![agent_task("a1")], Vec::new()));
+    wait_for_waits(&manager, &thread_id, |waits, generation| {
+        waits.runs_waited_work(generation)
+    })
+    .await;
+    let handle = manager.inner.handle(&thread_id).await.unwrap();
+    let mut record = handle.lock().await;
+    record.session.set_access(SessionAccessMode {
+        mode: RuntimeMode::FullAccess,
+        uncertain: true,
+    });
+    assert_eq!(record.stale_session(None), StaleSession::KeptForWork);
+    assert!(matches!(
+        record.stale_session(Some(RuntimeMode::ApprovalRequired)),
+        StaleSession::Replace(_)
+    ));
+}
+
 /// What keeps the computer awake (ADR-262).
 #[tokio::test]
 async fn agents_work_while_a_turn_or_a_background_agent_runs_and_nobody_is_asked() {

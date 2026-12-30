@@ -38,7 +38,8 @@
     "leftOut": "El issue se creó, pero el gestor omitió algunas etiquetas o asignados",
     "targetChanged": "Ha cambiado el lugar donde este proyecto crea los issues, así que no se envió nada. Revisa el destino y vuelve a crear el issue.",
     "useTarget": "Usar {{target}}",
-    "checking": "Comprobando dónde crea los issues este proyecto…"
+    "checking": "Comprobando dónde crea los issues este proyecto…",
+    "unconfirmed": "No llegó ninguna respuesta, así que puede que este issue ya esté creado. Búscalo en el gestor antes de crearlo de nuevo."
   },
   "projects": {
     "label": "Proyectos",
@@ -101,7 +102,11 @@
     "sending": "Enviando…",
     "comment": "Comentar",
     "rejected": "El gestor no aceptó el cambio.",
-    "notReadYet": "Aún se está leyendo, así que no se envió nada. Inténtalo de nuevo en un momento."
+    "notReadYet": "Aún se está leyendo, así que no se envió nada. Inténtalo de nuevo en un momento.",
+    "unconfirmed": "Sin confirmar",
+    "lostAnswer": "No llegó ninguna respuesta, así que puede que el cambio se haya hecho. El issue se lee de nuevo: compruébalo antes de reintentarlo.",
+    "stillSending": "El mismo cambio aún se está enviando con otra cuenta. Espera a que termine.",
+    "commentsNotLoaded": "No se cargaron los siguientes comentarios."
   },
   "jira": {
     "readOnly": "Este proyecto de Jira no está asociado a ningún proyecto de aquí, así que sus issues son de solo lectura. Elígelo para un proyecto en Ajustes → Control de versiones e incidencias.",
@@ -120,6 +125,8 @@
       "public": "El cliente puede leerlo y quizá reciba un aviso."
     },
     "sendInternal": "Añadir nota interna",
-    "sendPublic": "Responder al cliente"
-  }
+    "sendPublic": "Responder al cliente",
+    "otherSite": "Esta cuenta respondió con un issue de otro sitio de Jira, así que no se muestra. Vuelve a leer la lista."
+  },
+  "movedListing": "Los issues de este proyecto vienen ahora de otro lugar. Vuelve a leer la lista."
 }

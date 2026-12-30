@@ -33,6 +33,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
 
 pub(super) async fn read(
     state: &crate::server::AppState,
+    account: &super::forge::Account,
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     let jira = &state.jira;
@@ -42,8 +43,8 @@ pub(super) async fn read(
             .await
             .map(|(projects, has_more)| ResponseBody::JiraProjects { projects, has_more })
             .map_err(into_proto),
-        ClientRequest::JiraListIssueTypes { project_id } => jira
-            .issue_types(&project_id)
+        ClientRequest::JiraListIssueTypes { .. } => jira
+            .issue_types(account.jira_binding()?)
             .await
             .map(|types| ResponseBody::JiraIssueTypes { types })
             .map_err(into_proto),
@@ -59,14 +60,20 @@ pub(super) async fn read(
                 .await
                 .iter()
                 .any(|p| p.id == project_id);
-            jira.list_issues(&project_id, filter, cursor.as_deref(), query.as_deref())
-                .await
-                .map(|page| ResponseBody::JiraIssues {
-                    issues: page.issues,
-                    next_cursor: page.next_cursor,
-                    read_only,
-                })
-                .map_err(into_proto)
+            jira.list_issues(
+                account.jira_binding()?,
+                filter,
+                cursor.as_deref(),
+                query.as_deref(),
+            )
+            .await
+            .map(|(from, page)| ResponseBody::JiraIssues {
+                from: Some(from),
+                issues: page.issues,
+                next_cursor: page.next_cursor,
+                read_only,
+            })
+            .map_err(into_proto)
         }
         ClientRequest::JiraGetIssue {
             account_id,

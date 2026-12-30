@@ -3,9 +3,11 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { McpApprovalAnnouncer, McpApprovalsAway } from "@/components/shell/McpApprovalNotice";
+import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { keepFocus } from "@/lib/focus";
 import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
+import { lastToast } from "@/test/toasts";
 import { foldMcpApproval, unfoldMcpApprovals } from "./approvals";
 import { McpApprovalCard } from "./McpApprovalCard";
 import {
@@ -176,6 +178,26 @@ describe("answers that fail", () => {
     refuse.get("b")?.();
     expect(await second).toBe(false);
     expect(queue()).toEqual(["a", "b", "c"]);
+  });
+
+  it("says the call stays blocked only when the computer said so", async () => {
+    const refused = respondMcpApproval("a", "approve");
+    refuse.get("a")?.();
+    await refused;
+    expect(lastToast()).toMatchObject({
+      variant: "error",
+      description: expect.stringContaining("The call stays blocked."),
+    });
+    setMcpRequesterForTests(() =>
+      Promise.reject(new ReinRequestError(clientProto("internal", "closed"))),
+    );
+    expect(await respondMcpApproval("b", "approve")).toBe(false);
+    expect(lastToast()).toMatchObject({
+      variant: "info",
+      title: "Your answer may not have arrived.",
+      description: "If the request is still here, answer it again.",
+    });
+    expect(queue()).toContain("b");
   });
 
   it("brings back nothing else that left the queue meanwhile", async () => {

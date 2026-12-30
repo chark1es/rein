@@ -314,6 +314,8 @@
     "connectionLost": "The connection dropped before the host transcribed it. Your recording is kept; press the microphone to send it again.",
     "kept": "Your recording is kept for 10 minutes; press the microphone to send it again.",
     "sendAgain": "Send the recording again",
+    "keptConflict": "Your recording is kept for 10 minutes. The microphone resends it. The trash button discards it and starts a new recording.",
+    "recordAgain": "Discard and record again",
     "notCleaned": "Added without cleanup",
     "notCleanedOffline": "The connection dropped before the cleanup model answered.",
     "muted": "The microphone is muted. Unmute it on the device or in the system settings, then try again.",

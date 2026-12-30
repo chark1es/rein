@@ -68,6 +68,7 @@ fn detect_repos(workspace: &Path, hosts: &ForgeHosts) -> Result<Vec<ForgeRemote>
 
 pub use artifacts::ArtifactRef;
 pub use issues::IssueFilterStore;
+pub(crate) use issues::IssuePageCursor;
 
 /// File holding public account metadata (never a token).
 pub const ACCOUNTS_FILE: &str = "forge-accounts.json";
@@ -266,7 +267,7 @@ fn forge_proto_error(error: ForgeError) -> ProtoError {
             "Check the daemon's network access and retry",
         ),
         ForgeError::Unanswered(_) => (
-            ProtoErrorCode::Internal,
+            ProtoErrorCode::DeliveryUnclear,
             "Look at it on the forge before you try again",
         ),
         ForgeError::Http { status, .. } if *status >= 500 => (
@@ -3972,6 +3973,11 @@ pub(crate) mod tests {
             message: "slow down".into(),
         });
         assert_eq!(error.into_proto().code, ProtoErrorCode::RateLimited);
+        let unanswered = ForgeServiceError::Forge(ForgeError::Unanswered("no reply".into()));
+        assert_eq!(
+            unanswered.into_proto().code,
+            ProtoErrorCode::DeliveryUnclear
+        );
     }
 
     #[tokio::test]

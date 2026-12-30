@@ -372,6 +372,7 @@
       "open": "Open thread"
     },
     "refused": {
+      "fetch": "A pull into {{branch}} would now fetch from {{url}}, which is not where it did when you looked, so rein stopped.",
       "branch": "This workspace is on {{now}} now, not on {{before}}, so rein stopped.",
       "detached": "This workspace has no branch checked out now, not {{before}}, so rein stopped.",
       "commit": "{{branch}} has another latest commit now than when you looked, so rein stopped.",
@@ -889,7 +890,8 @@
       "lifecycle": "Its saved history could not be read.",
       "queue": "Its queue of unsent messages could not be read.",
       "claims": "rein cannot tell which of its queued messages were delivered.",
-      "metadata": "Its settings or pending work could not be read."
+      "metadata": "Its settings or pending work could not be read.",
+      "supervisor": "The record of its work as a subagent could not be read. Its history can be read again, but that work stays on hold."
     },
     "holding": "Waiting with it: {{things}}.",
     "holds": {

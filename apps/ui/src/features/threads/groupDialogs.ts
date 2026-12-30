@@ -6,6 +6,7 @@
  * the shell mounts once.
  */
 import { useSyncExternalStore } from "react";
+import { type OfFront, ofFront, whileFront } from "@/lib/store/pageOwner";
 
 export type GroupDialog =
   | { kind: "assign"; ids: string[] }
@@ -13,11 +14,11 @@ export type GroupDialog =
   | { kind: "unpin"; groupId: string }
   | null;
 
-let open: GroupDialog = null;
+let open: OfFront<NonNullable<GroupDialog>> | null = null;
 const listeners = new Set<() => void>();
 
 function set(next: GroupDialog): void {
-  open = next;
+  open = next && ofFront(next);
   for (const listener of [...listeners]) listener();
 }
 
@@ -46,7 +47,7 @@ export function useGroupDialog(): GroupDialog {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    () => open,
-    () => open,
+    () => whileFront(open),
+    () => whileFront(open),
   );
 }

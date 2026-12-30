@@ -224,9 +224,10 @@ describe("the line at the end of the list", () => {
 
 describe("the dialog", () => {
   it("says what each one is, why it cannot be read, and what waits with it", async () => {
-    connect(2);
+    connect(3);
     computer("local", [
       saved("t_1", { queued: 2, children: 1, watches: 0 }),
+      saved("t_3", { reason: "supervisor", message: "In the computer's own words." }),
       saved("t_2", { title: " ", workspace_path: "/home/me/code/api", reason: "new_reason" }),
     ]);
     show();
@@ -238,6 +239,9 @@ describe("the dialog", () => {
     expect(first).toContain(
       "Waiting with it: 2 queued messages, 1 thread that belongs to it, and its worktree.",
     );
+    const child = (await row("Conversation t_3")).textContent ?? "";
+    expect(child).toContain("The record of its work as a subagent could not be read.");
+    expect(child).not.toContain("In the computer's own words.");
     // What the computer does not say is not made up, and a new reason is in its words.
     const second = (await row("Untitled conversation")).textContent ?? "";
     expect(second).toContain("The saved history of this thread could not be read.");

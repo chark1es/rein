@@ -89,7 +89,9 @@ impl GitHubClient {
                     | ForgePrActionKind::EnableAutoMerge
             )
         };
-        if now.actions.iter().any(merges) {
+        // A stack can use a method even while this layer is behind its
+        // temporary base and GitHub offers no immediate merge action.
+        if !now.merge_methods.is_empty() || now.actions.iter().any(merges) {
             let snapshot = self.snapshot(repo, number);
             let reviews = snapshot
                 .reviews
@@ -100,7 +102,7 @@ impl GitHubClient {
                 Some(Ok(_))
             ) {
                 now.actions.retain(|kind| !merges(kind));
-                now.merge_blocked = Some(ForgeMergeBlock::Reviews);
+                now.merge_blocked = Some(ForgeMergeBlock::Checking);
                 now.merge_methods.clear();
                 now.default_merge_method = None;
             }

@@ -299,7 +299,7 @@ impl ForgeService {
     /// Refuses a merge that would stop half way for a reason that shows now.
     ///
     /// A layer above the first one merges into another branch for now, so its
-    /// reviews and checks are judged only once its turn comes.
+    /// review coverage is required now but the verdict is judged at its turn.
     async fn check_layers(
         &self,
         account: &str,
@@ -316,7 +316,7 @@ impl ForgeService {
             } else {
                 match now.merge_blocked {
                     Some(ForgeMergeBlock::Draft) => "is a draft",
-                    Some(ForgeMergeBlock::Reviews) if now.merge_methods.is_empty() => {
+                    Some(ForgeMergeBlock::Checking) if now.merge_methods.is_empty() => {
                         "has reviews that could not all be read"
                     }
                     Some(ForgeMergeBlock::Conflicts) => "conflicts with the layer below it",

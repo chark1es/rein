@@ -172,6 +172,20 @@ async function send(request: MemoryRequest): Promise<ResponseBody> {
   return getClient().request({ type: "memory", request });
 }
 
+/** Grows as another computer comes to the front. */
+let computers = 0;
+
+/**
+ * {@link patchMemory} for what waits for an answer: it changes nothing once another
+ * computer is in front, whose threads can have the same ids.
+ */
+export function patchHere(): typeof patchMemory {
+  const from = computers;
+  return (patch) => {
+    if (from === computers) patchMemory(patch);
+  };
+}
+
 /** Sends one memory request to the computer in front. */
 export function sendMemoryRequest(request: MemoryRequest): Promise<ResponseBody> {
   return send(request);
@@ -206,20 +220,20 @@ export function setPending(key: string, value: boolean): void {
 }
 
 /** Puts a changed memory everywhere it is shown. */
-export function remember(memory: Memory): void {
+export function remember(memory: Memory, patch = patchMemory): void {
   const missing = { ...state.missing };
   delete missing[memory.id];
-  patchMemory({
+  patch({
     items: { ...state.items, [memory.id]: memory },
     memories: state.memories.map((entry) => (entry.id === memory.id ? memory : entry)),
     missing,
   });
 }
 
-export function forget(id: string): void {
+export function forget(id: string, patch = patchMemory): void {
   const items = { ...state.items };
   delete items[id];
-  patchMemory({
+  patch({
     items,
     memories: state.memories.filter((entry) => entry.id !== id),
     missing: { ...state.missing, [id]: true },
@@ -229,6 +243,7 @@ export function forget(id: string): void {
 // ----- settings ----------------------------------------------------------------
 
 export async function loadMemorySettings(): Promise<void> {
+  const patchMemory = patchHere();
   patchMemory({ settingsLoading: true, settingsError: null });
   try {
     const body = expectBody(await send({ type: "get_settings" }), "memory_settings");
@@ -309,12 +324,13 @@ export async function loadMemories(): Promise<void> {
 // ----- one memory ------------------------------------------------------------------
 
 export async function loadMemory(id: MemoryId): Promise<void> {
+  const patch = patchHere();
   try {
     const body = expectBody(await send({ type: "get", id }), "memory_item");
-    remember(body.memory);
+    remember(body.memory, patch);
   } catch (error) {
     const proto = toProtoError(error);
-    if (proto.code === "not_found") forget(id);
+    if (proto.code === "not_found") forget(id, patch);
     else throw proto;
   }
 }
@@ -322,6 +338,7 @@ export async function loadMemory(id: MemoryId): Promise<void> {
 // ----- threads ---------------------------------------------------------------------
 
 export async function loadThreadMemory(threadId: string): Promise<void> {
+  const patchMemory = patchHere();
   try {
     const body = expectBody(await send({ type: "thread", thread_id: threadId }), "memory_thread");
     const threadErrors = { ...state.threadErrors };
@@ -386,8 +403,11 @@ export function ensureMemoryEvents(): void {
   if (unsubscribe) return;
   attach(getClient());
   unsubscribeClient = onClientChange((client) => {
-    // A new daemon may not speak memory; its first handshake says.
-    patchMemory({ supported: null, settings: null, threads: {}, items: {}, listLoaded: false });
+    // A new daemon may not speak memory; its first handshake says. What was typed to
+    // search and filter by stays; everything a computer said goes.
+    computers += 1;
+    listToken += 1;
+    patchMemory({ ...initialState, view: state.view, query: state.query, filter: state.filter });
     attach(client);
   });
   if (getState().connection.status === "online") void loadMemorySettings();

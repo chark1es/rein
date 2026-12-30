@@ -236,7 +236,7 @@ impl SqliteJournal {
             turn_id,
             at,
             ..
-        } = serde_json::from_str(body)?
+        } = super::owned_event(body, thread)?
         else {
             return Ok((None, removed));
         };
@@ -447,6 +447,20 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(damaged, 511);
+        let followed = crate::journal::FollowedThreads {
+            threads: &HashSet::from([ThreadId::new("old")]),
+            max_scanned: 600,
+        };
+        let gap = journal
+            .global_gap(0, 513, 600, Some(followed))
+            .await
+            .unwrap();
+        assert_eq!(gap.events, 2);
+        let page = journal
+            .read_wire_global_page(1, 513, 1, Some(followed))
+            .await
+            .unwrap();
+        assert_eq!(page[0].seq, 513);
         assert!(matches!(
             journal.read_wire_since(&ThreadId::new("bad"), 0).await,
             Err(JournalError::Serialisation(_))

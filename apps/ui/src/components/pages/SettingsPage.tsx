@@ -132,8 +132,8 @@ import {
   type CommandId,
   type CommandSpec,
   chordFromEvent,
+  chordTakenFrom,
   chordText,
-  defaultTakenBy,
   formatChord,
   isApplePlatform,
   isCustomized,
@@ -147,6 +147,7 @@ import { desktopShellBridge, QUIT_BINDING, type ShellSettings } from "@/lib/plat
 import { deviceAlertsShell } from "@/lib/platform/push";
 import { secretShell } from "@/lib/platform/secrets";
 import { navigate, setTheme, setUi, type Theme, useApp } from "@/lib/store/appStore";
+import { frontOwner } from "@/lib/store/pageOwner";
 import {
   setTerminalMatchesApp,
   setTerminalScreenReader,
@@ -718,9 +719,11 @@ function NotificationsForm() {
     };
   }, [alertsShell]);
 
+  const owner = useApp(() => frontOwner());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer in front has its own
   useEffect(() => {
     void loadAgentAlertSettings();
-  }, []);
+  }, [owner]);
 
   useEffect(() => {
     if (!alertsShell) return;
@@ -1039,8 +1042,8 @@ function ShortcutRow({
   const customized = isCustomized(command.id);
   const name = commandName(command.id);
   const unbound = bindingFor(command.id) === "";
-  // Its default is held by a binding saved on another command.
-  const taken = defaultTakenBy(command.id);
+  // Its chord is held by another command.
+  const taken = chordTakenFrom(command.id);
   // What Reset gives: the default, a fallback, or nothing when all are taken.
   const afterReset = bindingAfterReset(command.id);
 

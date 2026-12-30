@@ -29,6 +29,8 @@ const fake = vi.hoisted(() => {
     clientMessageIds: true,
     // Whether it compares the version of a queued message (ADR-325).
     queueRevisions: false,
+    // Which computer the connection reached, as the real client numbers them.
+    computer: 1,
     // Whether the daemon reads a thread's newest turns first (ADR-229).
     threadTail: false,
   };
@@ -4366,6 +4368,7 @@ describe("a start at a plain address (ADR-062)", () => {
     };
     /** A daemon with this journal answers at the address. */
     const answers = (journalId: string) => {
+      fake.client.computer = journalId === "jrn_first" ? 1 : 2;
       fake.ready.current?.({
         reconnected: false,
         hosts: [hostSummary("start_host")],

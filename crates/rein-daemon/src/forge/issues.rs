@@ -13,6 +13,39 @@ use serde_json::json;
 
 use super::{ForgeService, ForgeServiceError};
 
+/// A provider cursor only continues the list it came from. Include the
+/// account and destination actually queried, even on an empty page. An
+/// older bare cursor has no such evidence and needs a fresh first page.
+pub(crate) struct IssuePageCursor(String);
+
+impl IssuePageCursor {
+    pub(crate) fn new(
+        project_id: &str,
+        from: &impl serde::Serialize,
+        filter: ForgeIssueFilter,
+        query: Option<&str>,
+    ) -> Result<Self, ForgeServiceError> {
+        let list = serde_json::to_vec(&(project_id, from, filter, query))?;
+        Ok(Self(format!("{}:", blake3::hash(&list).to_hex())))
+    }
+
+    pub(crate) fn read<'a>(&self, cursor: Option<&'a str>) -> Result<Option<&'a str>, ForgeError> {
+        cursor
+            .map(|cursor| {
+                cursor.strip_prefix(self.0.as_str()).ok_or_else(|| {
+                    ForgeError::Conflict(
+                        "The issue list changed. Refresh it before loading more.".into(),
+                    )
+                })
+            })
+            .transpose()
+    }
+
+    pub(crate) fn next(&self, cursor: Option<String>) -> Option<String> {
+        cursor.map(|cursor| format!("{}{cursor}", self.0))
+    }
+}
+
 /// File holding the saved issue filters.
 const FILTERS_FILE: &str = "issue-filters.json";
 /// Most filters one computer keeps.

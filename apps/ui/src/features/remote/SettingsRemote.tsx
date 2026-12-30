@@ -10,7 +10,7 @@ import {
   ServerIcon,
   SmartphoneIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -23,6 +23,9 @@ import { Tip } from "@/components/ui/tooltip";
 import { WslSection } from "@/features/wsl/WslSection";
 import type { ConnectDevice, PairingConfirmation, PairScope } from "@/gen";
 import { useNow } from "@/hooks/use-now";
+import { usePress } from "@/hooks/use-press";
+import type { ReinClient } from "@/lib/client/client";
+import { toProtoError } from "@/lib/client/errors";
 import { rememberNeighbours } from "@/lib/focus";
 import { i18n } from "@/lib/i18n";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
@@ -620,20 +623,42 @@ export function DeviceRow({
  */
 function usePairingConfirmations(enabled: boolean): {
   entries: PairingConfirmation[];
-  decide: (deviceId: string, confirm: boolean) => Promise<void>;
+  /** Devices whose digits are others than the ones that were on screen before. */
+  changed: ReadonlySet<string>;
+  decide: (entry: PairingConfirmation, confirm: boolean) => Promise<void>;
 } {
   const [entries, setEntries] = useState<PairingConfirmation[]>([]);
+  const [changed, setChanged] = useState<ReadonlySet<string>>(new Set());
+  /** What was last shown for each device, also after its card was decided. */
+  const shown = useRef(new Map<string, string>());
+  /** Counts the reads: an answer from before a decision, or before one that landed, shows nothing. */
+  const reads = useRef({ asked: 0, landed: 0 });
+  const read = useCallback(async (client: ReinClient, isWanted: () => boolean = () => true) => {
+    reads.current.asked += 1;
+    const own = reads.current.asked;
+    const response = await client.request({ type: "pairing_confirmations" });
+    if (response.type !== "pairing_confirmations" || !isWanted()) return;
+    if (own <= reads.current.landed) return;
+    reads.current.landed = own;
+    const others = response.confirmations.filter((entry) => {
+      const before = shown.current.get(entry.device_id);
+      return before !== undefined && before !== comparedBy(entry);
+    });
+    for (const entry of response.confirmations) {
+      shown.current.set(entry.device_id, comparedBy(entry));
+    }
+    if (others.length > 0) {
+      setChanged((known) => new Set([...known, ...others.map((entry) => entry.device_id)]));
+    }
+    setEntries(response.confirmations);
+  }, []);
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
     const load = async () => {
       try {
         const client = localClient();
-        if (!client) return;
-        const response = await client.request({ type: "pairing_confirmations" });
-        if (!cancelled && response.type === "pairing_confirmations") {
-          setEntries(response.confirmations);
-        }
+        if (client) await read(client, () => !cancelled);
       } catch {
         // A daemon without the request (or a revoked session) just shows none.
       }
@@ -644,16 +669,27 @@ function usePairingConfirmations(enabled: boolean): {
       cancelled = true;
       stop();
     };
-  }, [enabled]);
+  }, [enabled, read]);
 
-  const decide = async (deviceId: string, confirm: boolean) => {
+  const decide = async (entry: PairingConfirmation, confirm: boolean) => {
     // This computer's own daemon answers, never the one in front.
     const client = localClient();
     if (!client) return;
     // Hide the card immediately; the next poll confirms the daemon's answer.
-    setEntries((current) => current.filter((entry) => entry.device_id !== deviceId));
+    const { device_id: deviceId, confirmation_id: confirmationId } = entry;
+    reads.current.landed = reads.current.asked;
+    setEntries((current) => current.filter((each) => each.device_id !== deviceId));
     try {
-      await client.request({ type: "confirm_pairing", device_id: deviceId, confirm });
+      await client.request({
+        type: "confirm_pairing",
+        device_id: deviceId,
+        confirm,
+        // The yes is to these digits. An older daemon names none, and decides by the device alone.
+        ...(confirmationId === undefined ? {} : { confirmation_id: confirmationId }),
+      });
+      // Decided: paired again later, it is compared afresh and nothing changed.
+      shown.current.delete(deviceId);
+      setChanged((known) => new Set([...known].filter((id) => id !== deviceId)));
       pushToast({
         variant: "success",
         title: confirm
@@ -664,21 +700,33 @@ function usePairingConfirmations(enabled: boolean): {
           : i18n.t("settings:devices.pairing.rejectedHint"),
       });
     } catch (error) {
+      const isOther = toProtoError(error).code === "conflict";
       pushToast({
         variant: "error",
-        title: i18n.t("settings:devices.pairing.decisionFailed"),
-        description: error instanceof Error ? error.message : String(error),
+        title: i18n.t(
+          isOther
+            ? "settings:devices.pairing.changedTitle"
+            : "settings:devices.pairing.decisionFailed",
+        ),
+        description: isOther
+          ? i18n.t("settings:devices.pairing.changed")
+          : error instanceof Error
+            ? error.message
+            : String(error),
       });
-      const response = await client.request({ type: "pairing_confirmations" }).catch(() => null);
-      if (response?.type === "pairing_confirmations") setEntries(response.confirmations);
+      await read(client).catch(() => undefined);
     }
   };
 
-  return { entries, decide };
+  return { entries, changed, decide };
 }
 
+/** What a person compares, and the key it was made from where the daemon names it. */
+const comparedBy = (entry: PairingConfirmation): string =>
+  JSON.stringify([entry.sas, entry.confirmation_id ?? null]);
+
 /** Incoming pairing requests waiting for the owner to compare codes. */
-function PairingConfirmations() {
+export function PairingConfirmations() {
   const { t } = useTranslation(["settings", "common"]);
   const isSignedIn = useRemote((state) => state.user !== null);
   const remoteActive = useRemote((state) => state.active !== null);
@@ -689,9 +737,13 @@ function PairingConfirmations() {
   // phone or browser reaching a computer through the account would be
   // refused every two seconds.
   const local = own !== null && networkAccessVisible(own.transport, remoteActive);
-  const { entries: confirmations, decide: decidePairing } = usePairingConfirmations(
-    isSignedIn && local,
-  );
+  const {
+    entries: confirmations,
+    changed,
+    decide: decidePairing,
+  } = usePairingConfirmations(isSignedIn && local);
+  // The digits can change while a button is down: a press is a yes to those it began on.
+  const press = usePress();
   if (confirmations.length === 0) return null;
   return (
     <div className="q-group">
@@ -706,12 +758,19 @@ function PairingConfirmations() {
           <div className="q-faint" style={{ fontSize: 12 }}>
             {t("devices.pairing.compare")}
           </div>
+          {changed.has(entry.device_id) ? (
+            <p className="m-0 text-xs text-danger" role="alert">
+              {t("devices.pairing.changed")}
+            </p>
+          ) : null}
           <div className="q-acts">
             <button
               type="button"
               className="q-btn danger"
               data-testid="reject-pairing"
-              onClick={() => void decidePairing(entry.device_id, false)}
+              {...press.button(JSON.stringify(["reject", entry.device_id, comparedBy(entry)]), {
+                onClick: () => void decidePairing(entry, false),
+              })}
             >
               {t("devices.pairing.reject")}
             </button>
@@ -719,7 +778,9 @@ function PairingConfirmations() {
               type="button"
               className="q-btn primary"
               data-testid="confirm-pairing"
-              onClick={() => void decidePairing(entry.device_id, true)}
+              {...press.button(JSON.stringify(["confirm", entry.device_id, comparedBy(entry)]), {
+                onClick: () => void decidePairing(entry, true),
+              })}
             >
               {t("devices.pairing.confirm")}
             </button>

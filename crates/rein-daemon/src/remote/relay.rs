@@ -3298,7 +3298,7 @@ mod tests {
         );
         // The host confirmed `kept` while both were present.
         let kept = registry.key_for_device("kept").expect("kept key");
-        registry.decide_pending("kept", true).1.expect("persist");
+        registry.decide_current("kept", true).1.expect("persist");
         service.allow(kept);
         registry
             .insert_direct([3u8; KEY_LEN], PairScope::ALL.to_vec())
@@ -3532,7 +3532,7 @@ mod tests {
 
         // The person confirms on the host: admitted with the pairing's
         // scopes, and a later list keeps it confirmed with no new card.
-        let (decided, persisted) = registry.decide_pending("phone", true);
+        let (decided, persisted) = registry.decide_current("phone", true);
         persisted.expect("persist");
         assert_eq!(decided, Some((key, true)));
         service.allow(key);
@@ -3614,7 +3614,8 @@ mod tests {
 
         // Only the host's decision admits it.
         let (key, confirm) = registry
-            .decide_pending("d1", true)
+            .decide_pending("d1", true, pending[0].confirmation_id.as_deref())
+            .unwrap()
             .0
             .expect("the pending pairing");
         assert_eq!(key, [7u8; KEY_LEN]);
@@ -3640,7 +3641,8 @@ mod tests {
         let registry = DeviceRegistry::in_memory();
         register_device(&service, &registry, &device("d1", 3, vec![PairScope::View]));
         let (key, confirm) = registry
-            .decide_pending("d1", false)
+            .decide_pending("d1", false, None)
+            .unwrap()
             .0
             .expect("the pending pairing");
         assert!(!confirm);
@@ -3650,7 +3652,7 @@ mod tests {
         assert!(!service.is_allowed(&[3u8; KEY_LEN]));
         assert!(registry.pending_confirmations().is_empty());
         assert!(
-            registry.decide_pending("d1", true).0.is_none(),
+            registry.decide_current("d1", true).0.is_none(),
             "already decided"
         );
     }

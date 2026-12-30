@@ -22,7 +22,7 @@ import { useFormDraft } from "@/hooks/use-form-draft";
 import type { FormDraft } from "@/lib/sideDrafts";
 import { isImeKey } from "@/lib/softwareKeyboard";
 import { getClient, pushToast } from "@/lib/store/appStore";
-
+import { threadKey } from "@/lib/store/pageOwner";
 import { ForgeApi, parsePullRequestUrl, prWebUrl, stateLabel } from "./store";
 import { notifyThreadLinks } from "./threadLinks";
 
@@ -47,7 +47,7 @@ export function LinkPullRequestDialog({
   onClose: () => void;
   api?: () => ForgeApi;
 }) {
-  const key = thread ? `${thread.host}/${thread.thread_id}` : null;
+  const key = thread ? threadKey(thread.thread_id, thread.host) : null;
   const openedFor = useRef<string | null>(null);
   useEffect(() => {
     if (!open) openedFor.current = null;

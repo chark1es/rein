@@ -897,7 +897,7 @@ export function DiffView({
 
   const range = selection ? commentRange(visible, selection.anchor, selection.focus) : null;
   const note = (comment: ReviewComment) => (
-    <div key={comment.id} className="q-review-row">
+    <div key={comment.shownAs ?? comment.id} className="q-review-row">
       <CommentNote
         comment={comment}
         onEdit={(text) => editReviewComment(comment.id, text)}

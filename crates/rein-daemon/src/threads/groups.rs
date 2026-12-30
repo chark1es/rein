@@ -9,6 +9,9 @@ use super::*;
 use chrono::SubsecRound;
 use rein_protocol::{ThreadGroup, ThreadGroupRef};
 
+/// The most threads a single group change can name.
+pub(crate) const MAX_GROUP_THREADS: usize = 50;
+
 /// The name a group made for a thread gets when the thread's title is blank.
 const GROUP_FALLBACK_NAME: &str = "Thread group";
 
@@ -166,7 +169,7 @@ impl ThreadManager {
     pub async fn rename_thread_group(&self, group: ThreadGroup) -> Result<u32, ManagerError> {
         self.require_thread_groups().await?;
         group.check().map_err(ManagerError::InvalidRequest)?;
-        self.update_group_members(&group.id, |current| {
+        self.update_group_members(&group.id, None, |current| {
             group
                 .named_after(&current.group())
                 .then(|| ThreadGroupRef {
@@ -191,8 +194,22 @@ impl ThreadManager {
         group_id: &str,
         joined_before: Option<DateTime<Utc>>,
     ) -> Result<u32, ManagerError> {
+        self.ungroup_members(group_id, joined_before, None).await
+    }
+
+    pub(crate) async fn ungroup_members(
+        &self,
+        group_id: &str,
+        joined_before: Option<DateTime<Utc>>,
+        thread_ids: Option<&[ThreadId]>,
+    ) -> Result<u32, ManagerError> {
         self.require_thread_groups().await?;
-        self.update_group_members(group_id, |current| {
+        if thread_ids.is_some_and(|ids| ids.len() > MAX_GROUP_THREADS) {
+            return Err(ManagerError::InvalidRequest(format!(
+                "Name at most {MAX_GROUP_THREADS} threads in one group change."
+            )));
+        }
+        self.update_group_members(group_id, thread_ids, |current| {
             joined_before
                 .is_none_or(|cutoff| current.joined_at <= cutoff)
                 .then_some(None)
@@ -241,15 +258,24 @@ impl ThreadManager {
     async fn update_group_members(
         &self,
         group_id: &str,
+        thread_ids: Option<&[ThreadId]>,
         change: impl Fn(&ThreadGroupRef) -> Option<Option<ThreadGroupRef>>,
     ) -> Result<u32, ManagerError> {
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
-            threads
-                .values()
-                .filter(|handle| handle.membership.in_group(group_id))
-                .cloned()
-                .collect()
+            match thread_ids {
+                Some(ids) => ids
+                    .iter()
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .filter_map(|id| threads.get(id.as_str()).cloned())
+                    .collect(),
+                None => threads
+                    .values()
+                    .filter(|handle| handle.membership.in_group(group_id))
+                    .cloned()
+                    .collect(),
+            }
         };
         let mut changed = 0u32;
         let mut failure = None;
@@ -498,7 +524,7 @@ mod tests {
             );
             assert_eq!(
                 manager
-                    .update_group_members("other", |_| Some(None))
+                    .update_group_members("other", None, |_| Some(None))
                     .await
                     .unwrap(),
                 0

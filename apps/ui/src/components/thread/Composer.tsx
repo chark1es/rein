@@ -147,6 +147,7 @@ import {
 } from "@/lib/store/appStore";
 import { useLinkDown } from "@/lib/store/linkDown";
 import { LOCAL_MACHINE, scopedThreadId } from "@/lib/store/machines";
+import { frontOwner } from "@/lib/store/pageOwner";
 import { forgetRefusedSend, useRefusedSend } from "@/lib/store/refusedSends";
 import { cn } from "@/lib/utils";
 import { sizesItself } from "./AnswerField";
@@ -988,7 +989,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => {
     const mine = composerRestores.filter(
       (restore) =>
-        restore.threadId === summary.thread_id && restore.token > consumedRestore.current,
+        restore.threadId === summary.thread_id &&
+        (restore.owner === undefined || restore.owner === frontOwner()) &&
+        restore.token > consumedRestore.current,
     );
     if (mine.length === 0) return;
     let inBox = true;
@@ -1420,14 +1423,20 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     [editing, text, summary.host, summary.thread_id, showDraftAfterEdit],
   );
 
-  /** Points the open edit, and its kept copy, at the version it replaces from now on. */
+  /**
+   * Points the open edit at the version it replaces from now on: its text and its
+   * revision together. What is in the box stays, and is kept unless it is that text.
+   */
   const rebaseEdit = (next: NonNullable<typeof openEdit>) => {
     setEditing(next);
-    const key = [summary.host, summary.thread_id];
-    const kept = queuedEdits.read(key);
-    if (kept?.messageId === next.messageId && next.revision !== undefined) {
-      queuedEdits.write(key, { ...kept, revision: next.revision });
-    }
+    const { messageId, originalText, revision } = next;
+    const now = ref.current?.value ?? text;
+    queuedEdits.write(
+      [summary.host, summary.thread_id],
+      now === originalText
+        ? null
+        : { messageId, originalText, text: now, ...(revision === undefined ? {} : { revision }) },
+    );
   };
 
   const saveEdit = async () => {
@@ -1461,7 +1470,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       // Changed by somebody else meanwhile. Its new words are in the thread; the edit
       // stays as it is, and only another press replaces what is there now.
       else if (answer !== false && editingRef.current === submitted) {
-        rebaseEdit({ ...submitted, revision: answer.revision, isChanged: true });
+        const { text: originalText, revision } = answer;
+        rebaseEdit({ ...submitted, originalText, revision, isChanged: true });
       }
       return;
     }
@@ -1479,14 +1489,18 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // again while it was in flight, that newer text stays in the open editor;
     // closing it here would silently discard what they just wrote.
     if (editRevision.current !== submittedRevision) {
-      // It goes on from what was just saved, unless that was changed again already.
+      // It goes on from what was just saved. Where that was changed again already, the
+      // next Save still names the version before, and is told so.
       const row = sliceFor(ownMachine)?.queues[summary.thread_id]?.queued.find(
         (item) => item.message_id === submitted.messageId,
       );
-      if (row?.text.trim() === text.trim() && row.revision !== submitted.revision) {
-        const { isChanged: _over, ...rest } = submitted;
-        rebaseEdit({ ...rest, revision: row.revision });
-      }
+      const isOwn = row?.text.trim() === text.trim();
+      const { isChanged: _over, ...rest } = submitted;
+      rebaseEdit({
+        ...rest,
+        originalText: text,
+        revision: isOwn ? row?.revision : submitted.revision,
+      });
       return;
     }
     endEdit(true);
@@ -1743,7 +1757,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   };
   const enhanceButton = (
     <EnhancePromptButton
-      key={JSON.stringify([summary.host, summary.thread_id, editing?.messageId])}
+      key={JSON.stringify([trayKey, editing?.messageId])}
       threadId={summary.thread_id}
       harness={summary.harness}
       selection={summary.model}
@@ -2095,7 +2109,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               />
               <span ref={micRef} className="q-ph-mic">
                 <DictationButton
-                  scope={`${summary.host}/${summary.thread_id}`}
+                  scope={trayKey}
                   draft={editing?.messageId ?? null}
                   onElsewhere={dictatedElsewhere}
                   project={dictationProject}
@@ -2188,7 +2202,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             </button>
           </Tip>
           <DictationButton
-            scope={`${summary.host}/${summary.thread_id}`}
+            scope={trayKey}
             draft={editing?.messageId ?? null}
             onElsewhere={dictatedElsewhere}
             project={dictationProject}

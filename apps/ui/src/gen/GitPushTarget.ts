@@ -21,6 +21,11 @@ remote: string,
  */
 url: string, 
 /**
+ * The remote's effective fetch URL (`insteadOf` applied),
+ * redacted like `push_url`, where it differs from the push URL.
+ */
+fetch_url?: string, 
+/**
  * The forge repository that URL names, when it is a supported forge.
  * The branch is published here and nowhere else; a pull request from a
  * chain opens here too, unless the forge confirms that one of

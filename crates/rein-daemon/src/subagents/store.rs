@@ -253,12 +253,20 @@ impl SubagentStore {
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
             let id: String = row.try_get("subagent_id")?;
+            let parent = ThreadId::new(row.try_get::<String, _>("parent_thread_id")?);
+            let child = row
+                .try_get::<Option<String>, _>("child_thread_id")?
+                .map(ThreadId::new);
             match row
                 .try_get::<&str, _>("record_json")
                 .ok()
                 .and_then(|json| serde_json::from_str::<StoredRecord>(json).ok())
             {
-                Some(record) if record.view.subagent_id.as_str() == id => {
+                Some(record)
+                    if record.view.subagent_id.as_str() == id
+                        && record.view.parent_thread_id == parent
+                        && record.view.child_thread_id == child =>
+                {
                     if matches!(row.try_get::<Option<&str>, _>("request_json"), Ok(None)) {
                         sqlx::query("UPDATE daemon_subagents SET request_json=? WHERE subagent_id=? AND request_json IS NULL AND record_json=?")
                             .bind(request_json(&record)).bind(&id).bind(row.try_get::<&str,_>("record_json")?).execute(&self.pool).await?;
@@ -273,10 +281,8 @@ impl SubagentStore {
                             .ok()
                             .and_then(|encoded| serde_json::from_str(encoded).ok()),
                         id,
-                        parent: ThreadId::new(row.try_get::<String, _>("parent_thread_id")?),
-                        child: row
-                            .try_get::<Option<String>, _>("child_thread_id")?
-                            .map(ThreadId::new),
+                        parent,
+                        child,
                     });
                 }
             }
@@ -399,6 +405,27 @@ mod tests {
         assert!(!legacy.grant_recorded);
         assert!(!legacy.waiting);
         assert!(!legacy.answered);
+        // A decodable record is just as dangerous when its view names
+        // another child: terminal peer cleanup would discard that prompt.
+        for parent_changed in [true, false] {
+            let mut other = loaded[0].clone();
+            if parent_changed {
+                other.view.parent_thread_id = ThreadId::new("other-parent");
+            } else {
+                other.view.child_thread_id = Some(ThreadId::new("other-child"));
+            }
+            sqlx::query("UPDATE daemon_subagents SET record_json=?")
+                .bind(serde_json::to_string(&other).unwrap())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            let mut held = Vec::new();
+            assert!(store.restore(&mut held).await.unwrap().is_empty());
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].id, view.subagent_id.as_str());
+            assert_eq!(held[0].parent, view.parent_thread_id);
+            assert_eq!(held[0].child, view.child_thread_id);
+        }
         sqlx::query("UPDATE daemon_subagents SET record_json='{'")
             .execute(&store.pool)
             .await

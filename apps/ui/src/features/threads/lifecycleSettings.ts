@@ -23,6 +23,8 @@ import {
   threadLifecycleSupported,
   useApp,
 } from "@/lib/store/appStore";
+import { createFrontState } from "@/lib/store/frontState";
+import { frontOwner } from "@/lib/store/pageOwner";
 
 /** T3's bounds for the inactivity window. */
 export const AUTO_SETTLE_MIN_DAYS = 1;
@@ -50,33 +52,19 @@ const initialState: LifecycleSettingsState = {
   error: null,
 };
 
-let state: LifecycleSettingsState = initialState;
-const listeners = new Set<() => void>();
-
-function update(patch: Partial<LifecycleSettingsState>): void {
-  state = { ...state, ...patch };
-  for (const listener of listeners) listener();
-}
+const front = createFrontState(initialState);
 
 export function getLifecycleSettingsState(): LifecycleSettingsState {
-  return state;
+  return front.read();
 }
 
 export function useLifecycleSettings(): LifecycleSettingsState {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    getLifecycleSettingsState,
-    getLifecycleSettingsState,
-  );
+  return useSyncExternalStore(front.subscribe, front.read, front.read);
 }
 
 /** Clears the store between tests. */
 export function resetLifecycleSettingsForTests(): void {
-  state = initialState;
-  listeners.clear();
+  front.reset();
 }
 
 /**
@@ -92,7 +80,7 @@ export function snoozePresetsFrom(
 
 /** The snooze options right now, for a shortcut that has no component. */
 export function currentSnoozePresets(): readonly SnoozePresetSetting[] {
-  return snoozePresetsFrom(state.settings);
+  return snoozePresetsFrom(front.read().settings);
 }
 
 /** Whether the daemon stores snooze options (newer than the auto-settle settings alone). */
@@ -102,15 +90,18 @@ export function snoozePresetsStored(settings: ThreadLifecycleSettings | null): b
 
 /**
  * Reads the daemon's thread settings each time the connection comes online
- * (a start, a reconnect, a sign-in or a host switch), so the snooze options
+ * (a start, a reconnect, a sign-in or a host switch) and for each computer that
+ * comes to the front, so the snooze options
  * every menu lists are the daemon's. The shell mounts it once.
  */
 export function useLifecycleSettingsLoader(): void {
   const lifecycle = useApp((app) => threadLifecycleSupported(app));
   const online = useApp((app) => app.connection.status === "online");
+  const owner = useApp(() => frontOwner());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer in front has its own
   useEffect(() => {
     if (lifecycle && online) void loadLifecycleSettings();
-  }, [lifecycle, online]);
+  }, [lifecycle, online, owner]);
 }
 
 /** The configured snooze options, as the menus, the palette and the phone menu list them. */
@@ -129,7 +120,8 @@ export function wholeWithin(value: number, min: number, max: number): number | n
 
 /** Reads the machine's settings. */
 export async function loadLifecycleSettings(): Promise<void> {
-  if (state.loading) return;
+  const { read, update } = front.here();
+  if (read().loading) return;
   update({ loading: true });
   try {
     const response = await getClient().request({ type: "get_thread_lifecycle_settings" });
@@ -148,7 +140,8 @@ export async function saveLifecycleSettings(
   patch: Partial<Omit<ThreadLifecycleSettings, "thread_groups">>,
   failure: "autoSettle" | "snooze" = "autoSettle",
 ): Promise<boolean> {
-  const current = state.settings;
+  const { read, update } = front.here();
+  const current = read().settings;
   if (!current) return false;
   const next: ThreadLifecycleSettings = { ...current, ...patch };
   update({ saving: true, error: null, settings: next });
@@ -208,7 +201,7 @@ export const lifecycleResource: ScopedResource<ThreadLifecycleSettings> = {
   },
   saved: (key, value) => {
     if (key !== getAppState().focus) return;
-    update({ settings: value, error: null });
+    front.here().update({ settings: value, error: null });
     noteContinueAfterRestart(value.continue_after_restart);
   },
 };

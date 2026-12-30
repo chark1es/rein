@@ -253,7 +253,7 @@ impl ThreadManager {
     ) -> Result<String, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let record = handle.lock().await;
-        self.relocatable(&record, own_turn)?;
+        self.relocatable(&record, own_turn).await?;
         Ok(record.meta.workspace_path.clone())
     }
 
@@ -278,7 +278,7 @@ impl ThreadManager {
         Ok(())
     }
 
-    fn relocatable(
+    async fn relocatable(
         &self,
         record: &ThreadRecord,
         own_turn: Option<&TurnId>,
@@ -336,7 +336,11 @@ impl ThreadManager {
                 "Give the agent the thread's workspace in Settings → Harnesses.",
             ));
         }
-        if let Some(conflict) = self.inner.restore_conflict(Path::new(&meta.workspace_path)) {
+        if let Some(conflict) = self
+            .inner
+            .restore_conflict(Path::new(&meta.workspace_path))
+            .await
+        {
             return Err(ManagerError::Conflict(conflict));
         }
         match (&record.active, own_turn) {
@@ -446,7 +450,7 @@ impl ThreadManager {
         let handle = self.inner.handle(thread_id).await?;
         let (from, last_turn, switch_generation) = {
             let record = handle.lock().await;
-            self.relocatable(&record, None)?;
+            self.relocatable(&record, None).await?;
             (
                 record.meta.workspace_path.clone(),
                 record.last_turn_id.clone(),
@@ -538,7 +542,7 @@ impl ThreadManager {
         let _switch = switch_lock.lock().await;
         let (ended, target) = {
             let mut record = handle.lock().await;
-            self.relocatable(&record, None)?;
+            self.relocatable(&record, None).await?;
             if record.meta.workspace_path != from
                 || record.last_turn_id != last_turn
                 || record.meta.switch_generation != switch_generation

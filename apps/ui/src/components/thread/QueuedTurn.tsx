@@ -71,6 +71,8 @@ export function QueuedTurn({
   const words = [message.text, message.attachments, message.delivery_unknown, revision];
   const about = {
     remove: JSON.stringify([message.message_id, words]),
+    // From the place it has: another device may move it meanwhile.
+    move: JSON.stringify([message.message_id, words, index]),
     send: JSON.stringify([
       [message.message_id, words],
       [running, summary.active_turn_id],
@@ -159,7 +161,9 @@ export function QueuedTurn({
             className="q-ibtn"
             disabled={index === 0}
             aria-label={t("queue.moveUp")}
-            onClick={() => void moveQueuedMessage(threadId, message.message_id, "up", revision)}
+            {...press.button(about.move, {
+              onClick: () => void moveQueuedMessage(threadId, message.message_id, "up", revision),
+            })}
           >
             <ChevronUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           </button>
@@ -170,7 +174,9 @@ export function QueuedTurn({
             className="q-ibtn"
             disabled={index === total - 1}
             aria-label={t("queue.moveDown")}
-            onClick={() => void moveQueuedMessage(threadId, message.message_id, "down", revision)}
+            {...press.button(about.move, {
+              onClick: () => void moveQueuedMessage(threadId, message.message_id, "down", revision),
+            })}
           >
             <ChevronDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           </button>

@@ -311,8 +311,8 @@ pub enum ClientRequest {
         message_id: crate::ids::QueuedMessageId,
         /// The revision of this message the person saw. A mismatch refuses the action.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        expected_revision: Option<u32>,
+        #[ts(optional, type = "number")]
+        expected_revision: Option<u64>,
         /// What to do with it.
         action: QueueAction,
     },
@@ -700,6 +700,12 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         joined_before: Option<DateTime<Utc>>,
+        /// Only these threads leave, while they are in this group and joined it
+        /// no later than `joined_before`. Needs `hello.ungroup_members`: an
+        /// older daemon ignores it and takes out every thread up to the cutoff.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thread_ids: Option<Vec<ThreadId>>,
     },
     /// Pin or unpin a thread only while it is still in group `group_id`
     /// (ADR-145): a device delivering a Pin group or Unpin group late, after
@@ -1615,6 +1621,11 @@ pub enum ClientRequest {
         device_id: DeviceId,
         /// `true` admits the device, `false` revokes it.
         confirm: bool,
+        /// The confirmation that was on screen. The decision is refused with
+        /// `conflict` once the device is pending with another key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        confirmation_id: Option<String>,
     },
     /// Read the daemon's network-access setting and its dial addresses.
     ///
@@ -4318,7 +4329,7 @@ mod tests {
     #[test]
     fn queue_actions_round_trip() {
         let request = ClientRequest::QueueMessage {
-            expected_revision: None,
+            expected_revision: Some(1_802_345_678_123_456),
             thread_id: ThreadId::new("th_1"),
             message_id: crate::ids::QueuedMessageId::new("qm_1"),
             action: QueueAction::Edit {
@@ -5315,6 +5326,7 @@ mod tests {
                 ClientRequest::ConfirmPairing {
                     device_id: DeviceId::new("dev_1"),
                     confirm: true,
+                    confirmation_id: None,
                 },
                 Admin,
             ),

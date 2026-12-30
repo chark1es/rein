@@ -27,6 +27,11 @@ before: string | null,
  */
 after: string | null, 
 /**
+ * Etag of the working file whose bytes this diff was made from. Absent for a deleted file, for a diff
+ * between two commits and from an older daemon.
+ */
+after_etag?: string, 
+/**
  * True when either side could not be decoded.
  */
 binary: boolean, 

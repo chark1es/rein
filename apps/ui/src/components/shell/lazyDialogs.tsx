@@ -46,6 +46,7 @@ import {
   setUi,
   useApp,
 } from "@/lib/store/appStore";
+import { threadKey } from "@/lib/store/pageOwner";
 import { activeThread } from "@/lib/thread-selection";
 import { RegionBoundary } from "./ErrorBoundaries";
 
@@ -524,7 +525,7 @@ export function HarnessSwitchCommand() {
   const thread = activeThread(threads, selectedThreadId);
   if (!thread) return null;
   // The sheet closes with its thread: it never moves the next one.
-  return <HarnessSwitchFor key={`${thread.host}/${thread.thread_id}`} thread={thread} />;
+  return <HarnessSwitchFor key={threadKey(thread.thread_id, thread.host)} thread={thread} />;
 }
 
 function HarnessSwitchFor({ thread }: { thread: ThreadSummary }) {

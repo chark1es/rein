@@ -4,10 +4,11 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSearchHit } from "@/gen";
 
-const mock = vi.hoisted(() => ({ request: vi.fn() }));
+const mock = vi.hoisted(() => ({ request: vi.fn(), client: { computer: 1 } }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: mock.request }),
+  getClient: () => Object.assign(mock.client, { request: mock.request }),
+  useApp: (selector: (state: unknown) => unknown) => selector({}),
 }));
 
 import { protoError, ReinRequestError } from "@/lib/client/errors";
@@ -130,7 +131,10 @@ describe("useMessageSearch", () => {
       result.current.searchOlder();
       await vi.runAllTimersAsync();
     });
-    expect(mock.request).toHaveBeenCalledWith(expect.objectContaining({ before_seq: 900 }));
+    expect(mock.request).toHaveBeenCalledWith(
+      expect.objectContaining({ before_seq: 900 }),
+      expect.anything(),
+    );
     expect(result.current.hits.map((h) => h.thread_id)).toEqual(["th_new", "th_old"]);
     expect(result.current.more).toBe(false);
   });
@@ -149,12 +153,41 @@ describe("useMessageSearch", () => {
     expect(result.current.failed).toBe(true);
   });
 
+  it("sends nothing to another computer that answers there, until it is asked again", async () => {
+    mock.client = { computer: 1 };
+    mock.request.mockResolvedValueOnce({ hits: [hit("th_a")], next_before_seq: 900 });
+    mock.request.mockResolvedValue({ hits: [], next_before_seq: 900 });
+    const { result, rerender } = renderHook(() => useMessageSearch("deploy", true));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(MESSAGE_SEARCH_DELAY_MS);
+    });
+    expect(result.current.hits).toHaveLength(1);
+    mock.request.mockClear();
+
+    mock.client.computer = 2;
+    rerender();
+    expect(result.current).toMatchObject({ hits: [], more: false, failed: true, loading: false });
+    expect(mock.request).not.toHaveBeenCalled();
+
+    mock.request.mockResolvedValue({ hits: [hit("th_b")] });
+    await act(async () => {
+      result.current.searchOlder();
+      await vi.runAllTimersAsync();
+    });
+    // From its own newest message: the cursor was the first one's.
+    expect(mock.request.mock.calls[0]?.[0]).not.toHaveProperty("before_seq");
+    expect(result.current.hits.map((h) => h.thread_id)).toEqual(["th_b"]);
+    expect(result.current.failed).toBe(false);
+    mock.client = { computer: 1 };
+  });
+
   it("asks one computer for every page, whichever is in front by the next", async () => {
     const other = vi.fn(async () => ({ hits: [] }));
     const first = mock.request;
     first
       .mockImplementationOnce(async () => {
         mock.request = other;
+        mock.client = { computer: 1 };
         return { hits: [hit("th_a")], next_before_seq: 800 };
       })
       .mockRejectedValueOnce(new Error("socket closed"))

@@ -1,4 +1,4 @@
-import { Loader2Icon, MicIcon, SquareIcon } from "lucide-react";
+import { Loader2Icon, MicIcon, SquareIcon, Trash2Icon } from "lucide-react";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -123,16 +123,19 @@ function reportFailure(
       ...(retry ? { action: { label: t("tryAgain"), onClick: retry } } : {}),
     });
   }
+  const conflict = failure.kind === "host" && failure.conflict;
   const description =
     failure.kind === "disconnected"
       ? t("connectionLost")
-      : [failure.message, failure.hint, retry ? t("kept") : null].filter(Boolean).join(" ");
+      : [failure.message, failure.hint, retry ? t(conflict ? "keptConflict" : "kept") : null]
+          .filter(Boolean)
+          .join(" ");
   return pushToast({
     variant: "error",
     title: t("failed"),
     ...(description ? { description } : {}),
     action:
-      failure.kind === "host" && failure.conflict && recordingId !== undefined
+      conflict && recordingId !== undefined
         ? {
             label: t("openSettings"),
             onClick: () => {
@@ -326,7 +329,10 @@ export function DictationButton({
         const failedDraft = sessionDraft.current;
         end();
         const recording = "recording" in failure ? failure.recording : null;
-        const id = recording ? keepFailedRecording(recording, startedScope, failedDraft) : null;
+        const conflict = failure.kind === "host" && failure.conflict;
+        const id = recording
+          ? keepFailedRecording(recording, startedScope, failedDraft, conflict)
+          : null;
         if (id === null) {
           reportFailure(failure);
           return;
@@ -542,6 +548,28 @@ export function DictationButton({
           )}
         </button>
       </Tip>
+      {!phase && kept?.conflict ? (
+        <Tip label={t("dictation.recordAgain")}>
+          <button
+            type="button"
+            className={cn("q-ibtn", className)}
+            disabled={disabled}
+            aria-label={t("dictation.recordAgain")}
+            onClick={() => {
+              if (session.current || !takeFailedRecording(scope, kept.id)) return;
+              button.current?.focus();
+              toggle();
+            }}
+          >
+            <Trash2Icon
+              className="q-icon"
+              strokeWidth={1.5}
+              style={{ width: iconSize, height: iconSize }}
+              aria-hidden
+            />
+          </button>
+        </Tip>
+      ) : null}
       <span className={listening ? "q-faint text-small" : "sr-only"} aria-live="polite">
         {listening ? (
           <SwapLabel

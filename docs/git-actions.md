@@ -205,7 +205,8 @@ pull request…*, *Writing pull request…*, *Opening pull request…*):
 
 **The chain is pinned.** Each step carries the branch and latest commit
 shown when you confirmed it. A push or pull request also carries the remote
-and push URL. The pull request names its destination repository (see *Forks*).
+and push URL, and a pull the URL it fetches from where that is another one. When
+that one changed, rein stops and names the new one. The pull request names its destination repository (see *Forks*).
 A commit-only chain ignores remote changes. When a commit succeeds, the next
 step expects that exact commit, even if a hook created another one after it.
 
@@ -385,8 +386,9 @@ changes.
 A file you left out is never taken without a word. When the list is cut short,
 or the daemon is too old to take a choice, **Commit** and **Generate** wait:
 go back to **Only staged files**, when those are all listed, or **Take every
-file**. The git button commits everything, so while a changed file is left out
-it opens the panel instead, and the rest of its steps run from there.
+file**. The git button commits everything, so while a file is left out it opens
+the panel instead, and the rest of its steps run from there. That holds for a
+file that has no changes just now as well: it can have some again by the commit.
 
 A commit forgets the message and the choice it was sent with. What you type
 while it runs is kept for the next one, and so is a message in the panel when
@@ -448,8 +450,10 @@ When rollback is incomplete, even if a hook reset the index to a new HEAD,
 the error includes the saved original index
 and a command to inspect it in the checkout. rein keeps up to three per
 checkout in its data folder for four weeks. It never installs one by itself.
-If an existing index cannot be backed up, staging stops. A new repository
-with no index yet can make its first commit as usual.
+This also protects partially staged files when you leave **Include unstaged
+changes** off. If rein cannot preserve the existing index, the commit stops
+before any staging or hooks. A new repository with no index yet can make
+its first commit as usual.
 
 A hook can amend a commit after Git creates it. rein records the original
 ID in the branch reflog, even where reflogs are normally off. If the branch
@@ -520,8 +524,11 @@ the commit is refused before anything is staged, naming the git version.
 
 The destination shown for a push must be the only one Git will write to.
 If a remote has several push addresses, choose a remote with one destination.
-rein checks the resolved addresses again before a push and after fetching
-for a pull. Restacking uses the same check and checkout reservation. Opening
+rein checks the resolved addresses again before a push. Pull checks the
+fetch address before and after fetching. If that address differs from the
+push address, Pull needs a separate confirmation of the fetch address in
+the request. Refresh Git status and update older apps to send it.
+Restacking uses the same check and checkout reservation. Opening
 a pull request holds the reservation until the forge answers.
 
 **Push** publishes the current branch under its own name on the push remote:
@@ -593,6 +600,8 @@ metadata again on every read. Explicit
 commit and review reads can still publish a verified stat refresh (ADR-207).
 Apps that subscribe to status updates hear when another Git switches the
 branch or releases the checkout's index lock, including in a linked worktree.
+A commit in rein also refreshes open diffs against HEAD. Where the checkout
+has a HEAD reflog, rein watches it for commits made in a terminal.
 If the system cannot watch that folder, refresh on focus still works.
 
 Pre-push hooks have the same 30-minute safety limit as a commit. You can

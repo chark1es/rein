@@ -1,4 +1,5 @@
 import { getClient, onClientChange } from "@/lib/store/appStore";
+import { frontOwner, ownedKey } from "@/lib/store/pageOwner";
 import type { ReinClient } from "./client";
 
 /**
@@ -28,7 +29,14 @@ import type { ReinClient } from "./client";
 
 type WatchClient = Pick<ReinClient, "request" | "onReady">;
 
-type Watch = { host: string; workspace: string };
+type Watch = {
+  host: string;
+  workspace: string;
+  /** Whose folder it is: no other computer is told of it. */
+  owner: string;
+  /** The connection it was last sent on, which is told when it ends. */
+  sentTo: WatchClient | null;
+};
 
 const counts = new Map<string, number>();
 const owners = new Map<string, Watch>();
@@ -53,12 +61,12 @@ let sends = 0;
 let listeningForReplacements = false;
 
 function keyOf(host: string, workspace: string): string {
-  return `${host}\u0000${workspace}`;
+  return ownedKey(frontOwner(), host, workspace);
 }
 
 /** `resent`: its views were already showing files, and may have missed changes. */
-function sendWatch(client: WatchClient, watch: Watch, resent: boolean): void {
-  const key = keyOf(watch.host, watch.workspace);
+function sendWatch(client: WatchClient, key: string, watch: Watch, resent: boolean): void {
+  watch.sentTo = client;
   sends += 1;
   const send = sends;
   sentOnThisClient.set(key, send);
@@ -84,8 +92,8 @@ function sendWatch(client: WatchClient, watch: Watch, resent: boolean): void {
 
 function resendHeldWatches(client: WatchClient): void {
   for (const [key, watch] of owners) {
-    if (sentOnThisClient.has(key)) continue;
-    sendWatch(client, watch, true);
+    if (sentOnThisClient.has(key) || watch.owner !== frontOwner()) continue;
+    sendWatch(client, key, watch, true);
   }
 }
 
@@ -121,11 +129,12 @@ function listenForReplacement(): void {
  *
  * The first caller sends `fs_watch`; the last release sends `fs_unwatch`.
  * Releasing twice is safe. A reconnect re-sends the watch on the same client,
- * and a replacement client re-sends every held watch on its first ready.
+ * and a replacement client of the same computer re-sends every held watch on its first
+ * ready. Another computer that comes to the front hears of none of them.
  *
  * `onMissed` runs each time a re-sent watch is in place again: files may have
  * changed unseen since the last one, so read again what is shown. It is tied
- * to this host and workspace, so another computer's same path never runs it.
+ * to this computer, host and workspace, so another one's same path never runs it.
  */
 export function retainWorkspaceWatch(
   host: string,
@@ -138,7 +147,8 @@ export function retainWorkspaceWatch(
   bindClient(client);
   const count = counts.get(key) ?? 0;
   counts.set(key, count + 1);
-  owners.set(key, { host, workspace });
+  const watch = owners.get(key) ?? { host, workspace, owner: frontOwner(), sentTo: null };
+  owners.set(key, watch);
   const listener = onMissed ? { notify: onMissed } : null;
   if (listener) {
     const listeners = missedListeners.get(key) ?? new Set();
@@ -146,7 +156,7 @@ export function retainWorkspaceWatch(
     missedListeners.set(key, listeners);
   }
   if (count === 0) {
-    sendWatch(client, { host, workspace }, false);
+    sendWatch(client, key, watch, false);
   }
 
   let released = false;
@@ -166,15 +176,16 @@ export function retainWorkspaceWatch(
     counts.delete(key);
     owners.delete(key);
     sentOnThisClient.delete(key);
-    // `fs_unwatch` names no computer: it would also stop the watch another
-    // one's same path holds.
-    if ([...owners.values()].some((held) => held.workspace === workspace)) return;
-    const carrier = bound ?? client;
+    const carrier = watch.sentTo ?? bound ?? client;
+    // `fs_unwatch` names no host: it would also stop the watch that another host's
+    // same path holds on this connection.
+    const isHeld = (held: Watch) => held.workspace === workspace && held.sentTo === carrier;
+    if ([...owners.values()].some(isHeld)) return;
     void carrier.request({ type: "fs_unwatch", workspace }).catch(() => undefined);
   };
 }
 
 /** The host/workspace pairs currently watched, for tests and diagnostics. */
 export function watchedWorkspaces(): string[] {
-  return [...counts.keys()];
+  return [...owners.values()].map(({ host, workspace }) => `${host}\u0000${workspace}`);
 }

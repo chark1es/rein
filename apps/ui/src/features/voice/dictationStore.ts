@@ -4,6 +4,8 @@ import { onAccountTeardown } from "@/features/remote/accountTeardown";
 import type { DictationSettings, ProtoError } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { dismissToast, getClient, useApp } from "@/lib/store/appStore";
+import { createFrontState } from "@/lib/store/frontState";
+import { frontOwner } from "@/lib/store/pageOwner";
 import type { ToastId } from "@/lib/toast";
 
 /**
@@ -28,36 +30,24 @@ const initialState: HostDictationState = {
   saveError: null,
 };
 
-let state = initialState;
-const listeners = new Set<() => void>();
-
-function patch(next: Partial<HostDictationState>): void {
-  state = { ...state, ...next };
-  for (const listener of listeners) listener();
-}
+const front = createFrontState(initialState);
 
 export function useHostDictation<T>(selector: (value: HostDictationState) => T): T {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => selector(state),
-    () => selector(state),
-  );
+  const read = () => selector(front.read());
+  return useSyncExternalStore(front.subscribe, read, read);
 }
 
 export function getHostDictationState(): HostDictationState {
-  return state;
+  return front.read();
 }
 
 /** Exposed for tests; production never calls it. */
 export function resetHostDictationForTests(next: Partial<HostDictationState> = {}): void {
-  state = { ...initialState, ...next };
-  for (const listener of listeners) listener();
+  front.reset(next);
 }
 
 export async function loadHostDictation(): Promise<void> {
+  const { update: patch } = front.here();
   patch({ loading: true, error: null });
   try {
     const response = await getClient().request({ type: "get_dictation_settings" });
@@ -72,6 +62,7 @@ export async function loadHostDictation(): Promise<void> {
 }
 
 export async function saveHostDictation(settings: DictationSettings): Promise<boolean> {
+  const { update: patch } = front.here();
   patch({ saving: true, saveError: null });
   try {
     const response = await getClient().request({ type: "set_dictation_settings", settings });
@@ -89,14 +80,17 @@ export async function saveHostDictation(settings: DictationSettings): Promise<bo
 
 /**
  * Reads the host's settings once the connection is up, and again after it
- * comes back: another device may have changed them meanwhile.
+ * comes back: another device may have changed them meanwhile. So for another
+ * computer in front, which has its own.
  */
 export function useHostDictationData(): void {
   const online = useApp((app) => app.connection.status === "online");
+  const owner = useApp(() => frontOwner());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer in front has its own
   useEffect(() => {
     if (!online) return;
-    if (!state.loading) void loadHostDictation();
-  }, [online]);
+    if (!front.read().loading) void loadHostDictation();
+  }, [online, owner]);
 }
 
 /** Whether the host can transcribe: a generator and a model are picked. */
@@ -118,8 +112,8 @@ export const FAILED_RECORDING_TTL_MS = 10 * 60 * 1000;
 export const MAX_DICTATION_BYTES = 25 * 1024 * 1024;
 
 type FailedRecording = {
-  /** Which recording this is, so a Try again bound to it never sends another. */
-  id: number;
+  /** Only this handle goes into the composer. Keep the audio out of render snapshots. */
+  controls: { id: number; conflict: boolean };
   recording: Blob;
   scope: string;
   /** Which text of that scope it was spoken for: a queued message's id, or null for its draft. */
@@ -154,12 +148,13 @@ export function keepFailedRecording(
   recording: Blob,
   scope: string,
   draft: string | null = null,
+  conflict = false,
 ): number | null {
   dropFailedRecording();
   if (recording.size > MAX_DICTATION_BYTES) return null;
   const id = nextRecordingId++;
   const kept: FailedRecording = {
-    id,
+    controls: { id, conflict },
     recording,
     scope,
     draft,
@@ -176,7 +171,7 @@ export function keepFailedRecording(
 
 /** Names the toast that offers Try again for recording `id`. */
 export function setFailedRecordingToast(id: number, toast: ToastId): void {
-  if (failedRecording?.id === id) failedRecording.toast = toast;
+  if (failedRecording?.controls.id === id) failedRecording.toast = toast;
 }
 
 /**
@@ -186,7 +181,7 @@ export function setFailedRecordingToast(id: number, toast: ToastId): void {
  */
 export function takeFailedRecording(scope: string, id?: number): Blob | null {
   const kept = failedRecording;
-  if (!kept || kept.scope !== scope || (id !== undefined && kept.id !== id)) return null;
+  if (!kept || kept.scope !== scope || (id !== undefined && kept.controls.id !== id)) return null;
   dropFailedRecording();
   return expired(kept) ? null : kept.recording;
 }
@@ -207,7 +202,7 @@ export function dropFailedRecording(scope?: string): void {
 
 /** A conflict can take this recording's owner to Voice settings and back. */
 export function chooseForRecording(id: number): boolean {
-  if (failedRecording?.id !== id || expired(failedRecording)) return false;
+  if (failedRecording?.controls.id !== id || expired(failedRecording)) return false;
   failedRecording.choosing = true;
   return true;
 }
@@ -226,9 +221,9 @@ export function enterRecordingScope(scope: string): void {
   }
   // Strict Mode runs the returning composer's cleanup once during mount.
   // Resume normal cleanup after that pass, only for this recording.
-  const id = failedRecording.id;
+  const id = failedRecording.controls.id;
   queueMicrotask(() => {
-    if (failedRecording?.id === id) failedRecording.choosing = false;
+    if (failedRecording?.controls.id === id) failedRecording.choosing = false;
   });
 }
 
@@ -247,15 +242,15 @@ export function failedRecordingScope(): string | null {
   return kept?.scope ?? null;
 }
 
-/** Whether a recording is kept for `scope` now; re-renders when that changes. */
-export function useKeptRecording(scope: string): boolean {
+/** Bind the composer's actions to the recording it is showing. */
+export function useKeptRecording(scope: string): FailedRecording["controls"] | null {
   return useSyncExternalStore(
     (listener) => {
       keptListeners.add(listener);
       return () => keptListeners.delete(listener);
     },
-    () => failedRecording?.scope === scope,
-    () => false,
+    () => (failedRecording?.scope === scope ? failedRecording.controls : null),
+    () => null,
   );
 }
 

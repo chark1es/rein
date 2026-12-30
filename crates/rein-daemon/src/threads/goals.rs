@@ -139,7 +139,7 @@ impl ThreadManager {
                     pr_news: Vec::new(),
                     message: QueuedMessage {
                         client_message_id: None,
-                        revision: 0,
+                        revision: next_queue_row_revision(0, now),
                         message_id: QueuedMessageId::new_uuid_v7(),
                         text,
                         attachments: Vec::new(),
@@ -537,7 +537,7 @@ impl Inner {
                 pr_news: Vec::new(),
                 message: QueuedMessage {
                     client_message_id: None,
-                    revision: 0,
+                    revision: next_queue_row_revision(0, now),
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: prompt,
                     attachments: Vec::new(),

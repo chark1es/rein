@@ -462,10 +462,7 @@ export class TerminalController {
    * the identity is the same for every viewer that parsed the starting chunk.
    */
   send(data: string, reply: TerminalQueryReply | null = null): void {
-    if (data === "\x03" && !reply) {
-      if (this.reading) this.clipboard.cancel();
-      this.finishPaste(false);
-    }
+    if (data === "\x03" && !reply) this.interruptPaste();
     if (!this.client || this.streamId === 0) return;
     const seq =
       reply === null
@@ -709,13 +706,34 @@ export class TerminalController {
     this.inputBusySince = null;
   }
 
+  /** Only the first item can have opened a reservation on the daemon. */
+  private abortPartialPaste(): void {
+    const first = this.input[0];
+    if (first?.sent && first.paste) this.pasteAbort = first.paste + PASTE_ABORT;
+  }
+
+  /** Ctrl+C cancels a paste at any stage, including a full send window. */
+  private interruptPaste(): void {
+    if (this.reading) this.clipboard.cancel();
+    this.finishPaste(false);
+    const start = this.input.findIndex(
+      (item) => !item.seq && (item.pasted || item.chunks.length > 1),
+    );
+    if (start < 0) return;
+    this.cancelInputRetry();
+    this.abortPartialPaste();
+    // Keep earlier keystrokes and answers owed to the program. The next
+    // pump sends any abort before the interrupt, without waiting for an ack.
+    this.input = this.input.filter((item, index) => index < start || item.seq);
+    pushToast({ title: i18n.t("thread:terminal.pasteCancelled") });
+  }
+
   /** Never send the rest of a refused paste or a queued Enter behind it. */
   private dropInput(): void {
     if (this.reading) this.clipboard.cancel();
     this.cancelInputRetry();
-    const first = this.input[0];
+    this.abortPartialPaste();
     this.input = [];
-    if (first?.sent && first.paste) this.pasteAbort = first.paste + PASTE_ABORT;
     this.notSent();
     if (this.pasteAbort !== null && this.status.phase === "attached") {
       this.retryInputAfter(PASTE_ABORT_RETRY_MS);

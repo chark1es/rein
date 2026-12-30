@@ -12,14 +12,13 @@
 import { getRemoteState, remoteStore } from "@/features/remote/remoteStore";
 import { accountHost } from "./accountHost";
 import {
-  type KeptSlot,
+  hasAnyAfter,
   keptEntries,
   oldEntries,
   onKeptTaken,
   rereadOldEntries,
   setOldOwner,
   splitHost,
-  writtenAt,
 } from "./keptHost";
 import { namedComputers, onConnectionReady, proofsOf, reachableOwners } from "./store/appStore";
 import { accountMark, signedOutAt } from "./store/cache/instance";
@@ -68,7 +67,7 @@ function knownComputers(): Known[] | null {
 export type UnsureHost = {
   host: string;
   name: string;
-  /** Only what was written after this is offered; the rest can be another person's. */
+  /** Only what was written after this is offered, entry by entry; the rest can be another person's. */
   since: number;
 };
 
@@ -102,15 +101,13 @@ export function unsureHosts(): UnsureHost[] {
     // Only one that is this device's own is there for whoever uses it.
     const isDevices = known.some((each) => each.hosts.has(host) && isOfDevice(each.proofs));
     const since = isDevices ? 0 : (signedOutAt() ?? 0);
-    const isAnyLater = oldEntries().some((entry) => entry.host === host && isOffered(entry, since));
+    const isAnyLater = oldEntries().some(
+      (entry) => entry.host === host && hasAnyAfter(entry, since),
+    );
     if (isAnyLater) found.set(host, { host, name: plainName(bare), since });
   }
   return [...found.values()];
 }
-
-/** Whether an old entry is one of those that {@link UnsureHost.since} lets in. */
-export const isOffered = (slot: KeptSlot, since: number): boolean =>
-  since === 0 || (writtenAt(slot) ?? 0) > since;
 
 const listeners = new Set<() => void>();
 

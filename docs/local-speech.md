@@ -53,10 +53,12 @@ generator on these computers. They cannot check for a change of address.
 After a local model has been selected, the host needs a current speech choice before it can
 send audio to a generator. An older app without that choice needs an update. A restart also
 invalidates an earlier choice. If the host cannot verify your choice, use **Voice settings**
-on the notice to pick a local model. If the generator or address changed, restore the original
-destination. Changing only the model at the same address is fine. The app keeps the recording
+on the notice to pick a local model. If the selected model left the catalogue, pick another
+local model and retry. If the generator or address changed, restore the original destination.
+Changing only the model at the same address is fine. The app keeps the recording
 in memory for ten minutes. Return to the same draft and press the microphone to retry.
-Switching drafts or signing out discards the recording.
+If the original choice has expired, use **Discard and record again** beside the microphone
+to start over with the current settings. Switching drafts or signing out discards the recording.
 
 On older computers, dictation still works with a generator. The app compares the settings it can
 read before recording, before each upload and again before transcription. It cannot detect changes

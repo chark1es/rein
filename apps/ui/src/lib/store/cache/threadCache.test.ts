@@ -1120,21 +1120,30 @@ describe("whose a saved host is (ADR-323)", () => {
     expect(await cache.loadLog(b, "t1")).not.toBeNull();
   });
 
-  it("takes over what an older build saved of the only computer, and writes no log again", async () => {
-    const backend = memoryBackend();
-    const cache = new ThreadCache(backend);
-    await cache.saveHost("machine:a", snapshot(SAME, { machineId: "a" }));
-    await cache.saveLogs(SAME, [
+  /** A computer's threads as an older build saved them: by the daemon's name alone. */
+  async function savedBefore(backend: ReturnType<typeof memoryBackend>): Promise<void> {
+    const older = new ThreadCache(backend);
+    await older.saveHost("machine:a", snapshot(SAME, { machineId: "a" }));
+    await older.saveLogs(SAME, [
       { threadId: "t1", log: log([turn("u1", "one")], 11) },
       { threadId: "t2", log: log([turn("u2", "two")], 12) },
     ]);
-    const put = vi.spyOn(backend, "change");
+  }
+  const own = savedKeyFor(SAME, "machine:a");
+  const underOldName = async (backend: ReturnType<typeof memoryBackend>) =>
+    (await Promise.all([backend.getAll("lists"), backend.getAll("logs")]))
+      .flat()
+      .filter(({ key }) => key === SAME || key.startsWith(`${SAME}\u0000`));
+
+  it("takes over what an older build saved of the only computer, under keys of its own", async () => {
+    const backend = memoryBackend();
+    await savedBefore(backend);
+    const cache = new ThreadCache(backend);
     const saved = await cache.loadTarget("machine:a", "machine:a");
-    expect(put).toHaveBeenCalledTimes(1);
-    const own = savedKeyFor(SAME, "machine:a");
     expect(saved?.hostKey).toBe(own);
     expect(titles(saved)).toEqual(["t1", "t2"]);
     expect((await cache.loadLog(own, "t1"))?.nextSeq).toBe(11);
+    expect(await underOldName(backend)).toEqual([]);
     expect(await cache.loadHost(SAME)).toBeNull();
 
     // What is saved from now on takes its place, and nothing is there twice.
@@ -1145,6 +1154,75 @@ describe("whose a saved host is (ADR-323)", () => {
     expect(await rowsIn(backend)).toEqual({ hosts: [own], lists: 1, logs: 2 });
     await cache.clearTarget("machine:a");
     expect(await rowsIn(backend)).toEqual({ hosts: [], lists: 0, logs: 0 });
+  });
+
+  it("reads nothing that a tab of the older build saves of another computer after that", async () => {
+    const backend = memoryBackend();
+    await savedBefore(backend);
+    const cache = new ThreadCache(backend);
+    await cache.loadTarget("machine:a", "machine:a");
+    await cache.loadLog(own, "t1");
+    const older = new ThreadCache(backend);
+    await older.saveHost(
+      "machine:b",
+      snapshot(SAME, { machineId: "b", threads: [summary("of_b")] }),
+    );
+    await older.saveLogs(SAME, [{ threadId: "t1", log: log([turn("u1", "of b")], 99) }]);
+    expect(titles(await cache.loadTarget("machine:a", "machine:a"))).toEqual(["t1", "t2"]);
+    expect((await cache.loadLog(own, "t1"))?.nextSeq).toBe(11);
+  });
+
+  it("clears what such a tab saved of the same computer again, and keeps its own", async () => {
+    const backend = memoryBackend();
+    await savedBefore(backend);
+    const cache = new ThreadCache(backend);
+    await cache.loadTarget("machine:a", "machine:a");
+    await cache.loadLog(own, "t1");
+    await savedBefore(backend);
+    expect((await rowsIn(backend)).hosts.sort()).toEqual([SAME, own].sort());
+    expect((await cache.loadTarget("machine:a", "machine:a"))?.hostKey).toBe(own);
+    expect((await cache.loadLog(own, "t2"))?.nextSeq).toBe(12);
+    expect(await rowsIn(backend)).toEqual({ hosts: [own], lists: 1, logs: 2 });
+  });
+
+  describe("after the app was closed between the list and the logs", () => {
+    /** The list was taken over, and the logs are still where they were. */
+    async function closedBetween() {
+      const backend = memoryBackend();
+      await savedBefore(backend);
+      const closed = new Error("the app was closed");
+      const real = backend.change;
+      vi.spyOn(backend, "change")
+        .mockImplementationOnce(real)
+        .mockRejectedValueOnce(closed)
+        .mockRejectedValueOnce(closed);
+      const cache = new ThreadCache(backend);
+      await cache.loadTarget("machine:a", "machine:a");
+      // Read where it is meanwhile.
+      expect((await cache.loadLog(own, "t1"))?.nextSeq).toBe(11);
+      expect(await underOldName(backend)).toHaveLength(2);
+      return backend;
+    }
+
+    it("moves them at the next start", async () => {
+      const backend = await closedBetween();
+      const cache = new ThreadCache(backend);
+      await cache.loadTarget("machine:a", "machine:a");
+      expect((await cache.loadLog(own, "t1"))?.nextSeq).toBe(11);
+      expect(await underOldName(backend)).toEqual([]);
+      expect(await rowsIn(backend)).toEqual({ hosts: [own], lists: 1, logs: 2 });
+    });
+
+    it("uses none of them where a tab of the older build has written there since", async () => {
+      const backend = await closedBetween();
+      const older = new ThreadCache(backend);
+      await older.saveHost("machine:b", snapshot(SAME, { machineId: "b" }));
+      await older.saveLogs(SAME, [{ threadId: "t1", log: log([turn("u1", "of b")], 99) }]);
+      const cache = new ThreadCache(backend);
+      expect(titles(await cache.loadTarget("machine:a", "machine:a"))).toEqual(["t1", "t2"]);
+      expect(await cache.loadLog(own, "t1")).toBeNull();
+      expect(await cache.loadLog(own, "t2")).toBeNull();
+    });
   });
 
   it("shows for neither computer what an older build saved of both under one name", async () => {

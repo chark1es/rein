@@ -4,8 +4,10 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadId } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
+import { isBusy } from "@/lib/platform/otaSafeApply";
 import { forgetSavedThreads } from "@/lib/store/cache/instance";
 import {
+  CLAIM_MS,
   dropWorkFromBefore,
   dropWorkOrigins,
   resetKeptWorkForTests,
@@ -72,6 +74,18 @@ function type(text: string): void {
   const { result } = renderHook(() => useReviewDraft(place));
   const { side, startLine, endLine, lines } = input;
   act(() => result.current[1](() => ({ quote: { side, startLine, endLine, lines }, text })));
+}
+
+/** Another window on the same thread: its own copy of the modules over the same storage. */
+async function otherWindow(): Promise<typeof import("./reviewComments")> {
+  vi.resetModules();
+  const other = await import("./reviewComments");
+  const modules = {
+    ...(await import("@/lib/store/cache/keptWork")),
+    ...(await import("@/lib/store/cache/instance")),
+  };
+  await other.restoreReviewComments(reachDaemon(HOST, "local", "local", modules), thread);
+  return other;
 }
 
 /** Whether the browser would ask now; asking also writes what is not stored yet. */
@@ -267,13 +281,7 @@ describe("review comments kept on this device", () => {
     await settled();
 
     // Another window on the same thread, which shows both.
-    vi.resetModules();
-    const other = await import("./reviewComments");
-    const modules = {
-      ...(await import("@/lib/store/cache/keptWork")),
-      ...(await import("@/lib/store/cache/instance")),
-    };
-    await other.restoreReviewComments(reachDaemon(HOST, "local", "local", modules), thread);
+    const other = await otherWindow();
     const there = () => other.listReviewComments(thread, HOST);
     expect(there()).toHaveLength(2);
 
@@ -282,7 +290,12 @@ describe("review comments kept on this device", () => {
     if (!first) throw new Error("no comment");
     const mine = claimReviewComments([first]);
     // A second press while the first is asked sends nothing twice.
-    expect(claimReviewComments([first])).toEqual({ mine: [], unsure: [] });
+    expect(claimReviewComments([first])).toEqual({
+      mine: [],
+      unsure: [],
+      elsewhere: 0,
+      changed: 0,
+    });
     const [here, theirs] = await Promise.all([mine, other.claimReviewComments(there())]);
     expect([...here.mine, ...theirs.mine].map((comment) => comment.text).sort()).toEqual([
       "Keep it const.",
@@ -295,13 +308,7 @@ describe("review comments kept on this device", () => {
     await open();
     addReviewComment(input);
     await settled();
-    vi.resetModules();
-    const other = await import("./reviewComments");
-    const modules = {
-      ...(await import("@/lib/store/cache/keptWork")),
-      ...(await import("@/lib/store/cache/instance")),
-    };
-    await other.restoreReviewComments(reachDaemon(HOST, "local", "local", modules), thread);
+    const other = await otherWindow();
     const there = () => other.listReviewComments(thread, HOST);
     const claims = async () => {
       const both = await Promise.all([
@@ -317,6 +324,116 @@ describe("review comments kept on this device", () => {
     expect([words(), there().length]).toEqual([["Keep it const."], 1]);
     idb.allowWrites("rein-kept-work", "workIndex");
     expect(await claims()).toEqual({ mine: 1, unsure: 0 });
+  });
+
+  it("with the same edit open in two windows are sent once, and are gone from both", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    editReviewComment(id, "Keep it const, please.");
+    await settled();
+    const other = await otherWindow();
+    const [there] = other.listReviewComments(thread, HOST);
+    if (!there) throw new Error("no comment");
+    const claimed = await claimReviewComments(listReviewComments(thread, HOST));
+    expect(claimed.mine).toHaveLength(1);
+    deleteReviewComment(id, Promise.resolve());
+    await vi.waitFor(() => expect(other.listReviewComments(thread, HOST)).toEqual([]));
+    // Pressed there before it heard of it: nothing goes a second time.
+    expect(await other.claimReviewComments([there])).toMatchObject({ mine: [], elsewhere: 1 });
+    // Nor does a letter typed there bring it back.
+    other.editReviewComment(id, "Keep it const, please!");
+    await settled();
+    expect(rows()).toEqual([]);
+  });
+
+  it("go on as comments of their own where another window has other words", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    await settled();
+    // That window hears nothing of this one, as when the browser put it to sleep.
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const other = await otherWindow();
+    await claimReviewComments(listReviewComments(thread, HOST));
+    other.editReviewComment(id, "Not this, but");
+    deleteReviewComment(id, Promise.resolve());
+    await vi.waitFor(() => expect(rows()).toEqual([]));
+
+    // Pressed there: its own words go, once, and not the ones that went already.
+    const claimed = await other.claimReviewComments(other.listReviewComments(thread, HOST));
+    expect(claimed).toMatchObject({
+      mine: [{ shownAs: id, text: "Not this, but" }],
+      elsewhere: 0,
+    });
+    const own = claimed.mine[0]?.id ?? "";
+    expect(own).not.toBe(id);
+    // The box they were typed in stays open with them.
+    expect(renderHook(() => other.useReviewEdit(own)).result.current).toBe("Not this, but");
+  });
+
+  it("stay with the edit that another window stored since, when the comment is sent", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    await settled();
+    const other = await otherWindow();
+    other.editReviewComment(id, "Words of the other window");
+    await vi.waitFor(() => expect(rows()).toHaveLength(2), { timeout: 2_000 });
+    // This one shows the comment as it was, and sends that.
+    await claimReviewComments(listReviewComments(thread, HOST));
+    deleteReviewComment(id, Promise.resolve());
+    // The claim is given back rather than the comment ended.
+    const marks = () =>
+      [...(idb.rows("rein-kept-work", "workIndex")?.keys() ?? [])].filter((key) =>
+        String(key).startsWith("kept out"),
+      );
+    await vi.waitFor(() => expect(marks()).toEqual([]));
+    expect(rows()).toHaveLength(2);
+    expect(renderHook(() => other.useReviewEdit(id)).result.current).toBe(
+      "Words of the other window",
+    );
+  });
+
+  it("come back with their edit when the app ended before the draft had them", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    editReviewComment(id, "Keep it const, or");
+    await settled();
+    vi.useFakeTimers();
+    try {
+      const during = async <T>(work: Promise<T>): Promise<T> => {
+        await vi.advanceTimersByTimeAsync(200);
+        return work;
+      };
+      const asked = claimReviewComments(listReviewComments(thread, HOST));
+      if (!(asked instanceof Promise)) throw new Error("nothing to claim");
+      expect((await during(asked)).mine).toHaveLength(1);
+      // The draft is refused, and the app starts again at once.
+      deleteReviewComment(id, new Promise(() => undefined));
+      resetReviewComments();
+      await during(resetKeptWorkForTests());
+      await during(open());
+      // It may still be on its way: neither the comment nor its edit shows or goes.
+      expect(words()).toEqual([]);
+      expect(rows()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(CLAIM_MS + 200);
+      expect(words()).toEqual(["Keep it const."]);
+      expect(renderHook(() => useReviewEdit(id)).result.current).toBe("Keep it const, or");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hold back a reload by itself while they are only in the page", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    await settled();
+    expect(isBusy()).toBe(false);
+    const secret = addReviewComment({ ...input, path: ".env.local" });
+    // Its box is long gone from the page.
+    expect(isBusy()).toBe(true);
+    deleteReviewComment(secret.id);
+    await settled();
+    expect(isBusy()).toBe(false);
+    deleteReviewComment(id);
   });
 
   it("may go without a claim where nothing was ever stored", async () => {

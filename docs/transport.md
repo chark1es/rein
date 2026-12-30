@@ -709,7 +709,9 @@ With `resume_boot_ids` in the hello, store the issuing `daemon_boot_id` alongsid
 cursor. Include that id as `since_boot_id` in `Subscribe` with `since_seq` and `accepts_snapshot: true`.
 A backup can keep the journal id but replace later events (ADR-324). On `snapshot_required`,
 discard cached thread lists, logs and sequence floors for that journal and load the visible tail
-first. A client that sends a divergent boot cursor without accepting snapshots gets `conflict`.
+first. The daemon keeps the most recent 128 closed runs and every run closed within 30 days.
+A cursor from a run it no longer knows needs a snapshot too. A client that sends a divergent
+boot cursor without accepting snapshots gets `conflict`.
 
 The app's first subscribe goes out with the hello, before it knows whether the daemon reads
 `since_boot_id`, so that one never carries it (ADR-325). When the hello names the run that issued the
@@ -1058,8 +1060,11 @@ daemon computes it from the key connect gave it and its own, and serves it via
 
 The host-side confirmation is an admission gate, not just advice: a relay-
 provisioned key is pending until the host sends `ConfirmPairing { device_id,
-confirm }` (`admin`). Confirming adds the key to the allowlist; rejecting removes
-and revokes it. The relay therefore cannot swap in a device key and use the
+confirm, confirmation_id }` (`admin`). The opaque ID names the device and the key
+behind the displayed digits. A changed key returns `conflict` and requires a
+fresh comparison. Older apps can approve only the key last listed on that
+connection and can reject without listing. Confirming adds the key to the
+allowlist. Rejecting removes and revokes it. The relay therefore cannot swap in a device key and use the
 granted scopes before a person compares the codes. This applies to QR pairings
 too: the QR pins the daemon key for the phone, but the host still learns the
 device key from the relay. Pending entries do not expire while undecided.

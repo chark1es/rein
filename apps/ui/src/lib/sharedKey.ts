@@ -74,11 +74,27 @@ export function textsIn(stored: string | null): string[] {
   }
 }
 
+/** How long a value storage refused is not offered again by a mere look at it. */
+const REFUSED_RETRY_MS = 5_000;
+
+/** Stores what every key still has to store; run when the page is put away. */
+const waitingKeys = new Set<() => void>();
+let isWatchingPage = false;
+function storeWhenPutAway(store: () => void): void {
+  waitingKeys.add(store);
+  if (isWatchingPage || typeof window === "undefined") return;
+  if (typeof window.addEventListener !== "function") return;
+  isWatchingPage = true;
+  window.addEventListener("pagehide", () => {
+    for (const each of [...waitingKeys]) each();
+  });
+}
+
 /** A value of one key, with the changes that storage did not take. */
 export type SharedKey<T> = {
   /**
-   * The value as it is stored now, or what this window has where its last change is
-   * not stored or storage does not say. The same object until it changes.
+   * The value as it is stored now, with the changes on top that this window could not
+   * store; what it had last where storage does not say. The same object until it changes.
    */
   read(): T;
   /** Changes it, here in any case. False while that is not stored. */
@@ -87,15 +103,15 @@ export type SharedKey<T> = {
   save(next: (latest: T) => T): boolean;
   /** Whether everything this window changed is stored. */
   isStored(): boolean;
-  /** Another window wrote it: that value counts, below changes storage was never asked about. */
-  follow(): void;
   /** Forgets what is only here, as a new page has. */
   reset(): void;
 };
 
 /**
- * Changes that are only here are run again on what is stored once storage says what
- * that is, so `next` depends on nothing but the value it is given.
+ * A change that storage refused, or that it did not say the value for, is kept as what
+ * it does and not as the value it made: another window can store something else before
+ * it works again. It runs on what is stored by then, so `next` depends on nothing but
+ * the value it is given, and the owner of the key looks at the result (`validate`).
  */
 export function sharedKey<T>(options: {
   key: string;
@@ -103,79 +119,95 @@ export function sharedKey<T>(options: {
   parse: (stored: string | null) => T;
   /** The text to store, or null to remove the key. JSON unless given. */
   format?: (value: T) => string | null;
+  /**
+   * What of a changed value may be used and stored beside what is `stored`. For a rule
+   * between entries, which held when a change was made and may not on another value.
+   */
+  validate?: (value: T, stored: T) => T;
 }): SharedKey<T> {
-  const { key, parse, format = (value: T) => JSON.stringify(value) } = options;
+  const {
+    key,
+    parse,
+    format = (value: T) => JSON.stringify(value),
+    validate = (value: T) => value,
+  } = options;
   /** The text last read or written, and its value. */
   let known: { text: string | null; value: T } | null = null;
-  /** A whole value that storage refused to write: the newest there is until a write works. */
-  let refused: { value: T } | null = null;
-  /** Changes made while storage did not say what it holds. */
-  let missed: ((latest: T) => T)[] = [];
-  /** What this window shows. */
+  /** The changes that are only here, in their order, and since when storage refuses them. */
+  let waiting: ((latest: T) => T)[] = [];
+  let refusedAt: number | null = null;
+  /** What this window shows, and the text it was made from; undefined for none. */
   let here = parse(null);
+  let from: string | null | undefined;
 
-  /** What a change starts from; null where storage does not say. */
-  const latest = (): { value: T } | null => {
-    if (refused) return refused;
+  /** The value stored now with everything that waits on top, or null where storage does not say. */
+  const latest = (): { stored: T; value: T } | null => {
     const text = readKey(key);
     if (text === undefined) return null;
     if (known === null || known.text !== text) known = { text, value: parse(text) };
-    if (missed.length === 0) return known;
-    return { value: missed.reduce((value, change) => change(value), known.value) };
+    const stored = known.value;
+    if (waiting.length === 0) return { stored, value: stored };
+    // Not run again for every letter typed while storage is full.
+    if (from === text) return { stored, value: here };
+    const value = waiting.reduce((made, change) => change(made), stored);
+    return { stored, value: validate(value, stored) };
+  };
+  const show = (value: T): void => {
+    here = value;
+    from = known?.text;
   };
   const store = (value: T): boolean => {
     const text = format(value);
     try {
       writeKey(key, text, localArea);
     } catch {
+      refusedAt = Date.now();
       return false;
     }
     known = { text, value };
-    here = value;
-    refused = null;
-    missed = [];
+    waiting = [];
+    refusedAt = null;
+    waitingKeys.delete(storeWaiting);
+    show(value);
     return true;
   };
-  /** Stores a whole value, and where storage refuses it has it here alone. */
-  const make = (value: T): boolean => {
-    if (store(value)) return true;
-    refused = { value };
-    missed = [];
-    here = value;
-    return false;
-  };
+  function storeWaiting(): void {
+    const now = waiting.length > 0 ? latest() : null;
+    if (now && !store(now.value)) show(now.value);
+  }
 
   return {
     read() {
       const now = latest();
-      // Storage says again what it holds, so what was missed can go on top of it.
-      if (now && missed.length > 0) make(now.value);
-      else if (now) here = now.value;
+      if (!now) return here;
+      const isDue = refusedAt === null || Date.now() - refusedAt >= REFUSED_RETRY_MS;
+      if (waiting.length === 0 || !isDue || !store(now.value)) show(now.value);
       return here;
     },
     change(next) {
-      const base = latest();
-      if (!base) {
-        missed.push(next);
-        here = next(here);
-        return false;
+      const now = latest();
+      const value = now ? validate(next(now.value), now.stored) : next(here);
+      if (now && store(value)) return true;
+      waiting.push(next);
+      storeWhenPutAway(storeWaiting);
+      if (now) show(value);
+      else {
+        here = value;
+        from = undefined;
       }
-      return make(next(base.value));
+      return false;
     },
     save(next) {
-      const base = latest();
-      return base !== null && store(next(base.value));
+      const now = latest();
+      return now !== null && store(validate(next(now.value), now.stored));
     },
-    isStored: () => refused === null && missed.length === 0,
-    follow() {
-      if (readKey(key) === undefined) return;
-      refused = null;
-      here = latest()?.value ?? here;
-    },
+    isStored: () => waiting.length === 0,
     reset() {
       known = null;
-      refused = null;
-      missed = [];
+      waiting = [];
+      refusedAt = null;
+      from = undefined;
+      waitingKeys.delete(storeWaiting);
       here = latest()?.value ?? parse(null);
     },
   };

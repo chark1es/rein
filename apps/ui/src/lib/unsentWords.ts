@@ -4,7 +4,7 @@
  * reach (`HiddenComputers.tsx`, ADR-321). Every kind of kept words that belongs
  * to a computer is listed here or there.
  */
-import { formHostAt, type KeptSlot, parseKeptKey, storedHost } from "./keptHost";
+import { formHostAt, type IsAsked, type KeptSlot, parseKeptKey, storedHost } from "./keptHost";
 import { dropStash, onStashes, stashesOf } from "./promptStash";
 import { approvalDrafts, type FormDraft, formDrafts, queuedEdits } from "./sideDrafts";
 
@@ -21,9 +21,10 @@ const SIDE_FORMS = new Set(["side-question", "side-reply"]);
 const joined = (texts: readonly string[]): string =>
   texts.filter((text) => text.trim() !== "").join("\n\n");
 
-/** A branch to merge into is picked, not written. */
+/** A branch to merge into is picked, not written, and an issue that was sent only marked. */
+const NOT_WORDS = new Set(["base", "asked"]);
 const wordsIn = (form: FormDraft): string =>
-  joined(Object.entries(form).flatMap(([field, text]) => (field === "base" ? [] : [text])));
+  joined(Object.entries(form).flatMap(([field, text]) => (NOT_WORDS.has(field) ? [] : [text])));
 
 /** The key of an entry as it is stored, with its host at `at`. */
 const stored = (parts: readonly string[], at: number): string[] =>
@@ -37,10 +38,10 @@ const about = (parts: readonly string[], at: number): KeptSlot => ({
 });
 
 /** Everything of it that `isAsked` says yes to. */
-export function unsentWordsOf(isAsked: (slot: KeptSlot) => boolean): UnsentWords[] {
+export function unsentWordsOf(isAsked: IsAsked): UnsentWords[] {
   const answers = approvalDrafts
     .all()
-    .filter(({ parts }) => isAsked(about(parts, 0)))
+    .filter(({ parts, updatedAt }) => isAsked(about(parts, 0), updatedAt))
     .map(({ parts, value }): UnsentWords => {
       const { answers, feedback, left } = value;
       return {
@@ -53,7 +54,7 @@ export function unsentWordsOf(isAsked: (slot: KeptSlot) => boolean): UnsentWords
     });
   const edits = queuedEdits
     .all()
-    .filter(({ parts }) => isAsked(about(parts, 0)))
+    .filter(({ parts, updatedAt }) => isAsked(about(parts, 0), updatedAt))
     .map(
       ({ parts, value }): UnsentWords => ({
         id: `queued ${parts.join(" ")}`,
@@ -64,9 +65,9 @@ export function unsentWordsOf(isAsked: (slot: KeptSlot) => boolean): UnsentWords
     );
   const forms = formDrafts
     .all()
-    .filter(({ parts }) => {
+    .filter(({ parts, updatedAt }) => {
       const at = formHostAt(parts);
-      return at !== null && isAsked(about(parts, at));
+      return at !== null && isAsked(about(parts, at), updatedAt);
     })
     .map(
       ({ parts, value }): UnsentWords => ({

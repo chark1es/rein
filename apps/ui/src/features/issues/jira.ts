@@ -77,7 +77,13 @@ export class JiraApi extends IssueApi {
     filter: ForgeIssueFilter,
     cursor: string | null,
     query: string | null,
-  ): Promise<{ issues: JiraIssueSummary[]; nextCursor: string | null; readOnly: boolean }> {
+  ): Promise<{
+    issues: JiraIssueSummary[];
+    nextCursor: string | null;
+    readOnly: boolean;
+    /** Where the page was read; null from an older daemon. */
+    from: JiraProjectChoice | null;
+  }> {
     const response = await this.call(
       { type: "jira_list_issues", project_id: projectId, filter, cursor, query },
       "jira_issues",
@@ -86,6 +92,7 @@ export class JiraApi extends IssueApi {
       issues: response.issues,
       nextCursor: response.next_cursor,
       readOnly: response.read_only,
+      from: response.from ?? null,
     };
   }
 

@@ -447,15 +447,21 @@ export function persistNow(key: string): void {
 /** Keeps the page from reloading by itself; see `holdWaiting`. */
 let releaseWaiting: (() => void) | null = null;
 
+/** Whether a file is not on its computer yet, and nobody is bringing it there now. */
+function isUnsent(task: DraftTask): boolean {
+  if (task.invalid || task.restored) return false;
+  const { phase } = task.uploader.getSnapshot();
+  return task.waitsOn !== undefined || phase === "failed" || task.uploader.held;
+}
+
 /**
- * A file waiting for its upload that storage does not hold (its bytes are
- * still being read, are too many, or the quota refused them) exists only in
- * memory. Hold off automatic reloads until it is stored or the uploader takes
- * over.
+ * A file waiting for its upload, or whose upload failed, that storage does not hold (its
+ * bytes are still being read, are too many, or the quota refused them) exists only in
+ * memory. Hold off automatic reloads until it is stored or the uploader takes over.
  */
 function holdWaiting(): void {
   const waiting = [...draftsByThread].some(([key, tasks]) => {
-    const waits = tasks.filter((task) => task.waitsOn && !task.invalid);
+    const waits = tasks.filter(isUnsent);
     if (waits.length === 0) return false;
     if (waits.some((task) => !task.data)) return true;
     // A redraw reuses its key. A refused write can leave the old bytes there.

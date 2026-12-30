@@ -277,7 +277,8 @@ The picker chords open the composer's controls: model `⌘⌥M`, reasoning effor
 With `turn_runtime_modes` in the hello, a summary names the running turn's `turn_runtime_mode`.
 The thread's `runtime_mode` can already be the choice for the next turn. With
 `queue_message_revisions`, a queued row includes its sender's `client_message_id` when supplied.
-Send its `revision` as `expected_revision` beside `action` in `QueueMessage`. On `conflict`, keep
+Send its `revision` as `expected_revision` beside `action` in `QueueMessage`. Keep the full number,
+including zero from an older queue. Revisions can jump after an edit. On `conflict`, keep
 the person's words and show the changed queue before asking again.
 
 The running turn keeps its own permission ceiling, including on **Continue**. While the daemon

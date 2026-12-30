@@ -19,7 +19,7 @@ import {
   bindingFor,
   type CommandId,
   chordFromEvent,
-  commandForBinding,
+  commandRunBy,
   formatChord,
   useKeybindingsVersion,
 } from "@/lib/keybindings";
@@ -117,7 +117,7 @@ export function actionOf(
 ): { pane: PaneKey } | { command: CommandId } | null {
   const pane = paneKeys(find)[chord];
   if (pane) return { pane };
-  const command = commandForBinding(chord);
+  const command = commandRunBy(chord);
   return command && APP_COMMANDS.has(command) ? { command } : null;
 }
 

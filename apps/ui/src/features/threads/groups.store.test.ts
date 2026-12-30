@@ -243,6 +243,7 @@ function ready(hostId: string, machineId: string): ReadyInfo {
     daemonTimezone: "",
     threadLifecycle: 3,
     threadGroups: true,
+    ungroupMembers: true,
     serverVersion: "test",
     selfUpdate: null,
     deviceId: "device_test",
@@ -542,9 +543,58 @@ describe("thread group writes across computers (ADR-145)", () => {
       // The one that was joining goes by its own join, as its computer stamped it.
       expect(sent("local", "ungroup_threads")).toEqual([
         { type: "ungroup_threads", group_id: "g1", joined_before: T2 },
-        { type: "ungroup_threads", group_id: "g1", joined_before: T3 },
+        // That thread alone: another device may have added others in between.
+        { type: "ungroup_threads", group_id: "g1", joined_before: T3, thread_ids: ["t_new"] },
       ]);
       expect(sent("local", "set_thread_group").map((body) => body.group)).toEqual([beta]);
+    });
+
+    it("keeps the one that was joining, in sight, on a computer that cannot be asked for it alone", async () => {
+      store.patchMachine(store.getState().focus, () => ({ ungroupMembers: false }));
+      const joining = groups.setThreadsGroup(["t_new"], beta);
+      const leaving = groups.ungroupThreadGroup(group());
+      expect(groups.groupOfRow("t_new")).toBe("g1");
+      expect(groups.groupOfRow("t_desk")).toBeNull();
+      await settle();
+      answer({ type: "ack" });
+      await Promise.all([joining, leaving]);
+      expect(ungroups()).toEqual([T2]);
+    });
+
+    it("tries again for the one that was joining, by its own join, when only its request failed", async () => {
+      const others = fake.overrides.local;
+      let isDown = true;
+      fake.overrides.local = (body) => {
+        if (isDown && body.thread_ids) throw new Error("disk full");
+        return others?.(body);
+      };
+      const joining = groups.setThreadsGroup(["t_new"], beta);
+      const leaving = groups.ungroupThreadGroup(group());
+      await settle();
+      answer({ type: "ack" });
+      expect(await joining).toBe(true);
+      expect(await leaving).toBe(false);
+      expect(groups.pendingGroupWrites()).toEqual([
+        {
+          kind: "ungroup",
+          machine: store.getState().focus,
+          groupId: "g1",
+          joinedBefore: T2,
+          members: [{ threadId: "t_new", joinedBefore: T3 }],
+        },
+      ]);
+      isDown = false;
+      later(16_000);
+      runSync();
+      await settle();
+      await settle();
+      expect(sent("local", "ungroup_threads").at(-1)).toEqual({
+        type: "ungroup_threads",
+        group_id: "g1",
+        joined_before: T3,
+        thread_ids: ["t_new"],
+      });
+      expect(groups.pendingGroupWrites()).toEqual([]);
     });
 
     it("leaves a thread in the group another device moved it to meanwhile", async () => {
@@ -578,6 +628,34 @@ describe("thread group writes across computers (ADR-145)", () => {
       await leaving;
       expect(sent("local", "set_thread_group")).toHaveLength(1);
     });
+  });
+
+  it("says that a change may not have arrived when only its answer was lost", async () => {
+    // From the modules this window runs: `instanceof` tells a lost answer.
+    const { clientProto, ReinRequestError } = await import("@/lib/client/errors");
+    let error: Error = new ReinRequestError(clientProto("internal", "closed"));
+    fake.overrides.local = (body) => {
+      if (body.type.startsWith("list_")) return undefined;
+      throw error;
+    };
+    const said = async (act: () => Promise<boolean>) => {
+      fake.toasts.length = 0;
+      expect(await act()).toBe(false);
+      return fake.toasts.map((toast) => toast.title);
+    };
+    const leave = () => groups.setThreadsGroup(["t_desk"], null);
+    const rename = () => groups.renameThreadGroup(group(), "Launch");
+    const lost = error;
+    // Leaving last: a thread that may have left shows outside the group for a moment.
+    for (const [act, failed] of [
+      [rename, "Couldn’t rename the group"],
+      [leave, "Couldn’t take the thread out of its group"],
+    ] as const) {
+      error = lost;
+      expect(await said(act)).toEqual([expect.stringContaining("may not have reached")]);
+      error = new Error("disk full");
+      expect(await said(act)).toEqual([failed]);
+    }
   });
 
   it("takes a thread out of a group after putting it in, when that is the order pressed", async () => {

@@ -1056,3 +1056,92 @@ async fn restart_does_not_repeat_an_accepted_approval() {
     restored.poll_once().await;
     assert_eq!(messages(&sink).len(), 2);
 }
+
+#[tokio::test]
+async fn losing_a_jobless_workflow_needs_a_real_report_before_one_completion() {
+    use rein_forge::{WorkflowRun, WorkflowRuns};
+    let failed = check("failed", ForgeCheckStatus::Failure, Some(false), Some(3));
+    let (service, source, sink) = watching(|state| {
+        state.checks = checks("sha-1", vec![failed.clone()]);
+        state.signals.workflows = WorkflowRuns::Unfinished(vec![WorkflowRun {
+            id: "123".into(),
+            name: "queued".into(),
+            url: None,
+        }]);
+    })
+    .await;
+    source.set(|state| {
+        state.checks = checks("sha-1", Vec::new());
+        state.signals.workflows = WorkflowRuns::Unfinished(vec![]);
+    });
+    service.poll_once().await;
+    service.poll_once().await;
+    assert!(messages(&sink).is_empty());
+    source.set(|state| state.checks = checks("sha-1", vec![failed]));
+    service.poll_once().await;
+    service.poll_once().await;
+    assert_eq!(messages(&sink).len(), 1);
+    assert!(messages(&sink)[0].contains("other checks"));
+}
+
+#[tokio::test]
+async fn a_queued_hold_and_failure_survive_progress_elsewhere_and_expire_separately() {
+    use crate::threads::LinkFactsSource;
+    let (service, source, sink) = watching(|_| {}).await;
+    let id = thread("th_signals");
+    let read = |other, build| {
+        checks(
+            "sha-1",
+            vec![
+                check("build", build, Some(true), Some(3)),
+                check("lint", ForgeCheckStatus::Failure, Some(false), Some(2)),
+                check("other", other, Some(false), None),
+            ],
+        )
+    };
+    source.set(|s| {
+        s.signals.approvals = Some(vec![held("5", Some("staging")), held("6", None)]);
+        s.checks = read(ForgeCheckStatus::Queued, ForgeCheckStatus::Success);
+    });
+    service.poll_once().await;
+    let queued: Vec<PrNews> =
+        serde_json::from_slice(&serde_json::to_vec(&*sink.last_news.lock().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(queued.len(), 4, "{queued:?}");
+    let current = |text: &str| {
+        let part = queued.iter().find(|part| part.text.contains(text)).unwrap();
+        service.current_news(&id, part)
+    };
+    source.set(|s| s.checks = read(ForgeCheckStatus::InProgress, ForgeCheckStatus::Success));
+    service.poll_once().await;
+    assert!(current("staging"));
+    assert!(current("/runs/6"));
+    assert!(current("lint"));
+    assert!(current("required checks passed"));
+    assert_eq!(messages(&sink).len(), 1);
+
+    source.set(|s| {
+        s.signals.approvals = Some(vec![held("5", Some("production")), held("6", None)]);
+        s.checks = read(ForgeCheckStatus::InProgress, ForgeCheckStatus::Failure);
+    });
+    service.poll_once().await;
+    assert!(!current("staging"));
+    assert!(current("/runs/6"));
+    assert!(current("lint"));
+    assert!(!current("required checks passed"));
+    source.set(|s| {
+        s.signals.approvals = Some(vec![]);
+        s.checks = checks(
+            "sha-1",
+            vec![check(
+                "lint",
+                ForgeCheckStatus::Success,
+                Some(false),
+                Some(4),
+            )],
+        );
+    });
+    service.poll_once().await;
+    assert!(!current("lint"));
+    assert!(!current("/runs/6"));
+}

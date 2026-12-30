@@ -13,6 +13,7 @@ import type { ProtoError } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { getClient, pushToast } from "@/lib/store/appStore";
+import { createFrontState } from "@/lib/store/frontState";
 
 export type RewindSettingsState = {
   /** Whether file restore is on for this machine; `null` until loaded. */
@@ -33,21 +34,14 @@ const initialState: RewindSettingsState = {
   error: null,
 };
 
-let state: RewindSettingsState = initialState;
-const listeners = new Set<() => void>();
-
-function update(patch: Partial<RewindSettingsState>): void {
-  state = { ...state, ...patch };
-  for (const listener of listeners) listener();
-}
+const front = createFrontState(initialState);
 
 export function getRewindSettingsState(): RewindSettingsState {
-  return state;
+  return front.read();
 }
 
 export function subscribeRewindSettings(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
+  return front.subscribe(listener);
 }
 
 /** Re-renders the caller when the switch changes. */
@@ -61,13 +55,13 @@ export function useRewindSettings(): RewindSettingsState {
 
 /** Clears the store between tests. */
 export function resetRewindSettingsForTests(): void {
-  state = initialState;
-  listeners.clear();
+  front.reset();
 }
 
 /** Reads the machine-wide switch once per mount. */
 export async function loadRewindSettings(): Promise<void> {
-  if (state.loading) return;
+  const { read, update } = front.here();
+  if (read().loading) return;
   update({ loading: true });
   try {
     const response = await getClient().request({ type: "get_rewind_settings" });
@@ -87,6 +81,7 @@ export async function loadRewindSettings(): Promise<void> {
 
 /** Turns file restore on or off for this machine. */
 export async function setRewindFilesEnabled(enabled: boolean): Promise<boolean> {
+  const { update } = front.here();
   update({ saving: true, error: null });
   try {
     const response = await getClient().request({

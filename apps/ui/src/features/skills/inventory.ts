@@ -16,6 +16,7 @@ import type {
 import { clientProto, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
+import { frontOwner, isRetired, onOwnerRetired, ownedKey } from "@/lib/store/pageOwner";
 
 export type SkillAction = "enable" | "disable" | "remove";
 export type SkillChangeResult = {
@@ -27,8 +28,8 @@ export type SkillChangeResult = {
 export type SkillsState = {
   host: HostId | null;
   bulkBusy: boolean;
-  /** Unresolved refusals survive leaving Skills and switching computers. */
-  bulkReports: ReadonlyMap<HostId, SkillChangeResult>;
+  /** Unresolved refusals, by {@link reportKey}. They survive leaving Skills and switching computers. */
+  bulkReports: ReadonlyMap<string, SkillChangeResult>;
   inventory: SkillInventory | null;
   loading: boolean;
   refreshing: boolean;
@@ -71,12 +72,33 @@ let loadRevision = 0;
 let refreshAfterBulk = false;
 // A computer switch invalidates the inventory load, but requests already
 // sent can still fail. Only the latest batch on that computer may report.
-const bulkRevisions = new Map<HostId, number>();
+const bulkRevisions = new Map<string, number>();
+/** Grows as another computer comes to the front: what was asked of the last one is not this one's. */
+let computers = 0;
 const listeners = new Set<() => void>();
 
 export function set(patch: Partial<SkillsState>): void {
   state = { ...state, ...patch };
   for (const listener of listeners) listener();
+}
+
+/** Whose a report is: two computers can have the same host name, and the same skills. */
+export const reportKey = (host: HostId): string => ownedKey(frontOwner(), host);
+
+onOwnerRetired(() => {
+  const left = [...state.bulkReports].filter(([key]) => !isRetired(key));
+  if (left.length < state.bulkReports.size) set({ bulkReports: new Map(left) });
+});
+
+/** For a request: writes to the store only while the computer it was asked of is in front. */
+export function skillsHere(host: HostId): { set: typeof set; isHere: () => boolean } {
+  const from = computers;
+  return {
+    set: (patch) => {
+      if (from === computers) set(patch);
+    },
+    isHere: () => from === computers && state.host === host,
+  };
 }
 
 export function getSkillsState(): SkillsState {
@@ -251,15 +273,18 @@ export async function loadSkills(options: { force?: boolean } = {}): Promise<voi
 /** A bulk edit supersedes the list read in flight. Replay any refresh after it. */
 export function beginBulkChange(host: HostId) {
   const revision = ++loadRevision;
-  bulkRevisions.set(host, revision);
+  const place = reportKey(host);
+  bulkRevisions.set(place, revision);
   refreshAfterBulk = state.refreshing;
   set({ bulkBusy: true, refreshing: false });
   const current = () => revision === loadRevision && host === skillsHost();
   return {
+    /** Where its report goes, whichever computer is in front by then. */
+    place,
     current,
-    latest: () => bulkRevisions.get(host) === revision,
+    latest: () => bulkRevisions.get(place) === revision,
     finish() {
-      if (bulkRevisions.get(host) === revision) bulkRevisions.delete(host);
+      if (bulkRevisions.get(place) === revision) bulkRevisions.delete(place);
       if (revision === loadRevision) {
         set({ bulkBusy: false });
         if (refreshAfterBulk && current()) void loadSkills({ force: true });
@@ -297,6 +322,7 @@ export function ensureSkillEvents(): void {
   unsubscribeClient = onClientChange((client) => {
     // An answer still on its way is the other computer's.
     loadRevision += 1;
+    computers += 1;
     set({ ...initialState, bulkReports: state.bulkReports });
     attach(client);
   });

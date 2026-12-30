@@ -1616,7 +1616,7 @@ pub(crate) fn push_target_blocking(workspace: &Path, branch: &str) -> Option<Git
 fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitPushTarget> {
     validate_branch(branch).ok()?;
     validate_remote(&remote).ok()?;
-    let url = effective_push_url(workspace, &remote)?;
+    let destination = RemotePin::read(workspace, &remote).ok()?;
     let tracking = format!("refs/remotes/{remote}/{branch}");
     let remote_branch_exists = checked_ref(workspace, &tracking).ok()?;
     let (ahead, behind) = if remote_branch_exists {
@@ -1641,7 +1641,8 @@ fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitP
         });
     Some(GitPushTarget {
         remote,
-        url: display_remote(&url),
+        url: display_remote(&destination.push),
+        fetch_url: destination.split_fetch_url(),
         repo: None,
         branch: branch.to_owned(),
         remote_branch_exists,
@@ -1843,9 +1844,9 @@ fn parse_remotes(value: &str) -> Vec<String> {
 /// A remote's fetch URL as git resolves it (`insteadOf` applied), unredacted.
 fn fetch_url(workspace: &Path, remote: &str) -> Option<String> {
     validate_remote(remote).ok()?;
-    git_opt(workspace, &["remote", "get-url", remote], STATUS_TIMEOUT)
-        .and_then(|value| value.lines().next().map(|line| line.trim().to_owned()))
-        .filter(|value| !value.is_empty())
+    let bytes = git_read(workspace, &["remote", "get-url", remote], STATUS_TIMEOUT).ok()?;
+    let url = std::str::from_utf8(&bytes).ok()?.strip_suffix('\n')?;
+    (!url.is_empty() && !url.chars().any(char::is_control)).then(|| url.to_owned())
 }
 
 /// The fetch URL as configured, before any rewrite: `remote.<name>.url`.
@@ -1901,6 +1902,21 @@ impl RemotePin {
             GitActionError::Conflict("Git could not confirm a single push destination. Check the remote addresses before trying again.".into())
         })?;
         Ok(Self { fetch, push })
+    }
+
+    fn split_fetch_url(&self) -> Option<String> {
+        (self.fetch != self.push).then(|| display_remote(&self.fetch))
+    }
+
+    fn confirm_pull(&self, expect: Option<&GitTarget>) -> Result<(), GitActionError> {
+        self.confirm(expect)?;
+        match expect.and_then(|target| target.fetch_url.as_deref()) {
+            Some(url) if url != display_remote(&self.fetch) => Err(target_changed()),
+            None if self.fetch != self.push => Err(GitActionError::Conflict(
+                "The fetch and push addresses differ. Refresh Git status before pulling. An older app must be updated to confirm the fetch address.".into()
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn confirm(&self, expect: Option<&GitTarget>) -> Result<(), GitActionError> {
@@ -2106,20 +2122,13 @@ fn commit_pinned(
         None => None,
     };
 
-    // Staging goes to the real index before the hooks run, so a commit that
-    // fails after it puts the index back as it was.
-    let mut backup = None;
-    let stages = include_unstaged || paths.is_some();
-    if stages {
+    if include_unstaged || paths.is_some() {
         refuse_conflict_markers(workspace, paths.as_deref(), &budget)?;
-        backup = Some(
-            git::IndexBackup::take(workspace, budget.read()?).ok_or_else(|| {
-                GitActionError::Local(
-                    "Could not preserve the original index. Nothing was staged.".into(),
-                )
-            })?,
-        );
     }
+    // Even a staged-only commit runs hooks that can reset the index.
+    let mut backup = git::IndexBackup::take(workspace, budget.read()?).ok_or_else(|| {
+        GitActionError::Local("Could not preserve the original index. Nothing was staged.".into())
+    })?;
     let plan = CommitPlan {
         workspace,
         message,
@@ -2132,17 +2141,12 @@ fn commit_pinned(
         budget: &budget,
     };
     let action = format!("rein commit {}", uuid::Uuid::now_v7().simple());
-    if let Err(error) = stage_and_commit(&plan, &mut backup, &action) {
-        if !stages {
+    let mut attempted = false;
+    if let Err(error) = stage_and_commit(&plan, &mut backup, &action, &mut attempted) {
+        if !attempted {
             return Err(error);
         }
-        return Err(undo_staging(
-            workspace,
-            &target,
-            backup.as_ref(),
-            error,
-            backups,
-        ));
+        return Err(undo_staging(&plan, &backup, error, backups));
     }
 
     // The commit landed. Nothing below may report it as failed: a retry would
@@ -2257,21 +2261,33 @@ const MAYBE_STAGED: &str = "Files rein staged for this commit may still be stage
 /// a commit that landed after all keeps its index, and so does a branch that
 /// a hook or another git moved.
 fn undo_staging(
-    workspace: &Path,
-    target: &CommitTarget,
-    backup: Option<&git::IndexBackup>,
+    plan: &CommitPlan<'_>,
+    backup: &git::IndexBackup,
     error: GitActionError,
     backups: Option<&Path>,
 ) -> GitActionError {
-    let Some(backup) = backup else {
-        return error.with_note(
-            "Files rein staged for this commit may still be staged, because the staging before it could not be kept.",
-        );
-    };
+    let &CommitPlan {
+        workspace, target, ..
+    } = plan;
     let recover = |failure: GitActionError| match backups.and_then(|root| backup.recovery(root)) {
         Some(note) => failure.with_note(&note),
         None => failure,
     };
+    if !backup.added() {
+        // An `add` that failed can have staged some of its files. Otherwise only
+        // a hook or another writer could have changed this index. Offer
+        // inspection without ever overwriting the newer staging.
+        let note = if plan.include_unstaged || plan.paths.is_some() {
+            MAYBE_STAGED
+        } else {
+            "The index may have changed. Review the staged files before retrying."
+        };
+        return if backup.untouched(workspace, STATUS_TIMEOUT) {
+            error
+        } else {
+            recover(error.with_note(note))
+        };
+    }
     // The commit's own budget may be what ran out.
     let budget = CommitBudget {
         limit: STATUS_TIMEOUT,
@@ -2311,8 +2327,9 @@ fn undo_staging(
 /// so the caller can undo exactly that when this fails.
 fn stage_and_commit(
     plan: &CommitPlan<'_>,
-    backup: &mut Option<git::IndexBackup>,
+    backup: &mut git::IndexBackup,
     action: &str,
+    attempted: &mut bool,
 ) -> Result<(), GitActionError> {
     let &CommitPlan {
         workspace,
@@ -2380,16 +2397,15 @@ fn stage_and_commit(
             let mut prepare = || {
                 check()?;
                 crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
-                if let Some(backup) = backup.as_mut() {
-                    backup.prepare_add(workspace, run, input.as_deref(), budget.read()?);
-                }
+                backup.prepare_add(workspace, run, input.as_deref(), budget.read()?);
                 check()?;
-                if backup.as_ref().is_some_and(|backup| !backup.unchanged()) {
+                if !backup.unchanged() {
                     return Err(GitActionError::Conflict("The index changed during staging preparation. Review the new staged changes before trying again.".into()));
                 }
                 Ok(())
             };
             prepare()?;
+            *attempted = true;
             git_write_input(
                 workspace,
                 run,
@@ -2398,9 +2414,7 @@ fn stage_and_commit(
                 prepare,
                 budget,
             )?;
-            if let Some(backup) = backup.as_mut() {
-                backup.staged();
-            }
+            backup.staged();
         }
     }
 
@@ -2528,6 +2542,7 @@ fn stage_and_commit(
     only_chosen()?;
     recheck()?;
     check()?;
+    *attempted = true;
     if let Err(error) = git_write_output(
         workspace,
         &args,
@@ -3915,7 +3930,7 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
     let remote = push_remote(workspace, &branch)?;
     validate_remote(&remote)?;
     let destination = RemotePin::read(workspace, &remote)?;
-    destination.confirm(expect)?;
+    destination.confirm_pull(expect)?;
     let unchanged = || {
         if revert_in_progress(workspace) {
             return Err(GitActionError::Conflict(
@@ -4430,7 +4445,9 @@ fn push_pr_checked(
     if set_upstream {
         track_after_push(workspace, branch, remote, &destination);
     }
-    unchanged()?;
+    unchanged().map_err(|_| GitActionError::Conflict(
+        "Git confirmed the push, but the checkout or destination could no longer be verified. No pull request was opened. Refresh Git status before trying again.".into(),
+    ))?;
     Ok((true, head, writer))
 }
 

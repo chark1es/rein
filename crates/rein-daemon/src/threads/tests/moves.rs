@@ -542,6 +542,7 @@ async fn a_pull_never_moves_what_was_checked_out_during_its_fetch() {
             branch: "feature".into(),
             push_remote: None,
             push_url: None,
+            fetch_url: None,
             base_repo: None,
         };
         let error = crate::git_actions::pull(&manager, &id, Some(expect), naming())

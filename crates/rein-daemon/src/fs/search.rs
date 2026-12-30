@@ -145,29 +145,63 @@ impl Matcher for LineMatcher {
     }
 }
 
-// An escaped backslash followed by r is literal text, not a request
-// to include the carriage return in the line.
-fn names_carriage_return(pattern: &str) -> bool {
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\r' => return true,
-            '\\' => match chars.next() {
-                Some('r') => return true,
-                Some('x')
-                    if chars.as_str().starts_with("0d") || chars.as_str().starts_with("0D") =>
-                {
-                    return true;
+// The matcher accepts hex escapes directly. Translate the control-letter
+// spelling only in regexes, skipping escaped backslashes in every case.
+fn cr_pattern(pattern: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    let mut explicit = false;
+    let mut rewritten = String::new();
+    let mut start = 0;
+    let mut chars = pattern.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c == '\r' {
+            explicit = true;
+        } else if c == '\\' {
+            let Some((_, escape)) = chars.next() else {
+                break;
+            };
+            let rest = chars.as_str();
+            match escape {
+                'r' => explicit = true,
+                'c' if rest.starts_with('M') => {
+                    explicit = true;
+                    rewritten.push_str(&pattern[start..at]);
+                    rewritten.push_str(r"\r");
+                    let _ = chars.next();
+                    start = at + 3;
+                }
+                'x' | 'u' | 'U' => {
+                    let width = match escape {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    explicit |= match rest.strip_prefix('{') {
+                        Some(braced) => braced
+                            .trim_start_matches('0')
+                            .get(..2)
+                            .is_some_and(|end| end.eq_ignore_ascii_case("d}")),
+                        None => rest.get(..width).is_some_and(|digits| {
+                            digits.trim_start_matches('0').eq_ignore_ascii_case("d")
+                        }),
+                    };
                 }
                 _ => {}
-            },
-            _ => {}
+            }
         }
     }
-    false
+    if start == 0 {
+        return (pattern.into(), explicit);
+    }
+    rewritten.push_str(&pattern[start..]);
+    (rewritten.into(), explicit)
 }
 
 fn matcher(options: &SearchOptions) -> Result<LineMatcher, FsError> {
+    let (pattern, explicit_cr) = if options.regex {
+        cr_pattern(&options.query)
+    } else {
+        (options.query.as_str().into(), false)
+    };
     RegexMatcherBuilder::new()
         .case_insensitive(!options.case_sensitive)
         .fixed_strings(!options.regex)
@@ -175,11 +209,11 @@ fn matcher(options: &SearchOptions) -> Result<LineMatcher, FsError> {
         // own would refuse a portable pattern such as foo\r?$.
         .crlf(options.regex)
         .line_terminator(None)
-        .build(&options.query)
+        .build(&pattern)
         .map(|inner| LineMatcher {
             inner,
             regex: options.regex,
-            explicit_cr: options.regex && names_carriage_return(&options.query),
+            explicit_cr,
         })
         .map_err(|error| FsError::Invalid(format!("invalid search pattern: {error}")))
 }
@@ -197,6 +231,76 @@ pub(super) fn walker(root: &Path) -> ignore::WalkBuilder {
     builder
 }
 
+// A cached canonical parent can be replaced by a link between two entries.
+// Linux can check every component in the same operation that opens the file.
+// Keep the portable pre-open check where that operation is unavailable.
+#[derive(Default)]
+struct Candidates {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    portable: bool,
+    #[cfg(test)]
+    resolutions: usize,
+}
+
+impl Candidates {
+    fn open(&mut self, path: &Path, cancelled: impl FnOnce() -> bool) -> io::Result<std::fs::File> {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if !self.portable {
+            match open_without_links(path) {
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                    self.portable = true;
+                }
+                result => return result,
+            }
+        }
+        #[cfg(test)]
+        {
+            self.resolutions += 1;
+        }
+        if path.canonicalize()? != path || cancelled() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        std::fs::File::open(path)
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn open_without_links(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: open_how consists of integer fields. The kernel requires
+    // any fields we do not use to be zero.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: name is NUL terminated and both inputs live for the call.
+    // The size passed is that of the initialized structure.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            &raw const how,
+            size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful openat2 returns a new descriptor we alone own.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd as libc::c_int) })
+}
+
 /// Walks and searches the workspace, sending batches to `tx`. Returns how
 /// many walk entries it looked at.
 fn run(
@@ -208,6 +312,14 @@ fn run(
     let Ok(root) = super::PickerRoot::open(options.workspace.clone()) else {
         return 0;
     };
+    if !options.workspace.is_absolute()
+        || options
+            .workspace
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return 0;
+    }
     let mut builder = walker(&options.workspace);
     builder
         .max_filesize(Some(MAX_FILE_BYTES))
@@ -237,6 +349,7 @@ fn run(
     let mut total = 0usize;
     let mut truncated = false;
     let mut visited = 0usize;
+    let mut candidates = Candidates::default();
 
     for entry in builder.build() {
         // Nobody listens any more: stop before the next file, not after
@@ -261,10 +374,7 @@ fn run(
             continue;
         }
         let relative = name.replace('\\', "/");
-        if !path.canonicalize().is_ok_and(|p| p == path) || tx.is_closed() {
-            continue;
-        }
-        let Ok(file) = std::fs::File::open(path) else {
+        let Ok(file) = candidates.open(path, || tx.is_closed()) else {
             continue;
         };
         let Ok(opened) = same_file::Handle::from_file(file) else {
@@ -446,6 +556,33 @@ mod tests {
         panic!("the search ended without a final batch");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sibling_opens_count_resolutions_and_refuse_a_replaced_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("folder");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let mut candidates = Candidates::default();
+        for i in 0..20 {
+            let file = folder.join(i.to_string());
+            std::fs::write(&file, "ok").unwrap();
+            candidates.open(&file, || false).unwrap();
+        }
+        let expected = 20;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let expected = if candidates.portable { expected } else { 0 };
+        assert_eq!(candidates.resolutions, expected);
+        std::fs::write(outside.path().join("private"), "outside").unwrap();
+        std::fs::rename(&folder, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
+        assert!(candidates.open(&folder.join("private"), || false).is_err());
+    }
+
     #[test]
     fn a_sparse_match_reaches_the_forwarder_before_the_end_of_the_walk() {
         let dir = tempfile::tempdir().unwrap();
@@ -580,11 +717,22 @@ mod tests {
             assert_eq!(hit.column, 3);
             assert!(hit.preview.ends_with("1;"));
         }
-        for query in [r"1;\r$", r"1;\x0d$", r"1;\x0D$", "1;\r$"] {
+        for query in [
+            r"1;\r$",
+            r"1;\x0d$",
+            r"1;\x0D$",
+            r"1;\u000D$",
+            r"1;\U0000000d$",
+            r"1;\u{D}$",
+            r"1;\x{0d}$",
+            r"1;\cM$",
+            "1;\r$",
+        ] {
             assert_eq!(find(query), &hits[..1], "{query:?}");
         }
         assert!(find(r"\s$").is_empty());
-        assert!(find(r"\\r|\s$").is_empty());
+        assert!(find(r"\\r|\\cM|\\u000D|\s$").is_empty());
+        assert_eq!(cr_pattern(r"\\cM\cM\cM").0, r"\\cM\r\r");
         assert!(find("1;.$").is_empty());
         // Without an anchor the whole buffer is searched at once.
         assert!(find("1;.").is_empty());

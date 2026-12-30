@@ -38,7 +38,8 @@
     "leftOut": "The issue was created, but the tracker left out some labels or assignees",
     "targetChanged": "Where this project files issues has changed, so nothing was sent. Check the target, then create the issue again.",
     "useTarget": "Use {{target}}",
-    "checking": "Checking where this project files issues…"
+    "checking": "Checking where this project files issues…",
+    "unconfirmed": "No answer came back, so this issue may already be filed. Look for it on the tracker before you create it again."
   },
   "projects": {
     "label": "Projects",
@@ -101,7 +102,11 @@
     "sending": "Sending…",
     "comment": "Comment",
     "rejected": "The tracker did not accept that.",
-    "notReadYet": "This is still being read, so nothing was sent. Try again in a moment."
+    "notReadYet": "This is still being read, so nothing was sent. Try again in a moment.",
+    "unconfirmed": "Not confirmed",
+    "lostAnswer": "No answer came back, so the change may have been made. The issue is read again: look at it before you try again.",
+    "stillSending": "The same change is still on its way with another account. Wait for it first.",
+    "commentsNotLoaded": "The next comments did not load."
   },
   "jira": {
     "readOnly": "This Jira project is not attached to a project here, so its issues are read-only. Choose it for a project in Settings → Source control & issues.",
@@ -120,6 +125,8 @@
       "public": "The customer can read it and may be notified."
     },
     "sendInternal": "Add internal note",
-    "sendPublic": "Reply to customer"
-  }
+    "sendPublic": "Reply to customer",
+    "otherSite": "This account answered with an issue of another Jira site, so it is not shown. Read the list again."
+  },
+  "movedListing": "This project's issues come from somewhere else now. Read the list again."
 }

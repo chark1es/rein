@@ -53,7 +53,9 @@ import {
   emitScheduleFrame,
   emitUsageFrame,
 } from "./frames";
+import { knowsRepeat, type Offers, REPEAT_IDS, unknownGuard } from "./guards";
 import { relayLink } from "./linkPace";
+import { isSameComputer, type ReachedComputer } from "./reached";
 import { isRepeatableRead } from "./repeatable";
 import type {
   ClientOptions,
@@ -290,19 +292,9 @@ type ResponseOfTable<T extends ClientRequest["type"]> = T extends keyof AnswerTy
   ? Extract<ResponseBody, { type: AnswerTypes[T] }>
   : ResponseOfOthers<T>;
 
-/** Revert needs a daemon that verifies the turn and refuses redirected paths. */
-function isGuardedRevert(body: ClientRequest): boolean {
-  return (body.type === "fs_write" || body.type === "fs_delete") && body.revert !== undefined;
-}
-
 /** The MCP editor's add-only and guarded-update requests (`hello.mcp_edits`). */
 function isMcpEdit(body: ClientRequest): boolean {
   return body.type === "mcp" && (body.request.type === "create" || body.request.type === "update");
-}
-
-/** A delete that relies on the daemon checking `base_etag` (a revert's, ADR-222). */
-function isGuardedDelete(body: ClientRequest): boolean {
-  return body.type === "fs_delete" && body.base_etag !== undefined;
 }
 
 /** Requests only a daemon that reports `hello.secrets` understands (ADR-151). */
@@ -982,25 +974,17 @@ export function sentOnce(body: ClientRequest): boolean {
 
 /**
  * Requests that are safe to send a second time: the reads `repeatable.ts`
- * names, a thread start that carries a start id (the daemon runs one start id
- * once, ADR-062), a message that carries a client message id when the daemon
- * deduplicates them (`hello.client_message_ids`, ADR-093), a side question under its
- * start id when the daemon joins repeats (`hello.side_chat_start_ids`), and, only to a
- * daemon that reports `hello.idempotent_actions`, the thread actions, a Stop
+ * names, a request whose id the daemon knows from the first copy (`REPEAT_IDS`:
+ * a start, a message, a side question), and, only to a daemon that reports
+ * `hello.idempotent_actions`, the thread actions, a Stop
  * that names the turn it meant and an approval answer, each sent wrapped in
  * `once` (ADR-210). An older daemon would apply a second copy on top of a
  * change made since, stop the turn that took the first one's place, or refuse
  * an answer it took.
  */
-export function isIdempotent(
-  body: ClientRequest,
-  clientMessageIds: boolean,
-  idempotentActions = false,
-  sideChatStartIds = false,
-): boolean {
-  if (body.type === "create_thread") return body.start_id !== undefined;
-  if (body.type === "send_message") return clientMessageIds && body.client_message_id !== undefined;
-  if (body.type === "start_side_chat") return sideChatStartIds && body.start_id !== undefined;
+export function isIdempotent(body: ClientRequest, hello: Offers): boolean {
+  if (REPEAT_IDS[body.type]) return knowsRepeat(body, hello);
+  const idempotentActions = hello.idempotent_actions === true;
   // A Stop that names no turn could stop the next one, or end a wait.
   if (body.type === "interrupt") return idempotentActions && body.turn_id !== undefined;
   if (ONCE_ACTIONS.has(body.type)) return idempotentActions;
@@ -1587,9 +1571,6 @@ export class ReinClient {
   private machineAppearanceSupported = false;
   /** Whether the daemon reads `op://` references and opens secret cards (ADR-151). */
   private secretsSupported = false;
-  /** Whether `fs_delete` honours `base_etag` (`hello.guarded_delete`, ADR-222). */
-  private guardedDeleteSupported = false;
-  private guardedRevertSupported = false;
   /** Whether the daemon answers `fs_search_cancel` (`hello.fs_search_cancel`, ADR-209). */
   private fsSearchCancelSupported = false;
   private fsFindFilesSupported = false;
@@ -1614,9 +1595,21 @@ export class ReinClient {
   private mcpEditsSupported = false;
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
   private threadTailSupported = false;
+  /** The last hello, for what a request depends on (`guards.ts`). */
+  private lastHello: Offers = {};
+  /** Every computer that answered here, for {@link numberOf}. */
+  private readonly computers: ReachedComputer[] = [];
+  /** The number of the one this socket reached. */
+  private reachedComputer = 0;
+  /** The same as the listeners know it: a request made before they do is for the one before. */
+  private knownComputer = 0;
+  /** How often a daemon came back without the history this client had read from it. */
+  private historiesLost = 0;
   terminalPaste = false;
   terminalPasteAck = false;
   workspaceUpdatesSupported = false;
+  /** Whether a diff names the version of the file it was made from (`hello.diff_etags`). */
+  diffEtagsSupported = false;
   private longPushSupported = false;
   /**
    * Whether a Stop naming its turn and an approval answer may be resent after
@@ -2359,6 +2352,12 @@ export class ReinClient {
    * request that is cut off by a dropped connection is sent again after each
    * reconnect until its deadline. Other writes are never replayed: they may
    * already have been applied.
+   *
+   * A request belongs to the computer that was reached when it was made. A plain
+   * address can come back with another one, which never gets it (ADR-321), and what it
+   * depends on is asked of the daemon that is there when it is written (`guards.ts`).
+   * Only the hello, the subscribe and the list asked for along with them go to whoever
+   * answers: they say who it is.
    */
   async request<T extends ClientRequest["type"]>(
     body: Extract<ClientRequest, { type: T }>,
@@ -2366,15 +2365,22 @@ export class ReinClient {
       timeoutMs?: number;
       pipelineAfterHello?: boolean;
       /**
-       * Whether the daemon this connection reached is the one the request is for. Asked
-       * right before every copy is written, as a plain address can come back with another.
+       * For a caller that knows more than which computer the request was made for, which
+       * is always asked: whether it may still go. Asked right before every copy is written.
        */
       isForDaemon?: () => boolean;
+      /**
+       * The {@link computer} that work of more than one request began with: this step is
+       * for that one, also when another has answered since.
+       */
+      computer?: number;
     } = {},
   ): Promise<ResponseOf<T>> {
     if (body.type === "hello" || body.type === "subscribe") {
       return this.dispatch(body, options);
     }
+    // 0 before the first hello: whoever answers that is the one it is for.
+    let madeFor = options.pipelineAfterHello ? 0 : (options.computer ?? this.knownComputer);
     // An explicit application deadline (e.g. an install hold) stays fixed.
     const fixed = options.timeoutMs !== undefined;
     const slack = fixed ? 0 : (this.transport?.slackMs?.() ?? 0);
@@ -2467,14 +2473,6 @@ export class ReinClient {
     if (SECRETS_REQUESTS.has(body.type) && !this.secretsSupported) {
       throw new ReinRequestError(clientProto("unsupported", "secretsUnsupported"));
     }
-    // An older daemon ignores `base_etag` and deletes whatever the path holds,
-    // so a delete that depends on it is never sent there (ADR-222).
-    if (isGuardedRevert(body) && !this.guardedRevertSupported) {
-      throw new ReinRequestError(clientProto("unsupported", "guardedRevertUnsupported"));
-    }
-    if (isGuardedDelete(body) && !this.guardedDeleteSupported) {
-      throw new ReinRequestError(clientProto("unsupported", "guardedDeleteUnsupported"));
-    }
     // An older daemon cannot parse them; the editor falls back to `upsert`.
     if (isMcpEdit(body) && !this.mcpEditsSupported) {
       throw new ReinRequestError(clientProto("unsupported", "mcpEditsUnsupported"));
@@ -2489,13 +2487,7 @@ export class ReinClient {
     // bare to an older daemon could land twice.
     const actionId = sentOnce(body) && this.idempotentActionsSupported ? newActionId() : undefined;
     const resendable = () =>
-      isIdempotent(
-        body,
-        this.clientMessageIdsSupported,
-        this.idempotentActionsSupported,
-        this.sideChatStartIdsSupported,
-      ) &&
-      (!sentOnce(body) || actionId !== undefined);
+      isIdempotent(body, this.lastHello) && (!sentOnce(body) || actionId !== undefined);
     // The drop that cut off a copy already written. Whatever goes wrong after
     // it (a reconnect that never finishes, a socket that closes again before
     // the resend is written) cannot say the action never arrived: the outcome
@@ -2503,8 +2495,18 @@ export class ReinClient {
     let written: ReinRequestError | null = null;
     // The daemon process the cut-off copies went to.
     let writtenTo: string | null = null;
+    // How many histories were lost here when the first copy went.
+    const lostBefore = this.historiesLost;
     for (;;) {
+      if (options.pipelineAfterHello) {
+        // It says who answers, also when it is sent again.
+      } else if (madeFor === 0) madeFor = this.reachedComputer;
+      else if (madeFor !== this.reachedComputer) throw written ?? this.notConnected();
       if (options.isForDaemon?.() === false) throw written ?? this.notConnected();
+      const missing = unknownGuard(body, this.lastHello);
+      if (missing) {
+        throw written ?? new ReinRequestError(clientProto("unsupported", missing.kind));
+      }
       try {
         const wire =
           actionId === undefined
@@ -2544,11 +2546,47 @@ export class ReinClient {
           // copy may have landed before the restart, so a resend could run it
           // twice. The outcome stays unknown instead.
           if (actionId !== undefined && this.daemonBootIdNow !== writtenTo) throw written;
+          // So did one that went back to a backup, or a copy of its disk: the ids of
+          // messages and starts are in the history it lost.
+          if (this.historiesLost !== lostBefore && !isRepeatableRead(body)) throw written;
           continue;
         }
         throw error;
       }
     }
+  }
+
+  /**
+   * Which computer this connection reached last, as its listeners know: a number that is
+   * the same each time that computer answers ({@link isSameComputer}), and 0 before the
+   * first hello. Work of more than one request passes it on to each.
+   */
+  get computer(): number {
+    return this.knownComputer;
+  }
+
+  /** The number of the computer that said `hello`. */
+  private numberOf(hello: Offers): number {
+    const now: ReachedComputer = {
+      machineId: hello.daemon_machine_id ?? null,
+      journalId: hello.journal_id ?? null,
+      hostId: hello.local_host ?? null,
+    };
+    // The one that was here goes first: an older daemon can look like several.
+    const last = this.computers[this.reachedComputer - 1];
+    const at =
+      last && isSameComputer(last, now)
+        ? this.reachedComputer - 1
+        : this.computers.findIndex((each) => isSameComputer(each, now));
+    const known = this.computers[at];
+    if (!known) return this.computers.push(now);
+    // A daemon that is signed out for now is still the machine it was.
+    this.computers[at] = {
+      machineId: now.machineId ?? known.machineId,
+      journalId: now.journalId ?? known.journalId,
+      hostId: now.hostId ?? known.hostId,
+    };
+    return at + 1;
   }
 
   /**
@@ -2978,6 +3016,7 @@ export class ReinClient {
         requestedAtMs: helloSentAt,
         receivedAtMs: Date.now(),
       });
+      this.lastHello = hello;
       // Pushes from here on belong to this hello's ready, until it is sent.
       this.holdingAvailable = true;
       this.heldAvailable = undefined;
@@ -3019,8 +3058,6 @@ export class ReinClient {
       this.hostLoadNow = hello.host_load ?? null;
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
       this.secretsSupported = hello.secrets ?? false;
-      this.guardedDeleteSupported = hello.guarded_delete ?? false;
-      this.guardedRevertSupported = hello.guarded_revert ?? false;
       this.fsSearchCancelSupported = hello.fs_search_cancel ?? false;
       this.fsFindFilesSupported = hello.fs_find_files ?? false;
       this.searchDetailsSupported = hello.search_details ?? false;
@@ -3042,6 +3079,7 @@ export class ReinClient {
       this.terminalPaste = hello.terminal_paste ?? false;
       this.terminalPasteAck = hello.terminal_paste_ack ?? false;
       this.workspaceUpdatesSupported = hello.workspace_updates ?? false;
+      this.diffEtagsSupported = hello.diff_etags ?? false;
       this.longPushSupported = hello.long_push ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;
@@ -3142,6 +3180,8 @@ export class ReinClient {
           ) {
             this.lastSeq = pipelinedSubscribe.sinceSeq;
             this.ackSeq = pipelinedSubscribe.sinceSeq;
+            // Until this run has answered, the cursor is the one's that issued it.
+            this.cursorBootId = pipelinedSubscribe.bootId;
             resumeFrom = pipelinedSubscribe.sinceSeq;
           } else {
             resumeFrom = pipelinedSubscribe.sinceSeq ?? 0;
@@ -3212,6 +3252,7 @@ export class ReinClient {
       // session: waiting requests stay for the next socket's handshake.
       if (!live()) return;
       this.handshaken = true;
+      this.reachedComputer = this.numberOf(hello);
       this.lastInboundAt = Date.now();
       // Only now is the link back: a daemon that answers hello and drops during
       // the subscribe must keep its backoff and the time the outage began.
@@ -3262,6 +3303,7 @@ export class ReinClient {
         threadLifecycle: hello.thread_lifecycle ?? 1,
         continueAfterRestart: hello.continue_after_restart ?? null,
         threadGroups: hello.thread_groups ?? null,
+        ungroupMembers: hello.ungroup_members ?? false,
         threadMoves: hello.thread_moves ?? null,
         damagedThreads: hello.thread_recovery
           ? (this.heldDamaged ?? hello.damaged_thread_count ?? 0)
@@ -3292,6 +3334,7 @@ export class ReinClient {
       this.heldAvailable = undefined;
       this.heldAppearance = undefined;
       this.heldDamaged = undefined;
+      this.knownComputer = this.reachedComputer;
       emit([...this.readyListeners], ready);
       // One still unanswered closes its own replay first (`applySubscribeResult`).
       if (live() && this.subscribeAccepted) this.watchDamagedThreads();
@@ -3786,6 +3829,7 @@ export class ReinClient {
   private applySubscribeResult(result: Extract<ServerFrame, { kind: "response" }>["result"]): void {
     if ("Ok" in result) {
       const answer = result.Ok;
+      const issuedBy = this.cursorBootId;
       if (answer.type === "subscribed" || answer.type === "ack") {
         // From here on the cursors move with what this run of the daemon sends.
         this.cursorBootId = this.daemonBootIdNow;
@@ -3808,6 +3852,11 @@ export class ReinClient {
           this.skippedReplay = true;
           this.snapshotPending = true;
           if (behind) this.historyReplaced = true;
+          // Another run that does not go on from the cursor: only too long a gap, or a
+          // history without what was read.
+          if (behind || (issuedBy !== null && issuedBy !== this.daemonBootIdNow)) {
+            this.historiesLost += 1;
+          }
         }
         this.finishSubscribe(answer.replay_through ?? null, true);
         // It came after the handshake stopped waiting for it.

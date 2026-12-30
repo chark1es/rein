@@ -15,7 +15,7 @@ use rein_protocol::ForgeCapabilities;
 use rein_protocol::issues::{
     ForgeIssueCapabilities, ForgeIssueCloseReason, ForgeIssueFilter, ForgeIssueState,
     LinearAccount, LinearIssue, LinearIssueComment, LinearIssuePage, LinearIssueSummary,
-    LinearProjectTeam, LinearTeam, NewIssue,
+    LinearProjectTeam, LinearTeam, LinearTeamChoice, NewIssue,
 };
 
 /// What Linear's issue tracker can do, reported as one capability row so the
@@ -57,7 +57,7 @@ pub fn capabilities() -> ForgeCapabilities {
 }
 
 use crate::config::create_private_dir;
-use crate::forge::{ForgeServiceError, SecretStore};
+use crate::forge::{ForgeServiceError, IssuePageCursor, SecretStore};
 
 /// File holding public Linear connection metadata (never a key).
 pub const ACCOUNTS_FILE: &str = "linear-accounts.json";
@@ -245,18 +245,25 @@ impl LinearService {
     }
 
     /// Lists the issues of the team attached to a project.
-    pub async fn list_issues(
+    pub(crate) async fn list_issues(
         &self,
-        project_id: &str,
+        mapping: &LinearProjectTeam,
         filter: ForgeIssueFilter,
         cursor: Option<&str>,
         query: Option<&str>,
-    ) -> Result<LinearIssuePage, ForgeServiceError> {
-        let mapping = self.mapping(project_id)?;
-        let client = self.client(&mapping.account_id)?;
-        Ok(client
-            .list_issues(&mapping.team_id, filter, cursor, query)
-            .await?)
+    ) -> Result<(LinearTeamChoice, LinearIssuePage), ForgeServiceError> {
+        let from = LinearTeamChoice {
+            account_id: mapping.account_id.clone(),
+            team_id: mapping.team_id.clone(),
+        };
+        let list = IssuePageCursor::new(&mapping.project_id, &from, filter, query)?;
+        let after = list.read(cursor)?;
+        let client = self.client(&from.account_id)?;
+        let mut page = client
+            .list_issues(&from.team_id, filter, after, query)
+            .await?;
+        page.next_cursor = list.next(page.next_cursor);
+        Ok((from, page))
     }
 
     /// Reads one issue and a page of its comments.
@@ -437,6 +444,64 @@ mod tests {
         let encoded = serde_json::to_string(&account).unwrap();
         assert!(!encoded.contains(&key));
         assert_eq!(service.list_accounts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_linear_page_and_its_cursor_name_the_queried_team() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "viewer": {"name": "Alice", "email": "alice@example.test", "organization": {"name": "Acme"}},
+                    "issues": {"nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": "raw:after"}}
+                }
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let dir = home();
+        let service =
+            LinearService::open_with_endpoint(dir.path(), &format!("{}/graphql", server.uri()))
+                .unwrap();
+        let account = service
+            .connect(&["fixture", "lin", "ear"].join("-"))
+            .await
+            .unwrap();
+        let mut team = LinearProjectTeam {
+            project_id: "proj_1".into(),
+            account_id: account.account_id.clone(),
+            team_id: "team_1".into(),
+            team_key: "ENG".into(),
+            team_name: "Engineering".into(),
+        };
+        let filter = ForgeIssueFilter::Open;
+        let (from, page) = service
+            .list_issues(&team, filter, None, None)
+            .await
+            .unwrap();
+        assert_eq!(from.account_id, account.account_id);
+        let cursor = page.next_cursor.as_deref().unwrap();
+        service
+            .list_issues(&team, filter, Some(cursor), None)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+        assert_eq!(body["variables"]["teamId"], from.team_id);
+        assert_eq!(body["variables"]["after"], "raw:after");
+
+        team.team_id = "team_2".into();
+        assert!(matches!(
+            service.list_issues(&team, filter, Some(cursor), None).await,
+            Err(ForgeServiceError::Forge(ForgeError::Conflict(_)))
+        ));
+        team.team_id = from.team_id;
+        team.account_id = "other".into();
+        assert!(matches!(
+            service.list_issues(&team, filter, Some(cursor), None).await,
+            Err(ForgeServiceError::Forge(ForgeError::Conflict(_)))
+        ));
     }
 
     #[tokio::test]

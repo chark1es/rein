@@ -354,6 +354,11 @@ pub struct FsDiff {
     pub before: Option<String>,
     /// Current text, or `None` when the file was deleted or is binary.
     pub after: Option<String>,
+    /// Etag of the working file whose bytes this diff was made from. Absent for a deleted file, for a diff
+    /// between two commits and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub after_etag: Option<String>,
     /// True when either side could not be decoded.
     pub binary: bool,
     /// True when a side is over the read limit and was not loaded.

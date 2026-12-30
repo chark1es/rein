@@ -19,7 +19,7 @@ import {
   onConnectionReady,
   useApp,
 } from "@/lib/store/appStore";
-
+import { frontOwner } from "@/lib/store/pageOwner";
 import {
   groupSubagents,
   nativeSubagentsOf,
@@ -166,6 +166,22 @@ function markListsStale(): void {
   patch({ byThread });
 }
 
+/**
+ * Another computer came to the front: its threads can have the ids of the last one's,
+ * as a restored copy has, and a row here can be stopped or answered.
+ */
+function forgetLists(): void {
+  reads.clear();
+  patch({
+    byThread: {},
+    selected: null,
+    cancelling: null,
+    error: null,
+    focus: null,
+    focusTranscript: false,
+  });
+}
+
 let started = false;
 
 /** Starts the raw-event feed. Safe to call twice. */
@@ -173,8 +189,8 @@ export function initializeSubagents(): void {
   if (started) return;
   started = true;
   onConnectionReady(markListsStale);
-  // Only the computer in front is heard, so one coming back missed some.
-  onClientChange(markListsStale);
+  // Only the computer in front is heard, so one coming back is read anew as well.
+  onClientChange(forgetLists);
   onAppEvent(({ event, replayed }: { event: Event; replayed?: boolean }) => {
     if (
       event.type !== "subagent_spawned" &&
@@ -315,6 +331,8 @@ export async function loadSubagents(threadId: ThreadId, force = false): Promise<
   });
   const read = { threadId, updates: [] as SubagentView[] };
   reads.add(read);
+  // Another computer in front has threads of its own.
+  const owner = frontOwner();
   try {
     const response = await getClient().request({
       type: "subagent",
@@ -324,7 +342,7 @@ export async function loadSubagents(threadId: ThreadId, force = false): Promise<
         include_finished: true,
       },
     });
-    if (response.type !== "subagents") return;
+    if (response.type !== "subagents" || owner !== frontOwner()) return;
     const current = subagentStore.getState();
     const listed = Object.fromEntries(
       response.subagents.map((view) => [view.subagent_id, view]),
@@ -339,6 +357,7 @@ export async function loadSubagents(threadId: ThreadId, force = false): Promise<
       },
     });
   } catch (error) {
+    if (owner !== frontOwner()) return;
     const current = subagentStore.getState();
     const message = error instanceof Error ? error.message : String(error);
     patch({

@@ -1798,6 +1798,8 @@ impl TunnelAck {
 struct Connection {
     state: AppState,
     hello_done: bool,
+    // Last cards returned on this connection, for apps predating confirmation_id.
+    pairing_cards: HashMap<String, String>,
     topics: Arc<RwLock<Vec<Topic>>>,
     ready: Arc<AtomicBool>,
     last_seq: Arc<AtomicU64>,
@@ -2402,6 +2404,7 @@ async fn handle_socket<S, E>(
     let connection = Connection {
         state,
         hello_done: false,
+        pairing_cards: HashMap::new(),
         topics,
         ready,
         last_seq,
@@ -3294,6 +3297,7 @@ impl Connection {
                                 self.state.host_load.current(),
                             )),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
+                            ungroup_members: Some(true),
                             thread_moves: if crate::remote::account_or_admin(
                                 &self.state.devices,
                                 &self.origin,
@@ -3323,6 +3327,7 @@ impl Connection {
                             terminal_paste: true,
                             terminal_paste_ack: true,
                             workspace_updates: true,
+                            diff_etags: Some(true),
                             search_details: true,
                             long_push: true,
                             idempotent_actions: true,
@@ -3331,18 +3336,40 @@ impl Connection {
                         })
                     }
                 }
-                ClientRequest::PairingConfirmations => Ok(ResponseBody::PairingConfirmations {
-                    confirmations: self.state.devices.pending_confirmations(),
-                }),
-                ClientRequest::ConfirmPairing { device_id, confirm } => {
+                ClientRequest::PairingConfirmations => {
+                    let confirmations = self.state.devices.pending_confirmations();
+                    self.pairing_cards = confirmations
+                        .iter()
+                        .filter_map(|card| {
+                            Some((card.device_id.clone(), card.confirmation_id.clone()?))
+                        })
+                        .collect();
+                    Ok(ResponseBody::PairingConfirmations { confirmations })
+                }
+                ClientRequest::ConfirmPairing {
+                    device_id,
+                    confirm,
+                    confirmation_id,
+                } => {
                     let before = self
                         .state
                         .devices
                         .grants_before(self.state.devices.key_for_device(device_id.as_str()));
-                    let (decided, persisted) = self
-                        .state
-                        .devices
-                        .decide_pending(device_id.as_str(), confirm);
+                    let expected = match (confirmation_id.as_deref(), confirm) {
+                        (None, true) => self
+                            .pairing_cards
+                            .get(device_id.as_str())
+                            .map(String::as_str),
+                        (id, _) => id,
+                    };
+                    let (decided, persisted) = match self.state.devices.decide_pending(
+                        device_id.as_str(),
+                        confirm,
+                        expected,
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => return Some(refused(timer, id, error)),
+                    };
                     let result = match decided {
                         Some((key, true)) => {
                             if let Some(service) = &self.state.secure {
@@ -3394,13 +3421,18 @@ impl Connection {
                     // summaries read after, so a client can keep the rows it
                     // holds from a later event (ADR-204).
                     let head_seq = self.state.manager.journal_head().await.ok();
+                    let (threads, damaged) = self
+                        .state
+                        .manager
+                        .list_threads_snapshot(&filter, None)
+                        .await;
                     Ok(ResponseBody::Threads {
-                        threads: self.state.manager.list_threads(&filter).await,
+                        threads,
                         damaged_thread_count: crate::remote::may_recover_threads(
                             &self.state.devices,
                             &self.origin,
                         )
-                        .then(|| self.state.manager.damaged_count()),
+                        .then_some(damaged),
                         head_seq,
                     })
                 }
@@ -7946,6 +7978,7 @@ mod tests {
         let connection = Connection {
             state: state.clone(),
             hello_done: true,
+            pairing_cards: Default::default(),
             topics: Arc::new(RwLock::new(vec![Topic::All])),
             ready: Arc::new(AtomicBool::new(true)),
             last_seq: Arc::new(AtomicU64::new(0)),
@@ -8984,6 +9017,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linked_reads_recheck_accounts_before_publishing() {
+        let (_data, mut state, thread_id) = replay_fixture().await;
+        let (_server, _dir, forge, _repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let (conn, _rx) = replay_connection(&state, 4);
+        let gates = [
+            ClientRequest::ListThreadPullRequests {
+                thread_id: thread_id.clone(),
+            },
+            ClientRequest::ListThreadIssues { thread_id },
+        ]
+        .map(|request| reads::Gate::new(&conn, &request).unwrap());
+        for gate in &gates {
+            gate.ready().await.unwrap();
+        }
+        state.forge.remove_account("acct_pr").unwrap();
+        for gate in &gates {
+            assert!(gate.ready().await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn push_and_open_pr_keep_the_grant_but_lose_the_reply_on_disconnect() {
         let (_data, mut state, thread_id) = replay_fixture().await;
         let (_server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
@@ -9465,6 +9520,39 @@ mod tests {
         drop(connection);
         assert!(within("no obsolete answers", rx.recv()).await.is_none());
         drop(gate);
+    }
+
+    #[tokio::test]
+    async fn a_commit_or_a_push_from_a_previous_session_refreshes_the_same_viewer() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let commit = ClientRequest::GitCommit {
+            thread_id: thread_id.clone(),
+            message: "done".into(),
+            include_unstaged: false,
+            paths: None,
+            expect: None,
+        };
+        let push = ClientRequest::GitPush {
+            thread_id,
+            set_upstream: true,
+            long_push: true,
+            expect: None,
+        };
+        let viewer = conn.viewer_id;
+        let gate = reads::Gate::new(&conn, &commit).unwrap();
+        assert_eq!(
+            reads::GitNotice::for_request(&commit).source(viewer, &gate, false),
+            u64::MAX
+        );
+        let gate = reads::Gate::new(&conn, &push).unwrap();
+        assert_eq!(
+            reads::GitNotice::for_request(&push).source(viewer, &gate, false),
+            viewer
+        );
+        let pending = reads::GitNotice::for_request(&push);
+        conn.reads.cancel();
+        assert_eq!(pending.source(viewer, &gate, false), u64::MAX);
     }
 
     #[tokio::test]
