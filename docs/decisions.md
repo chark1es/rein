@@ -23184,22 +23184,32 @@ hold, buttons that did nothing.
 
 ### Decision
 
-- **A command that answers is bound to its request when it is offered.** The palette notes the approval whose
-  card can be seen as it opens. Its Approve and Deny go when that one is settled, and never move to the next.
-- **The chords belong to the thread's card only.** They stand down while the focus is in any other request, a
-  floating notice or a toast, and under the composer's suggestions.
+- **A command that answers is bound to its request when it is offered.** The approval whose card can be seen is
+  noted as the palette is asked for, by the wrapper that is always there: the palette's own code may still have to
+  load, under a frame that covers the thread. A card under the composer's suggestions, a dialog or the find bar
+  cannot be seen. Approve and Deny go when that request is settled, and never move to the next.
+- **The chords belong to the thread's card only.** They stand down while the focus is in any other request, and
+  under the composer's suggestions. The rule goes by where a card is, not by a list of kinds: whatever stands
+  over the message box, floats over the page, or is a section or a form with a primary button of its own.
+- **An answer is decided when its press begins** (`usePress`, ADR-301). The memory of a press lives above the
+  card's `key`. So one that began on a request that is gone is known when the next has its place, and answers
+  neither: on the approval's card, a question's choices, a guest's message, a shared tool's card and the phone's
+  sheet. A saved copy's buttons are replaced once the thread was read, and neither the focus nor a held key goes
+  over to the new ones.
 - **A held key presses only what it was pressed on.** `keepFocus` drops the repeats of `Enter` and `Space` when
   the focus has moved since. That covers every dialog and menu, the UI kit's own included, which no rule about
   single places could.
 - **Code that returns the focus without knowing to what never picks a button** (`focusBack`, `focusAgain`). The
   opener of a dialog does get it back, as people and screen readers expect, except from inside a request's
   card. An editor that closes goes back to its own Edit button as before: that button answers nothing.
-- **A thread's mode and its running turn's are two things.** `turnModes.ts` follows the summaries of all threads
-  and remembers what each running turn may still have. Codex carries the mode with every turn it starts, so it
-  is the next turn's. Claude Code confirms the change on the running session; only Plan can wait for a fresh
-  one. For OpenCode, whose running turn may not read its rules again, and for ACP agents, some of which take a
-  mode only when they start, nobody can say. There, and while a session may still be starting, the looser of
-  the two modes is named. That can be too careful, never too reassuring.
+- **A thread's mode and its running turn's are two things.** `turnModes.ts` remembers for each running turn the
+  loosest mode it may still have. Only Claude Code takes a mode up at once for certain: it confirms the change on
+  the running session, Plan aside, which can wait for a fresh one. Codex carries the mode with the prompt, but a
+  turn is announced before its prompt goes out, so Full access picked in between is already that turn's. For
+  OpenCode and ACP agents nobody can say. There, and while a session may still be starting, the looser mode is
+  named until the turn is over. That can be too careful, never too reassuring.
+- **Every summary counts, not only the last.** They are noted as they are folded in, before a flush keeps only the
+  newest one: while a window sleeps, a thread can go to Full access and back.
 - **A re-run names its commit.** `ForgeRerunChecks.expected_head` is optional, and `ForgeChecks.rerun.at_head`
   says that the daemon reads it. An older daemon is asked as before, and the page says that the newest commit
   runs.
