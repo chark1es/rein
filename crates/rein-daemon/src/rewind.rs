@@ -710,8 +710,11 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
             // to write, and nothing to report as restored.
             continue;
         }
-        if let Err(error) = apply_op(prepared, index) {
-            let rollback_error = rollback(prepared, index + 1).err();
+        let mut changed = false;
+        if let Err(error) = apply_op(prepared, index, &mut changed) {
+            // A failed preflight or rename never owned the person's
+            // latest edit. A failed folder sync follows a real change.
+            let rollback_error = rollback(prepared, index + usize::from(changed)).err();
             return match rollback_error {
                 // The record is this restore's only way back; keep it until
                 // the rollback itself is on disk, so the next startup can
@@ -766,7 +769,7 @@ impl RestoreOp {
 }
 
 /// Applies one path, writing through nothing.
-fn apply_op(prepared: &PreparedRestore, index: usize) -> Result<(), String> {
+fn apply_op(prepared: &PreparedRestore, index: usize, changed: &mut bool) -> Result<(), String> {
     let op = &prepared.ops[index];
     let entry = &prepared.entries[index];
     let original =
@@ -787,12 +790,12 @@ fn apply_op(prepared: &PreparedRestore, index: usize) -> Result<(), String> {
         RestoreChange::Symlink { target } => Replacement::Link(target),
         RestoreChange::Remove => {
             if original()? {
-                remove_file_durable(&op.absolute)?;
+                remove_and_sync(&op.absolute, changed)?;
             }
             return Ok(());
         }
     };
-    replace(&op.absolute, replacement, original)
+    replace(&op.absolute, replacement, original, changed)
 }
 
 /// Removes the restore journal after the cut committed.
@@ -1179,14 +1182,20 @@ fn rollback_record(
                 // Put back the exact bits the file had, not a default mode,
                 // and never write through a link that now sits at the path.
                 let mode = mode.unwrap_or(if *executable { 0o755 } else { 0o644 });
-                replace(&absolute, Replacement::File(&bytes, mode), still_applied)
-                    .map_err(|error| format!("could not put {} back: {error}", entry.path))?;
+                replace(
+                    &absolute,
+                    Replacement::File(&bytes, mode),
+                    still_applied,
+                    &mut false,
+                )
+                .map_err(|error| format!("could not put {} back: {error}", entry.path))?;
             }
             BackupRecord::Symlink { target } => {
                 replace(
                     &absolute,
                     Replacement::Link(Path::new(target)),
                     still_applied,
+                    &mut false,
                 )
                 .map_err(|error| format!("could not put {} back: {error}", entry.path))?;
             }
@@ -1396,6 +1405,7 @@ fn replace(
     path: &Path,
     replacement: Replacement<'_>,
     still_needed: impl FnOnce() -> Result<bool, String>,
+    changed: &mut bool,
 ) -> Result<(), String> {
     let parent = path
         .parent()
@@ -1450,7 +1460,10 @@ fn replace(
         }
         Ok(needed)
     }) {
-        Ok(true) => sync_dir(parent),
+        Ok(true) => {
+            *changed = true;
+            sync_dir(parent)
+        }
         result => {
             let _ = fs::remove_file(&staged);
             result.map(|_| ())
@@ -1533,8 +1546,13 @@ fn sync_dir(_dir: &Path) -> Result<(), String> {
 
 /// Removes a file or link and makes the removal durable.
 fn remove_file_durable(path: &Path) -> Result<(), String> {
+    remove_and_sync(path, &mut false)
+}
+
+fn remove_and_sync(path: &Path, changed: &mut bool) -> Result<(), String> {
     fs::remove_file(path)
         .map_err(|error| format!("could not remove {}: {error}", path.display()))?;
+    *changed = true;
     if let Some(parent) = path.parent() {
         sync_dir(parent)?;
     }
@@ -1573,15 +1591,20 @@ fn rollback(prepared: &PreparedRestore, count: usize) -> Result<(), String> {
             Err(error) => Err(error),
             Ok(None) => continue,
             Ok(Some(_)) => match backup {
-                Backup::File { bytes, mode } => {
-                    replace(path, Replacement::File(bytes, *mode), still_applied)
-                }
+                Backup::File { bytes, mode } => replace(
+                    path,
+                    Replacement::File(bytes, *mode),
+                    still_applied,
+                    &mut false,
+                ),
                 Backup::Absent => match path.symlink_metadata() {
                     Ok(_) => remove_file_durable(path),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     Err(error) => Err(format!("could not inspect {}: {error}", path.display())),
                 },
-                Backup::Symlink(target) => replace(path, Replacement::Link(target), still_applied),
+                Backup::Symlink(target) => {
+                    replace(path, Replacement::Link(target), still_applied, &mut false)
+                }
             },
         };
         if let Err(error) = restored
@@ -2488,6 +2511,21 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_before_a_replacement_does_not_hold_the_checkout() {
+        let fixture = Fixture::new(&[("a.txt", "before a"), ("b.txt", "before b")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after a");
+        write(&fixture.repo, "b.txt", "after b");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        write(&fixture.repo, "b.txt", "new work");
+        assert!(apply_restore(&prepared).unwrap_err().contains("b.txt"));
+        assert_eq!(read(&fixture.repo, "a.txt"), "after a");
+        assert_eq!(read(&fixture.repo, "b.txt"), "new work");
+        assert!(!prepared.unresolved());
+        assert!(pending_restore_ids(&fixture.store).is_empty());
+    }
+
+    #[test]
     fn a_live_abort_preserves_edits_after_application() {
         let fixture = Fixture::new(&[("a.txt", "before a"), ("b.txt", "before b")]);
         fixture.checkpoint("turn_1");
@@ -2563,7 +2601,7 @@ mod tests {
         // Crash after the first path: every applied path is put back.
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         let id = prepared.restore_id().to_owned();
-        apply_op(&prepared, 0).expect("apply the first path");
+        apply_op(&prepared, 0, &mut false).expect("apply the first path");
         assert_eq!(read(&fixture.repo, "a.txt"), "before a");
         let pending = read_pending_restore(&fixture.store, &id).expect("read");
         recover_restore(&fixture.store, &pending, false).expect("recover");
@@ -3624,7 +3662,7 @@ mod tests {
         let fixture = link_rollback_fixture();
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         // The restore puts the link back first; the next write fails.
-        apply_op(&prepared, 0).expect("restore the link first");
+        apply_op(&prepared, 0, &mut false).expect("restore the link first");
         FAIL_SYNC.with(|flag| flag.set(1));
         let result = apply_restore(&prepared);
         FAIL_SYNC.with(|flag| flag.set(0));
@@ -3648,7 +3686,7 @@ mod tests {
         let fixture = link_rollback_fixture();
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         let restore_id = prepared.restore_id().to_owned();
-        apply_op(&prepared, 0).expect("restore the link first");
+        apply_op(&prepared, 0, &mut false).expect("restore the link first");
 
         let pending = read_pending_restore(&fixture.store, &restore_id).expect("read");
         recover_restore(&fixture.store, &pending, false).expect("recover");
