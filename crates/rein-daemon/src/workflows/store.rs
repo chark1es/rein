@@ -1008,7 +1008,8 @@ impl Store {
     /// The ids of a workflow's running and waiting runs.
     pub async fn active_ids(&self, workflow: &str) -> Result<Vec<WorkflowRunId>> {
         let rows = sqlx::query(
-            "SELECT run_id FROM workflow_runs WHERE workflow = ? AND status IN ('running', 'waiting')",
+            "SELECT run_id FROM workflow_runs WHERE workflow = ?1 AND status IN ('running', 'waiting')
+             UNION SELECT run_id FROM workflow_stops WHERE workflow = ?1",
         )
         .bind(workflow)
         .fetch_all(&self.pool)

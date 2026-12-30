@@ -1029,6 +1029,10 @@ async fn unreadable_work_is_neither_relaunched_nor_forgotten_on_cancel() {
         cancelled.inner.store.pending_stops().await.unwrap().len(),
         1
     );
+    assert_eq!(cancelled.active_count("gate").await.unwrap(), 1);
+    assert_eq!(cancelled.active_count("other").await.unwrap(), 0);
+    cancelled.inner.store.clear_stop(&run).await.unwrap();
+    assert_eq!(cancelled.active_count("gate").await.unwrap(), 0);
     assert!(h.agents.stopped.lock().unwrap().is_empty());
 }
 
