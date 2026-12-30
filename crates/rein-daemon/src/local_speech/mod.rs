@@ -269,7 +269,11 @@ impl LocalSpeechService {
         }
         let path = root.join(SETTINGS);
         let marker = root.with_file_name(CHOSEN);
-        let choice = match std::fs::read(&path) {
+        let settings = std::fs::read(&path);
+        // An older host wrote even a cleared model to this file. Without a
+        // marker we cannot rule out a local recording made before it cleared.
+        let had_settings = settings.is_ok();
+        let choice = match settings {
             Ok(bytes) => serde_json::from_slice::<Saved>(&bytes).map_err(std::io::Error::other),
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
@@ -285,7 +289,7 @@ impl LocalSpeechService {
             Saved::default()
         });
         // Older installations have a settings file but no marker yet.
-        if (saved.model.is_some() || choice_required) && !marker.exists() {
+        if (had_settings || choice_required) && !marker.exists() {
             let _ = crate::text_generation::write_atomic(&marker, &[]);
         }
         Self {
@@ -295,7 +299,7 @@ impl LocalSpeechService {
             runtime,
             state: Mutex::new(State {
                 local_history: choice_required
-                    || saved.model.is_some()
+                    || had_settings
                     || !matches!(marker.try_exists(), Ok(false)),
                 saved,
                 choice_required,

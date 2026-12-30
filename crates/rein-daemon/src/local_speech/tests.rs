@@ -191,6 +191,17 @@ async fn opening_fetches_nothing() {
 }
 
 #[tokio::test]
+async fn a_cleared_pre_marker_choice_is_not_proof_a_recording_was_always_remote() {
+    let fixture = Fixture::new().await;
+    std::fs::create_dir_all(fixture.root()).unwrap();
+    std::fs::write(fixture.root().join(SETTINGS), r#"{"model":null}"#).unwrap();
+    let service = fixture.open();
+    assert!(!service.is_selected());
+    assert!(!service.permits_generator(None));
+    assert!(service.permits_generator(service.view().speech_epoch.as_deref()));
+}
+
+#[tokio::test]
 async fn switching_to_local_and_back_does_not_release_earlier_recordings() {
     let fixture = Fixture::new().await;
     fixture.serve_all_but(&[]).await;
