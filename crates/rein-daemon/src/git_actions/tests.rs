@@ -2234,10 +2234,9 @@ async fn the_probe_runs_no_submodule_hook_but_the_push_still_recurses() {
     );
 }
 
-/// A push writes every configured `pushurl`. One destination missing the
-/// branch means the push must run, even when another already has it.
+/// No confirmation can show a second destination.
 #[tokio::test]
-async fn a_branch_missing_at_any_push_destination_is_pushed() {
+async fn a_second_push_address_stops_the_push_before_either_destination_changes() {
     let repo = Repo::new();
     let first = Bare::new();
     let second = Bare::new();
@@ -2253,17 +2252,43 @@ async fn a_branch_missing_at_any_push_destination_is_pushed() {
 
     // A second destination appears after the branch was published to the first.
     repo.git(&["config", "--add", "remote.origin.pushurl", second_path]);
-    let pushed = push_for_pull_request(repo.path(), "origin", "main")
-        .await
-        .expect("push to the new destination");
-    assert!(pushed, "one destination lacks the branch, so the push runs");
-    assert_eq!(bare_head(second.path(), "main"), repo.head());
-    assert_eq!(bare_head(first.path(), "main"), repo.head());
+    let before = repo.head();
+    repo.git(&["commit", "--allow-empty", "-m", "unpublished"]);
+    assert!(matches!(
+        push_for_pull_request(repo.path(), "origin", "main").await,
+        Err(GitActionError::Conflict(_))
+    ));
+    assert!(matches!(
+        push_pinned(repo.path(), true, None),
+        Err(GitActionError::Conflict(_))
+    ));
+    assert_eq!(bare_head(first.path(), "main"), before);
+    assert!(!ref_exists(second.path(), "refs/heads/main"));
+}
 
-    let pushed = push_for_pull_request(repo.path(), "origin", "main")
-        .await
-        .expect("no-op");
-    assert!(!pushed, "every destination is up to date");
+#[test]
+fn a_fetch_redirect_or_a_second_writer_invalidates_an_open_pr() {
+    let (repo, _remote) = repo_with_remote();
+    let pin = RemotePin::read(repo.path(), "origin").unwrap();
+    let (_, _, writer) = push_pr_checked(
+        repo.path(),
+        "origin",
+        "main",
+        Deadline::after(OPEN_PR_BUDGET),
+        None,
+    )
+    .unwrap();
+    assert!(Writer::claim(repo.path()).is_err());
+    drop(writer);
+    assert!(Writer::claim(repo.path()).is_ok());
+    repo.git(&["remote", "set-url", "--push", "origin", &pin.push]);
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://example.invalid/redirect",
+    ]);
+    assert!(pin.verify(repo.path(), "origin").is_err());
 }
 
 /// A porcelain record classifies a rejection even when stderr says only

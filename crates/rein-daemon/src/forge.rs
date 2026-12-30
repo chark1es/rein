@@ -2155,7 +2155,7 @@ impl ForgeService {
         };
         // One budget for the lookup, the push and the forge request, so the
         // whole open never outlives the dialog's wait (see OPEN_PR_BUDGET).
-        let pushed =
+        let (pushed, _writer) =
             crate::git_actions::push_pr(workspace, remote, &branch, deadline, expect).await?;
         // A retry after a timeout the forge had already committed, or a
         // second click, reuses the open PR for this head and base, and only

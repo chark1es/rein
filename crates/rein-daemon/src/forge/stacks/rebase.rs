@@ -90,11 +90,15 @@ pub(super) struct Restacked {
 pub(super) fn restack(
     dir: &Path,
     remote: &str,
+    pin: &crate::git_actions::RemotePin,
     plan: &Plan,
     deadline: Deadline,
 ) -> Result<Restacked> {
+    let _writer = crate::git_actions::Writer::claim(dir).map_err(refused)?;
+    pin.verify(dir, remote).map_err(refused)?;
     let git = Git {
         dir,
+        pin,
         remote,
         deadline,
     };
@@ -106,6 +110,7 @@ pub(super) fn restack(
 struct Git<'a> {
     dir: &'a Path,
     remote: &'a str,
+    pin: &'a crate::git_actions::RemotePin,
     deadline: Deadline,
 }
 
@@ -474,6 +479,7 @@ impl Git<'_> {
             return Err(refused("the restack took too long"));
         }
         // `Err` is a push nobody saw the end of.
+        self.pin.verify(self.dir, self.remote).map_err(refused)?;
         let answer = match git::run_network_once(self.dir, &args, limit) {
             Ok((status, _, _)) if status.success() => {
                 self.unsee(&seen, &moves);
