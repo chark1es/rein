@@ -22628,6 +22628,21 @@ Pull request watches stay dormant and an explicit removal also removes a dormant
 A move with an outgoing attempt must record whether publication may have started. Only a
 departing attempt can be awaiting confirmation.
 
+### The interface
+
+One line per app, not per computer, says how many conversations could not be read, and opens a dialog
+with a part for each computer. The number comes with the hello and with every thread list, so late.
+Under the sidebar's list, where other late notices are, it would push up the folded sections, which stand
+at the list's bottom. So it takes the free room above them, and when the threads fill that, it stands past the
+end of the list, where only the scrolled length grows. The phone's inbox has it in the room every list
+keeps beside New thread. The line keeps its height for any number and any language.
+
+No event says that another device repaired one. The dialog reads its list when it opens, when the
+computer is back and when the number changes, and reads the thread list again if the two disagree. A **Try
+again** without an answer is not repeated: the list of damaged conversations tells whether it worked.
+The export counts the rows left out from the sequences that a page's `note` names in brackets, as the
+protocol has no field for them. A change of that note's form needs one in the interface.
+
 ## ADR-303: Share reconnect work without carrying access across sessions
 
 **Status:** accepted. Extends ADR-097 and ADR-290.

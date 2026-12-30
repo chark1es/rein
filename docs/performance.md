@@ -227,7 +227,7 @@ otherwise load it lazily (see below).
     their own loading state and preload automatically once the shell is idle (or when `InboxStart`
     mounts), so navigating never flashes blank.
   - Dialogs, sheets and media overlays: Command palette, New thread chooser, Shortcuts, Add
-    project, Custom snooze, Arrange threads, Link PR, Guest share, Rewind, Rename thread /
+    project, Custom snooze, conversations that could not be read, Arrange threads, Link PR, Guest share, Rewind, Rename thread /
     computer, Git actions, Phone sheets, `ImageViewer`, `ImageAnnotator` and the BLAKE3 upload
     hasher (`@noble/hashes`).
   - The shell keeps menu triggers, project run events, draft summaries, MCP approvals and library

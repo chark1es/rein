@@ -49,6 +49,24 @@ replaces it. Restore the file from a backup, or move `events.db` and any `events
 then (78 for data from a newer rein); the systemd service `reind service install` writes does not
 restart after either.
 
+**A conversation that could not be read.** When only some conversations are damaged, rein starts
+without them, keeps them exactly as they are, and everything else works as usual (ADR-302). A quiet
+line in the sidebar, and at the end of the phone's inbox, then says **1 conversation could not be read**.
+It opens a list with each one's title, project, folder and last activity, why it could not be read,
+and what waits with it: queued messages, scheduled runs, watched pull requests, threads that belong to it
+and its worktree, as far as rein can still tell. With several computers connected, each has its own part
+under its name. Two things can be done with each:
+
+- **Export** saves what can be read as one JSON file, on a phone through the share sheet. It says how
+  many rows could not be read, and the file lists their numbers under `unreadable_rows`. Closing the list or
+  losing the connection ends an export, and no file is saved.
+- **Try again** reads the conversation once more, for example after the file was repaired. If that works,
+  it is back in the thread list and can be read at once. It works normally after the next start of rein
+  on that computer: until then nothing in it runs or is sent. If it does not work, nothing changes.
+
+rein also tries again by itself each time it starts. It never deletes such a conversation, and does not offer
+to. Only this computer's own app and devices with full access to it see the line. Guests never do.
+
 Agents the daemon runs get your login shell's `PATH`, language, certificate bundle
 (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …) and `SSH_AUTH_SOCK`, read once from `$SHELL` when the
 app starts, even when rein was opened from the Dock, Finder or a launcher. The shell's `PATH`
