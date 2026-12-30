@@ -87,6 +87,41 @@ async fn github_checks(server: &MockServer) -> rein_forge::Result<rein_protocol:
 }
 
 #[tokio::test]
+async fn a_dismissal_after_three_hundred_reviews_still_replaces_an_approval() {
+    let server = MockServer::start().await;
+    mount_get(&server, format!("{GH_BASE}/pulls/42"), ok(GH_PR)).await;
+    let route = format!("{GH_BASE}/pulls/42/reviews");
+    for page in 1..=4 {
+        let state = if page == 4 { "DISMISSED" } else { "APPROVED" };
+        let rows =
+            vec![json!({"state":state,"user":{"login":"pat"}}); if page == 4 { 1 } else { 100 }];
+        let mut response = ResponseTemplate::new(200).set_body_json(rows);
+        if page < 4 {
+            response = response.insert_header(
+                "link",
+                format!("<{}{route}?page={}>; rel=\"next\"", server.uri(), page + 1).as_str(),
+            );
+        }
+        let mock = Mock::given(method("GET")).and(path(route.clone()));
+        let mock = if page == 1 {
+            mock.and(query_param("per_page", "100"))
+        } else {
+            mock.and(query_param("page", page.to_string()))
+        };
+        mock.respond_with(response).expect(1).mount(&server).await;
+    }
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let pr = client
+        .get_pr(&repo(ForgeKind::GitHub, &server.uri()), 42)
+        .await
+        .unwrap();
+    assert_eq!(
+        pr.reviewers[0].state,
+        rein_protocol::ForgeReviewState::Dismissed
+    );
+}
+
+#[tokio::test]
 async fn one_pr_read_shares_the_first_snapshot_and_rechecks_the_head() {
     let server = github_server(ok(GH_RUNS), ok(GH_STATUS_VERCEL)).await;
     mount_get(&server, format!("{GH_BASE}/pulls/42/reviews"), ok("[]")).await;

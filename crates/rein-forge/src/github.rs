@@ -153,12 +153,25 @@ impl GitHubClient {
     }
 
     async fn get_all(&self, url: &str, max_pages: usize) -> Result<Vec<Value>> {
+        self.pages(url, max_pages, false).await
+    }
+
+    // A later dismissal can reverse an earlier approval. Never calculate
+    // a verdict or offer an action from just the beginning of the history.
+    async fn review_pages(&self, url: &str) -> Result<Vec<Value>> {
+        self.pages(url, LINKED_PAGES, true).await
+    }
+
+    async fn pages(&self, url: &str, max_pages: usize, reviews: bool) -> Result<Vec<Value>> {
         let mut values = Vec::new();
         let mut next = Some(url.to_owned());
         let mut page = 0;
         while let Some(current) = next {
             page += 1;
             if page > max_pages {
+                if reviews {
+                    return Err(ForgeError::Parse("GitHub returned more review pages than can be read. The review verdict is incomplete.".into()));
+                }
                 break;
             }
             // Conditional: an unchanged list answers `304`, which GitHub
@@ -219,7 +232,7 @@ impl GitHubClient {
             "{}/pulls/{number}/reviews?per_page=100",
             self.repo_url(repo)
         );
-        let values = self.get_all(&url, 3).await?;
+        let values = self.review_pages(&url).await?;
         Ok(values.iter().filter_map(map_review).collect())
     }
 
@@ -1141,6 +1154,9 @@ impl Forge for GitHubClient {
             )
         );
         let mut pr = map_pr_detail(repo, value.as_ref().map_err(Clone::clone)?)?;
+        if let Some(Err(error @ ForgeError::Parse(_))) = reviews {
+            return Err(error.clone());
+        }
         pr.reviewers = latest_verdicts(
             reviews
                 .and_then(|r| r.as_ref().ok())
@@ -1326,7 +1342,7 @@ impl Forge for GitHubClient {
         let (pr, repository, reviews, viewer) = futures::try_join!(
             self.fetch_pr(repo, number),
             self.http.request(Method::GET, &repo_url, None, true),
-            self.get_all(&reviews_url, 3),
+            self.review_pages(&reviews_url),
             async { Ok::<_, ForgeError>(self.get_json(&user_url).await.ok()) },
         )?;
         let scopes = token_scopes(&repository.headers);
