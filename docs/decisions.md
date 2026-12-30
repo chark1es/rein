@@ -22055,3 +22055,14 @@ its thread before recovery writes anything. A failed database query still fails 
 The daemon logs the affected ID and retries recovery on the next start. Repairing the stored
 data needs no separate change to a quarantine list. An unfinished lifecycle upgrade runs again
 until every row can be migrated.
+
+Absence from the live list cannot prove deletion. The recovery registry keeps the IDs,
+workspace, project, parent and readable counts of pending messages and claims. The supervisor
+adds ownership and outstanding work from its own records. These facts can block cleanup,
+settlement or a move. They grant no filesystem access. Unknown ownership blocks the affected
+operation. Global journal compaction waits until all rows can be recovered.
+
+Workflow steps keep their checkpoints and pending stops while their targets cannot be read.
+Pull request watches stay dormant and an explicit removal also removes a dormant watch.
+A move with an outgoing attempt must record whether publication may have started. Only a
+departing attempt can be awaiting confirmation.

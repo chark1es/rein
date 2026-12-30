@@ -104,3 +104,13 @@ If the daemon cannot read a thread’s move, pending messages or lifecycle log o
 it leaves that thread offline and records its ID in the daemon log. Other threads can open.
 A move waiting for confirmation stays pending. Keep the journal on both computers for
 recovery. After repair, restart rein to try reading the thread again.
+
+An offline thread is absent from the thread list. Retrying its original start reports that
+the saved thread exists and needs repair. Workflows keep the step and any pending stop.
+A parent waits for an unreadable child and cannot move without it. Cleanup keeps folders
+that might belong to an offline thread.
+
+There is no repair or export button for an unreadable thread. Before attempting recovery,
+stop rein and keep a copy of the entire data directory on each computer involved. A backup
+from before the move can lack the record that prevents both computers from sending. Keep
+the originals until the destination receipt and the source move record have been checked.

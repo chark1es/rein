@@ -877,6 +877,12 @@ A thread that is running or waiting for the person cannot be settled or archived
 cannot archive its own thread during a turn. `threads_list` leaves archived threads out unless
 `include_archived` is true. `threads_search` finds them, and each carries `archived_at`.
 
+For another page of local `threads_list` results, pass the returned `next.after` as `after`
+with the same filters. It records the last activity time and thread ID, so newer arrivals
+and removed rows do not shift the next page. Older calls can still use `offset`. A linked
+computer's list still uses the offset in its reply. Search results and their continuation
+cursors count only threads the caller can access.
+
 ### Waiting tools
 
 An agent can end its turn without its thread reading as finished
