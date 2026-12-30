@@ -3257,6 +3257,7 @@ impl Connection {
                             terminal_paste: true,
                             terminal_paste_ack: true,
                             workspace_updates: true,
+                            search_details: true,
                             long_push: true,
                             idempotent_actions: true,
                             subagent_launch: true,
@@ -3910,13 +3911,20 @@ impl Connection {
                         return Some(reads::busy(id));
                     }
                     let forwarder = tokio::spawn(async move {
-                        let _permits = saved.await;
+                        static STARTS: Semaphore = Semaphore::const_new(8);
+                        let deadline = tokio::time::Instant::now() + reads::READ_WAIT;
+                        let Ok(_permits) = tokio::time::timeout_at(deadline, saved).await else {
+                            let _ = gate
+                                .answer(id, error_frame(id, reads::read_timeout()))
+                                .await;
+                            return;
+                        };
                         if let Err(error) = gate.ready().await {
                             let _ = tx.send(error_frame(id, error)).await;
                             return;
                         }
                         let sid = response_id.clone();
-                        let result = fs_block(fs, move |fs| {
+                        let start = reads::bounded_read(&STARTS, move || {
                             let ClientRequest::FsSearch {
                                 workspace,
                                 query,
@@ -3938,8 +3946,14 @@ impl Connection {
                                 glob.as_deref(),
                                 max_results,
                             )
-                        })
-                        .await;
+                            .map_err(FsError::into_proto)
+                        });
+                        let result = tokio::time::timeout_at(
+                            deadline,
+                            checked_task(gate.permission(), start),
+                        )
+                        .await
+                        .unwrap_or_else(|_| Err(reads::read_timeout()));
                         let rx = match result {
                             Ok((_, rx)) => rx,
                             Err(error) => {
@@ -5039,14 +5053,17 @@ async fn forward_search(
 ) {
     let mut done = false;
     while !done {
-        let batch = batches
-            .recv()
-            .await
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(60), batches.recv()).await;
+        let stalled = received.is_err();
+        let batch = received
+            .ok()
+            .flatten()
             .unwrap_or_else(|| rein_protocol::FsSearchBatch {
                 search_id: search_id.clone(),
                 results: Vec::new(),
                 done: true,
-                truncated: false,
+                truncated: stalled,
             });
         done = batch.done;
         let frame = ServerFrame::Event {
@@ -5280,11 +5297,13 @@ async fn git_backed_fs(
             workspace,
             query,
             limit,
+            progressive,
             ..
         } => fs
-            .find_files(workspace, query, limit)
+            .find_page(workspace, query, limit, progressive.unwrap_or_default())
             .await
-            .map(|found| ResponseBody::FsFiles {
+            .map(|(found, scanning)| ResponseBody::FsFiles {
+                scanning: progressive.map(|_| scanning),
                 paths: found.paths,
                 truncated: found.truncated,
             })
@@ -5307,11 +5326,17 @@ async fn git_backed_fs(
         } => review_block(fs, move |fs| fs.diff_commits(&workspace, base.as_deref()))
             .await
             .map(|commits| ResponseBody::FsDiffCommits { commits }),
-        ClientRequest::FsBranches { workspace, .. } => {
-            review_block(fs, move |fs| fs.branches(&workspace))
-                .await
-                .map(|branches| ResponseBody::FsBranches { branches })
-        }
+        ClientRequest::FsBranches {
+            workspace,
+            query,
+            limit,
+            cursor,
+            ..
+        } => fs
+            .branch_page(workspace, query, limit, cursor)
+            .await
+            .map_err(FsError::into_proto)
+            .map(|branches| ResponseBody::FsBranches { branches }),
         other => Err(not_implemented(&other)),
     }
 }

@@ -1,5 +1,49 @@
 //! Bounded work admitted after the handshake, scope and host checks.
 use super::*;
+mod shared;
+
+// A timed-out syscall may still be in the kernel. Bound those workers
+// across connections and keep them out of Tokio's shutdown path.
+static FILES: shared::Pool<rein_protocol::FsFileContent> = shared::Pool::new(8);
+static FOLDERS: shared::Pool<rein_protocol::DirectoryListing> = shared::Pool::new(4);
+static ROOTS: shared::Pool<Root> = shared::Pool::new(8);
+pub(super) const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub(super) fn read_timeout() -> ProtoError {
+    ProtoError::new(
+        ProtoErrorCode::RateLimited,
+        "The filesystem did not respond in time.",
+        "Check the drive or network mount and try again.",
+    )
+}
+
+pub(super) async fn bounded_read<T: Send + 'static>(
+    slots: &'static Semaphore,
+    work: impl FnOnce() -> Result<T, ProtoError> + Send + 'static,
+) -> Result<T, ProtoError> {
+    let slot = tokio::time::timeout(std::time::Duration::from_millis(500), slots.acquire())
+        .await
+        .map_err(|_| {
+            ProtoError::plain(
+                ProtoErrorCode::RateLimited,
+                "Too many filesystem reads in progress. Try again.",
+            )
+        })?
+        .expect("read limits stay open");
+    let (send, receive) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("rein-read".into())
+        .spawn(checked_worker(move || {
+            let _slot = slot;
+            if !send.is_closed() {
+                let _ = send.send(check_effect().and_then(|()| work()));
+            }
+        }))
+        .map_err(|error| ProtoError::plain(ProtoErrorCode::Internal, error.to_string()))?;
+    receive
+        .await
+        .map_err(|_| ProtoError::plain(ProtoErrorCode::Internal, "Filesystem reader stopped."))?
+}
 
 async fn file(
     state: &AppState,
@@ -16,11 +60,22 @@ async fn file(
             path,
             bytes_base64,
             max_bytes,
-        } => fs_block(fs, move |fs| {
-            fs.read_with(&workspace, &path, bytes_base64, max_bytes, frame_limit)
-        })
-        .await
-        .map(|file| ResponseBody::FsFile { file }),
+        } => FILES
+            .read(
+                shared::Key {
+                    service: Arc::as_ptr(&fs) as usize,
+                    root: Root::from(&workspace),
+                    file: Some((path.clone(), bytes_base64, max_bytes, frame_limit)),
+                },
+                move || {
+                    fs.read_with(&workspace, &path, bytes_base64, max_bytes, frame_limit)
+                        .map_err(FsError::into_proto)
+                },
+            )
+            .await
+            .map(|file| ResponseBody::FsFile {
+                file: Arc::unwrap_or_clone(file),
+            }),
         ClientRequest::FsWrite {
             host: _,
             workspace,
@@ -121,6 +176,7 @@ pub(super) enum Kind {
     Review,
     Listing,
     Browse,
+    Project,
     Import,
     Forge,
     Tools,
@@ -149,6 +205,9 @@ impl<'a> Job<'a> {
             | FsRename { host, .. } => (Kind::Write, Some(host)),
             ScanSessionImports { host } | ImportSessions { host, .. } => (Kind::Import, Some(host)),
             BrowseDirectories { host, .. } => (Kind::Browse, Some(host)),
+            request if handlers::projects::host(request).is_some() => {
+                (Kind::Project, handlers::projects::host(request))
+            }
             FsList { host, .. } | FsFindFiles { host, .. } | FsBranches { host, .. } => {
                 (Kind::Listing, Some(host))
             }
@@ -199,9 +258,18 @@ pub(super) struct Turn {
 }
 
 async fn real_root(workspace: String) -> Root {
-    tokio::task::spawn_blocking(move || std::fs::canonicalize(workspace).unwrap_or_default())
-        .await
-        .unwrap_or_default()
+    // On saturation assume overlap with every other operation.
+    tokio::time::timeout(
+        READ_WAIT,
+        ROOTS.read(shared::Key::folder(0, Root::from(&workspace)), move || {
+            Ok(std::fs::canonicalize(workspace).unwrap_or_default())
+        }),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map(Arc::unwrap_or_clone)
+    .unwrap_or_default()
 }
 
 async fn wait_for(before: Vec<Access>, root: &Root) {
@@ -264,6 +332,7 @@ pub(super) struct Work {
     pub(super) files: Tail,
     active: Vec<Access>,
     pub(super) pages: Tail,
+    projects: Tail,
     slots: Arc<Semaphore>,
     requests: Arc<Semaphore>,
     replies: Arc<Semaphore>,
@@ -278,6 +347,7 @@ impl Default for Work {
             files: None,
             active: Vec::new(),
             pages: None,
+            projects: None,
             slots: Arc::new(Semaphore::new(32)),
             requests: Arc::new(Semaphore::new(BYTES)),
             replies: Arc::new(Semaphore::new(BYTES)),
@@ -361,6 +431,7 @@ impl Work {
     pub(super) fn cancel(&mut self) {
         self.generation.send_replace(());
         self.pages = None;
+        self.projects = None;
     }
 }
 
@@ -798,10 +869,16 @@ impl Connection {
         };
         let (previous, done) = if matches!(kind, Kind::History) {
             append(&mut work.pages)
+        } else if matches!(kind, Kind::Project) {
+            append(&mut work.projects)
         } else {
             (None, None)
         };
-        let write = matches!(kind, Kind::Write);
+        let write = matches!(kind, Kind::Write | Kind::Project);
+        // A background clone outlives this socket. Its Files scope is
+        // still checked at every mutation, including final registration.
+        let permission =
+            gate.permission_for(matches!(&body, ClientRequest::StartProjectClone { .. }));
         let file_turn = workspace(&body).map(|path| (work.turn(write), path.to_owned()));
         let mut cancel = work.generation.subscribe();
         let reviews = work.reviews.clone();
@@ -813,11 +890,20 @@ impl Connection {
         let device = self.device_id().map(|id| id.as_str().to_owned());
         let limit = self.frame_limit();
 
+        let timed = matches!(
+            &body,
+            ClientRequest::FsRead { .. }
+                | ClientRequest::BrowseDirectories { .. }
+                | ClientRequest::FsFindFiles { .. }
+                | ClientRequest::FsBranches { .. }
+        );
+        let deadline = tokio::time::Instant::now() + READ_WAIT;
         tokio::spawn(async move {
             let _slot = slot;
             let access = tokio::select! {
                 biased;
                 _ = cancel.changed() => return,
+                _ = tokio::time::sleep_until(deadline), if timed => None,
                 access = async {
                     if let Some(previous) = previous {
                         let _ = previous.await;
@@ -832,23 +918,31 @@ impl Connection {
             // Once writing, a save finishes and is audited even if the socket goes away.
             let mut pending = None;
             let execute = async {
+                if timed && tokio::time::Instant::now() >= deadline {
+                    return Err(read_timeout());
+                }
                 gate.ready().await?;
                 match kind {
                     Kind::Read | Kind::Write => file(&state, &origin, device, limit, body).await,
                     Kind::Import => {
                         handlers::import::deferred(&state.import, body, || gate.check()).await
                     }
+                    Kind::Project => {
+                        handlers::projects::deferred(state.projects.clone(), body).await
+                    }
                     Kind::Browse => {
                         let ClientRequest::BrowseDirectories { path, .. } = body else {
                             unreachable!()
                         };
                         let projects = state.projects.clone();
-                        tokio::task::spawn_blocking(move || projects.browse(path.as_deref()))
+                        let root = projects.browse_path(path.as_deref())?;
+                        let key = shared::Key::folder(Arc::as_ptr(&projects) as usize, root);
+                        FOLDERS
+                            .read(key, move || projects.browse(path.as_deref()))
                             .await
-                            .map_err(|error| {
-                                ProtoError::plain(ProtoErrorCode::Internal, error.to_string())
-                            })?
-                            .map(|listing| ResponseBody::Directories { listing })
+                            .map(|listing| ResponseBody::Directories {
+                                listing: Arc::unwrap_or_clone(listing),
+                            })
                     }
                     Kind::Review | Kind::Listing => {
                         if let ClientRequest::FsList {
@@ -926,7 +1020,8 @@ impl Connection {
             let outcome = tokio::select! {
                 biased;
                 _ = cancel.changed(), if !write => return,
-                result = checked_task(gate.permission(), execute) => result,
+                _ = tokio::time::sleep_until(deadline), if timed => Err(read_timeout()),
+                result = checked_task(permission, execute) => result,
             };
 
             drop(input);
@@ -1050,6 +1145,27 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn abandoned_reads_keep_the_worker_limit_until_the_syscall_returns() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let (started, wait) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let job = tokio::spawn(bounded_read(&SLOT, move || {
+            let _ = started.send(());
+            let _ = blocked.recv();
+            Ok(())
+        }));
+        wait.await.unwrap();
+        job.abort();
+        let _ = job.await;
+        assert_eq!(
+            bounded_read(&SLOT, || Ok(())).await.unwrap_err().code,
+            ProtoErrorCode::RateLimited
+        );
+        release.send(()).unwrap();
+        let _permit = SLOT.acquire().await.unwrap();
+    }
 
     #[tokio::test]
     async fn an_open_save_orders_nested_and_aliased_folders_only() {

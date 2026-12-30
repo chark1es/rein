@@ -1328,6 +1328,8 @@ pub struct JournaledMessage {
     /// The turn it belongs to, which a rewind may have removed since
     /// ([`Journal::removed_turns`]).
     pub turn_id: TurnId,
+    /// Message within that turn, when recorded.
+    pub item_id: Option<String>,
     /// Who wrote it.
     pub role: rein_protocol::MessageRole,
     /// The message text.
@@ -2491,9 +2493,16 @@ pub trait Journal: Send + Sync {
             .filter_map(|entry| match entry.event {
                 Event::ItemCompleted {
                     turn_id,
-                    item: Item::Message { role, text, .. },
+                    item:
+                        Item::Message {
+                            item_id,
+                            role,
+                            text,
+                            ..
+                        },
                     ..
                 } => Some(JournaledMessage {
+                    item_id: Some(item_id),
                     seq: entry.seq,
                     thread_id: entry.thread_id,
                     turn_id,
@@ -6436,6 +6445,7 @@ impl Journal for SqliteJournal {
             "SELECT seq, thread_id,
                     json_extract(event_json, '$.turn_id') AS turn_id,
                     json_extract(event_json, '$.item.role') AS role,
+                    json_extract(event_json, '$.item.item_id') AS item_id,
                     json_extract(event_json, '$.item.text') AS text
              FROM daemon_wire_events
              WHERE json_extract(event_json, '$.type') = 'item_completed'
@@ -6465,6 +6475,7 @@ impl Journal for SqliteJournal {
                 _ => continue,
             };
             messages.push(JournaledMessage {
+                item_id: row.try_get("item_id")?,
                 seq: seq as u64,
                 thread_id: ThreadId::new(thread_id),
                 turn_id: TurnId::new(turn_id.unwrap_or_default()),

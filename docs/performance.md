@@ -75,6 +75,11 @@ otherwise load it lazily (see below).
   row, takes late badges only for the latest listing of their folder, and
   leaves the earlier ones up to 3 s while a folder is read again, so they do
   not blink.
+- **Slow mounts have separate limits (ADR-314).** Editor reads and project browsing
+  have a 15-second deadline, including the wait for earlier saves. Up to four workers
+  check linked folders and four check Git badges, with 160 ms for each group. Clients
+  that support progressive results can search the previous file list during a refresh.
+  Comparison branch queries can page over one shared, case-folded snapshot.
 - **Independent reads can overlap.** Git reads the index and working tree
   alongside branch information. A commit diff reads both blobs from one
   bounded stream and checks missing paths against the pinned tree. GitHub
@@ -298,7 +303,8 @@ otherwise load it lazily (see below).
   disk; each store refreshes its planner statistics on open, and the journal every six hours.
   Attachment range reads read only their bytes on the blocking pool. A workspace search stops at
   the next file once nobody listens (cancelled, replaced, or its connection closed), skips files
-  over 8 MB and stops reading a file at the result cap. File watches send one batch per ~100 ms
+  over 8 MB and stops reading a file at the result cap. Regex anchors treat CRLF as one
+  line ending. A minute without a batch ends the search with an incomplete result. File watches send one batch per ~100 ms
   per connection, each path once, at most 1,000 paths, with `rescan` when changes were lost.
 - **The daemon and relay build only rein's own crates for size.** `Cargo.toml` builds most of the
   large ones at `opt-level = "s"` (not those the browser wasm contains), which keeps releases quick to

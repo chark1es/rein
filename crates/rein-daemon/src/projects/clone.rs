@@ -172,14 +172,21 @@ pub async fn run(
     parent: &Path,
     url: &str,
     target: &Path,
+    owner: Option<&str>,
     stall_timeout: Duration,
     mut cancel: watch::Receiver<bool>,
     mut on_tick: impl FnMut(Tick),
 ) -> Result<(), CloneFailure> {
     let target_text = target.display().to_string();
     let mut command = Command::new(crate::worktrees::git::program());
+    command.args(["clone", "--progress"]);
+    if let Some(owner) = owner {
+        command
+            .arg("--config")
+            .arg(format!("rein.incomplete={owner}"));
+    }
     command
-        .args(["clone", "--progress", "--", url, &target_text])
+        .args(["--", url, &target_text])
         .current_dir(parent)
         // No prompt can be answered: a credential or host-key question would
         // otherwise hang the clone until the stall timeout.
@@ -197,6 +204,10 @@ pub async fn run(
     // index-pack that git starts.
     #[cfg(unix)]
     command.process_group(0);
+    if *cancel.borrow() {
+        return Err(CloneFailure::Cancelled);
+    }
+    crate::server::check_effect().map_err(CloneFailure::Git)?;
     let mut child = command.spawn().map_err(|error| {
         CloneFailure::Git(ProtoError::new(
             ProtoErrorCode::Internal,
