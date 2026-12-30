@@ -64,34 +64,54 @@ export function layerOpen(): boolean {
 /** The message box's own list of files, commands and pull requests. */
 const SUGGESTIONS = ".q-comp-menu, .q-comp-sheet";
 
-/** Whether something lies over the thread: a draft, a layer, the find bar, the suggestions. */
-function covered(threadId: string): boolean {
+/** Whether something other than the palette lies over the thread. */
+function beneath(threadId: string): boolean {
+  const { ui } = getState();
   const find = getThreadFind();
   return (
-    getState().ui.newThreadOpen ||
+    ui.newThreadOpen ||
+    ui.shortcutsOpen ||
     (find.open && find.threadId === threadId) ||
-    document.querySelector(SUGGESTIONS) !== null ||
-    layerOpen()
+    document.querySelector(`${SUGGESTIONS}, ${OPEN_LAYER}`) !== null
   );
 }
 
-/** What asks something of its own, or floats over the page: its buttons keep their keys. */
-const ASKS = ".q-ask, .q-notice-float, [data-sonner-toaster]";
+/** Whether something lies over the thread: a draft, a layer, the find bar, the suggestions. */
+function covered(threadId: string): boolean {
+  return getState().ui.paletteOpen || beneath(threadId);
+}
 
-/** Whether the focus is in a request, a notice or a toast that is not `approvalId`'s card. */
-function answersAnother(approvalId: string): boolean {
-  const asks = focused()?.closest<HTMLElement>(ASKS);
-  return asks != null && asks.dataset.approvalAnswerable !== approvalId;
+/**
+ * Where only requests and notices are: whatever stands over the message box, or
+ * floats over the page. A new kind of card is covered by being there.
+ */
+const ASKS = ".q-dock-above > *, .q-ask, .q-notice-float, [data-sonner-toaster]";
+/** What a card anywhere else is made of. */
+const CARD = "section, article, form";
+
+/**
+ * Whether the focus is in a request, a card or a notice that is not `approvalId`'s
+ * own. Its keys are for that one, whatever kind it is. Elsewhere (the transcript,
+ * the panel) a part of the page is one when it has a primary button of its own.
+ */
+function inAnotherRequest(approvalId: string): boolean {
+  const at = focused();
+  const isOwn = (card: HTMLElement) => card.dataset.approvalAnswerable === approvalId;
+  const own = at?.closest<HTMLElement>("[data-approval-answerable]");
+  if (!at || (own && isOwn(own))) return false;
+  if (at.closest(ASKS)) return true;
+  const card = at.closest(CARD);
+  if (!card?.querySelector(".q-btn.primary")) return false;
+  return ![...card.querySelectorAll<HTMLElement>("[data-approval-answerable]")].some(isOwn);
 }
 
 /**
  * The approval of `threadId` whose card the person can see and answer now, or
- * null. For a command that is chosen in a layer over it, read before that opens.
+ * null. For a command that is chosen in the palette, read as that is asked for.
  */
 export function approvalOnScreen(threadId: string): string | null {
   const approvalId = answerableApprovalIn(getState().logs[threadId]);
-  if (!approvalId || getState().ui.newThreadOpen || !answerableCard(approvalId)) return null;
-  return approvalId;
+  return approvalId && !beneath(threadId) && answerableCard(approvalId) ? approvalId : null;
 }
 
 /** The approval in `threadId` the shortcuts may answer right now, and how; or null. */
@@ -99,7 +119,7 @@ export function approvalForShortcut(
   threadId: string,
 ): { approvalId: string; answer: (decision: "approve" | "deny") => void } | null {
   const approvalId = answerableApprovalIn(getState().logs[threadId]);
-  if (!approvalId || inTextField() || answersAnother(approvalId)) return null;
+  if (!approvalId || inTextField() || inAnotherRequest(approvalId)) return null;
   if (covered(threadId) || !answerableCard(approvalId)) return null;
   const answer = answers.get(approvalId);
   return answer ? { approvalId, answer } : null;

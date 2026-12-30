@@ -34,6 +34,7 @@ import {
   useAppUpdate,
 } from "@/features/updates/appUpdateStore";
 import type { ThreadSummary } from "@/gen";
+import { approvalOnScreen } from "@/hooks/approvalShortcut";
 import type { Namespace } from "@/lib/i18n";
 import { noteRenderCrash } from "@/lib/renderHealth";
 import {
@@ -41,6 +42,7 @@ import {
   closeNewThreadChooser,
   closePalette,
   closeShortcuts,
+  getState,
   setUi,
   useApp,
 } from "@/lib/store/appStore";
@@ -356,7 +358,25 @@ export function LazyTransientOverlay<P extends object>({
 
 export function CommandPalette() {
   const open = useApp((state) => state.ui.paletteOpen);
-  return <LazyModalOverlay pane={commandPalette} props={{}} open={open} onClose={closePalette} />;
+  // Read here, as the palette is asked for: its code may still have to load, and
+  // what waits by then lies under the loading frame, read by nobody (ADR-322).
+  const [asked, setAsked] = useState<{ open: boolean; seen: string | null }>({
+    open: false,
+    seen: null,
+  });
+  if (asked.open !== open) {
+    const { route } = getState().ui;
+    const seen = open && route.kind === "thread" ? approvalOnScreen(route.threadId) : asked.seen;
+    setAsked({ open, seen });
+  }
+  return (
+    <LazyModalOverlay
+      pane={commandPalette}
+      props={{ seen: asked.seen }}
+      open={open}
+      onClose={closePalette}
+    />
+  );
 }
 
 export function NewThreadDialog() {

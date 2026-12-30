@@ -89,7 +89,6 @@ import {
 } from "@/features/threads/groups";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import type { ThreadSummary } from "@/gen";
-import { approvalOnScreen } from "@/hooks/approvalShortcut";
 import { useMessageSearch } from "@/hooks/use-message-search";
 import { isTurnRunning } from "@/lib/agent";
 import { glyphForThread } from "@/lib/agentGlyph";
@@ -287,7 +286,12 @@ function openFromPalette(threadId: string): void {
   openThread(threadId);
 }
 
-export function CommandPalette() {
+export function CommandPalette({
+  seen = null,
+}: {
+  /** The approval on screen when this was asked for (`approvalOnScreen`), before anything covered it. */
+  seen?: string | null;
+}) {
   const open = useApp((state) => state.ui.paletteOpen);
   const route = useWhileOpen((state) => state.ui.route);
   const localThreads = useWhileOpen((state) => state.threads);
@@ -309,20 +313,9 @@ export function CommandPalette() {
       ? answerableApprovalIn(state.logs[state.ui.route.threadId])
       : null,
   );
-  // Approve and Deny are for the request that was on screen when the palette
-  // opened. Once it is settled they go: the next one was seen by nobody (ADR-322).
-  const [seen, setSeen] = useState<{ open: boolean; approvalId: string | null }>({
-    open: false,
-    approvalId: null,
-  });
-  if (seen.open !== open) {
-    setSeen({
-      open,
-      approvalId:
-        open && route.kind === "thread" ? approvalOnScreen(route.threadId) : seen.approvalId,
-    });
-  }
-  const approvalId = answerableId === seen.approvalId ? answerableId : null;
+  // The one that was on screen when the palette was asked for. Once it is
+  // settled both commands go: the next one was seen by nobody (ADR-322).
+  const approvalId = answerableId === seen ? answerableId : null;
   // A question is answered in its own fields (ADR-156).
   const isQuestion = useWhileOpen(
     (state) =>

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 /** What the palette may answer (ADR-322): the request its person had on screen. */
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 const answerApproval = vi.hoisted(() => vi.fn(async () => true));
@@ -13,16 +14,17 @@ vi.mock("@/components/thread/lazyAnswers", async () => ({
   ...(await import("@/components/thread/ApprovalAnswer")),
 }));
 
-import { DIALOG_NAMESPACES } from "@/components/shell/lazyDialogs";
+import { CommandPalette, DIALOG_NAMESPACES } from "@/components/shell/lazyDialogs";
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
+import { ComposerMenu } from "@/components/thread/ComposerMenu";
 import type { HostSummary, ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
+import { OPEN_LAYER } from "@/lib/openLayer";
 import { getState, store } from "@/lib/store/appStore";
 import { type ApprovalItem, createThreadLog, type ThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
-import { CommandPalette } from "./CommandPalette";
 
-await ensureNamespaces(DIALOG_NAMESPACES.commandPalette);
+await ensureNamespaces([...DIALOG_NAMESPACES.commandPalette, "composer"]);
 
 const initial = getState();
 const item = (approvalId: string, approvalKind: ApprovalItem["approvalKind"]): ApprovalItem => ({
@@ -91,16 +93,39 @@ afterEach(() => {
   store.setState(initial);
 });
 
+/** Waits until the palette's own code is there, and closed again before the next one. */
+const loaded = () =>
+  waitFor(() => expect(document.querySelector("[data-slot=command-item]")).not.toBeNull());
+const gone = () => waitFor(() => expect(document.querySelector(OPEN_LAYER)).toBeNull());
+/** The thread as it is, with the palette the app mounts. */
+const page = (over?: ReactNode) => (
+  <>
+    <main>
+      <ApprovalCard threadId="t1" />
+      {over}
+    </main>
+    <CommandPalette />
+  </>
+);
+
 describe("Approve and Deny in the palette", () => {
-  it("answer the request on screen when it opened, and go once that one is settled", async () => {
+  // First, while its code has not been loaded by another case.
+  it("are not for a request that came under the frame it loads behind", async () => {
     seed(item("a", "command"), item("b", "command"));
-    render(
-      <main>
-        <ApprovalCard threadId="t1" />
-        <CommandPalette />
-      </main>,
-    );
+    render(page());
     palette(true);
+    expect(document.querySelector("[data-slot=command-item]")).toBeNull();
+    settle("a");
+    await loaded();
+    expect(row(APPROVE)).toBeUndefined();
+    expect(row(DENY)).toBeUndefined();
+  });
+
+  it("answer the request on screen when it was asked for, and go once that is settled", async () => {
+    seed(item("a", "command"), item("b", "command"));
+    render(page());
+    palette(true);
+    await loaded();
     expect(row(APPROVE)).toBeTruthy();
     settle("a");
     // B waits, and its card is there now; nobody chose anything for it.
@@ -109,28 +134,54 @@ describe("Approve and Deny in the palette", () => {
 
     // Opened again, with B on screen, it is about B.
     palette(false);
-    await waitFor(() => expect(document.querySelector("main")?.closest("[inert]")).toBeNull());
+    await gone();
     palette(true);
+    await loaded();
     fireEvent.click(row(APPROVE) as HTMLElement);
     expect(answerApproval).toHaveBeenCalledExactlyOnceWith("t1", "b", "approve");
   });
 
-  it("are not offered for a request whose card is not on screen", () => {
+  it("are not offered for a request whose card is not on screen", async () => {
     seed(item("a", "command"));
     render(<CommandPalette />);
     palette(true);
+    await loaded();
     expect(row(APPROVE)).toBeUndefined();
   });
 
-  it("offer no Approve for a question, which has fields of its own", () => {
-    seed(item("a", "question"));
+  it("are not offered for a card under the message box's suggestions", async () => {
+    seed(item("a", "command"));
     render(
-      <main>
-        <ApprovalCard threadId="t1" />
-        <CommandPalette />
-      </main>,
+      page(
+        <ComposerMenu
+          kind="file"
+          rows={[{ kind: "file", id: "a.ts", path: "a.ts" }]}
+          activeIndex={0}
+          anchor={{ left: 0, bottom: 0 }}
+          loading={false}
+          error={null}
+          workspaceName="w"
+          query=""
+          isPhone={false}
+          indexedCount={1}
+          truncated={false}
+          listId="list"
+          onSelect={() => undefined}
+          onHighlight={() => undefined}
+          onClose={() => undefined}
+        />,
+      ),
     );
     palette(true);
+    await loaded();
+    expect(row(APPROVE)).toBeUndefined();
+  });
+
+  it("offer no Approve for a question, which has fields of its own", async () => {
+    seed(item("a", "question"));
+    render(page());
+    palette(true);
+    await loaded();
     expect(row(DENY)).toBeTruthy();
     expect(row(APPROVE)).toBeUndefined();
   });

@@ -19,6 +19,7 @@ vi.mock("@/components/thread/lazyAnswers", async () => ({
 
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import { ComposerMenu } from "@/components/thread/ComposerMenu";
+import { GuestRequestCard } from "@/components/thread/GuestRequestCard";
 import { focusOnOpen } from "@/features/composer/autofocus";
 import { McpApprovalCard } from "@/features/mcp/McpApprovalCard";
 import { applyMcpEvent, resetMcpStore } from "@/features/mcp/store";
@@ -214,6 +215,33 @@ describe("the approve and deny shortcuts", () => {
     document.body.insertAdjacentHTML("beforeend", layer);
     press(approve);
     expect(answerApproval).not.toHaveBeenCalled();
+  });
+
+  it("leave a guest's message, and any other card over the message box, its own keys", () => {
+    const guestRequests = [
+      { request_id: "g1", text: "Add dark mode", created_at: "2026-01-01T00:00:00Z" },
+    ] as unknown as ThreadLog["guestRequests"];
+    seed(item("command"), { guestRequests });
+    render(
+      <>
+        <Page />
+        <GuestRequestCard threadId="t1" />
+        <div className="q-dock-above">
+          <div>
+            <button type="button">A kind of its own</button>
+          </div>
+        </div>
+      </>,
+    );
+    for (const name of ["Send", "Dismiss", "A kind of its own"]) {
+      screen.getByRole("button", { name }).focus();
+      press(approve);
+      press(deny);
+      expect(answerApproval, name).not.toHaveBeenCalled();
+    }
+    act(() => (document.activeElement as HTMLElement).blur());
+    press(approve);
+    expect(answerApproval).toHaveBeenCalledExactlyOnceWith("t1", "ap", "approve");
   });
 
   it("leave the floating card of a shared tool its own keys", () => {
