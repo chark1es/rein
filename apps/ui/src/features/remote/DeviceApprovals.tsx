@@ -115,7 +115,7 @@ export function NewDeviceNotice({ phone = false }: { phone?: boolean }) {
   const notice = (
     <section className="q-device-notice" aria-label={t("region")}>
       {pending.map((entry) => (
-        <AskingRow key={entry.device_id} above={above(entry.device_id) + entry.code}>
+        <AskingRow key={entry.device_id + entry.code} above={above(entry.device_id)}>
           {(press) => (
             <div className="q-device-notice-row">
               <ShieldAlertIcon className="q-icon s16" strokeWidth={1.5} aria-hidden />

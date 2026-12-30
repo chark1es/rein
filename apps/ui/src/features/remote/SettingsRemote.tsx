@@ -748,8 +748,8 @@ export function PairingConfirmations() {
     <div className="q-group">
       {confirmations.map((entry) => (
         // The digits can change while a button is down: a press is a yes to those it began on,
-        // and new ones are a new question.
-        <AskingRow key={entry.device_id} above={above(entry.device_id) + comparedBy(entry)}>
+        // and new ones are a new question, which the focus does not go along to.
+        <AskingRow key={entry.device_id + comparedBy(entry)} above={above(entry.device_id)}>
           {(press) => (
             <fieldset className="q-sas-host">
               <legend className="q-muted text-xs">
