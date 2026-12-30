@@ -1,6 +1,6 @@
-import type { HostId, RuntimeMode } from "@/gen";
+import type { RuntimeMode } from "@/gen";
 import type { ComposerReference } from "@/lib/composerReferences";
-import type { NewThreadDraftSubmission } from "@/lib/newThreadDraft";
+import { type NewThreadDraftSubmission, slotHostOf } from "@/lib/newThreadDraft";
 import type { CreateThreadInput } from "@/lib/store/appStore";
 
 /**
@@ -49,7 +49,7 @@ function storage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | null {
   }
 }
 
-function key(host: HostId, slotWorkspace: string): string {
+function key(host: string, slotWorkspace: string): string {
   return `${KEY_PREFIX}${encodeURIComponent(host)}.${encodeURIComponent(slotWorkspace)}`;
 }
 
@@ -100,9 +100,9 @@ function parse(raw: string): PendingDraftStart | null {
   }
 }
 
-/** The start pending for a draft slot, if one is. */
+/** The start pending for a draft slot, if one is. `host` is the slot's (`newThreadHost`). */
 export function readPendingDraftStart(
-  host: HostId,
+  host: string,
   slotWorkspace: string,
   now: number = Date.now(),
 ): PendingDraftStart | null {
@@ -114,12 +114,14 @@ export function readPendingDraftStart(
     removeRaw(name);
     return null;
   }
-  return value;
+  // One an older build saved does not say whose slot it came from.
+  if (host === slotHostOf(value.submission)) return value;
+  return { ...value, submission: { ...value.submission, slotHost: host } };
 }
 
 /** Saves a start for its draft slot before it is sent. */
 export function writePendingDraftStart(start: PendingDraftStart): void {
-  const name = key(start.submission.host, start.submission.slotWorkspace);
+  const name = key(slotHostOf(start.submission), start.submission.slotWorkspace);
   const raw = JSON.stringify(start);
   memory.set(name, raw);
   try {
@@ -131,7 +133,7 @@ export function writePendingDraftStart(start: PendingDraftStart): void {
 
 /** Forgets a slot's start once the daemon answered it, and only that start. */
 export function clearPendingDraftStart(start: PendingDraftStart): void {
-  const name = key(start.submission.host, start.submission.slotWorkspace);
+  const name = key(slotHostOf(start.submission), start.submission.slotWorkspace);
   const raw = readRaw(name);
   if (raw !== null && parse(raw)?.startId !== start.startId) return;
   removeRaw(name);

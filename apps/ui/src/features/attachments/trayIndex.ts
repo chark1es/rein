@@ -1,5 +1,6 @@
 /** Saved drafts list file names without loading the composer's byte conversion and writes. */
 import { DRAFT_MAX_AGE_MS, type DraftStorage, isLocalThreadId } from "@/lib/drafts";
+import { threadPlace } from "@/lib/keptHost";
 import { ATTACHMENT_KEY_PREFIX } from "@/lib/spareBytes";
 
 /** More than a message can carry, for a rewind that put extra back. */
@@ -44,7 +45,7 @@ const NEW_THREAD_TRAY_PREFIX = "new-thread:";
  * only have to be unique on one host.
  */
 export function threadTrayKey(host: string, threadId: string): string {
-  return `${THREAD_TRAY_PREFIX}${host}${TRAY_SEPARATOR}${threadId}`;
+  return `${THREAD_TRAY_PREFIX}${threadPlace(host, threadId).join(TRAY_SEPARATOR)}`;
 }
 
 /** The tray of one new-thread draft slot on one host. */

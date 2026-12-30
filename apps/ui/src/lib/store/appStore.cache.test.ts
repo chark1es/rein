@@ -2166,3 +2166,43 @@ describe("kept logs by size, and memory pressure (WP39)", () => {
     expect(Object.keys(app.getState().logs).sort()).toEqual(["w1", "w2"]);
   });
 });
+
+describe("whose a person's words are (ADR-323)", () => {
+  /** Where a draft of `t1`, on the computer in front, is kept now. */
+  const keptAs = async () => {
+    const { draftStorageKey, parseDraftStorageKey } = await import("@/lib/drafts");
+    return parseDraftStorageKey(draftStorageKey("thread", "host_a", "t1"))?.host;
+  };
+
+  it("says the journal, before the computer answers and after", async () => {
+    await boot(await savedCache());
+    expect(await keptAs()).toBe("host_a@@journal:jrn_a");
+    connect(ready());
+    await flush();
+    expect(await keptAs()).toBe("host_a@@journal:jrn_a");
+  });
+
+  it("says the pinned key of a daemon that names no journal", async () => {
+    await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ journalId: null, daemonMachineId: null }));
+    await flush();
+    const { newThreadHost } = await import("@/lib/keptHost");
+    expect(newThreadHost("host_a@@machine:m_1")).toBe("host_a@@machine:m_1");
+    expect(newThreadHost("host_a")).toBe("host_a@@machine:m_1");
+  });
+
+  it("is this run's alone for a daemon that says nothing, at an address", async () => {
+    fake.config.remote = false;
+    fake.active.current = null;
+    const first = async () => {
+      await boot(new ThreadCache(memoryBackend()));
+      connect(ready({ journalId: null, daemonMachineId: null }));
+      await flush();
+      return (await import("@/lib/keptHost")).newThreadHost("host_a");
+    };
+    const one = await first();
+    expect(one).toMatch(/^host_a@@tab:/);
+    vi.resetModules();
+    expect(await first()).not.toBe(one);
+  });
+});

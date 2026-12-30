@@ -22,8 +22,17 @@ import type { PullRequestStart } from "./pullStart";
  * saved draft of its own: a keystroke never replaces another folder's draft.
  */
 
+/**
+ * The host a slot is kept under: `host` names it for its daemon, and `slotHost`,
+ * where it says more, for this device (`newThreadHost`, ADR-323).
+ */
+export function slotHostOf({ host, slotHost }: { host: string; slotHost?: string | undefined }) {
+  return slotHost ?? host;
+}
+
 export type NewThreadDraftSnapshot = DraftChoices & {
   host: HostId | "";
+  slotHost?: string;
   workspace: string;
   text: string;
 };
@@ -34,6 +43,8 @@ export type NewThreadDraftSnapshot = DraftChoices & {
  */
 export type NewThreadDraftSubmission = {
   host: HostId;
+  /** See {@link slotHostOf}: the computer it was pressed on, whichever is in front later. */
+  slotHost?: string;
   /** Folder for the request; the visible text is sent here even if it came from another slot. */
   workspace: string;
   text: string;
@@ -50,11 +61,15 @@ export type NewThreadDraftSubmission = {
 export type NewThreadDraftOptions = {
   /** Folder a preset asked for; the user (or the dialog) chose it explicitly. */
   workspace?: string | undefined;
+  /** Which computer a host is on now, asked for whenever one is bound. */
+  slotHost?: ((host: HostId) => string) | undefined;
 };
 
 export class NewThreadDraftSession {
   private readonly store: DraftStore;
   private host: HostId | "" = "";
+  private slotHost = "";
+  private readonly slotHostFor: (host: HostId) => string;
   /** The slot whose draft is on screen. */
   private workspace: string;
   private text = "";
@@ -67,6 +82,7 @@ export class NewThreadDraftSession {
 
   constructor(store: DraftStore, options: NewThreadDraftOptions = {}) {
     this.store = store;
+    this.slotHostFor = options.slotHost ?? ((host) => host);
     const workspace = options.workspace ?? DEFAULT_NEW_THREAD_WORKSPACE;
     this.workspace = normalizeWorkspace(workspace) || DEFAULT_NEW_THREAD_WORKSPACE;
     this.workspaceChosen =
@@ -76,10 +92,20 @@ export class NewThreadDraftSession {
   snapshot(): NewThreadDraftSnapshot {
     return {
       host: this.host,
+      ...this.slot(),
       workspace: this.workspace,
       text: this.text,
       ...this.choices(),
     };
+  }
+
+  private slot(): { slotHost?: string } {
+    return this.slotHost === this.host ? {} : { slotHost: this.slotHost };
+  }
+
+  /** Whether `host` is the one on screen, on the computer it was bound on. */
+  private isBound(host: HostId): boolean {
+    return host === this.host && this.slotHostFor(host) === this.slotHost;
   }
 
   private choices(): DraftChoices {
@@ -106,14 +132,14 @@ export class NewThreadDraftSession {
    * host's slot; the old host's text stays where it was saved.
    */
   rebindHost(host: HostId): NewThreadDraftSnapshot {
-    if (host === this.host) return this.snapshot();
+    if (this.isBound(host)) return this.snapshot();
     this.bound = true;
     return this.bind(host, !this.workspaceChosen);
   }
 
   /** The user picked a host in the dropdown. */
   selectHost(host: HostId): NewThreadDraftSnapshot {
-    if (host === this.host) return this.snapshot();
+    if (this.isBound(host)) return this.snapshot();
     this.bound = true;
     return this.bind(host, false);
   }
@@ -127,11 +153,11 @@ export class NewThreadDraftSession {
     const next = normalizeWorkspace(workspace) || DEFAULT_NEW_THREAD_WORKSPACE;
     this.workspaceChosen = true;
     if (next === this.workspace) {
-      if (this.host) this.store.writeLastWorkspace(this.host, next);
+      if (this.host) this.store.writeLastWorkspace(this.slotHost, next);
       return this.snapshot();
     }
     this.workspace = next;
-    if (this.host) this.store.writeLastWorkspace(this.host, next);
+    if (this.host) this.store.writeLastWorkspace(this.slotHost, next);
     this.loadSlot();
     return this.snapshot();
   }
@@ -155,7 +181,12 @@ export class NewThreadDraftSession {
   setText(text: string): void {
     this.text = text;
     if (!this.host) return;
-    this.revision = this.store.writeNewThreadDraft(this.host, this.workspace, text, this.choices());
+    this.revision = this.store.writeNewThreadDraft(
+      this.slotHost,
+      this.workspace,
+      text,
+      this.choices(),
+    );
   }
 
   /** Keep a pick with the draft, never overwriting a newer edit in another tab. */
@@ -171,7 +202,7 @@ export class NewThreadDraftSession {
   }
 
   private saveChoices(): void {
-    const current = this.store.readNewThreadDraftRevision(this.host, this.workspace);
+    const current = this.store.readNewThreadDraftRevision(this.slotHost, this.workspace);
     if (sameRevision(current, this.revision)) this.setText(this.text);
   }
 
@@ -184,6 +215,7 @@ export class NewThreadDraftSession {
     if (!this.host) return null;
     return {
       host: this.host,
+      ...this.slot(),
       workspace: normalizeWorkspace(folder) || DEFAULT_NEW_THREAD_WORKSPACE,
       text: this.text,
       slotWorkspace: this.workspace,
@@ -203,8 +235,9 @@ export class NewThreadDraftSession {
 
   private bind(host: HostId, rememberWorkspace: boolean): NewThreadDraftSnapshot {
     this.host = host;
+    this.slotHost = this.slotHostFor(host);
     if (rememberWorkspace) {
-      const last = this.store.readLastWorkspace(host);
+      const last = this.store.readLastWorkspace(this.slotHost);
       if (last.length > 0) this.workspace = normalizeWorkspace(last);
     }
     this.loadSlot();
@@ -216,7 +249,7 @@ export class NewThreadDraftSession {
 
   private loadSlot(): void {
     if (!this.host) return;
-    const entry = this.store.readNewThreadDraftEntry(this.host, this.workspace);
+    const entry = this.store.readNewThreadDraftEntry(this.slotHost, this.workspace);
     this.text = entry.text;
     this.pickedMode = entry.pickedMode;
     this.pull = entry.pull;

@@ -80,11 +80,13 @@ import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/
 import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isArchived, isLegacySummary, isSettled, partitionThreads } from "@/lib/inbox";
+import { meetThread, renameOwner, setKeptHosts } from "@/lib/keptHost";
 import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { trimMessage } from "@/lib/messageText";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
+import { readSessionState, writeSessionState } from "@/lib/platform/sessionState";
 import type { PullRequestStart } from "@/lib/pullStart";
 import { forgetVisits, rememberVisit, renameVisit } from "@/lib/recentThreads";
 import {
@@ -169,6 +171,7 @@ import {
   removeHeldReply,
   saveHeldReply,
 } from "./heldReplies";
+import { noteKeptComputer } from "./keptComputers";
 import { knownNotKept } from "./keptMachines";
 import {
   defaultNewThreadMachine,
@@ -2846,6 +2849,8 @@ type BackgroundMachine = {
 const background = new Map<MachineKey, BackgroundMachine>();
 /** The hello of the client in front, kept for when it moves to the back. */
 let frontReady: ReadyInfo | null = null;
+/** What the words kept for the computer of each connection go under, from its last hello. */
+const ownerBy = new WeakMap<ReinClient, string>();
 /** The computer each connection's last hello came from. */
 const reachedBy = new WeakMap<ReinClient, ComputerIdentity>();
 
@@ -3319,6 +3324,7 @@ function wireClient(app: ReinClient): void {
       hostKey: hostKeyFor(info.journalId ?? null, info.daemonMachineId),
     });
     noteAccepted(answered);
+    noteOwner(app, answered, info);
     noteHostLoad(app, machineOfClient(app), info.hostLoad ?? null);
     if (app !== client) {
       backgroundReady(app, info);
@@ -3976,6 +3982,108 @@ function imageHostOf(app: object): string | null {
     ? hostKeyFor(info.journalId ?? null, info.daemonMachineId)
     : (getState().elsewhere[key]?.savedData?.hostKey ?? null);
 }
+
+/**
+ * What the words kept for `key`'s computer go under (`keptHost.ts`, ADR-323): the
+ * journal its hello named, or before one the journal of its saved threads. Null
+ * while neither is there, and in the demo and mock sessions, whose computer is no
+ * other's.
+ */
+function ownerOf(key: MachineKey): string | null {
+  const isFront = key === (getState().focus ?? frontKey());
+  const app = isFront ? client : background.get(key)?.client;
+  const named = app ? ownerBy.get(app) : undefined;
+  if (named !== undefined) return named;
+  return isFront ? viewHostKey : (getState().elsewhere[key]?.savedData?.hostKey ?? null);
+}
+
+/** Names this tab for a daemon that says nothing of itself. */
+const TAB_KEY = "rein.kept.tab";
+let tabName: string | null = null;
+function tabOwner(): string {
+  tabName ??= readSessionState(TAB_KEY);
+  if (tabName === null) {
+    tabName = `tab:${newStartId()}`;
+    writeSessionState(TAB_KEY, tabName);
+  }
+  return tabName;
+}
+
+/**
+ * Notes whose words the computer that just answered has. A daemon from before
+ * journals had a name goes by the key it is pinned by. One without either, at an
+ * address, could be any computer: its words are this browser tab's, which no
+ * other computer's ever are, and are offered once the tab is gone.
+ */
+function noteOwner(app: ReinClient, key: MachineKey, info: ReadyInfo): void {
+  if (isDemoMode() || readBootConfig().mock) return;
+  const pinned = cacheTargetFor(key) ?? (sshIdOf(key) === null ? null : key);
+  const owner =
+    hostKeyFor(info.journalId ?? null, info.daemonMachineId) ?? pinned ?? `${tabOwner()} ${key}`;
+  ownerBy.set(app, owner);
+  const own = info.hosts.find(({ host_id }) => host_id === info.localHostId);
+  const hosts = [info.localHostId, ...info.hosts.map(({ host_id }) => host_id)];
+  const before = noteKeptComputer(owner, {
+    pinned,
+    way: key,
+    name: getState().machines[key]?.name || (own?.name ?? ""),
+    hosts: hosts.filter((host) => host !== null),
+  });
+  for (const other of before) renameOwner(other, owner);
+}
+
+/** Words typed while a thread was starting go under its real id, on its own computer. */
+function moveStartedDraft(
+  key: MachineKey | null,
+  host: HostId,
+  tempId: ThreadId,
+  threadId: ThreadId,
+): void {
+  const owner = ownerOf(key ?? getState().focus ?? frontKey());
+  if (owner !== null) meetThread(host, threadId, owner);
+  moveLocalThreadDraft(host, tempId, threadId);
+}
+
+/** The owners whose words can be reached now: on a computer that is connected and accepts this device. */
+export function reachableOwners(state: AppState = getState()): string[] {
+  return connectedMachines(state)
+    .filter((key) => keptDataAccess(key) === "use")
+    .map(ownerOf)
+    .filter((owner) => owner !== null);
+}
+
+/** The computers this app is connected to: every name each goes by, and its hosts' names. */
+export function namedComputers(
+  state: AppState = getState(),
+): { key: MachineKey; owner: string | null; names: string[]; hosts: string[] }[] {
+  return connectedMachines(state).map((key) => {
+    const slice = sliceFor(key, state);
+    const owner = ownerOf(key);
+    const machine = slice?.daemonMachineId ? machineKeyFor(slice.daemonMachineId) : null;
+    return {
+      key,
+      owner,
+      names: [key, owner, machine].filter((name) => name !== null),
+      hosts: [
+        ...new Set([
+          ...(slice?.localHostId ? [slice.localHostId] : []),
+          ...Object.keys(slice?.hosts ?? {}),
+        ]),
+      ],
+    };
+  });
+}
+
+setKeptHosts({
+  ofThread: (host, threadId, machine) => {
+    const state = getState();
+    const has = (key: MachineKey) => sliceFor(key, state)?.threads?.[threadId]?.host === host;
+    // The computer in front comes first: its threads are on screen.
+    const key = machine ?? connectedMachines(state).find(has);
+    return key === undefined ? null : ownerOf(key);
+  },
+  ofComputer: (machine) => ownerOf(machine ?? getState().focus ?? frontKey()),
+});
 
 setImageHost(imageHostOf);
 setKeptDataTarget((key) => cacheTargetFor(key) ?? key);
@@ -5960,7 +6068,7 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
         pendingCreates = pendingCreates.filter((pending) => pending.tempId !== consumed.tempId);
         // Text typed while the thread was still optimistic belongs to the
         // real id now; the temp id is never written to storage.
-        moveLocalThreadDraft(summary.host, consumed.tempId, summary.thread_id);
+        moveStartedDraft(foldingFor, summary.host, consumed.tempId, summary.thread_id);
         renameOpened(consumed.tempId, summary.thread_id, foldingFor);
         if (ui.route.kind === "thread" && ui.route.threadId === consumed.tempId) {
           ui = {
@@ -9709,7 +9817,7 @@ function reconcileCreatedThread(
     });
     // As in front below: its computer followed none of it by this id yet.
     if (adopted) rereadInFront(key, threadId);
-    moveLocalThreadDraft(created.host, tempId, threadId);
+    moveStartedDraft(key, created.host, tempId, threadId);
     renameOpened(tempId, threadId, key);
     return;
   }
@@ -9734,7 +9842,7 @@ function reconcileCreatedThread(
   }
   const pendingCreates = state.pendingCreates.filter((pending) => pending.tempId !== tempId);
 
-  moveLocalThreadDraft(created.host, tempId, threadId);
+  moveStartedDraft(null, created.host, tempId, threadId);
   renameOpened(tempId, threadId);
 
   let ui = state.ui;

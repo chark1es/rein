@@ -15,6 +15,7 @@ import { useSyncExternalStore } from "react";
 import type { Attachment } from "@/gen";
 import { parseReferences } from "@/lib/composerReferences";
 import { installDraftFlushHandlers } from "@/lib/drafts";
+import { parseKeptKey } from "@/lib/keptHost";
 import { parsePullStart } from "@/lib/pullStart";
 import { isRuntimeMode } from "@/lib/runtimeMode";
 import { setFreeingSpares } from "@/lib/spareBytes";
@@ -258,9 +259,10 @@ export function onStashes(listener: () => void): () => void {
   return () => everyListener.delete(listener);
 }
 
-/** Every prompt put aside for a computer's threads and projects, by its host. */
-export function stashesOf(host: string): { key: string; stash: PromptStash }[] {
-  const starts = (["thread", "new-thread"] as const).map((scope) => stashKey(scope, host, ""));
+/** Every prompt put aside for the threads and projects of the hosts `isAsked` says yes to. */
+export function stashesOf(
+  isAsked: (host: string) => boolean,
+): { key: string; stash: PromptStash }[] {
   const keys = new Set(heldBack.keys());
   try {
     const store = storage();
@@ -269,7 +271,10 @@ export function stashesOf(host: string): { key: string; stash: PromptStash }[] {
     // Unreadable: what this page holds.
   }
   return [...keys]
-    .filter((key) => starts.some((start) => key.startsWith(start)))
+    .filter((key) => {
+      const host = key.startsWith(STASH_KEY_PREFIX) ? parseKeptKey(key)?.host : undefined;
+      return host !== undefined && isAsked(host);
+    })
     .sort()
     .flatMap((key) => readStashes(key).map((stash) => ({ key, stash })));
 }

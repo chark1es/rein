@@ -3,13 +3,14 @@
  * editing, the answers typed for an agent's question or plan, and what is
  * typed in a form about a thread (ADR-260).
  *
- * They follow the drafts' rules (`drafts.ts`): kept on this device per host
- * and thread, written soon after typing and when the page is hidden, dropped
+ * They follow the drafts' rules (`drafts.ts`): kept on this device per computer
+ * and thread (`keptHost.ts`), written soon after typing and when the page is hidden, dropped
  * after 30 days (never while their computer refuses this device), and held in
  * memory when storage refuses them. Each entry is its own key, so two windows on
  * different threads never erase each other's.
  */
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "./drafts";
+import { formHostAt, onKeptMoved, threadPlace } from "./keptHost";
 import { freeSpareBytes } from "./spareBytes";
 import { hostRefused } from "./store/refusals";
 
@@ -25,6 +26,8 @@ export type SideDrafts<T> = {
   write: (parts: readonly string[], value: T | null) => void;
   /** Every entry whose key starts with `parts`: the rest of its key, and its value. */
   list: (parts: readonly string[]) => { rest: string[]; value: T }[];
+  /** Every entry of this device, with the whole of its key. */
+  all: () => { parts: string[]; value: T }[];
   subscribe: (listener: () => void) => () => void;
   /** Writes what is waiting. */
   flush: () => void;
@@ -40,13 +43,14 @@ function browserStorage(): Storage | null {
 
 /**
  * A store under `prefix`; `parse` refuses a stored value it cannot use, and
- * `hostIn` says which part of a key names the host an entry is about.
+ * `hostAt` says which part of a key is the host an entry is about, its thread
+ * coming next; null when it is about no thread.
  */
 export function createSideDrafts<T>(
   prefix: string,
   parse: (value: unknown) => T | null,
   now: () => number = Date.now,
-  hostIn: (parts: readonly string[]) => string | undefined = ([host]) => host,
+  hostAt: (parts: readonly string[]) => number | null = () => null,
 ): SideDrafts<T> {
   const entries = new Map<string, Entry<T>>();
   const pending = new Set<string>();
@@ -54,8 +58,25 @@ export function createSideDrafts<T>(
   let loaded = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
-  const keyOf = (parts: readonly string[]) =>
-    prefix + parts.map((part) => encodeURIComponent(part).replace(/\./g, "%2E")).join(".");
+  const keyOf = (parts: readonly string[]) => {
+    const at = hostAt(parts);
+    const [host, thread] = at === null ? [] : [parts[at], parts[at + 1]];
+    const place =
+      at === null || host === undefined || thread === undefined
+        ? parts
+        : [...parts.slice(0, at), ...threadPlace(host, thread), ...parts.slice(at + 2)];
+    return prefix + place.map((part) => encodeURIComponent(part).replace(/\./g, "%2E")).join(".");
+  };
+  const partsOf = (key: string) => key.slice(prefix.length).split(".").map(decodeURIComponent);
+
+  // An older build's entry is under its computer's own name now.
+  onKeptMoved((from, to) => {
+    const entry = entries.get(from);
+    if (!entry) return;
+    entries.delete(from);
+    if (!entries.has(to)) entries.set(to, entry);
+    if (pending.delete(from)) pending.add(to);
+  });
 
   function parseEntry(raw: string | null): Entry<T> | null {
     if (!raw) return null;
@@ -72,7 +93,9 @@ export function createSideDrafts<T>(
   /** The host an entry is about. */
   function hostOf(key: string): string {
     try {
-      return hostIn(key.slice(prefix.length).split(".").map(decodeURIComponent)) ?? "";
+      const parts = partsOf(key);
+      const at = hostAt(parts);
+      return at === null ? "" : (parts[at] ?? "");
     } catch {
       return "";
     }
@@ -191,6 +214,10 @@ export function createSideDrafts<T>(
           value: entry.value,
         }));
     },
+    all() {
+      load();
+      return [...entries].map(([key, { value }]) => ({ parts: partsOf(key), value }));
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -242,20 +269,27 @@ export const approvalDrafts = createSideDrafts<ApprovalDraft>(
         }
       : null;
   },
+  Date.now,
+  () => 0,
 );
 
 /** A queued message's edit that was not saved: the message, and both texts. */
 export type QueuedEdit = { messageId: string; originalText: string; text: string };
 
 /** By host and thread: one queued message is open for editing at a time. */
-export const queuedEdits = createSideDrafts<QueuedEdit>("rein.queued-edit.v1.", (value) => {
-  const edit = value as Partial<QueuedEdit> | null;
-  return typeof edit?.messageId === "string" &&
-    typeof edit.originalText === "string" &&
-    typeof edit.text === "string"
-    ? { messageId: edit.messageId, originalText: edit.originalText, text: edit.text }
-    : null;
-});
+export const queuedEdits = createSideDrafts<QueuedEdit>(
+  "rein.queued-edit.v1.",
+  (value) => {
+    const edit = value as Partial<QueuedEdit> | null;
+    return typeof edit?.messageId === "string" &&
+      typeof edit.originalText === "string" &&
+      typeof edit.text === "string"
+      ? { messageId: edit.messageId, originalText: edit.originalText, text: edit.text }
+      : null;
+  },
+  Date.now,
+  () => 0,
+);
 
 /** What was typed in a form, by field; a field nobody typed in is not there. */
 export type FormDraft = Readonly<Record<string, string>>;
@@ -276,5 +310,5 @@ export const formDrafts = createSideDrafts<FormDraft>(
       ? (value as FormDraft)
       : null,
   Date.now,
-  ([form, first, second]) => (form === "open-pr" ? second : first),
+  formHostAt,
 );

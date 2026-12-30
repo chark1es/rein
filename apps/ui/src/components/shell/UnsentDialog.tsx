@@ -13,9 +13,14 @@ import {
 } from "@/components/ui/dialog";
 import type { UnsentWords } from "@/lib/unsentWords";
 
-/** Why it did not get them: it refuses this device, left the account, or another pairing replaced it. */
-type Why = "refuses" | "left" | "replaced";
-const BODY = { refuses: "body", left: "leftBody", replaced: "replacedBody" } as const;
+/** Why it did not get them: it refuses this device, left the account, another pairing replaced it, or nobody can say which one it was. */
+type Why = "refuses" | "left" | "replaced" | "unsure";
+const BODY = {
+  refuses: "body",
+  left: "leftBody",
+  replaced: "replacedBody",
+  unsure: "unsureBody",
+} as const;
 
 /** Words the person wrote for a computer that never got them. */
 export type Unsent = {

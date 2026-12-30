@@ -1,5 +1,6 @@
 import { createAsLoaded } from "@/lib/asLoaded";
 import { installDraftFlushHandlers } from "@/lib/drafts";
+import { threadPlace } from "@/lib/keptHost";
 import { setFreeingSpares } from "@/lib/spareBytes";
 
 export type ThreadReference = {
@@ -97,7 +98,8 @@ export function referencesKey(
   host: string,
   target: string,
 ): string {
-  return `${STORAGE_PREFIX}${scope}.${encodeURIComponent(host)}.${encodeURIComponent(target)}`;
+  const place = scope === "thread" ? threadPlace(host, target) : [host, target];
+  return `${STORAGE_PREFIX}${scope}.${place.map(encodeURIComponent).join(".")}`;
 }
 
 const NEW_THREAD_PREFIX = `${STORAGE_PREFIX}new-thread.`;

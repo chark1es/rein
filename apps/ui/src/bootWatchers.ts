@@ -10,6 +10,7 @@ import { startShareInbox } from "@/features/share/listener";
 import { initializeSubagents } from "@/features/subagents/subagentStore";
 import { startThreadGroupSync } from "@/features/threads/groups";
 import { startUsageWatch } from "@/features/usage/usageStore";
+import { oldEntries } from "@/lib/keptHost";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { startDaemonStateNotice } from "@/lib/platform/daemonState";
 
@@ -45,6 +46,13 @@ export function startBootWatchers(): void {
   initializeSubagents();
   // A computer that missed a group rename or ungroup catches up (ADR-145).
   startThreadGroupSync();
+  // Words an older build kept by a host's name alone (ADR-323).
+  if (oldEntries().length > 0) {
+    void import("@/lib/oldHosts").then(
+      ({ start }) => start(),
+      () => undefined,
+    );
+  }
   // Agents that may change how rein looks ask this app.
   startAgentAppearance();
   // An agent that opens a device shows it in its thread's Device tab (ADR-153).
