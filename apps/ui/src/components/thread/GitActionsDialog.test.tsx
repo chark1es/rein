@@ -872,6 +872,20 @@ describe("what the panel sends is what it shows", () => {
       expect(button("Commit").disabled).toBe(false);
     });
 
+    it("says what is in the way when files can be chosen, and how to go on", async () => {
+      // Only a part of the other file is staged, and by name all of it would go along.
+      await without({
+        staged: list("src/widget.ts"),
+        unstaged: list("src/widget.ts", "private.env"),
+      });
+      await screen.findByText(/You left out private\.env, but rein cannot name the other files/);
+      expect(screen.queryByText(/cannot be chosen one by one/)).toBeNull();
+      expect(button("Commit").disabled).toBe(true);
+      fireEvent.click(button("Leave nothing out"));
+      expect(screen.queryByText(/You left out/)).toBeNull();
+      expect(button("Commit").disabled).toBe(false);
+    });
+
     it("takes everything only when somebody says so", async () => {
       await without({ staged: cut("src/widget.ts") });
       await screen.findByText(/You left out private\.env/);

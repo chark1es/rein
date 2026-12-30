@@ -215,6 +215,7 @@
     "indexLocked": "El estado de Git es de solo lectura. Espera a que Git termine. Si un fallo dejó {{path}}, comprueba que no se esté ejecutando ningún proceso de Git antes de borrar el archivo. Después, actualiza el estado.",
     "unconfirmed": "No se pudo confirmar el resultado",
     "pushUnconfirmed": "Es posible que se hayan enviado los cambios. Comprueba la rama remota antes de volver a intentarlo.",
+    "commitUnconfirmed": "Es posible que el commit se haya hecho. Mira el último commit de la rama antes de volver a intentarlo.",
     "pushed": "Push de {{branch}} a {{upstream}} hecho.",
     "partlyStaged": "preparado en parte",
     "tooManyToChoose": "Hay demasiados cambios para elegir archivos sueltos aquí.",
@@ -243,6 +244,8 @@
     "leftOut": "Dejaste fuera {{paths}}, pero aquí no se pueden elegir los cambios uno a uno, así que rein no puede dejarlo fuera. No se hace ningún commit hasta que decidas. Actualiza cuando haya menos cambios, o:",
     "onlyStaged": "Solo los archivos preparados",
     "takeEverything": "Incluir todos los archivos",
+    "leftOutUnnamed": "Dejaste fuera {{paths}}, pero rein no puede nombrar los demás archivos de este commit, así que podría ir incluido si para entonces está preparado. No se hace ningún commit mientras siga fuera.",
+    "leaveNothingOut": "No dejar nada fuera",
     "tickedAgain": "Lo dejaste fuera en otra rama y en esta vuelve a estar en el commit: {{paths}}."
   },
   "pullRequest": {

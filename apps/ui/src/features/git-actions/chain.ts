@@ -1,3 +1,4 @@
+import { sameCommit } from "@/features/forge/reads";
 import { WriteUnconfirmedError } from "@/features/forge/writeOnce";
 import type {
   ForgePrSummary,
@@ -8,6 +9,7 @@ import type {
   GitTarget,
   GitThreadStatus,
 } from "@/gen";
+import { neverDispatched } from "@/lib/client/client";
 import { clientSource, ReinRequestError } from "@/lib/client/errors";
 
 import {
@@ -77,6 +79,7 @@ export type ChainDeps = {
     repo: ForgeRepoRef,
     branch: string,
     headOwner: string | null,
+    base: string,
   ): Promise<ForgePrSummary | null>;
   openPr(
     threadId: string,
@@ -151,12 +154,17 @@ export type ChainOutcome =
  */
 export const NO_MESSAGE = "\u0000git.failed";
 
-/** A transport failure gives no evidence about what reached the remote. */
-export function unconfirmedPush(cause: unknown): boolean {
+/** A write left and no answer says what became of it. One that never left changed nothing. */
+export function unconfirmedWrite(cause: unknown): boolean {
   if (cause instanceof WriteUnconfirmedError) return true;
-  if (cause instanceof ReinRequestError) {
-    if (cause.proto.code === "delivery_unclear" || clientSource(cause.proto)) return true;
-  }
+  if (!(cause instanceof ReinRequestError) || neverDispatched(cause)) return false;
+  return cause.proto.code === "delivery_unclear" || clientSource(cause.proto) !== null;
+}
+
+/** The same of a push, which can also have reached the remote without the daemon knowing. */
+export function unconfirmedPush(cause: unknown): boolean {
+  if (neverDispatched(cause)) return false;
+  if (unconfirmedWrite(cause)) return true;
   // Older daemons described an interrupted push only in the message.
   return /may have landed|may or may not have reached|timed out|connection (?:lost|closed)/i.test(
     describeError(cause),
@@ -255,7 +263,9 @@ export async function runGitChain(
     error: describeError(cause),
     done,
     ...(pin && isConflict(cause) ? { refused: pin } : {}),
-    ...(pin && step !== "commit" && unconfirmedPush(cause) ? { uncertain: true } : {}),
+    ...(pin && (step === "commit" ? unconfirmedWrite : unconfirmedPush)(cause)
+      ? { uncertain: true }
+      : {}),
   });
 
   if (steps.includes("commit")) {
@@ -320,7 +330,7 @@ export async function runGitChain(
     // request for the same branch.
     onPhase("checking_pr");
     try {
-      const existing = await deps.findOpenPr(repo, target.branch, headOwner);
+      const existing = await deps.findOpenPr(repo, target.branch, headOwner, base);
       if (existing) {
         done.existingPr = existing;
         return { kind: "done", done };
@@ -339,8 +349,13 @@ export async function runGitChain(
         pullRequestPin(target, repo),
       );
     } catch (cause) {
-      const existing = await deps.findOpenPr(repo, target.branch, headOwner).catch(() => null);
-      if (existing) {
+      const existing = await deps
+        .findOpenPr(repo, target.branch, headOwner, base)
+        .catch(() => null);
+      // One of another commit is not what this was about: the failure is said.
+      const seen = target.head_commit;
+      const isOther = existing?.head_sha && seen && !sameCommit(existing.head_sha, seen);
+      if (existing && !isOther) {
         done.existingPr = existing;
         return { kind: "done", done };
       }

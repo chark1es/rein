@@ -1,14 +1,21 @@
-import { afterEach, describe, expect, it } from "vitest";
+// @vitest-environment jsdom
+
+import { renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ClientRequest, ResponseBody } from "@/gen";
+import { tellThreadsForgotten } from "@/lib/store/cache/forgotten";
 import {
   ACTION_TIMEOUT_MS,
+  askGitQuestion,
   COMMIT_BUDGET_MS,
   COMMIT_TIMEOUT_MS,
   clearCommitDraft,
   editCommitDraft,
   GitActionsApi,
+  gitThreadKey,
   sentCommitDraft,
   startCommitMessage,
+  useGitQuestions,
 } from "./store";
 
 describe("GitActionsApi timeouts", () => {
@@ -35,6 +42,28 @@ describe("GitActionsApi timeouts", () => {
     expect(COMMIT_BUDGET_MS).toBe(30 * 60_000);
     expect(COMMIT_TIMEOUT_MS - COMMIT_BUDGET_MS).toBeGreaterThanOrEqual(60_000);
     expect(timeouts.git_push).toBe(ACTION_TIMEOUT_MS);
+  });
+});
+
+describe("what is kept for a thread's next commit", () => {
+  it("goes with its computer, and nothing that comes later brings it back", () => {
+    const thread = gitThreadKey({ host: "host_studio", thread_id: "th_gone" });
+    editCommitDraft(thread, { message: "Half a sentence" });
+    const write = startCommitMessage(thread);
+    askGitQuestion(thread, { kind: "look" });
+    expect(sentCommitDraft(thread).draft?.message).toBe("Half a sentence");
+    tellThreadsForgotten(() => true);
+    expect(sentCommitDraft(thread)).toEqual({ draft: undefined, writing: undefined });
+
+    write("Written too late");
+    editCommitDraft(thread, { message: "Typed too late" });
+    startCommitMessage(thread)("Asked for too late");
+    askGitQuestion(thread, { kind: "look" });
+    expect(sentCommitDraft(thread)).toEqual({ draft: undefined, writing: undefined });
+    const asked = vi.fn();
+    const view = renderHook(() => useGitQuestions(thread, asked));
+    view.unmount();
+    expect(asked).not.toHaveBeenCalled();
   });
 });
 

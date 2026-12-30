@@ -319,8 +319,8 @@ function ThreadGitActions({
       push: (id, setUpstream, expect) => git.push(id, setUpstream, expect),
       generatePullRequest: (id, base, baseRemote) =>
         git.generatePullRequest(id, base, true, baseRemote),
-      findOpenPr: (repo, branch, headOwner) =>
-        findOpenPullRequest(forgeApi(), repo, branch, headOwner),
+      findOpenPr: (repo, branch, headOwner, base) =>
+        findOpenPullRequest(forgeApi(), repo, branch, headOwner, base),
       openPr: (id, repo, title, body, base, expect) =>
         forgeApi().openPr(id, repo, title, body, base, false, expect),
     }),
@@ -480,7 +480,7 @@ function ThreadGitActions({
           return;
         case "failed": {
           const note = outcome.uncertain
-            ? t("git.pushUnconfirmed")
+            ? t(outcome.step === "commit" ? "git.commitUnconfirmed" : "git.pushUnconfirmed")
             : finishedNote(outcome.done, outcome.step === "commit" ? null : outcome.step);
           if (outcome.uncertain) void refresh(true);
           const error = withRefusal(shown(outcome.error), refusal);

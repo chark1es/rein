@@ -44,6 +44,7 @@ import {
   NO_MESSAGE,
   pinAfterCommit,
   unconfirmedPush,
+  unconfirmedWrite,
 } from "@/features/git-actions/chain";
 import {
   type CommitSelection,
@@ -478,9 +479,9 @@ export function GitActionsDialog({
   };
 
   const failed = (step: "commit" | "push", cause: unknown) => {
-    const uncertain = step === "push" && unconfirmedPush(cause);
+    const uncertain = step === "push" ? unconfirmedPush(cause) : unconfirmedWrite(cause);
     const reason = uncertain
-      ? `${shownError(describeError(cause), t)} ${t("git.pushUnconfirmed")}`
+      ? `${shownError(describeError(cause), t)} ${t(step === "push" ? "git.pushUnconfirmed" : "git.commitUnconfirmed")}`
       : describeError(cause);
     if (shown.current) {
       setError(reason);
@@ -765,7 +766,9 @@ export function GitActionsDialog({
                 ) : null}
                 {status && lost.length > 0 ? (
                   <p className="q-git-note" role="status">
-                    {t("git.leftOut", { paths: named(lost) })}{" "}
+                    {t(selection?.selectable ? "git.leftOutUnnamed" : "git.leftOut", {
+                      paths: named(lost),
+                    })}{" "}
                     {stagedAlone ? (
                       <>
                         <button
@@ -782,7 +785,7 @@ export function GitActionsDialog({
                       className="q-link"
                       onClick={() => editCommitDraft(thread, { excluded: [], excludedOn: null })}
                     >
-                      {t("git.takeEverything")}
+                      {t(selection?.selectable ? "git.leaveNothingOut" : "git.takeEverything")}
                     </button>
                   </p>
                 ) : null}

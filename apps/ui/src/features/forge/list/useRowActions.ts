@@ -49,6 +49,7 @@ export function useRowActions({
     return () => at;
   },
   onChanged,
+  onUnconfirmed,
 }: {
   /** The rows as shown, so a run covers what the person sees. */
   rows: ForgePrSummary[];
@@ -59,6 +60,8 @@ export function useRowActions({
   /** Captures what the rows were read with; what it gives is asked before each one is sent. */
   guard?: () => () => Pick<Press, "api"> | null;
   onChanged: (pr: ForgePrSummary, state: ForgePrState) => void;
+  /** Nobody knows whether these were changed: the list has to be read again. */
+  onUnconfirmed: (prs: readonly ForgePrSummary[]) => void;
 }) {
   const { t } = useTranslation("pullRequests");
   const [run, setRun] = useState<{ from: number; to: number } | null>(null);
@@ -115,7 +118,7 @@ export function useRowActions({
     setBusy(true);
     for (const pr of prs) mark(markKey(pr, actor), { state: "waiting" });
     let failed = 0;
-    let unknown = 0;
+    const unknown: ForgePrSummary[] = [];
     // One at a time: a burst of writes is what forges throttle first.
     for (const pr of prs) {
       const key = markKey(pr, actor);
@@ -127,7 +130,7 @@ export function useRowActions({
         if (press()) onChanged(pr, STATE_AFTER[action]);
       } catch (cause) {
         const isUnknown = !wasRefused(cause);
-        if (isUnknown) unknown += 1;
+        if (isUnknown) unknown.push(pr);
         else failed += 1;
         mark(key, {
           state: "failed",
@@ -140,11 +143,12 @@ export function useRowActions({
     working.current = false;
     setBusy(false);
     const first = prs[0];
-    if (failed + unknown > 0) {
+    if (unknown.length > 0 && press()) onUnconfirmed(unknown);
+    if (failed + unknown.length > 0) {
       pushToast({
         title: joinSentences([
           failed > 0 ? t("rows.someFailed", { count: failed }) : null,
-          unknown > 0 ? t("rows.someUnknown", { count: unknown }) : null,
+          unknown.length > 0 ? t("rows.someUnknown", { count: unknown.length }) : null,
         ]),
         description: t("rows.someFailedBody"),
         variant: "error",
