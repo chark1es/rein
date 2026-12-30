@@ -86,6 +86,7 @@ export const DIALOG_NAMESPACES = {
   gitDefaultBranchConfirmDialog: ["dialogs"],
   renameComputerDialog: ["settings", "dialogs"],
   promptLinkReview: ["navigation"],
+  unsentDialog: [],
 } as const satisfies Record<string, readonly Namespace[]>;
 
 const commandPalette = lazyPane(
@@ -191,6 +192,11 @@ const promptLinkReview = lazyPane(
   () =>
     import("@/features/promptLinks/PromptLinkReview").then((module) => module?.PromptLinkReview),
   DIALOG_NAMESPACES.promptLinkReview,
+);
+/** Opened by the notice of a computer that refuses this device. */
+export const unsentDialog = lazyPane(
+  () => import("@/components/shell/UnsentDialog").then((module) => module?.UnsentDialog),
+  DIALOG_NAMESPACES.unsentDialog,
 );
 
 /** Warms a dialog's code; resolves either way (a failure shows on open, with Retry). */
