@@ -979,6 +979,7 @@ async fn project_is_known(state: &AppState, project_id: &str) -> bool {
 /// runs, PRs this connection read keep being polled (ADR-123).
 pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
     let listener = conn.state.forge.listen(conn.viewer_id);
+    let forge = conn.state.forge.clone();
     let forward = forward_loop(
         conn.state.forge.subscribe(),
         ForwardContext::for_connection(conn),
@@ -989,7 +990,8 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             full: FullPolicy::Wait,
             after_replay: false,
         },
-        |update: ForgeChecksUpdate, last| {
+        move |update: ForgeChecksUpdate, last| {
+            let _current = forge.current_account(&update.generation).ok()?;
             Some(ForwardFrame::transient(ServerFrame::Event {
                 // Checks updates are transient: they carry the durable sequence
                 // this connection has already reached, not a new journal row.

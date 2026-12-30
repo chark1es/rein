@@ -176,6 +176,7 @@ impl ForgeService {
         number: u32,
         expected: &str,
     ) -> Result<ForgeChecks, ForgeServiceError> {
+        let generation = self.account_for(account_id, repo)?;
         let (account, requested) = self
             .with_client(account_id, repo, |client| async move {
                 client.rerun_failed_checks_at(repo, number, expected).await
@@ -193,6 +194,7 @@ impl ForgeService {
                 client.list_checks(repo, number).await
             })
             .await?;
+        let _current = self.current_account(&generation)?;
         self.remember_checks(&account, repo, number, &checks);
         if !checks.head_sha.eq_ignore_ascii_case(expected.trim()) {
             // These checks are another commit's. Returning them would say

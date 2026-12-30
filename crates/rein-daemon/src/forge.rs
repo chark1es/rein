@@ -108,6 +108,7 @@ const WRITE_OWNERSHIP_TTL: std::time::Duration = std::time::Duration::from_secs(
 /// One checks snapshot broadcast to connected clients.
 #[derive(Clone, Debug)]
 pub struct ForgeChecksUpdate {
+    pub(crate) generation: ForgeAccount,
     /// Repository.
     pub repo: ForgeRepoRef,
     /// PR number.
@@ -572,7 +573,7 @@ pub struct ForgeService {
     /// What the forge said about a repository (default branch, fork parent),
     /// kept for the session: the git button asks on every forge refresh, and
     /// a fork's parent does not change under a running daemon.
-    repo_infos: Mutex<HashMap<String, rein_protocol::ForgeRepoInfo>>,
+    repo_infos: Mutex<HashMap<(String, String), rein_protocol::ForgeRepoInfo>>,
     /// The person's named issue filters.
     issue_filters: IssueFilterStore,
     /// CI artifacts opened last.
@@ -1280,7 +1281,7 @@ impl ForgeService {
         self.repo_infos
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .retain(|(id, _), _| id != account_id);
         self.reimports
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1397,43 +1398,44 @@ impl ForgeService {
         repo: &ForgeRepoRef,
     ) -> Result<rein_protocol::ForgeRepoInfo, ForgeServiceError> {
         let generation = self.account_for(account_id, repo)?;
-        if let Some(known) = self.cached_repo_info(repo) {
-            drop(self.current_account(&generation)?);
+        if let Some(known) = self.cached_repo_info(&generation, repo)? {
             return Ok(known);
         }
-        let (_account, info) = self
-            .with_client(account_id, repo, |client| async move {
+        let (_, info) = self
+            .with_client(Some(&generation.account_id), repo, |client| async move {
                 client.repo_info(repo).await
             })
             .await?;
-        let _current = self.current_account(&generation)?;
-        if let Ok(mut cache) = self.repo_infos.lock() {
-            cache.insert(repo_info_key(repo), info.clone());
-        }
-        Ok(info)
+        self.store_repo_info(&generation, repo, info)
     }
 
-    /// [`Self::repo_info`] through `client`, sharing the session cache.
-    pub(crate) async fn repo_info_with(
+    fn store_repo_info(
         &self,
-        client: &dyn Forge,
+        generation: &ForgeAccount,
         repo: &ForgeRepoRef,
+        info: rein_protocol::ForgeRepoInfo,
     ) -> Result<rein_protocol::ForgeRepoInfo, ForgeServiceError> {
-        if let Some(known) = self.cached_repo_info(repo) {
-            return Ok(known);
-        }
-        let info = client.repo_info(repo).await?;
+        let _current = self.current_account(generation)?;
         if let Ok(mut cache) = self.repo_infos.lock() {
-            cache.insert(repo_info_key(repo), info.clone());
+            cache.insert(
+                (generation.account_id.clone(), repo_info_key(repo)),
+                info.clone(),
+            );
         }
         Ok(info)
     }
 
-    fn cached_repo_info(&self, repo: &ForgeRepoRef) -> Option<rein_protocol::ForgeRepoInfo> {
-        self.repo_infos
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(&repo_info_key(repo)).cloned())
+    fn cached_repo_info(
+        &self,
+        generation: &ForgeAccount,
+        repo: &ForgeRepoRef,
+    ) -> Result<Option<rein_protocol::ForgeRepoInfo>, ForgeServiceError> {
+        let _current = self.current_account(generation)?;
+        Ok(self.repo_infos.lock().ok().and_then(|cache| {
+            cache
+                .get(&(generation.account_id.clone(), repo_info_key(repo)))
+                .cloned()
+        }))
     }
 
     /// Lists PRs for one repository.
@@ -1653,7 +1655,9 @@ impl ForgeService {
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<ForgeChecks, ForgeServiceError> {
-        let (account, client) = self.resolve_client(account_id, repo)?;
+        let generation = self.account_for(account_id, repo)?;
+        let account = generation.account_id.clone();
+        let client = self.client(&generation)?;
         let requested = client.rerun_failed_checks(repo, number).await?;
         self.audit.record(
             "checks.rerun",
@@ -1665,7 +1669,9 @@ impl ForgeService {
         // The forge needs a moment to flip the runs back to queued; a fresh
         // read right away usually still shows the old result, so the caller
         // keeps polling through the normal checks watcher.
+        drop(self.current_account(&generation)?);
         let checks = client.list_checks(repo, number).await?;
+        let _current = self.current_account(&generation)?;
         self.remember_checks(&account, repo, number, &checks);
         Ok(checks)
     }
@@ -1697,7 +1703,8 @@ impl ForgeService {
         head_sha: &str,
         action: &ForgePrAction,
     ) -> Result<rein_forge::ActedPr, ForgeServiceError> {
-        let account = self.resolve_account_id(account_id, repo)?;
+        let generation = self.account_for(account_id, repo)?;
+        let account = generation.account_id.clone();
         let result = self
             .with_client(Some(&account), repo, |client| async move {
                 rein_forge::act_on_pr(client.as_ref(), repo, number, head_sha, action).await
@@ -1708,6 +1715,7 @@ impl ForgeService {
         metadata["head"] = json!(head_sha);
         metadata["outcome"] = json!(action_outcome(&result));
         self.audit.record(name, &account, repo, number, metadata);
+        let _current = self.current_account(&generation)?;
         if let Ok(rein_forge::ActedPr { pr: Some(pr), .. }) = &result {
             self.note_pr_state(&account, repo, number, pr.summary.state);
         }
@@ -1740,6 +1748,7 @@ impl ForgeService {
                 ))
             })?
             .remote;
+        let generation = self.account_for(account_id, repo)?;
         // One read set, retried as a whole once if a CLI token was refreshed.
         let (account_id, (actions, pr, context)) = self
             .with_client(account_id, repo, |client| async move {
@@ -1766,6 +1775,7 @@ impl ForgeService {
                 Ok((actions, pr, context))
             })
             .await?;
+        let _current = self.current_account(&generation)?;
         let fork = actions.head_repo.is_some();
         let note = if fork { FORK_START_NOTE } else { PR_START_NOTE };
         Ok(PrStart {
@@ -1962,7 +1972,9 @@ impl ForgeService {
             repo.as_ref(),
         )?;
 
-        let (account, client) = self.resolve_client(None, &repo)?;
+        let generation = self.account_for(None, &repo)?;
+        let account = generation.account_id.clone();
+        let client = self.client(&generation)?;
         let pr = self
             .open_pr_in(
                 &workspace,
@@ -1973,8 +1985,10 @@ impl ForgeService {
                 base,
                 draft,
                 client.as_ref(),
+                Some(&generation),
             )
             .await?;
+        let _current = self.current_account(&generation)?;
         self.watch(&account, &repo, pr.summary.number);
         self.audit.record(
             "pr.opened",
@@ -2033,17 +2047,19 @@ impl ForgeService {
         // the parent; the session cache makes that free after the first ask.
         // With the Labs switch off the forge is never asked: the decision
         // below refuses any other repository.
+        let generation = self.account_for(None, &pinned.push_repo)?;
         let info = if fork_prs && pinned.wants_parent(expect) {
-            let (_account, client) = self.resolve_client(None, &pinned.push_repo)?;
             Some(
-                self.repo_info_with(client.as_ref(), &pinned.push_repo)
+                self.repo_info(Some(&generation.account_id), &pinned.push_repo)
                     .await?,
             )
         } else {
             None
         };
         let plan = decide_open(&pinned, repo.as_ref(), expect, info.as_ref(), fork_prs)?;
-        let (account, client) = self.resolve_client(None, &plan.repo)?;
+        let account = generation.account_id.clone();
+        self.account_for(Some(&account), &plan.repo)?;
+        let client = self.client(&generation)?;
         let pr = self
             .open_pr_until(
                 workspace,
@@ -2056,9 +2072,11 @@ impl ForgeService {
                 base,
                 draft,
                 client.as_ref(),
+                Some(&generation),
                 crate::git_actions::Deadline::after(crate::git_actions::OPEN_PR_BUDGET),
             )
             .await?;
+        let _current = self.current_account(&generation)?;
         self.watch(&account, &plan.repo, pr.summary.number);
         self.audit.record(
             "pr.opened",
@@ -2101,6 +2119,7 @@ impl ForgeService {
         base: &str,
         draft: bool,
         client: &dyn Forge,
+        generation: Option<&ForgeAccount>,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         self.open_pr_until(
             workspace,
@@ -2113,6 +2132,7 @@ impl ForgeService {
             base,
             draft,
             client,
+            generation,
             crate::git_actions::Deadline::after(crate::git_actions::OPEN_PR_BUDGET),
         )
         .await
@@ -2137,6 +2157,7 @@ impl ForgeService {
         base: &str,
         draft: bool,
         client: &dyn Forge,
+        generation: Option<&ForgeAccount>,
         deadline: crate::git_actions::Deadline,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let branch = match expect {
@@ -2155,8 +2176,14 @@ impl ForgeService {
         };
         // One budget for the lookup, the push and the forge request, so the
         // whole open never outlives the dialog's wait (see OPEN_PR_BUDGET).
+        if let Some(account) = generation {
+            drop(self.current_account(account)?);
+        }
         let (pushed, _writer) =
             crate::git_actions::push_pr(workspace, remote, &branch, deadline, expect).await?;
+        if let Some(account) = generation {
+            drop(self.current_account(account)?);
+        }
         // A retry after a timeout the forge had already committed, or a
         // second click, reuses the open PR for this head and base, and only
         // when its head is the commit just pushed (a fork's branch of the
@@ -2192,6 +2219,7 @@ impl ForgeService {
         target: Option<ForgeAgentTarget>,
         review_thread_id: Option<&str>,
     ) -> Result<ForgeHandoff, ForgeServiceError> {
+        let generation = self.account_for(account_id, repo)?;
         // One read set, retried as a whole once if a CLI token was refreshed.
         let (account, (pr, context, checks)) = self
             .with_client(account_id, repo, |client| async move {
@@ -2215,12 +2243,14 @@ impl ForgeService {
                 Ok((pr, context, None))
             })
             .await?;
-        self.watch(&account, repo, number);
-        if let Some(checks) = &checks {
-            self.remember_checks(&account, repo, number, checks);
+        {
+            let _current = self.current_account(&generation)?;
+            self.watch(&account, repo, number);
+            if let Some(checks) = &checks {
+                self.remember_checks(&account, repo, number, checks);
+            }
+            self.note_pr_state(&account, repo, number, pr.summary.state);
         }
-        self.note_pr_state(&account, repo, number, pr.summary.state);
-
         let (thread_id, turn_id) = match thread_id {
             Some(thread_id) => {
                 let accepted = manager
@@ -2575,6 +2605,9 @@ impl ForgeService {
                 // Nobody is waiting on this read: it is a background poll and
                 // leaves the rate-limit reserve to the person's own clicks.
                 let repo_ref = &repo;
+                let Ok(generation) = self.account_for(Some(&account_id), &repo) else {
+                    continue;
+                };
                 let result = rein_forge::background(self.with_client(
                     Some(account_id.as_str()),
                     repo_ref,
@@ -2583,6 +2616,9 @@ impl ForgeService {
                 .await
                 .map(|(_account, checks)| checks)
                 .map_err(|error| error.to_string());
+                let Ok(_current) = self.current_account(&generation) else {
+                    continue;
+                };
                 let key = (account_id, repo.clone(), number);
                 let mut watches = self
                     .watches
@@ -2598,6 +2634,7 @@ impl ForgeService {
                         drop(watches);
                         if changed {
                             let _ = self.updates.send(ForgeChecksUpdate {
+                                generation: generation.clone(),
                                 repo: repo.clone(),
                                 number,
                                 checks,
@@ -3858,6 +3895,7 @@ pub(crate) mod tests {
                 "main",
                 true,
                 &client,
+                None,
             )
             .await
             .expect("open");
@@ -4024,6 +4062,7 @@ pub(crate) mod tests {
                 "main",
                 false,
                 &client,
+                None,
             )
             .await
             .expect_err("the forge refused");
@@ -4050,6 +4089,7 @@ pub(crate) mod tests {
                 "main",
                 false,
                 &client,
+                None,
             )
             .await
             .expect("open");
@@ -4531,6 +4571,7 @@ pub(crate) mod tests {
                 "main",
                 false,
                 &client,
+                None,
             )
             .await
             .expect_err("429");
@@ -4557,6 +4598,7 @@ pub(crate) mod tests {
                 "main",
                 false,
                 &client,
+                None,
                 crate::git_actions::Deadline::after(Duration::from_secs(1)),
             )
             .await
