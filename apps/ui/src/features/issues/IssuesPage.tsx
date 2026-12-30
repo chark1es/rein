@@ -43,6 +43,7 @@ import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import { accountsForRepo, forgeLabel } from "@/features/forge/store";
 import { useVisit } from "@/features/forge/visit";
 import { wasRefused } from "@/features/forge/writeOnce";
+import { sameRepo } from "@/features/git-actions/logic";
 import { useProjects } from "@/features/projects/store";
 import type {
   ForgeAccount,
@@ -1055,6 +1056,16 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   const threadId = selectedThreadId;
   const chooseAccount = (projectId: string, accountId: string) => {
     setAccountChoices((current) => ({ ...current, [projectId]: accountId }));
+    // The issue that is open was read by the account before, and would be changed as it.
+    const repo = repos[projectId];
+    setSelected((now) =>
+      now?.row.scope.tracker === "forge" &&
+      now.row.accountId !== accountId &&
+      repo &&
+      sameRepo(repo, now.row.scope.repo)
+        ? null
+        : now,
+    );
     // A blocked storage still leaves the choice working for this session.
     changeKey(PROJECT_ACCOUNTS, (stored) =>
       JSON.stringify({ ...recordIn(stored), [projectId]: accountId }),
@@ -1454,7 +1465,11 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
                   key={row.key}
                   type="button"
                   className="q-issue-row"
-                  aria-current={selected?.row.key === row.key ? "true" : undefined}
+                  aria-current={
+                    selected?.row.key === row.key && selected.row.accountId === row.accountId
+                      ? "true"
+                      : undefined
+                  }
                   onClick={() => {
                     setSelected({ row, capabilities: group.capabilities });
                     setReading(true);

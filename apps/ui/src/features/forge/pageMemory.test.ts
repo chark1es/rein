@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ForgeAccount, ForgeFileDiff, ForgePullRequest } from "@/gen";
+import type { ForgeAccount, ForgeFileDiff, ForgePullRequest, ForgeRepoRef } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { type DetailMemory, listKey, MAX_DETAILS, MAX_PATCH_CHARS, prMemory } from "./pageMemory";
 import { prPlace } from "./prWrites";
@@ -119,6 +119,25 @@ describe("a refusal nobody waits for any more", () => {
   });
 });
 
+describe("a page on screen while a read of an earlier visit is refused", () => {
+  const repo = { forge: "github", base_url: "https://github.com", owner: "acme", repo: "one" };
+
+  it("is told once for each time that its own reads stop counting", () => {
+    const memory = prMemory(client());
+    const again = vi.fn();
+    memory.onLateEra.add(again);
+    const asked = memory.era;
+    memory.forgetLate(asked, "a", repo as ForgeRepoRef);
+    memory.forgetLate(asked, "a", repo as ForgeRepoRef);
+    expect(again).toHaveBeenCalledTimes(1);
+    // The accounts themselves, asked for by two visits before this one.
+    memory.forgetLateAccess(asked);
+    memory.forgetLateAccess(asked);
+    expect(again).toHaveBeenCalledTimes(2);
+    expect(memory.access).toBeNull();
+  });
+});
+
 describe("reading ahead", () => {
   const flush = async () => {
     for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
@@ -158,6 +177,16 @@ describe("reading ahead", () => {
       "b is refused",
       "c is refused",
     ]);
+  });
+
+  it("says why a read ended that was dropped before anybody took it over", async () => {
+    const ahead = new ReadAhead<string>();
+    const failed = vi.fn();
+    ahead.start("a", () => Promise.reject(new Error("refused")), failed);
+    // Another repository was refused, and every read on its way is dropped.
+    ahead.clear();
+    await flush();
+    expect(failed).toHaveBeenCalledTimes(1);
   });
 
   it("gives a read once, while it is recent, and not after a change", async () => {
