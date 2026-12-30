@@ -514,6 +514,8 @@
     "pasteCleaned": "Se quitaron los caracteres de control del texto pegado",
     "pasteCancelled": "Se canceló el pegado",
     "pasteCancelledHint": "Lo que se hubiera escrito después se descartó.",
+    "pastedAlone": "Se pegó sin las teclas posteriores",
+    "pastedAloneHint": "Lo que escribiste mientras llegaba el pegado se descartó.",
     "pasteHeld": "No se pegó nada",
     "pasteHeldHint": "Llegó un pegado justo después de uno cancelado. Si era lo que querías, pégalo ahora.",
     "pasteNow": "Pegar",

@@ -470,6 +470,8 @@
     "pasteCleaned": "已移除粘贴内容中的控制字符",
     "pasteCancelled": "已取消粘贴",
     "pasteCancelledHint": "之后输入的内容（如果有）也已丢弃。",
+    "pastedAlone": "已粘贴，但不含其后的按键",
+    "pastedAloneHint": "等待粘贴期间输入的内容已丢弃。",
     "pasteHeld": "未粘贴任何内容",
     "pasteHeldHint": "取消粘贴后紧接着又收到一次粘贴。如果确实需要，请现在粘贴。",
     "pasteNow": "粘贴",

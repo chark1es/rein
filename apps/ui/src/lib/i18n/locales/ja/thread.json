@@ -470,6 +470,8 @@
     "pasteCleaned": "貼り付けるテキストから制御文字を削除しました",
     "pasteCancelled": "貼り付けをキャンセルしました",
     "pasteCancelledHint": "その後に入力した内容があれば、それも破棄しました。",
+    "pastedAlone": "後に続く入力なしで貼り付けました",
+    "pastedAloneHint": "貼り付けを待つ間に入力した内容は破棄されました。",
     "pasteHeld": "何も貼り付けていません",
     "pasteHeldHint": "キャンセルした直後に貼り付けが届きました。必要な場合は、今すぐ貼り付けてください。",
     "pasteNow": "貼り付け",

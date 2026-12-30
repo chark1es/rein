@@ -492,6 +492,8 @@
     "pasteCleaned": "Removed control characters from the paste",
     "pasteCancelled": "Paste cancelled",
     "pasteCancelledHint": "Anything typed after it was discarded.",
+    "pastedAlone": "Pasted without the keys after it",
+    "pastedAloneHint": "What you typed while the paste was on its way was discarded.",
     "pasteHeld": "Nothing was pasted",
     "pasteHeldHint": "A paste came right after a cancelled one. If you meant it, paste it now.",
     "pasteNow": "Paste",

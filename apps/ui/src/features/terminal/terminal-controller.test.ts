@@ -747,7 +747,8 @@ describe("terminal controller query replies", () => {
           }),
         );
         expect(sent.map(payload)).toEqual(["ls"]);
-        expect(toasts.pushed.map(({ title }) => title)).toEqual(hasKeys ? ["Paste cancelled"] : []);
+        const notices = hasKeys ? ["Pasted without the keys after it"] : [];
+        expect(toasts.pushed.map(({ title }) => title)).toEqual(notices);
         term.input("z");
         await vi.advanceTimersByTimeAsync(2_000);
         expect(sent.map(payload)).toEqual(["ls", "z"]);
@@ -825,7 +826,9 @@ describe("terminal controller query replies", () => {
         // A gesture alone takes nothing from a paste that could be read.
         const isRead = outcome === "succeeds";
         expect(sent.map(payload)).toEqual(isRead ? ["ls", "\r"] : ["rm -r build"]);
-        expect(toasts.pushed.map(({ title }) => title)).toEqual(isRead ? [] : ["Paste cancelled"]);
+        const notice =
+          outcome === "still read" ? "Pasted without the keys after it" : "Paste cancelled";
+        expect(toasts.pushed.map(({ title }) => title)).toEqual(isRead ? [] : [notice]);
         controller.dispose();
       } finally {
         vi.unstubAllGlobals();

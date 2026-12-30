@@ -18,6 +18,12 @@ export const pasteCancelled = () => ({
   description: i18n.t("thread:terminal.pasteCancelledHint"),
 });
 
+/** Says that a text was pasted, but not the keys that were held behind it. */
+const pastedAlone = () => ({
+  title: i18n.t("thread:terminal.pastedAlone"),
+  description: i18n.t("thread:terminal.pastedAloneHint"),
+});
+
 /** Runs `then` for the pointer and menu gestures that can begin a paste of their own. */
 function onGesture(then: () => void): () => void {
   window.addEventListener("pointerdown", then, true);
@@ -32,7 +38,7 @@ function onGesture(then: () => void): () => void {
 
 /** A clipboard read belongs to one gesture in one terminal, including its phone key row. */
 export class TerminalClipboard {
-  private finish: ((cancelled: boolean, text?: string) => void) | null = null;
+  private finish: ((cancelled: boolean, text?: string, isQuiet?: boolean) => void) | null = null;
   /** A pointer or menu gesture came since: a paste event may be of another paste now. */
   private hadGesture = false;
   /** Reading was refused, so only the browser's own event can still bring the paste. */
@@ -57,8 +63,9 @@ export class TerminalClipboard {
   }
 
   /** Ends the paste that waits, with the keys behind it, for another one. */
-  private giveWay(): void {
-    this.cancel();
+  private giveWay(isQuiet = false): void {
+    this.withdraw();
+    this.finish?.(true, undefined, isQuiet);
     this.late?.();
   }
 
@@ -80,7 +87,14 @@ export class TerminalClipboard {
       // The keys that were held are not for that one. After a refusal it can also come
       // from a native menu, which sends nothing else: nobody can tell, so it goes alone.
       const isUnsure = this.hadGesture || (this.isRefused && this.hasKeys?.());
-      if (this.finish && isUnsure) this.giveWay();
+      if (this.finish && isUnsure) {
+        const hadKeys = this.hasKeys?.() ?? false;
+        // A text comes all the same, so this is no cancelled paste to the person.
+        this.giveWay(text !== "");
+        if (text) this.paste(text);
+        if (text && hadKeys) pushToast(pastedAlone());
+        return;
+      }
       if (this.finish) this.finish(false, text);
       else if (this.late) {
         const wasCancelled = this.lateCancelled;
@@ -180,7 +194,7 @@ export class TerminalClipboard {
       if (this.isRefused) this.giveWay();
     });
     const resolve = this.reserve?.() ?? ((text: string | null) => text && this.paste(text));
-    const finish = (cancelled = false, text?: string) => {
+    const finish = (cancelled = false, text?: string, isQuiet = false) => {
       if (this.finish !== finish) return;
       this.finish = null;
       clearTimeout(timer);
@@ -191,7 +205,7 @@ export class TerminalClipboard {
       area.removeEventListener("blur", blur, true);
       if (cancelled && input) this.ignoreLate(area, true);
       resolve(text ?? null);
-      if (cancelled) pushToast(pasteCancelled());
+      if (cancelled && !isQuiet) pushToast(pasteCancelled());
     };
     const cancel = () => finish(true);
     const visibility = () => {
