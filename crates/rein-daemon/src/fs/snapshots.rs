@@ -1437,12 +1437,20 @@ impl SnapshotStore {
             .blob_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if path.exists() {
-            // Reused: its age restarts, so a prune keeps it until the
-            // manifest that names it again is on disk.
-            if let Ok(file) = fs::File::options().append(true).open(&path) {
-                let _ = file.set_modified(SystemTime::now());
-            }
+        let io = |error: std::io::Error| FsError::Io(error.to_string());
+        // Older writers could leave a short file at its final address on
+        // disk-full. Only reuse a complete backup, and refresh its age so
+        // a concurrent sweep cannot remove it before the journal is saved.
+        if let Ok(meta) = path.symlink_metadata()
+            && meta.is_file()
+            && meta.len() == bytes.len() as u64
+            && fs::read(&path).map_err(io)? == bytes
+            && fs::File::options()
+                .append(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(SystemTime::now()))
+                .is_ok()
+        {
             return Ok(());
         }
         let Some(parent) = path.parent() else {
@@ -1451,16 +1459,11 @@ impl SnapshotStore {
                 path.display()
             )));
         };
-        fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
-        // A restore journal names these bytes as its way back, so they must be
-        // on disk before the journal can be written.
-        let mut file = fs::File::create(&path).map_err(|error| FsError::Io(error.to_string()))?;
-        file.write_all(bytes)
-            .map_err(|error| FsError::Io(error.to_string()))?;
-        file.sync_all()
-            .map_err(|error| FsError::Io(error.to_string()))?;
-        drop(file);
-        sync_dir(parent).map_err(|error| FsError::Io(error.to_string()))
+        fs::create_dir_all(parent).map_err(io)?;
+        crate::atomic_file::write_atomic(&path, bytes).map_err(io)?;
+        // A restore journal needs a durable name even if the directory
+        // flush attempted by write_atomic failed.
+        sync_dir(parent).map_err(io)
     }
 
     fn blob_path(&self, address: &str) -> PathBuf {
@@ -1921,6 +1924,18 @@ mod tests {
         assert_eq!(report.turns, 2);
         assert_eq!(report.blobs, 1);
         assert!(thread.join(".DS_Store").exists());
+    }
+
+    #[test]
+    fn storing_a_backup_repairs_incomplete_and_wrong_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        let address = store.store_blob(b"backup").unwrap();
+        for damaged in ["back", "broken"] {
+            fs::write(store.blob_path(&address), damaged).unwrap();
+            assert_eq!(store.store_blob(b"backup").unwrap(), address);
+            assert_eq!(store.read_blob(&address).unwrap(), b"backup");
+        }
     }
 
     #[test]
