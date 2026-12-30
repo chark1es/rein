@@ -5492,7 +5492,6 @@ export async function loadThread(
   const generation = viewGeneration;
   const outdated = readsOutdated.get(app);
   const shownBefore = state.threads[threadId];
-  const seqBefore = state.threadSeqs[threadId] ?? 0;
   // A load that builds the log from nothing replaces its older side too: an
   // older page read for the log it replaces is not used (ADR-229).
   if (options.fresh === true || sinceSeq === 0) bumpTailEpoch(threadId);
@@ -5569,13 +5568,13 @@ export async function loadThread(
         flushEvents();
         const current = getState();
         const onScreen = current.logs[threadId];
-        // A summary that came while this was read is newer than the page's, unless
-        // the page reaches past it: a finished turn does not run again, nor is a
-        // mode forgotten that the thread has by now (ADR-322).
+        // A summary that came by itself while this was read stays: a finished turn
+        // does not run again, nor is a mode forgotten that the thread has by now.
+        // The page's cursor cannot say that its own is newer: the daemon takes the
+        // summary first and reads the journal after it (ADR-322).
         const shown = current.threads[threadId];
         const shownSeq = current.threadSeqs[threadId] ?? 0;
-        const reaches = shownSeq > seqBefore && shownSeq <= page.next_seq;
-        const summary = shown && shown !== shownBefore && !reaches ? shown : page.summary;
+        const summary = shown && shown !== shownBefore ? shown : page.summary;
         // The sends this device has in flight are the ones on screen now: one
         // may have been sent, refused or queued since this read began. One its
         // pages already carried is left out: that would show it twice.
