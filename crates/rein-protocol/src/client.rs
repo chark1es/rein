@@ -763,6 +763,10 @@ pub enum ClientRequest {
     ReclaimJournalSpace,
     /// Subscribe to event topics after `Hello`.
     Subscribe {
+        /// Send this computer's current damaged thread count and changes to it on the threads topic.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        watch_damaged_threads: Option<bool>,
         /// The daemon_boot_id that issued since_seq. A replaced history requires a fresh snapshot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -4140,6 +4144,7 @@ mod tests {
             other => panic!("unexpected request: {other:?}"),
         }
         let newer = ClientRequest::Subscribe {
+            watch_damaged_threads: None,
             since_boot_id: None,
             topics: vec![crate::Topic::All],
             since_seq: Some(4),
@@ -4151,6 +4156,7 @@ mod tests {
         // A client that names no set writes exactly what an older one wrote.
         assert!(value.get("thread_ids").is_none());
         let following = ClientRequest::Subscribe {
+            watch_damaged_threads: None,
             since_boot_id: None,
             topics: vec![crate::Topic::All],
             since_seq: Some(4),

@@ -30,7 +30,11 @@ import type { UsageStreamEvent } from "./UsageStreamEvent";
 /**
  * One frame sent by the daemon.
  */
-export type ServerFrame = { "kind": "thread_moves_changed", 
+export type ServerFrame = { "kind": "damaged_thread_count_changed", 
+/**
+ * Includes only threads still held for repair.
+ */
+count: number, } | { "kind": "thread_moves_changed", 
 /**
  * Whether new moves are allowed.
  */

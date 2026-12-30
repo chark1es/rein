@@ -304,6 +304,7 @@ async fn bootstrap_pipelined(client: &mut Client, name: &str) {
         .send(encode_frame(
             2,
             ClientRequest::Subscribe {
+                watch_damaged_threads: None,
                 since_boot_id: None,
                 topics: vec![Topic::All],
                 since_seq: None,

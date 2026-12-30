@@ -649,6 +649,10 @@ thread_id: ThreadId, } | { "type": "get_thread_lifecycle_settings" } | { "type":
  */
 settings: ThreadLifecycleSettings, } | { "type": "get_journal_space" } | { "type": "reclaim_journal_space" } | { "type": "subscribe", 
 /**
+ * Send this computer's current damaged thread count and changes to it on the threads topic.
+ */
+watch_damaged_threads?: boolean, 
+/**
  * The daemon_boot_id that issued since_seq. A replaced history requires a fresh snapshot.
  */
 since_boot_id?: string, 

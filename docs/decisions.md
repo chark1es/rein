@@ -23492,6 +23492,9 @@ sequence numbers a device remembers, even with the same journal id.
 
 ### Decision
 
+- A recovery export counts the unreadable rows it actually skipped on that page. The note stays
+  for older clients. A device that asks for counts hears the number still held, including zero.
+  The daemon publishes it when it admits the repaired history, with the same access check as the list.
 - A queue action can name the revision of that message. The daemon checks it under the lock that
   edits, removes, moves or claims the row, including after waiting for a session or attachments.
   An edit or a change in delivery certainty changes that revision. The sender's message id stays

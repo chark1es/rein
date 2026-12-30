@@ -354,6 +354,10 @@ journal_id?: string,
  */
 client_message_ids?: boolean, 
 /**
+ * Whether damaged thread exports count omitted events and Subscribe can watch the damaged thread count.
+ */
+thread_recovery_counts?: boolean, 
+/**
  * Whether Subscribe checks since_boot_id against the journal at each restart.
  */
 resume_boot_ids?: boolean, 
@@ -700,6 +704,10 @@ damaged_thread_count?: number, } | { "type": "damaged_threads",
  * Threads awaiting recovery.
  */
 threads: Array<DamagedThread>, } | { "type": "damaged_thread_export", 
+/**
+ * Unreadable events omitted from this page, excluding any deferred to the next page.
+ */
+omitted_count?: number, 
 /**
  * Readable events in transcript order.
  */

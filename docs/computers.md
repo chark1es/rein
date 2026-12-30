@@ -49,6 +49,12 @@ replaces it. Restore the file from a backup, or move `events.db` and any `events
 then (78 for data from a newer rein); the systemd service `reind service install` writes does not
 restart after either.
 
+When one saved thread is unreadable and the rest open, an authorised device can export the
+readable events. With `thread_recovery_counts` in the hello, each page gives its own
+`omitted_count`. A subscription to threads with `watch_damaged_threads: true` receives
+`damaged_thread_count_changed` with the current count, then the new count when any device
+successfully retries a repair. Zero means no threads are still waiting for repair.
+
 Agents the daemon runs get your login shell's `PATH`, language, certificate bundle
 (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …) and `SSH_AUTH_SOCK`, read once from `$SHELL` when the
 app starts, even when rein was opened from the Dock, Finder or a launcher. The shell's `PATH`

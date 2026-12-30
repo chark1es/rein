@@ -1339,6 +1339,7 @@ struct Inner {
     unknown_runs: std::sync::OnceLock<Vec<(ThreadId, Option<ThreadId>)>>,
     quarantined: std::sync::OnceLock<HashMap<ThreadId, crate::journal::QuarantinedThread>>,
     recovered: std::sync::RwLock<HashMap<ThreadId, ThreadHandle>>,
+    damaged_count: tokio::sync::watch::Sender<u32>,
     ticker: std::sync::Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
     /// Pre-turn file snapshots for "diff vs agent changes" (IDE mode).
@@ -8135,6 +8136,7 @@ impl ThreadManager {
             start_index: std::sync::Mutex::new(HashMap::new()),
             unknown_runs: Default::default(),
             quarantined: Default::default(),
+            damaged_count: tokio::sync::watch::channel(0).0,
             recovered: Default::default(),
             ticker: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -23273,6 +23275,8 @@ impl Inner {
             tracing::warn!(thread_id = %row.id, queued = ?row.queued, claimed = ?row.claimed,
                 "saved thread unreadable, holding its work and folders until repair");
         }
+        self.damaged_count
+            .send_replace(u32::try_from(quarantined.len()).unwrap_or(u32::MAX));
         let _ = self.quarantined.set(quarantined);
         if migrate && !migration_failed {
             self.journal
@@ -33818,6 +33822,8 @@ mod tests {
         let (harness, sends) = FakeHarness::new().with_send_count();
         let manager = open_test_manager_with_journal(harness, host, journal.clone()).await;
         assert_eq!(manager.damaged_count(), 1);
+        let mut counts = manager.watch_damaged_count();
+        assert_eq!(*counts.borrow_and_update(), 1);
         let list = manager
             .recovery_list(Some(HashMap::from([(id.clone(), 2)])))
             .await
@@ -33833,7 +33839,11 @@ mod tests {
             .unwrap();
         let head = journal.head().await.unwrap();
         let rein_protocol::ResponseBody::DamagedThreadExport {
-            events, note, more, ..
+            events,
+            note,
+            more,
+            omitted_count,
+            ..
         } = manager.export_damaged_thread(&id, 0).await.unwrap()
         else {
             panic!()
@@ -33842,7 +33852,14 @@ mod tests {
             events.iter().map(|event| event.seq).collect::<Vec<_>>(),
             [1, 3]
         );
+        assert_eq!(omitted_count, Some(1));
         assert!(note.contains("[2]"));
+        let rein_protocol::ResponseBody::DamagedThreadExport { omitted_count, .. } =
+            manager.export_damaged_thread(&id, 2).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(omitted_count, Some(0));
         assert!(!more);
         sqlx::query("UPDATE daemon_threads SET queued_json='[]'")
             .execute(pool)
@@ -33854,7 +33871,10 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+        assert!(!counts.has_changed().unwrap());
         manager.retry_damaged_thread(&id).await.unwrap();
+        assert!(counts.has_changed().unwrap());
+        assert_eq!(*counts.borrow_and_update(), 0);
         assert!(manager.is_recovered_history(&id));
         assert!(manager.thread_meta(&id).await.is_none());
         assert_eq!(

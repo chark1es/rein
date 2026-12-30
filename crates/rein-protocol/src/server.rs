@@ -30,6 +30,11 @@ fn editable_by_default() -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServerFrame {
+    /// The number of saved threads still awaiting recovery on this computer.
+    DamagedThreadCountChanged {
+        /// Includes only threads still held for repair.
+        count: u32,
+    },
     /// This computer's Labs switch changed (ADR-176).
     ThreadMovesChanged {
         /// Whether new moves are allowed.
@@ -512,6 +517,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         client_message_ids: bool,
+        /// Whether damaged thread exports count omitted events and Subscribe can watch the damaged thread count.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        thread_recovery_counts: bool,
         /// Whether Subscribe checks since_boot_id against the journal at each restart.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
@@ -868,6 +877,10 @@ pub enum ResponseBody {
     },
     /// One page of readable events.
     DamagedThreadExport {
+        /// Unreadable events omitted from this page, excluding any deferred to the next page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        omitted_count: Option<u32>,
         /// Readable events in transcript order.
         events: Vec<SeqEvent>,
         /// Resume after this sequence.

@@ -186,6 +186,7 @@ impl Client {
         })
         .await;
         self.request(ClientRequest::Subscribe {
+            watch_damaged_threads: None,
             since_boot_id: None,
             topics: vec![Topic::Mcp, Topic::Threads],
             since_seq: None,

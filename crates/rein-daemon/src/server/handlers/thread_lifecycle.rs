@@ -310,7 +310,46 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             }))
         },
     );
+    let damage = damage_counts(conn);
     tokio::spawn(async move {
-        tokio::select! { _ = groups => (), _ = moves => () }
+        tokio::select! { _ = groups => (), _ = moves => (), _ = damage => () }
     })
+}
+
+/// Subscribe delivers a current count, closing the gap since Hello. While
+/// the connection is busy only the most recent count needs to survive.
+fn damage_counts(conn: &Connection) -> impl Future<Output = ()> + Send + 'static + use<> {
+    let mut watching = conn.watch_damage.subscribe();
+    let mut counts = conn.state.manager.watch_damaged_count();
+    let tx = conn.tx.clone();
+    let gate = conn.answer_gate.clone();
+    let devices = conn.state.devices.clone();
+    let origin = conn.origin.clone();
+    let grant = crate::server::Permission::new(move || {
+        crate::remote::authorize_scopes(&devices, &origin, &ClientRequest::ListDamagedThreads)
+    });
+    async move {
+        loop {
+            tokio::select! {
+                result = watching.changed() => if result.is_err() {return},
+                result = counts.changed() => if result.is_err() {return},
+            }
+            if !*watching.borrow() || grant.check().is_err() {
+                continue;
+            }
+            // Neither a stale Hello nor a list already being written may
+            // follow the count that corrects it. Check access at write too.
+            let _answer = gate.read().await;
+            let Ok(slot) = tx.reserve().await else { return };
+            if !*watching.borrow_and_update() || grant.check().is_err() {
+                continue;
+            }
+            let count = *counts.borrow_and_update();
+            if let Ok(text) =
+                serde_json::to_string(&ServerFrame::DamagedThreadCountChanged { count })
+            {
+                slot.send(crate::server::Outbound::Text(text).guarded(Some(grant.clone())));
+            }
+        }
+    }
 }
