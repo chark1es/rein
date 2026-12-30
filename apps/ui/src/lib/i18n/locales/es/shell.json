@@ -757,7 +757,8 @@
       "behind": "Sigue aquí, y rein intentará leerlo de nuevo la próxima vez que se abra. Lo que esperaba después en el mismo hilo no se envió, para que nada salga fuera de orden: Reintentar lo envía.",
       "alone": "Sigue aquí. rein lo intentará de nuevo la próxima vez que se abra.",
       "unknown": "No se pueden leer los mensajes guardados en este dispositivo.",
-      "unknownHint": "Si había alguno en espera, sigue aquí. rein lo intentará de nuevo la próxima vez que se abra."
+      "unknownHint": "Si había alguno en espera, sigue aquí. rein lo intentará de nuevo la próxima vez que se abra.",
+      "unknownBehind": "Siguen aquí, y rein intentará leerlos de nuevo la próxima vez que se abra. Lo que escribiste desde que se abrió no se envió, para que nada salga fuera de orden: Reintentar lo envía."
     },
     "notSent": {
       "title": "Una respuesta no se envió.",

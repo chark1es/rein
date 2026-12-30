@@ -231,6 +231,18 @@ describe("held replies (ADR-093)", () => {
     expect(ids()).toEqual(["a", "b"]);
   });
 
+  it("says in the old list too that a reply left, for an older build on the same storage", () => {
+    const store = memoryStorage();
+    setHeldReplyStorageForTests(store);
+    store.setItem(LIST, JSON.stringify([reply("a"), reply("b", 1_100)]));
+    const left = { ...reply("a"), maybeSent: true, maybeSentUnkeyed: true };
+    expect(saveHeldReply("h", "th", left)).toBe(true);
+    expect(JSON.parse(store.getItem(LIST) ?? "")).toEqual([left, reply("b", 1_100)]);
+    // One that is not in it is not added.
+    saveHeldReply("h", "th", reply("c", 1_200));
+    expect(JSON.parse(store.getItem(LIST) ?? "")).toHaveLength(2);
+  });
+
   it("leaves what it does not know in an old list as it was", () => {
     const store = memoryStorage();
     setHeldReplyStorageForTests(store);

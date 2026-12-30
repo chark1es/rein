@@ -23262,23 +23262,26 @@ turn, because every place rein keeps is a row, and a turn is one row.
 
 - **Each held reply has a record of its own,** so keeping one never reads another. The old list is still
   read, and written only after it was read whole. What this build does not know in it stays. A reply that is
-  over with while the list cannot be changed leaves a mark, so that it cannot come back and go twice. A record,
+  over with while the list cannot be changed leaves a mark, so that it cannot come back and go twice. Where the list has
+  a reply, it says the same as the record: an older build on this storage reads the list alone, and would send
+  again what left already. A record,
   also one that cannot be read, hides the same reply in the old list: it may say that the reply gave up. A read
   the browser refuses is tried again for half a minute, and a write it refuses is said once. The limit of 20
   kept replies is gone: it deleted words nobody had sent. The limit on how many wait at once stays.
 - **Nothing goes out for a thread before its replies are all back.** One that cannot be read yet may have been
   written first. Each reply keeps its place in the thread, apart from the clock that a start gives it anew, so one
   that comes back late goes before those written after it. If a reply is still unreadable after that half minute, the
-  hold ends: what waited in that thread is kept as Not sent, a notice says why, and Retry sends it. Sending it by
+  hold ends: what waited in that thread (in any, where storage does not even say which have replies) is kept as Not sent, a notice says why, and Retry sends it. Sending it by
   itself would have put it before the missing one, and holding it on would have stopped the thread for good. What the
   person writes from then on goes. The unreadable reply stays stored, and the next start asks for it again. The
   notice says so, as it is sent by itself then. Where storage does not even say which threads have
   replies, the hold ends the same way, with a notice of its own. A stored copy that cannot be read at the moment of a send is not
   taken for one that never left, by a press on Retry neither: another window may have noted there that it went. One that is gone once
-  it can be read was settled by another window, and is not written back. It is
+  it can be read was settled by another window, and is not written back. What ended a reply is noted beside it: one that
+  a daemon has never goes again by a Retry in a window that did not hear of it, and one that was discarded does. The copy is
   not written over, and a daemon that takes repeats twice gets nothing until it can be read. After two minutes the
   reply is May have been delivered, and only Send again sends it. Where the
-  browser cannot even list what is stored, every thread is held for the same time, and then goes on. A browser that
+  browser cannot even list what is stored, every thread is held for the same time, and what is written after it goes. A browser that
   keeps the page from its storage altogether kept nothing there, so nothing is held.
 - **A refusal asks the box, not the caller.** That somebody waits for the answer says nothing about what the
   box holds. If the draft, its files and its chips are all still there, the box keeps them. If not, the

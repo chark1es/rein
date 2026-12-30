@@ -118,7 +118,13 @@ const reachedIn = (rows: readonly CacheRow[]) =>
  * than the reply's id, so it stays through a sign-out, as the reply does.
  */
 const CLAIMED = "reply claimed\n";
-type ReplyClaim = CacheRow & { takenBy: string; updatedAt: number; over?: true };
+type ReplyClaim = CacheRow & {
+  takenBy: string;
+  updatedAt: number;
+  over?: true;
+  /** Over since a daemon has it, and not because the person discarded it. */
+  accepted?: true;
+};
 const claimKey = (id: string): string => `${CLAIMED}${id}`;
 
 /**
@@ -662,9 +668,15 @@ export function keepsReplyClaims(): boolean {
   return openDatabase() !== null;
 }
 
-/** The reply was discarded, or has its answer: no window sends or shows it from here on. */
-export async function endReply(id: string): Promise<void> {
-  const row: ReplyClaim = { key: claimKey(id), takenBy: page, updatedAt: Date.now(), over: true };
+/** The reply was discarded, or a daemon has it: no window sends or shows it from here on. */
+export async function endReply(id: string, how: "discarded" | "accepted"): Promise<void> {
+  const row: ReplyClaim = {
+    key: claimKey(id),
+    takenBy: page,
+    updatedAt: Date.now(),
+    over: true,
+    ...(how === "accepted" ? { accepted: true } : {}),
+  };
   await inTurn(({ backend }) => backend.put("workIndex", row)).catch(() => undefined);
 }
 
@@ -676,9 +688,9 @@ export function isReplyOver(id: string): Promise<boolean> {
   );
 }
 
-/** The person sends it again after all, under the same id. */
+/** The person sends a discarded one again after all, under the same id. */
 export async function reviveReply(id: string): Promise<void> {
-  await dropClaim(id, ({ over }) => over === true);
+  await dropClaim(id, ({ over, accepted }) => over === true && accepted !== true);
 }
 
 /** Gives a claim back: the reply never left this window. */
