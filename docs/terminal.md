@@ -51,10 +51,13 @@ device waits behind it. If the sending device disconnects before it finishes, or
 in the 1 MiB input queue, including any brackets. With an older daemon it must fit in one message
 (just under 512 KiB). Split longer text into smaller pastes (ADR-307).
 
-An updated app waits for the daemon to accept the paste before sending what you type after it,
-including Enter. If the paste is refused or the connection ends before confirmation, rein drops
-those waiting keys and shows a notice. The clipboard stays as it was. Check the line before
-trying again, since the shell might have received a paste whose confirmation was lost.
+From the moment you request a paste, rein holds what you type next, including Enter. An empty
+clipboard releases those keys immediately. Otherwise an updated app waits for the daemon to accept
+the paste. If the clipboard takes over ten seconds to respond, the paste is cancelled or refused,
+or the connection ends before confirmation, rein drops those waiting keys and shows a notice.
+Ctrl+C cancels the wait and sends the interrupt. It cannot undo a paste already sent.
+The clipboard stays as it was. Check the line before trying again, since the shell might have
+received a paste whose confirmation was lost.
 
 When several devices view one terminal, a question the program asks the terminal (its cursor
 position, its colours) gets one answer, even when a device falls behind and gets a new copy of the

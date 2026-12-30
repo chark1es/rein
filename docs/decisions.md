@@ -22814,8 +22814,11 @@ cannot show a completed question the program is still waiting on.
   viewer again at the writer, releasing both locks before the write.
 - With `hello.terminal_paste_ack`, use 10 for a single frame or 12 for the last. The daemon
   returns `PtyPasteResult` (kind 12) on that stream and sequence, with one byte, 1 for accepted
-  into the queue or 0 for refused. Only this viewer's following typing waits. Drop it on refusal,
-  loss of the viewer or 20 seconds without confirmation. Older daemons receive the previous
+  into the queue or 0 for refused. Only this viewer's following typing waits, from the gesture
+  through the clipboard read and confirmation. An empty clipboard releases it. Drop it on
+  cancellation, ten seconds without a clipboard result, refusal, loss of the viewer or 20 seconds
+  without confirmation. Ctrl+C discards held typing and interrupts without waiting for either
+  result. It cannot retract bytes already sent. Older daemons receive the previous
   format, at most one unmarked frame if they cannot assemble parts.
 - Remove control characters except tabs and line breaks before xterm adds brackets. Repeat the
   check on the assembled bytes in the daemon, keeping only an outer bracket pair. Older apps
