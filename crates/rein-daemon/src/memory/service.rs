@@ -619,6 +619,15 @@ impl MemoryService {
         self.store.close().await;
     }
 
+    pub(crate) async fn may_retire_notes(manager: &ThreadManager, thread: &ThreadId) -> bool {
+        match manager.lookup_thread(thread).await {
+            Err(_) => false,
+            Ok(Some(summary)) => summary.lifecycle.section == Some(ThreadSection::Settled),
+            // A deleted thread keeps no working memory.
+            Ok(None) => true,
+        }
+    }
+
     /// Removes expired working memory, past-due memories and (when the policy
     /// is on) unused agent memories. Returns how many were touched.
     ///
@@ -636,15 +645,7 @@ impl MemoryService {
         match self.store.working_memories_before(cutoff).await {
             Ok(rows) => {
                 for (id, thread) in rows {
-                    let settled = match self.manager.lookup_thread(&ThreadId::new(&thread)).await {
-                        Err(_) => false,
-                        Ok(Some(summary)) => {
-                            summary.lifecycle.section == Some(ThreadSection::Settled)
-                        }
-                        // A thread that no longer exists keeps no working memory.
-                        Ok(None) => true,
-                    };
-                    if !settled {
+                    if !Self::may_retire_notes(&self.manager, &ThreadId::new(&thread)).await {
                         continue;
                     }
                     let still = |memory: &Memory| {

@@ -327,7 +327,7 @@ impl QuarantinedThread {
         };
         Self {
             id,
-            start_id: row.try_get("start_id").ok(),
+            start_id: row.try_get::<Option<String>, _>("start_id").ok().flatten(),
             workspace: row.try_get("workspace_path").ok(),
             project: project(),
             parent: row

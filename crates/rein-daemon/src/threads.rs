@@ -33228,6 +33228,11 @@ mod tests {
         for field in &fields[..fields.len() - 1] {
             let id = ThreadId::new(*field);
             assert!(manager.thread_summary(&id).await.is_none());
+            assert!(!crate::memory::MemoryService::may_retire_notes(&manager, &id).await);
+            assert!(
+                crate::memory::MemoryService::may_retire_notes(&manager, &ThreadId::new("deleted"))
+                    .await
+            );
             let error = manager.lookup_thread(&id).await.unwrap_err().into_proto();
             assert_eq!(error.code, ProtoErrorCode::Conflict);
             assert!(error.message.contains("exists"));
