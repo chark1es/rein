@@ -416,8 +416,24 @@ impl OpenCodeParser {
         if event_type == "session.inbox.enqueued" && !inbox.is_empty() {
             self.messages.insert(inbox.to_owned());
         }
+        let mut before_receipt = Vec::new();
         let receipts = match event_type {
             "session.inbox.delivered" if own_steer => {
+                if let Some(blocks) = self.unplaced.take() {
+                    // Delivery puts these fragments before the steer. Remember
+                    // the shown prefixes so a saved copy cannot repeat them.
+                    before_receipt.extend(self.flush_resumed_text());
+                    for block in blocks {
+                        self.messages.insert(block.message.clone());
+                        self.reply.push(block);
+                        before_receipt.extend(self.flush_resumed_text());
+                    }
+                    self.may_have_missed_start = false;
+                    // An idle read begun before delivery can only describe
+                    // the previous execution. Look up this delivery instead.
+                    self.end_revision = self.end_revision.wrapping_add(1);
+                    self.prompt_id = Some(inbox.to_owned());
+                }
                 if self.turn_done && self.admission.holds() {
                     // The next execution can lose its start and end too.
                     self.reset_turn();
@@ -442,6 +458,9 @@ impl OpenCodeParser {
         }
         events.extend(self.on_event(event_type, data, created));
         self.admission.observe(receipts, &mut events);
+        if !before_receipt.is_empty() {
+            events.splice(..0, before_receipt);
+        }
         self.flush_at_completion(&mut events);
         events
     }
@@ -762,6 +781,51 @@ impl OpenCodeParser {
         }
         self.ending = true;
         true
+    }
+
+    // A live start resets the reply and a delivery changes the prompt
+    // we look for. First recover any separate, completed original.
+    pub(super) fn steer_boundary(&self, gap: &TurnProbe, value: &Value) -> bool {
+        let data = &value["data"];
+        self.unplaced.is_some()
+            && self.prompt_id.is_some()
+            && self.turn_probe().as_ref() == Some(gap)
+            && data["sessionID"].as_str() == self.session_id()
+            && !self.stale(value)
+            && match value["type"].as_str() {
+                Some("session.execution.started") => {
+                    (self.execution_seen || !self.reply.is_empty())
+                        && self.admission.pending_ids().next().is_some()
+                }
+                Some("session.inbox.delivered") => data["inboxID"]
+                    .as_str()
+                    .is_some_and(|id| self.admission.is_pending(id)),
+                _ => false,
+            }
+    }
+
+    pub(super) fn before_steer(
+        &mut self,
+        gap: &TurnProbe,
+        value: &Value,
+        messages: &[Value],
+    ) -> Vec<HarnessEvent> {
+        if !self.steer_boundary(gap, value) {
+            return Vec::new();
+        }
+        for segment in saved_executions(messages) {
+            if segment.iter().any(|m| self.pending_user(m))
+                || !segment
+                    .iter()
+                    .any(|m| m["type"] == "user" && m["id"].as_str() == self.prompt_id.as_deref())
+            {
+                continue;
+            }
+            if let Some(end) = super::stream::history_end(segment, None) {
+                return self.settle_from_history(gap, &end);
+            }
+        }
+        Vec::new()
     }
 
     /// Pin the current revision of a live end across the history reads.
