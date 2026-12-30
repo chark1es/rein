@@ -4415,6 +4415,42 @@ describe("NewThreadView drafts", () => {
       await waitFor(() => expect(readReferences(key)).toEqual([]));
     });
 
+    it("leaves a chip added with the next task's words out of the start on its way", async () => {
+      resetReferenceMemory();
+      mock.createThread.mockResolvedValue(true);
+      const key = referencesKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      const chip = (threadId: string, title: string) => ({
+        kind: "thread" as const,
+        threadId,
+        host: "host_a",
+        title,
+      });
+      writeReferences(key, [chip("thr_first", "Of the first")]);
+      let answer: () => void = () => undefined;
+      const prepareSubmit = vi.fn(async () => {
+        await new Promise<void>((resolve) => {
+          answer = resolve;
+        });
+        return mock.submissionOf([]);
+      });
+      mock.attachments.prepareSubmit = prepareSubmit;
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(prepareSubmit).toHaveBeenCalledTimes(1));
+
+      fireEvent.change(textarea(), { target: { value: "second task" } });
+      act(() =>
+        writeReferences(key, [...readReferences(key), chip("thr_second", "Of the second")]),
+      );
+      await act(async () => answer());
+
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      const prompt = String(mock.createThread.mock.calls[0]?.[0]?.prompt ?? "");
+      expect(prompt).toContain("Of the first");
+      expect(prompt).not.toContain("Of the second");
+    });
+
     it("stashes a refused recalled background start beside the draft, in a full list too", async () => {
       earlierPrompt();
       const key = stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);

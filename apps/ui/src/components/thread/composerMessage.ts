@@ -3,10 +3,25 @@
  * (ADR-119). The lines are written in the person's language, like the rest
  * of their message.
  */
-import { type ComposerReference, serializeMessage } from "@/lib/composerReferences";
+import { type ComposerReference, referenceKey, serializeMessage } from "@/lib/composerReferences";
 import { harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { getState } from "@/lib/store/appStore";
+
+/**
+ * The chips a send carries after it waited for its files: those there `now`,
+ * so none looks sent without being sent. Once the person `wroteOn`, a chip
+ * added since belongs to the message they are writing, not to this one.
+ */
+export function chipsToSend(
+  pressed: readonly ComposerReference[],
+  now: readonly ComposerReference[],
+  wroteOn: boolean,
+): ComposerReference[] {
+  if (!wroteOn) return [...now];
+  const keys = new Set(pressed.map(referenceKey));
+  return now.filter((reference) => keys.has(referenceKey(reference)));
+}
 
 export function composerMessage(text: string, references: readonly ComposerReference[]): string {
   if (references.length === 0) return text;

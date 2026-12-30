@@ -126,6 +126,7 @@ import {
   forceStopTurn,
   getState,
   interruptThread,
+  loadEarlierUntil,
   pushToast,
   sendMessage,
   setUi,
@@ -137,7 +138,7 @@ import {
 import { scopedThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { sizesItself } from "./AnswerField";
-import { composerMessage } from "./composerMessage";
+import { chipsToSend, composerMessage } from "./composerMessage";
 import {
   boxMetrics,
   type PhoneBoxWidth,
@@ -149,6 +150,7 @@ import {
   wrapsByHeight,
 } from "./phoneComposer";
 import { useTypedAnswersBack } from "./questionDraft";
+import { beginEditSave, useSavingEdit } from "./queuedEditSave";
 import { ThreadControls } from "./ThreadControls";
 import { useComposerBox, useComposerEditor } from "./useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "./useFileDrop";
@@ -284,6 +286,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * text instead of discarding it.
    */
   const editRevision = useRef(0);
+  const editSaving = useSavingEdit(trayKey);
   /** The Save on its way, and whether another message has taken the box since. */
   const savingEdit = useRef<{ messageId: string; text: string; displaced: boolean } | null>(null);
   /** The thread whose unsaved edit was looked for, once each time it is shown. */
@@ -467,6 +470,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     },
     inputRef: ref,
     prompts: () => sentPrompts(getState().logs[summary.thread_id]),
+    loadEarlierPrompts: (wanted) => {
+      const threadId = summary.thread_id;
+      if (getState().logs[threadId]?.earlier === undefined) return null;
+      const count = () => sentPrompts(getState().logs[threadId]).length;
+      const had = count();
+      const found = () => count() > had;
+      return loadEarlierUntil(threadId, found, wanted).then(found);
+    },
+    undoKey: editing ? JSON.stringify([trayKey, editing.messageId]) : trayKey,
     menusEnabled: writable,
     isPhone,
     listId: menuListId,
@@ -957,8 +969,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     });
   }, [composerRestores, summary.thread_id, attachments.restore]);
 
+  /**
+   * Words dictated for a message that left the box before they were written
+   * down (a queued message opened or closed meanwhile): they join the thread's
+   * draft, and never land in the message that has the box now.
+   */
+  const dictatedElsewhere = (words: string) => {
+    if (addToDraft(words, "\n")) requestAnimationFrame(() => autosizeRef.current());
+    else toastAddedToDraft();
+  };
+
   // A question or plan that ended before it was answered hands back what was
-  // typed for it (ADR-260). It joins the draft, never a queued message's edit.
+  // typed for it (ADR-260), and so does one answered without it (Skip, or a
+  // suggestion picked instead). It joins the draft, never a queued message's edit.
   useTypedAnswersBack(summary.host, summary.thread_id, (typed) => {
     const current = readThreadDraft(summary.host, summary.thread_id);
     // Another window showing this thread may have put it there already.
@@ -1100,8 +1123,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     editor.closeMenu(false);
     // A newer draft written elsewhere while this send waits must not be
     // cleared (`submitted`, above). Chips go along as plain lines after the
-    // text, read once the file check is done (below).
+    // text, read again once the file check is done (below).
     const refsKey = referencesKey("thread", submittedHost, submittedThread);
+    const pressedReferences = readReferences(refsKey);
+    const pressedDraft = readThreadDraft(submittedHost, submittedThread);
     // This thread's tray: `prepareSubmit` and `discard` are bound to it, so
     // the files sent are the ones captured here, and they leave this tray even
     // if the pane shows another thread by the time the daemon answers.
@@ -1148,8 +1173,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (signal) beginSend(trayKey);
     // The chips as they are now, not as the press rendered them: one added
     // during the check goes with this send (and leaves the box with it), one
-    // removed during it stays out. No chip looks sent without being sent.
-    const sentReferences = readReferences(refsKey);
+    // removed during it stays out. Words typed since the press begin the next
+    // message, and a chip added since is that one's.
+    const sentReferences = chipsToSend(
+      pressedReferences,
+      readReferences(refsKey),
+      readThreadDraft(submittedHost, submittedThread) !== pressedDraft,
+    );
     const value = composerMessage(typed, sentReferences);
     if (!value.trim() && submission.attachments.length === 0) return;
     /**
@@ -1335,14 +1365,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       endEdit(false);
       return;
     }
+    // One Save at a time, whichever button or key asks: words typed since the
+    // press stay in the box, to be saved once this one is answered.
+    const saved = beginEditSave(trayKey);
+    if (!saved) return;
     const saving = { messageId: submitted.messageId, text, displaced: false };
     savingEdit.current = saving;
+    // `.finally`, not try/finally, which the React Compiler cannot compile.
     const ok = await editQueuedMessage(
       summary.thread_id,
       submitted.messageId,
       text,
       message.attachments,
-    );
+    ).finally(saved);
     if (savingEdit.current === saving) savingEdit.current = null;
     if (!ok) {
       if (saving.displaced) keepEditAside(text);
@@ -1428,7 +1463,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     showText,
   ]);
 
-  const canSend = editing ? sendable : typable && !blocked && sendable;
+  const canSend = editing ? sendable && !editSaving : typable && !blocked && sendable;
 
   const replyTo = isPhone
     ? t("replyTo", { harness: harnessLabel(summary.harness) })
@@ -1728,7 +1763,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       <button
         type="button"
         className="q-btn ghost"
-        disabled={!sendable}
+        disabled={!sendable || editSaving}
         title={heldReason ?? undefined}
         onClick={() => void saveEdit()}
       >
@@ -1918,6 +1953,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               <span ref={micRef} className="q-ph-mic">
                 <DictationButton
                   scope={`${summary.host}/${summary.thread_id}`}
+                  draft={editing?.messageId ?? null}
+                  onElsewhere={dictatedElsewhere}
                   project={dictationProject}
                   target={ref}
                   onChange={(value) => {
@@ -2006,6 +2043,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           </button>
           <DictationButton
             scope={`${summary.host}/${summary.thread_id}`}
+            draft={editing?.messageId ?? null}
+            onElsewhere={dictatedElsewhere}
             project={dictationProject}
             target={ref}
             onChange={(value) => {
