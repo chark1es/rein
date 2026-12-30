@@ -393,12 +393,16 @@ A message that **Generate** is still writing goes into the panel only while noth
 newer took its place: typing, a commit and another **Generate** each drop it. Closing
 the panel does not.
 
-Once git has made the commit, or accepted the push, nothing after it can turn
-it into a failure: when the new status cannot be read, the answer describes
-the write itself and the next refresh corrects the rest.
+When the new status cannot be read after a commit or push, the answer describes
+the write itself and the next refresh corrects the rest. If the remote address
+changes during a push, check both destinations before trying again. The push
+may already have landed.
 
-Hooks run for the real commit and the real push: rein never passes
-`--no-verify` to them. A hook that fails stops the commit, and its last lines are
+Git runs your hooks for the real commit and push. The pre-push hook
+receives the remote name and URL as usual. The first field on each input line
+for the branch is now the full commit ID, in place of the local branch name.
+The second field still carries the same ID. Hooks that need the destination
+branch can read the third field. A hook that fails stops the commit, and its last lines are
 shown in the panel. A slow hook (a test suite, lint-staged) or an LFS clean filter
 is never cut off at a short deadline: one 30-minute guard against a process that
 never ends covers the whole commit request (staging, hooks and any wait for a
@@ -454,9 +458,10 @@ anything. A branch that tracks nothing, or tracks a branch on the push remote
 the panel's button always asks for it; a branch that tracks another remote
 (`feature` tracking `upstream/main` in a fork) keeps its upstream, so a push
 never rewrites a tracking someone chose on another remote. Git pushes the checked
-commit to the single resolved address through a temporary remote that exists only
-for that command. The pre-push hook still receives the original remote name, URL
-and branch, including when the hook runs Git LFS. The dry run before opening a
+commit through the named remote. Rein checks for one effective push address
+immediately before and after the push. A confirmation covers the parent branch
+alone. If Git's on-demand recursion would publish submodule commits too,
+publish those separately first. The dry run before opening a
 pull request asks the named remote, including its `pushurl`, `pushInsteadOf` and
 `insteadOf` rules. It never reads
 `<remote>/<branch>` or whatever upstream a branch happens to track (the panel's

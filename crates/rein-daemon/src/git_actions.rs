@@ -1758,10 +1758,18 @@ pub(crate) struct RemotePin {
 
 impl RemotePin {
     pub(crate) fn read(workspace: &Path, remote: &str) -> Result<Self, GitActionError> {
-        let push=effective_push_url(workspace,remote).ok_or_else(||GitActionError::Conflict(
-            "Git could not confirm a single push destination. Check the remote addresses before trying again.".into()))?;
         let fetch = fetch_url(workspace, remote).ok_or_else(target_changed)?;
+        // Keep this the last Git lookup before publication.
+        let push = effective_push_url(workspace, remote).ok_or_else(|| {
+            GitActionError::Conflict("Git could not confirm a single push destination. Check the remote addresses before trying again.".into())
+        })?;
         Ok(Self { fetch, push })
+    }
+
+    pub(crate) fn after_push(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
+        self.verify(workspace, remote).map_err(|_| GitActionError::Conflict(
+            "The remote address changed or could not be verified during the push. The push may have landed. Check both destinations before retrying.".into()
+        ))
     }
 
     pub(crate) fn verify(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
@@ -3145,10 +3153,16 @@ fn push_pinned(
         return Err(target_changed());
     }
     let head = target.head.as_deref().ok_or_else(target_changed)?;
-    let publish = Publish::prepare(workspace, &remote, &destination, Some((&branch, head)))?;
+    let publish = Publish::prepare(
+        workspace,
+        &remote,
+        &destination,
+        &branch,
+        head,
+        expect.is_some(),
+    )?;
     ensure_commit_target(workspace, &target, &budget, "push")?;
-    destination.verify(workspace, &remote)?;
-    run_push(publish, &branch, &remote, head, PUSH_TIMEOUT)?;
+    publish.run(PUSH_TIMEOUT)?;
     let tracking_failed =
         set_upstream && !track_after_push(workspace, &branch, &remote, &destination);
     let remote_branch = format!("{remote}/{branch}");
@@ -3222,16 +3236,6 @@ fn track_after_push(workspace: &Path, branch: &str, remote: &str, pin: &RemotePi
         tracing::warn!("the push landed but the branch upstream could not be set");
     }
     result.is_ok()
-}
-
-fn run_push(
-    publish: Publish,
-    branch: &str,
-    remote: &str,
-    head: &str,
-    limit: Duration,
-) -> Result<(), GitActionError> {
-    push_result(publish.run(&push_args(branch, remote, head), limit))
 }
 
 fn push_result(output: Result<git::RawOutput, String>) -> Result<(), GitActionError> {
@@ -4072,9 +4076,16 @@ fn push_pr_checked(
     // As for every push: never re-point an upstream on another remote, and
     // nothing to do when it already names the pushed branch.
     let set_upstream = should_set_upstream(workspace, branch, remote, true)?;
-    let publish = Publish::prepare(workspace, remote, &destination, Some((branch, &head)))?;
+    let publish = Publish::prepare(
+        workspace,
+        remote,
+        &destination,
+        branch,
+        &head,
+        expect.is_some(),
+    )?;
     unchanged()?;
-    run_push(publish, branch, remote, &head, pr_push_budget(&deadline))?;
+    publish.run(pr_push_budget(&deadline))?;
     if set_upstream {
         track_after_push(workspace, branch, remote, &destination);
     }
@@ -4997,7 +5008,7 @@ fn tail(value: &str) -> String {
 
 mod fallback;
 mod publish;
-pub(crate) use publish::Publish;
+use publish::Publish;
 
 #[cfg(test)]
 mod tests;

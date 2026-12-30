@@ -2215,6 +2215,21 @@ async fn the_probe_runs_no_submodule_hook_but_the_push_still_recurses() {
         &format!("#!/bin/sh\necho ran >> \"{}\"\nexit 0\n", marker.display()),
     );
     repo.git(&["config", "push.recurseSubmodules", "on-demand"]);
+    let pin = RemotePin::read(repo.path(), "origin").unwrap();
+    let head = repo.head();
+    let before = bare_head(super_remote.path(), "main");
+    let error = Publish::prepare(repo.path(), "origin", &pin, "main", &head, true)
+        .unwrap()
+        .run(PUSH_TIMEOUT)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("confirmation covers only the parent"),
+        "{error}"
+    );
+    assert!(!marker.exists());
+    assert_eq!(bare_head(super_remote.path(), "main"), before);
 
     let pushed = push_for_pull_request(repo.path(), "origin", "main")
         .await
@@ -2235,7 +2250,7 @@ async fn the_probe_runs_no_submodule_hook_but_the_push_still_recurses() {
 }
 
 #[test]
-fn a_prepared_push_keeps_the_confirmed_destination_and_oid_and_runs_the_original_hook() {
+fn a_prepared_push_rechecks_the_address_and_sends_the_confirmed_oid_to_git_and_the_hook() {
     let (repo, bare) = repo_with_remote();
     let other = Bare::new();
     let url = bare.path().to_str().unwrap();
@@ -2249,7 +2264,7 @@ fn a_prepared_push_keeps_the_confirmed_destination_and_oid_and_runs_the_original
     );
     let head = repo.head();
     let pin = RemotePin::read(repo.path(), "origin").unwrap();
-    let publish = Publish::prepare(repo.path(), "origin", &pin, Some(("main", &head))).unwrap();
+    let publish = Publish::prepare(repo.path(), "origin", &pin, "main", &head, true).unwrap();
     // The command has been prepared. Both names change before spawn.
     repo.git(&[
         "remote",
@@ -2258,7 +2273,15 @@ fn a_prepared_push_keeps_the_confirmed_destination_and_oid_and_runs_the_original
         other.path().to_str().unwrap(),
     ]);
     repo.git(&["commit", "--allow-empty", "-m", "not confirmed"]);
-    run_push(publish, "main", "origin", &head, PUSH_TIMEOUT).unwrap();
+    assert!(matches!(
+        publish.run(PUSH_TIMEOUT),
+        Err(GitActionError::Conflict(_))
+    ));
+    repo.git(&["remote", "set-url", "origin", "alias:"]);
+    Publish::prepare(repo.path(), "origin", &pin, "main", &head, true)
+        .unwrap()
+        .run(PUSH_TIMEOUT)
+        .unwrap();
     assert_eq!(bare_head(bare.path(), "main"), head);
     assert_eq!(repo.git(&["rev-parse", "refs/remotes/origin/main"]), head);
     assert!(
@@ -2268,10 +2291,23 @@ fn a_prepared_push_keeps_the_confirmed_destination_and_oid_and_runs_the_original
     assert_eq!(
         repo.read("hook.txt"),
         format!(
-            "origin\n{url}\nrefs/heads/main {head} refs/heads/main {}\n",
+            "origin\n{url}\n{head} {head} refs/heads/main {}\n",
             "0".repeat(head.len())
         )
     );
+}
+
+#[test]
+fn a_remote_changed_during_push_warns_that_the_push_may_have_landed() {
+    let (repo, bare) = repo_with_remote();
+    write_hook_in(
+        &repo.path().join(".git/hooks"),
+        "pre-push",
+        "#!/bin/sh\ngit remote set-url origin elsewhere\n",
+    );
+    let error = push_blocking(repo.path(), true).unwrap_err();
+    assert!(error.to_string().contains("may have landed"), "{error}");
+    assert_eq!(bare_head(bare.path(), "main"), repo.head());
 }
 
 /// No confirmation can show a second destination.

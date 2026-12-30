@@ -22507,6 +22507,16 @@ them. Overload can return a retryable refusal. Workspace hints are best effort,
 so focus and manual refresh remain available. The daemon need not poll idle
 workspaces to keep this feature running.
 
+A push names the checked object ID and the original Git remote. Restacks
+also require the expected previous ID for every branch. After preparing SSH,
+rein checks the effective push address immediately before launching Git and
+checks it again afterwards. A simultaneous edit to Git configuration between
+that last lookup and Git reading its configuration can still redirect a push.
+An edit undone before the second check can go undetected. The named remote
+keeps Git's own URL rewriting, credentials, hooks, LFS and tracking updates.
+Replacing those with a temporary remote and a hook wrapper would affect
+every push, including on Windows. Hooks see the ID as the source ref.
+
 ## ADR-304: The shells bound the wait for a usable first screen
 
 **Status** Accepted. Extends ADR-120, ADR-221 and ADR-261.
