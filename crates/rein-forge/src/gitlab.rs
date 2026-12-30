@@ -609,6 +609,7 @@ impl Forge for GitLabClient {
         if matches!(mr["state"].as_str(), Some("merged" | "closed")) {
             return Ok(PrWatchSignals {
                 head_sha: optional_text(&mr, "sha"),
+                ended: true,
                 ..PrWatchSignals::default()
             });
         }
@@ -619,6 +620,8 @@ impl Forge for GitLabClient {
             // list already names everything that waits.
             approvals: Some(Vec::new()),
             workflows: crate::WorkflowRuns::NotApplicable,
+            base_sha: None,
+            ended: false,
             merge_queue: optional("merge train", self.merge_train_history(repo, number).await)?,
         })
     }

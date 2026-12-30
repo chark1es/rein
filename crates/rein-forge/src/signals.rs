@@ -17,6 +17,10 @@ pub struct PrWatchSignals {
     /// The head commit these were read for, so a watch can tell that a push
     /// landed between this read and its others. `None` when nothing was read.
     pub head_sha: Option<String>,
+    /// Base from the last GitHub detail read, for checking the test merge.
+    pub base_sha: Option<String>,
+    /// The PR ended after an earlier read still showed it as open.
+    pub ended: bool,
     /// Whether the forge refuses to merge the branch until it is brought up
     /// to date with its base. Separate from a merge conflict: the branch may
     /// merge cleanly and still be behind.

@@ -960,3 +960,29 @@ fn a_required_pass_still_counts_while_an_unrelated_workflow_is_queued() {
     assert_eq!(result.pending, 1);
     assert!(CheckGate::of(&result).passed());
 }
+
+#[tokio::test]
+async fn a_changed_base_or_a_late_close_cannot_announce_a_pass() {
+    for ended in [true, false] {
+        let (service, source, sink) = watching(|_| {}).await;
+        source.reset_calls();
+        source.set(|state| {
+            state.checks = checks(
+                "sha-1",
+                vec![check(
+                    "build",
+                    ForgeCheckStatus::Success,
+                    Some(true),
+                    Some(3),
+                )],
+            );
+            state.signals.ended = ended;
+            if !ended {
+                state.signals.base_sha = Some("other-base".into());
+            }
+        });
+        service.poll_once().await;
+        assert_eq!(source.get_pr_calls(), MAX_HEAD_READS as usize);
+        assert!(messages(&sink).is_empty());
+    }
+}

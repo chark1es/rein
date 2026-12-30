@@ -894,9 +894,12 @@ fragment row on PullRequest {{
                 .and_then(|lineage| newest.get(&lineage))
                 .zip(attempt(run))
                 .is_some_and(|(top, number)| number < *top);
-            let Some(id) = run["id"].as_u64().filter(|_| !replaced) else {
+            if replaced {
                 continue;
-            };
+            }
+            let id = run["id"].as_u64().ok_or_else(|| {
+                ForgeError::Parse("GitHub returned a workflow run without an id".into())
+            })?;
             let held = PendingApproval {
                 run_id: id.to_string(),
                 name: optional_text(run, "name")
@@ -1494,6 +1497,7 @@ impl Forge for GitHubClient {
         if !matches!(pr_state(&pr), ForgePrState::Open | ForgePrState::Draft) {
             return Ok(PrWatchSignals {
                 head_sha: optional_text(&pr["head"], "sha"),
+                ended: true,
                 ..PrWatchSignals::default()
             });
         }
@@ -1507,6 +1511,8 @@ impl Forge for GitHubClient {
             };
         Ok(PrWatchSignals {
             head_sha: optional_text(&pr["head"], "sha"),
+            base_sha: optional_text(&pr["base"], "sha"),
+            ended: false,
             rebase_required,
             approvals,
             workflows,

@@ -73,6 +73,12 @@ async fn github_without_the_extra_reads_knows_nothing_and_does_not_fail() {
         github_signals(&server).await.unwrap(),
         PrWatchSignals {
             workflows: rein_forge::WorkflowRuns::Unavailable,
+            base_sha: Some(
+                serde_json::from_str::<Value>(GH_PR).unwrap()["base"]["sha"]
+                    .as_str()
+                    .unwrap()
+                    .into()
+            ),
             // The head the read was made for is always named.
             head_sha: Some("9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d".into()),
             ..PrWatchSignals::default()

@@ -680,3 +680,38 @@ async fn github_reruns_only_the_selected_suite_and_refuses_a_changed_base() {
         assert_eq!(result.is_ok(), !moves, "{result:?}");
     }
 }
+
+#[tokio::test]
+async fn closed_pr_ignores_the_final_merge_and_partial_test_merge_fails_closed() {
+    let server = github_server(ok(GH_PROTECTION), ok(GH_RULES)).await;
+    let mut closed = fixture(GH_PR);
+    closed["state"] = json!("closed");
+    closed["merge_commit_sha"] = json!(TEST_MERGE);
+    moving(&server, r"/pulls/42$", closed.clone(), closed).await;
+    let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+    let checks = client
+        .list_checks(&repo(ForgeKind::GitHub, &server.uri()), 42)
+        .await
+        .unwrap();
+    assert_eq!(checks.failed, 2);
+    assert_eq!(writes(&server).await, 0);
+
+    let server = test_merge_server(json!({"state":"SUCCESS"}), "success", false).await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/v3/repos/acme/widget/commits/{TEST_MERGE}/check-runs"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"total_count":2,"check_runs":[]})),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+    assert!(
+        client
+            .list_checks(&repo(ForgeKind::GitHub, &server.uri()), 42)
+            .await
+            .is_err()
+    );
+}

@@ -1936,10 +1936,6 @@ impl PrLinkService {
                     if let Some(watched) = prs.get_mut(&key)
                         && let Some(watch) = watched.watchers.get_mut(thread_id.as_str())
                     {
-                        // The forge answers again.
-                        watched.limits = 0;
-                        watched.outages = 0;
-                        watched.retry_at = None;
                         if watch.generation != generation {
                             // A poll applied a fresher snapshot while this read
                             // was in flight. Writing this one would move the
@@ -1953,6 +1949,9 @@ impl PrLinkService {
                             );
                             return Ok(start);
                         }
+                        watched.limits = 0;
+                        watched.outages = 0;
+                        watched.retry_at = None;
                         watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
                         // A merged or closed PR will never change in a way the
                         // watch reports: it ends now rather than being polled
@@ -2231,7 +2230,10 @@ impl PrLinkService {
                 signals
             }
         };
-        if !same_head(head, signals.head_sha.as_deref()) {
+        if signals.ended
+            || !same_head(head, signals.head_sha.as_deref())
+            || !same_head(pr.base_sha.as_deref(), signals.base_sha.as_deref())
+        {
             return Ok(None);
         }
         include_workflows(&mut checks, &signals.workflows);
@@ -2710,7 +2712,17 @@ impl PrLinkService {
         // its answer moved the kept state along. A watcher that replaced the
         // one this wake was for has nothing to put back.
         match watch.take_delivering(generation) {
-            Some(previous) => watch.seen = previous,
+            Some(mut previous) => {
+                if let Some(page) = watch
+                    .seen
+                    .baseline
+                    .as_ref()
+                    .and_then(|read| read.comments.as_ref())
+                {
+                    previous.held_activity = Some(page.clone());
+                }
+                watch.seen = previous;
+            }
             None if watch.generation != generation => {
                 tracing::debug!(
                     thread = %thread_id,
@@ -3250,7 +3262,12 @@ impl WatchedPr {
             // baseline would wake "checks finished" now and replay every
             // failure as new on the next full read, so the checks this
             // watcher already knows stay its baseline.
-            let mut failure_seen = has_open_failure(&next.checks);
+            let mut failure_seen = has_open_failure(&next.checks)
+                || (prior_failure
+                    && matches!(
+                        next.signals.workflows,
+                        rein_forge::WorkflowRuns::Unavailable
+                    ));
             if !new_head
                 && !has_reported_checks(&next.checks)
                 && has_reported_checks(&baseline.checks)
@@ -3656,7 +3673,6 @@ fn events_between(
             next.signals.workflows,
             rein_forge::WorkflowRuns::Unavailable
         )
-        && any_running(&previous.checks)
         && !any_running(&next.checks)
         && has_reported_checks(&next.checks)
     {
