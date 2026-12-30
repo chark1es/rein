@@ -23138,6 +23138,7 @@ covered only a browser tab, and not a process that is killed.
 - Undo history does not survive a reload; a phone still does not apply an update over an unsaved edit.
 - Of a comment that was sent or deleted a print of its key and of its words stays for a month (`textPrint`). It
   shows neither, and would not hide a guess that somebody with this device's storage tries, as in ADR-321.
+- An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
 
 ### The life of a review comment, in two windows
 
@@ -23148,6 +23149,7 @@ covered only a browser tab, and not a process that is killed.
 | Typed (new) | after a pause, a row for its place | nothing. A window that opens the thread later shows it in its box, too |
 | Added | a row for the comment; the one for its place goes | shows it, and empties a box that only held A's words |
 | Stored by both with the same words, as when its lines moved | the first one's row | takes that row for its own |
+| Its edit is opened, and nothing typed | nothing | nothing. If B changes the comment, the open edit in A shows the new words |
 | Its edit is typed | a row for the edit, and the comment's month starts anew | nothing. Its own edit of the same comment is not stored beside A's: B asks before it is left |
 | Its edit is saved | the comment's row, by its revision | shows the new words, or keeps its open edit. If nothing told it, its next claim says that the comment changed, and it reads it then |
 | Claimed (Send to agent) | a mark: A has it, renewed every few seconds | hides the comment, unless its edit is open here. Can neither claim nor change it |
@@ -23169,7 +23171,9 @@ unsaved stores it again. What is done with a file, one step after another, is fo
 another one in front, or another pairing in its place, the next step is refused, and that computer's tabs are its own.
 Words that were undone while a save of others was out come back as unsaved, whatever the file holds: nobody heard
 whether the save landed, so a save then asks.
-- An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
+
+Comments can reach the draft seconds after the press, when the claim was slow or the person chose **Add anyway**. The
+thread may be open again by then, so its box is told: else the next letter would write its older text over them.
 
 ## ADR-310: Writing a message never loses, changes or sends something by accident
 

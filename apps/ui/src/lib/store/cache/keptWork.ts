@@ -1104,7 +1104,7 @@ export function createKeptWork<T>(
       onElsewhere?.(at.hostKey, at.parts, null, {});
       return;
     }
-    if (row?.revision === seen.get(key)?.revision) return;
+    if (row && row.revision === seen.get(key)?.revision) return;
     seen.delete(key);
     const value = stored ? join(stored) : null;
     if (row) shared.add(key);

@@ -1058,6 +1058,16 @@ export const drafts = createDraftStore(readBrowserStorage(), {
 export const readThreadDraft = drafts.readThreadDraft;
 export const readThreadDraftEntry = drafts.readThreadDraftEntry;
 export const writeThreadDraft = drafts.writeThreadDraft;
+/** Writes a thread's draft from outside its box, which can be open here by now and then shows it. */
+export function writeDraftFromOutside(
+  host: HostId,
+  threadId: ThreadId,
+  text: string,
+): DraftRevision | null {
+  const revision = writeThreadDraft(host, threadId, text);
+  emitDraftChange({ scope: "thread", host, target: threadId, text, revision });
+  return revision;
+}
 export const moveLocalThreadDraft = drafts.moveThreadDraft;
 /** Changes with every write to a thread's draft, one that is emptied again included. */
 export const threadDraftMark = (host: HostId, threadId: ThreadId) =>

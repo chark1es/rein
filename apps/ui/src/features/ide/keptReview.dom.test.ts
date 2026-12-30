@@ -405,6 +405,55 @@ describe("review comments kept on this device", () => {
     await vi.waitFor(() => expect(other.readReviewDraft(place)).toBeNull());
   });
 
+  it("are over also where their edit was opened in another window, and not typed in", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    await settled();
+    const other = await otherWindow();
+    other.editReviewComment(id, input.text);
+    // It looks at what is not stored, as before a reload, and again after a while.
+    await settled();
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(rows()).toHaveLength(1);
+    const claimed = await claimReviewComments(listReviewComments(thread, HOST));
+    expect(claimed.mine).toHaveLength(1);
+    deleteReviewComment(id, Promise.resolve());
+    await vi.waitFor(() => expect(other.listReviewComments(thread, HOST)).toEqual([]));
+    expect(rows()).toEqual([]);
+  });
+
+  it("change under an edit that was only opened, and not under one that was typed in", async () => {
+    await open();
+    const [first, second] = [addReviewComment(input), addReviewComment(input)];
+    await settled();
+    const other = await otherWindow();
+    other.editReviewComment(first.id, input.text);
+    other.editReviewComment(second.id, "Typed there");
+    updateReviewComment(first.id, "New words");
+    const edit = (id: string) => renderHook(() => other.useReviewEdit(id)).result.current;
+    await vi.waitFor(() => expect(edit(first.id)).toBe("New words"), { timeout: 2_000 });
+    expect(edit(second.id)).toBe("Typed there");
+  });
+
+  it("given up after more was typed do not stay in a window that had read them", async () => {
+    await open();
+    type("Half a sentence");
+    await settled();
+    const other = await otherWindow();
+    expect(other.readReviewDraft(place)?.text).toBe("Half a sentence");
+    type("Half a sentence, and more");
+    const stored = () =>
+      [...(idb.rows("rein-kept-work", "work")?.values() ?? [])].map((row) => row.text);
+    await vi.waitFor(() => expect(stored()).toEqual(["Half a sentence, and more"]), {
+      timeout: 2_000,
+    });
+    // The other window has heard of that.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const { result } = renderHook(() => useReviewDraft(place));
+    act(() => result.current[1](() => null));
+    await vi.waitFor(() => expect(other.readReviewDraft(place)).toBeNull());
+  });
+
   it("stay with the edit that another window stored since, when the comment is sent", async () => {
     await open();
     const { id } = addReviewComment(input);

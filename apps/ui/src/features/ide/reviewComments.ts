@@ -326,9 +326,12 @@ function keepEdit(id: string): void {
   const comment = byThread.get(thread ?? "")?.find((other) => other.id === id);
   // What may not be kept of the comment may not be kept of its edit: its words
   // are about the same lines, and nothing could bring them back without it.
+  // Opened and not typed in, it says nothing of its own. Stored, it would stand in the way
+  // of another window that hands the comment on.
   const mayKeep =
     text !== undefined &&
     comment !== undefined &&
+    text !== comment.text &&
     !comment.secret &&
     !mayHoldSecret([comment.path], [text, says(comment.text, comment)]);
   // An edit renews its comment (`partOf`). One that ran out while the edit was open
@@ -508,7 +511,9 @@ function changedElsewhere(
     );
   } else {
     const comment = { ...value.comment, computer: hostKey, threadId: threadId as ThreadId };
-    const known = comments.some((other) => other.id === id);
+    const known = comments.find((other) => other.id === id);
+    // An edit that nobody typed in goes on from the new words.
+    if (known && edits[id] === known.text) edits = { ...edits, [id]: comment.text };
     byThread.set(
       thread,
       known ? comments.map((other) => (other.id === id ? comment : other)) : [...comments, comment],
@@ -676,7 +681,7 @@ export function useReviewEdit(id: string): string | undefined {
 export function editReviewComment(id: string, text: string | null): void {
   const { [id]: _before, ...rest } = edits;
   edits = text === null ? rest : { ...rest, [id]: text };
-  if (text !== null) writtenHere.add(id);
+  if (text !== null && text !== commentsNow([{ id }])[0]?.text) writtenHere.add(id);
   keepEdit(id);
   emit();
 }
