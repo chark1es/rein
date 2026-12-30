@@ -666,7 +666,7 @@ function checksFor(repo: ForgeRepoRef, summary: ForgePrSummary): ForgeChecks {
                   "Azure DevOps can only re-queue a pipeline through the Builds API with extra scopes; re-run it in Azure Pipelines",
               }
             : repo.forge === "github" || repo.forge === "gitlab"
-              ? { supported: true, reason: null }
+              ? { supported: true, reason: null, at_head: true }
               : {
                   supported: false,
                   reason: "rein cannot re-run checks on this forge yet; re-run them on its website",

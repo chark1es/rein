@@ -3617,6 +3617,7 @@ pub(crate) mod tests {
             rerun: ForgeRerunSupport {
                 supported: true,
                 reason: None,
+                at_head: true,
             },
             updated_at: at(1),
         }

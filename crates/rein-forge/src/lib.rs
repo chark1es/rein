@@ -858,6 +858,7 @@ pub fn rerun_support(kind: ForgeKind) -> rein_protocol::ForgeRerunSupport {
     let supported = capabilities(kind).rerun_checks;
     rein_protocol::ForgeRerunSupport {
         supported,
+        at_head: supported,
         reason: (!supported).then(|| match kind {
             ForgeKind::Gitea | ForgeKind::Forgejo => format!(
                 "{} posts CI results as commit statuses and has no re-run API; re-run it in {}'s Actions tab",

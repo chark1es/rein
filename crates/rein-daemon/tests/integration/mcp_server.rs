@@ -4009,6 +4009,7 @@ mod watch_grant {
                 rerun: rein_protocol::ForgeRerunSupport {
                     supported: false,
                     reason: Some("scripted forge".into()),
+                    at_head: false,
                 },
                 updated_at: chrono::Utc::now(),
             }

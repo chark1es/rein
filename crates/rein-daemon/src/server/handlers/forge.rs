@@ -615,12 +615,14 @@ pub(super) async fn handle(
             account_id,
             repo,
             number,
+            expected_head,
         } => {
-            let read = conn
-                .state
-                .forge
-                .rerun_checks(account_id.as_deref(), &repo, number)
-                .await;
+            let forge = &conn.state.forge;
+            let account = account_id.as_deref();
+            let read = match expected_head {
+                Some(head) => forge.rerun_checks_at(account, &repo, number, &head).await,
+                None => forge.rerun_checks(account, &repo, number).await,
+            };
             if read.is_ok() {
                 // This connection now listens for the PR's pushed checks
                 // (ADR-123).

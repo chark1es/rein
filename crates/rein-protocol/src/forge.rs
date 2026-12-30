@@ -760,6 +760,11 @@ pub struct ForgeRerunSupport {
     pub supported: bool,
     /// Why it does not, worded for a tooltip. `None` when supported.
     pub reason: Option<String>,
+    /// `ForgeRerunChecks.expected_head` is honoured. A daemon built before it
+    /// omits this and re-runs the newest commit's checks, whatever was seen.
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub at_head: bool,
 }
 
 /// The checks tab and the agent context summary.

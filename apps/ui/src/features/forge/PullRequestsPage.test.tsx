@@ -2467,6 +2467,7 @@ describe("acting only on what was read", () => {
     threads: ForgeReviewThread[];
     diff: () => Promise<ResponseBody>;
     fail: ClientRequest["type"] | null;
+    atHead: boolean;
     held: Partial<Record<ClientRequest["type"], Promise<void>>>;
   };
   const hold = (type: ClientRequest["type"]) => {
@@ -2489,6 +2490,7 @@ describe("acting only on what was read", () => {
       threads: [conversation],
       diff: async () => diffOf("first"),
       fail: null,
+      atHead: true,
       held: {},
     };
     mock.client.prActions = true;
@@ -2510,7 +2512,11 @@ describe("acting only on what was read", () => {
               head_sha: forge.checksHead,
               state: "failing",
               failed: 1,
-              rerun: { supported: true, reason: null },
+              rerun: {
+                supported: true,
+                reason: null,
+                ...(forge.atHead ? { at_head: true } : {}),
+              },
             },
           };
         }
@@ -2628,6 +2634,29 @@ describe("acting only on what was read", () => {
     expect(button("Re-run failed").disabled).toBe(true);
     await checks();
     await usable("Re-run failed");
+  });
+
+  it("re-runs the checks of the commit on screen, or says that another one may run", async () => {
+    const newest = () => screen.queryAllByText(/newest commit, which can be newer than abc123/);
+    await openPr();
+    await usable("Re-run failed");
+    expect(newest()).toEqual([]);
+    fireEvent.click(button("Re-run failed"));
+    await waitFor(() =>
+      expect(sent("forge_rerun_checks")).toMatchObject([{ number: 7, expected_head: "abc123" }]),
+    );
+    cleanup();
+    resetPrMemory();
+    mock.client.request.mockClear();
+
+    // A daemon from before it could be told a commit: none is sent, and it is said.
+    forge.atHead = false;
+    await openPr();
+    await usable("Re-run failed");
+    expect(newest().length).toBeGreaterThan(0);
+    fireEvent.click(button("Re-run failed"));
+    await waitFor(() => expect(sent("forge_rerun_checks")).toHaveLength(1));
+    expect(sent("forge_rerun_checks")[0]).not.toHaveProperty("expected_head");
   });
 
   it("re-runs no checks of another commit", async () => {
