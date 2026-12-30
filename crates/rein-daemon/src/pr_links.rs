@@ -1107,6 +1107,12 @@ impl PrLinkService {
     /// path (unwatch, terminal PR, revoked grant, repeated failures) cannot be
     /// left behind for a restart to resurrect.
     async fn persist_watches(&self) {
+        if let Err(error) = self.save_watches().await {
+            tracing::warn!(%error, "could not save the PR watches");
+        }
+    }
+
+    async fn save_watches(&self) -> Result<(), PrLinkError> {
         // The whole snapshot-and-write is one ordered step. Without this, a
         // persist that snapshotted before an unwatch could write after the
         // unwatch's own persist and bring the removed watch back on restart.
@@ -1147,9 +1153,7 @@ impl PrLinkService {
                 pause.hold().await;
             }
         }
-        if let Err(error) = self.journal.replace_pr_watches(&rows).await {
-            tracing::warn!(%error, "could not save the PR watches");
-        }
+        Ok(self.journal.replace_pr_watches(&rows).await?)
     }
 
     /// Links a PR after reading it once, so the caller gets its current state.
@@ -1249,9 +1253,10 @@ impl PrLinkService {
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<(), PrLinkError> {
+        // A crash between these writes may leave a link, never a watch
+        // with no link through which to stop it.
+        self.unwatch(thread_id, repo, number).await?;
         self.journal.remove_pr_link(thread_id, repo, number).await?;
-        self.unwatch_unpersisted(thread_id, repo, number);
-        self.persist_watches().await;
         self.forget_state_checks(repo, number).await;
         self.publish_thread(thread_id, None, None).await;
         Ok(())
@@ -1861,7 +1866,11 @@ impl PrLinkService {
     /// was there. The caller persists.
     fn drop_thread_watches(&self, thread_id: &ThreadId) -> bool {
         let mut watches = self.lock_watches();
-        let mut removed = false;
+        let previous = watches.quarantined.len();
+        watches
+            .quarantined
+            .retain(|row| &row.thread_id != thread_id);
+        let mut removed = watches.quarantined.len() != previous;
         watches.prs.retain(|_, watched| {
             removed |= watched.watchers.remove(thread_id.as_str()).is_some();
             !watched.watchers.is_empty()
@@ -1893,13 +1902,21 @@ impl PrLinkService {
     }
 
     /// Stops watching one PR.
-    pub async fn unwatch(&self, thread_id: &ThreadId, repo: &ForgeRepoRef, number: u32) {
+    pub async fn unwatch(
+        &self,
+        thread_id: &ThreadId,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<(), PrLinkError> {
         self.unwatch_unpersisted(thread_id, repo, number);
-        self.persist_watches().await;
+        self.save_watches().await
     }
 
     fn unwatch_unpersisted(&self, thread_id: &ThreadId, repo: &ForgeRepoRef, number: u32) {
         let mut watches = self.lock_watches();
+        watches
+            .quarantined
+            .retain(|row| &row.thread_id != thread_id || &row.repo != repo || row.number != number);
         for key in matching_keys(&watches, repo, number) {
             if let Some(watched) = watches.prs.get_mut(&key) {
                 watched.watchers.remove(thread_id.as_str());
@@ -3921,6 +3938,7 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     struct MockSink {
+        damaged: Mutex<HashSet<ThreadId>>,
         active: Mutex<HashSet<String>>,
         titles: Mutex<HashMap<String, String>>,
         wakes: Mutex<Vec<(String, String)>>,
@@ -4039,6 +4057,10 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl PrWakeSink for MockSink {
+        fn quarantined(&self, id: &ThreadId) -> bool {
+            self.damaged.lock().unwrap().contains(id)
+        }
+
         async fn pull_request_state(
             &self,
             thread_id: &ThreadId,
@@ -4315,6 +4337,36 @@ pub(crate) mod tests {
         assert_eq!(pulls[0].number, 7);
         assert!(pulls[0].summary.is_some());
         assert!(!pulls[0].watching);
+    }
+
+    #[tokio::test]
+    async fn unwatch_and_unlink_survive_repair() {
+        let (first, _, sink) = service().await;
+        let ids = [
+            thread("unwatch"),
+            thread("unlink"),
+            thread("all"),
+            thread("keep"),
+        ];
+        for id in &ids {
+            watched(&first, &sink, id).await;
+        }
+        let (held, _, sink) = service_with_journal(first.journal.clone());
+        sink.damaged.lock().unwrap().extend(ids.clone());
+        held.restore_watches().await;
+        assert_eq!(held.lock_watches().quarantined.len(), 4);
+        held.unwatch(&ids[0], &repo(), 7).await.unwrap();
+        held.unlink(&ids[1], &repo(), 7).await.unwrap();
+        held.unwatch_thread(&ids[2]).await;
+        let (repaired, _, sink) = service_with_journal(first.journal.clone());
+        for id in &ids {
+            sink.add(id);
+        }
+        repaired.restore_watches().await;
+        for id in &ids[..3] {
+            assert!(!repaired.is_watched(id));
+        }
+        assert!(repaired.is_watched(&ids[3]));
     }
 
     /// A watch and its grant survive a restart.
@@ -7101,7 +7153,7 @@ pub(crate) mod tests {
         service.poll_once().await;
         assert_eq!(sink.wakes().len(), 1);
 
-        service.unwatch(&thread_id, &repo(), 7).await;
+        service.unwatch(&thread_id, &repo(), 7).await.unwrap();
         service
             .unlink(&thread_id, &repo(), 7)
             .await
@@ -7662,7 +7714,7 @@ pub(crate) mod tests {
         // The thread unwatches and watches again while that poll is in flight.
         // The replacement's read is held too, so it is still at its fresh
         // generation when the older poll is released.
-        service.unwatch(&thread_id, &repo(), 7).await;
+        service.unwatch(&thread_id, &repo(), 7).await.unwrap();
         source.set(|state| {
             state.checks = checks(
                 "sha-1",
@@ -7745,7 +7797,7 @@ pub(crate) mod tests {
         source.set(|state| {
             state.error = Some(PrSourceError::Transient("network down".into()));
         });
-        service.unwatch(&thread_id, &repo(), 7).await;
+        service.unwatch(&thread_id, &repo(), 7).await.unwrap();
         service
             .watch(&thread_id, &repo(), 7)
             .await
@@ -7800,7 +7852,7 @@ pub(crate) mod tests {
         // The thread unwatches and watches again while that wake is in
         // flight. The re-watch reads a body that already contains the
         // failure, so the failure is not news for the replacement.
-        service.unwatch(&thread_id, &repo(), 7).await;
+        service.unwatch(&thread_id, &repo(), 7).await.unwrap();
         service
             .watch(&thread_id, &repo(), 7)
             .await
@@ -7993,7 +8045,7 @@ pub(crate) mod tests {
             forge.watched_prs()
         );
 
-        service.unwatch(&thread_id, &repo_ref, 7).await;
+        service.unwatch(&thread_id, &repo_ref, 7).await.unwrap();
         service
             .unlink(&thread_id, &repo_ref, 7)
             .await

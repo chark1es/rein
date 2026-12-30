@@ -986,7 +986,10 @@ impl ToolProvider for AgentToolsProvider {
                 let number = Self::number(&arguments)?;
                 let repository = arguments.get("repository").and_then(Value::as_str);
                 let repo = self.linked_repo(&thread_id, number, repository).await?;
-                self.pr_links.unwatch(&thread_id, &repo, number).await;
+                self.pr_links
+                    .unwatch(&thread_id, &repo, number)
+                    .await
+                    .map_err(Self::pr_error)?;
                 Ok(structured(
                     format!(
                         "Stopped watching {}#{number}. The link stays.",
