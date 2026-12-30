@@ -5,7 +5,7 @@
  */
 import type { ApprovalDecision } from "@/gen";
 import { type ApprovalDraft, approvalDrafts } from "@/lib/sideDrafts";
-import { getState, respondApproval } from "@/lib/store/appStore";
+import { respondApproval, sliceFor, threadTarget } from "@/lib/store/appStore";
 import type { ApprovalItem, ThreadLog } from "@/lib/store/projection";
 
 function approvalIn(log: ThreadLog | undefined, approvalId: string): ApprovalItem | null {
@@ -43,6 +43,7 @@ function carriedAnswers(
 
 /**
  * Answers an approval; true once the daemon has taken it (`respondApproval`).
+ * One that takes no answer now is refused before anything is written.
  *
  * The typed words stay with the card until the approval is resolved, whatever
  * the reply says: a lost one may still have arrived. Then
@@ -54,9 +55,15 @@ export function answerApproval(
   decision: ApprovalDecision,
   optionId?: string,
 ): Promise<boolean> {
-  const state = getState();
-  const approval = approvalIn(state.logs[threadId], approvalId);
-  const key = [state.threads[threadId]?.host ?? "", threadId, approvalId];
+  const { key: machine, threadId: own } = threadTarget(threadId);
+  const slice = sliceFor(machine);
+  const log = slice?.logs[own];
+  // A saved copy cannot say what it asks. One being answered, or answered,
+  // takes no second answer, and what the first carried stays noted.
+  const status = log?.approvals[approvalId]?.status;
+  if (log?.cached || status === "sending" || status === "resolved") return Promise.resolve(false);
+  const approval = approvalIn(log, approvalId);
+  const key = [slice?.threads[own]?.host ?? "", own, approvalId];
   const draft = approval ? approvalDrafts.read(key) : null;
   if (!approval || !draft) return respondApproval(threadId, approvalId, decision, optionId);
   const isPlan = approval.approvalKind === "plan";

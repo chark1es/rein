@@ -5,7 +5,8 @@ const app = vi.hoisted(() => ({
   respond: vi.fn(async (..._answer: unknown[]) => true),
 }));
 vi.mock("@/lib/store/appStore", () => ({
-  getState: () => app.state,
+  threadTarget: (threadId: string) => ({ key: null, threadId }),
+  sliceFor: () => app.state,
   respondApproval: app.respond,
 }));
 
@@ -34,7 +35,7 @@ function waits(kind: "question" | "plan" | "command", draft: ApprovalDraft): voi
   };
   app.state = {
     threads: { t1: { host: "host" } },
-    logs: { t1: { turns: [{ items: [approval] }] } },
+    logs: { t1: { turns: [{ items: [approval] }], approvals: {} } },
   };
   approvalDrafts.write(KEY, draft);
 }
@@ -100,6 +101,22 @@ describe("feedback on a plan", () => {
     app.respond.mockResolvedValue(false);
     await answerApproval("t1", "ap", "approve");
     expect(back(true)).toBe("shorter");
+  });
+});
+
+describe("a card that takes no answer", () => {
+  it.each([
+    ["a saved copy", { cached: true }],
+    ["one being answered", { approvals: { ap: { status: "sending" } } }],
+    ["one that is resolved", { approvals: { ap: { status: "resolved" } } }],
+  ])("%s is refused, and nothing is noted for it", async (_, log) => {
+    waits("question", typed("dark green"));
+    const { t1 } = app.state.logs as { t1: object };
+    app.state = { ...app.state, logs: { t1: { ...t1, ...log } } };
+    const before = approvalDrafts.read(KEY);
+    expect(await answerApproval("t1", "ap", "deny")).toBe(false);
+    expect(app.respond).not.toHaveBeenCalled();
+    expect(approvalDrafts.read(KEY)).toBe(before);
   });
 });
 
