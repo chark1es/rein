@@ -17,6 +17,7 @@ vi.mock("@/lib/store/appStore", () => ({
   pushToast: mock.toast,
 }));
 
+import { frontApi } from "../route/request";
 import { PrActions } from "./PrActions";
 
 await ensureNamespaces(PANE_NAMESPACES.pullRequests);
@@ -88,7 +89,12 @@ function serve(change: Partial<ForgePrLifecycle>, refusal?: Error) {
 }
 
 function mount(props: { press?: () => null } = {}) {
-  const calls = { onChanged: vi.fn(), onHeadMoved: vi.fn(), onOpenPr: vi.fn() };
+  const calls = {
+    onChanged: vi.fn(),
+    onHeadMoved: vi.fn(),
+    onOpenPr: vi.fn(),
+    press: () => ({ api: frontApi() }),
+  };
   const draw = (held: boolean, about = "") => (
     <PrActions
       summary={summary}

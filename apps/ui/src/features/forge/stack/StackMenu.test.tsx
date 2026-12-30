@@ -123,7 +123,7 @@ function mount(
   change: Partial<ForgePrSummary> = {},
   props: { held?: boolean; press?: () => null } = {},
 ) {
-  const calls = { onOpenPr: vi.fn(), onChanged: vi.fn() };
+  const calls = { onOpenPr: vi.fn(), onChanged: vi.fn(), press: () => ({ api: api() }) };
   render(
     <PrApiProvider value={api}>
       <StackMenu summary={{ ...summary, ...change }} accountId="acct_1" {...calls} {...props} />

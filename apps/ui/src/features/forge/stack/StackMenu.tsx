@@ -41,7 +41,7 @@ export function StackMenu({
   /** Nothing may be done now, so nothing is offered either. */
   held?: boolean;
   /** Asked when a change is sent: what it goes through, or null while it may not be done. */
-  press?: () => Pick<Press, "api"> | null;
+  press: () => Pick<Press, "api"> | null;
   onOpenPr: (number: number) => void;
   /** Layers were rebased or merged, this one perhaps among them. */
   onChanged: () => void;
@@ -93,7 +93,7 @@ export function StackMenu({
           number={number}
           accountId={accountId}
           held={held}
-          {...(press ? { press } : {})}
+          press={press}
           onOpenChange={setAsking}
           onSettled={() => {
             reload();

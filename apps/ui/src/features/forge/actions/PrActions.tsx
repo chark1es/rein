@@ -43,7 +43,6 @@ import { useLatest } from "@/hooks/use-latest";
 import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
 import type { Press } from "../reads";
-import { usePrApi } from "../route/usePrRoute";
 import { ActButton } from "../SwapLabel";
 import { asksFirst, autoMerge, defaultMethod, type PrPrimary, prActionPlan } from "./plan";
 import { usePrLifecycle } from "./usePrLifecycle";
@@ -86,7 +85,7 @@ export function PrActions({
    * Asked when an action is sent: what it goes through, having claimed the pull
    * request for it. Null while it may not be done, or another one is on its way.
    */
-  press?: (action: ForgePrActionKind) => Pick<Press, "api"> | null;
+  press: (action: ForgePrActionKind) => Pick<Press, "api"> | null;
   /** The action ended, whether or not this page is still there; `cause` when it failed. */
   end?: (action: ForgePrActionKind, cause?: unknown) => void;
   /** The pull request changed; the page should read it again. */
@@ -97,7 +96,6 @@ export function PrActions({
 }) {
   const { t } = useTranslation("pullRequests");
   const { repo, number } = summary;
-  const api = usePrApi();
   const { lifecycle, current, error, reload } = usePrLifecycle(
     repo,
     number,
@@ -149,12 +147,8 @@ export function PrActions({
 
   const perform = async ({ action, head }: Asked) => {
     const now = lock.current;
-    const go =
-      now.locked || (now.shown !== null && now.shown !== head)
-        ? null
-        : press
-          ? press(action.type)
-          : { api: api() };
+    const held = now.locked || (now.shown !== null && now.shown !== head);
+    const go = held ? null : press(action.type);
     if (!go) {
       pushToast({
         title: t("lifecycle.failed"),

@@ -29,7 +29,7 @@ vi.mock("../route/usePrRoute", async () => {
 });
 
 import { forgetAccountDrafts } from "../commentDrafts";
-import { parsePatch } from "../store";
+import { ForgeApi, parsePatch } from "../store";
 import { DiffLines } from "./DiffLines";
 import { reloadReviews, useDraftReview } from "./draftReview";
 import {
@@ -150,6 +150,7 @@ function serve({
 }
 
 const onWritten = vi.fn();
+const api = new ForgeApi((request) => mock.request(request));
 
 function Page({
   head = HEAD,
@@ -169,7 +170,7 @@ function Page({
     accountId: "acct_1",
     signal: "",
     can: () => shows,
-    ...(may ? {} : { press: () => null }),
+    press: () => (may ? { api } : null),
     onWritten,
   });
   const draft = useDraftReview("acme#7", "acct_1");

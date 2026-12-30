@@ -139,9 +139,9 @@ export function usePrDiscussion({
   /** What a read that starts now is made with. */
   stamp?: () => ReadStamp | null;
   /** Asked when a change is sent: what it goes through, or null while it may not be done. */
-  press?: (act: PrAct) => Pick<Press, "api"> | null;
+  press: (act: PrAct) => Pick<Press, "api"> | null;
   /** The same question for drawing a control. */
-  can?: (act: PrAct) => boolean;
+  can: (act: PrAct) => boolean;
   /** A change was made; the page should read what it changed. */
   onWritten: (type: ForgePrWrite["type"]) => void;
 }): PrDiscussion {
@@ -193,8 +193,7 @@ export function usePrDiscussion({
   );
   const write = useCallback(
     async (change: ForgePrWrite) => {
-      const ask = page.current.press;
-      const go = ask ? ask(actOfWrite(change)) : { api: api() };
+      const go = page.current.press(actOfWrite(change));
       if (!go) throw new Error(i18n.t("pullRequests:notReadYet"));
       try {
         const written = await go.api.writePr(repo, number, accountId, change);
@@ -211,7 +210,7 @@ export function usePrDiscussion({
         reload();
       }
     },
-    [api, repo, number, accountId, onWritten, reload],
+    [repo, number, accountId, onWritten, reload],
   );
   const scope = useMemo(() => prScope(account, repo, number), [account, repo, number]);
   return {
@@ -222,6 +221,6 @@ export function usePrDiscussion({
     reload,
     subject,
     write,
-    can: (kind) => can?.(actOfWrite(kind)) ?? true,
+    can: (kind) => can(actOfWrite(kind)),
   };
 }

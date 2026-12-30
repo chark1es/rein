@@ -53,7 +53,7 @@ export function StackDialog({
   /** The page has to read again what this changes before it may be sent. */
   held?: boolean;
   /** Asked when it is sent: what it goes through, or null while it may not be done. */
-  press?: () => Pick<Press, "api"> | null;
+  press: () => Pick<Press, "api"> | null;
   onOpenChange: (open: boolean) => void;
   /** The change ended, well or not, so what the page shows may be old. */
   onSettled: () => void;
@@ -126,7 +126,7 @@ export function StackDialog({
   const ready = !merging || (rules !== null && method !== null && blocked === null);
 
   const run = async () => {
-    const go = press ? press() : { api: api() };
+    const go = press();
     if (!go) {
       setError(t("notReadYet"));
       return;
