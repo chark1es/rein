@@ -146,10 +146,11 @@ impl JiraService {
             write_list(&self.accounts_path, &next)?;
             *accounts = next;
         }
-        self.tokens.remove(account_id);
-        self.change_bindings(|bindings| {
+        let result = self.change_bindings(|bindings| {
             bindings.retain(|binding| binding.account_id != account_id);
-        })
+        });
+        self.tokens.remove(account_id);
+        result
     }
 
     /// Jira projects one connection can browse, and whether there are more.

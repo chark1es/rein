@@ -129,7 +129,9 @@ pub(super) async fn ordered(
             Ok(accounts(state))
         }
         ClientRequest::JiraRemoveAccount { account_id } => {
-            jira.remove(&account_id).map_err(into_proto)?;
+            let service = jira.clone();
+            let id = account_id.clone();
+            super::forge::remove_account(move || service.remove(&id).map_err(into_proto)).await?;
             record_audit(
                 state,
                 origin,

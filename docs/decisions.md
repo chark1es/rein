@@ -22591,7 +22591,9 @@ connection budgets and leave Stop and typing free. Account setup and
 account listings follow that service's queue. A connection must still have
 permission to save credentials after validation. If a publication check
 withholds the result of a dispatched write, the client learns the outcome
-is uncertain. Disconnect and engine replacement cancel outstanding reads
+is uncertain. Publish a new forge account only after its metadata is saved.
+Account removal releases registry locks before deleting the credential on
+a blocking worker. Disconnect and engine replacement cancel outstanding reads
 and writes waiting for dispatch.
 The socket reader signals closure before the ordered lane drains. Once a
 write passes its dispatch check, losing the session cannot interrupt it halfway.
