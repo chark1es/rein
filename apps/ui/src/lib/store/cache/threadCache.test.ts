@@ -7,9 +7,11 @@ import { createThreadLog, type StreamTurn, type ThreadLog } from "../projection"
 import { indexedDbBackend, memoryBackend } from "./backend";
 import {
   CACHE_LIMITS,
+  daemonKeyOf,
   type HostSnapshot,
   hostKeyFor,
   jsonBytes,
+  savedKeyFor,
   savedLogFrom,
   savedTurnStats,
   ThreadCache,
@@ -1078,5 +1080,75 @@ describe("saving a list", () => {
     expect(list?.threads.length).toBeLessThan(20);
     expect(row?.listBytes).toBe(jsonBytes(list));
     expect(row?.listBytes).toBeLessThanOrEqual(jsonBytes(threads[0]) * 20);
+  });
+});
+
+describe("whose a saved host is (ADR-323)", () => {
+  const SAME = "journal:jrn_image";
+  const rowsIn = async (backend: ReturnType<typeof memoryBackend>) => ({
+    hosts: (await backend.getAll("hosts")).map(({ key }) => key),
+    lists: (await backend.getAll("lists")).length,
+    logs: (await backend.getAll("logs")).length,
+  });
+  const titles = (saved: { threads: ThreadSummary[] } | null) =>
+    saved?.threads.map(({ thread_id }) => thread_id) ?? null;
+
+  it("keeps two computers restored from one disk apart, and forgets one of them", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    const [a, b] = ["machine:a", "machine:b"].map((owner) => savedKeyFor(SAME, owner));
+    if (!a || !b) throw new Error("no keys");
+    expect([daemonKeyOf(a), daemonKeyOf(b)]).toEqual([SAME, SAME]);
+    await cache.saveHost("machine:a", snapshot(a, { threads: [summary("of_a")] }));
+    await cache.saveHost("machine:b", snapshot(b, { threads: [summary("of_b")] }));
+    await cache.saveLogs(b, [{ threadId: "t1", log: log([turn("u1", "for b")]) }]);
+    expect(titles(await cache.loadTarget("machine:a", "machine:a"))).toEqual(["of_a"]);
+    expect(await cache.loadLog(a, "t1")).toBeNull();
+    await cache.clearTarget("machine:a");
+    expect(await cache.loadTarget("machine:a", "machine:a")).toBeNull();
+    expect(titles(await cache.loadTarget("machine:b", "machine:b"))).toEqual(["of_b"]);
+    expect(await cache.loadLog(b, "t1")).not.toBeNull();
+  });
+
+  it("takes over what an older build saved of the only computer, and writes no log again", async () => {
+    const backend = memoryBackend();
+    const cache = new ThreadCache(backend);
+    await cache.saveHost("machine:a", snapshot(SAME, { machineId: "a" }));
+    await cache.saveLogs(SAME, [
+      { threadId: "t1", log: log([turn("u1", "one")], 11) },
+      { threadId: "t2", log: log([turn("u2", "two")], 12) },
+    ]);
+    const put = vi.spyOn(backend, "change");
+    const saved = await cache.loadTarget("machine:a", "machine:a");
+    expect(put).toHaveBeenCalledTimes(1);
+    const own = savedKeyFor(SAME, "machine:a");
+    expect(saved?.hostKey).toBe(own);
+    expect(titles(saved)).toEqual(["t1", "t2"]);
+    expect((await cache.loadLog(own, "t1"))?.nextSeq).toBe(11);
+    expect(await cache.loadHost(SAME)).toBeNull();
+
+    // What is saved from now on takes its place, and nothing is there twice.
+    await cache.saveHost("machine:a", snapshot(own, { threads: [summary("t1")] }));
+    await cache.saveLogs(own, [{ threadId: "t1", log: log([turn("u1", "newer")], 20) }]);
+    expect((await cache.loadLog(own, "t1"))?.nextSeq).toBe(20);
+    expect((await cache.loadLog(own, "t2"))?.nextSeq).toBe(12);
+    expect(await rowsIn(backend)).toEqual({ hosts: [own], lists: 1, logs: 2 });
+    await cache.clearTarget("machine:a");
+    expect(await rowsIn(backend)).toEqual({ hosts: [], lists: 0, logs: 0 });
+  });
+
+  it("shows for neither computer what an older build saved of both under one name", async () => {
+    const backend = memoryBackend();
+    const cache = new ThreadCache(backend);
+    await cache.saveHost("machine:a", snapshot(SAME, { machineId: "a" }));
+    await cache.saveHost("machine:b", snapshot(SAME, { machineId: "b" }));
+    expect(await cache.loadTarget("machine:a", "machine:a")).toBeNull();
+    expect(await cache.loadTarget("machine:b", "machine:b")).toBeNull();
+    expect(await rowsIn(backend)).toEqual({ hosts: [], lists: 0, logs: 0 });
+  });
+
+  it("does not take a list that names another computer of the account", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("machine:a", snapshot(SAME, { machineId: "b" }));
+    expect(await cache.loadTarget("machine:a", "machine:a")).toBeNull();
   });
 });

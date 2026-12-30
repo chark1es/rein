@@ -166,7 +166,13 @@ import {
   reviveReply,
   unclaimReply,
 } from "./cache/keptWork";
-import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
+import {
+  daemonKeyOf,
+  hostKeyFor,
+  type SavedLog,
+  savedKeyFor,
+  type ThreadCache,
+} from "./cache/threadCache";
 import {
   type ComputerIdentity,
   type HeldStatus,
@@ -2913,12 +2919,10 @@ function identityOf(machine: MachineKey | null): ComputerIdentity {
   const reached = app ? reachedBy.get(app) : undefined;
   if (reached) return reached;
   if (machine === null || machine === getState().focus) {
-    return { target: cacheTargetKey, hostKey: viewHostKey };
+    return { target: cacheTargetKey, hostKey: viewHostKey && daemonKeyOf(viewHostKey) };
   }
-  return {
-    target: cacheTargetFor(machine),
-    hostKey: getState().elsewhere[machine]?.savedData?.hostKey ?? null,
-  };
+  const saved = getState().elsewhere[machine]?.savedData?.hostKey;
+  return { target: cacheTargetFor(machine), hostKey: saved ? daemonKeyOf(saved) : null };
 }
 
 // ---------------------------------------------------------------------------
@@ -3404,7 +3408,7 @@ function wireClient(app: ReinClient): void {
       getState().damagedThreads === (info.damagedThreads ?? null) &&
       listedHostKey !== null &&
       listedHostKey === liveHostKey &&
-      hostKeyFor(info.journalId ?? null, info.daemonMachineId) === liveHostKey &&
+      savedKeyOf(answered, info) === liveHostKey &&
       info.daemonBootId !== null &&
       listedBootId === info.daemonBootId;
     frontReady = info;
@@ -3702,9 +3706,8 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   // same daemon run, and the subscribe replayed every summary change since.
   // The front's list and marks are not this computer's, and are left alone.
   const previous = entry.ready;
-  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
-  const previousHostKey =
-    previous === null ? null : hostKeyFor(previous.journalId ?? null, previous.daemonMachineId);
+  const hostKey = savedKeyOf(key, info);
+  const previousHostKey = previous === null ? null : savedKeyOf(key, previous);
   const savedHostKey = state.elsewhere[key]?.savedData?.hostKey ?? null;
   // Rows and seqs held from another journal (or daemon) never outlive it
   // (ADR-094): the list merge keeps rows whose seq is above the new head
@@ -3913,7 +3916,7 @@ function saveScopeOf(key: MachineKey): { target: string | null; hostKey: string 
   const info = background.get(key)?.ready;
   return {
     target: cacheTargetFor(key),
-    hostKey: info ? hostKeyFor(info.journalId ?? null, info.daemonMachineId) : null,
+    hostKey: info ? savedKeyOf(key, info) : null,
   };
 }
 
@@ -3944,7 +3947,7 @@ async function showSavedBackground(key: MachineKey, app: ReinClient): Promise<Cu
   savedReads += 1;
   let saved: SavedHost | null;
   try {
-    saved = await cache.loadTarget(target);
+    saved = await cache.loadTarget(target, ownerOf(key) ?? target);
   } catch {
     saved = null;
   } finally {
@@ -3969,7 +3972,7 @@ function showSavedOf(key: MachineKey, app: ReinClient, target: string, found: Sa
   if (keptDataAccess(key) !== "use") return;
   const info = background.get(key)?.ready;
   // Its hello named another journal since: those rows are not its own (ADR-094).
-  if (info && hostKeyFor(info.journalId ?? null, info.daemonMachineId) !== found.hostKey) return;
+  if (info && savedKeyOf(key, info) !== found.hostKey) return;
   const state = getState();
   patchBackground(app, (slice) => {
     // Its own list already arrived.
@@ -4020,7 +4023,7 @@ export async function forgetSavedThreadsOf(key: MachineKey): Promise<void> {
   endRefusals((target) => target === key);
   const info = key === getState().focus ? frontReady : background.get(key)?.ready;
   if (!info) return;
-  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  const hostKey = savedKeyOf(key, info);
   if (hostKey !== null) await forgetSavedHost(hostKey);
 }
 
@@ -4037,9 +4040,7 @@ function imageHostOf(app: object): string | null {
   const entry = background.get(key);
   if (entry?.client !== app) return null;
   const info = entry.ready;
-  return info
-    ? hostKeyFor(info.journalId ?? null, info.daemonMachineId)
-    : (getState().elsewhere[key]?.savedData?.hostKey ?? null);
+  return info ? savedKeyOf(key, info) : (getState().elsewhere[key]?.savedData?.hostKey ?? null);
 }
 
 /** The daemon key of a computer the shell added over SSH; the sync of computers says. */
@@ -4088,6 +4089,21 @@ function ownerOf(key: MachineKey): string | null {
   const owner = proofs.length > 0 ? ownerFor(proofs) : ((app && unprovenOwners.get(app)) ?? null);
   if (app && owner !== null) ownerBy.set(app, owner);
   return owner;
+}
+
+/**
+ * What this device keeps of the computer behind `key` goes under, from its hello:
+ * threads, images and unsaved work. A daemon that names no journal has another owner
+ * with each hello, so there its own name has to do.
+ */
+function savedKeyOf(
+  key: MachineKey,
+  info: Pick<ReadyInfo, "journalId" | "daemonMachineId">,
+): string | null {
+  const daemon = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  if (daemon === null) return null;
+  const owner = ownerOf(key) ?? "";
+  return savedKeyFor(daemon, owner.startsWith("once:") ? daemon : owner);
 }
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
@@ -4586,7 +4602,7 @@ function adoptKeptSession(key: MachineKey, entry: BackgroundMachine): void {
     listedBootId = null;
     return;
   }
-  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  const hostKey = savedKeyOf(key, info);
   liveHostKey = hostKey;
   // The boot marks of its own list come with it (ADR-114).
   liveBootId = info.daemonBootId;
@@ -5010,9 +5026,10 @@ let primed: { target: string; read: Promise<SavedHost | null> } | null = null;
 export async function primeSavedThreads(): Promise<void> {
   if (started || primed !== null || needsComputer(readBootConfig())) return;
   const target = cacheTarget();
-  const cache = cacheFor(envMachineKey());
-  if (target === null || !cache) return;
-  const read = cache.loadTarget(target).catch(() => null);
+  const key = envMachineKey();
+  const cache = cacheFor(key);
+  if (target === null || key === null || !cache) return;
+  const read = cache.loadTarget(target, ownerOf(key) ?? target).catch(() => null);
   primed = { target, read };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<null>((resolve) => {
@@ -5037,7 +5054,7 @@ async function showSavedThreads(
   if (!cache || target === null) return null;
   let saved: SavedHost | null;
   try {
-    saved = await (early ?? cache.loadTarget(target));
+    saved = await (early ?? cache.loadTarget(target, ownerOf(frontKey()) ?? target));
   } catch {
     return null;
   }
@@ -5185,7 +5202,8 @@ function noteWorkOf(key: MachineKey | null, target: string | null, hostKey: stri
  * log unable to follow on: they stop taking live events until reloaded.
  */
 function adoptLiveHost(info: ReadyInfo): void {
-  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  const key = frontKey();
+  const hostKey = savedKeyOf(key, info);
   const shown = viewHostKey ?? liveHostKey ?? lastLiveHostKey;
   if (shown !== null && shown !== hostKey) dropShownView();
   liveHostKey = hostKey;
@@ -5194,7 +5212,6 @@ function adoptLiveHost(info: ReadyInfo): void {
   // tab shares: another tab may have picked its own since. Its target is read
   // again now: a pairing whose handshake just finished has a pin it did not
   // have at boot.
-  const key = frontKey();
   cacheTargetKey = cacheTargetFor(key);
   liveTarget = cacheTargetKey;
   liveMachineId = info.daemonMachineId ?? machineIdOf(key);
